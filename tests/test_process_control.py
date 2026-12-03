@@ -71,14 +71,19 @@ def test_kill_on_a_group_that_is_already_gone_is_not_an_error():
 
 
 def test_alive_and_command_line_answer_from_the_process_not_a_record():
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+        stdout=subprocess.PIPE, text=True,
+    )
     try:
+        assert proc.stdout.readline().strip() == "ready"
         assert pc.alive(proc.pid)
         line = pc.command_line(proc.pid)
         assert line and "time.sleep(30)" in line
     finally:
         pc.kill(proc.pid)
         proc.wait(timeout=10)
+        proc.stdout.close()
     assert _wait_until(lambda: not pc.alive(proc.pid))
     assert pc.command_line(proc.pid) is None
 

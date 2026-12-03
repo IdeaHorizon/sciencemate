@@ -591,21 +591,11 @@ def _iter_project_prereg_records(state: Any):
 
 
 def frozen_questions(state: Any) -> dict[str, ResearchQuestion]:
-    """本项目预注册里的全部研究问题（含没有命题的）。
-
-    ⚠️ 这里**不**再过滤 `metadata.frozen`，与 v3.8 的 `frozen_commitments` 行为
-    逐字一致：产物在冻结前后是同一份身份。加过滤会让"冻结那一刻之前"的门禁失效，
-    也会打断既有调用方（实测：会让 E2E-3 那条 refuted 重新一路绿灯）。
-    """
-    # ── 版本原语（RFC 2026-08-18）：一个身份只算**最新版**的承诺 ────────────
-    #
-    # 修订（amend）产生同一身份的新版本；旧版的承诺已被公开披露的差异记录取代，
-    # 再把它们并进来就是 #414 的镜像 —— 已修订掉的 metric 永远关不掉，项目被
-    # 一条不存在的承诺锁死。分组键 = (type, name)（即身份 stem）；同身份取
-    # version 最大的记录。存量记录没有 version 字段 → 按 1 算：单版本身份行为
-    # 与旧实现逐字一致（"不过滤 frozen"那条注释的语义保持不变）。
-    #
-    # 历史审计（"当年 v1 承诺过什么"）不走这里 —— 走账本（core/ledger）与 git 历史。
+    """Honor exact task bindings. Legacy unbound project reads require one unambiguous identity."""
+    if getattr(state, "task_instance_uuid", None):
+        from core.study_history import assigned_protocol
+        selected = assigned_protocol(state)
+        return parse_questions(selected[1]["content"]) if selected else {}
     latest: dict[str, dict] = {}
     for rec in _iter_project_prereg_records(state):
         key = f"{rec.get('type')}::{rec.get('name')}"
@@ -620,11 +610,9 @@ def frozen_questions(state: Any) -> dict[str, ResearchQuestion]:
             held_version = 1
         if held is None or version > held_version:
             latest[key] = rec
-    merged: dict[str, ResearchQuestion] = {}
-    for rec in latest.values():
-        for qid, q in parse_questions(rec.get("content") or "").items():
-            merged.setdefault(qid, q)
-    return merged
+    if len(latest) != 1:
+        return {}
+    return parse_questions(next(iter(latest.values())).get("content") or "")
 
 
 def frozen_commitments(state: Any) -> dict[str, dict]:
@@ -746,6 +734,10 @@ def declared_discharges(state: Any) -> dict[str, dict]:
 def unfulfilled_items(state: Any, question_id: str) -> list[dict]:
     """该问题承诺要兑现、但至今没有合格兑现记录的闭合条件。"""
     q = frozen_questions(state).get((question_id or "").upper())
+    return _unfulfilled_question(state, q)
+
+
+def _unfulfilled_question(state: Any, q) -> list[dict]:
     if not q:
         return []
     measurements = declared_measurements(state)
@@ -794,7 +786,19 @@ def status_flip_block(state: Any, claim: dict, hypothesis_id: str | None,
         return None
     if (claim or {}).get("claim_type") != "hypothesis":
         return None
-    questions = {qid: q for qid, q in frozen_questions(state).items() if q.closure}
+    if claim.get("working_study_scope") and not claim.get("prereg_chunk_id"):
+        return None
+    if claim.get("prereg_artifact_id") and claim.get("prereg_chunk_id"):
+        from core.study_history import pinned_protocol
+        chunk = state.get_kb_record("chunks", claim["prereg_chunk_id"]) or {}
+        selection = pinned_protocol(state, {"artifact_id": claim["prereg_artifact_id"],
+            "version": chunk.get("origin_artifact_version"), "sha256": chunk.get("origin_content_hash")})
+        if not selection:
+            return "这条命题引用的协议版本尚无法核对；复核原始依据后再裁决。"
+        scoped = parse_questions(selection[1]["content"])
+    else:
+        scoped = frozen_questions(state)
+    questions = {qid: q for qid, q in scoped.items() if q.closure}
     if not questions:
         return None
 
@@ -813,7 +817,7 @@ def status_flip_block(state: Any, claim: dict, hypothesis_id: str | None,
                 f"可用：{available}。预注册冻结后不可改 —— 若确实是新问题，"
                 "它不属于本次预注册的承诺范围，只能停在 provisional。")
 
-    missing = unfulfilled_items(state, qid)
+    missing = _unfulfilled_question(state, questions[qid])
     if not missing:
         return None
 

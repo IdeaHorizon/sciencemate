@@ -1,28 +1,8 @@
-"""外部材料的合法入口 —— `import_artifact`。
+"""Optional, provenance-preserving registration of external project sources.
 
-不是"放宽门禁"，是把门禁问错的那个问题问对：
-
-    required_input_artifact_types 想保证的是"有没有实验记录"（防 writing 编
-    数据）。它实际保证的是"这个平台跑没跑过实验"。拿别人产的数据写论文是
-    科研常态，框架不该把它判成非法。
-
-所以给外部材料一条**带诚实标记**的入口。放宽入口的代价必须由出口承担：
-导入的工件永远带 `provenance.kind='imported'`，转发多少次都洗不掉
-（见 core/artifact_provenance），消费方据此如实披露。
-
-## 边界（想清楚了才敢开）
-
-- **位置即来源（P6，2026-08-08）。** 源文件必须在 `<worktree>/resources/` 下。
-  外来件先放进 resources/ 再导入；节点自己目录里的东西是本流水线的产出，
-  导它就是来源失真（E2E v19 实测：orchestrator 把没能冻结的节点产物抄出来
-  冻上，完成度闸被架空）。P6 落完（QC 门直读文件）后本工具整个删除。
-- **只给 orchestrator。** producing 节点自己导入等于自产自销，那正是要防的。
-- **不许伪造 frozen。** `pre_registration` 的防篡改语义靠 `metadata.frozen`
-  —— 导入时强制剥掉，所以导入一份"已冻结"的预注册**不能**解开 experiment
-  的冻结门禁。外部预注册（OSF 之类）要不要认，是另一个决定，不在这里偷渡。
-- **不许无源导入。** 必须给真实存在的文件路径，落 sha256 + size，事后可核。
-- **内容有界。** 复用 read_file 的上限：导入一个 2MB 单行 JSON 不该把
-  context 顶爆（2026-08-04 就是这么死的一个 run）。
+Semantic artifact type, original media and stored text view are separate facts.
+Registration never converts the original bytes, supplies missing experiments,
+freezes an external claim, or grants permission to read the existing source.
 """
 from __future__ import annotations
 
@@ -126,8 +106,7 @@ async def _import_artifact(state: State, artifact_type: str, name: str,
                     f"provenance='imported'，把内部产物标成外来件就是来源失真）。\n"
                     f"要用别的节点的产物，走跨节点读：list_artifacts() 找到 id，"
                     f"再 read_artifact(id)。\n"
-                    f"如果那份产物还没 frozen，那是它自己的完成度门禁没过 —— "
-                    f"抄一份出来冻上等于把闸架空。让 {owner} 重跑并补齐，别绕过去。"
+                    f"已有文件可按真实路径或 artifact id 直接读取；不要把平台自产的记录改标为外部来源。"
                 ),
                 "owning_node": owner,
             }
@@ -149,14 +128,38 @@ async def _import_artifact(state: State, artifact_type: str, name: str,
                                 path=str(p), tool="import_artifact")
         return {"status": "error", "error": denied}
 
-    sha, size = _prov.hash_file(p)
-    raw = p.read_bytes()[:_MAX_IMPORT_BYTES].decode("utf-8", errors="replace")
-    content_truncated = size > _MAX_IMPORT_BYTES
+    from shared.lib.source_text import media_type, source_text
+    original = p.read_bytes()
+    # Bind provenance to these exact bytes used for the preview, not an earlier
+    # file read which may have raced a writer.
+    import hashlib
+    sha, size = hashlib.sha256(original).hexdigest(), len(original)
+    media = media_type(original)
+    extraction_error = None
+    try:
+        extracted, extraction = source_text(p, raw=original)
+    except Exception as exc:
+        extracted, extraction = "", "unavailable"
+        extraction_error = f"{type(exc).__name__}: {exc}"
+    raw = extracted.encode("utf-8")[:_MAX_IMPORT_BYTES].decode("utf-8", errors="ignore")
+    content_truncated = len(raw) < len(extracted)
+    source_view = media != "text/plain" or extraction_error is not None
+    if source_view:
+        raw = (f"# Imported source preview\n\nOriginal: {p}\n"
+               f"Media: {media}; bytes: {size}; SHA-256: {sha}\n\n"
+               "This is a text view of an external source, not editable LaTeX, "
+               "a new authored manuscript, or scientific verification. "
+               "The complete original remains at the original path.\n\n"
+               + (raw if raw else "No extractable text. Use the native reader, OCR or visual inspection.")
+               + (f"\n\nExtraction unavailable: {extraction_error}" if extraction_error else ""))
+        if len(raw.encode("utf-8")) > _MAX_IMPORT_BYTES:
+            raw = raw.encode("utf-8")[:_MAX_IMPORT_BYTES].decode("utf-8", errors="ignore")
+            content_truncated = True
 
     # 源文件本身就是一份 artifact record（我们自己导出的）→ 只取 content，
     # 不把外层壳一起当内容，也绝不继承它的 provenance/metadata。
     inherited_meta: dict = {}
-    if p.suffix == ".json" and not content_truncated:
+    if media == "text/plain" and p.suffix == ".json" and not content_truncated:
         try:
             outer = json.loads(raw)
             if isinstance(outer, dict) and "content" in outer and "type" in outer:
@@ -179,6 +182,13 @@ async def _import_artifact(state: State, artifact_type: str, name: str,
 
     metadata = dict(inherited_meta)
     metadata["imported_from"] = str(p)
+    metadata.update(source_media_type=media, source_path=str(p), source_sha256=sha,
+                    source_size_bytes=size, extraction=extraction,
+                    content_role="source_preview" if source_view else "source_text",
+                    source_not_scientifically_verified=True,
+                    extracted_total_chars=len(extracted))
+    if extraction_error:
+        metadata["extraction_error"] = extraction_error
     metadata["imported_content_truncated"] = content_truncated
     if note:
         metadata["import_note"] = note
@@ -193,6 +203,7 @@ async def _import_artifact(state: State, artifact_type: str, name: str,
         provenance=_prov.imported(source_path=str(p), sha256=sha,
                                   size_bytes=size, by_run_id=state.run_id,
                                   note=note),
+        _body_format="markdown" if source_view else None,
     )
     state.append_transcript("artifact_imported", artifact_id=saved["id"],
                             artifact_type=artifact_type, source_path=str(p),
@@ -205,10 +216,12 @@ async def _import_artifact(state: State, artifact_type: str, name: str,
         "provenance": "imported",
         "source_sha256": sha,
         "source_size_bytes": size,
+        "source_path": str(p), "media_type": media, "extraction": extraction,
+        "preview_path": saved["path"], "preview_only": source_view,
+        "extraction_error": extraction_error,
         "content_truncated": content_truncated,
-        "note": ("已作为**外部导入**材料登记 —— 它能满足下游节点的机械输入门，"
-                 "但 provenance 恒为 imported，转发/回填都洗不掉。任何基于它的"
-                 "产出必须如实说明数据不是本平台产生的。"),
+        "note": ("已登记外部来源，完整原件保留，文本视图不等于科学核验或可编译源码。"
+                 "已有文件可直接读取，无须先登记。provenance 恒为 imported。"),
     }
     if stripped:
         out["stripped_metadata"] = stripped
@@ -217,8 +230,8 @@ async def _import_artifact(state: State, artifact_type: str, name: str,
             "导入一份'已冻结'的预注册不能解开 experiment 的冻结门禁。")
     if content_truncated:
         out["truncation_note"] = (
-            f"源文件 {size} bytes，只取前 {_MAX_IMPORT_BYTES} bytes 作为 artifact "
-            f"内容（sha256 记的是**完整文件**）。大数据集别整个导进来 —— "
+            f"文本预览只保留最多 {_MAX_IMPORT_BYTES} UTF-8 bytes；原文件 {size} bytes 完整保留。"
+            f"sha256 记的是**完整原件**，而非预览。大数据集别整个导进来 —— "
             f"导一份摘要/日志，原始文件留在 workspace 里让节点按需读。")
     return out
 
@@ -227,16 +240,10 @@ register_tool(
     ToolDefinition(
         name="import_artifact",
         description=(
-            "把 workspace 里**外部带进来**的材料登记为工件，让它能满足下游节点的"
-            "机械输入门（如 writing 要 experiment_log），而不必为了凑工件去重跑"
-            "整条流水线。\n"
-            "登记后 provenance 恒为 `imported`（带源路径 + sha256），转发和回填都"
-            "洗不掉 —— 下游据此如实披露数据来源。\n"
-            "**源文件必须在 <project>/resources/ 下**（位置即来源）——用户从界面交来的"
-            "文件就在 `resources/materials/` 里；节点目录里的产物一律拒（要用走 "
-            "read_artifact）。\n"
-            "只给 orchestrator；不许伪造 frozen（导入的预注册解不开 experiment 的"
-            "冻结门禁）；只有真实存在的文件才能导入。"
+            "可选登记 sources/ 下的真实外部材料并记录原路径、完整字节hash/大小/媒体。"
+            "语义artifact_type不改变原媒体：PDF保留完整原件，仅保存有界真实提取文本预览；"
+            "无法提取明确说明，不把二进制转成TeX或乱码。已有源文件可直接read_file，登记不是读写许可。"
+            "只给orchestrator；不得把自产文件改标外部来源，不能继承冻结/审读身份。"
         ),
         parameters_schema={
             "type": "object",

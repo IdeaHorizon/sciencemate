@@ -110,7 +110,7 @@ def test_session_revision_diff_and_linear_publish_preserve_audit_ref(tmp_path: P
     published = repository.publish_linear(
         project_id="project-2",
         session_id="session-1",
-        expected_main_commit=project.head_commit,
+        expected_main_commit=repository.status("project-2").head_commit,
         paths=[written.repository_path, manifest_path],
         message="Publish result",
         change_set_id="change-1",
@@ -122,13 +122,8 @@ def test_session_revision_diff_and_linear_publish_preserve_audit_ref(tmp_path: P
     assert session.head_commit == published
     assert session.clean is True
     assert (Path(status.path) / written.repository_path).read_text() == "# Result\n\nEvidence.\n"
-    audit_ref = repository._git(
-        Path(status.path),
-        "show-ref",
-        "--verify",
-        f"refs/audit/sessions/session-1/{written.commit_sha}",
-    )
-    assert written.commit_sha in audit_ref
+    assert repository._git(Path(status.path), "merge-base", "--is-ancestor", written.commit_sha, published) == ""
+    assert repository.changed_paths("project-2", "session-1") == []
     assert (
         repository.publish_linear(
             project_id="project-2",
@@ -376,6 +371,33 @@ def test_live_diff_and_completed_node_checkpoint_include_small_scripts(tmp_path:
     assert "Node-Type: literature" in message
     assert "Run-ID: run-1" in message
     assert repository.session_status("project-workspace", "session-workspace").clean is True
+
+
+def test_orchestrator_checkpoints_its_exact_root_delivery(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    project = repository.initialize_project(project_id="root-delivery", name="Delivery", description=None,
+                                            research_domain=None, owner_id="owner")
+    session = repository.ensure_session_workspace(project_id="root-delivery", session_id="handoff",
+                                                  base_commit=project.head_commit, title="Handoff", created_by="owner")
+    root = Path(session.path)
+    target = "handoff [T2].md"
+    (root / target).write_text("result")
+    (root / "handoff T.md").write_text("unrelated")
+    args = dict(project_id="root-delivery", session_id="handoff", node_type="_orchestrator",
+                run_id="run-delivery", run_status="completed", workspace_prefix="notes",
+                expected_head_commit=session.head_commit)
+    for protected in ("project.yaml", "MEMORY.md", ".gitignore"):
+        with pytest.raises(ProjectRepositoryError):
+            repository.checkpoint_session_workspace(**args, paths=[protected])
+    other = "other.md"
+    (root / other).write_text("concurrent user edit")
+    checkpoint = repository.checkpoint_session_workspace(
+        **args, paths=[target, other],
+        root_file_hashes={target: hashlib.sha256(b"result").hexdigest(), other: hashlib.sha256(b"prior").hexdigest()},
+    )
+    assert checkpoint.commit_sha
+    assert repository._git(root, "show", "HEAD:" + target) == "result"
+    assert repository.changed_paths("root-delivery", "handoff") == [target]
 
 
 def test_incomplete_node_checkpoint_remains_on_session_branch(tmp_path: Path) -> None:
@@ -790,9 +812,10 @@ def _publish_fixture(tmp_path: Path):
         project_id="p-pub", name="Publish", description=None,
         research_domain=None, owner_id="owner",
     )
+    branch = repository.workspace_catalogue("p-pub").create(source_id="primary", title="Publishing alternative")
     session = repository.ensure_session_workspace(
         project_id="p-pub", session_id="s-pub",
-        base_commit=project.head_commit, title="work", created_by="owner",
+        base_commit=project.head_commit, title="work", created_by="owner", workspace_id=branch["id"],
     )
     root = Path(session.path)
     real = "experiments/result.json"
@@ -803,7 +826,7 @@ def _publish_fixture(tmp_path: Path):
         run_id="r1", run_status="completed", workspace_prefix="experiments",
         paths=["experiments"], expected_head_commit=session.head_commit,
     )
-    return repository, project, real
+    return repository, repository.status("p-pub"), real
 
 
 def test_publish_skips_paths_that_exist_nowhere(tmp_path: Path) -> None:
@@ -841,7 +864,7 @@ def test_a_failed_publish_leaves_canonical_clean(tmp_path: Path) -> None:
     original_git = repository._git
 
     def _explode(cwd, *args, **kwargs):
-        if args and args[0] == "commit":
+        if args and args[0] == "commit-tree":
             raise ProjectRepositoryError("simulated commit failure")
         return original_git(cwd, *args, **kwargs)
 
@@ -849,7 +872,7 @@ def test_a_failed_publish_leaves_canonical_clean(tmp_path: Path) -> None:
     with pytest.raises(ProjectRepositoryError):
         repository.publish_linear(
             project_id="p-pub", session_id="s-pub",
-            expected_main_commit=project.head_commit,
+            expected_main_commit=repository.status("p-pub").head_commit,
             paths=[real], message="publish", change_set_id="cs-2", actor_id="owner",
         )
     repository._git = original_git
@@ -860,7 +883,7 @@ def test_a_failed_publish_leaves_canonical_clean(tmp_path: Path) -> None:
     # 而且清干净之后，重试必须能成功（证明回滚没把仓弄坏）
     commit = repository.publish_linear(
         project_id="p-pub", session_id="s-pub",
-        expected_main_commit=project.head_commit,
+        expected_main_commit=repository.status("p-pub").head_commit,
         paths=[real], message="publish retry", change_set_id="cs-3", actor_id="owner",
     )
     assert commit

@@ -28,21 +28,15 @@ export const KIND_BADGE: Record<FeedItemKind, "accent" | "info" | "warning" | "m
   post: "success",
 };
 
-/**
- * 卡片上那行出处。
- *
- * 顺序是刻意的：**期刊/会议名在前**，采集源在后。读者关心的是"这东西发在
- * 哪儿"，不是"我们从哪个管子里捞到的"。用户分享的条目署分享人。
- */
-export function attribution(item: FeedItem, lang: Language): string {
+/** 出处行优先显示刊物或会议，缺失时使用采集源。作者另起一行。 */
+export function attributionLines(item: FeedItem, lang: Language) {
   const parts: string[] = [];
   if (item.kind === "post" && item.author_display_name) {
     parts.push(fc("attribution.shared_by", lang, { name: item.author_display_name }));
   }
   if (item.venue) parts.push(item.venue);
   else if (item.source_name) parts.push(item.source_name);
-  if (item.authors.length > 0) parts.push(authorLine(item.authors));
-  return parts.join(" · ");
+  return { source: parts.join(" · "), authors: authorLine(item.authors) };
 }
 
 /** 作者行：超过三个就折成 et al.，别让一行作者把卡片撑成三行。 */

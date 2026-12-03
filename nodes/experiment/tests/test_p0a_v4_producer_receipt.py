@@ -45,7 +45,7 @@ def _pending_state(tmp_path: Path) -> tuple[State, Path]:
     classified = asyncio.run(run_contract._classify_experiment_scope(
         state, scope="operation", operation_category="toolchain_build", reason="build only"))
     assert classified["status"] == "success", classified
-    run_root = Path(state.root) / "work" / "CTRL"
+    run_root = safe_bash.experiment_output_dir(state, "receipt-fixture", create=True) / "CTRL"
     run_root.mkdir(parents=True, exist_ok=True)
     state.hook_state["path_roles"] = {
         "experiment_root": str(run_root.parent), "run_root": str(run_root)}

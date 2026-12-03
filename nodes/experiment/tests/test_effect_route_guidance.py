@@ -275,7 +275,7 @@ def test_bare_extract_and_import_aliases_keep_the_existing_python_fallback(
     assert len(spawned) == 2
 
 
-def test_python_unpack_uses_requirements_environment_change_projection():
+def test_python_requirements_do_not_manufacture_a_legacy_route_requirement():
     unpack = safe_bash._python_route_action(
         code="import shutil\nshutil.unpack_archive('a.tgz', 'src')",
         execution_stage="diagnostic",
@@ -287,10 +287,8 @@ def test_python_unpack_uses_requirements_environment_change_projection():
         requirements=["numpy"],
     )
 
-    assert unpack["observed_effects"] == requirements["observed_effects"] == [
-        "environment_change",
-        "workspace_write",
-    ]
+    assert unpack["observed_effects"] == ["environment_change", "workspace_write"]
+    assert requirements["observed_effects"] == ["workspace_write"]
     assert "process_tree" not in unpack["observed_effects"]
     assert execution_route._policy_for_effects(
         set(unpack["observed_effects"]),

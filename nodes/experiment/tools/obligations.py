@@ -32,9 +32,8 @@ except ImportError:  # pragma: no cover - standalone node bootstrap
 
 _OBLIGATIONS_FILE = "obligations.json"
 _KINDS = {"file", "glob", "check", "artifact"}
-_CLOSURE_ARTIFACT_TYPES = ("raw_results", "clean_results", "experiment_log")
 _INPUT_KEYS = ("required_outputs", "deliverables", "obligations")
-_TASK_PROSE_KEYS = ("experiment_spec", "experiment_focus", "requested_work")
+_TASK_PROSE_KEYS = ("experiment_spec", "experiment_focus", "requested_work", "task")
 
 
 class ObligationError(ValueError):
@@ -46,11 +45,8 @@ def obligations_path(state: Any) -> Path:
 
 
 def _node_inputs(state: Any) -> dict[str, Any]:
-    try:
-        payload = state.hook_state.get("node_inputs") or {}
-    except Exception:
-        return {}
-    return payload if isinstance(payload, dict) else {}
+    from .task_input_view import resolve_task_inputs
+    return resolve_task_inputs(state)["inputs"]
 
 
 def _input_task_source(inputs: dict[str, Any]) -> dict[str, str] | None:
@@ -109,7 +105,8 @@ def derive_from_inputs(state: Any, harness_required_types: list[str] | None = No
     """冻结已有结构化要求，或完整任务原文；不猜自然语言的验收语义。
 
     返回 {"obligations": [...], "derived_from": [...], "clarification_required": bool}。
-    只有正文与结构化交付要求都缺席时才要求澄清；三件 artifact 永远自动含。
+    只有正文与结构化交付要求都缺席时才要求澄清；不为专业工具的内部
+    三件套制造额外的用户交付要求。显式提供的 harness 类型原样保留。
     """
     inputs = _node_inputs(state)
     source = _input_task_source(inputs)
@@ -127,11 +124,12 @@ def derive_from_inputs(state: Any, harness_required_types: list[str] | None = No
         if not any(row["kind"] != "artifact" and row["required"] for row in rows):
             rows.append({"id": "task_text", "kind": "task", "text": source["text"],
                          "source": source["source"], "required": True})
-    types = list(harness_required_types or _CLOSURE_ARTIFACT_TYPES)
+    types = list(harness_required_types or [])
     for artifact_type in types:
         rows.append({"id": artifact_type, "kind": "artifact", "artifact_type": artifact_type,
                      "required": True, "source": "harness.required_output_artifact_types"})
-    sources.append("harness.required_output_artifact_types")
+    if types:
+        sources.append("harness.required_output_artifact_types")
     deliverable_rows = [r for r in rows if r["kind"] != "artifact" and r["required"]]
     return {"obligations": rows, "derived_from": sources,
             "task_source": source, "clarification_required": not deliverable_rows}
@@ -148,7 +146,8 @@ def freeze(state: Any, *, supplied: list[Any] | None = None,
     if path.exists():
         frozen = json.loads(path.read_text(encoding="utf-8"))
         return {"status": "already_frozen", **frozen}
-    derived = derive_from_inputs(state, harness_required_types)
+    derived = (_original_task_without_snapshot(state)
+               or derive_from_inputs(state, harness_required_types))
     rows = derived["obligations"]
     sources = derived["derived_from"]
     if derived["clarification_required"]:
@@ -181,21 +180,51 @@ def freeze(state: Any, *, supplied: list[Any] | None = None,
 def frozen(state: Any) -> list[dict[str, Any]]:
     path = obligations_path(state)
     if not path.exists():
-        return []
+        original = _original_task_without_snapshot(state)
+        return original["obligations"] if original is not None else []
     return list(json.loads(path.read_text(encoding="utf-8")).get("obligations") or [])
 
 
 def task_source(state: Any) -> dict[str, str] | None:
-    """Read only the frozen task source; never substitute mutable resume inputs."""
+    """Use the snapshot or the same authenticated original assignment."""
     path = obligations_path(state)
     if not path.exists():
-        return None
+        original = _original_task_without_snapshot(state)
+        return original["task_source"] if original is not None else None
     source = json.loads(path.read_text(encoding="utf-8")).get("task_source")
     if not isinstance(source, dict):
         return None
     if not isinstance(source.get("source"), str) or not isinstance(source.get("text"), str):
         return None
     return {"source": source["source"], "text": source["text"]}
+
+
+def _original_task_without_snapshot(state: Any) -> dict[str, Any] | None:
+    """A failed optional snapshot never erases the actual task requirements.
+
+    Read the original requirements recorded in A. A Core contract authenticates
+    its formal bindings, not all caller prose/requirements. Mutable resume
+    inputs must therefore never replace this original copy.
+    """
+    from .run_bootstrap import load_run_authority
+    from .task_input_view import audit_selected_task_binding
+    authority = load_run_authority(state)
+    if authority is None:
+        return None  # Legacy/unbootstrapped callers keep their existing behavior.
+    original = authority.get("task_requirements")
+    if isinstance(original, dict):
+        if not isinstance(original.get("obligations"), list):
+            raise ObligationError("original task requirements could not be read")
+        return original
+    # Older records only retain a node-input digest without a Core contract.
+    # That exact witness can authenticate the original inputs; a contract-only
+    # identity cannot authenticate unrelated mutable caller fields.
+    if authority.get("task_contract") is not None:
+        raise ObligationError("original task requirements are unavailable")
+    binding = audit_selected_task_binding(state)
+    if not binding["passed"]:
+        raise ObligationError(str(binding.get("reason") or "original task is unavailable"))
+    return derive_from_inputs(state)
 
 
 def add_optional(state: Any, items: list[Any]) -> dict[str, Any]:

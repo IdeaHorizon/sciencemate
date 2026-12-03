@@ -1,61 +1,84 @@
 # Scientific Visualization node
 
-`postprocess` 是保留兼容名称的 Scientific Visualization 服务。它负责 Workflow
-中全部科学图片与可视化，不解析实验日志，也不生成 `clean_results`。
+`postprocess` is the compatible name of the scientific visualization service.
+It reads research material and produces real figure files with their sources,
+rendering code and observations. It does not decide publication eligibility.
 
-判决拆除 B 刀（2026-09-01，docs/verdict_demolition/FIGURE_SUBSYSTEM_REBUILD.md）
-之后的形状：**科学家出图 = 数据 → 画图代码 → 自己看/证人看 → 改 → 交审稿人**。
+## Rendering and feedback
 
-## 边界
+Choose authored Python (`render_figure` with `code` or `script_path`), a structured
+compiler plan (`declare_figure_contract` then `render_figure`), or SVG
+(`render_illustration`). Contracts, DOM markers and trial rendering are optional
+planning and comparison aids. They are not universal prerequisites for drawing.
 
-Experiment 负责日志解析、清洗、聚合、异常检测、统计推断和 `clean_results`。
-本节点只读取上游 artifact，自己写渲染代码，在沙箱执行，检查、按需视觉
-review，并输出唯一完成契约：`figure` 记录。禁止隐式清洗、聚合、平滑、插值、
-异常值删除或不确定性计算；允许的显示变换必须写在渲染代码里（referee 会重跑）。
+Typography, palette, panel count, exact legend wording, language, print-size
+estimates and author assertions produce findings. Their discrepancies remain
+attached to the saved figure and do not prevent saving, delivering or ending
+work. There is no four-panel cap, three-render eligibility budget, local
+error-string termination hook, or environment-error circuit breaker.
 
-## 执行模型
+The runtime owns work limits. The scientist chooses whether another revision is
+worthwhile. A failed, absent or unverified check is never reported as passed.
+Rendering never calls a visual model merely because a role is configured.
+Use `inspect_figure` when a visual question is useful; its observations cannot
+certify scientific correctness. Missing or unrequested inspection is recorded
+without being presented as reviewed or blocking the actual deliverable.
+Authored code keeps its own style, font and DPI settings; a contract compares
+observed results and does not inject rendering defaults into that code.
 
-1. agent 用 `execute_python` 在沙箱里迭代画图（自由文件，不落账）；
-2. 图型/排版拿不准时读 `nodes/postprocess/skills/` 下的图型家族 skill
-   （generic `list_skills` / `load_skill`）；
-3. 定稿调用 `render_figure`：沙箱执行最终代码、逐字节冻结脚本、机械录入
-   出处绑定（源数据 artifact hash ↔ 渲染代码 hash ↔ 输出文件 hash）、恒跑
-   图像级机械审计（文字出界/碰撞/分辨率/豆腐块/文件有效性）、平台配置
-   `visual_review` 角色时跑一次 VLM 证人 —— 全部进记录的 findings；
-4. `inspect_figure` 可按需再请 VLM 看一眼（角色缺席时该工具不出现）。
+Actual scripts, PNGs and SVGs may be delivered without a figure record or freeze.
+A valid recorded overwrite can leave an older record stale while a current
+record certifies the new bytes. Keep both identities and the old hash; never
+repair history or require another rendering merely to clear that observation.
 
-没有 status/quality_mode/verdict：证据可持久化，判决不可以。改不改归 agent，
-终审归 referee 与用户。
+## One operation, one preparation
 
-## 防伪（不可压缩核 #2）
+Core's existing invocation and approval record own pause, decision, execution
+claim and resume. The renderer persists an immutable owner preparation beneath
+the same run, keyed by the Core invocation. Preparation includes:
 
-`figure` 记录只能在可视化属主节点铸出（produced_by_node_type 由框架盖章）；
-`metadata.figure_hash` 由消费端（`shared/lib/publication_figures.py`）对出处
-绑定核心逐字节重算；输出文件必须由铸记录那次沙箱执行真实写出。writing 端
-staging 再逐文件核对交付字节指纹。
+- effective execution code, including the audit prefix;
+- output paths, rendering parameters, contract and compiled geometry;
+- declared Python requirements and source artifact content identities.
 
-## Reviewer（VLM 证人）
+A permission pause is returned unchanged at the top level. It is not a render
+failure or a consumed execution attempt. Core resumes the original call; the
+model does not reproduce its parameters. Resume reads the same prepared bytes
+instead of recompiling layout or rereading the author script. A reopened State
+uses the same owner preparation. Repeated approval answers replay Core's receipt
+and do not start a second render.
 
-见 `vlm_witness.py` 与 `reviewer/rubrics/`。谁来当审图模型是平台配置
-（模型角色 `visual_review`），协议/重试/复现规则归节点 owner。VLM 只报告
-可见现象；rubric 映射与严重度由确定性代码标注，观察进 findings —— 它不是
-盖章岗。
+This preparation freezes **declared** dependencies. It does not trace or snapshot
+arbitrary files read dynamically by unrestricted Python, pin all transitive
+package versions, or promise reproducibility of remote resources. Such inputs
+must be declared and retained by the research execution owner. An interrupted
+execution without a confirmed receipt remains unknown under Core's recovery
+rules; the renderer does not introduce an automatic execution retry.
 
-review 细则见 [review_spec.md](review_spec.md)。
+## Actual outputs and identity
 
-## SVG 轨（illustration 家族，AutoFigure 移植）
+A real execution receipt, fresh output files and content hashes establish what
+was produced. `executed=False` cannot be promoted to a rendered Python figure.
+Pre-existing untouched outputs and corrupt image bytes cannot stand in for a
+new readable render. Blank or poorly designed but readable figures are saved
+with their findings. Source, code and file hashes remain checked independently
+of editorial preferences. New figure hashes also bind the execution receipt;
+legacy figure hashes remain compatible.
 
-纯文字描述的示意图请求（无上游数据、无机器可读 spec；输入形态轴判定，见
-`contracts.route_track`）不走 matplotlib：`declare_figure_contract` 声明
-illustration 合同（nodes/edges/groups/assertions，无 bands —— 布局归作者），
-agent 按 `skills/svg-illustration/` 手写带 DOM 标记的 SVG（`svg_vocab.py`
-六属性词表），先 `render_illustration(trial=true)` 试渲染看审计摘要（不占
-预算），再 `trial=false` 铸造：机械审计（`svg_audit.py`）+ 断言对 SVG DOM
-求值 + cairosvg 栅格化（沙箱 requirements 装，版心×300DPI）+ 同一套证人/
-绑定/预算机制。交付只挂 PNG，SVG 作冻结渲染源进 `figure_src/`。
+SVG source is a real vector deliverable. If rasterization is unavailable, the
+source is retained and registered with explicit rasterization and execution
+facts. It is not described as a verified raster or a completed visual review.
 
-可选美化：`enhance_figure`（`enhancer.py`，移植自 AutoFigure，MIT 署名见
-`skills/svg-illustration/references/ATTRIBUTION.md`）——只接 SVG 轨已铸
-figure，未配置图像模型时诚实返回 not_configured；产物是独立 asset
-（generative_content + evidence_bearing=false），位图文字未经机械复核，
-原 figure 永远是机械核过的交付品。
+Data preparation, fitting, aggregation and inference belong to the research
+analysis owner. Display transforms and annotations must remain traceable to
+scientific inputs. Figure metadata cannot silently substitute different source
+values or synthesize scientific evidence.
+
+## Optional external image generation
+
+`enhance_figure` is an optional non-evidence image upgrade. Its external-cost
+limits remain two calls per request, up to three variants per call and a bounded
+call timeout. An exhausted budget returns `budget_exhausted`, the budget facts,
+`available_figure_id` and `available_files`. The original figure remains
+available. Missing configuration does not consume an external generation call.
+The limit is a resource control and never a quality failure of the original.

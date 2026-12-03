@@ -11,7 +11,7 @@ def test_failed_root_probe_does_not_prove_prelaunch_absence(tmp_path, monkeypatc
     root.mkdir()
     old = root / "old.dat"
     old.write_text("existing")
-    original = Path.stat
+    original = Path.lstat
 
     def denied(path, *args, **kwargs):
         if path == root:
@@ -19,7 +19,7 @@ def test_failed_root_probe_does_not_prove_prelaunch_absence(tmp_path, monkeypatc
         return original(path, *args, **kwargs)
 
     with monkeypatch.context() as scoped:
-        scoped.setattr(Path, "stat", denied)
+        scoped.setattr(Path, "lstat", denied)
         before = capture.snapshot([], [root])
     after = capture.snapshot([], [root])
     observation = capture.diff(before, after)

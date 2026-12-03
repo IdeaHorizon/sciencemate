@@ -1,0 +1,78 @@
+"use client";
+
+import { useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRouter } from "next/navigation";
+import { pushError } from "@/stores/notification";
+import { useT } from "@/shared/i18n";
+import {
+  activateResearchWorkspace, createProjectSession, createResearchWorkspace,
+  listResearchWorkspaces, resolveResearchMigration,
+} from "../api/session-repository";
+
+export function ResearchWorkspaces({ projectId, canWrite }: { projectId: string; canWrite: boolean }) {
+  const t = useT();
+  const router = useRouter();
+  const client = useQueryClient();
+  const key = ["research-workspaces", projectId];
+  const query = useQuery({ queryKey: key, queryFn: () => listResearchWorkspaces(projectId) });
+  const [busy, setBusy] = useState(false);
+  const [sourceId, setSourceId] = useState<string | null>(null);
+  const data = query.data;
+  const source = sourceId ?? data?.activeWorkspaceId ?? "primary";
+  async function perform(action: () => Promise<unknown>) {
+    setBusy(true);
+    try {
+      await action();
+      await client.invalidateQueries({ queryKey: key });
+    } catch (error) {
+      pushError(error instanceof Error ? error.message : t({ zh: "无法更新研究工作区", en: "Could not update research workspace" }));
+    } finally { setBusy(false); }
+  }
+  async function continueResearch(workspaceId: string) {
+    const session = await createProjectSession(projectId, t({ zh: "继续研究", en: "Continue research" }), workspaceId);
+    router.push(`/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(session.id)}`);
+  }
+  if (query.error) return <p role="alert">{t({ zh: "研究工作区暂不可用", en: "Research workspace unavailable" })}: {query.error.message}</p>;
+  if (!data) return <p>{t({ zh: "正在读取研究状态…", en: "Loading current research…" })}</p>;
+  return (
+    <section className="session-index-group" aria-label={t({ zh: "研究工作区", en: "Research workspace" })}>
+      <p>{t({ zh: "新会话会接着当前工作区的研究继续，包括草稿和已有实验。对话记录保留在各自会话中。", en: "New sessions continue the current workspace, including drafts and existing experiments. Conversation history stays with each session." })}</p>
+      <label>{t({ zh: "研究工作区", en: "Research workspace" })}{" "}
+        <select value={source} disabled={busy} onChange={(event) => setSourceId(event.target.value)}>
+          {(data.workspaces.length ? data.workspaces : [{ id: "primary", title: t({ zh: "当前研究", en: "Current research" }) }]).map((workspace) => (
+            <option key={workspace.id} value={workspace.id}>{workspace.title}{workspace.id === data.activeWorkspaceId ? t({ zh: " · 默认", en: " · default" }) : ""}</option>
+          ))}
+        </select>
+      </label>{" "}
+      {canWrite && <>
+        <button disabled={busy} onClick={() => void perform(() => continueResearch(source))}>{t({ zh: "新开会话继续", en: "Continue in a new session" })}</button>{" "}
+        <button disabled={busy} onClick={() => void perform(async () => {
+          const workspace = await createResearchWorkspace(projectId, source);
+          setSourceId(workspace.id);
+          await continueResearch(workspace.id);
+        })}>{t({ zh: "创建独立研究分支", en: "Create independent research branch" })}</button>{" "}
+        {source !== data.activeWorkspaceId && <button disabled={busy} onClick={() => void perform(() => activateResearchWorkspace(projectId, source))}>{t({ zh: "设为新会话的默认工作区", en: "Use as default for new sessions" })}</button>}
+      </>}
+      {(data.migration.conflicts?.length ?? 0) > 0 && <details open>
+        <summary>{t({ zh: "保留的研究版本需要核对", en: "Preserved research needs review" })} ({data.migration.conflicts!.length})</summary>
+        <p>{t({ zh: "原工作区和证据均已保留。请核对差异，再选择要继续的版本。", en: "Original workspaces and evidence are preserved. Inspect the differences before choosing a version." })}</p>
+        {data.migration.conflicts!.map((conflict) => <div key={conflict.path}>
+          <p><code>{conflict.path}</code> · {conflict.reason}</p>
+          {conflict.candidates.map((candidate) => {
+            const bundle = conflict.path.startsWith("record:") || conflict.path.includes("/artifacts/") || conflict.path.startsWith(".research/knowledge/");
+            return <button key={candidate.workspace_id} disabled={busy || !canWrite}
+              onClick={() => void perform(async () => {
+                if (bundle) {
+                  const workspace = await createResearchWorkspace(projectId, candidate.workspace_id);
+                  await continueResearch(workspace.id);
+                } else await resolveResearchMigration(projectId, conflict.path, candidate.workspace_id);
+              })}>
+              {bundle ? t({ zh: "从此证据版本继续", en: "Continue from this evidence" }) : t({ zh: "采用此版本", en: "Adopt this version" })} · {candidate.workspace_id}
+            </button>;
+          })}
+        </div>)}
+      </details>}
+    </section>
+  );
+}

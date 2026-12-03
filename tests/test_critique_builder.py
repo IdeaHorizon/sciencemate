@@ -216,21 +216,20 @@ def test_finalize_records_incomplete_draft_honestly():
     assert any("verdict" in a for a in record["metadata"]["advisories"])
 
 
-def test_redirect_requires_target_node():
-    """#153 的教训在源头挡：缺 target 的 redirect 下游会被降级，不如这里就拦。"""
+def test_redirect_requires_an_existing_repair_target_including_services():
+    """A concrete repair target is needed; it need not owe a post-node ceremony."""
     st = _state()
     r = _call(st, action="set_recommended_action",
               recommended_action="redirect_upstream")
     assert r["status"] == "error"
-    assert "target_node" in r["error"]
-    # data 曾经是合法目标，后来改成了服务节点（post_run_flow: none）—— 退回它，
-    # 那条审查义务永远关不掉（见 test_a_redirect_target_must_be_able_to_close_the_flow）。
+    assert r["error"]
     bad = _call(st, action="set_recommended_action",
-                recommended_action="redirect_upstream", target_node="data")
+                recommended_action="redirect_upstream", target_node="not_an_implemented_node")
     assert bad["status"] == "error"
-    ok = _call(st, action="set_recommended_action",
-               recommended_action="redirect_upstream", target_node="hypothesis")
-    assert ok["status"] == "success"
+    for target in ("data", "postprocess", "hypothesis"):
+        ok = _call(st, action="set_recommended_action",
+                   recommended_action="redirect_upstream", target_node=target)
+        assert ok["status"] == "success", ok
 
 
 def test_invalid_enums_rejected_at_dispatch_by_schema():
@@ -362,4 +361,5 @@ def test_status_reports_missing_pieces():
     st = _state()
     _call(st, action="set_verdict", verdict="approve")
     d = _call(st, action="status")["draft"]
-    assert any("recommended_action" in m for m in d["missing_before_finalize"])
+    assert any("recommended_action" in m for m in d["unrecorded_optional_fields"])
+    assert "missing_before_finalize" not in d

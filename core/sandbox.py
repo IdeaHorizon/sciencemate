@@ -437,15 +437,14 @@ def parse_manifest(payload: Mapping[str, Any]) -> SandboxManifest:
 # ── 可写根 ────────────────────────────────────────────────────────────────────
 
 
-def _manifest_rw_mounts(state: Any) -> list[Path]:
-    """平台冻进 manifest 的显式 rw 项目资源（dataset / storage）。Docker 年代靠挂载给容器，
-    原生后端靠把它们加进可写根。"""
+def manifest_mount_paths(state: Any, mode: str) -> list[Path]:
+    """Existing resources explicitly mounted with this access mode on the run."""
     raw = getattr(state, "sandbox_manifest", None)
     if not isinstance(raw, Mapping):
         return []
     out: list[Path] = []
     for item in raw.get("mounts") or []:
-        if isinstance(item, Mapping) and item.get("mode") == "rw":
+        if isinstance(item, Mapping) and item.get("mode") == mode:
             path = _canonical_existing(str(item.get("path") or ""))
             if path is not None:
                 out.append(path)
@@ -474,7 +473,7 @@ def write_roots_for(state: Any) -> list[Path]:
     if not roots:
         raise SandboxContractError("run has no writable sandbox root")
     worktree_root = _canonical_existing(worktree) if worktree is not None else None
-    for path in _manifest_rw_mounts(state):
+    for path in manifest_mount_paths(state, "rw"):
         # 整个 worktree 被平台冻成 rw 是常态，但节点只能写自己的目录 —— worktree 内
         # 的 rw 挂载不放宽；worktree 外的显式资源（数据集落盘目录）才加进来。
         if worktree_root is not None and _contains(worktree_root, path):
@@ -488,9 +487,90 @@ def readonly_overrides_for(state: Any) -> list[Path]:
     return [worktree] if worktree is not None else []
 
 
+def _work_roots(state: Any) -> tuple[list[Path], list[Path]]:
+    """Workspace, scratch and declared resource grants for this run."""
+    from core.project_workspace import working_directory, run_scratch_directory
+
+    control = Path(state.root).resolve()
+    worktree = getattr(state, "project_worktree", None)
+    readonly = [*readonly_overrides_for(state), control]
+    workdir = working_directory(state, create=False)
+    workspace = Path(getattr(state, "workspace_root", None) or workdir)
+    workspace_resolved = workspace.resolve(strict=False)
+    if workspace_resolved == control or control.is_relative_to(workspace_resolved):
+        workspace = workdir
+    relative = str(getattr(state, "workspace_relative_path", "") or "")
+    file_scoped = worktree is not None and relative and Path(relative).suffix
+    if file_scoped:
+        workspace = Path(worktree) / relative
+    scratch = run_scratch_directory(state)
+    writable = []
+    declared_roots = (workspace, scratch) if file_scoped else (workspace, workdir, scratch)
+    for declared in dict.fromkeys(declared_roots):
+        raw = Path(declared).absolute()
+        if raw.is_symlink():
+            raise SandboxContractError("model work directory was redirected by a symlink")
+        resolved = raw.resolve(strict=False)
+        # Freeze the meaning of a declared work path, rather than following a
+        # model-created symlink when the next command asks for a fresh wall.
+        for base in (Path(state.root).absolute(),
+                     *([Path(worktree).absolute()] if worktree is not None else [])):
+            if raw.is_relative_to(base):
+                if resolved != base.resolve() / raw.relative_to(base):
+                    raise SandboxContractError("model work directory was redirected by a symlink")
+                break
+        if resolved == control or control.is_relative_to(resolved):
+            raise SandboxContractError("model work directory cannot contain run control state")
+        if resolved.is_relative_to(control) and not any(resolved.is_relative_to(root) for root in
+                (control / "outputs", control / "work", control / "scratch")):
+            raise SandboxContractError("run control subdirectories are not model work areas")
+        if declared == scratch:
+            resolved.mkdir(parents=True, exist_ok=True)
+        writable.append(resolved)
+    for resource in manifest_mount_paths(state, "rw"):
+        # An old broad run mount or a control child is not a model capability.
+        if resource == control or resource.is_relative_to(control):
+            continue
+        if worktree is not None and resource.is_relative_to(Path(worktree).resolve()):
+            continue
+        writable.append(resource)
+    readonly.extend(manifest_mount_paths(state, "ro"))
+    return (_minimal_roots(writable, carve_outs=readonly),
+            _minimal_roots(readonly, carve_outs=writable))
+
+
 def model_tool_roots(state: Any) -> tuple[list[Path], list[Path]]:
-    """The model-tool boundary is mandatory, including unattended runs."""
-    return write_roots_for(state), readonly_overrides_for(state)
+    """File editors and process tools see published manuscript versions read-only."""
+    from core.project_workspace import manuscript_publication_paths
+    writable, readonly = _work_roots(state)
+    managed = manuscript_publication_paths(state)
+    writable = [path for path in writable if not any(path.is_relative_to(root) for root in managed)]
+    readonly.extend(path for path in managed if path.exists() and not path.is_symlink())
+    return writable, _minimal_roots(readonly, carve_outs=writable)
+
+
+def manuscript_publisher_can_write(state: Any, path: Path) -> bool:
+    """Only the native publisher writes exports, within its original workspace grants."""
+    from core.project_workspace import manuscript_publication_paths
+    if getattr(state, "node_type", None) not in {"writing", "research"}:
+        return False
+    archive, receipt = manuscript_publication_paths(state)
+    if not (path.is_relative_to(archive) or path == receipt):
+        return False
+    writable, readonly = _work_roots(state)
+    layers = [(root, "rw") for root in writable] + [(root, "ro") for root in readonly]
+    return _effective_mode(layers, path) == "rw"
+
+
+def model_path_is_writable(state: Any, path: Path | str) -> bool:
+    """Query the same layered scope used by model processes and file tools."""
+    from core.project_workspace import manuscript_publication_paths
+    target = Path(path).resolve(strict=False)
+    if any(target.is_relative_to(root) for root in manuscript_publication_paths(state)):
+        return False
+    writable, readonly = model_tool_roots(state)
+    layers = [(root, "rw") for root in writable] + [(root, "ro") for root in readonly]
+    return _effective_mode(layers, target) == "rw"
 
 
 def shell_is_read_only(state: Any) -> bool:
@@ -515,20 +595,16 @@ class ModelToolWall:
 def model_tool_wall(state: Any) -> ModelToolWall:
     """模型自己的两个执行工具用哪堵墙 —— 两个工具一个答案。
 
-    普通节点：自己的作用域 + run-local 可写，worktree 其余只读（:func:`model_tool_roots`）。
+    普通节点：自己的工作域和 scratch 可写，run 控制根与 worktree 其余只读（:func:`model_tool_roots`）。
 
     **调度器（``shell_probe_only``）的写边界为空**（#1187，wangd 10-21 裁决）：项目、它的
     作用域 ``notes/``、run 目录、harness 的持久缓存一律写不进；唯一可写的是后端给每条命令
     的私有 scratch（``TMPDIR``），命令结束整块删（``CommandSpec.ephemeral``）。网络本来
     就关着，后台进程随命令结束整组收掉 —— 于是它在 shell 里既落不了盘、也起不了作业。
-    「这一步是科学执行」的机械判据就是「有副作用」，而有副作用的命令在这堵墙后面做不成。
-
-    此前这里只有一句 prompt（#997）加一个按命令文本记账的见证
-    （``probe_only_shell_violation``）：写根照旧是本节点作用域 + run 目录，调度器用
-    heredoc / ``python -c`` 替 experiment 写代码、跑计算、落结果，都能真的落地。
+    Python、CLI 与子进程读取/重算不受方法限制；真实持久写入由这条 OS 边界拒绝。
     """
     if shell_is_read_only(state):
-        return ModelToolWall([], readonly_overrides_for(state), ephemeral=True)
+        return ModelToolWall([], [*readonly_overrides_for(state), Path(state.root).resolve()], ephemeral=True)
     writable, readonly = model_tool_roots(state)
     return ModelToolWall(writable, readonly)
 
@@ -552,8 +628,17 @@ def _local_manifest(
     )
     base_writable = write_roots_for(state)
     base_readonly = readonly_overrides_for(state)
-    raw_writable = [*base_writable, *writable_roots]
-    raw_readonly = [*base_readonly, *readonly_roots]
+    # The frozen attempt records runtime authority; the command's roots below
+    # only narrow its actual OS wall.  In particular, a model command sees the
+    # run root as RO even though the host runtime owns that same root as RW.
+    # Record one mode per exact path, with the trusted base taking precedence,
+    # without discarding more-specific RO/RW carve-outs.
+    modes = {path: "rw" for path in writable_roots}
+    modes.update({path: "ro" for path in readonly_roots})
+    modes.update({path: "rw" for path in base_writable})
+    modes.update({path: "ro" for path in base_readonly})
+    raw_writable = [path for path, mode in modes.items() if mode == "rw"]
+    raw_readonly = [path for path, mode in modes.items() if mode == "ro"]
     writable = _minimal_roots(raw_writable, carve_outs=raw_readonly)
     readonly = _minimal_roots(raw_readonly, carve_outs=raw_writable)
     # 此前这里还有一句"把被某个 writable 根包含的 readonly 根剔除"。那句话把
@@ -568,13 +653,15 @@ def _local_manifest(
     mounts.sort(key=lambda item: (len(Path(item[0]).parts), item[0]))
     from core import isolation
 
-    return SandboxManifest(
+    manifest = SandboxManifest(
         attempt_id=f"local:{identity}",
         run_id=str(getattr(state, "run_id", "") or identity),
         mounts=tuple(mounts),
         ceiling=SandboxCeiling.from_environment(),
         backend=isolation.attempt_capability()["backend"],
     )
+    manifest.validate()
+    return manifest
 
 
 def _effective_mode(manifest_roots: Sequence[tuple[Path, str]], path: Path) -> str | None:
@@ -727,9 +814,9 @@ def _native_launch(
         # stderr 只有启动器的 usage 一行（#943，真机复现）。
         return launch
     # 老调用方拿 argv 自己 subprocess.run，不会应用 launch.cwd —— 把 cd 编进 argv。
-    from shared.lib.shell import posix_shell
+    from shared.lib.shell import posix_shell_argv
 
-    launch.argv = [posix_shell(), "-c", 'cd -- "$0" && exec "$@"', str(workdir), *launch.argv]
+    launch.argv = posix_shell_argv('cd -- "$0" && exec "$@"', str(workdir), *launch.argv)
     return launch
 
 
@@ -1250,6 +1337,7 @@ __all__ = [
     "manifest_for",
     "ModelToolWall",
     "model_tool_roots",
+    "model_path_is_writable",
     "model_tool_wall",
     "parse_manifest",
     "prepare_attempt_command",

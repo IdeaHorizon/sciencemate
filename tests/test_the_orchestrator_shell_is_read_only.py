@@ -1,12 +1,7 @@
-"""调度器的 shell 是只读探查：写边界为空，有副作用的命令做不成，返回值指路派节点（#1187）。
+"""调度器的 shell 保持真实只读边界，代码和 shell 方法不另设许可。
 
-wangd 10-21 裁决：做成机制而不是 prompt —— ``_orchestrator`` 的 ``run_bash`` /
-``execute_python`` 沙箱收成**只读探测**（写边界为空、不给作业提交），任何有副作用的命令
-被拒并提示派 Experiment / Data；「这一步是科学执行」的机械判据就是「有副作用」。
-
-此前：写根照旧是调度器自己的作用域 ``notes/`` + run 目录，``probe_only_shell_violation``
-只按命令文本记一笔账，命令照跑、写照落 —— 调度器用 heredoc / ``python -c`` 替
-experiment 写代码、跑计算、落结果，全都真的落了地。
+``_orchestrator`` 的 ``run_bash`` / ``execute_python`` 不能写持久目录或联网；
+读取、重算及私有临时文件正常执行。命令的实际退出码、OS 拒绝和子进程清理照实返回。
 
 判据落在**效果**上：对这台机器上真能起来的原生后端真起一次进程、真写一次，断言宿主上
 那个文件到底变没变；不落在 argv 或 seatbelt 规则长什么样上。没有能守住写边界的后端
@@ -116,12 +111,12 @@ def _python(state: State, code: str, **kw) -> dict:
     return asyncio.run(execute_tool("execute_python", state, code=code, timeout=60, **kw))
 
 
-def _assert_pointed_at_the_nodes(res: dict) -> None:
+def _assert_read_only_refusal(res: dict) -> None:
     assert res["status"] == "error", res
     assert res["error_code"] == errs.REJECTED, res
     assert res.get("read_only_shell") is True and res.get("write_boundary") == "none", res
-    assert res.get("recommended_nodes") == ["experiment", "data"], res
-    assert "experiment" in res["error"] and "data" in res["error"], res["error"]
+    assert "recommended_nodes" not in res, res
+    assert "持久文件范围为只读" in res["error"], res["error"]
 
 
 # ══ 1. 墙怎么定（不起进程）══════════════════════════════════════════════════════
@@ -141,9 +136,10 @@ def test_the_tool_wall_follows_the_flag(tmp_path: Path, project: Path) -> None:
     assert (wall.writable_roots, wall.readonly_roots) == (writable, readonly)
 
 
-def test_only_the_orchestrator_harness_turns_it_on() -> None:
-    assert load_harness("_orchestrator").shell_probe_only is True
-    for node in ("experiment", "data", "literature", "postprocess", "writing", "_reviewer"):
+def test_orchestrator_and_reviewer_harnesses_enable_the_read_only_shell() -> None:
+    for node in ("_orchestrator", "_reviewer"):
+        assert load_harness(node).shell_probe_only is True, node
+    for node in ("experiment", "data", "literature", "postprocess", "writing"):
         assert load_harness(node).shell_probe_only is False, node
 
 
@@ -198,7 +194,7 @@ def test_each_backend_s_refusal_is_recognised(err: str) -> None:
     from shared.lib.dangerous_commands import read_only_shell_refusal
 
     got = read_only_shell_refusal("", err, 1)
-    assert got and got["recommended_nodes"] == ["experiment", "data"], err
+    assert got and got["write_boundary"] == "none", err
 
 
 def test_data_that_merely_mentions_a_refusal_is_not_a_refusal() -> None:
@@ -237,7 +233,7 @@ def test_a_write_into_a_directory_the_wall_hid_is_a_refusal(tmp_path: Path, form
     got = read_only_shell_refusal("", form.format(p=target), rc)
     assert got, form
     assert got["hidden_path"] == str(target) and "hidden by the wall" in got["os_refusal"]
-    assert got["recommended_nodes"] == ["experiment", "data"]
+    assert got["write_boundary"] == "none"
 
 
 @pytest.mark.parametrize("form,rc", _CREATE_FORMS)
@@ -277,7 +273,7 @@ def test_probing_for_a_path_is_not_a_write(tmp_path: Path) -> None:
         assert read_only_shell_refusal("", err, rc) is None, err
 
 
-@pytest.mark.parametrize("where,expected", [("run", errs.REJECTED), ("project", errs.COMMAND_FAILED)])
+@pytest.mark.parametrize("where,expected", [("run", errs.COMMAND_FAILED), ("project", errs.COMMAND_FAILED)])
 def test_run_bash_tells_hidden_from_missing(tmp_path: Path, project: Path, monkeypatch,
                                             where: str, expected: str) -> None:
     """接线：run_bash 把墙给它看的根（项目）交给识别器。bwrap 藏起来的 run 目录 → 撞墙；
@@ -294,18 +290,23 @@ def test_run_bash_tells_hidden_from_missing(tmp_path: Path, project: Path, monke
     monkeypatch.setattr("shared.tools.builtin.spawn_and_wait", _bwrap_said)
     res = _bash(state, f"echo x > '{target}'")
     assert res["error_code"] == expected, res
-    assert ("read_only_shell" in res) is (where == "run"), res
+    assert "read_only_shell" not in res  # The run is now visibly mounted read-only, not hidden.
 
 
-def test_requirements_are_refused_before_anything_is_installed(tmp_path: Path,
-                                                               project: Path) -> None:
-    """装依赖 = 开网下载 + 往 run 目录写包。装包器是框架拼的命令、带着自己的可写根，
-    不在只读墙后面 —— 所以必须在它起之前说不（不需要后端，这条哪儿都跑）。"""
+def test_missing_dependencies_are_not_installed_by_a_read_only_probe(tmp_path: Path,
+                                                                  project: Path, monkeypatch) -> None:
+    """Declaring a package does not itself request an install if it exists."""
     state = _orchestrator(tmp_path, project)
+    async def _missing(*args, **kwargs):
+        return {"status": "success", "missing": ["numpy"], "observed_distributions": []}
+    async def _must_not_install(*args, **kwargs):
+        pytest.fail("The read-only runtime cannot install packages")
+    monkeypatch.setattr("shared.tools.library.python_exec._probe_python_environment", _missing)
+    monkeypatch.setattr("shared.tools.library.python_exec._install_requirements", _must_not_install)
     res = _python(state, "import numpy; print(numpy.__version__)", requirements=["numpy"])
-    _assert_pointed_at_the_nodes(res)
+    assert res["status"] == "error" and res["reason"] == "dependency_install_not_authorized"
+    assert res["environment"]["status"] == "unavailable" and res["code_executed"] is False
     assert not (Path(state.root) / ".harness" / "python-packages").exists()
-    assert _events(state, "read_only_shell_refused")
 
 
 # ══ 2. 真起进程：调度器读得到、写不进 ═══════════════════════════════════════════
@@ -344,7 +345,7 @@ def test_it_cannot_create_or_change_a_file_in_the_project_or_its_scope(
     }
     for why, (cmd, must_not_exist) in attempts.items():
         res = _bash(state, cmd)
-        _assert_pointed_at_the_nodes(res)
+        _assert_read_only_refusal(res)
         if must_not_exist is not None:
             assert not must_not_exist.exists(), f"{why}：写落地了"
     assert (notes / "findings.md").read_text(encoding="utf-8") == "ORIGINAL\n"
@@ -361,7 +362,7 @@ def test_a_write_that_fails_inside_a_succeeding_command_is_still_named(
     res = _bash(state, f"echo x > '{target}'; echo done")
     assert res["status"] == "success" and "done" in res["stdout_tail"], res
     assert not target.exists()
-    assert res.get("read_only_shell") is True and "experiment" in res["read_only_shell_note"]
+    assert res.get("read_only_shell") is True and "持久文件范围为只读" in res["read_only_shell_note"]
     assert "error" not in res, res
 
 
@@ -370,7 +371,7 @@ def test_execute_python_hits_the_same_wall(tmp_path: Path, project: Path) -> Non
     state = _orchestrator(tmp_path, project)
     target = project / "notes" / "fit.json"
     res = _python(state, f"open({str(target)!r}, 'w').write('{{}}')")
-    _assert_pointed_at_the_nodes(res)
+    _assert_read_only_refusal(res)
     assert not target.exists()
 
     res = _python(state, "print(sum(range(10)))")
@@ -384,7 +385,7 @@ def test_a_smuggled_writable_root_does_not_widen_the_wall(tmp_path: Path, projec
     target = project / "notes" / "smuggled.txt"
     res = _python(state, f"open({str(target)!r}, 'w').write('x')",
                   _sandbox_writable_roots=[str(project / "notes")])
-    _assert_pointed_at_the_nodes(res)
+    _assert_read_only_refusal(res)
     assert not target.exists()
 
 
@@ -402,7 +403,7 @@ def test_the_persistent_cache_is_not_a_drawer(tmp_path: Path, project: Path,
 
     state = _orchestrator(tmp_path, project)
     res = _bash(state, f"echo result > '{drawer}'")
-    _assert_pointed_at_the_nodes(res)
+    _assert_read_only_refusal(res)
     assert not drawer.exists()
 
     # 程序照样有缓存可写（不刷 "cache unwritable"）—— 只是它在这条命令自己的 scratch 里。
@@ -438,7 +439,7 @@ def test_a_background_job_does_not_outlive_the_probe(tmp_path: Path, project: Pa
         time.sleep(0.1)
     assert "收掉" in res.get("job_registry_reminder", ""), res
     assert "declare_job" not in res["job_registry_reminder"], "指它去登记一个它没有的工具"
-    assert res.get("recommended_nodes") == ["experiment", "data"], res
+    assert "recommended_nodes" not in res, res
 
 
 # ══ 3. 别的节点不受影响 ═══════════════════════════════════════════════════════
@@ -465,3 +466,159 @@ def test_another_node_still_writes_its_own_scope(tmp_path: Path, project: Path) 
     res = _python(plot, f"open({str(fig)!r}, 'w').write('ok')")
     assert res["status"] == "success", res
     assert fig.read_text(encoding="utf-8") == "ok"
+
+
+def _reader_pdf(text: str) -> bytes:
+    content = f"BT /F1 12 Tf 40 100 Td ({text}) Tj ET\n".encode()
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"endstream"]
+    data = b"%PDF-1.4\n"
+    offsets = [0]
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(data))
+        data += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(data)
+    data += b"xref\n0 6\n0000000000 65535 f \n"
+    data += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets[1:])
+    return data + f"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+
+
+@live
+@pytest.mark.parametrize("method", ["python-c", "heredoc"])
+def test_inline_python_can_read_a_real_pdf_through_a_local_reader_without_a_violation(tmp_path, project, method):
+    import shlex
+    import shutil
+    reader = shutil.which("pdftotext")
+    if reader is None:
+        pytest.skip("pdftotext is required for the actual PDF-reader fixture")
+    pdf = project / "paper" / "read-only-input.pdf"
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    pdf.write_bytes(_reader_pdf("Read-only PDF 42"))
+    before = pdf.read_bytes()
+    state = _orchestrator(tmp_path, project)
+    code = f"import subprocess; print(subprocess.check_output({[reader, str(pdf), '-']!r}, text=True))"
+    cmd = (shlex.quote(sys.executable) + " -c " + shlex.quote(code) if method == "python-c"
+           else shlex.quote(sys.executable) + " - <<'PDF_READER'\n" + code + "\nPDF_READER\n")
+    result = _bash(state, cmd)
+    assert result["status"] == "success" and result["returncode"] == 0, result
+    assert "Read-only PDF 42" in result["stdout_tail"]
+    assert "probe_only_shell_violation" not in result
+    assert _events(state, "probe_only_shell_violation") == []
+    assert not list(state.root.glob("approvals/*.json"))
+    assert pdf.read_bytes() == before
+
+
+@live
+@pytest.mark.parametrize("method", ["python-c", "python-stdin", "shell-c"])
+def test_read_only_process_methods_are_not_permission_categories(tmp_path, project, method):
+    import shlex
+    source = project / "notes" / "read-input.txt"
+    source.write_text("method-independent read\n")
+    state = _orchestrator(tmp_path, project)
+    code = f"from pathlib import Path; print(Path({str(source)!r}).read_text())"
+    if method == "python-c":
+        cmd = shlex.quote(sys.executable) + " -c " + shlex.quote(code)
+    elif method == "python-stdin":
+        cmd = shlex.quote(sys.executable) + " - <<'READ_INPUT'\n" + code + "\nREAD_INPUT\n"
+    else:
+        cmd = "sh -c " + shlex.quote("cat " + shlex.quote(str(source)))
+    result = _bash(state, cmd)
+    assert result["status"] == "success" and "method-independent read" in result["stdout_tail"], json.dumps(result, ensure_ascii=False)
+    assert "probe_only_shell_violation" not in result
+    assert _events(state, "probe_only_shell_violation") == []
+
+
+@live
+@pytest.mark.parametrize("destination", ["project", "notes", "run", "outside"])
+def test_inline_python_still_cannot_write_any_persistent_readonly_destination(tmp_path, project, destination):
+    import shlex
+    state = _orchestrator(tmp_path, project)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    parent = {"project": project, "notes": project / "notes", "run": state.root, "outside": outside}[destination]
+    target = parent / "must-not-write.txt"
+    code = f"from pathlib import Path; Path({str(target)!r}).write_text('must not persist')"
+    result = _bash(state, shlex.quote(sys.executable) + " -c " + shlex.quote(code))
+    _assert_read_only_refusal(result)
+    assert not target.exists()
+    assert "probe_only_shell_violation" not in result
+    assert _events(state, "probe_only_shell_violation") == []
+
+
+@live
+def test_large_heredoc_runs_and_private_temporary_files_are_cleaned(tmp_path, project):
+    state = _orchestrator(tmp_path, project)
+    cmd = "wc -c <<'LARGE_INPUT'\n" + ("x" * 70000) + "\nLARGE_INPUT\nprintf '%s\\n' \"$TMPDIR\""
+    result = _bash(state, cmd)
+    assert result["status"] == "success" and result["returncode"] == 0, result
+    count, private_tmp = result["stdout_tail"].strip().splitlines()
+    assert int(count) == 70001
+    assert not Path(private_tmp).exists(), "heredoc private scratch survived command cleanup"
+    from shared.lib.shell import posix_shell
+    assert result["shell_executable"] == posix_shell()
+    assert result["shell_language"] == "posix-sh"
+    assert "probe_only_shell_violation" not in result
+    assert _events(state, "probe_only_shell_violation") == []
+
+
+@live
+def test_posix_pipelines_preserve_the_actual_exit_code(tmp_path, project):
+    state = _orchestrator(tmp_path, project)
+    result = _bash(state, "printf '%s\\n' 'pipeline input' | tr 'a-z' 'A-Z'; exit 7")
+    assert result["status"] == "error" and result["returncode"] == 7, result
+    assert result["stdout_tail"].strip() == "PIPELINE INPUT"
+    assert "read_only_shell" not in result
+
+
+@live
+@pytest.mark.parametrize("command,expected_rc,expected_output", [
+    ("set -euo pipefail; echo supported", 0, "supported"),
+    ("set -euo pipefail; false | cat; echo must-not-continue", 1, ""),
+])
+def test_existing_strict_shell_and_pipefail_behavior_is_preserved(tmp_path, project, command, expected_rc, expected_output):
+    import shlex
+    from shared.lib.shell import bash_shell
+
+    state = _orchestrator(tmp_path, project)
+    result = _bash(state, shlex.join([bash_shell(), "-c", command]))
+    assert result["returncode"] == expected_rc, result
+    assert result["stdout_tail"].strip() == expected_output, result
+    assert "Illegal option" not in result["stderr_tail"]
+    assert "read_only_shell" not in result
+
+
+@live
+@pytest.mark.skipif(sys.platform != "darwin", reason="system zsh temporary-file contract on macOS")
+def test_sh_compatible_shell_uses_its_private_temporary_prefix(tmp_path, project):
+    state = _orchestrator(tmp_path, project)
+    result = _bash(state, 'printf "%s\\n%s\\n" "$TMPDIR" "$TMPPREFIX"')
+    assert result["status"] == "success", result
+    tmpdir, prefix = map(Path, result["stdout_tail"].strip().splitlines())
+    assert prefix.parent == tmpdir
+    assert not tmpdir.exists()
+    assert result["shell_invocation"] == ["/bin/zsh", "--emulate", "sh", "-f", "-c"]
+
+
+@live
+def test_explicit_bash_keeps_its_own_language(tmp_path, project):
+    import shlex
+    from shared.lib.shell import bash_shell
+    state = _orchestrator(tmp_path, project)
+    result = _bash(state, shlex.quote(bash_shell()) + " -c " + shlex.quote("a=(one two); printf '%s:%s\\n' \"${a[1]}\" \"$BASH_VERSION\""))
+    assert result["status"] == "success", result
+    assert result["stdout_tail"].startswith("two:"), result
+
+
+@live
+def test_a_missing_posix_shell_is_a_launch_failure_not_a_permission_fallback(tmp_path, project, monkeypatch):
+    from shared.lib import shell
+    missing = str(tmp_path / "absent-system-shell")
+    monkeypatch.setattr(shell, "posix_shell", lambda: missing)
+    state = _orchestrator(tmp_path, project)
+    target = project / "notes" / "must-not-be-written.txt"
+    result = _bash(state, f"printf bad > '{target}'")
+    assert result["status"] == "error" and "启动 shell 失败" in result["error"], result
+    assert missing in result["error"] and result["shell_executable"] == missing
+    assert not target.exists()

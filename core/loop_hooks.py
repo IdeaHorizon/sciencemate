@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -76,9 +76,19 @@ class LoopHook:
     # A current view rebuilt on each on_turn_start evaluation. None means an
     # event/delta: it belongs to history and must not replace earlier events.
     context_slot: str | None = None
+    # Optional synchronous, pure request-only replacement of this hook's own
+    # named slot. Runs after final eviction/budgeting; failures retain the full
+    # slot. Never changes canonical messages, tools, callers or checkpoints.
+    project_final_request: Callable[[HookContext, LLMMessage], LLMMessage | None] | None = None
     # Explicitly selected by harness.completion_provider. Unlike observation
     # hooks, an unavailable or failing admission provider must fail closed.
     on_completion_admission: Callable[[Any, Any], Any] | None = None
+    # One read of the original owner. True means re-evaluate, False means still pending,
+    # and None means this decision has no externally observable change.
+    observe_completion_change: Callable[[Any, Any], Awaitable[bool | None]] | None = None
+    # Position continuously refreshed reference material before the most recent
+    # complete tool exchange. Caller messages and ordinary event notices keep their order.
+    background_snapshot: bool = False
 
 
 _HOOKS: dict[str, LoopHook] = {}
@@ -177,6 +187,73 @@ async def run_on_llm_response(hooks: list[LoopHook], ctx: HookContext,
             await _maybe_await(h.on_llm_response(ctx, response))
         except Exception as e:
             log.warning("Hook %r on_llm_response 失败：%s", h.name, e)
+
+
+def project_final_request(hooks: list[LoopHook], ctx: HookContext) -> list[LLMMessage]:
+    """Shrink only owned named slots in a disposable provider request view.
+
+    This has no admission semantics. A missing, malformed, failed or non-shrinking
+    projection leaves the full canonical request available without another turn.
+    """
+    from copy import deepcopy
+    from .summarizer import estimate_tokens
+
+    projected = ctx.messages
+    for hook in hooks:
+        slot_name = getattr(hook, "context_slot", None)
+        callback = getattr(hook, "project_final_request", None)
+        if not slot_name or not callable(callback):
+            continue
+        indices = [i for i, message in enumerate(projected)
+                   if is_framework_notice(message) and message.context_slot == slot_name]
+        if len(indices) != 1:
+            continue
+        index = indices[0]
+        original = projected[index]
+        try:
+            # A callback cannot accidentally edit the original message objects
+            # or nested tool arguments while examining the final request.
+            isolated = replace(ctx, messages=deepcopy(projected), tool_call_records=[])
+            result = callback(isolated, isolated.messages[index])
+            if asyncio.iscoroutine(result):
+                result.close()
+                continue  # This boundary does not run asynchronous work.
+            if (not isinstance(result, LLMMessage) or not isinstance(result.content, str)
+                    or not result.content or result.context_slot != slot_name
+                    or result.role != original.role or result.tool_calls or result.tool_call_id):
+                continue
+            replacement = replace(original, content=result.content)
+            if (replacement.content == original.content
+                    or estimate_tokens([replacement]) >= estimate_tokens([original])):
+                continue
+            candidate = list(projected)
+            candidate[index] = replacement
+            projected = candidate
+        except Exception:
+            log.warning("Hook %r final request projection unavailable; kept full slot", getattr(hook, "name", "unknown"),
+                        exc_info=True)
+    return projected
+
+
+def place_background_snapshots(hooks: list[LoopHook], projected: list[LLMMessage]) -> list[LLMMessage]:
+    """Keep reference material behind the active reading in priority, without editing any message."""
+    background = {hook.context_slot for hook in hooks if getattr(hook, "background_snapshot", False) and hook.context_slot}
+    if background:
+        end = len(projected)
+        while end and is_framework_notice(projected[end - 1]):
+            end -= 1
+        tail = projected[end:]
+        ahead = [message for message in tail if message.context_slot in background]
+        if ahead:
+            start = end
+            while start and projected[start - 1].role == "tool":
+                start -= 1
+            if start and start < end and projected[start - 1].role == "assistant":
+                calls = [call.get("id") for call in projected[start - 1].tool_calls or []]
+                if calls == [message.tool_call_id for message in projected[start:end]]:
+                    return [*projected[:start - 1], *ahead, *projected[start - 1:end],
+                            *(message for message in tail if message.context_slot not in background)]
+    return projected
 
 
 async def run_on_turn_end(hooks: list[LoopHook], ctx: HookContext) -> list[LLMMessage]:

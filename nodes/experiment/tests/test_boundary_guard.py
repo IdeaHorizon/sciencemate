@@ -19,30 +19,30 @@ def _events(state: State) -> list[dict]:
 
 def _assert_hard_boundary_deny(state: State, result: dict) -> None:
     assert result["status"] == "error"
-    assert "越界写入拦截" in result["error"]
+    assert "pause_event" not in result
     events = _events(state)
-    assert any(event.get("event") == "boundary_write_blocked"
-               and event.get("tool") == "safe_run_bash" for event in events)
     assert not any(event.get("event", "").endswith("_bypassed") for event in events)
 
 
 def test_framework_state_write_is_boundary_denied_before_scope_guard(tmp_path):
-    state = State.new("experiment", tmp_path)
+    from nodes.experiment.tests.test_python_bounded_execution import _state
+    state, work = _state(tmp_path)
     target = state.root / "artifacts" / "must-not-exist.json"
 
-    result = asyncio.run(sb._safe_run_bash(state, "echo x > artifacts/must-not-exist.json"))
+    result = asyncio.run(sb._safe_run_bash(state, f"echo x > {target}", cwd=str(work)))
 
     _assert_hard_boundary_deny(state, result)
     assert not target.exists()
 
 
 def test_boundary_deny_is_not_bypassed(tmp_path, monkeypatch):
-    state = State.new("experiment", tmp_path)
+    from nodes.experiment.tests.test_python_bounded_execution import _state
+    state, work = _state(tmp_path)
     target = state.root / "artifacts" / "must-not-exist.json"
     monkeypatch.setattr(danger, "BYPASS_ENABLED", True)
     try:
         result = asyncio.run(
-            sb._safe_run_bash(state, "echo x > artifacts/must-not-exist.json"))
+            sb._safe_run_bash(state, f"echo x > {target}", cwd=str(work)))
     finally:
         monkeypatch.setattr(danger, "BYPASS_ENABLED", False)
 
@@ -75,19 +75,19 @@ def test_nohup_is_no_longer_refused_for_being_nohup(tmp_path):
                    for event in events)
 
 
-def test_missing_bash_analyzer_is_an_honest_framework_blocker(tmp_path, monkeypatch):
-    """The node must not tell an experiment to repair the host runtime."""
-    state = State.new("experiment", tmp_path)
-    monkeypatch.setattr(sb._te, "bash_analyzer_unavailable_reason",
-                        lambda: "ModuleNotFoundError: tree_sitter_bash")
-
-    result = asyncio.run(sb._safe_run_bash(state, "echo probe"))
-
-    assert result["status"] == "error"
-    assert result["blocker"]["kind"] == "bash_semantic_analyzer_unavailable"
-    assert result["blocker"]["suggested_owner"] == "framework"
-    assert result["blocker"]["node_action"] == "report_blocker_do_not_modify_global_environment"
-    assert "不得安装或修改全局 Python 环境" in result["error"]
+def test_missing_bash_analyzer_is_an_observation_not_a_framework_blocker(tmp_path, monkeypatch):
+    from nodes.experiment.tests.test_python_bounded_execution import _state
+    from core import sandbox
+    state, work = _state(tmp_path)
+    monkeypatch.setattr(sb._te, "bash_analyzer_unavailable_reason", lambda: "ModuleNotFoundError: tree_sitter_bash")
+    try:
+        result = asyncio.run(sb._safe_run_bash(state, "echo probe", cwd=str(work)))
+        assert result["status"] == "success", result
+        assert "probe" in result["stdout_tail"]
+        assert any(event.get("event") == "bash_static_observations" for event in _events(state))
+    finally:
+        if state.sandbox_manifest:
+            sandbox.evict_state_attempt(state)
 
 def test_undeclared_absolute_write_is_not_bypassed(tmp_path, monkeypatch):
     """Bypass skips confirmation, never changes the run's declared route."""

@@ -15,6 +15,7 @@
 只桩「子 run 内部怎么跑」（`_execute_with_infra_retry`），其余走真代码。
 """
 from __future__ import annotations
+from core import cancellation as _test_cancellation
 
 import asyncio
 import json
@@ -124,7 +125,7 @@ async def test_a_background_end_names_its_own_dispatch(tmp_path, child_exec):
         st, "literature", node_inputs={"research_question": "bg"}, user_note="后台查着。",
         background=True)
     assert out.get("status") == "started_background", out
-    await asyncio.gather(*list(rn._BACKGROUND_TASKS))
+    await asyncio.gather(*list(_test_cancellation.execution_for(st).pending_tasks))
 
     (start,) = _parent_events(st, "subagent_call_start")
     (end,) = _parent_events(st, "subagent_call_end")

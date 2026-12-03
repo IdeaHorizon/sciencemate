@@ -45,12 +45,15 @@ def _freeze(ws: Path, *, node: str, artifact_id: str, metadata: dict | None = No
     head = store.head(artifact_id)
     current = head.version if head is not None else 0
     for _ in range(max(version - current, 0 if head is not None else 1)):
+        previous = store.head(artifact_id)
         store.save(
             artifact_id=artifact_id, artifact_type=artifact_type, name=artifact_id,
             content="x", metadata=metadata or {}, directory=ws / _DIRS[node],
             created_at=frozen_at, provenance=produced(node, "fixture"),
             produced_by_node_type=node, produced_by_run_id="fixture",
             by_node=node, by_run="fixture",
+            amendment=({"from_version": previous.version, "reason": "Updated fixture source"}
+                       if previous and previous.frozen and previous.frozen_version == previous.version else None),
         )
     store.freeze(artifact_id, metadata_patch={}, by_node=node, by_run="fixture",
                  frozen_at=frozen_at)
@@ -234,87 +237,40 @@ def test_an_inline_image_counts_too(tmp_path) -> None:
     assert cm.unpresented(items, "![尾部 log-log](paper/fig1.png)") == []
 
 
-# ── 触发时机：判据宽一点就会把「只放一次」的收尾闸烧在半路 ──────────────────
-
-def test_the_gate_only_fires_on_an_explicit_completion_claim(tmp_path, monkeypatch) -> None:
-    """研究中段的普通回复不能触发 —— 那会烧掉唯一一次机会且不报错。
-
-    `on_before_finish` 对 continuous orchestrator 来说每次回话都会跑，而框架侧
-    `_finish_gate_used` 只放一次。这条钉的就是这个组合。
-    """
-    from core import loop_hooks_builtin as builtin
-
+# Final facts are projected by the runtime without another author turn.
+def test_actual_files_are_appended_idempotently_without_review_claim(tmp_path):
     ws = _workspace(tmp_path)
-    _freeze(ws, node="writing", artifact_id="m")
-    ctx = _ctx(ws, "literature 跑完了，我接着派 observation。\n\nCONTINUOUS_STATUS: continue")
-    assert builtin._closing_manifest_before_finish(ctx) is None
-
-
-def test_it_fires_when_completion_is_claimed_and_nothing_was_presented(tmp_path) -> None:
-    from core import loop_hooks_builtin as builtin
-
-    ws = _workspace(tmp_path)
-    pdf = ws / "paper" / "latex_build" / "main.pdf"
-    pdf.parent.mkdir(parents=True)
+    pdf = ws / "paper" / "main.pdf"
     pdf.write_bytes(b"%PDF")
-    _freeze(ws, node="writing", artifact_id="manuscript__uk", metadata={"pdf_path": str(pdf)})
-    ctx = _ctx(ws, "课题全部交付。\n\nCONTINUOUS_STATUS: complete")
-    out = builtin._closing_manifest_before_finish(ctx)
-    assert out and "paper/latex_build/main.pdf" in out[0].content
-    assert "manuscript__uk" in out[0].content
+    _freeze(ws, node="writing", artifact_id="manuscript__paper", metadata={"pdf_path": str(pdf)})
+    state = _ctx(ws, "").state
+    original = "研究结论及限制。\nCONTINUOUS_STATUS: complete"
+    out = cm.append_to_reply(state, original)
+    assert original in out and "[main.pdf](paper/main.pdf)" in out
+    assert "不表示科学审读通过" in out
+    assert cm.append_to_reply(state, out) == out
 
 
-def test_it_stays_quiet_when_everything_is_already_presented(tmp_path) -> None:
-    """已经摆好了还拦一次 = 白烧一轮，还把收尾闸用掉。"""
-    from core import loop_hooks_builtin as builtin
-
-    ws = _workspace(tmp_path)
-    _freeze(ws, node="writing", artifact_id="m")
-    ctx = _ctx(ws, "做完了：[稿件](paper/m.tex)\n\nCONTINUOUS_STATUS: complete")
-    assert builtin._closing_manifest_before_finish(ctx) is None
-
-
-def test_no_frozen_deliverables_is_someone_elses_problem(tmp_path) -> None:
-    """宣称完成却一件都没冻，是 v28 那个病（closure + 冻结义务管），不在这里判。
-
-    同一件事两个地方判，迟早分叉。
-    """
-    from core import loop_hooks_builtin as builtin
-
-    ws = _workspace(tmp_path)
-    ctx = _ctx(ws, "全部完成。\n\nCONTINUOUS_STATUS: complete")
-    assert builtin._closing_manifest_before_finish(ctx) is None
+def test_an_observation_failure_never_swallows_the_original_reply(tmp_path, monkeypatch):
+    state = _ctx(_workspace(tmp_path), "").state
+    def fail(_):
+        raise OSError("ledger unavailable")
+    monkeypatch.setattr(cm, "frozen_deliverables", fail)
+    reply = "已完成草稿。\nCONTINUOUS_STATUS: complete"
+    assert cm.append_to_reply(state, reply) == reply
 
 
-def test_the_delivery_is_not_a_gate(tmp_path) -> None:
-    """送达 ≠ 卡死。QC 层被删就是因为「一个自动判定能一票否决交付」走不通。"""
-    from core import loop_hooks_builtin as builtin
-
-    ws = _workspace(tmp_path)
-    _freeze(ws, node="writing", artifact_id="m")
-    ctx = _ctx(ws, "完成。\n\nCONTINUOUS_STATUS: complete")
-    out = builtin._closing_manifest_before_finish(ctx)
-    body = out[0].content
-    assert "不是门禁" in body, "清单必须自己说清楚它不拦人 —— 否则模型会当成硬门"
-    for banned in ("必须摆出全部", "否则不许收尾", "raise"):
-        assert banned not in body
-
-
-def test_the_hook_is_enabled_on_the_orchestrator() -> None:
-    """写了 hook 没挂上 = 防线缺席，而缺席和"跑了但没效果"长得一模一样。"""
-    import yaml
-
-    spec = yaml.safe_load(Path("nodes/_orchestrator/harness.yaml").read_text(encoding="utf-8"))
-    assert "closing_manifest" in (spec.get("loop_hooks") or [])
-
-    # yaml 里写对了名字还不够：`list_hooks` 对认不出的名字是**警告 + 跳过**，
-    # 一个错字就等于这道防线整个不在场，而且全绿。所以过一遍真注册表。
-    from core import loop_hooks_builtin  # noqa: F401  （注册副作用）
+def test_delivery_and_read_only_observers_cannot_veto_finishing():
+    import core.loop_hooks_builtin
+    import nodes._reviewer.hooks
     from core.loop_hooks import get_loop_hook
-
-    hook = get_loop_hook("closing_manifest")
-    assert hook is not None, "hook 没注册进全局表 —— yaml 里那一行是死的"
-    assert hook.on_before_finish is not None
+    for name in ("closing_manifest", "presentation_gate", "read_only_promise", "offer_to_the_organisation"):
+        assert get_loop_hook(name).on_before_finish is None
+    # The reviewer can be asked to save its actual opinion. That authority
+    # never extends to a manuscript author's decision to finish.
+    from types import SimpleNamespace
+    reviewer = get_loop_hook("reviewer_critique_lands")
+    assert reviewer.on_before_finish(SimpleNamespace(state=SimpleNamespace(node_type="writing"))) is None
 
 
 def _ctx(ws: Path, assistant_text: str):
@@ -341,3 +297,175 @@ def _ctx(ws: Path, assistant_text: str):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_registered_draft_links_keep_the_stage_without_freeze_or_another_author_turn(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+    from core.artifact_delivery import SUBMISSION_FIELD, submission_receipt
+    ws = _workspace(tmp_path)
+    pdf = ws / "paper/draft.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nactual draft")
+    metadata = {"deliverable": True, "quality_status": "draft", "pdf_path": str(pdf),
+                "pdf_sha256": "sha256:" + hashlib.sha256(pdf.read_bytes()).hexdigest()}
+    author = SimpleNamespace(node_type="writing", run_id="original-author")
+    metadata[SUBMISSION_FIELD] = submission_receipt(author, "Actual draft source", metadata)
+    workspace_store(ws).save(artifact_id="manuscript__draft", artifact_type="manuscript", name="draft",
+        content="Actual draft source", metadata=metadata, directory=ws / _DIRS["writing"],
+        created_at="2026-11-29T00:00:00+00:00", provenance=produced("writing", author.run_id),
+        produced_by_node_type="writing", produced_by_run_id=author.run_id,
+        by_node="writing", by_run=author.run_id)
+    state = _ctx(ws, "").state
+    reply = "已有研究草稿，科学缺口尚未解决。\nCONTINUOUS_STATUS: complete"
+
+    output = cm.append_to_reply(state, reply)
+
+    assert reply in output
+    assert "[draft.pdf](paper/draft.pdf)（draft）" in output
+    assert cm.append_to_reply(state, output) == output
+    assert not workspace_store(ws).head("manuscript__draft").frozen
+
+
+def test_a_real_unregistered_draft_link_needs_no_submission_to_preserve_the_reply(tmp_path):
+    ws = _workspace(tmp_path)
+    (ws / "paper/draft.tex").write_text("An existing source draft")
+    state = _ctx(ws, "").state
+    reply = "已有[源码草稿](paper/draft.tex)，本轮仍有未完成项。\nCONTINUOUS_STATUS: complete"
+
+    assert cm.append_to_reply(state, reply) == reply
+
+
+def _observed_file_state(tmp_path):
+    import hashlib
+    from core.state import State
+    from tests.test_project_workspace import _worktree
+    ws = _worktree(tmp_path)
+    state = State.new("_orchestrator", tmp_path / "runs", project_worktree=ws)
+    path = ws / "paper/first.pdf"
+    path.write_bytes(b"%PDF-1.4\nfirst known draft")
+    item = {"path": str(path), "sha256": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+            "kind": "pdf", "basis": "current_render", "current": True}
+    return state, path, item
+
+
+def test_presented_output_does_not_repeat_on_an_unrelated_reply_and_a_new_child_still_appears(tmp_path):
+    import hashlib
+    state, first, item = _observed_file_state(tmp_path)
+    state.append_transcript("subagent_call_end", child_run_id="first-child", observed_files=[item])
+    first_reply = cm.append_to_reply(state, "本轮稿件已保存。")
+    assert "[first.pdf](paper/first.pdf)" in first_reply
+
+    unrelated = "这个问题需要区分测量范围与推断。"
+    assert cm.append_to_reply(state, unrelated) == unrelated
+    second = first.with_name("second.pdf")
+    second.write_bytes(b"%PDF-1.4\nnew child output")
+    new = {**item, "path": str(second), "sha256": "sha256:" + hashlib.sha256(second.read_bytes()).hexdigest()}
+    state.append_transcript("subagent_call_end", child_run_id="second-child", observed_files=[new])
+    second_reply = cm.append_to_reply(state, "新的子任务已返回。")
+    assert "[second.pdf](paper/second.pdf)" in second_reply
+    assert "first.pdf" not in second_reply
+
+
+def test_a_model_presented_link_records_the_same_display_boundary_without_repeating_it(tmp_path):
+    import json
+    state, path, item = _observed_file_state(tmp_path)
+    state.append_transcript("subagent_call_end", child_run_id="original-child", observed_files=[item])
+    reply = "已有[本轮稿件](paper/first.pdf)，其科学结论仍须核查。"
+
+    assert cm.append_to_reply(state, reply) == reply
+    events = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
+    [presented] = [row for row in events if row.get("event") == "observed_output_links_presented"]
+    assert presented["paths"] == ["paper/first.pdf"]
+    assert presented["files"][0]["sha256"] == item["sha256"]
+    assert cm.append_to_reply(state, "这是另一个说明。") == "这是另一个说明。"
+
+
+def test_an_output_first_observed_after_pause_is_still_presented_once(tmp_path):
+    state, path, item = _observed_file_state(tmp_path)
+    state.append_transcript("subagent_call_paused", child_run_id="original-child")
+    waiting = "原任务仍在等待答复。"
+    assert cm.append_to_reply(state, waiting) == waiting
+    state.append_transcript("subagent_call_end", child_run_id="original-child", observed_files=[item])
+
+    result = cm.append_to_reply(state, "原子任务已恢复并返回文件。")
+    assert "[first.pdf](paper/first.pdf)" in result
+    assert cm.append_to_reply(state, "后续补充。") == "后续补充。"
+
+
+def test_a_changed_observed_file_is_visible_with_its_version_uncertainty(tmp_path):
+    state, path, item = _observed_file_state(tmp_path)
+    state.append_transcript("subagent_call_end", child_run_id="original-child", observed_files=[item])
+    assert "[first.pdf](paper/first.pdf)" in cm.append_to_reply(state, "先前文件已保存。")
+    path.write_bytes(b"%PDF-1.4\nchanged outside the original render")
+    # A later observation knows the old binding; actual bytes are different.
+    state.append_transcript("subagent_call_end", child_run_id="later-child", observed_files=[item])
+
+    result = cm.append_to_reply(state, "后续文件已发生变化。")
+    assert "[first.pdf](paper/first.pdf)（文件字节已变化；尚未核实同版）" in result
+    assert cm.append_to_reply(state, "不再重复旧文件。") == "不再重复旧文件。"
+
+
+def test_an_unverified_file_already_linked_in_prose_keeps_the_version_finding(tmp_path):
+    state, path, item = _observed_file_state(tmp_path)
+    state.append_transcript("subagent_call_end", child_run_id="original-child",
+                            observed_files=[{**item, "basis": "observed_file", "current": False}])
+    reply = "[已有稿件](paper/first.pdf)"
+
+    result = cm.append_to_reply(state, reply)
+    assert reply in result and "尚未核实同版" in result
+    assert result.count("](paper/first.pdf)") == 1
+    assert cm.append_to_reply(state, "另一个问题。") == "另一个问题。"
+
+
+def test_a_new_child_can_present_the_same_named_output_but_duplicate_collection_cannot(tmp_path):
+    state, path, item = _observed_file_state(tmp_path)
+    state.append_transcript("subagent_call_end", child_run_id="original-child", observed_files=[item])
+    assert "[first.pdf](paper/first.pdf)" in cm.append_to_reply(state, "原子任务结果。")
+    state.append_transcript("subagent_call_end", child_run_id="original-child", observed_files=[item])
+    assert cm.append_to_reply(state, "仅重复收集原结果。") == "仅重复收集原结果。"
+    state.append_transcript("subagent_call_end", child_run_id="new-child", observed_files=[item])
+    assert "[first.pdf](paper/first.pdf)" in cm.append_to_reply(state, "新子任务也返回了该文件。")
+
+
+def test_final_pair_supersedes_only_other_observations_of_the_same_manuscript(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+    from core.artifact_delivery import SUBMISSION_FIELD, submission_receipt
+
+    state, unrelated, independent_file = _observed_file_state(tmp_path)
+    ws = state.project_worktree
+    author = SimpleNamespace(node_type="writing", run_id="writer")
+    store = workspace_store(ws)
+    versions = []
+    for version in ("first", "second"):
+        folder = f"paper/deliveries/{version}"
+        (ws / folder).mkdir(parents=True)
+        meta = {"deliverable": True, "delivery_snapshot": {
+            "schema_version": 1, "root": folder, "source_files": [], "working_outputs": {}}}
+        for field, name in (("pdf", "paper.pdf"), ("source_bundle", "sources.zip")):
+            path = f"{folder}/{name}"
+            content = f"{version} {field}".encode()
+            (ws / path).write_bytes(content)
+            meta[field + "_path"] = path
+            meta[field + "_sha256"] = "sha256:" + hashlib.sha256(content).hexdigest()
+        meta[SUBMISSION_FIELD] = submission_receipt(author, version, meta)
+        store.save(artifact_id="manuscript__paper", artifact_type="manuscript", name="paper",
+                   content=version, metadata=meta, directory=ws / "paper", created_at=version,
+                   produced_by_node_type="writing", produced_by_run_id="writer",
+                   provenance=produced("writing", "writer"), by_node="writing", by_run="writer")
+        versions.append(meta)
+
+    older, newer = versions
+    # An author can explicitly select an earlier version even when a newer one exists.
+    reply = f"[PDF]({older['pdf_path']}) [Source]({older['source_bundle_path']})\nCONTINUOUS_STATUS: complete"
+    other_version = {"kind": "pdf", "path": newer["pdf_path"], "sha256": newer["pdf_sha256"],
+                     "current": True, "basis": "submitted_snapshot"}
+    state.append_transcript("subagent_call_end", child_run_id="writer",
+                            observed_files=[other_version, independent_file])
+    result = cm.append_to_reply(state, reply)
+    assert older["pdf_path"] in result and older["source_bundle_path"] in result
+    assert newer["pdf_path"] not in result and unrelated.name in result
+    assert cm.append_to_reply(state, "Follow-up") == "Follow-up"
+    (ws / older["source_bundle_path"]).write_bytes(b"different source")
+    selected, covered = cm._linked_manuscript_versions(ws, cm._markdown_targets(reply))
+    assert not selected and not covered

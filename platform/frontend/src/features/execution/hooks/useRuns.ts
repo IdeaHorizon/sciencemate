@@ -26,6 +26,7 @@ const DETAIL_REFRESH_EVENT_KINDS = new Set([
   "run.paused",
   "run.suspended",
   "run.resumed",
+  "run.interrupt_requested",
   "run.retrying",
   "run.recovering",
 ]);

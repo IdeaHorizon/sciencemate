@@ -67,6 +67,7 @@ def test_new_recorded_producer_after_check_requires_fresh_verification(tmp_path,
             checks = [glob, check] if method == "glob-before-check" else [check, glob]
         result = runner.run(finish._finish(
             state, outcome="success", summary="The result was checked.",
+            deliverables=[{'path': str(target)}],
             verification=[{"requirement": task, "checks": checks}],
         ))
         assert len(checks_observed) == 1

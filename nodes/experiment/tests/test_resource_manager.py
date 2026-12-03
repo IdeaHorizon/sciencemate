@@ -355,7 +355,7 @@ def test_local_non_highrisk_submission_skips_confirmation_protocol(
     assert submitted == ["physical-submit"]
     transcript = state.transcript_path.read_text(encoding="utf-8")
     assert "job_submission_confirmation_not_required" in transcript
-    assert "local_managed_no_highrisk" in transcript
+    assert "local_managed_authorized_execution" in transcript
     assert "job_submission_blocked_pending_confirm" not in transcript
 
 
@@ -541,24 +541,12 @@ def test_submit_census_terminal_write_failure_preserves_physical_submission(
 
 
 @pytest.mark.parametrize(
-    ("action", "scheduler", "highrisk", "expected"),
-    [
-        ("submit", "local", None, None),
-        ("submit", "local", "提权 (sudo)", "本地受管作业提交（含高危命令：提权 (sudo)）"),
-        ("submit", "slurm", None, "真实外部作业提交"),
-        ("submit", "slurm", "提权 (sudo)", "真实外部作业提交（含高危命令：提权 (sudo)）"),
-        ("cancel", "local", None, "取消本地受管作业"),
-        ("cancel", "slurm", None, "取消真实外部作业"),
-    ],
+    ("action", "scheduler", "expected"),
+    [("submit", "local", None), ("submit", "slurm", "真实外部作业提交"),
+     ("cancel", "local", "取消本地受管作业"), ("cancel", "slurm", "取消真实外部作业")],
 )
-def test_managed_job_confirmation_category_matrix(
-    action, scheduler, highrisk, expected,
-):
-    assert rm._managed_job_confirmation_category(
-        action=action,
-        scheduler=scheduler,
-        highrisk_category=highrisk,
-    ) == expected
+def test_managed_job_confirmation_category_matrix(action, scheduler, expected):
+    assert rm._managed_job_confirmation_category(action=action, scheduler=scheduler) == expected
 
 
 # ── #893 节点侧：本地 GPU 在确认卡之前说清 ────────────────────────────────────
@@ -762,27 +750,16 @@ def test_local_gpu_recommendation_says_local_cannot_run_gpu(tmp_path, monkeypatc
     assert "do not provide GPU execution" in warnings, result
 
 
-def test_bypass_high_risk_submission_runs_without_environment_gate(tmp_path, monkeypatch, trusted_sandbox):
-    from nodes.experiment.tools import resource_manager as rm
-    from shared.lib import dangerous_commands as danger
-
+def test_local_code_text_does_not_need_a_bypass_to_submit(tmp_path, monkeypatch, trusted_sandbox):
     state = _planned_state(tmp_path)
     monkeypatch.setattr(rm, "_submit_sync", lambda *_args, **_kwargs: {
         "status": "success", "scheduler": "local", "dry_run": False,
-        "job_name": "experiment_job", "job_id": "12345",
-        "submission_nonce": "bypass-receipt",
-    })
-    danger.set_bypass_mode(True)
-    try:
-        result = asyncio.run(rm._submit_job(
-            state=state, command="sudo echo submit", scheduler="local", dry_run=False, execution_params={"case": "test"},
-        ))
-    finally:
-        danger.set_bypass_mode(False)
-
-    assert result["status"] == "success"
-    events = state.transcript_path.read_text(encoding="utf-8")
-    assert "job_submission_bypassed" in events
+        "job_name": "experiment_job", "job_id": "12345", "submission_nonce": "local-receipt"})
+    result = asyncio.run(rm._submit_job(state, command="sudo echo submit", scheduler="local", dry_run=False, execution_params={"case": "test"}))
+    assert result["status"] == "success", result
+    events = state.transcript_path.read_text()
+    assert "job_submission_confirmation_not_required" in events
+    assert "job_submission_bypassed" not in events
 
 
 def test_foreground_wait_starts_after_durable_submission_and_route_receipt(
@@ -1152,7 +1129,7 @@ def test_scheduler_identity_parsers_reject_human_or_unknown_formats(scheduler, s
     assert rm._parse_submission_identity(scheduler, stdout) is None
 
 
-def test_submit_job_reports_missing_bash_analyzer_to_framework_owner(tmp_path, monkeypatch):
+def test_submit_job_records_missing_optional_analyzer_without_a_submission_gate(tmp_path, monkeypatch):
     state = _planned_state(tmp_path)
     monkeypatch.setattr(te, "bash_analyzer_unavailable_reason",
                         lambda: "ModuleNotFoundError: tree_sitter_bash")
@@ -1160,24 +1137,29 @@ def test_submit_job_reports_missing_bash_analyzer_to_framework_owner(tmp_path, m
     result = asyncio.run(_submit_job(
         state=state, command="echo dry-run", scheduler="local", dry_run=True))
 
-    assert result["status"] == "error"
-    assert result["blocker"]["kind"] == "bash_semantic_analyzer_unavailable"
-    assert result["blocker"]["suggested_owner"] == "framework"
-    assert "作业未提交" in result["error"]
+    assert result["status"] == "success", result
+    assert result["dry_run"] is True
+    events = [json.loads(x) for x in state.transcript_path.read_text().splitlines()]
+    observation = next(x for x in events if x.get("event") == "bash_static_observations")
+    assert observation["tool"] == "submit_job"
+    assert observation["authoritative_for_permissions"] is False
+    assert "tree_sitter_bash" in observation["observations"]["analyzer_unavailable"]
 
 
-def test_submit_job_reports_dynamic_payload_without_calling_it_background(tmp_path):
+@pytest.mark.parametrize("command", ["$runner --case test", "bash run_round5.sh", "/bin/bash run_round5.sh"])
+def test_owned_job_script_does_not_need_static_proof_or_inline_recopy(tmp_path, command):
     state = _planned_state(tmp_path)
 
     result = asyncio.run(_submit_job(
-        state=state, command="$runner --case test", scheduler="local", dry_run=True))
+        state=state, command=command, scheduler="local", dry_run=True))
 
-    assert result["status"] == "error"
-    assert result["blocker"] == {
-        "kind": "unverifiable_job_payload",
-        "uncertainty_kind": "dynamic_execution",
-    }
-    assert "这不表示检测到了后台任务" in result["error"]
+    assert result["status"] == "success", result
+    assert command in Path(result["script_path"]).read_text()
+    assert "blocker" not in result
+    events = [json.loads(x) for x in state.transcript_path.read_text().splitlines()]
+    observation = next(x for x in events if x.get("event") == "bash_static_observations")
+    assert observation["tool"] == "submit_job"
+    assert observation["observations"]["static_uncertainty"] == "dynamic_execution"
 
 
 
@@ -1300,39 +1282,26 @@ def test_bound_prereg_operation_build_stays_toolchain_build(
     assert "experiment_preflight" not in events
 
 
-def test_confirmed_high_risk_submission_consumes_one_shot_approval(tmp_path, monkeypatch, trusted_sandbox):
-    from nodes.experiment.tools import resource_manager as rm
+def test_local_submission_records_the_actual_identity_without_an_extra_confirmation(tmp_path, monkeypatch, trusted_sandbox):
     from shared.lib import dangerous_commands as danger
-
     state = _planned_state(tmp_path)
-    monkeypatch.setattr(rm, "_submit_sync", lambda *_args, **_kwargs: {
-        "status": "success", "scheduler": "local", "dry_run": False,
-        "job_name": "experiment_job", "job_id": "12345",
-        "submission_nonce": "confirmed-receipt",
-    })
-
-    from tests._approval_support import resume_result
     submitted = []
-    submit = rm._submit_sync
-    def tracked_submit(*args, **kwargs):
-        submitted.append(1)
-        return submit(*args, **kwargs)
-    monkeypatch.setattr(rm, "_submit_sync", tracked_submit)
-    first = asyncio.run(rm._submit_job(state=state, command='sudo echo submit', scheduler='local', dry_run=False, execution_params={'case': 'test'}))
-    assert first["status"] == "pause" and not submitted
-    approval_key = first["pause_event"]["metadata"]["authorization_key"]
-    result = asyncio.run(resume_result(state, first, rm._submit_job, {'command': 'sudo echo submit', 'scheduler': 'local', 'dry_run': False, 'execution_params': {'case': 'test'}}))
-    assert submitted == [1]
-
-    assert result["status"] == "success"
-    approved = json.loads(approval_key)
-    assert approved["memory_gb"] == 4.0
-    assert approved["storage_gb"] == 8.0
-    # 省略 walltime 时审批单如实写 None：本地沙箱的 60 分钟兜底是
-    # platform_safety_default，不能在审批快照里伪装成调用方要求的值。
-    assert approved["walltime_minutes"] is None
-    assert approved["sandbox"]["image_id"] == "sha256:test-sandbox"
-    assert "job_submission_confirmed" in state.transcript_path.read_text(encoding="utf-8")
+    def submit(*args, **kwargs):
+        submitted.append((args, kwargs))
+        return {"status": "success", "scheduler": "local", "dry_run": False,
+                "job_name": "experiment_job", "job_id": "actual-local-job", "submission_nonce": "actual-local-nonce"}
+    def no_confirmation(*args, **kwargs):
+        pytest.fail("local code text cannot create an authorization request")
+    monkeypatch.setattr(rm, "_submit_sync", submit)
+    for name in ("bypass_enabled", "is_confirmed", "build_pause_payload"):
+        monkeypatch.setattr(danger, name, no_confirmation)
+    result = asyncio.run(rm._submit_job(state, command="sudo echo submit", scheduler="local", dry_run=False, execution_params={"case": "test"}))
+    assert result["status"] == "success", result
+    assert len(submitted) == 1
+    assert result["job_id"] == "actual-local-job"
+    assert result["submission_nonce"] == "actual-local-nonce"
+    record = state.read_artifact(state.list_artifacts("job_submission")[0]["id"])
+    assert json.loads(record["content"])["job_id"] == "actual-local-job"
 
 
 
@@ -1418,9 +1387,9 @@ def test_local_dry_run_declares_the_container_contract(tmp_path):
     baseline = tmp_path / "baseline"
     # local 作业跑在提交机上，其 workdir 必须落在本机写边界内（见
     # _local_job_boundary_block）；共享盘上的运行目录要走 slurm/pbs。
-    run = Path(state.root) / "run"
+    run = rm.experiment_output_dir(state, "runtime", create=True)
     baseline.mkdir()
-    run.mkdir()
+    run.mkdir(exist_ok=True)
     state.hook_state["path_roles"] = {
         "source_baseline_root": str(baseline),
         "run_root": str(run),
@@ -1465,6 +1434,23 @@ def test_local_job_mount_projection_keeps_unused_roles_out_of_rw(tmp_path):
     assert unused_build_root not in writable
     assert state_root not in writable
     assert any(rm._mount_contains(root, state_root) for root in readonly)
+
+
+def test_local_job_parser_failure_does_not_add_or_remove_mount_authority(tmp_path, monkeypatch):
+    from nodes.experiment.tools import safe_bash
+
+    state = _planned_state(tmp_path)
+    work = rm.experiment_output_dir(state, "runtime", create=True).resolve()
+    arguments = dict(output_roots=[str(work)], scheduler_output_dir=work,
+                     bootstrap_log_dir=work)
+    expected = rm._local_job_sandbox_roots(state, "true", work, **arguments)
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("static parser unavailable")
+
+    monkeypatch.setattr(safe_bash, "_analyze_shell_path_effects", unavailable)
+    actual = rm._local_job_sandbox_roots(state, "bash existing_job.sh", work, **arguments)
+    assert actual == expected
 
 
 def test_local_job_mount_projection_requires_core_or_human_capability(
@@ -1573,7 +1559,7 @@ def test_local_sandbox_preflight_rejects_missing_caller_root_before_route_bindin
     assert declared["status"] == "success"
 
     runtime_root = rm.experiment_output_dir(state, "runtime", create=True)
-    caller_build_root = Path(state.root) / "caller-owned-build-root"
+    caller_build_root = rm.experiment_output_dir(state, "caller-owned-build-root", create=False)
     target = caller_build_root / "marker.txt"
     state.hook_state["path_roles"] = {
         "build_root": {"path": str(caller_build_root), "writable": True},
@@ -1848,8 +1834,8 @@ def test_submission_dry_run_rejects_undeclared_shell_write_root(tmp_path):
 def test_submission_accepts_command_body_inside_declared_run_root(tmp_path):
     state = _planned_state(tmp_path)
     # 同上：local 的 workdir 受本机写边界约束，故把声明的 run_root 放在 run 目录内。
-    run_root = Path(state.root) / "run"
-    run_root.mkdir()
+    run_root = rm.experiment_output_dir(state, "runtime", create=True)
+    run_root.mkdir(exist_ok=True)
     state.hook_state["path_roles"] = {
         "run_root": {"path": str(run_root), "writable": True},
     }
@@ -1884,8 +1870,8 @@ def test_submit_payload_cannot_build_in_source_baseline_before_script(
     tmp_path, monkeypatch, scheduler,
 ) -> None:
     state = _planned_state(tmp_path)
-    build_root = Path(state.root) / "build"
-    run_root = Path(state.root) / "run"
+    build_root = rm.experiment_output_dir(state, "build", create=True)
+    run_root = rm.experiment_output_dir(state, "runtime", create=True)
     baseline = tmp_path / "source-baseline"
     for path in (build_root, run_root, baseline):
         path.mkdir(parents=True, exist_ok=True)
@@ -2555,21 +2541,15 @@ def test_real_slurm_submission_requires_explicit_shared_paths(tmp_path):
     assert result["blocker"] == {"kind": "slurm_shared_paths_required"}
 
 
-def test_high_risk_job_payload_uses_the_same_submission_confirmation(tmp_path, trusted_sandbox):
-    """A dangerous scheduler payload must pause once at submit_job, not reject then ask again."""
+def test_local_job_does_not_reclassify_command_words_as_external_authority(tmp_path, monkeypatch, trusted_sandbox):
     state = _planned_state(tmp_path)
-
-    result = asyncio.run(_submit_job(
-        state=state, command="sudo echo submit", scheduler="local",
-        dry_run=False, execution_params={"case": "test"},
-    ))
-
-    assert result["status"] == "pause"
-    assert result["pause_event"]["metadata"]["tool"] == "submit_job"
-    assert "本地受管作业提交（含高危命令：提权 (sudo)）" in result["pause_event"]["question"]
-    events = state.transcript_path.read_text(encoding="utf-8")
-    assert "job_submission_blocked_pending_confirm" in events
-    assert "请先 request_human_input" not in events
+    monkeypatch.setattr(rm, "_submit_sync", lambda *_a, **_k: {
+        "status": "success", "scheduler": "local", "dry_run": False,
+        "job_name": "experiment_job", "job_id": "local-payload", "submission_nonce": "local-payload-nonce"})
+    result = asyncio.run(_submit_job(state, command="sudo echo submit", scheduler="local", dry_run=False, execution_params={"case": "test"}))
+    assert result["status"] == "success", result
+    assert "pause_event" not in result
+    assert "job_submission_blocked_pending_confirm" not in state.transcript_path.read_text()
 
 
 
@@ -2677,7 +2657,7 @@ def test_submit_job_description_does_not_promise_kubernetes_submission():
     assert "Kubernetes 缺 PVC/volume 契约时拒绝" in description
     assert "then Kubernetes" not in description
     assert "real submission always goes through" not in description
-    assert "普通本地受管提交" in description
+    assert "不因代码词语另行确认" in description
 
 
 # ── E-14：本地提交链 payload 可执行目标预检（与 safe_run_bash 同口径） ──────
@@ -2841,54 +2821,23 @@ def test_collect_exec_path_targets_extracts_mpirun_target(tmp_path):
     assert "/tmp/hosts" not in paths
 
 
-def test_confirmed_high_risk_submission_pins_payload_executable_sha(
-    tmp_path, monkeypatch, trusted_sandbox,
-):
-    """高危本地提交把预检 sha256 同时钉入批准载荷与物理提交。"""
+def test_local_submission_still_pins_actual_executable_bytes_without_confirmation(tmp_path, monkeypatch, trusted_sandbox):
     import hashlib
-    import os
-
-    from shared.lib import dangerous_commands as danger
-
     state = _planned_state(tmp_path)
     run_dir = rm.experiment_output_dir(state, "runtime", create=True)
     target = run_dir / "solver"
-    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target.write_text("#!/bin/sh\nexit 0\n")
     target.chmod(0o755)
-
-    captured: dict = {}
-
-    def fake_submit_sync(*_args, **kwargs):
+    captured = {}
+    def submit(*args, **kwargs):
         captured.update(kwargs)
-        return {
-            "status": "success", "scheduler": "local", "dry_run": False,
-            "job_name": "experiment_job", "job_id": "pinned-job",
-            "submission_nonce": "pinned-nonce",
-        }
-
-    monkeypatch.setattr(rm, "_submit_sync", fake_submit_sync)
-
-    from tests._approval_support import resume_result
-    submitted = []
-    submit = rm._submit_sync
-    def tracked_submit(*args, **kwargs):
-        submitted.append(1)
-        return submit(*args, **kwargs)
-    monkeypatch.setattr(rm, "_submit_sync", tracked_submit)
-    first = asyncio.run(rm._submit_job(state=state, command='./solver && sudo -n true', scheduler='local', dry_run=False, execution_params={'case': 'test'}))
-    assert first["status"] == "pause" and not submitted
-    approval_key = first["pause_event"]["metadata"]["authorization_key"]
-    result = asyncio.run(resume_result(state, first, rm._submit_job, {'command': './solver && sudo -n true', 'scheduler': 'local', 'dry_run': False, 'execution_params': {'case': 'test'}}))
-    assert submitted == [1]
-
-    assert result["status"] == "success"
-    expected = [{
-        "path": os.path.join(os.path.realpath(str(run_dir)), "solver"),
-        "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
-    }]
-    approved = json.loads(approval_key)
-    assert approved["payload_executables"] == expected
-    assert captured["payload_executables"] == expected
+        return {"status": "success", "scheduler": "local", "dry_run": False,
+                "job_name": "experiment_job", "job_id": "pinned-job", "submission_nonce": "pinned-nonce"}
+    monkeypatch.setattr(rm, "_submit_sync", submit)
+    result = asyncio.run(rm._submit_job(state, command="./solver && sudo -n true", scheduler="local", dry_run=False, execution_params={"case": "test"}))
+    assert result["status"] == "success", result
+    assert "pause_event" not in result
+    assert captured["payload_executables"] == [{"path": str(target.resolve()), "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}]
 
 
 def test_submit_sync_rejects_payload_executable_changed_after_approval(tmp_path):

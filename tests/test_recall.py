@@ -154,7 +154,12 @@ def test_onboarding_matches_by_applies_to_not_by_relevance(tmp_path, mem_worktre
     """
     bootstrap()
     st = _mem_state(tmp_path, mem_worktree, node_type="literature")
-    out = _fire(st, node_type="literature")
+    from core.harness import NodeHarness
+    from core.loop_hooks import HookContext
+    from core.loop_hooks_builtin import _memory_onboarding_on_turn_start
+    # literature actually exposes freeze_artifact. Test a disjoint tool surface.
+    out = _memory_onboarding_on_turn_start(HookContext(
+        NodeHarness(node_type="literature", tools=[]), st, [], 1))
     assert out is None, "literature 既不在 nodes 里、工具面也不含 freeze_artifact"
 
 

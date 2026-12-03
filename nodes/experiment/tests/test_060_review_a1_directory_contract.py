@@ -8,6 +8,7 @@ model is not required to construct a manifest or internal producer identity.
 from __future__ import annotations
 
 import asyncio
+import json
 import shlex
 import sys
 from pathlib import Path
@@ -142,10 +143,13 @@ def test_directory_must_retain_failed_member_provenance_when_content_check_passe
     assert delivery_transaction.read_manifest(state) is not None
 
 
-def test_observed_directory_does_not_replace_the_actual_content_check(directory_run):
+def test_optional_content_check_failure_is_preserved_with_the_directory_delivery(directory_run):
     state, _, _, _, _ = directory_run
     _produce(directory_run, content="50\n")
     result = _finish_directory(directory_run, expected_check_exit=1)
-    assert result.get("status") == "success_unsupported", result
-    assert any(row.get("kind") == "check" for row in result.get("gaps", [])), result
-    assert delivery_transaction.read_manifest(state) is None
+    assert result.get('status') == 'success', result
+    clean = json.loads(state.read_artifact(result['artifact_ids']['clean_results'])['content'])
+    assert any(not c['passed'] and not c['required'] and c['evidence'].get('exit_code') == 1
+               for c in clean['evaluation']['checks'])
+    assert directory_run[3].joinpath('result.txt').read_text() == '50\n'
+    assert delivery_transaction.read_manifest(state) is not None

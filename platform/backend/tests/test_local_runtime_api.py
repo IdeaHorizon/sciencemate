@@ -50,6 +50,7 @@ from app.models.resource import ProjectResource
 from app.models.user import User
 from tests._authentication_tables import AUTHENTICATION_TABLES
 from app.services import local_execution
+from app.services.project_repository import get_project_repository
 from app.services.harness_sessions import (
     AppRunBinding,
     HarnessSessionError,
@@ -1330,8 +1331,9 @@ async def test_run_and_harness_events_are_visible_before_model_turn_finishes(
 
 
 @pytest.mark.asyncio
-async def test_explicit_cancel_stops_addressable_run_and_projects_terminal_state(
-    runtime_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("waiting_for_answer", [False, True])
+async def test_interruption_request_waits_for_worker_terminal_result(
+    runtime_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, waiting_for_answer: bool
 ) -> None:
     client, _factory = runtime_client
     monkeypatch.setattr(settings, "harness_bridge_enabled", True)
@@ -1363,19 +1365,34 @@ async def test_explicit_cancel_stops_addressable_run_and_projects_terminal_state
     allow_model_exit = asyncio.Event()
     active_run_id: str | None = None
 
+    transcript = tmp_path / "interrupted-transcript.jsonl"
+    transcript.write_text("")
+
     async def fake_harness_turn(**kwargs):
         nonlocal active_run_id
         active_run_id = kwargs["run_id"]
         entered_model.set()
+        if waiting_for_answer:
+            return {"status": "paused", "run_id": "harness-interrupted",
+                    "final_text": "", "tokens_used_delta": 0,
+                    "transcript_path": str(transcript), "artifact_paths": [],
+                    "pause_event": {"question": "Proceed?", "pending_tool_call_id": "choice-1"},
+                    "pause_id": "choice-1", "pause_pending_path": None, "_session_resumable": True}
         await allow_model_exit.wait()
-        raise RuntimeError("runtime process ended after cancellation")
+        return {"status": "cancelled", "run_id": "harness-interrupted",
+                "final_text": "Stopped by user", "tokens_used_delta": 0,
+                "transcript_path": str(transcript), "artifact_paths": [],
+                "pause_event": None, "pause_pending_path": None, "_session_resumable": False}
 
-    async def fake_cancel_run(**kwargs):
-        harness_session_manager._cancelled_run_ids.add(kwargs["run_id"])
-        return kwargs["run_id"] == active_run_id
+    async def fake_interrupt_run(**kwargs):
+        assert kwargs["run_id"] == active_run_id
+        return {
+            "delivered": True,
+            "result": {"status": "cancelled"} if waiting_for_answer else None,
+        }
 
     monkeypatch.setattr(harness_session_manager, "turn", fake_harness_turn)
-    monkeypatch.setattr(harness_session_manager, "cancel_run", fake_cancel_run)
+    monkeypatch.setattr(harness_session_manager, "interrupt_run", fake_interrupt_run)
     streaming = asyncio.create_task(
         client.post(
             f"/api/v1/chat/projects/{project['id']}/stream",
@@ -1384,20 +1401,29 @@ async def test_explicit_cancel_stops_addressable_run_and_projects_terminal_state
         )
     )
     await asyncio.wait_for(entered_model.wait(), timeout=5)
+    if waiting_for_answer:
+        await asyncio.wait_for(asyncio.shield(streaming), timeout=5)
     runs = await client.get(
         "/api/v1/runs",
         headers=_headers(researcher),
         params={"sessionId": conversation_id},
     )
     run_id = runs.json()["items"][0]["id"]
-    assert runs.json()["items"][0]["status"] == "running"
+    if not waiting_for_answer:
+        assert runs.json()["items"][0]["status"] == "running"
     cancelled = await client.post(
-        f"/api/v1/runs/{run_id}/cancel",
+        f"/api/v1/runs/{run_id}/interrupt",
         headers=_headers(researcher),
         json={"reason": "User stopped the task"},
     )
     assert cancelled.status_code == 200, cancelled.text
-    assert cancelled.json() == {"runId": run_id, "status": "cancelled"}
+    assert cancelled.json() == {
+        "runId": run_id,
+        "status": "cancelled" if waiting_for_answer else "interrupt_requested",
+    }
+    pending = await client.get(f"/api/v1/runs/{run_id}", headers=_headers(researcher))
+    assert pending.json()["run"]["status"] == ("cancelled" if waiting_for_answer else "running")
+    assert pending.json()["run"]["summary"]["interruptionRequestedAt"]
     allow_model_exit.set()
     response = await asyncio.wait_for(streaming, timeout=5)
     assert response.status_code == 200
@@ -1469,12 +1495,12 @@ async def test_sse_observer_disconnect_does_not_cancel_server_owned_execution(
             "_session_resumable": False,
         }
 
-    async def fake_cancel_run(**kwargs):
+    async def fake_interrupt_run(**kwargs):
         cancel_calls.append(kwargs)
         return True
 
     monkeypatch.setattr(harness_session_manager, "turn", fake_harness_turn)
-    monkeypatch.setattr(harness_session_manager, "cancel_run", fake_cancel_run)
+    monkeypatch.setattr(harness_session_manager, "interrupt_run", fake_interrupt_run)
     monkeypatch.setattr("app.api.v1.chat.LOCAL_SSE_KEEPALIVE_SECONDS", 0.01)
     async with factory() as request_db:
         user = await request_db.scalar(
@@ -1910,7 +1936,7 @@ async def test_conversation_creates_durable_run_events_and_project_file(runtime_
     )
     assert memo.status_code == 200
     assert user_request in memo.json()["content"]
-    session_before_publish = await client.get(
+    await client.get(
         f"/api/v1/projects/{project_id}/sessions/{conversation_id}",
         headers=_headers(researcher),
     )
@@ -2984,144 +3010,18 @@ async def test_lost_kept_alive_pause_becomes_stale_unknown(runtime_client) -> No
         stale = await db.get(Run, run.id)
         assert stale.summary.get("pauseAbandonedAt"), "作废没留痕"
 
-    # 「开新 Session」仍然是一个合法选择 —— 人主动甩掉一段上下文时用它。
-    recover_href = f"/api/v1/projects/{project.id}/sessions/{conversation_id}/recover"
-    recovered_response = await client.post(recover_href, headers=_headers(researcher))
-    assert recovered_response.status_code == 201
-    recovered_payload = recovered_response.json()
-    assert recovered_payload["status"] == "created"
-    assert recovered_payload["action"] == "start_new_session"
-    assert recovered_payload["reason"] == "lost_runtime_state"
-    assert recovered_payload["sourceSessionId"] == conversation_id
-    assert recovered_payload["sourceRunId"] == run.id
-    assert "external side effects" in recovered_payload["suggestedMessage"]
-    recovered = recovered_payload["session"]
-    assert recovered["id"] != conversation_id
-    assert recovered["recoveredFromSessionId"] == conversation_id
-    assert recovered["recoverySourceRunId"] == run.id
-    assert recovered["baseCommitSha"], "恢复出来的会话要有自己的 git 基线"
-    assert recovered["modelBackendId"] == backend.id
-
-    repeated = await client.post(recover_href, headers=_headers(researcher))
-    assert repeated.status_code == 200
-    assert repeated.json()["status"] == "existing"
-    assert repeated.json()["session"]["id"] == recovered["id"]
-
+    # Resume never forks another conversation or drops the retained identity.
     async with factory() as db:
         source = await db.get(SessionProjection, conversation_id)
-        continuation = await db.get(SessionProjection, recovered["id"])
-        assert continuation.policy_snapshot_id == source.policy_snapshot_id
-        assert continuation.research_settings_snapshot == source.research_settings_snapshot
-        assert continuation.knowledge_read_watermark == source.knowledge_read_watermark
-        # 接着上一轮 = 从**源会话停下的地方**长出去（见 recover_stale_session 里
-        # 那段注释：从项目基线重开会把几小时的 checkpoint 丢掉）。从前这一条查的
-        # 是两个会话的 ChangeSet 共用 base_revision_id —— 同一件事的投影，而且
-        # 投影记的还是"当初的起点"，不是"停下的地方"。
-        # 这个源会话从没开过工作区（没有分支头），所以起点是**它自己的 base**，
-        # 不是项目当前的 main（#1186：main 上是别人后来的工作）。分支头在、且与
-        # 账本对得上时从分支头接 —— 那条路由 test_a_recovered_session_sees_what_the_original_froze 钉住。
-        assert continuation.git_base_commit_sha == source.git_base_commit_sha, (
-            "源会话没有分支头时，接续会话要从源会话自己的 base 长出去"
-        )
-        assert (
-            await db.scalar(
-                select(func.count())
-                .select_from(SessionProjection)
-                .where(SessionProjection.recovered_from_session_id == source.session_id)
-            )
-            == 1
-        )
+        assert source is not None and source.session_id == conversation_id
+        count = await db.scalar(select(func.count()).select_from(SessionProjection).where(
+            SessionProjection.recovered_from_session_id == conversation_id))
+        assert count == 0
 
 
-@pytest.mark.asyncio
-async def test_recovery_anchors_on_the_run_that_lost_its_runtime_not_the_newest(
-    runtime_client,
-) -> None:
-    """血缘锚点认「平台记下运行时丢了」的那条 run，不认「最近更新的那一行」。
 
-    ## 现场（2026-08-21）
 
-    `test_lost_kept_alive_pause_becomes_stale_unknown` 在 CI 上间歇红：
 
-        assert 'run_f1649990dbcf4ae8b2d8eb78f4cb1e6d' == 'run_stale_pause'
-
-    同一棵树 PR run 绿、push run 红（`6537bfb1` vs `33b79516`，`git diff` 为空）。
-    病根是 `recover_stale_session` 里一个 `source_run = 最近更新的那一行` 同时
-    回答了两个问题：「这会话还能不能驱动」（该看当前状态）和「我们在接续哪个
-    丢掉的 run」（该看丢失事实）。pause 作废后用户接着发消息，同一 session 下
-    就多出更新的 run，于是锚点被它抢走；两条 run 的 `updated_at` 落同一刻度时
-    才靠 `Run.id` 字典序兜底，所以平时是绿的。
-
-    ## 这条测试为什么是确定性的
-
-    它**显式**把普通 failed 的那条造得更新（`updated_at` 严格更大），
-    把原来那条测试要靠运气才撞上的情形固定下来。判据是平台自己写下的事实
-    `staleReason` —— 普通失败走 `terminal_state_for` 的最后一支，返回
-    `(failed, None)`，**不写**它。
-    """
-    client, factory = runtime_client
-    async with factory() as db:
-        project = await db.scalar(select(Project).where(Project.name == "Researcher Project"))
-        user = await db.scalar(select(User).where(User.email == "researcher@atrium.local"))
-        backend = await db.scalar(
-            select(ModelBackendConfig).where(
-                ModelBackendConfig.scope_kind == "institution",
-                ModelBackendConfig.provider == "demo",
-            )
-        )
-        conversation_id = uuid4().hex
-        session = SessionProjection(
-            tenant_id=settings.runtime_tenant_id,
-            workspace_id=GROUP,
-            project_id=str(project.id),
-            session_id=conversation_id,
-            initiating_user_id=user.id,
-            title="Anchor",
-            git_base_commit_sha=await _a_real_baseline(project),
-            created_by_user_id=user.id,
-            model_backend_id=backend.id,
-        )
-        lost = Run(
-            id="run_lost_runtime",
-            tenant_id=settings.runtime_tenant_id,
-            workspace_id=GROUP,
-            project_id=str(project.id),
-            session_id=session.session_id,
-            status="stale_unknown",
-            summary={
-                "executionKernel": "formal_harness",
-                "staleReason": "app_server_restart",
-                "resumable": False,
-            },
-        )
-        # 之后那次续跑：普通失败，**没有** staleReason，而且更新时间更晚。
-        newer = Run(
-            id="run_after_the_loss",
-            tenant_id=settings.runtime_tenant_id,
-            workspace_id=GROUP,
-            project_id=str(project.id),
-            session_id=session.session_id,
-            status="failed",
-            summary={"executionKernel": "formal_harness"},
-        )
-        db.add_all([session, lost, newer])
-        await db.flush()
-        # 把"更新"这件事钉死，不靠写入顺序碰运气。
-        lost.updated_at = datetime(2026, 8, 21, 10, 0, tzinfo=UTC)
-        newer.updated_at = datetime(2026, 8, 21, 11, 0, tzinfo=UTC)
-        await db.commit()
-
-    researcher = await _token(client, "researcher@atrium.local")
-    response = await client.post(
-        f"/api/v1/projects/{project.id}/sessions/{conversation_id}/recover",
-        headers=_headers(researcher),
-    )
-    assert response.status_code == 201, response.text
-    payload = response.json()
-    assert payload["sourceRunId"] == "run_lost_runtime", (
-        "锚点被最近更新的那一行抢走了 —— 它回答的是另一个问题"
-    )
-    assert payload["session"]["recoverySourceRunId"] == "run_lost_runtime"
 
 
 @pytest.mark.asyncio
@@ -3168,6 +3068,7 @@ async def test_kept_alive_manager_turn_answer_and_terminate(
                         "type": "ready", "request_id": request_id,
                         "run_id": "orchestrator__project-serve",
                         "sandbox_protocol_version": 2,
+                        "model_binding_scope": "request",
                     }), flush=True)
                 elif request["op"] == "turn":
                     if request["message"] == "slow":
@@ -3278,7 +3179,7 @@ async def test_kept_alive_manager_turn_answer_and_terminate(
         institution_name="Institution",
     )
     manager = HarnessSessionManager()
-    first_worktree = await _initialize_manager_worktree(
+    await _initialize_manager_worktree(
         user=user,
         project_id="project-serve",
         session_id="conversation-serve",
@@ -3332,7 +3233,7 @@ async def test_kept_alive_manager_turn_answer_and_terminate(
     assert progress[0]["id"] == progress[1]["id"]
     assert len({event["id"] for event in progress}) == 3
     context_file = (
-        first_worktree / ".research" / "runtime" / "runs" / "platform-context.json"
+        get_project_repository().session_runtime_path("project-serve", "conversation-serve") / "platform-context.json"
     )
     assert json.loads(context_file.read_text(encoding="utf-8")) == platform_context
     # 绑定漂移不再是死角：停靠中的 worker 被换掉、从 checkpoint 接续，新快照
@@ -3440,7 +3341,7 @@ async def test_kept_alive_manager_turn_answer_and_terminate(
         institution_id="institution-1",
         institution_name="Institution",
     )
-    second_worktree = await _initialize_manager_worktree(
+    await _initialize_manager_worktree(
         user=second_user,
         project_id="project-serve",
         session_id="conversation-serve-2",
@@ -3457,8 +3358,8 @@ async def test_kept_alive_manager_turn_answer_and_terminate(
         on_protocol_event=lambda _event: _noop_async(),
     )
     assert second_turn["status"] == "paused"
-    first_starts = first_worktree / ".research" / "runtime" / "runs" / "starts.txt"
-    second_starts = second_worktree / ".research" / "runtime" / "runs" / "starts.txt"
+    first_starts = get_project_repository().session_runtime_path("project-serve", "conversation-serve") / "starts.txt"
+    second_starts = get_project_repository().session_runtime_path("project-serve", "conversation-serve-2") / "starts.txt"
     first_pids = first_starts.read_text(encoding="utf-8").splitlines()
     second_pids = second_starts.read_text(encoding="utf-8").splitlines()
     # 2 = 首次 spawn + 绑定漂移那次 respawn —— 这行就是"respawn 真的发生了"

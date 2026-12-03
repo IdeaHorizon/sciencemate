@@ -1,11 +1,13 @@
 """completion gate mid-run nudge：缺 required / validate 未过时催促。"""
 from __future__ import annotations
+import json
 
 from core.artifact_capabilities import save_typed_artifact
 from core.harness import NodeHarness
 from core.loop_hooks import HookContext
 from core.state import State
 import nodes.analysis.hooks as hyp_hooks
+import pytest
 
 
 def _make_ctx(tmp_path, *, turn: int = 12, max_turns: int = 40) -> HookContext:
@@ -67,15 +69,8 @@ def test_nudge_when_audits_exist_but_required_missing(tmp_path) -> None:
     )
 
     note = hyp_hooks._completion_gate_debt_nudge(ctx)
-    assert note is not None
-    assert "完成闸未闭合" in note
-    assert "research_plan" in note
-    assert "analysis_research_overview" in note
-    assert "额外 audit" in note or "cluster" in note
-
-    msgs = hyp_hooks._missing_outputs_nudge_on_turn_start(ctx)
-    assert msgs
-    assert "validate_analysis_outputs" in msgs[0].content
+    assert note is None
+    assert hyp_hooks._missing_outputs_nudge_on_turn_start(ctx) is None
 
 
 def test_nudge_when_required_ok_but_validate_failed(tmp_path) -> None:
@@ -89,9 +84,8 @@ def test_nudge_when_required_ok_but_validate_failed(tmp_path) -> None:
     )
 
     note = hyp_hooks._completion_gate_debt_nudge(ctx)
-    assert note is not None
-    assert "research_plan_complete" in note
-    assert "未通过" in note
+    assert note is None
+    assert ctx.state.read_artifact("analysis_output_validation__Output_Validation")["metadata"]["passed"] is False
 
 
 def test_no_nudge_when_gate_closed(tmp_path) -> None:
@@ -113,6 +107,42 @@ def test_no_nudge_too_early_without_progress(tmp_path) -> None:
 def test_late_run_nudge_even_without_progress(tmp_path) -> None:
     ctx = _make_ctx(tmp_path, turn=36, max_turns=40)
     note = hyp_hooks._completion_gate_debt_nudge(ctx)
-    assert note is not None
-    assert "只剩约" in note
-    assert "incomplete" in note
+    assert note is None
+
+
+@pytest.mark.asyncio
+async def test_end_observation_rechecks_current_state_after_old_success(tmp_path, monkeypatch):
+    ctx = _make_ctx(tmp_path)
+    ctx.harness.node_type = "analysis"
+    _save_required(ctx.state, include_validation={"passed": True, "failed_checks": []})
+    calls = []
+
+    async def observe(state, **kwargs):
+        calls.append(state)
+        return {"passed": False, "failed_checks": ["changed_evidence"], "artifact_id": "fresh"}
+
+    from nodes.analysis.tools import output_validator
+    monkeypatch.setattr(output_validator, "_validate_analysis_outputs", observe)
+    await hyp_hooks._auto_validation_on_end(ctx, None)
+    assert calls == [ctx.state]
+    event = json.loads(ctx.state.transcript_path.read_text().splitlines()[-1])
+    assert event["passed"] is False
+    assert event["workflow_blocking"] is False
+
+
+@pytest.mark.asyncio
+async def test_unavailable_end_diagnostic_is_unverified_and_does_not_reject_work(tmp_path, monkeypatch):
+    ctx = _make_ctx(tmp_path)
+    ctx.harness.node_type = "analysis"
+    _save_required(ctx.state)
+
+    async def unavailable(*args, **kwargs):
+        raise OSError("diagnostic source unavailable")
+
+    from nodes.analysis.tools import output_validator
+    monkeypatch.setattr(output_validator, "_validate_analysis_outputs", unavailable)
+    await hyp_hooks._auto_validation_on_end(ctx, None)
+    event = json.loads(ctx.state.transcript_path.read_text().splitlines()[-1])
+    assert event["status"] == "unverified"
+    assert event["workflow_blocking"] is False
+    assert "passed" not in event

@@ -98,7 +98,8 @@ def _evidence_record_type_of(node_type: str | None) -> str:
         from core.loader import load_harness
         from shared.lib.artifact_policy import evidence_record_types
 
-        declared = load_harness(str(node_type)).required_output_artifact_types or []
+        harness = load_harness(str(node_type))
+        declared = [*(harness.required_output_artifact_types or []), *harness.expected_outputs]
         evidence = set(evidence_record_types())
         hit = [t for t in declared if t in evidence]
         return hit[0] if hit else fallback

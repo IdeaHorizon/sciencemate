@@ -75,6 +75,7 @@ class RecallResult:
     validated_methods: list[dict] = field(default_factory=list)
     prior_failed_checks: list[dict] = field(default_factory=list)
     load_bearing_capital: list[dict] = field(default_factory=list)
+    retrieval_health: dict = field(default_factory=dict)
     card_drafts_not_injected: int = 0     # 超出注入预算、没进 briefing 的草稿数
 
     def to_dict(self) -> dict:
@@ -124,34 +125,15 @@ def recall(
     if not query or not query.strip():
         return result
 
-    # 1. embedding query vector（可能不可用）
-    qvec = _try_embed_query(query)
-
-    # 1.5 embedding 可用时，先确保向量索引已建（briefing 可能先于任何 write_kb 跑）
-    if qvec is not None:
-        _ensure_index_warm(state)
-
-    # 2. claim-based buckets（dead_end / validated_methods）
-    if qvec is not None and any(
-        c in include_categories
-        for c in ("active_dead_ends", "validated_methods")
-    ):
-        _fill_claim_buckets(
-            state, qvec, result, k_per_category=k_per_category,
-            min_cosine=min_cosine, include_categories=include_categories,
-        )
-
-    # 3. prior_runs：已停用。chunks 从未进向量索引（SUPPORTED_ENTITIES 只有
-    #    claims/concepts），_fill_prior_runs 查 chunks 恒抛异常被吞、bucket 恒空，
-    #    只在 briefing 里留一段误导性的"找到 0 条"。保留字段与函数以便将来给 chunks
-    #    建索引后重新启用；当前不调用、不渲染。
-    # if qvec is not None and "prior_runs" in include_categories:
-    #     _fill_prior_runs(...)
-
-    # 4–6（user_directives / recent_observations / consolidated_notes）已删：
-    #    那三桶是**项目记忆**，现在由 core.memory_delivery 按 applies_to 机械
-    #    送达。混在这里的代价已经付过 —— consolidated_notes 读 memory/*.md，
-    #    而 curator 写 worktree/MEMORY.md 分节，写在 A 读在 B。
+    from core.knowledge_retrieval import retrieve
+    found = retrieve(state, "claims", query, limit=k_per_category * 5, min_cosine=min_cosine)
+    result.retrieval_health = found["health"]
+    _fill_claim_buckets(state, None, result, k_per_category=k_per_category,
+                       min_cosine=min_cosine, include_categories=include_categories,
+                       records=found["records"])
+    if "prior_runs" in include_categories:
+        _fill_prior_runs(state, query, result, k_per_category=k_per_category,
+                         min_cosine=min_cosine)
 
     # 7. prior_failed_checks：同 node_type 上一个失败 run 缺了哪些必需产物。
     #    直击 writing 重试循环——以前每次重试 briefing 的 prior_runs=0，同一个 QC
@@ -228,30 +210,40 @@ def _try_embed_query(query: str):
 def _fill_claim_buckets(
     state, qvec, result, *,
     k_per_category: int, min_cosine: float,
-    include_categories: tuple[str, ...],
+    include_categories: tuple[str, ...], records=None,
 ):
     """从 claims index 查 top-k，按 claim_type / status 分类填 3 个 bucket。"""
-    try:
-        from core.kb_vector_index import query_across_scopes
-        # 多取一些（k*5 covers 3 个 bucket 的总额）然后 categorize
-        hits = query_across_scopes(
-            "claims", qvec, top_k=k_per_category * 5,
-            project_id=state.project_id, min_cosine=min_cosine,
-        )
-    except Exception as e:
-        log.debug("recall claim query failed: %s", e)
-        return
+    if records is not None:
+        lookup = {r["id"]: r for r in records}
+        hits = [(r["id"], (r.get("retrieval") or {}).get("semantic_score", 0), r.get("scope")) for r in records]
+    else:
+        try:
+            from core.kb_vector_index import query_across_scopes
+            # 多取一些（k*5 covers 3 个 bucket 的总额）然后 categorize
+            hits = query_across_scopes(
+                "claims", qvec, top_k=k_per_category * 5,
+                project_id=state.project_id, min_cosine=min_cosine,
+            )
+        except Exception as e:
+            log.debug("recall claim query failed: %s", e)
+            return
 
     for kid, sim, scope in hits:
-        claim = state.get_kb_record("claims", kid)
+        claim = lookup.get(kid) if records is not None else state.get_kb_record("claims", kid)
         if claim is None:
             continue
         ct = claim.get("claim_type")
         st = claim.get("status")
+        from shared.lib.kb_result_budget import summarize_kb_record
+        scientific_context = summarize_kb_record("claims", claim)
 
+        from core.knowledge_retrieval import is_current
+        if not is_current(claim):
+            continue
         if ct == "dead_end" and "active_dead_ends" in include_categories:
             if len(result.active_dead_ends) < k_per_category:
                 result.active_dead_ends.append({
+                    **scientific_context,
                     "claim_id": kid,
                     "claim_text": (claim.get("claim_text") or "")[:200],
                     "dont_repeat_reason": (claim.get("dont_repeat_reason")
@@ -269,6 +261,7 @@ def _fill_claim_buckets(
               and "validated_methods" in include_categories):
             if len(result.validated_methods) < k_per_category:
                 result.validated_methods.append({
+                    **scientific_context,
                     "claim_id": kid,
                     "claim_text": (claim.get("claim_text") or "")[:200],
                     "claim_type": ct,
@@ -288,16 +281,9 @@ def _fill_prior_runs(state, qvec, result, *, k_per_category: int,
     研究产物：origin artifact 是 manuscript / analysis_report / survey_report /
     experiment_log / pre_registration / research_plan 之一。
     """
-    try:
-        from core.kb_vector_index import query_across_scopes
-        # k 大些（拿了再 filter + dedup by run）
-        hits = query_across_scopes(
-            "chunks", qvec, top_k=k_per_category * 4,
-            project_id=state.project_id, min_cosine=min_cosine,
-        )
-    except Exception as e:
-        log.debug("recall chunk query failed: %s", e)
-        return
+    from core.knowledge_retrieval import retrieve
+    found = retrieve(state, "chunks", str(qvec), limit=k_per_category * 4, semantic=False)
+    hits = [(r["id"], 0.0, r.get("scope")) for r in found["records"]]
 
     seen_runs: set[str] = set()
     for kid, sim, scope in hits:

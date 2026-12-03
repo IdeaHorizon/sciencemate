@@ -52,7 +52,9 @@ def test_historical_contract_stops_all_launch_paths_and_allows_report(state, mon
         run(finish._default_check_runner(state, {"command": "python verify_results.py"})),
     ]:
         assert result["reason"] == policy.MODE and result["executed"] is False
-    src = state.root / "observed.csv"
+    from core.project_workspace import working_directory
+    src = working_directory(state) / "observed.csv"
+    src.parent.mkdir(parents=True, exist_ok=True)
     src.write_bytes(b"kind,group,trial,value\ninput,A,,99\nresult,A,1,2.0\nresult,A,2,2.0\n"
                     b"result,B,1,1.4\nresult,B,2,1.4\nsummary,,,1.7\n")
     sha = hashlib.sha256(src.read_bytes()).digest()

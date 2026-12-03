@@ -82,7 +82,7 @@ def test_establish_opens_the_ledger_freezes_obligations_and_writes_the_one_page(
     page = run_bootstrap.one_page(state, established)
     assert "从只读源码构建 hello" in page
     assert "`build/bin/hello`" in page and "HF_TOOLCHAIN_SMOKE_OK" in page
-    assert "调 `finish`" in page
+    assert "可调用 `finish`" in page
     # 一页纸里没有 v2 的仪式词
     for word in ("route", "receipt", "attempt", "classify", "finalize", "verify_external"):
         assert word not in page.lower(), word
@@ -185,8 +185,9 @@ def test_scope_is_monotonic_and_retry_conflict_is_a_durable_blocker(tmp_path, mo
             raise OSError("injected")
         return real(*args, **kwargs)
     monkeypatch.setattr(obligations, "freeze", flaky)
-    asyncio.run(run_bootstrap.establish(state))
-    assert ledger.bootstrap_phase(state) == "initializing"
+    first = asyncio.run(run_bootstrap.establish(state))
+    assert first["obligations"]["status"] == "error"
+    assert ledger.bootstrap_phase(state) == "ready"
     state.hook_state["node_inputs"]["scope"] = "scientific"
     asyncio.run(run_bootstrap.establish(state))
     authority = run_bootstrap.load_run_authority(state)
@@ -197,7 +198,7 @@ def test_scope_is_monotonic_and_retry_conflict_is_a_durable_blocker(tmp_path, mo
     assert len(bootstrap_rows) == 1 and bootstrap_rows[0]["scope"] == "operation"
 
 
-def test_reopen_on_a_later_turn_replays_durable_initializing_state(tmp_path, monkeypatch):
+def test_optional_snapshot_failure_does_not_require_a_later_turn_to_start(tmp_path, monkeypatch):
     from core.loop_hooks import HookContext
     state = _state(tmp_path, {"prereg_assignment": {"kind": "none", "reason": "x"},
                               "scope": "operation", "experiment_spec": "x", "required_outputs": []})
@@ -211,18 +212,19 @@ def test_reopen_on_a_later_turn_replays_durable_initializing_state(tmp_path, mon
     monkeypatch.setattr(obligations, "freeze", flaky)
     run_bootstrap.experiment_v3_bootstrap.on_turn_start(
         HookContext(harness=None, state=state, messages=[], turn=1))
-    assert ledger.bootstrap_phase(state) == "initializing"
+    assert ledger.bootstrap_phase(state) == "ready"
     reopened = State.reopen("experiment", state.root.parent, state.run_id, session_id="owner")
     reopened.hook_state["node_inputs"] = state.hook_state["node_inputs"]
     messages = run_bootstrap.experiment_v3_bootstrap.on_turn_start(
         HookContext(harness=None, state=reopened, messages=[], turn=7)) or []
     assert ledger.bootstrap_phase(reopened) == "ready"
-    assert messages and "启动完成" in messages[0].content
+    assert not messages  # No metadata-repair conversation is required.
+    assert obligations.task_source(reopened)["text"] == "x"
     rows = ledger.open_ledger(reopened).records()
     assert len([r for r in rows if r["kind"] == "run_bootstrap"]) == 1
 
 
-def test_materialized_root_failure_keeps_bootstrap_initializing_until_retry(tmp_path, monkeypatch):
+def test_one_work_folder_failure_does_not_block_unrelated_execution(tmp_path, monkeypatch):
     from nodes.experiment.tools.path_roles import collect_path_roles
     state = _state(tmp_path, {"scope": "operation", "experiment_spec": "x", "required_outputs": []})
     target = next(Path(r.path) for r in collect_path_roles(state)
@@ -233,8 +235,63 @@ def test_materialized_root_failure_keeps_bootstrap_initializing_until_retry(tmp_
             raise OSError("injected")
         return real_mkdir(self, *args, **kwargs)
     monkeypatch.setattr(Path, "mkdir", flaky_mkdir)
-    asyncio.run(run_bootstrap.establish(state))
-    assert ledger.bootstrap_phase(state) == "initializing"
+    established = asyncio.run(run_bootstrap.establish(state))
+    assert ledger.bootstrap_phase(state) == "ready"
+    assert established["materialized_roots"]["status"] == "error"
     monkeypatch.setattr(Path, "mkdir", real_mkdir)
     asyncio.run(run_bootstrap.establish(state))
     assert ledger.bootstrap_phase(state) == "ready"
+
+
+def test_missing_snapshot_cannot_adopt_changed_resume_requirements(tmp_path, monkeypatch):
+    state = _state(tmp_path, {"experiment_spec": "保留原任务", "required_outputs": [
+        {"id": "original", "kind": "file", "path": "original.dat"}]})
+    monkeypatch.setattr(obligations, "freeze", lambda *a, **k: (_ for _ in ()).throw(OSError("snapshot unavailable")))
+    asyncio.run(run_bootstrap.establish(state))
+    assert obligations.frozen(state)[0]["id"] == "original"
+    state.hook_state["node_inputs"]["required_outputs"] = []
+    assert obligations.frozen(state)[0]["id"] == "original"
+    assert obligations.task_source(state)["text"] == "保留原任务"
+
+
+def test_unexpected_preparation_failure_keeps_recording_owner_before_any_execution(tmp_path, monkeypatch):
+    state = _state(tmp_path, {"experiment_spec": "真实执行"})
+    monkeypatch.setattr(run_bootstrap, "derive_scope", lambda *a, **k: (_ for _ in ()).throw(OSError("unexpected preparation failure")))
+    with pytest.raises(OSError, match="preparation failure"):
+        asyncio.run(run_bootstrap.establish(state))
+    assert ledger.bootstrap_phase(state) == "initializing"
+    from nodes.experiment.tools import safe_bash
+    result = asyncio.run(safe_bash._safe_execute_python(state, code="print('must not launch')"))
+    assert result["error_code"] == "bootstrap_incomplete"
+
+
+def test_declared_writable_role_cannot_create_a_runtime_control_directory(tmp_path):
+    state = _state(tmp_path, {"experiment_spec": "普通任务"})
+    target = state.root / "model_declared_output"
+    state.hook_state["node_inputs"]["path_roles"] = {
+        "build_root": {"path": str(target), "writable": True}}
+    established = asyncio.run(run_bootstrap.establish(state))
+    assert ledger.bootstrap_phase(state) == "ready"
+    assert not target.exists()
+    assert any(Path(row["path"]) == target for row in established["materialized_roots"]["unavailable_roles"])
+    page = run_bootstrap.one_page(state, established)
+    assert f"build_root: `{target}`" not in page
+
+
+def test_same_core_identity_cannot_replace_original_requirements_after_snapshot_failure(tmp_path, monkeypatch):
+    from core.task_contract import PreregAssignment
+    from nodes.experiment.tests.test_060_formal_task_authority import _bind
+    state = _state(tmp_path, {"experiment_spec": "原始任务", "required_outputs": [
+        {"id": "original", "kind": "file", "path": "original.dat"}]})
+    _bind(state, PreregAssignment.none("no prereg"))
+    real_freeze = obligations.freeze
+    monkeypatch.setattr(obligations, "freeze", lambda *a, **k: (_ for _ in ()).throw(OSError("snapshot unavailable")))
+    asyncio.run(run_bootstrap.establish(state))
+    state.hook_state["node_inputs"]["experiment_spec"] = "变更任务"
+    state.hook_state["node_inputs"]["required_outputs"] = []
+    assert obligations.frozen(state)[0]["id"] == "original"
+    assert obligations.task_source(state)["text"] == "原始任务"
+    # A later successful optional snapshot must preserve A as well.
+    monkeypatch.setattr(obligations, "freeze", real_freeze)
+    assert obligations.freeze(state)["obligations"][0]["id"] == "original"
+    assert obligations.task_source(state)["text"] == "原始任务"

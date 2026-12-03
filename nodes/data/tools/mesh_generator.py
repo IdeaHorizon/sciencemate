@@ -119,7 +119,7 @@ async def _run_mesh_worker(state: State, generator: Any, **params: Any) -> Any:
     """Keep progress visible while the caller owns the complete async adapter."""
     from core.cancellation import signal_for
 
-    if signal_for(state) or (state.kill_event is not None and state.kill_event.is_set()):
+    if signal_for(state):
         raise asyncio.CancelledError
     task = asyncio.create_task(generator(state=state, **params))
     elapsed = 0
@@ -6547,12 +6547,13 @@ def _safe_case_dir_under_state(
     paths are never writable by a generator; the package publisher owns that
     boundary after deterministic review.
     """
-    root = Path(str(state.root)).expanduser().resolve()
+    from nodes.data.workspace import work_root, require_writable_output
+
+    business_root = work_root(state)
     stable_name = re.sub(
         r"[^A-Za-z0-9_.-]+", "_", str(default_name or _DEFAULT_PREPROCESSING_WORKSPACE_DIR)
     ).strip("_") or _DEFAULT_PREPROCESSING_WORKSPACE_DIR
-    work_root = root / _DATA_NODE_WORK_DIR
-    stable_path = work_root / stable_name
+    stable_path = require_writable_output(state, business_root / stable_name)
     raw = str(case_dir or "").strip()
     if not raw:
         return str(stable_path)
@@ -6561,7 +6562,8 @@ def _safe_case_dir_under_state(
         return str(stable_path)
     resolved = normalized.resolve()
     try:
-        resolved.relative_to(work_root.resolve())
+        resolved.relative_to(business_root.resolve())
+        require_writable_output(state, resolved)
         return str(resolved)
     except ValueError:
         pass
@@ -6613,7 +6615,7 @@ async def _generate_computational_mesh(
 
     # 确定 case 目录
     if not case_dir:
-        case_dir = str(Path(str(state.root)) / _DATA_NODE_WORK_DIR / _DEFAULT_PREPROCESSING_WORKSPACE_DIR)
+        case_dir = _safe_case_dir_under_state(state, "", default_name=_DEFAULT_PREPROCESSING_WORKSPACE_DIR)
     case_dir = _safe_case_dir_under_state(state, case_dir, default_name=_DEFAULT_PREPROCESSING_WORKSPACE_DIR)
 
     discipline = discipline.lower().strip()
@@ -6635,9 +6637,11 @@ async def _generate_computational_mesh(
         # Coordinates describe a contour, not an executable Gmsh/CAD model.
         provided_geometry_file = ""
     if discipline == "cfd" and not provided_geometry_file and not profile_path and str(params.get("geometry_source_policy") or "").startswith("public_reference"):
+        from nodes.data.workspace import work_root
         reference_candidates = [
             path for suffix in ("*.cas", "*.msh", "*.cgns")
-            for path in Path(str(state.root)).rglob(suffix)
+            for source_root in (work_root(state), Path(state.root))
+            for path in source_root.rglob(suffix)
             if not {"mesh_case", _DEFAULT_PREPROCESSING_WORKSPACE_DIR, "rejected_mesh"}.intersection(path.parts)
         ]
         if reference_candidates:

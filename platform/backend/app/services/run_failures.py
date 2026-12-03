@@ -97,6 +97,7 @@ _GENERIC = "execution_failed"
 #: 这里**只许登记已经存在的 code**：闸同时反向查，表里登记了、代码里却没人声明的，一样红。
 _FALLS_TO_GENERIC: dict[str, str] = {
     # ── worker 协议层：请求本身不合法（后端拼错了）──
+    "execution_conflict": "请求指向已被替换的执行；请刷新执行状态后重试",
     "invalid_request": "请求不是对象 / 缺字段：后端拼错了，用户改不了",
     "invalid_request_id": "后端拼错了",
     "invalid_tenant_id": "后端拼错了",
@@ -206,22 +207,6 @@ _COPY: dict[str, _Copy] = {
                         "keep the diagnostics."},
         retryable=False,
     ),
-    "strategy_generation_failed": _Copy(
-        title={"zh": "生成检索计划失败", "en": "Could not create a search plan"},
-        body={"zh": "模型没有返回有效的检索计划，本次检索已停止。",
-              "en": "The model did not return a valid search plan, so the search stopped."},
-        recovery={"zh": "请重试；若持续失败，请检查模型连接和额度，或缩短检索问题。",
-                  "en": "Try again. If it keeps failing, check the model connection and quota, or shorten the search question."},
-        retryable=True,
-    ),
-    "strategy_translation_failed": _Copy(
-        title={"zh": "生成检索词失败", "en": "Could not generate search terms"},
-        body={"zh": "模型没有返回有效的英文检索词，检索已停止。",
-              "en": "The model did not return valid English search terms, so the search stopped."},
-        recovery={"zh": "请重试。如果仍然失败，请检查模型的连接和额度，或直接输入英文检索词。",
-                  "en": "Try again. If it keeps failing, check the model connection and quota, or enter English search terms directly."},
-        retryable=True,
-    ),
     "empty_curation": _Copy(
         title={"zh": "生成项目检索词失败", "en": "Could not generate search terms for the project"},
         body={"zh": "资讯挖掘模型没有返回有效的检索词。",
@@ -284,6 +269,12 @@ _COPY: dict[str, _Copy] = {
         },
         # 三态里的 False：同一个空额度、同一个密钥，重发一万次都是这个结果。
         # 这是真结论，不是"不知道"。
+        retryable=False,
+    ),
+    "research_workspace_conflict": _Copy(
+        title={"zh": "旧研究版本需要核对", "en": "Preserved research needs review"},
+        body={"zh": "旧工作区的研究版本存在分歧或仍有写入，原文件和证据链均已保留。", "en": "Preserved research versions differ or are still being written. All original files and evidence are retained."},
+        recovery={"zh": "在研究工作区选择一个完整保留的版本继续，或先完成当前写入再核对差异。", "en": "Continue from a complete preserved workspace, or finish its current write before reviewing the differences."},
         retryable=False,
     ),
     "storage_conflict": _Copy(
@@ -665,6 +656,7 @@ _BY_TYPE: tuple[tuple[str, str], ...] = (
     ("ProjectBusyError", "project_busy"),
     ("TimeoutError", "harness_operation_timeout"),
     ("JSONDecodeError", "runtime_protocol_error"),
+    ("ResearchWorkspaceConflictError", "research_workspace_conflict"),
 )
 
 #: 上游瞬时故障。判据从**我们自己生成的错误格式**里取 —— `core/llm.py` 抛的是
@@ -795,7 +787,7 @@ def _exception_type_names(exc: BaseException) -> tuple[str, ...]:
     """这个异常声称自己是什么类型 —— 进程内的 MRO **加上**跨进程带过来的名字。
 
     只看 `type(exc).__mro__` 会漏掉半个系统：worker 是另一个进程，它那边的
-    `ProjectBusyError` 到达这里时一律是
+    `ProjectBusyError` 等类型 到达这里时一律是
     `HarnessSessionError`，真实身份在 `error_type` 字段里（worker 出海时写的
     `type(exc).__name__`）。MRO 里找不到它们不是因为判据没写，是因为**判据只
     看了一半的证据**。

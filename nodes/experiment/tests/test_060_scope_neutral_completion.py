@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import shlex
 import sys
 
@@ -177,19 +178,22 @@ def test_unknown_scope_still_cannot_abandon_an_open_action(tmp_path):
 
     result = _finish(state)
 
-    assert result["error_code"] == "terminal_closure_with_live_or_unknown_effect", result
-    assert tx.read_manifest(state) is None
+    assert (result["status"], result["outcome"]) == ("success", "partial"), result
+    assert tx.read_manifest(state)["commit"]
+    assert any(row["action"] == handle.action_id for row in result["contradictions"])
+    assert any(row["action_id"] == handle.action_id and row["state"] == "started"
+               for row in ledger.open_ledger(state).project_actions())
 
 
-def test_missing_task_acceptance_is_not_replaced_by_scope_neutral_success(tmp_path):
+def test_natural_task_does_not_require_a_second_model_acceptance_checklist(tmp_path):
     state = _state(tmp_path, with_required=False)
     _write(state)
 
     result = _finish(state)
 
-    assert result["status"] == "success_unsupported", result
-    assert any(gap.get("gap") == "task_verification_missing" for gap in result["gaps"]), result
-    assert tx.read_manifest(state) is None
+    _assert_sealed(state, result)
+    clean = json.loads(state.read_artifact(result['artifact_ids']['clean_results'])['content'])
+    assert clean['evaluation']['task_verification']['semantic_coverage'] == 'not_assessed'
 
 
 def test_invalid_bound_formal_input_is_not_excused_as_an_unknown_label(tmp_path):

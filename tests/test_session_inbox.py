@@ -18,13 +18,14 @@ message_id 全程带着、停止机械不过模型、停止作废排队的话。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import types
 from pathlib import Path
 
 import pytest
 
-from core import session_inbox
+from core import cancellation, session_inbox
 from core.session_inbox import KIND_MESSAGE, Inbox, make
 
 
@@ -170,6 +171,8 @@ def _stop_probe(tmp_path: Path, *, operation_active: bool = True):
         request_id="req-1",
         _inbox=Inbox(),
         _operation_active=operation_active,
+        _suppress_terminal_result=False,
+        _app_binding={"run_id": "run-1"},
         _wake=None,
         # 第一位是帧类型（"progress"），字段里另有 event="user.stop" ——
         # 参数名不能叫 event，会跟字段撞。
@@ -200,7 +203,7 @@ def test_stop_takes_effect_with_no_consumer_running(tmp_path: Path) -> None:
 
     occupancy = session.stop_now(author="u1")
 
-    assert state.hook_state["kill_signal"]["requested_by"] == "user_stop:u1"
+    assert cancellation.signal_for(state)["requested_by"] == "user_stop:u1"
     assert occupancy == "working"
     assert [e["frame"] for e in emitted] == ["progress"]
     assert emitted[0]["event"] == "user.stop"
@@ -224,10 +227,10 @@ def test_the_stop_op_applies_at_the_dispatch_point(tmp_path: Path) -> None:
     accepted: list[dict] = []
     session.emit = lambda frame, **f: accepted.append({"frame": frame, **f})
 
-    platform_runtime._handle_management_op(
-        session, "stop", {"author": "u1"}, "req-stop-1")
+    asyncio.run(platform_runtime._handle_management_op(
+        session, "stop", {"author": "u1", "run_id": "run-1"}, "req-stop-1"))
 
-    assert state.hook_state["kill_signal"]["requested_by"] == "user_stop:u1", (
+    assert cancellation.signal_for(state)["requested_by"] == "user_stop:u1", (
         "op=stop 走完真入口之后 kill_signal 没落地 —— 接线断了，"
         "而后端仍会如实回 200「已送达」"
     )
@@ -250,12 +253,12 @@ def test_the_interject_op_still_goes_through_the_queue(tmp_path: Path) -> None:
     session.receive = types.MethodType(
         platform_runtime.PlatformSession.receive, session)
 
-    platform_runtime._handle_management_op(
-        session, "interject", {"author": "u1", "text": "先别用 CNKI"}, "req-say-1")
+    asyncio.run(platform_runtime._handle_management_op(
+        session, "interject", {"author": "u1", "text": "先别用 CNKI"}, "req-say-1"))
 
     assert len(session._inbox) == 1
     assert session._inbox.take().text == "先别用 CNKI"
-    assert "kill_signal" not in state.hook_state, "插话不该顺手把这一轮停了"
+    assert cancellation.signal_for(state) is None, "插话不该顺手把这一轮停了"
 
 
 def test_stop_never_asks_the_model(tmp_path: Path) -> None:
@@ -270,7 +273,7 @@ def test_stop_never_asks_the_model(tmp_path: Path) -> None:
 
     session.stop_now(author="u1")
 
-    assert state.hook_state["kill_signal"]
+    assert cancellation.signal_for(state)
     assert not any(r.get("event") == "user_interrupt_received"
                    for r in _transcript(state))
 
@@ -295,20 +298,19 @@ def test_stop_supersedes_the_words_queued_for_this_turn(tmp_path: Path) -> None:
 
 
 def test_stop_wakes_a_parked_loop(tmp_path: Path) -> None:
-    """停靠中的无人值守循环必须被叫醒 —— 否则时延变成"等到下一个复查点"。
-
-    `next_action` 第一问就是"continuous 还在跑吗"，而停止刚把它关掉；不叫醒
-    它，那个答案要几小时后才被问到（退避可以退到 4 小时）。
-    """
-    import asyncio
+    import platform_runtime
 
     async def go():
-        session, _state, _ = _stop_probe(tmp_path)
-        session._wake_signal().clear()
-        session.stop_now(author="u1")
-        return session._wake_signal().is_set()
-
-    assert asyncio.run(go()) is True
+        owner, state, _ = _stop_probe(tmp_path)
+        cancellation.begin(state)
+        parked = asyncio.create_task(
+            platform_runtime.PlatformSession._park_until_woken(owner, 3600)
+        )
+        await asyncio.sleep(.01)
+        owner.stop_now(author="user")
+        assert await asyncio.wait_for(parked, 1)
+        assert not owner._wake_signal().is_set(), "stopping must not impersonate an inbox message"
+    asyncio.run(go())
 
 
 # ── 消费者：一份实现，嵌套时只有最外层负责 ──────────────────────────────────

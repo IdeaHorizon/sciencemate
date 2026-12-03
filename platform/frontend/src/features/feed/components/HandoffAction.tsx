@@ -83,22 +83,24 @@ export function HandoffAction({
   }
 
   return (
-    <div className="feed-handoff">
-      <span className="feed-handoff-label">{fc("handoff.which_project", lang)}</span>
-      {options.slice(0, 6).map((project) => (
-        <button
-          key={project.id}
-          type="button"
-          className="feed-chip"
-          disabled={busy}
-          onClick={() => void handoff(project.id)}
-        >
-          {project.name}
-        </button>
-      ))}
+    <fieldset className="feed-handoff">
+      <legend className="feed-handoff-label">{fc("handoff.which_project", lang)}</legend>
+      <div className="feed-chip-row feed-handoff-options">
+        {options.map((project) => (
+          <button
+            key={project.id}
+            type="button"
+            className="feed-chip"
+            disabled={busy}
+            onClick={() => void handoff(project.id)}
+          >
+            {project.name}
+          </button>
+        ))}
+      </div>
       <button type="button" className="feed-action feed-action-quiet" onClick={() => setPicking(false)}>
         {fc("action.cancel", lang)}
       </button>
-    </div>
+    </fieldset>
   );
 }

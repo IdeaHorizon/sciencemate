@@ -118,13 +118,10 @@ def test_caller_can_force_a_full_replan() -> None:
     assert resolve_mode(state, {"mode": "plan"})["mode"] == MODE_PLAN
 
 
-def test_revise_cannot_be_declared_into_existence() -> None:
-    """否则 revise 就是"跳过整套预注册"的绕行路径。"""
-    state = _make_state()
-    resolution = resolve_mode(state, {"mode": "revise"})
-    assert resolution["mode"] == MODE_PLAN
-    assert resolution["downgraded"] is True
-    assert "pre_registration" in resolution["reason"]
+def test_explicit_reanalysis_does_not_require_a_protocol() -> None:
+    resolution = resolve_mode(_make_state(), {"mode": "revise"})
+    assert resolution["mode"] == MODE_REVISE
+    assert not resolution["downgraded"]
 
 
 def test_second_round_validates_without_refreezing_anything() -> None:
@@ -143,12 +140,12 @@ def test_second_round_validates_without_refreezing_anything() -> None:
     for name in ("structured_falsification_present", "not_conclusion_restatement",
                  "hif_plausibility_gate"):
         assert name in result["not_applicable"]
-    # 冻结协议这条**仍然要审**，只是改成看盘上的产物而不是看本轮的对话
-    assert "prereg_frozen_and_registered" not in result["not_applicable"]
+    # A protocol in project history has not been selected for this analysis.
+    assert "prereg_frozen_and_registered" in result["not_applicable"]
     assert "prereg_frozen_and_registered" not in result["failed_checks"]
 
 
-def test_second_round_still_fails_when_the_protocol_is_gone() -> None:
+def test_unassigned_amendment_does_not_require_refreezing() -> None:
     """放宽取料口不等于放宽判据：没有冻结协议照样过不去。"""
     state = _make_state()
     _seed_round_one(state)
@@ -162,8 +159,8 @@ def test_second_round_still_fails_when_the_protocol_is_gone() -> None:
         )
         assert not state.read_artifact(entry["id"])["metadata"].get("frozen")
     result = asyncio.run(_validate_analysis_outputs(state))
-    assert result["passed"] is False
-    assert "prereg_frozen_and_registered" in result["failed_checks"]
+    assert "prereg_frozen_and_registered" not in result["failed_checks"]
+    assert state.latest_frozen_artifact(entry["id"])["version"] == 1
 
 
 def test_authoring_a_new_prereg_puts_the_hypothesis_checks_back() -> None:

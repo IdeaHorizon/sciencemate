@@ -418,22 +418,6 @@ async def project_chat_stream(
     #
     # 判别在入口解析时已经完成（`data.answer.kind`）。下面每个分支只处理一种
     # 提交；穷举由 `assert_never` 保证 —— 加第三种提交而漏了分支是类型错误。
-    # An old worker must not keep executing old authorization code. Its CAS
-    # token also must not become plain text for a new model turn. Retire it and
-    # require the recovered worker's current card before accepting a choice.
-    if isinstance(data.answer, ChoiceAnswer) and conversation is not None and (
-        _hsm.paused_worker_is_stale(str(project.id), str(conversation.session_id))
-    ):
-        retired = await _hsm.retire_paused_worker(str(project.id), str(conversation.session_id))
-        if retired is not None:
-            raise HTTPException(status_code=409, detail={
-                **run_failures.copy_for("offer_superseded", lang),
-                "message": _say({
-                    "zh": "会话执行器已升级。请恢复会话，核对重新呈递的操作后再批准。",
-                    "en": "The session worker was upgraded. Resume the session and inspect its current operation before approving.",
-                }, lang),
-                "sessionId": data.conversation_id,
-            })
     match data.answer:
         case ChoiceAnswer():
             # 点选项 = 回答**停着等人的那个 pause**。它只能投给一个活着且停着

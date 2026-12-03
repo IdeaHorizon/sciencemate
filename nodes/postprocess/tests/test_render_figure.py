@@ -71,6 +71,24 @@ def _state(tmp_path) -> State:
     return State.new(node_type="postprocess", base_dir=tmp_path)
 
 
+@pytest.mark.parametrize("reference", ["figure.png", "figures/figure.png"])
+def test_project_and_node_output_paths_refer_to_the_same_actual_file(tmp_path, reference):
+    from core.project_workspace import working_directory
+    from nodes.postprocess.tools.figure import _resolve_output_declarations
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    subprocess.run(["git", "-C", str(project), "-c", "user.name=QA",
+                    "-c", "user.email=qa@example.invalid", "commit",
+                    "--allow-empty", "-qm", "initial"], check=True)
+    state = State.new("postprocess", tmp_path / "runs", project_worktree=project)
+    workspace = working_directory(state)
+    declared = _resolve_output_declarations(workspace, [reference], state)
+    assert declared == [("figure.png", workspace / "figure.png")]
+    with pytest.raises((PermissionError, ValueError, RuntimeError)):
+        _resolve_output_declarations(workspace, ["project/experiments/figure.png"], state)
+
+
 def _dataset(state: State) -> str:
     return state.save_artifact(
         artifact_type="dataset", name="d1", content="x,y\n1,2\n2,4", metadata={}
@@ -103,6 +121,43 @@ def _render(state, **overrides):
     return result
 
 
+@pytest.mark.parametrize('legacy_annotation', [False, True])
+def test_existing_source_file_binds_without_artifact_registration(tmp_path, legacy_annotation):
+    state = _state(tmp_path)
+    from core.project_workspace import working_directory
+    source = working_directory(state) / 'supplied.csv'
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('x,y\n1,2\n2,4\n')
+    before = state.list_artifacts('dataset')
+    kwargs = {'source_paths': [str(source)]}
+    if legacy_annotation:
+        kwargs = {'annotated_values': [{'label': 'y', 'value': 2,
+            'source_artifact_id': str(source), 'source_field': 'first row y'}]}
+    result = _render(state, code='from __future__ import annotations\n'+_CLEAN_CODE, **kwargs)
+    assert result['status'] == 'success', result
+    metadata = state.read_artifact(result['figure_id'])['metadata']
+    assert not metadata['source_artifact_ids'] and state.list_artifacts('dataset') == before
+    assert len(metadata['source_files']) == 1
+    assert metadata['source_files'][0]['content_hash'].startswith('sha256:')
+    if legacy_annotation:
+        assert metadata['file_annotated_values'][0]['verification'] == 'unverified_file_field'
+        assert not metadata['annotated_values_check']['ran']
+    from copy import deepcopy
+    from shared.lib.publication_figures import figure_binding_hash
+    changed = deepcopy(metadata);changed['source_files'][0]['content_hash'] = 'sha256:'+'0'*64
+    assert figure_binding_hash(changed) != metadata['figure_hash']
+
+
+def test_file_source_uses_project_read_boundary_without_registering_data(tmp_path):
+    state = _state(tmp_path)
+    from core.project_workspace import working_directory
+    target = working_directory(state) / '.env'
+    target.parent.mkdir(parents=True, exist_ok=True);target.write_text('TOKEN=private-value')
+    result = _render(state, source_paths=[str(target)])
+    assert result['status'] == 'error' and 'private-value' not in json.dumps(result)
+    assert not state.list_artifacts('figure', own_only=True)
+
+
 @pytest.mark.parametrize("printed, accepted", [(2.2692871655836173, True), (2.268776, False)])
 def test_rendered_scientific_annotation_matches_frozen_source(tmp_path, printed, accepted):
     state = _state(tmp_path)
@@ -119,9 +174,11 @@ def test_rendered_scientific_annotation_matches_frozen_source(tmp_path, printed,
         "source_field": "fss/tc", "tolerance": 1e-6,
     }])
     if not accepted:
-        assert result["status"] == "error"
-        assert "2.268776" in result["error"] and "2.269287" in result["error"]
-        assert not state.list_artifacts("figure", own_only=True)
+        assert result["status"] == "success", result
+        metadata = state.read_artifact(result["figure_id"])["metadata"]
+        check = metadata["annotated_values_check"]
+        assert check["ran"] is False
+        assert "2.268776" in check["note"] and "2.269287" in check["note"]
         return
     assert result["status"] == "success", result
     metadata = state.read_artifact(result["figure_id"])["metadata"]
@@ -465,7 +522,7 @@ def test_non_matplotlib_output_records_geometry_absence_not_a_warning(tmp_path):
     assert [f for f in result["findings"] if "TEXT" in f["collector"]] == []
 
 
-# ── VLM 证人：在场即跑、缺席即缺席、瞬态失败如实记 ─────────────────────────
+# Visual inspection is explicit; configuring a role never makes rendering call it.
 
 
 def test_absent_visual_review_role_leaves_no_witness_entries(tmp_path, monkeypatch):
@@ -479,7 +536,7 @@ def test_absent_visual_review_role_leaves_no_witness_entries(tmp_path, monkeypat
     # 缺席是可读事实 —— 而且要读得出**是哪一种**缺席（没配角色 / 没有 PNG 可审
     # / 跑了没跑完）。只回 None 时这三者在记录里长得一模一样。
     assert result["vlm_review"] == {
-        "ran": False, "reason": "role_not_configured", "role": "visual_review",
+        "ran": False, "reason": "not_requested", "role": "visual_review",
     }, result["vlm_review"]
     assert [f for f in result["findings"] if f["collector"] == "VLM-WITNESS"] == []
     assert [f for f in result["findings"] if f["collector"] == "OB-REVIEW-TRANSIENT"] == []
@@ -507,53 +564,112 @@ def visual_review_role(monkeypatch):
     model_roles.install_from_environment(force=True)
 
 
-def test_present_role_runs_the_witness_and_maps_observations(
+def test_render_ignores_configured_role_until_inspection_is_requested(
     tmp_path, monkeypatch, visual_review_role
 ):
-    from nodes.postprocess import vlm_witness
+    from shared.tools.library import visual_source
 
     async def fake_review_image(**kwargs):
         return {
             "status": "success",
-            "observations": [
-                {
-                    "panel_id": "GLOBAL",
-                    "region": {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2},
-                    "observation": "legend covers the data marks",
-                }
-            ],
-            "attempts": [{"attempt": 1, "response_valid": True}],
+            "completed": True,
+            "observations": "The legend covers the visible data marks.",
+            "requested_model": "minimax-m3",
         }
 
-    monkeypatch.setattr(vlm_witness, "review_image", fake_review_image)
+    calls = []
+    async def observed_review(**kwargs):
+        calls.append(kwargs)
+        return await fake_review_image(**kwargs)
+    monkeypatch.setattr(visual_source, "_observe_visual_source", observed_review)
     state = _state(tmp_path)
     result = _render(state, source_artifact_ids=[_dataset(state)])
-    assert result["status"] == "success"
-    assert result["vlm_review"]["ran"] is True
-    assert result["vlm_review"]["completed"] is True
-    assert result["vlm_review"]["model"] == "minimax-m3"
-    witness = [f for f in result["findings"] if f["collector"] == "VLM-WITNESS"]
-    assert len(witness) == 1
-    assert witness[0]["rule_ref"] == "base.visual_occlusion"
-    assert "verdict" not in witness[0], "证人只留观察，不留判决"
+    assert result["status"] == "success" and calls == []
+    assert result["vlm_review"] == {"ran": False, "reason": "not_requested", "role": "visual_review"}
+    inspected = asyncio.run(execute("inspect_figure", state, figure_id=result["figure_id"]))
+    assert len(calls) == 1 and inspected["completed"] is True
+    assert inspected["requested_model"] == "minimax-m3"
+    assert inspected["observations"] == "The legend covers the visible data marks."
+    assert "verdict" not in inspected and "mapped_findings" not in inspected
 
 
 def test_transient_witness_failure_is_classified_not_hidden(
     tmp_path, monkeypatch, visual_review_role
 ):
-    from nodes.postprocess import vlm_witness
+    from shared.tools.library import visual_source
 
     async def failing_review_image(**kwargs):
-        return {"status": "review_unavailable", "error": "reviewer endpoint timed out",
-                "observations": [], "attempts": []}
+        return {"status": "error", "completed": False, "error": "reviewer endpoint timed out",
+                "observations": ""}
 
-    monkeypatch.setattr(vlm_witness, "review_image", failing_review_image)
+    monkeypatch.setattr(visual_source, "_observe_visual_source", failing_review_image)
     state = _state(tmp_path)
     result = _render(state, source_artifact_ids=[_dataset(state)])
     assert result["status"] == "success", "瞬态审图失败只影响 findings 完整性，不挡铸记录"
-    assert result["vlm_review"]["completed"] is False
-    transient = [f for f in result["findings"] if f["collector"] == "OB-REVIEW-TRANSIENT"]
-    assert transient and "timed out" in transient[0]["message"]
+    assert result["vlm_review"]["ran"] is False
+    inspected = asyncio.run(execute("inspect_figure", state, figure_id=result["figure_id"]))
+    assert inspected["status"] == "review_incomplete" and inspected["completed"] is False
+    assert inspected["observations"] == ""
+    assert "timed out" in inspected["error"]
+
+
+def test_figure_inspection_recovers_original_shared_receipt_without_another_request(
+    tmp_path, monkeypatch, visual_review_role
+):
+    from nodes.postprocess.tools import figure
+    from shared.tools.library import visual_source
+
+    state = _state(tmp_path)
+    rendered = _render(state, source_artifact_ids=[_dataset(state)])
+    call_id = "original-figure-observation"
+    state.hook_state["_current_tool_call_id_being_executed"] = call_id
+    calls = []
+
+    async def observe(**kwargs):
+        calls.append(kwargs)
+        report = {"status": "success", "completed": True, "tool_call_id": call_id,
+                  "inspection_id": visual_source._visual_output(state, kwargs["invocation"]).name,
+                  "invocation_identity": kwargs["invocation"],
+                  "source_sha256": rendered["files"][0]["content_hash"].removeprefix("sha256:"),
+                  "observations": "The original plotted marks were observed."}
+        output = visual_source._visual_output(state, kwargs["invocation"])
+        output.mkdir(parents=True, exist_ok=True)
+        visual_source._write_json(output / "result.json", report)
+        return report
+
+    monkeypatch.setattr(visual_source, "_observe_visual_source", observe)
+    first = asyncio.run(figure._inspect_figure(state, rendered["figure_id"]))
+    # A later file edit is not authority to resubmit the old paid operation.
+    Path(rendered["files"][0]["absolute_path"]).write_bytes(b"different pixels")
+    second = asyncio.run(figure._inspect_figure(state, rendered["figure_id"]))
+    recovered = asyncio.run(figure._recover_figure_inspection(
+        {"figure_id": rendered["figure_id"]}, state=state, tool_call_id=call_id))
+    assert first == second == recovered["result"]
+    assert len(calls) == 1
+    state.hook_state["_current_tool_call_id_being_executed"] = "new-operation"
+    new = asyncio.run(figure._inspect_figure(state, rendered["figure_id"]))
+    assert new["status"] == "not_observed" and new["reason"] == "figure_target_changed"
+    assert len(calls) == 1
+
+
+def test_figure_observation_cancellation_is_not_swallowed_or_retried(
+    tmp_path, monkeypatch, visual_review_role
+):
+    from nodes.postprocess.tools import figure
+    from shared.tools.library import visual_source
+
+    state = _state(tmp_path)
+    rendered = _render(state, source_artifact_ids=[_dataset(state)])
+    calls = []
+
+    async def cancelled(**kwargs):
+        calls.append(kwargs)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(visual_source, "_observe_visual_source", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(figure._inspect_figure(state, rendered["figure_id"]))
+    assert len(calls) == 1
 
 
 # ── 防伪：绕过 render_figure 直写的记录被机械识别 ──────────────────────────
@@ -709,3 +825,136 @@ def test_deprecated_quality_mode_is_witnessed_not_rejected(tmp_path):
     result = _render(state, request_id="req-a")
     assert result["status"] == "success"
     assert any(f["collector"] == "OB-DEPRECATION" for f in result["findings"])
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_resumes_one_prepared_render_after_nested_approval(tmp_path, monkeypatch):
+    """Real dispatcher/approval path; only sandbox execution is a local adapter.
+
+    The compiler deliberately changes on every invocation. Approval must execute
+    the first prepared bytes, survive reopened State, and never ask the model to
+    reproduce arguments or spend a render attempt while paused.
+    """
+    from core import approvals, pause
+    from core.project_workspace import validate_tool_cwd
+    from nodes.postprocess import diagram_compiler
+    from shared.lib import dangerous_commands as danger
+    from shared.tools.library import python_exec
+
+    pause.clear_all()
+    state = _state(tmp_path)
+    state.hook_state["_current_tool_call_id_being_executed"] = "original-render"
+    state.hook_state["node_inputs"] = {"visual_requests": [{
+        "request_id": "demo", "asset_kind": "schematic", "preferred_form": "compiled",
+        "intent": "one component", "purpose": "publication",
+    }]}
+    declared = await execute("declare_figure_contract", state, request_id="demo", asset_kind="schematic",
+                             contract={"nodes": [{"id": "a", "label": "A", "isolated": True}], "bands": [["node:a"]]})
+    assert declared["status"] == "success", declared
+    compiled, executions, boundaries = [], [], []
+    def compile_once(*args, **kwargs):
+        compiled.append(1)
+        return _CLEAN_CODE + f"\n# compilation {len(compiled)}\n", None
+    monkeypatch.setattr(diagram_compiler, "compile_render_script", compile_once)
+    sandbox = python_exec._execute_python
+    async def nested_permission(state, code, **kwargs):
+        boundaries.append(code)
+        if not danger.is_confirmed(state, code):
+            return danger.build_pause_payload(state, tool="execute_python", text=code,
+                                              category="audit", preview="prepared render")
+        executions.append(code)
+        return await sandbox(state, code, **kwargs)
+    monkeypatch.setattr(python_exec, "_execute_python", nested_permission)
+    result = await execute("render_figure", state, request_id="demo", asset_kind="schematic",
+        contract_id=declared["contract_id"], backend="matplotlib", output_name="demo",
+        output_files=["demo.png"], caption="A", alt_text="A", source_artifact_ids=[])
+    assert result["status"] == "pause", result
+    assert not executions and not any(state.hook_state.get("figure_render_attempts", {}).values())
+    approved = approvals.decide(state, result["pause_event"], "approve")
+    # Core's immutable operation is the source of truth, not a second model call.
+    reopened = State(run_id=state.run_id, node_type=state.node_type, root=state.root,
+                     session_id=state.session_id)
+    resumed = await approvals.run_approved(reopened, approved["operation_id"])
+    assert resumed["status"] == "success", resumed
+    assert len(compiled) == 1 and len(executions) == 1
+    assert boundaries[0] == boundaries[1] == executions[0]
+    assert len(reopened.hook_state["figure_render_attempts"]["demo"]) == 1
+    assert await approvals.run_approved(reopened, approved["operation_id"]) == resumed
+    assert len(executions) == 1
+    pause.clear_all()
+
+
+def test_unexecuted_receipt_cannot_mint_existing_pixels_as_a_new_render(tmp_path, monkeypatch):
+    from core.project_workspace import validate_tool_cwd
+    from shared.tools.library import python_exec
+    state = _state(tmp_path)
+    workspace = validate_tool_cwd(state, None)
+    workspace.mkdir(parents=True, exist_ok=True)
+    from PIL import Image
+    Image.new("RGB", (64, 64), "white").save(workspace / "demo.png")
+    async def not_executed(*args, **kwargs):
+        return {"status": "success", "returncode": 0, "executed": False}
+    monkeypatch.setattr(python_exec, "_execute_python", not_executed)
+    result = _render(state)
+    assert result["status"] == "error" and result["error_code"] == "render_execution_unverified"
+    assert not state.list_artifacts("figure", own_only=True)
+
+
+def test_execution_fact_is_bound_to_the_saved_figure_hash(tmp_path):
+    state = _state(tmp_path)
+    result = _render(state)
+    assert result["status"] == "success", result
+    meta = state.read_artifact(result["figure_id"])["metadata"]
+    from shared.lib.publication_figures import figure_binding_hash
+    changed = {**meta, "execution_receipt": {**meta["execution_receipt"], "executed": False}}
+    assert meta["execution_receipt"]["executed"] is True
+    assert figure_binding_hash(changed) != meta["figure_hash"]
+
+
+@pytest.mark.asyncio
+async def test_svg_dispatcher_bubbles_pause_and_executes_frozen_raster_once(tmp_path, monkeypatch):
+    from core import approvals, pause
+    from shared.lib import dangerous_commands as danger
+    from shared.tools.library import python_exec
+    from PIL import Image
+    import ast
+
+    pause.clear_all()
+    state = _state(tmp_path)
+    state.hook_state["_current_tool_call_id_being_executed"] = "original-svg"
+    seen, effects = [], []
+    async def raster_adapter(state, code, **kwargs):
+        seen.append(code)
+        if not danger.is_confirmed(state, code):
+            return danger.build_pause_payload(state, tool="execute_python", text=code,
+                                              category="audit", preview="SVG raster")
+        call = next(node for node in ast.walk(ast.parse(code))
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "svg2png")
+        target = next(ast.literal_eval(item.value) for item in call.keywords if item.arg == "write_to")
+        path = Path(target)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 64), "white").save(path)
+        effects.append(path)
+        return {"status": "success", "returncode": 0, "executed": True}
+    monkeypatch.setattr(python_exec, "_execute_python", raster_adapter)
+    result = await execute("render_illustration", state, request_id="draft",
+        svg_text='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="90" height="90"/></svg>',
+        caption="Draft", alt_text="Draft")
+    assert result["status"] == "pause", result
+    assert not effects and not any(state.hook_state.get("figure_render_attempts", {}).values())
+    approved = approvals.decide(state, result["pause_event"], "approve")
+    resumed = await approvals.run_approved(state, approved["operation_id"])
+    assert resumed["status"] == "success" and resumed["rasterization_status"] == "success", resumed
+    assert len(effects) == 1 and seen[0] == seen[1]
+    assert {item["format"] for item in resumed["files"]} == {"png", "svg"}
+    assert await approvals.run_approved(state, approved["operation_id"]) == resumed
+    assert len(effects) == 1
+    pause.clear_all()
+
+
+def test_corrupt_bytes_are_not_claimed_as_a_readable_figure(tmp_path):
+    state = _state(tmp_path)
+    result = _render(state, code="from pathlib import Path; Path('demo.png').write_bytes(b'not an image')")
+    assert result["status"] == "error" and "No readable" in result["error"]
+    assert not state.list_artifacts("figure", own_only=True)

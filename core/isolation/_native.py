@@ -526,9 +526,9 @@ def payload_environment(
     凭据判据与 core.secrets 同源。调用方（``CommandSpec.environment``）显式设的变量
     最后叠上去、它说了算 —— 那是它自己的决定和后果。
     """
-    from core.secrets import is_secret_name
+    from core.secrets import inherited_child_environment
 
-    env = {name: value for name, value in os.environ.items() if not is_secret_name(name)}
+    env = inherited_child_environment()
     # 模型在这个 shell 里敲 `python3`，指的必须是**带着这个项目依赖的那一个**
     # —— 也就是跑着 harness 的这一个。virtualenv 就是这么工作的：把自己的
     # bin 放在 PATH 最前面，于是 `python3` 有你装的那些包。
@@ -584,6 +584,10 @@ def payload_environment(
             cache.mkdir(parents=True, exist_ok=True)
         if cache is not None:
             env["XDG_CACHE_HOME"] = str(cache)
+    if sys.platform == "darwin":
+        # zsh heredoc uses TMPPREFIX rather than TMPDIR. Keep both its small
+        # and large temporary inputs inside the already-writable private scratch.
+        env["TMPPREFIX"] = str(scratch_dir / "tmp" / "zsh")
     for name, value in (extra or {}).items():
         env[str(name)] = str(value)
     # Windows：模型在这个 shell 里敲的 python 也起在 UTF-8 模式 —— 它写中文文件（数据、
@@ -645,6 +649,8 @@ class NativeLaunch:
     超了规则预算（#900-B1）。那种时候不能沉默，也不能改 capabilities 去骗全局记账：
     挂在这条 launch 上，由咽喉写进 transcript（``isolation_gap``）。"""
 
+    _stopped: bool = field(default=False, init=False, repr=False)
+
     def limit_hit(self, returncode: int | None) -> tuple[str, str] | None:
         """必须在 :meth:`cleanup` 之前问：cleanup 会把记着这件事的 cgroup 一起收走。"""
         if self.limit_witness is None:
@@ -655,10 +661,15 @@ class NativeLaunch:
         del remove
         if not self.stop_argv:
             return False  # 没有后端侧可停的东西 → 咽喉直接杀进程组
-        return run_ok(self.stop_argv, timeout=10.0)
+        if not self._stopped:
+            self._stopped = run_ok(self.stop_argv, timeout=10.0)
+        return self._stopped
 
-    def cleanup(self) -> None:
-        if self.stop_argv:
-            run_ok(self.stop_argv, timeout=10.0)
+    def cleanup(self) -> bool:
+        # Do not erase scope evidence or scratch while a failed stop still owns
+        # potentially live processes. The synchronous command owner reports it.
+        if self.stop_argv and not self.terminate():
+            return False
         if self.scratch_dir is not None:
             shutil.rmtree(self.scratch_dir, ignore_errors=True)
+        return True

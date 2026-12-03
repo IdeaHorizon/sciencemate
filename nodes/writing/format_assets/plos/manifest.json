@@ -1,0 +1,20 @@
+{
+  "source_url": "https://journals.plos.org/plosone/s/file?id=1457%2FPLOS_latex_template.zip",
+  "retrieved_on": "2026-11-30",
+  "archive_sha256": "ea3a8a0fdbac77f95de47639541b09ef1583e059ace6783367490af9fa0b9a60",
+  "files": [
+    {
+      "path": "upstream/plos2025.bst",
+      "sha256": "8470ef5e547189a61d8eef2cfd7a65fbb84b77b881ccb42ed6815da86a04c490"
+    },
+    {
+      "path": "upstream/plos_bibtex_sample.bib",
+      "sha256": "cfecbdb00bc4955a0f9b36ab40ee99c293f3c5034ad49da1afc741b59792a3ac"
+    },
+    {
+      "path": "upstream/plos_latex_template.tex",
+      "sha256": "39e3d8ede54a3b4230f4e0dbb66fdba874cd9a16f2c5699263edb1bee4845842"
+    }
+  ],
+  "note": "Unmodified upstream source assets. Documentation PDFs and sample images omitted; no sample scientific content is installed into manuscripts."
+}

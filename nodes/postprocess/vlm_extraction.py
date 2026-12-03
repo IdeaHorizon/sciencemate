@@ -1,8 +1,10 @@
-"""按合同向审图模型提**封闭问题**，而不是让它开放找茬。
+"""Optional contract-question and comparison helpers. No provider calls or retry pipeline.
+
+按合同向审图模型提**封闭问题**，而不是让它开放找茬。
 
 ## 病（2026-09-16 实证）
 
-现行审图 prompt 的任务是 "report only visible defects"。开放式找茬有两个后果，
+历史审图 prompt 的任务是 "report only visible defects"。开放式找茬有两个后果，
 八版实测全中：
 
 1. **模型只报最显眼的那一类。** qwen3.8-27b 八次共报出 17 条观察，几乎全是
@@ -32,18 +34,15 @@ checklist（"label and component correspondence"）。它没法核一份它没�
 ## 权限没变：它仍然只是证人
 
 抽取结果与合同不一致 → **finding**（模型会数错，尤其是密集小图）。
-真正能拒绝铸记录的只有机械核查（合同 vs 渲染），因为那一侧不会看错。
+机械核查和 VLM 都保留观察与分歧，不构成保存或交付资格。
 证据归框架，判决归义务 —— 这条没动。
 """
 
 from __future__ import annotations
 
 import json
-import time
-from pathlib import Path
 from typing import Any
 
-from .contracts import VisualContractError, VisualTruncationError
 from .figure_contract import (
     COMPILED_FAMILIES,
     ILLUSTRATION_FAMILIES,
@@ -57,47 +56,6 @@ MAX_DEGREE_QUESTIONS = 6
 
 #: 抽取 prompt 的版本。进记录，换了版本下游能看出读数口径变了。
 EXTRACTION_PROMPT_VERSION = "figure-extract-v1"
-
-#: 送审图片长边上限（px）。模型端本来就会缩，把原图整张塞过去只是白烧
-#: token 和时间 —— 2026-09-16 实测：一张 13058×2451 的图让 render_figure
-#: 连续两次 provider ReadTimeout（150s），而渲染本身早就成功了。
-MAX_REVIEW_PIXELS = 1600
-
-#: 抽取一共最多占用多少墙钟秒。**证人不能扣住账本**：审图是证据不是判决，
-#: 它慢或不可达都不该让一条已经渲染成功的记录铸不出来。2026-09-16 实测：
-#: 一次 render_figure 在 4 次重试 × 150s 超时里卡了十几分钟，产物早就在盘上，
-#: agent 连续三轮在原地等 —— 缺席本该是一行可读事实，不是一次挂起。
-EXTRACTION_DEADLINE_S = 100.0
-
-
-def _bounded_image(path: Path) -> tuple[Path, dict[str, Any]]:
-    """把送审图片缩到有界尺寸，并**如实记下审图人看的是什么**。
-
-    缩放这件事必须写进记录：说「审图人看过」而它看的是另一张分辨率的图，
-    下游就没法判断一条「看不出来」到底是模型的问题还是分辨率的问题。
-    """
-
-    try:
-        from PIL import Image
-    except Exception:
-        return path, {"downscaled": False, "reason": "PIL unavailable"}
-    try:
-        with Image.open(path) as image:
-            width, height = image.size
-            if max(width, height) <= MAX_REVIEW_PIXELS:
-                return path, {"downscaled": False, "reviewed_px": [width, height]}
-            copy = image.copy()
-            copy.thumbnail((MAX_REVIEW_PIXELS, MAX_REVIEW_PIXELS))
-            target = path.with_name(path.stem + ".review.png")
-            copy.save(target)
-            return target, {
-                "downscaled": True,
-                "source_px": [width, height],
-                "reviewed_px": list(copy.size),
-            }
-    except Exception as exc:
-        return path, {"downscaled": False, "reason": str(exc)[:120]}
-
 
 def _colour_name(hex_colour: str) -> str:
     """把调色板颜色说成人话 —— 模型看图时认得的是颜色，不是 #4C72B0。"""
@@ -336,102 +294,3 @@ def compare_extraction(
             }
         )
     return findings
-
-
-async def extract_against_contract(
-    *,
-    image_path: Path,
-    contract: dict[str, Any],
-    config: Any,
-) -> dict[str, Any]:
-    """跑一次抽取。返回 {status, questions, extracted, findings, attempts}。
-
-    复用 vlm_witness 的调用原语（同一个 role 绑定、同一套错误分类），不新建
-    第二条模型调用路径。
-    """
-
-    from . import vlm_witness
-
-    from core import model_roles
-
-    binding = model_roles.resolve(config.role)
-    if binding is None:
-        raise VisualContractError(
-            "model role 'visual_review' is not bound; the caller must resolve the role "
-            "before calling extract_against_contract"
-        )
-    questions = build_questions(contract)
-    prompt = extraction_prompt(questions)
-    review_path, image_note = _bounded_image(image_path)
-    attempts: list[dict[str, Any]] = []
-    budget = config.max_tokens
-    deadline = time.monotonic() + EXTRACTION_DEADLINE_S
-    for attempt in range(config.max_retries + 1):
-        if time.monotonic() >= deadline:
-            attempts.append({"attempt": attempt + 1, "error": "extraction deadline reached"})
-            break
-        try:
-            content, finish_reason, usage = await vlm_witness._call_once(
-                config=config,
-                binding=binding,
-                api_key=binding.api_key,
-                image_path=review_path,
-                prompt=prompt,
-                max_tokens=budget,
-                timeout_s=max(10.0, deadline - time.monotonic()),
-            )
-            payload = vlm_witness._extract_json(content)
-            attempts.append(
-                {
-                    "attempt": attempt + 1,
-                    "finish_reason": finish_reason,
-                    "usage": usage,
-                    "response_valid": True,
-                }
-            )
-            return {
-                "status": "success",
-                "questions": questions,
-                "extracted": payload,
-                "findings": compare_extraction(questions, payload),
-                "attempts": attempts,
-                "prompt_version": EXTRACTION_PROMPT_VERSION,
-                "reviewed_image": image_note,
-            }
-        except VisualTruncationError as exc:
-            # 原样重试永远是同一个结果（预算是确定的）—— 必须加预算再试。
-            attempts.append(
-                {"attempt": attempt + 1, "error": str(exc), "finish_reason": exc.finish_reason}
-            )
-            budget = min(int(budget * 2), config.max_tokens_ceiling)
-        except Exception as exc:
-            # 传输层错误（ReadTimeout/连不上）与契约错误一样，只是「这次没读成」。
-            # 一律归类记账、不外抛 —— 外抛会让整次铸记录失败，那就是让证人当了判官。
-            attempts.append(
-                {
-                    "attempt": attempt + 1,
-                    "error": f"{type(exc).__name__}: {exc}"[:300],
-                }
-            )
-    return {
-        "status": "extraction_incomplete",
-        "questions": questions,
-        "extracted": {},
-        # 没跑完就是没跑完：交回一条**可读的缺席**，绝不返回空 findings 让
-        # 调用方误以为读过且干净。
-        "findings": [
-            {
-                "collector": "OB-EXTRACTION-INCOMPLETE",
-                "message": (
-                    "the contract-driven visual extraction did not complete; no "
-                    "quantity in the rendering was confirmed by a reviewer. The "
-                    "mechanical contract check still stands on its own — re-rendering "
-                    "will not change this, the reviewer was simply not reachable in time"
-                ),
-                "attempts": len(attempts),
-            }
-        ],
-        "attempts": attempts,
-        "prompt_version": EXTRACTION_PROMPT_VERSION,
-        "reviewed_image": image_note,
-    }

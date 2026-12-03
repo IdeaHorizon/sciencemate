@@ -263,8 +263,8 @@ def test_all_consumers_agree_on_latest_run(tmp_path):
     assert run_history.latest(runs, node_type="writing").run_id == "w-ok"
     # 终态门禁：不再被隐形的成功 run 卡住
     assert chat._continuous_unresolved_terminal_producers(st) == []
-    # 派发拦截：最近一次成功 → 不算卡死
-    assert rn._repeated_failure_for(st, "writing") is None
+    # History remains feedback; no cross-run retry eligibility predicate.
+    assert not hasattr(rn, "_repeated_failure_for")
 
 
 def test_recall_no_longer_leaks_across_projects_for_anon_state(tmp_path):

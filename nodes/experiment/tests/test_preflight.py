@@ -669,3 +669,32 @@ def test_bound_prereg_parameters_are_not_overridden_by_run_cache(tmp_path):
     assert deviation["mismatched_parameters"] == [
         {"parameter": "grid", "expected": [50, 50], "actual": [1, 1]},
     ]
+
+
+def test_version_marker_uses_the_actual_frozen_parameters_without_guessing():
+    from nodes.experiment.tools.preflight import compare_execution_parameters
+    from nodes.experiment.tools.run_contract import declared_execution_contract
+
+    metadata = {"execution_contract": "v1", "expected_params": {"T": 2, "seed": 41}}
+    parameters = {"scientific_params": {"T": 2, "seed": 41}}
+    assert compare_execution_parameters(metadata, parameters)["passed"]
+    assert not compare_execution_parameters(metadata, {"scientific_params": {"T": 2, "seed": 42}})["passed"]
+    assert declared_execution_contract({"execution_contract": "v1"}) == "v1"
+    assert not compare_execution_parameters({"execution_contract": "v2", "expected_params": {"T": 2}}, parameters)["passed"]
+
+
+
+def test_protocol_description_and_separate_frozen_sampling_parameters():
+    from core.prereg_parameters import declared_execution_contract, valid_execution_contract
+    from nodes.experiment.tools.preflight import compare_execution_parameters
+
+    params = {"L": 2, "seed": 20261130, "blocks": 20}
+    original = {"version": "v1", "model": {"L": 2, "bonds": 8}, "criterion": "|z| <= 3"}
+    metadata = {"execution_contract": original, "expected_params": params}
+    assert compare_execution_parameters(metadata, {"scientific_params": params})["passed"]
+    assert not compare_execution_parameters(metadata, {"scientific_params": {**params, "blocks": 19}})["passed"]
+    assert original["version"] == "v1" and "scientific_params" not in original
+    for invalid in ({"version": 2}, {"version": True}, {"version": 1, "scientific_params": []},
+                    {"version": 1, "runtime_params": "untyped"}):
+        assert not valid_execution_contract(declared_execution_contract({**metadata, "execution_contract": invalid}))
+    assert not valid_execution_contract(declared_execution_contract({"execution_contract": original}))

@@ -1,9 +1,4 @@
-"""派发即授权：冻结预注册里显式声明的数据源主机，批准派发时一并落成出网授权（#1244，RFC D7）。
-
-判据（issue 原文）：一个预注册声明了 NOAA 的 run，在无人值守下第一次 `fetch_resource` 不触发 pause。
-边界：只认这一趟 **exact 绑定**的那份冻结预注册（id + 版本 + 哈希）；项目里别的预注册、运行中新冒出来
-的主机都不算；授权只在内存里。
-"""
+"""Scientific source declarations and real network permissions have separate lifetimes."""
 from __future__ import annotations
 
 import asyncio
@@ -14,7 +9,7 @@ import pytest
 
 from core import capability_grants as cg
 from core.bootstrap import bootstrap
-from core.executor import _grant_declared_sources
+from core.executor import _inherit_network_grants
 from core.ledger import record_version
 from core.prereg_sources import data_source_section, declared_hosts
 from core.sandbox import effective_egress_policy
@@ -93,36 +88,29 @@ def test_only_the_declared_section_counts_and_files_are_not_hosts() -> None:
     assert hosts == ["psl.noaa.gov", "downloads.psl.noaa.gov"], hosts
 
 
-def test_a_bound_run_can_reach_its_declared_sources_without_asking(project) -> None:
+def test_a_frozen_protocol_creates_no_network_grant(project) -> None:
     child = _bound_child(project)
-    _grant_declared_sources(child, None)
-    assert cg.is_granted(child, "https://psl.noaa.gov/data/x.nc")
-    assert "psl.noaa.gov" in effective_egress_policy(child)["entries"], (
-        "授权落下了，生效白名单却不含它 —— 第一次 fetch_resource 照样会停下来问")
-    ledger = {g["host"]: g for g in cg.grants_ledger(child)}
-    assert ledger["psl.noaa.gov"]["source"] == "dispatch"
-    assert ledger["psl.noaa.gov"]["basis"].startswith("prereg:")
-    events = [line for line in child.transcript_path.read_text(encoding="utf-8").splitlines()
-              if "capability_granted_at_dispatch" in line]
-    assert events, "派发时授予了什么要记在 run 自己的账上"
+    _inherit_network_grants(child, None)
+    assert cg.granted_hosts(child) == ()
 
 
 def test_an_unbound_run_gets_nothing(project) -> None:
     tmp_path, worktree, _parent, _producer = project
     loose = State.new(node_type="experiment", base_dir=tmp_path / "loose",
                       project_id="dispatch-grants", project_worktree=worktree)
-    _grant_declared_sources(loose, None)
+    _inherit_network_grants(loose, None)
     assert cg.granted_hosts(loose) == ()
 
 
 def test_a_data_run_dispatched_by_it_inherits_only_dispatch_grants(project) -> None:
     parent = _bound_child(project)
-    _grant_declared_sources(parent, None)
+    _inherit_network_grants(parent, None)
+    assert cg.grant_from_answer(parent, "psl.noaa.gov", "允许", scope="descendants")
     assert cg.grant_from_answer(parent, "repo.msys2.org", "允许")     # 人在卡片上批的
     tmp_path, worktree, _o, _p = project
     data = State.new(node_type="data", base_dir=tmp_path / "data-runs",
                      project_id="dispatch-grants", project_worktree=worktree)
-    _grant_declared_sources(data, parent)
+    _inherit_network_grants(data, parent)
     assert cg.is_granted(data, "psl.noaa.gov")
     assert not cg.is_granted(data, "repo.msys2.org"), (
         "人在卡片上批的是「这个 run 能不能连」，不外推到别的 run")
@@ -137,3 +125,14 @@ def test_the_experiment_preflight_reads_the_same_rules() -> None:
     hooks = importlib.import_module("nodes.experiment.hooks")
     assert hooks._extract_declared_hosts is declared_hosts
     assert hooks._data_source_section is data_source_section
+
+
+def test_descendant_consent_has_a_distinct_visible_scope_and_approval_identity(project):
+    from core.approvals import _challenge
+    _, _, parent, _ = project
+    local = cg.request_network_grant(parent, "psl.noaa.gov", "source")["pause_event"]
+    delegated = cg.request_network_grant(parent, "psl.noaa.gov", "source", scope="descendants")["pause_event"]
+    assert "子运行" in delegated["question"] and "子运行" in delegated["options"][0]
+    assert _challenge(local) != _challenge(delegated)
+    local["metadata"].pop("scope")
+    assert _challenge(local) != _challenge(delegated)

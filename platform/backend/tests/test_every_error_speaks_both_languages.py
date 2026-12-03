@@ -108,7 +108,7 @@ def test_an_update_error_cannot_be_raised_in_one_language() -> None:
 
 
 async def test_the_same_refusal_comes_back_in_the_language_of_the_screen(db_engine, monkeypatch) -> None:
-    """走真接口：同一句「没有暂存的更新」，英文那一屏收到英文，中文那一屏收到中文，没说就是默认。"""
+    """The actual organisation-admin refusal keeps its requested screen language."""
     from httpx import ASGITransport, AsyncClient
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -117,7 +117,7 @@ async def test_the_same_refusal_comes_back_in_the_language_of_the_screen(db_engi
     from app.main import app
     from app.models.user import User
 
-    monkeypatch.setattr(settings, "profile", "personal")   # 个人版：本机用户就能点重启
+    monkeypatch.setattr(settings, "profile", "org")   # Researcher is not an organisation administrator.
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     async with factory() as db:
         user = User(email="screen@atrium.local", hashed_password=hash_password("ScreenLang2026!"),
@@ -133,7 +133,7 @@ async def test_the_same_refusal_comes_back_in_the_language_of_the_screen(db_engi
             if language:
                 headers["X-Interface-Language"] = language
             answer = await client.post("/api/v1/update/restart", headers=headers)
-            assert answer.status_code == 409, answer.text
+            assert answer.status_code == 403, answer.text
             said[language] = answer.json()["detail"]
     assert not HAN.search(said["en"]), f"英文那一屏收到的是：{said['en']}"
     assert HAN.search(said["zh"]), f"中文那一屏收到的是：{said['zh']}"

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from core import cancellation
 from core.bootstrap import bootstrap
 from core.executor import execute_node
 from core.harness import NodeHarness
@@ -79,9 +80,7 @@ async def test_run_node_tool_propagates_cancelled_status(tmp_path: Path,
         active = list_active_runs()
         if active:
             c = active[0]
-            c.state.hook_state["kill_signal"] = {
-                "reason": "parent cancelled mid-run", "requested_by": "parent",
-            }
+            cancellation.request(c.state, reason='parent cancelled mid-run', requested_by='parent')
 
     child_llm = _CallbackLLM(
         responses=[
@@ -149,9 +148,7 @@ async def test_pending_curator_not_registered_for_cancelled_child(tmp_path: Path
     async def cancel_self():
         for r in list_active_runs():
             if r.node_type == "literature":
-                r.state.hook_state["kill_signal"] = {
-                    "reason": "x", "requested_by": "test",
-                }
+                cancellation.request(r.state, reason='x', requested_by='test')
 
     cb_llm = _CallbackLLM(
         responses=[

@@ -73,15 +73,13 @@ class TestEvidenceInventory:
         assert _evidence_inventory(state).is_empty is True
 
     def test_inventory_survives_a_broken_artifact_store(self):
-        """盘点失败不许掀翻整轮注入，而且要往"零证据"的方向失败。
-
-        往"证据充足"方向兜底会把一次读盘故障变成一次错误派发的依据。
-        """
+        """A failed read reports unknown, rather than observing absent evidence."""
         class _Broken(_FakeState):
             def list_artifacts(self, artifact_type=None):
                 raise RuntimeError("store unavailable")
 
-        assert _evidence_inventory(_Broken()).is_empty is True
+        inventory = _evidence_inventory(_Broken())
+        assert inventory.observed is False
 
     def test_unknown_artifact_types_are_not_counted_as_evidence(self):
         """没在类型注册表里声明的东西不算证据 —— fail-closed。"""
@@ -188,14 +186,18 @@ class TestRenderingStaysCheap:
         assert len(goal_line) < 200
         assert goal_line.endswith("…")
 
-    def test_empty_evidence_is_stated_explicitly_not_omitted(self):
-        """零证据必须**说出来**。
-
-        省略它会让"没查到"和"没有"看起来一样 —— 而这两件事对派发决策的含义
-        完全相反。
-        """
+    def test_zero_registered_records_does_not_discard_original_sources(self):
+        """Count registry entries without certifying that source files are absent."""
         lines = render_situation_facts(self._situation())
-        assert any("零份" in line for line in lines)
+        assert any("0 份" in line for line in lines)
+        assert any("不代表用户材料" in line for line in lines)
+        assert not any("撞空" in line for line in lines)
+
+    def test_unavailable_inventory_does_not_become_a_zero_observation(self):
+        evidence = EvidenceInventory(records={}, supporting=0, anchored_claims=0, observed=False)
+        lines = render_situation_facts(self._situation(evidence=evidence))
+        assert any("数量未知" in line for line in lines)
+        assert not any("0 份" in line for line in lines)
 
     def test_nothing_is_rendered_without_facts_to_report(self):
         """没有目标、没有承诺账时不产出占位噪音，只报证据面。"""

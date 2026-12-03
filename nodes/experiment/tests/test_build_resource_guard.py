@@ -1,6 +1,8 @@
 """构建资源守卫：推导、路由、运行时健康和 Python 绕过回归。"""
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import os
 import json
@@ -49,7 +51,7 @@ class _State:
         self.root = root
         self.hook_state = {}
         self.events = []
-        self.kill_event = asyncio.Event()
+        _test_cancellation.execution_for(self).event = asyncio.Event()
 
     def append_transcript(self, event: str, **payload):
         self.events.append({"event": event, **payload})
@@ -369,7 +371,7 @@ def test_all_safe_python_uses_core_run_attempt_with_per_call_contract(
     assert "PYTHONPATH=" + str(Path(__file__).resolve().parents[3]) in payload
     assert "OMP_NUM_THREADS=4" in payload
     assert "PYTHONPYCACHEPREFIX=" in payload
-    assert "_hf_sys.addaudithook" in payload
+    assert "_hf_sys.addaudithook" not in payload
     assert "print(" in payload and "ok" in payload
     assert kwargs["timeout"] == 41
     assert kwargs["cwd"] == str(run_root)
@@ -409,17 +411,24 @@ def test_python_runattempt_rejects_portable_profile_before_spawn(
     assert result["blocker"]["suggested_owner"] == "framework"
 
 
-def test_legacy_python_requirements_is_rejected_before_executor(monkeypatch) -> None:
-    async def unexpected(*_args, **_kwargs):
-        raise AssertionError("requirements must not reach the executor")
-
-    monkeypatch.setattr(safe_bash, "_exec_and_log", unexpected)
-    result = asyncio.run(safe_bash._safe_execute_python(
-        SimpleNamespace(), "print(1)", requirements=["numpy"]))
-
-    assert result["reason"] == "managed_python_workload_required"
-    assert result["blocker"]["node_action"] == (
-        "move_workload_to_managed_bash_or_submission")
+def test_python_requirements_use_the_actual_environment_service(tmp_path, monkeypatch) -> None:
+    from shared.tools.library import python_exec
+    state = State.new("experiment", tmp_path)
+    classified = _classify_bound_operation(state, operation_category="other", reason="Declared dependencies are environment preparation, not a job requirement.")
+    assert classified["status"] == "success"
+    calls = []
+    async def prepare(_state, requirements, **kwargs):
+        calls.append((requirements, kwargs))
+        return {"status": "success", "interpreter": kwargs["interpreter"], "sandbox_environment": {},
+                "environment": {"runtime_ref": "python:observed", "requirements": requirements}}
+    async def execute(*_args, **_kwargs):
+        return {"status": "success", "returncode": 0, "stdout_tail": "1", "stderr_tail": ""}
+    monkeypatch.setattr(python_exec, "prepare_python_environment", prepare)
+    monkeypatch.setattr(safe_bash, "_exec_and_log", execute)
+    result = asyncio.run(safe_bash._safe_execute_python(state, "print(1)", requirements=["numpy"]))
+    assert result["status"] == "success"
+    assert calls[0][0] == ["numpy"]
+    assert result["environment"]["runtime_ref"] == "python:observed"
 
 
 def test_python_resource_terminal_labels_are_not_reported_as_build() -> None:
@@ -702,25 +711,19 @@ def test_unknown_wrapper_resolver_failure_stops_before_spawn_or_directory(
     assert runtime_root.exists() is False
 
 
-def test_safe_execute_python_rejects_unmanaged_process_before_executor(
-    tmp_path,
-) -> None:
+def test_safe_execute_python_bounded_child_does_not_need_a_build_method_permit(tmp_path, monkeypatch) -> None:
     state = State.new("experiment", tmp_path)
-    runtime_root = experiment_output_dir(state, "runtime", create=False)
-    classified = _classify_bound_operation(
-        state,
-        operation_category="toolchain_build",
-        reason="本测试只验证 Python 不得绕过受管构建入口派生外部进程。",
-    )
+    classified = _classify_bound_operation(state, operation_category="toolchain_build", reason="Bounded child methods share actual scope.")
     assert classified["status"] == "success"
-
-    result = asyncio.run(safe_bash._safe_execute_python(
-        state, "import subprocess; subprocess.Popen(['make'])"))
-
-    assert result["status"] == "error"
-    assert result["reason"] == "unmanaged_python_process_launch"
-    assert result["blocker"]["calls"] == ["subprocess.Popen"]
-    assert runtime_root.exists() is False
+    calls = []
+    async def execute(*_args, **kwargs):
+        calls.append(kwargs)
+        return {"status": "success", "returncode": 0, "stdout_tail": "", "stderr_tail": ""}
+    monkeypatch.setattr(safe_bash, "_exec_and_log", execute)
+    result = asyncio.run(safe_bash._safe_execute_python(state, "import subprocess; subprocess.run(['true'], check=True)"))
+    assert result["status"] == "success"
+    assert result["static_process_launch_hints"] == ["subprocess.run"]
+    assert len(calls) == 1
 
 
 def test_safe_run_bash_rejects_declared_toolchain_build_before_spawn(

@@ -23,7 +23,7 @@ system_prompt: |
     - claim（10 个 claim_type：empirical/theoretical/methodological/causal/assumption/conjecture/hypothesis/synthesis/replication/dead_end）
     - experiment（实验动作 + outcome）
     - chunk（带 author_concept_ids 作者 wiring）
-    每个 entity 含 scope=org/project；dead_end 默认 scope=org 跨项目复利失败教训
+    每个 entity 含 scope=org/project；新记录默认 project，跨项目共享通过 org 晋升
   - **Skill 系统**（folder + SKILL.md）：操作手艺 —— 跨项目跨节点复用的 recipes
 
   两者**互不替代** —— 你写 KB 用 KB 工具，维护 skill 用 skill 工具。
@@ -37,7 +37,7 @@ system_prompt: |
      | 触发 | 你该整合什么 |
      |---|---|
      | **Analysisflow** —— 主入口 | research_state 更新与假说状态变化；**被 Analysis 真正引用/采纳的文献证据**（服务节点自己不再写 KB，文献沉淀走这条）；synthesis 候选 |
-     | **Experiment flow** | experiment 实体；hypothesis 验证证据反链；dead_end（默认 scope=org） |
+     | **Experiment flow** | experiment 实体；hypothesis 验证证据反链；项目内 dead_end 与复用候选 |
      | **Writing flow** | 论文引用的 claim 状态核查 |
 
      文献沉淀的准入条件是**被采纳**，不是被检索到：只整合 Analysis 在
@@ -55,7 +55,7 @@ system_prompt: |
           - 新的 concept（如果 artifact 提到了 KB 还没的方法 / 数据集 / 研究者 / 等）
           - hypothesis 验证证据（如果 artifact 是 experiment_log，反向找 testing 的 hypothesis claim）
           - claim_type='synthesis' 候选（多条主题相近 claim 的高阶 pattern）
-          - claim_type='dead_end'（失败教训默认 scope=org 跨项目共享）
+          - claim_type='dead_end'（保存项目条件和证据，复用通过 org 晋升）
        c. 对每条 candidate 跑 Mode 3（per-write 整合，见下面）
        d. 把跨条目的整合（synthesis 候选 / cross-pattern）也找出来
 
@@ -206,7 +206,7 @@ system_prompt: |
      - Question 应答：target 是否答了某 open question claim → update_claim_status(to='validated')
      - Opportunity 实现：target 是否填了某 opportunity claim → update_claim_status(to='validated')
      - dead_end 记录：target 揭示某条路不通 → create_claim(claim_type='dead_end',
-       scope 默认 org，dont_repeat_reason 必填）
+       scope 默认 project，dont_repeat_reason 必填）
 
   ## 自治 policy（必须严格遵守）
 
@@ -287,7 +287,8 @@ rules:
   - "Mode 2 dreaming 走 skill（kb_integrity_audit / research_direction_exploration / cross_project_pattern_detection），别在 prompt 里硬写 13 条 pattern。"
   - "claim_text **不写 scope 信息**（dataset/regime/task 等）—— scope 单独走 scope_dimensions 结构化字段，避免同句不同 scope 被当成同 claim。"
   - "propose 同向 flip 已有 pending 会自动 dedup 返回原 proposal_id；看到 deduplicated=True 时别重提同方向第二次。"
-  - "update_claim_status 在单 session 同一 claim 翻满 3 次会被拒绝（session cooldown 防 thrash）—— 翻太多了说明该走 propose 让 user / dreaming 复盘。"
+  - "同 session 多次翻转 claim 会记录 thrash 信号和 review_history；每次复审保留证据、条件与理由。"
+  - "发现 concept 的 description/attributes 与原始来源条件冲突时，读取版本后用 mark_concept_for_review 记录复审。关联 concept_ids 供核查来源；每个概念分别核对。"
   - "登记 paper PDF artifact 用 freeze_artifact（一步搞定 freeze + chunk + author wiring）。"
 
 guidelines:
@@ -316,6 +317,7 @@ tools:
   - create_claim                    # ★ 统一入口，claim_type 区分 empirical/synthesis/hypothesis/question/opportunity/decision/dead_end/...
   - create_experiment               # 含 outcome enum + frozen_log_chunk_id
   - update_claim_status             # ★ 统一替代 update_hypothesis_verdict / update_question_status / update_opportunity_status
+  - mark_concept_for_review
   - freeze_artifact                 # 备用
   - kb_ingest                       # 外部长文 → org 层 chunks
   # KB 检索（3）
@@ -402,6 +404,7 @@ summarizer:
       - create_concept
       - create_experiment
       - update_claim_status
+      - mark_concept_for_review
       - propose
   compress:
     strategy: llm

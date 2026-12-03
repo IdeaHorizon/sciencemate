@@ -72,7 +72,7 @@ def test_another_nodes_record_cannot_be_shadowed_by_the_same_id(tmp_path):
     mine = _bound(tmp_path, "analysis", root)
     with pytest.raises(StateContractError) as exc:
         mine.save_artifact("survey_report", "x", "mine", {})
-    assert "literature" in str(exc.value) and "amendment_reason" in str(exc.value)
+    assert "literature" in str(exc.value) and "不能覆盖" in str(exc.value)
 
     assert mine.read_artifact("survey_report__x")["content"] == "theirs"
     ids = [a["id"] for a in mine.list_artifacts()]

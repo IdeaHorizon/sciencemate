@@ -5,7 +5,7 @@ key 留空。从 node20 实测那台服务器：`/v1/models` 带不带 key 都�
 平台那张 1×1 图探针也 200。可平台这一侧三处各自把它判死：
 
 - `backend_status()` → `missing_credentials`（见 test_credential_health.py）
-- `_role_delivery_payload` 一句 `continue` 把这个角色从下发清单里**静默**抹掉
+- `role_delivery_payload` 一句 `continue` 把这个角色从下发清单里**静默**抹掉
 - `_child_environment` 直接 `raise HarnessSessionError` —— worker 根本起不来
 
 判据落在后两处：自建端点（用户自己填了 base_url）没有 key 照样发得出去；托管
@@ -41,7 +41,7 @@ def _no_stored_key(monkeypatch):
 
 
 def test_a_self_hosted_role_is_delivered_with_an_empty_key():
-    payload = json.loads(hs._role_delivery_payload({REASONING_ROLE: _backend()}))
+    payload = json.loads(hs.role_delivery_payload({REASONING_ROLE: _backend()}))
 
     assert REASONING_ROLE in payload, "自建端点的角色不许被静默抹掉"
     assert payload[REASONING_ROLE]["base_url"] == "http://10.128.7.30:8000/v1"
@@ -52,15 +52,16 @@ def test_a_hosted_provider_without_a_key_is_still_dropped():
     """托管端点没有 key = 我们没有任何办法证明自己是谁。拦下是对的。"""
     hosted = _backend(provider="deepseek", base_url=None)
 
-    assert json.loads(hs._role_delivery_payload({REASONING_ROLE: hosted})) == {}
+    assert json.loads(hs.role_delivery_payload({REASONING_ROLE: hosted})) == {}
 
 
 def test_the_worker_starts_for_a_self_hosted_endpoint_and_not_for_a_hosted_one(monkeypatch, tmp_path):
     monkeypatch.setattr(hs, "harness_subprocess_env", lambda root, passthrough=(): {})
 
     env = hs._child_environment(Path(tmp_path), {REASONING_ROLE: _backend()})
-    assert env["LLM_BASE_URL"] == "http://10.128.7.30:8000/v1"
-    assert env["LLM_API_KEY"] == ""
+    assert "LLM_BASE_URL" not in env and "LLM_API_KEY" not in env
+    role = json.loads(env["HARNESS_MODEL_ROLES"])[REASONING_ROLE]
+    assert role["base_url"] == "http://10.128.7.30:8000/v1" and role["api_key"] == ""
     assert json.loads(env["HARNESS_MODEL_ROLES"])[REASONING_ROLE]["model"] == "qwen3.8-27b"
 
     with pytest.raises(hs.HarnessSessionError, match="no usable credential"):

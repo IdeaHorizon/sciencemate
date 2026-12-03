@@ -93,11 +93,55 @@ export async function listSessionMessages(
 }
 
 /** 标题由调用方按界面语言给 —— 它会存进库，此后谁打开都是这几个字。 */
-export async function createProjectSession(projectId: string, title: string) {
+export async function createProjectSession(projectId: string, title: string, researchWorkspaceId?: string) {
   return requestJson<CanonicalSessionPayload>(
     projectSessionsCollectionPath(projectId),
-    { method: "POST", body: JSON.stringify({ title }) },
+    { method: "POST", body: JSON.stringify({ title, researchWorkspaceId }) },
   );
+}
+
+export interface ProjectResearchWorkspace {
+  id: string;
+  title: string;
+  branch: string;
+}
+
+export interface ResearchMigrationConflict {
+  path: string;
+  reason?: string;
+  candidates: { workspace_id: string; record: { sha256?: string } | null }[];
+}
+
+export interface ProjectResearchWorkspaces {
+  activeWorkspaceId: string;
+  workspaces: ProjectResearchWorkspace[];
+  migration: { conflicts?: ResearchMigrationConflict[] };
+}
+
+export function listResearchWorkspaces(projectId: string) {
+  return requestJson<ProjectResearchWorkspaces>(`/projects/${encodeURIComponent(projectId)}/workspaces`);
+}
+
+export function createResearchWorkspace(projectId: string, sourceWorkspaceId: string) {
+  return requestJson<ProjectResearchWorkspace>(`/projects/${encodeURIComponent(projectId)}/workspaces`, {
+    method: "POST", body: JSON.stringify({ title: undefined, sourceWorkspaceId }),
+  });
+}
+
+export function activateResearchWorkspace(projectId: string, workspaceId: string) {
+  return requestJson<ProjectResearchWorkspace>(`/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(workspaceId)}/activate`, { method: "POST" });
+}
+
+export function resolveResearchMigration(projectId: string, path: string, sourceWorkspaceId: string) {
+  return requestJson(`/projects/${encodeURIComponent(projectId)}/workspaces/migration/resolve`, {
+    method: "POST", body: JSON.stringify({ path, sourceWorkspaceId }),
+  });
+}
+
+export function setProjectDefaultModel(projectId: string, modelBackendId: string) {
+  return requestJson(`/projects/${encodeURIComponent(projectId)}/workspaces/profile`, {
+    method: "PUT", body: JSON.stringify({ modelBackendId }),
+  });
 }
 
 export async function renameProjectSession(projectId: string, sessionId: string, title: string) {
@@ -115,21 +159,6 @@ export async function archiveProjectSession(projectId: string, sessionId: string
   return requestJson<{ outcome: "archived" | "deleted"; session: CanonicalSessionPayload | null }>(
     `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/archive`,
     { method: "POST" },
-  );
-}
-
-/**
- * 停掉一个还在跑的 Run。
- *
- * 后端的 `POST /runs/{id}/cancel` 一直都在，前端**一次都没调过** —— 研究员
- * 看着 agent 往错误方向跑（E2E v18：冻结协议里有 1000x 量纲错误），除了等它
- * 跑完或关浏览器，什么都做不了。v2.1 文档把"运行中干预"列为 HITL 通道之一，
- * 而这条通道在 UI 上不存在。
- */
-export async function cancelRun(runId: string, reason: string) {
-  return requestJson<{ runId: string; status: string }>(
-    `/runs/${encodeURIComponent(runId)}/cancel`,
-    { method: "POST", body: JSON.stringify({ reason }) },
   );
 }
 
@@ -259,18 +288,11 @@ export async function interruptSession(
   );
 }
 
-/**
- * 停止当前轮。与插话同一条投递通道，但 harness 侧**不经过模型**：直接写
- * kill_signal（与 CLI /stop 同一份逻辑）。正在进行的生成被**立即切断**
- * （llm 读取与中止信号赛跑，不等对端吐字），之后不再发起新的模型/工具
- * 调用，本轮以 cancelled 收尾；下一条消息照常开新轮。
- * 回执只保证"已投递"（收件箱 1s 轮询 + 0.5s 切断节拍，~1–2 秒内停）。
- * 没有在跑的轮时后端返回 409。
- */
-export async function stopSessionTurn(projectId: string, sessionId: string) {
-  return requestJson<{ status: string; deliveredAt: string }>(
-    `/projects/${projectId}/sessions/${sessionId}/stop`,
-    { method: "POST" },
+/** Interrupt exactly the displayed execution; its worker reports the final outcome. */
+export async function interruptRun(runId: string) {
+  return requestJson<{ runId: string; status: string }>(
+    `/runs/${encodeURIComponent(runId)}/interrupt`,
+    { method: "POST", body: JSON.stringify({}) },
   );
 }
 

@@ -16,15 +16,17 @@ export function sayWhatTheCheckFound(status: UpdateStatus | null, phase: UpdateP
   const available = status?.available_version;
   const staged = status?.staged_version;
   const needsReinstall = Boolean(available && status?.shell_update?.needs_reinstall);
-  // 装与重启时说什么只有一份（和横幅同一个函数）；这里不带秒数 —— 关于页那时画的是 UpdateProgress。
-  const happening = sayWhatIsHappening(phase, available ?? staged, 0, t);
+  // 装与重启时说什么只有一份（和横幅同一个函数）；这里不带下载数据 —— 关于页那时画的是 UpdateProgress。
+  const happening = sayWhatIsHappening(phase, available ?? staged, null, t);
   if (happening) return happening;
   if (phase === "checking") return t({ zh: "正在检查…", en: "Checking…" });
   if (!status) return t({ zh: "尚未检查。", en: "Not checked yet." });
+  if (status.error_kind === "developer_mode") return status.error ?? "";
   if (status.self_updatable === false) {
     return t({ zh: "从源码运行，请用 git 更新。",
                en: "Running from source; update with git." });
   }
+  if (staged) return t({ zh: `更新 ${staged} 已下载，重启后生效。`, en: `Update ${staged} has been downloaded and applies after a restart.` });
   if (needsReinstall) {
     return t({ zh: `有新版本 ${available}，这次需要重新安装。`,
                en: `Version ${available} is available and needs a fresh install.` });
@@ -34,7 +36,6 @@ export function sayWhatTheCheckFound(status: UpdateStatus | null, phase: UpdateP
     ? t({ zh: `${status.still_publishing.join("、")} 正在发布，请稍后再检查。`,
           en: ` ${status.still_publishing.join(", ")} is still being published; check again later.` }) : "";
   if (available) return t({ zh: `有新版本 ${available}。`, en: `Version ${available} is available.` }) + onItsWay;
-  if (staged) return t({ zh: `更新 ${staged} 已下载，重启后生效。`, en: `Update ${staged} has been downloaded and applies after a restart.` });
   if (status.error) {
     // `error` 是后端按这一屏的语言说的那句（请求带着 X-Interface-Language）。异常原文
     // （`error_cause`）不拼进来，「关于」页把它折在「技术细节」里。

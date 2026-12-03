@@ -80,12 +80,18 @@ def test_no_intake_no_section(tmp_path):
     assert render_intake_section(st.project_root) is None
 
 
-def test_reviewer_must_diff_against_original():
-    """光有原文不够 —— reviewer 必须被要求拿它做对照，否则可见性不咬合。"""
-    h = load_harness("_reviewer")
-    prompt = h.system_prompt
-    assert "用户原始研究输入" in prompt
-    assert "静默改写" in prompt
+def test_reviewer_gets_original_and_the_actual_delegation_source(tmp_path):
+    """Inspect the built review context, independently of the harness language."""
+    state = _state(tmp_path, "p_actual_review")
+    state.node_type = "_reviewer"
+    state.parent_run_id = "actual-writing-author"
+    record_intake(state.project_root, _ORIG)
+    messages = build_messages(load_harness("_reviewer"), state,
+        {"task": "Review the actual manuscript", "human_directive": "The parent's different interpretation is fixed"})
+    prompt = messages[0].content
+    assert _ORIG in prompt
+    assert "actual-writing-author" in prompt
+    assert "并非一条新的人类原话" in prompt
 
 
 def test_decision_note_is_rendered_as_user_words_with_its_source(tmp_path):
@@ -101,3 +107,16 @@ def test_decision_note_is_rendered_as_user_words_with_its_source(tmp_path):
     assert "中位数 AMI 提升 ≥0.02" in md
     assert "用户决策附言 #1" in md
     assert "用户后续指令 #1" not in md      # 来源分得清
+
+
+
+def test_same_text_in_concurrent_sessions_keeps_each_actual_source(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    sessions = ["session-A", "session-B", "session-C", "session-D"]
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        list(workers.map(lambda sid: record_intake(tmp_path, "Same manuscript request", session_id=sid),
+                         sessions + sessions))
+    record = load_intake(tmp_path)
+    assert sorted([record["session_id"]] + [a["session_id"] for a in record["amendments"]]) == sessions
+    record_intake(tmp_path, "Same manuscript request", session_id="session-A", source="decision_note")
+    assert load_intake(tmp_path)["amendments"][-1]["source"] == "decision_note"

@@ -38,6 +38,7 @@ URL 一律退回成纯文本。那不是格式讲究，是零点击外泄的防�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -81,13 +82,16 @@ def _presentability_rank(path: str) -> tuple[int, str]:
 
 @dataclass
 class Deliverable:
-    """一件冻结交付物 + 它自己 metadata 里指到的、能渲染的伴随文件。"""
+    """A submitted or legacy frozen output and its actual companion files."""
     artifact_id: str
     version: int
     path: str                     # 工作区相对
     node: str
     frozen_at: str
     companions: list[str] = field(default_factory=list)   # 工作区相对
+    quality_status: str = ""
+    delivery_basis: str = "frozen"
+    content_revision: str = ""
 
     @property
     def all_paths(self) -> list[str]:
@@ -246,35 +250,21 @@ def _companions_of(record_path: Path, metadata: dict | None, workspace: Path) ->
 
 
 def frozen_deliverables(workspace: Path | None) -> list[Deliverable]:
-    """账本里全部冻结过的身份，每个取**最近一次**冻结的那一版。
-
-    修订过的（冻结版之后又存了草稿）仍然列：可点入口是盘上那个文件（head），
-    版本号报冻结的那一版 —— 交付物是冻结版，草稿只是它旁边的工作。
-    """
+    """Compatibility name: current registered outputs and legacy frozen deliveries."""
     if workspace is None or not workspace.is_dir():
         return []
-    from core.ledger import workspace_store
-
-    store = workspace_store(workspace)
+    from core.catalog import build
     out: list[Deliverable] = []
-    for head in store.heads().values():
-        if not head.frozen_version:
-            continue
-        rel = _relative_to_workspace(head.path, workspace)
-        if not rel:
-            continue
-        target = workspace / rel
-        if not target.is_file():
-            # 账本里有、盘上没有：这不是交付物，说出来只会让模型去引一个 404
+    for entry in build(workspace):
+        if not entry.is_deliverable and entry.delivery_basis != "frozen":
             continue
         item = Deliverable(
-            artifact_id=head.artifact_id,
-            version=head.frozen_version,
-            path=rel,
-            node=head.produced_by_node_type,
-            frozen_at=head.frozen_at,
+            artifact_id=entry.artifact_id, version=entry.version, path=entry.record_path,
+            node=entry.owner_node, frozen_at=entry.frozen_at,
+            quality_status=entry.quality_status, delivery_basis=entry.delivery_basis,
+            content_revision=entry.content_revision,
         )
-        item.companions = [p for p in _companions_of(target, head.metadata, workspace) if p != rel]
+        item.companions = entry.files
         out.append(item)
     out.sort(key=lambda d: (d.frozen_at, d.artifact_id))
     return out
@@ -338,8 +328,13 @@ def render(missing: list[Deliverable], *, total: int) -> str:
     lines: list[str] = []
     for item in missing[:MAX_LISTED]:
         head = f"  · {item.artifact_id} (v{item.version}"
+        if item.content_revision:
+            head = (f"  · {item.artifact_id} (稿件内容 {item.content_revision.removeprefix('sha256:')[:12]}，"
+                    f"登记记录 v{item.version}")
         if item.node:
-            head += f"，{item.node} 签的"
+            head += f"，由 {item.node} 提交" if item.delivery_basis == "registered" else f"，{item.node} 签的"
+        if item.quality_status:
+            head += f"，{item.quality_status}"
         lines.append(head + ")")
         for path in [item.path, *item.companions]:
             lines.append(f"      {path}")
@@ -347,7 +342,7 @@ def render(missing: list[Deliverable], *, total: int) -> str:
     if more > 0:
         lines.append(f"  · …另有 {more} 件未列出（清单有上限，不是它们不存在）")
     return (
-        f"📦 收尾对账：本项目有 {total} 件**已冻结**的交付物，其中 "
+        f"📦 收尾对账：本项目有 {total} 件已登记或已冻结的交付物，其中 "
         f"{len(missing)} 件你刚才那段收尾汇报里没有摆出来。\n\n"
         + "\n".join(lines)
         + "\n\n"
@@ -362,3 +357,254 @@ def render(missing: list[Deliverable], *, total: int) -> str:
         "（中间态的 prereg、给审稿看的草稿）本来就不该往用户面前推。框架只负责\n"
         "让你**看得见有这些东西**，不让「忘了」和「不打算给」长成一个样子。"
     )
+
+
+
+def existing_output_files(items, *, workspace: Path | None, run_root: Path | None) -> list[dict]:
+    """Project precise runtime-observed files, without selecting scientific quality.
+
+    The source is an existing native observation, not a project-wide PDF scan.
+    Missing files or changed hashes invalidate a version claim, never completion.
+    """
+    from core.secrets import is_sensitive_path
+    roots = [Path(root).resolve() for root in (workspace, run_root) if root is not None]
+    out = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or item.get("kind") not in {"source", "pdf"}:
+            continue
+        raw = item.get("path")
+        if not isinstance(raw, str) or not raw:
+            continue
+        path = Path(raw)
+        if not path.is_absolute():
+            anchor = workspace or run_root
+            if anchor is None:
+                continue
+            path = Path(anchor) / path
+        try:
+            path = path.resolve()
+            if (not roots or not any(path.is_relative_to(root) for root in roots)
+                    or not path.is_file() or is_sensitive_path(path)):
+                continue
+            actual = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+            expected = item.get("sha256")
+            expected = ("sha256:" + expected if isinstance(expected, str)
+                        and len(expected) == 64 else expected)
+            current = bool(item.get("current")) and actual == expected
+            display = (path.relative_to(Path(workspace).resolve()).as_posix()
+                       if workspace is not None and path.is_relative_to(Path(workspace).resolve()) else str(path))
+            out.append({"path": display, "sha256": actual, "kind": item["kind"],
+                        "current": current,
+                        "basis": str(item.get("basis") or "observed_file")[:120] if current else "observed_file",
+                        **({"observed_before_sha256": expected} if isinstance(expected, str) and expected != actual else {})})
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return out
+
+
+def observed_run_files(run_root: Path, workspace: Path | None = None) -> list[dict]:
+    """Read the latest native Writing output observation from its original run."""
+    latest = []
+    try:
+        with (Path(run_root) / "transcript.jsonl").open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("event") == "writing_delivery_observed":
+                    latest = event.get("available_files") or []
+    except OSError:
+        return []
+    return existing_output_files(latest, workspace=workspace, run_root=Path(run_root))
+
+
+def _observed_reply_files(state) -> list[dict]:
+    """Select observations not already presented, from the existing transcript.
+
+    A presentation is a display boundary, not a delivery/quality registry. Old
+    files stay readable; a new child or changed file observation can be shown.
+    """
+    root = getattr(state, "root", None)
+    if root is None:
+        return []
+    workspace = getattr(state, "project_worktree", None)
+    workspace = Path(workspace) if workspace is not None else None
+    pending: dict[str, dict] = {}
+    shown: dict[str, tuple] = {}
+
+    def identity(item):
+        return (item.get("sha256"), item.get("current"), item.get("basis"), item.get("origin_run_id"))
+
+    try:
+        with (Path(root) / "transcript.jsonl").open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("event") == "observed_output_links_presented":
+                    for item in [*(event.get("files") or []), *(event.get("covered_by_submission") or [])]:
+                        if isinstance(item, dict) and isinstance(item.get("path"), str):
+                            shown[item["path"]] = identity(item)
+                    # Pre-extension events with paths only still establish the
+                    # display boundary. No file version is invented for them.
+                    pending.clear()
+                    continue
+                if event.get("event") == "writing_delivery_observed":
+                    origin_run_id = getattr(state, "run_id", Path(root).name)
+                    items = existing_output_files(event.get("available_files") or [],
+                        workspace=workspace, run_root=Path(root))
+                elif event.get("event") == "subagent_call_end":
+                    # Paths were projected from this accepted child's original
+                    # observation, never inferred from arbitrary model prose.
+                    child_root = event.get("child_state_dir")
+                    child_id = event.get("child_run_id")
+                    origin_run_id = child_id
+                    child_root = (Path(child_root) if isinstance(child_root, str)
+                                  and isinstance(child_id, str) and Path(child_root).name == child_id else Path(root))
+                    items = existing_output_files(event.get("observed_files") or [],
+                        workspace=workspace, run_root=child_root)
+                else:
+                    continue
+                for item in items:
+                    item = {**item, "origin_run_id": origin_run_id}
+                    if shown.get(item["path"]) != identity(item):
+                        pending[item["path"]] = item
+    except OSError:
+        pass
+    return list(pending.values())
+
+
+def _linked_manuscript_versions(workspace: Path, targets: set[str]) -> tuple[set[str], set[tuple[str, str]]]:
+    """Resolve explicitly linked PDF/source pairs to their manuscript lineage.
+
+    Older registered snapshots remain reachable through history. The working PDF
+    is an alias only when its path and actual bytes match the selected version.
+    """
+    from core.artifact_delivery import SUBMISSION_FIELD, submission_receipt_errors
+    from core.ledger import workspace_store
+
+    selected = set()
+    covered = set()
+    if len(targets) < 2:
+        return selected, covered
+    store = workspace_store(workspace)
+    for head in store.heads().values():
+        if head.artifact_type != "manuscript":
+            continue
+        submissions = [row for row in head.saves if row.get("produced_by_node_type") == "writing"
+                       and isinstance(row.get("metadata", {}).get(SUBMISSION_FIELD), dict)
+                       and isinstance(row["metadata"].get("delivery_snapshot"), dict)]
+        for row in reversed(submissions):
+            meta = row["metadata"]
+            pair = (meta.get("pdf_path"), meta.get("source_bundle_path"))
+            if not all(isinstance(path, str) and path in targets for path in pair):
+                continue
+            if submission_receipt_errors(meta, row["sha256"], row["produced_by_node_type"]):
+                continue
+            # Notes and editable working copies have their own version status.
+            # The claim made here is only about the two linked files.
+            pair_files = existing_output_files([
+                {"kind": kind, "path": meta[field + "_path"], "sha256": meta.get(field + "_sha256"),
+                 "current": True} for kind, field in (("pdf", "pdf"), ("source", "source_bundle"))
+            ], workspace=workspace, run_root=None)
+            if len(pair_files) != 2 or not all(item["current"] for item in pair_files):
+                continue
+            selected.add(head.artifact_id)
+            for old in submissions:
+                previous = old["metadata"]
+                if old is not row and submission_receipt_errors(previous, old["sha256"], old["produced_by_node_type"]):
+                    continue
+                snapshot_root = previous["delivery_snapshot"].get("root")
+                for kind in ("pdf", "source"):
+                    path = previous.get(kind + "_path")
+                    digest = previous.get(kind + "_sha256")
+                    if (isinstance(path, str) and isinstance(digest, str) and isinstance(snapshot_root, str)
+                            and snapshot_root and Path(path).is_relative_to(snapshot_root)):
+                        covered.add((path, digest))
+            snapshot = meta["delivery_snapshot"]
+            outputs = snapshot.get("working_outputs")
+            alias = outputs.get("pdf_path") if isinstance(outputs, dict) else None
+            if isinstance(alias, dict) and isinstance(alias.get("path"), str) and alias.get("sha256") == meta["pdf_sha256"]:
+                covered.add((alias.get("path"), alias["sha256"]))
+            for source in snapshot.get("source_files") or []:
+                if (isinstance(source, dict) and source.get("snapshot_path") == meta.get("source_path")
+                        and source.get("sha256") == meta.get("source_sha256") and isinstance(source.get("path"), str)
+                        and isinstance(source.get("sha256"), str)):
+                    covered.add((source["path"], source["sha256"]))
+            break
+    return selected, covered
+
+
+def append_to_reply(state, text: str) -> str:
+    """Project known delivery facts without asking the author to rewrite.
+
+    This uses the existing completion marker only to select the same final
+    delivery view as before. It never changes task status or creates a pause.
+    """
+    if not text:
+        return text
+    try:
+        missing = []
+        covered = set()
+        if (getattr(state, "project_worktree", None) is not None
+                and re.search(r"(?im)^\s*(?:[-*]\s*)?CONTINUOUS_STATUS\s*:\s*complete\b", text)):
+            try:
+                workspace = Path(state.project_worktree)
+                selected, covered = _linked_manuscript_versions(workspace, _markdown_targets(text))
+                missing = [item for item in unpresented(frozen_deliverables(workspace), text)
+                           if item.artifact_id not in selected]
+            except (OSError, ValueError, TypeError):
+                missing = []  # Raw observed file links do not depend on registration/catalog availability.
+        if missing:
+            lines = ["已登记文件（框架记录，不表示科学审读通过）："]
+            for item in missing[:MAX_LISTED]:
+                targets = item.companions or [item.path]
+                stage = str(item.quality_status or "").replace("\n", " ")[:80]
+                suffix = f"（{stage}）" if stage else ""
+                lines.extend(f"- [{Path(path).name}]({path}){suffix}" for path in targets[:MAX_COMPANIONS])
+            text = text.rstrip() + "\n\n" + "\n".join(lines)
+            state.append_transcript("closing_manifest_presented", artifact_ids=[d.artifact_id for d in missing[:MAX_LISTED]])
+            # Apply the same projection if the framework supplied the verified pair.
+            _, covered = _linked_manuscript_versions(workspace, _markdown_targets(text))
+        presented = _markdown_targets(text)
+        known = _observed_reply_files(state)
+        acknowledged = [item for item in known if item["path"] in presented]
+        unlinked = [item for item in known if item["path"] not in presented]
+        superseded = [item for item in unlinked if (item["path"], item["sha256"]) in covered]
+        observed = [item for item in unlinked if (item["path"], item["sha256"]) not in covered][:MAX_LISTED]
+        body_version_notes = [item for item in acknowledged if not item.get("current")]
+        if body_version_notes:
+            notes = ["文件版本观察："]
+            for item in body_version_notes:
+                detail = "文件字节已变化；尚未核实同版" if item.get("observed_before_sha256") else "尚未核实同版"
+                notes.append(f"- `{item['path']}`：{detail}。")
+            text = text.rstrip() + "\n\n" + "\n".join(notes)
+        if observed:
+            lines = ["实际稿件文件（文件可用不表示科学审读或投稿通过）："]
+            for item in observed:
+                note = ("（文件字节已变化；尚未核实同版）" if item.get("observed_before_sha256") else
+                        "（尚未核实同版）" if not item.get("current") else "")
+                lines.append(f"- [{Path(item['path']).name}]({item['path']}){note}")
+            text = text.rstrip() + "\n\n" + "\n".join(lines)
+            acknowledged.extend(observed)
+        if acknowledged or superseded:
+            # A model-authored link counts as actual presentation too. Reuse
+            # the same existing event rather than asking it to repeat a file.
+            state.append_transcript("observed_output_links_presented",
+                paths=[item["path"] for item in acknowledged],
+                covered_by_submission=superseded,
+                files=[{key: item.get(key) for key in ("path", "sha256", "current", "basis", "origin_run_id")}
+                       for item in acknowledged])
+        unavailable = unpresentable_targets(text)
+        note = "框架记录：部分链接仍指向运行缓存，尚未登记为持久交付文件。"
+        if unavailable and note not in text:
+            text = text.rstrip() + "\n\n" + note + "\n" + "\n".join(f"- `{path}`" for path in unavailable[:20])
+            state.append_transcript("presentation_links_unavailable", targets=unavailable[:20])
+    except Exception:
+        # An observation can fail; it cannot swallow an existing answer.
+        pass
+    return text

@@ -160,12 +160,7 @@ def test_no_runtime_switch_is_wired_to_only_one_frontend():
 
     # **显式豁免**：单边是对的，且理由写在这里给评审看。与"名单式检测"不同 ——
     # 检测仍然是扫出来的，这里只是给扫到的结果一个有据可查的出口。
-    EXEMPT = {
-        # CLI 的 panic event 注册。平台不需要：`_generation_abort_requested`
-        # 同时看**当前绑定 run 的取消状态**（kill_signal），那条不依赖任何前端
-        # 记得注册（core/llm.py 有说明，2026-08-17 实测过）。
-        "set_stream_abort_check",
-    }
+    EXEMPT = set()
     lopsided = []
     for name in sorted(switches - EXEMPT):
         in_cli, in_plat, in_spine = calls(cli, name), calls(plat, name), calls(spine, name)

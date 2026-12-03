@@ -58,6 +58,7 @@ const AUDIENCE: Record<ExecutionEventKind, EventAudience> = {
   // 干活），子节点内部的进过程。而"是谁的"由 buildRunTimeline 的 run 作用域
   // 已经分好了 —— 到得了主线的只有顶层那条。所以这张表对它们记的是**默认
   // 归属**：不经过 run 作用域时（右栏、执行历史）按过程完整呈现。
+  "research.checkpoint": "process",
   "agent.message": "process",
   "step.started": "process",
   "step.progress": "process",
@@ -80,6 +81,7 @@ const AUDIENCE: Record<ExecutionEventKind, EventAudience> = {
   "run.queued": "process",
   "run.started": "process",
   "run.resumed": "process",
+  "run.interrupt_requested": "process",
   "run.retrying": "process",
   "run.paused": "process",
   "run.suspended": "process",

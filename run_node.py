@@ -116,8 +116,9 @@ async def _fake_orchestrator_handle_interrupt(
     """单节点测试模式：user 中途输入怎么处理（没有真 orchestrator LLM）。
 
     路由：
+      - 含 cancel 关键词 → 控制面直接中断当前执行树
       - 处于 pause（节点在等答复）→ 路由到 pause_answer_queue（直接当答复）
-      - 否则 → heuristic：含 cancel 关键词 → cancel_node；其它 → inject_into_node
+      - 其他 → inject_into_node
     作用的 child run = 唯一 active run（单节点测试只有 1 个 root run）。
 
     inject 包装：v2.x dogfood 实测 raw user 原话 inject 给 reasoning model 时
@@ -134,7 +135,7 @@ async def _fake_orchestrator_handle_interrupt(
     if not user_text:
         return
 
-    if paused_event.is_set():
+    if paused_event.is_set() and not _CANCEL_KEYWORDS.search(user_text):
         # 节点 pause 中 —— 当作答复
         await pause_answer_queue.put(user_text)
         return
@@ -146,17 +147,17 @@ async def _fake_orchestrator_handle_interrupt(
     # 单节点测试通常只有 1 个；取最后一个 active
     target = active[-1]
 
-    # 自己当 orchestrator：拿一个 placeholder State 来调工具（工具需要 caller state
-    # 写 transcript）。这里 hack：直接借用 target.state 自己写 transcript。
     if _CANCEL_KEYWORDS.search(user_text):
-        result = await execute_tool(
-            "runtime_control", target.state,
-            action="cancel",
-            child_run_id=target.run_id,
-            reasoning=f"[test-mode user interrupt] {user_text}",
+        from core.cancellation import request
+        from core.pause import interrupt_pauses
+
+        target = next((run for run in active if run.parent_run_id is None), target)
+        request(
+            target.state, reason=f"[test-mode user interrupt] {user_text}",
+            requested_by="cli_user",
         )
-        ok = result.get("status") == "success"
-        print(f"\n[test → {target.run_id}] {'⛔ cancel' if ok else '✗ cancel 失败'}: {user_text[:120]}\n")
+        interrupt_pauses(target.state.execution)
+        print(f"\n[test → {target.run_id}] ⛔ interruption requested: {user_text[:120]}\n")
     else:
         # ★ 包装 user 原话成 directive 形态（模拟 production orchestrator 的工作）
         wrapped = (

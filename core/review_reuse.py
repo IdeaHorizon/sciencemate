@@ -373,10 +373,21 @@ def _previous(state, subject_id: str) -> tuple[dict, dict | None]:
                         status="unverified",
                         reason="Prior finding mismatches its typed subject/rubric stamp.",
                     )
+        for observation in payload.get("unbound_observations") or []:
+            if not isinstance(observation, dict) or observation.get("field") != "question_findings":
+                continue
+            requested = observation.get("requested_observation")
+            question_id = requested.get("question_id") if isinstance(requested, dict) else None
+            if isinstance(question_id, str) and question_id in latest:
+                # Do not manufacture a canonical finding from an invalid row,
+                # or silently resurrect an older pass by skipping the new data.
+                latest[question_id].update(status="unverified", blocking_review=reference,
+                    reason="Newer question observation could not be bound and remains reference only: "
+                           + str(observation.get("reason") or "unverified"))
     return latest, legacy
 
 
-def assess(state, subject_id: str, prior: dict) -> dict:
+def assess(state, subject_id: str, prior: dict, *, propagate_io_errors: bool = False) -> dict:
     result = {
         "question_id": prior["question_id"],
         "previous_review": prior["previous_review"],
@@ -400,6 +411,8 @@ def assess(state, subject_id: str, prior: dict) -> dict:
             state, subject_id, prior["question_id"], prior["dependencies"], prior["intended_use"]
         )
     except (ValueError, OSError, RuntimeError) as exc:
+        if propagate_io_errors and isinstance(exc, (OSError, RuntimeError)):
+            raise
         return {**result, "status": "reopened", "reasons": [str(exc)]}
     old = prior.get("snapshot") or {}
     reasons = []
@@ -456,6 +469,7 @@ def record_question(
     question_reason: str,
     previous_review_id: str,
     previous_review_version: int | None,
+    propagate_io_errors: bool = False,
 ) -> dict:
     if state.hook_state.get("_question_review_subject_id") != artifact_under_review:
         raise ValueError("question subject must match the current reviewer context")
@@ -493,13 +507,15 @@ def record_question(
             state, artifact_under_review, question_id, question_dependencies, intended_use
         )
     except (ValueError, OSError, RuntimeError) as exc:
+        if propagate_io_errors and isinstance(exc, (OSError, RuntimeError)):
+            raise
         if verified:
             raise ValueError(str(exc)) from exc
         frame["binding_error"] = str(exc)
     previous, _ = _previous(state, artifact_under_review)
     prior = previous.get(question_id)
     if prior and question_status != "carried_forward":
-        assessment = assess(state, artifact_under_review, prior)
+        assessment = assess(state, artifact_under_review, prior, propagate_io_errors=propagate_io_errors)
         if (
             question_status == "verified"
             and assessment["status"] == "eligible"
@@ -519,7 +535,7 @@ def record_question(
             raise ValueError(
                 "previous_review must identify the latest bound question finding/version"
             )
-        assessment = assess(state, artifact_under_review, prior)
+        assessment = assess(state, artifact_under_review, prior, propagate_io_errors=propagate_io_errors)
         if assessment["status"] != "eligible":
             raise ValueError("Cannot carry forward: " + "; ".join(assessment["reasons"]))
         if frame["snapshot"]["fingerprint"] != prior["snapshot"]["fingerprint"]:

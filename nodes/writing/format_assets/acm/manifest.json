@@ -1,0 +1,59 @@
+{
+  "source_url": "https://mirrors.ctan.org/macros/latex/contrib/acmart.zip",
+  "retrieved_on": "2026-11-30",
+  "archive_sha256": "dca99bd254bb40a419dc9fe034d7db39b1a22e428604e241c0474c31463f9574",
+  "files": [
+    {
+      "path": "upstream/acmart/README",
+      "sha256": "da010ee9e29be2e15d9679f915c2cee29a97d31d7e33439c48afdbb01c0b93d3"
+    },
+    {
+      "path": "upstream/acmart/acmart.ins",
+      "sha256": "fa7daaa9375775ce699f33f909667bdb83c0408fd8d67606926df86c346c4044"
+    },
+    {
+      "path": "upstream/acmart/acmart.bib",
+      "sha256": "5844fe95f987dcbe683b06e4b08839620afd64f30d31c1634c740e3f3e487234"
+    },
+    {
+      "path": "upstream/acmart/ACM-Reference-Format.bst",
+      "sha256": "7a1307213cd4bb8661530587293578fe9b32fcd47040bebd2de0b423135b8765"
+    },
+    {
+      "path": "upstream/acmart/samples/samples.ins",
+      "sha256": "9b005861f031a42841fc57a887b85b093a373423b67ae731d6ec6331f6c31b93"
+    },
+    {
+      "path": "upstream/acmart/samples/software.bib",
+      "sha256": "ccab561fcf9d036877bb20bd3c44718f68167f1a4350254e92acc80140d893e5"
+    },
+    {
+      "path": "upstream/acmart/samples/acmengage.dtx",
+      "sha256": "e4afe1612752b3955201d817b213a9d66d2453ac96a087cc20439504c86ad33c"
+    },
+    {
+      "path": "upstream/acmart/samples/sample-base.bib",
+      "sha256": "528fa8c133f02afd415288792dc9febfa2740ec716656cfff105ae76603945ee"
+    },
+    {
+      "path": "upstream/acmart/samples/samples.dtx",
+      "sha256": "87f3b81f05bfcb4cc878c10df96634ee415c8c9e6748ee4a3664eabd1e50ab84"
+    },
+    {
+      "path": "upstream/acmart/samples/abbrev.bib",
+      "sha256": "9c7ce82da9113aa18037b9860cfe37270ec9e1cab8a9a9841e3aa730db8c6756"
+    },
+    {
+      "path": "upstream/acmart/acmart.dtx",
+      "sha256": "a9356da563514a1d48c15fe47d0e5022be2ed538a198a7c6c15d047e234ada4d"
+    }
+  ],
+  "note": "Unmodified upstream source assets. Documentation PDFs and sample images omitted; no sample scientific content is installed into manuscripts.",
+  "derived_assets": [
+    {
+      "path": "upstream/acmart/acmart.cls",
+      "sha256": "240f8f02aeda394e2912b75751d0cbb671f59159001fc09d6bef682093df4f1b",
+      "derivation": "upstream docstrip installer acmart.ins; no source changes"
+    }
+  ]
+}

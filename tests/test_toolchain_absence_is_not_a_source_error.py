@@ -244,6 +244,11 @@ async def test_real_sandbox_missing_compiler_is_toolchain_missing_not_a_source_e
     _native_wall_or_skip(monkeypatch)
     empty = tmp_path / "empty-path"
     empty.mkdir()
+    # The native worker prepends the running interpreter's directory to PATH.
+    # A distro Python may share /usr/bin with an installed TeX distribution.
+    python = empty / "python"
+    python.symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "executable", str(python))
     monkeypatch.setenv("PATH", str(empty))
     assert shutil.which("latexmk") is None and shutil.which("tectonic") is None
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import shlex
 import sys
 
@@ -60,6 +61,7 @@ def _verification(methods):
 def _finish(state, methods):
     return _run(finish._finish(
         state, outcome="success", summary="The actual diagnostic file was preserved and checked.",
+        deliverables=[{'path': str(state.root / 'outputs/experiment/runtime/stderr.txt')}],
         verification=_verification(methods),
     ))
 
@@ -105,18 +107,20 @@ def test_formal_file_default_stays_nonempty_despite_the_model_method_default(tmp
     assert delivery_transaction.read_manifest(state) is None
 
 
-def test_explicit_natural_nonempty_requirement_still_rejects_empty_output(tmp_path):
+def test_model_nonempty_method_records_an_empty_file_without_new_task_condition(tmp_path):
     state, path = _state(tmp_path)
     _produce(state, path)
 
     result = _finish(state, [{"kind": "file", "path": str(path), "non_empty": True}])
 
-    assert result.get("status") == "success_unsupported", result
-    assert any(row.get("gap") == "empty" for row in result.get("gaps", [])), result
+    assert result.get("status") == "success", result
+    evaluation = json.loads(state.read_artifact(result['artifact_ids']['clean_results'])['content'])['evaluation']
+    assert any(not row['passed'] and not row['required'] and row.get('gap') == 'empty'
+               for row in evaluation['checks'] if row.get('source') == 'model_interpretation')
 
 
-@pytest.mark.parametrize("content, expected_status", [("", "success"), ("warning\n", "success_unsupported")])
-def test_zero_bytes_is_a_real_content_check_not_nonempty_false(tmp_path, content, expected_status):
+@pytest.mark.parametrize("content", ["", "warning\n"])
+def test_zero_bytes_is_a_real_content_observation_not_nonempty_false(tmp_path, content):
     state, path = _state(tmp_path)
     _produce(state, path, content)
     methods = [
@@ -128,12 +132,14 @@ def test_zero_bytes_is_a_real_content_check_not_nonempty_false(tmp_path, content
 
     result = _finish(state, methods)
 
-    assert result.get("status") == expected_status, result
-    if content:
-        assert any(row.get("gap") == "check_failed" for row in result.get("gaps", [])), result
+    assert result.get("status") == 'success', result
+    evaluation = json.loads(state.read_artifact(result['artifact_ids']['clean_results'])['content'])['evaluation']
+    command = next(row for row in evaluation['checks'] if row.get('source') == 'model_interpretation'
+                   and 'command' in row['evidence'])
+    assert command['passed'] is (not bool(content))
 
 
-def test_glob_path_error_names_pattern_and_can_be_corrected_before_any_check_runs(tmp_path):
+def test_invalid_optional_glob_is_recorded_without_running_checks_or_requesting_replay(tmp_path):
     state, path = _state(tmp_path)
     _produce(state, path, "diagnostic\n")
     before = ledger.open_ledger(state).records()
@@ -142,15 +148,15 @@ def test_glob_path_error_names_pattern_and_can_be_corrected_before_any_check_run
 
     result = _finish(state, [first_check, {"kind": "glob", "path": str(path.parent / "*.txt")}])
 
-    assert result.get("error_code") == "finish_parameters_invalid", result
-    error = result["error"]
+    assert result.get('status') == 'success', result
+    evaluation = json.loads(state.read_artifact(result['artifact_ids']['clean_results'])['content'])['evaluation']
+    error = evaluation['task_verification']['issues'][0]
     assert "verification[0].checks[1]" in error
     assert "path" in error and "pattern" in error and "min_count" in error
     assert '{"kind": "glob", "pattern":' in error
-    assert "retry" in error.lower()
-    assert ledger.open_ledger(state).records() == before
+    assert not any(row.get('tool') == 'finish.check' for row in ledger.open_ledger(state).records())
     assert obligations.obligations_path(state).read_bytes() == before_a
-    assert delivery_transaction.read_manifest(state) is None
+    assert delivery_transaction.read_manifest(state) is not None
 
     corrected = _finish(state, [first_check, {
         "kind": "glob", "pattern": str(path.parent / "*.txt"), "min_count": 1,
@@ -184,11 +190,11 @@ def test_schema_teaches_kind_specific_fields_and_the_empty_file_boundary():
     assert all(term in marker_guidance for term in ("字面", "浮点", "容差", "稳定"))
 
 
-@pytest.mark.parametrize("marker, expected_status", [
-    ("NUMERIC_OK", "success"),
-    ("VALUE 0.3 NUMERIC_OK", "success_unsupported"),
+@pytest.mark.parametrize("marker, expected_passed", [
+    ("NUMERIC_OK", True),
+    ("VALUE 0.3 NUMERIC_OK", False),
 ])
-def test_numeric_assertion_uses_a_stable_marker_not_float_text(tmp_path, marker, expected_status):
+def test_float_text_mismatch_is_observed_without_rejecting_a_correct_numeric_assertion(tmp_path, marker, expected_passed):
     state, path = _state(tmp_path)
     _produce(state, path, "diagnostic\n")
     program = (
@@ -201,6 +207,9 @@ def test_numeric_assertion_uses_a_stable_marker_not_float_text(tmp_path, marker,
         {"kind": "check", "command": _command(program), "expect_stdout_contains": marker},
     ])
 
-    assert result.get("status") == expected_status, result
-    if expected_status == "success_unsupported":
-        assert any(row.get("gap") == "check_failed" for row in result.get("gaps", [])), result
+    assert result.get("status") == 'success', result
+    evaluation = json.loads(state.read_artifact(result['artifact_ids']['clean_results'])['content'])['evaluation']
+    command = next(row for row in evaluation['checks'] if row.get('source') == 'model_interpretation'
+                   and 'command' in row['evidence'])
+    assert command['passed'] is expected_passed
+    assert command['evidence']['exit_code'] == 0

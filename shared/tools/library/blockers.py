@@ -27,7 +27,7 @@ async def _report_blocker(
 ) -> dict:
     summary = str(summary or "").strip()
     category = str(category or "other").strip()
-    # 形状与落盘归 core/blockers —— 消费方（executor 的终态、dispatch_gate、
+    # 形状与落盘归 core/blockers —— 消费方（executor 的终态、
     # run_history）都在 core，框架自己也要能记一条（病态重复熔断 / data 空手）。
     # summary 非空与 category 枚举由 parameters_schema 声明、派发口核一次。
     blocker = record_blocker(

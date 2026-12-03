@@ -20,6 +20,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -27,11 +29,13 @@ import random
 import re
 import time
 from collections.abc import Callable
-from contextlib import suppress
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+
+from core.cancellation import cancellable
 
 log = logging.getLogger("llm")
 
@@ -106,6 +110,13 @@ _TRANSIENT_MAX_BACKOFF_SECONDS = 60.0
 _TRANSIENT_MIN_RETRIES = 5
 
 
+def redact_inline_image_data(text: str) -> str:
+    """Redact plain and JSON slash-escaped provider echoes of inline pixels."""
+    return re.sub(r"data:image(?:\\*/|\\+u002[fF])[A-Za-z0-9.+-]+;base64,"
+                  r"(?:[A-Za-z0-9+/=\r\n]|\\+(?:[/rn]|u[0-9A-Fa-f]{4}))+",
+                  "[inline image bytes omitted]", text)
+
+
 def parse_provider_error(status: int, body: str,
                          retry_after: str | None = None) -> dict:
     """把 provider 的错误响应解析成机器可读的几个字段。
@@ -125,7 +136,7 @@ def parse_provider_error(status: int, body: str,
     out: dict = {"status": status}
     if retry_after:
         out["retry_after"] = str(retry_after)
-    text = (body or "").strip()
+    text = redact_inline_image_data(body or "").strip()
     payload: object = None
     if text.startswith("{"):
         try:
@@ -139,7 +150,9 @@ def parse_provider_error(status: int, body: str,
                            ("message", "error_message")):
             value = err.get(key)
             if value not in (None, ""):
-                out[field] = str(value)[:300]
+                # json.loads can turn an escaped URL into a fresh plain data
+                # URL. Scrub the decoded leaf too, before truncating it.
+                out[field] = redact_inline_image_data(str(value))[:300]
     if "error_message" not in out and text:
         out["error_message"] = text[:300]
     return out
@@ -170,7 +183,7 @@ class LLMHTTPError(RuntimeError):
             except (TypeError, ValueError):
                 pass
         self.retry_after = retry_after
-        super().__init__(message)
+        super().__init__(redact_inline_image_data(message))
 
 
 #: context 超限 400 的判别与取数（issue #710）。OpenAI 系措辞：
@@ -252,7 +265,7 @@ def describe_provider_error(exc: BaseException) -> str:
 class LLMMessage:
     """对话中的一条消息。"""
     role: str                       # "system" | "user" | "assistant" | "tool"
-    content: str | None = None      # 文本内容
+    content: str | list[dict[str, Any]] | None = None  # text or explicit user image parts
     tool_calls: list[dict] | None = None   # 调用工具的 assistant 轮次会有
     tool_call_id: str | None = None        # 工具结果轮次用
     name: str | None = None                # 工具结果轮次中的工具名
@@ -270,6 +283,56 @@ class LLMMessage:
             self.origin = ("tool" if self.tool_call_id or self.role == "tool" else
                            "caller" if self.role == "user" else
                            "model" if self.role == "assistant" else "framework")
+
+
+@dataclass(frozen=True)
+class LLMImage:
+    """Actual local image bytes, not a path that a provider cannot read."""
+
+    data: bytes = field(repr=False)
+    mime_type: str = "image/png"
+    detail: str = "high"
+
+    def wire_part(self) -> dict[str, Any]:
+        if not isinstance(self.data, bytes) or not self.data:
+            raise ValueError("An image message requires non-empty image bytes")
+        if self.mime_type not in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+            raise ValueError("Unsupported image MIME type")
+        if self.detail not in {"auto", "low", "high"}:
+            raise ValueError("Unsupported image detail")
+        encoded = base64.b64encode(self.data).decode("ascii")
+        return {"type": "image_url", "image_url": {
+            "url": f"data:{self.mime_type};base64,{encoded}", "detail": self.detail}}
+
+
+def multimodal_user_message(text: str, images: list[LLMImage], *,
+                            origin: str = "tool") -> LLMMessage:
+    """Use the common client/wire path for a real image-capable role.
+
+    Callers persist their source/pixel hashes and observations, never this data
+    URL in a transcript or tool receipt. A text role is rejected before network
+    dispatch; no textual fallback can silently stand in for image inspection.
+    """
+    if not isinstance(text, str) or not text.strip() or not images:
+        raise ValueError("A multimodal message needs a question and at least one image")
+    return LLMMessage(role="user", origin=origin, content=[
+        {"type": "text", "text": text}, *[item.wire_part() for item in images]])
+
+
+def message_text(message: LLMMessage) -> str:
+    """Text-only view for previews/notices; image bytes are never log text."""
+    if isinstance(message.content, str):
+        return message.content
+    if isinstance(message.content, list):
+        return "\n".join(str(part.get("text") or "") for part in message.content
+                         if isinstance(part, dict) and part.get("type") == "text")
+    return ""
+
+
+def _has_image_parts(message: LLMMessage) -> bool:
+    return isinstance(message.content, list) and any(
+        isinstance(part, dict) and part.get("type") == "image_url"
+        for part in message.content)
 
 
 # ── 框架中途发声的唯一形态：user 角色 + 闭合信封 ──────────────────────────
@@ -341,9 +404,11 @@ def normalize_request_messages(messages: list[LLMMessage]) -> list[LLMMessage]:
         log.warning(
             "会话中段的 system 消息已改写为 framework-notice（发声侧应当直接用 "
             "framework_notice）：位置 %d/%d，开头 %r",
-            i, len(messages), (out[i].content or "")[:60],
+            i, len(messages), message_text(out[i])[:60],
         )
-        replacement = framework_notice(out[i].content or "")
+        if _has_image_parts(out[i]):
+            raise ValueError("Images belong in user messages, not intermediate system messages")
+        replacement = framework_notice(message_text(out[i]))
         replacement.context_slot = out[i].context_slot
         out[i] = replacement
     return out
@@ -368,7 +433,7 @@ def framework_notice(content: str) -> LLMMessage:
 
 def is_primary_input(message: LLMMessage) -> bool:
     """Local authorship is independent of provider role (including human receipts)."""
-    return message.origin in {"caller", "legacy_unknown"}
+    return message.origin in {"caller", "delegation", "legacy_unknown"}
 
 
 def is_framework_notice(msg: LLMMessage) -> bool:
@@ -382,9 +447,10 @@ def framework_notice_body(msg: LLMMessage) -> str:
     取证/去重都必须对**正文**做，不能对整条消息做：模型复述的是正文，
     信封与归属行是框架自己加的壳，混进证据池只会稀释判据。
     """
-    if not is_framework_notice(msg) or not (msg.content or "").lstrip().startswith(FRAMEWORK_NOTICE_OPEN):
-        return msg.content or ""
-    inner = (msg.content or "").strip()
+    text = message_text(msg)
+    if not is_framework_notice(msg) or not text.lstrip().startswith(FRAMEWORK_NOTICE_OPEN):
+        return text
+    inner = text.strip()
     inner = inner[len(FRAMEWORK_NOTICE_OPEN):]
     if inner.endswith(FRAMEWORK_NOTICE_CLOSE):
         inner = inner[: -len(FRAMEWORK_NOTICE_CLOSE)]
@@ -424,6 +490,15 @@ class LLMResponse:
     #    "still_empty": True, "elapsed_s": 41.2}
     # 无异常时为 None。
     provider_recovery: dict | None = None
+    # Provider-reported identity, if supplied. Never inferred from the request.
+    response_model: str | None = None
+    # Logical provider payload (before transport-only SSE flags), not image data.
+    wire_request_sha256: str | None = None
+    # The provider's structured refusal, distinct from normal response prose.
+    # Standard Chat Completions uses str | None; preserve other supplied JSON
+    # values too so a nonstandard refusal cannot silently become an observation.
+    refusal: Any = None
+    model_binding: dict | None = None
 
 
 def _split_inline_think(content: str | None,
@@ -629,8 +704,22 @@ def sanitize_assistant_content(
     content, reasoning = _split_inline_think(content, reasoning)
     if content is None:
         return None, reasoning
-    content = _cut_scaffold_echo(content, injected_texts or [])
-    content = _cut_leading_scaffold_echo(content, injected_texts or [])
+    # Repeating observed IDs/values in a structured answer is data transfer,
+    # not scaffold echo. Linewise trimming used to remove the opening object
+    # and its job handle when a later path line matched an injected snapshot.
+    candidate = content.lstrip()
+    fence = re.match(r"```(?:json)?\s*\n([\s\S]*?)\n```", candidate)
+    candidate = fence.group(1) if fence else candidate
+    structured = False
+    if candidate.startswith(("{", "[")):
+        try:
+            value, _ = json.JSONDecoder().raw_decode(candidate)
+            structured = isinstance(value, (dict, list))
+        except ValueError:
+            pass
+    if not structured:
+        content = _cut_scaffold_echo(content, injected_texts or [])
+        content = _cut_leading_scaffold_echo(content, injected_texts or [])
     content = _strip_control_tokens(content)
     content = content.strip()
     return (content or None), reasoning
@@ -789,75 +878,9 @@ class StreamSanitizer:
 # 非流式一模一样的 response dict，下游 _parse_chat_response / recovery / 防火墙
 # 全部复用，不加第二条解析路径。
 #
-# 流式带来的真收益是**生成中可打断**：set_stream_abort_check 注册的回调每个
-# chunk 检查一次，/stop 不用再等一次完整生成（长 reasoning 可能几分钟）跑完。
-# 中止时丢弃半截 tool_calls（参数 JSON 不完整，不可执行），保留已生成正文。
-#
-# LLM_STREAM env 控制，默认开；backend 不支持流式（4xx）自动回退非流式。
-
-_STREAM_ABORT_CHECK = None     # () -> bool；True = 立即中止当前生成
-
-
-def set_stream_abort_check(fn) -> None:
-    """注册生成中止检查（chat.py /stop 用）。传 None 清除。"""
-    global _STREAM_ABORT_CHECK
-    _STREAM_ABORT_CHECK = fn
-
-
-def _generation_abort_requested() -> bool:
-    """这一次生成还该不该继续 —— 每个 chunk 问一次。
-
-    两个来源，取或：注册的回调（CLI 的 panic event，进程级、最快）；以及
-    **当前绑定 run 的取消状态**（kill_signal / 粘性取消）。后者不靠任何前端
-    记得注册 —— 2026-08-17 实测：平台停止按钮把 kill_signal 写进了子节点
-    state，但没有人给平台进程注册过 abort check，于是一次在途的长生成
-    （文献调研首轮 prompt）把"立即停"变成了"等这次生成跑完再停"。取消
-    咽喉在 chat() 入口挡的是**下一次**调用；这里挡的是**正在跑的这一次**。
-    """
-    if _STREAM_ABORT_CHECK is not None and _STREAM_ABORT_CHECK():
-        return True
-    from core import cancellation as _cancel
-
-    return _cancel.current_signal() is not None
-
-
-#: 中止检查的兜底节拍：**没有数据到达时**也每这么多秒问一次该不该停。
-#: 挂在"收到 chunk 之后"的检查对付不了病态上游 —— 2026-08-20 实测（积算
-#: vLLM 网关）：连接挂住 300s 不吐一个字节，用户连按 10 次停止全部送达
-#: kill_signal，而生成纹丝不动，最后是 worker 自己死掉才算完。停止是用户
-#: 对系统的最高优先级指令，它的时延上界必须由**我们的轮询节拍**决定，
-#: 不能由对端的吐字节奏决定。
-_GENERATION_ABORT_POLL_S = 0.5
-
-
-async def _sleep_or_abort(delay: float, where: str) -> None:
-    """可中止的退避睡眠：停止不该等一个几十秒的 backoff 睡完才生效。
-
-    实现是"**一次** asyncio.sleep(delay) 与中止信号赛跑"，不是把睡眠切片 ——
-    切片会改变可观察契约（重试测试断言"Retry-After 只产生一次 sleep(2.0)"），
-    且在 sleep 被测试替身 no-op 掉时按墙钟推进就成了忙转。asyncio.wait 的
-    超时窗走事件循环计时器，不经过 asyncio.sleep，两边互不干扰。
-
-    命中中止时：绑定 run 有取消信号 → 抛 RunCancelled（cancellation.check）；
-    只有进程级 panic 回调（CLI /stop）→ 抛 CancelledError，让上层取消收口。
-    """
-    if delay <= 0:
-        return
-    sleep_task = asyncio.ensure_future(asyncio.sleep(delay))
-    while True:
-        done_set, _ = await asyncio.wait(
-            {sleep_task}, timeout=_GENERATION_ABORT_POLL_S)
-        if done_set:
-            sleep_task.result()
-            return
-        if _generation_abort_requested():
-            sleep_task.cancel()
-            with suppress(BaseException):
-                await sleep_task
-            from core import cancellation as _cancel
-
-            _cancel.check(where)
-            raise asyncio.CancelledError(f"generation aborted during {where}")
+async def _retry_sleep(delay: float, where: str) -> None:
+    from core.cancellation import run
+    await run(asyncio.sleep(delay), where=where)
 
 
 def stream_enabled() -> bool:
@@ -865,47 +888,44 @@ def stream_enabled() -> bool:
         "0", "false", "off", "no")
 
 
-def _stream_completion_needs_nonstream_fallback(data: dict) -> bool:
-    """Return True when a nominally successful SSE response produced nothing.
-
-    Some OpenAI-compatible gateways terminate an unhealthy generation with
-    HTTP 200 and ``[DONE]`` even though the only decoded token is EOS.  That is
-    not a valid assistant turn and must not be treated as a normal ``stop``.
-    The decision is deliberately protocol-only: it never inspects the user's
-    text or guesses what answer should have been produced.
-
-    A user cancellation, visible content, reasoning, or a structured tool call
-    is real output and therefore never takes this recovery path.
-    """
+def _empty_stream_reason(data: dict, *, require_public_action: bool) -> str | None:
+    """Classify a successful completion using only its protocol fields."""
     if data.get("_stream_aborted"):
-        return False
+        return None
     choices = data.get("choices") or []
     if not choices:
-        return True
+        return "empty_sse"
     choice = choices[0] or {}
     message = choice.get("message") or {}
-    if message.get("content") or message.get("reasoning_content") or message.get("reasoning"):
-        return False
+    content = message.get("content")
+    reasoning = message.get("reasoning_content") or message.get("reasoning")
+    if isinstance(content, str):
+        content, reasoning = _split_inline_think(content, reasoning)
+    if ((content.strip() if isinstance(content, str) else content) or message.get("refusal") not in (None, "")
+            or message.get("function_call") or message.get("audio")):
+        return None
     if message.get("tool_calls"):
-        return False
+        return None
     if choice.get("finish_reason", "stop") != "stop":
-        return False
+        return None
+    if reasoning:
+        return "reasoning_only_sse" if require_public_action else None
     usage = data.get("usage") or {}
     completion_tokens = usage.get("completion_tokens")
-    return completion_tokens is None or (
-        isinstance(completion_tokens, int) and completion_tokens <= 1
-    )
+    if completion_tokens is None or (isinstance(completion_tokens, int) and completion_tokens <= 1):
+        return "empty_sse"
+    return None
 
 
 class _StreamHTTPStatusError(Exception):
     """流式请求拿到 HTTP >= 400（headers 阶段）。"""
     def __init__(self, status: int, body: str, retry_after: str | None = None) -> None:
         self.status = status
-        self.body = body
+        self.body = redact_inline_image_data(body)
         # 流式路径原先根本没把 Retry-After 带出来（retry_after_header 恒为 None），
         # 于是 provider 说"等 60 秒"我们照样按自己的节奏冲——等于没听。
         self.retry_after = retry_after
-        super().__init__(f"HTTP {status}: {body[:200]}")
+        super().__init__(f"HTTP {status}: {self.body[:200]}")
 
 
 # provider tool-call 协议泄漏时最多额外重请求几次（见 _parse_chat_response）。
@@ -977,9 +997,12 @@ def _parse_chat_response(data: dict) -> LLMResponse:
             content=None, tool_calls=[], finish_reason="stop",
             usage=data.get("usage") or {},
             provider_recovery={**(recovery or {}), "reason": "no_choices"},
+            response_model=data.get("model") if isinstance(data.get("model"), str) else None,
         )
     choice = choices[0]
     message = choice.get("message") or {}
+    refusal = message.get("refusal")
+    refused = refusal not in (None, "")
     # reasoning 字段名两种都认：官方 DeepSeek 用 reasoning_content，
     # GPUStack/vLLM 自建端点用 reasoning（2026-07-08 实测）。
     _content, _reasoning = _split_inline_think(
@@ -991,13 +1014,15 @@ def _parse_chat_response(data: dict) -> LLMResponse:
     return LLMResponse(
         content=rec.content,
         # 入口即规范化：空参数在这里变成 "{}"，下游（执行 / 历史 / wire）只见一种形状。
-        tool_calls=canonical_tool_call_arguments(rec.tool_calls),
+        tool_calls=[] if refused else canonical_tool_call_arguments(rec.tool_calls),
         finish_reason=choice.get("finish_reason", "stop"),
         usage=usage,
         reasoning_content=_reasoning,
-        protocol_leak=rec.protocol_leak,
-        leak_kind=_classify_leak_kind(rec, usage) if rec.protocol_leak else None,
+        protocol_leak=rec.protocol_leak and not refused,
+        leak_kind=_classify_leak_kind(rec, usage) if rec.protocol_leak and not refused else None,
         provider_recovery=recovery if isinstance(recovery, dict) else None,
+        response_model=data.get("model") if isinstance(data.get("model"), str) else None,
+        refusal=refusal,
     )
 
 
@@ -1023,6 +1048,37 @@ def _classify_leak_kind(rec, usage: dict) -> str:
     return "markup"
 
 
+@dataclass(frozen=True)
+class ModelRequestBinding:
+    """All routing and capacity facts for one logical request, including retries."""
+    role: str
+    backend_id: str
+    provider: str
+    model: str
+    base_url: str
+    context_window_tokens: int | None
+    api_key: str = field(repr=False)
+
+    def public_dict(self) -> dict:
+        return {name: getattr(self, name) for name in
+                ("role", "backend_id", "provider", "model", "base_url", "context_window_tokens")}
+
+
+
+async def bind_model_request(client):
+    """Use the optional request-binding interface without requiring a concrete client class."""
+    if callable(getattr(type(client), "for_request", None)):
+        return await client.for_request()
+    return client
+
+
+def model_request_identity(client) -> dict | None:
+    if callable(getattr(type(client), "binding_identity", None)):
+        return client.binding_identity()
+    return None
+
+
+
 class LLMClient:
     """OpenAI-compatible chat 接口的轻量 async 封装。
 
@@ -1031,7 +1087,7 @@ class LLMClient:
     api_key/model/base_url 仍然优先，用于测试与一次性直调。
 
     配置从哪来不再是这个类的事 —— 它问 `core.model_roles`，那里是唯一真相源
-    （平台走 HARNESS_MODEL_ROLES 通道，CLI 走 LLM_* 合成）。此前这里直接读
+    （平台逐次请求解析当前选择，CLI 走 LLM_* 合成）。此前这里直接读
     LLM_* env，于是"平台上有哪些模型"这个问题在代码里有九个各自演化的答案。
     """
 
@@ -1047,34 +1103,13 @@ class LLMClient:
         role: str | None = None,
     ) -> None:
         from . import model_roles
-        from .runtime_secrets import get as _runtime_secret_get
 
         self.role = role or model_roles.REASONING_ROLE
-        # **逐字段**回落到角色，不是"任一字段显式就整份不查"。
-        #
-        # 那种全有全无的写法有一个具体的受害者：只想换个模型名、provider 不变的
-        # 调用方（executor 的 harness.llm_model 覆盖、`LLMClient(model=...)` 这类）
-        # 会连凭据一起被摘掉 —— 拿到 api_key=""，然后在 chat() 里被报成"这个角色
-        # 没有可用后端"，而角色明明是好的。凭据从来不是"这次点名要用哪个模型"
-        # 的一部分。
-        #
-        # 凭据活在 runtime_secrets（进程内），不在 os.environ —— 模型可控的
-        # execute_python / run_bash 是 subprocess，会继承 env。子进程/子节点里
-        # 新建的 client 因此必须够得着 runtime_secrets，这是平台的凭据隔离契约
-        # （tests/test_platform_runtime.py 那条钉着它）。
-        binding = model_roles.resolve(self.role)
-
-        self.api_key = (
-            api_key
-            or (binding.api_key if binding else "")
-            or _runtime_secret_get("LLM_API_KEY")
-        )
-        self.model = model or (binding.model if binding else "")
-        raw_base = (base_url or (binding.base_url if binding else "")).rstrip("/")
-        # 容忍 base_url 含或不含 /v1 后缀；下面统一拼 /v1/chat/completions
-        if raw_base.endswith("/v1"):
-            raw_base = raw_base[:-3]
-        self.base_url = raw_base
+        self._binding_overrides = {name: value for name, value in
+                                   (("api_key", api_key), ("model", model), ("base_url", base_url))
+                                   if value is not None}
+        self._request_binding: ModelRequestBinding | None = None
+        model_roles.require_spec(self.role)
         # reasoning model（GLM-5.x, o1, deepseek-r1...）在长 context 下单次 call 常
         # >90s。提供 LLM_TIMEOUT env var 让用户调（默认 300s，覆盖 99% reasoning use case）。
         if timeout is None:
@@ -1128,20 +1163,78 @@ class LLMClient:
         header_shown 消耗掉，导致真正的回复反而没 header。凡是不该上屏的调用
         都应该走这里拿一个干净实例。
         """
-        twin = LLMClient(
-            api_key=self.api_key,
-            model=self.model,
-            base_url=self.base_url,
-            timeout=self.timeout,
-            max_retries=self.max_retries,
-            retry_backoff_base=self.retry_backoff_base,
-            retry_budget_s=self.retry_budget_s,
-            role=self.role,
-        )
+        twin = copy(self)
+        twin._request_binding = None
         twin.stream_display = None
         twin.stream_reasoning_display = None
         twin.priority = self.priority
         return twin
+
+    def _configuration(self) -> ModelRequestBinding:
+        if self._request_binding is not None:
+            return self._request_binding
+        from . import model_roles
+        from .runtime_secrets import get as runtime_secret
+
+        binding = model_roles.resolve(self.role)
+        original = {name: getattr(binding, name, "")
+                    for name in ("api_key", "model", "base_url")}
+        fields = {**original, **self._binding_overrides}
+        if binding is None and "api_key" not in self._binding_overrides:
+            fields["api_key"] = runtime_secret("LLM_API_KEY")
+        for values in (original, fields):
+            values["base_url"] = values["base_url"].rstrip("/")
+            if values["base_url"].endswith("/v1"):
+                values["base_url"] = values["base_url"][:-3]
+        same_endpoint = binding is not None and fields["base_url"] == original["base_url"]
+        same_model = same_endpoint and fields["model"] == original["model"]
+        return ModelRequestBinding(
+            role=self.role,
+            backend_id=getattr(binding, "backend_id", "") if fields == original else "",
+            provider=getattr(binding, "provider", "") if same_endpoint else "",
+            context_window_tokens=getattr(binding, "context_window_tokens", None) if same_model else None,
+            **fields)
+
+    @property
+    def model(self) -> str:
+        return self._configuration().model
+
+    @property
+    def base_url(self) -> str:
+        return self._configuration().base_url
+
+    @property
+    def api_key(self) -> str:
+        return self._configuration().api_key
+
+    @property
+    def backend_id(self) -> str:
+        return self._configuration().backend_id
+
+    @property
+    def provider(self) -> str:
+        return self._configuration().provider
+
+    @property
+    def context_window_tokens(self) -> int | None:
+        return self._configuration().context_window_tokens
+
+    async def for_request(self) -> LLMClient:
+        """Resolve a live role and freeze its complete binding for one request."""
+        if self._request_binding is not None:
+            return self
+        from . import model_roles
+
+        await model_roles.refresh()
+        request = copy(self)
+        request._request_binding = self._configuration()
+        return request
+
+    def same_binding(self, other: LLMClient) -> bool:
+        return self._configuration() == other._configuration()
+
+    def binding_identity(self) -> dict:
+        return self._configuration().public_dict()
 
     def _request_headers(self) -> dict[str, str]:
         """没有 key 就**不发** Authorization 头，而不是发一个空的。
@@ -1151,6 +1244,7 @@ class LLMClient:
         """
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
+    @cancellable
     async def chat(
         self,
         messages: list[LLMMessage],
@@ -1162,9 +1256,16 @@ class LLMClient:
         max_retries: int | None = None,      # v2.x: per-call override（NodeHarness.llm_max_retries）
         _no_cache: bool = False,
     ) -> LLMResponse:
-        # 取消咽喉（#284）：进程里发模型请求只有这一个出口，所以取消检查放这里
-        # 就覆盖了全部 9 个直调点和一切自定义 agent loop —— 不指望每个调用点
-        # 自己记得查（qinp 实测：/stop 之后 data 的恢复链又跑了两轮）。
+        from core import cancellation as _cancel
+        _cancel.check("llm.chat")
+        request = await self.for_request()
+        return await request._chat_bound(
+            messages, tools=tools, max_tokens=max_tokens, temperature=temperature,
+            timeout=timeout, max_retries=max_retries, _no_cache=_no_cache)
+
+    async def _chat_bound(
+        self, messages, *, tools, max_tokens, temperature, timeout, max_retries, _no_cache,
+    ) -> LLMResponse:
         from core import cancellation as _cancel
         _cancel.check("llm.chat")
 
@@ -1185,6 +1286,17 @@ class LLMClient:
                 absence_note=(getattr(model_roles.spec(self.role), "absence_note", "") or ""),
             )
 
+        image_messages = [message for message in messages if _has_image_parts(message)]
+        if image_messages:
+            from . import model_roles
+
+            role_spec = model_roles.require_spec(self.role)
+            if not role_spec.needs_vision:
+                raise model_roles.ModelRoleError(
+                    f"Image input requires a configured vision role; {self.role!r} is a text role")
+            if any(message.role != "user" for message in image_messages):
+                raise ValueError("Image input must use a user content message")
+
         # ── dev LLM cache（仅 temperature==0 + HARNESS_LLM_CACHE=on 时生效）─────
         from core import llm_cache
         use_cache = (not _no_cache) and llm_cache.should_cache(temperature)
@@ -1192,10 +1304,12 @@ class LLMClient:
         if use_cache:
             ckey = llm_cache.cache_key(
                 model=self.model, temperature=temperature,
+                base_url=self.base_url, backend_id=self.backend_id,
                 messages=messages, tools=tools,
             )
             cached = llm_cache.get(ckey)
-            if (cached is not None and (cached.get("content") or cached.get("tool_calls"))
+            if (cached is not None and (cached.get("content") or cached.get("tool_calls")
+                                       or cached.get("refusal") not in (None, ""))
                     and (tools or not cached.get("tool_calls"))):
                 return LLMResponse(
                     content=cached.get("content"),
@@ -1203,6 +1317,10 @@ class LLMClient:
                     finish_reason=cached.get("finish_reason", "stop"),
                     usage=cached.get("usage", {}),
                     reasoning_content=cached.get("reasoning_content"),
+                    response_model=cached.get("response_model"),
+                    wire_request_sha256=cached.get("wire_request_sha256"),
+                    refusal=cached.get("refusal"),
+                    model_binding=self.binding_identity(),
                 )
 
         payload: dict[str, Any] = {
@@ -1214,6 +1332,8 @@ class LLMClient:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        request_digest = hashlib.sha256(json.dumps(
+            payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
         effective_timeout = timeout if timeout is not None else self.timeout
         effective_retries = max_retries if max_retries is not None else self.max_retries
@@ -1233,6 +1353,8 @@ class LLMClient:
                     payload, timeout=effective_timeout, max_retries=effective_retries,
                 )
             response = _parse_chat_response(data)
+            response.model_binding = self.binding_identity()
+            response.wire_request_sha256 = request_digest
             if not tools and response.tool_calls:
                 # Summaries/reviews have no tool surface. A recovered call is
                 # a protocol failure here, not an action or a textual answer.
@@ -1287,13 +1409,17 @@ class LLMClient:
             response.content = _clean
             response.reasoning_content = _reason2
 
-        if use_cache and ckey and not response.protocol_leak and (response.content or response.tool_calls):
+        if use_cache and ckey and not response.protocol_leak and (
+                response.content or response.tool_calls or response.refusal not in (None, "")):
             llm_cache.put(ckey, {
                 "content": response.content,
                 "tool_calls": response.tool_calls,
                 "finish_reason": response.finish_reason,
                 "usage": response.usage,
                 "reasoning_content": response.reasoning_content,
+                "response_model": response.response_model,
+                "wire_request_sha256": response.wire_request_sha256,
+                "refusal": response.refusal,
             })
 
         return response
@@ -1330,10 +1456,18 @@ class LLMClient:
                 ):
                     data = await self._consume_stream(
                         stream_payload, timeout=timeout)
-                if _stream_completion_needs_nonstream_fallback(data):
+                # An explicitly non-retrying observation must not repeat a
+                # possibly paid request merely because its SSE was empty.
+                incomplete = data.get("_stream_incomplete", False)
+                if incomplete and max_retries <= 0:
+                    raise httpx.RemoteProtocolError("Chat completion stream closed without a terminal event")
+                require_public_action = bool(payload.get("tools"))
+                reason = "premature_sse_eof" if incomplete else _empty_stream_reason(
+                    data, require_public_action=require_public_action)
+                if max_retries > 0 and reason:
                     log.warning(
-                        "LLM SSE ended with no content, reasoning, or tool call; "
-                        "retrying the same payload once via non-stream transport"
+                        "LLM SSE ended with %s; recovering via non-stream transport",
+                        reason
                     )
                     # 预算是**这一次逻辑调用**的，不是每种传输各一份（#501）。
                     # 此前回退会新开一份完整的 transient_retry_budget_s，于是
@@ -1344,17 +1478,19 @@ class LLMClient:
                         payload, timeout=timeout, max_retries=max_retries,
                         deadline=_deadline,
                     )
-                    still_empty = _stream_completion_needs_nonstream_fallback(
-                        recovered)
+                    still_empty = _empty_stream_reason(
+                        recovered, require_public_action=require_public_action) is not None
                     recovered["_provider_recovery"] = {
-                        "reason": "empty_sse",
+                        "reason": reason,
                         "transport": "nonstream_fallback",
                         "still_empty": still_empty,
+                        "stream_finish_observed": data.get("_stream_finish_observed"),
+                        "stream_done_observed": data.get("_stream_done_observed"),
                         "elapsed_s": round(time.monotonic() - _started, 2),
                     }
                     if still_empty:
                         log.warning(
-                            "非流式回退仍然没有正文/推理/工具调用 —— "
+                            "非流式回退仍然没有可交付的输出 —— "
                             "本轮按 provider 侧空响应处理。"
                         )
                     return recovered
@@ -1391,17 +1527,17 @@ class LLMClient:
                 attempt + 1, budget + 1, " rate-limited" if rate_limited else "",
                 describe_provider_error(last_exc), delay,
             )
-            await _sleep_or_abort(delay, "llm.stream_retry_backoff")
+            await _retry_sleep(delay, "llm.stream_retry_backoff")
             attempt += 1
 
         assert last_exc is not None
         raise last_exc
 
+    @cancellable
     async def _consume_stream(self, payload: dict, *, timeout: float) -> dict:
         """消费一次 SSE 流，把增量重组成非流式同构的 response dict。
 
-        每个 chunk 检查一次 _STREAM_ABORT_CHECK：命中 → 关流返回已生成部分
-        （半截 tool_calls 丢弃 —— 参数 JSON 不完整不可执行）。
+        取消由所属执行统一处理，关闭连接并丢弃未完成的模型响应。
         若设了 self.stream_display：content 增量经 StreamSanitizer 清洗后逐块回调
         （本次响应结束/中止时回调 None 收尾）。
         若设了 self.stream_reasoning_display：reasoning 增量（含泄漏进 content 的
@@ -1412,7 +1548,11 @@ class LLMClient:
         reasoning_parts: list[str] = []
         tool_slots: dict[int, dict] = {}
         finish_reason = "stop"
+        finish_observed = False
+        done_observed = False
         usage: dict = {}
+        response_model: str | None = None
+        refusal_parts: list[Any] = []
         aborted = False
         display = self.stream_display
         r_display = getattr(self, "stream_reasoning_display", None)
@@ -1469,58 +1609,24 @@ class LLMClient:
                         raise _StreamHTTPStatusError(
                             resp.status_code, body, _headers.get("retry-after"),
                         )
-                    # ── 读取与中止信号赛跑 ────────────────────────────────
-                    # 旧写法 `async for line in ...` 把中止检查挂在"收到一行
-                    # 之后"：上游停止吐数据时（实测积算网关挂 300s 零字节），
-                    # 检查永远轮不到，"立刻停"退化成"等这次生成自己死掉"。
-                    # 读取任务与 _GENERATION_ABORT_POLL_S 超时窗赛跑：没有
-                    # 数据也每窗检查一次，命中即取消读取退出（连接随 stream
-                    # context 关闭）。
                     line_iter = resp.aiter_lines().__aiter__()
-                    pending_read: asyncio.Task | None = None
-                    # 距上次收到**真数据行**的时刻。httpx 的 read timeout 只要有
-                    # 任何字节到达就重置——而不少 OpenAI 兼容网关（实测 ZJU
-                    # GPUStack v4-pro，E2E v35 reviewer 卡 22min）在生成卡死时仍
-                    # 周期性发 SSE keepalive（空行 / `:` 注释）。keepalive 一次次
-                    # 重置 httpx 超时，连接活着却永远不吐 data → 读循环空转到天荒
-                    # 地老，run 挂"running"不动、token 冻住。按"距上次真数据"超时
-                    # 中止，抛可重试 ReadTimeout 落进 _stream_with_retry。
                     last_data_at = time.monotonic()
                     while True:
-                        if time.monotonic() - last_data_at > timeout:
-                            if pending_read is not None:
-                                pending_read.cancel()
-                                with suppress(BaseException):
-                                    await pending_read
-                            raise httpx.ReadTimeout(
-                                f"SSE stream idle > {timeout:.0f}s with no data "
-                                "chunk (keepalive-only stall)")
-                        if pending_read is None:
-                            pending_read = asyncio.ensure_future(
-                                line_iter.__anext__())
-                        done_set, _ = await asyncio.wait(
-                            {pending_read}, timeout=_GENERATION_ABORT_POLL_S)
-                        if not done_set:
-                            if _generation_abort_requested():
-                                aborted = True
-                                pending_read.cancel()
-                                with suppress(BaseException):
-                                    await pending_read
-                                break
-                            continue
+                        remaining = timeout - (time.monotonic() - last_data_at)
+                        if remaining <= 0:
+                            raise httpx.ReadTimeout("SSE stream stalled without data")
                         try:
-                            line = pending_read.result()
+                            line = await asyncio.wait_for(line_iter.__anext__(), remaining)
                         except StopAsyncIteration:
                             break
-                        pending_read = None
-                        if _generation_abort_requested():
-                            aborted = True
-                            break
+                        except TimeoutError as exc:
+                            raise httpx.ReadTimeout("SSE stream stalled without data") from exc
                         if not line or not line.startswith("data:"):
                             continue
                         last_data_at = time.monotonic()
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            done_observed = True
                             break
                         try:
                             chunk = json.loads(data_str)
@@ -1528,13 +1634,18 @@ class LLMClient:
                             continue
                         if chunk.get("usage"):
                             usage = chunk["usage"]
+                        if isinstance(chunk.get("model"), str):
+                            response_model = chunk["model"]
                         choices = chunk.get("choices") or []
                         if not choices:
                             continue
                         ch = choices[0]
                         if ch.get("finish_reason"):
+                            finish_observed = True
                             finish_reason = ch["finish_reason"]
                         delta = ch.get("delta") or {}
+                        if delta.get("refusal") is not None:
+                            refusal_parts.append(delta["refusal"])
                         if delta.get("content"):
                             content_parts.append(delta["content"])
                             _emit(delta["content"])
@@ -1572,18 +1683,17 @@ class LLMClient:
                 except Exception:
                     pass
 
-        if aborted:
-            log.warning("流式生成被中止（/stop）—— 保留已生成正文，丢弃半截 tool_calls")
-            tool_slots = {}
-            finish_reason = "stop"
-
         message: dict[str, Any] = {
             "role": "assistant",
             "content": "".join(content_parts) or None,
         }
         if reasoning_parts:
             message["reasoning_content"] = "".join(reasoning_parts)
-        if tool_slots:
+        if refusal_parts:
+            message["refusal"] = ("".join(refusal_parts)
+                                  if all(isinstance(part, str) for part in refusal_parts)
+                                  else refusal_parts)
+        if tool_slots and not refusal_parts:
             calls = []
             for i in sorted(tool_slots):
                 slot = tool_slots[i]
@@ -1594,9 +1704,14 @@ class LLMClient:
         return {
             "choices": [{"message": message, "finish_reason": finish_reason}],
             "usage": usage,
+            "model": response_model,
             "_stream_aborted": aborted,
+            "_stream_incomplete": not (aborted or finish_observed or done_observed or refusal_parts),
+            "_stream_finish_observed": finish_observed,
+            "_stream_done_observed": done_observed,
         }
 
+    @cancellable
     async def _post_with_retry(
         self, payload: dict, *, timeout: float, max_retries: int,
         deadline: float | None = None,
@@ -1630,29 +1745,11 @@ class LLMClient:
                     priority=getattr(self, "priority", "normal"),
                 ):
                     async with httpx.AsyncClient(timeout=timeout) as client:
-                        # 非流式没有"逐 chunk"可挂中止检查，同样赛跑：
-                        # 中止命中 → 取消在途请求，经 cancellation.check 收口。
-                        post_task = asyncio.ensure_future(client.post(
+                        resp = await client.post(
                             f"{self.base_url}/v1/chat/completions",
                             headers=self._request_headers(),
                             json=payload,
-                        ))
-                        while True:
-                            done_set, _ = await asyncio.wait(
-                                {post_task},
-                                timeout=_GENERATION_ABORT_POLL_S)
-                            if done_set:
-                                resp = post_task.result()
-                                break
-                            if _generation_abort_requested():
-                                post_task.cancel()
-                                with suppress(BaseException):
-                                    await post_task
-                                from core import cancellation as _cancel
-
-                                _cancel.check("llm.request_aborted")
-                                raise asyncio.CancelledError(
-                                    "generation aborted (panic stop)")
+                        )
                 if resp.status_code < 400:
                     return resp.json()
                 # 4xx 除 429 直接 fail（重试白费）
@@ -1696,7 +1793,7 @@ class LLMClient:
                 describe_provider_error(last_exc),
                 delay,
             )
-            await _sleep_or_abort(delay, "llm.request_retry_backoff")
+            await _retry_sleep(delay, "llm.request_retry_backoff")
             attempt += 1
 
         assert last_exc is not None
@@ -1833,6 +1930,12 @@ def _msg_to_dict(m: LLMMessage) -> dict:
     d: dict[str, Any] = {"role": m.role}
     if m.content is not None:
         d["content"] = m.content
+    if m.role == "user" and m.origin == "delegation":
+        # Provider roles do not encode who delegated a task. Keep persisted text
+        # exact for typed input receipts and add attribution only on the wire.
+        d["content"] = ("[parent delegation]\nThe parent node assigned this work within the "
+                        "user's request. Check proposed findings and replacements against "
+                        "the original evidence.\n\n" + m.content)
     if m.tool_calls:
         _clean, _repaired = sanitize_tool_calls_for_wire(m.tool_calls)
         if _repaired:

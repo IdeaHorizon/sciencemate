@@ -310,7 +310,7 @@ async def test_a_worker_that_dies_mid_session_leaves_its_reason_in_the_backend_l
     )
     session = _ProjectHarnessSession(
         project_id="proj-1", session_id="sess-1", owner_user_id="u1",
-        backend_id="b", backend_fingerprint="fp", platform_context_hash=None,
+        platform_context_hash=None,
         process=process, stderr_task=asyncio.create_task(_drain_stderr(process.stderr)),
         provider_secrets=(SECRET,),
     )

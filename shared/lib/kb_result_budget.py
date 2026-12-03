@@ -45,6 +45,7 @@ def summarize_kb_record(entity_type: str, r: dict) -> dict:
         "id": r.get("id"),
         "scope": r.get("scope"),
         "status": r.get("status"),
+        "revision": r.get("revision"),
     }
     if entity_type == "claims":
         base.update({
@@ -54,7 +55,17 @@ def summarize_kb_record(entity_type: str, r: dict) -> dict:
             "n_sources": len(r.get("sources") or []),
             "n_concepts": len(r.get("concept_ids") or []),
             "n_review_flips": len(r.get("review_history") or []),
+            "sources": [_clip(s, 160) for s in list(r.get("sources") or [])[:5]],
+            "evidence_needs_review": bool((r.get("evidence") or {}).get("needs_review")),
         })
+        dimensions = r.get("scope_dimensions") or {}
+        if len(json.dumps(dimensions, ensure_ascii=False).encode()) <= 1200:
+            base["scope_dimensions"] = dimensions
+            base["conditions_complete"] = True
+        else:
+            base["scope_preview"] = _clip(json.dumps(dimensions, ensure_ascii=False), 300)
+            base["conditions_complete"] = False
+        base["read_ref"] = {"entity": entity_type, "kb_id": r.get("id")}
     elif entity_type == "concepts":
         base.update({
             "concept_type": r.get("concept_type"),
@@ -78,6 +89,8 @@ def summarize_kb_record(entity_type: str, r: dict) -> dict:
     # 读工具的数据框把它换成读时视图，不会原样给模型。
     if r.get(WITNESS_FIELD):
         base[WITNESS_FIELD] = r[WITNESS_FIELD]
+    if r.get("retrieval"):
+        base["retrieval"] = r["retrieval"]
     return base
 
 
@@ -94,17 +107,17 @@ def budget_rows(
     """按 token 预算截断一批（已投影或原始）rows。
 
     projector：可选，先对每行投影再计费（search_kb 的 full 模式超预算时用它
-    自动降级）。返回 (kept_rows, truncated)。char≈token×4 粗估，无 tiktoken
-    依赖——这里只需要"别爆"，不需要精确计费。
+    自动降级）。返回 (kept_rows, truncated)。UTF-8 字节数作保守 token 上界；
+    不允许首条记录绕过预算。
     """
-    char_budget = max_tokens * 4
+    char_budget = max_tokens
     kept: list[dict] = []
     used = 0
     truncated = False
     for row in rows:
         projected = projector(row) if projector else row
-        c = _row_chars(projected) + 2  # +2 逗号/换行开销
-        if kept and used + c > char_budget:
+        c = len(json.dumps(projected, ensure_ascii=False).encode("utf-8")) + 2
+        if used + c > char_budget:
             truncated = True
             break
         kept.append(projected)

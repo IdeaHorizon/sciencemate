@@ -180,29 +180,23 @@ class _RecordingState(_State):
             f.write(json.dumps({"event": event, **payload}, ensure_ascii=False) + "\n")
 
 
-def test_the_hook_is_registered_on_before_finish_and_enabled_on_the_orchestrator():
+def test_the_hook_observes_on_end_and_is_enabled_on_the_orchestrator():
     """写进 core/ 不等于接上了 —— 09-18 lujy：没有任何节点启用它。"""
     from core.agent_loop import resolve_enabled_hook_names
     from core.loader import load_harness
 
     h = _hook()
-    assert h is not None and h.on_before_finish is not None
+    assert h is not None and h.on_before_finish is None and h.on_end is not None
     assert "read_only_promise" in resolve_enabled_hook_names(load_harness("_orchestrator"))
 
 
-def test_the_fact_reaches_the_model_before_it_writes(tmp_path):
+def test_the_fact_is_recorded_without_vetoing_the_reply(tmp_path):
     st = _RecordingState(tmp_path)
     st.append_transcript("workspace_changed", paths=["src/model.py"])   # 声明之前：不算
     declare_read_only(st, quote="不要修改文件")
     st.append_transcript("workspace_out_of_scope_writes", paths=["data_raw.csv"])
 
-    out = _hook().on_before_finish(_Ctx(st))
-
-    assert out, "矛盾存在却什么都没递回去 —— 模型照样会说「未修改文件」"
-    body = out[0].content
-    assert "data_raw.csv" in body
-    assert "src/model.py" not in body, "承诺之前的改动被算进来了 —— 起点丢了"
-    assert "不要说" in body and "未修改文件" in body
+    assert _hook().on_end(_Ctx(st), None) is None
     assert any(e["event"] == "read_only_promise_contradicted" for e in st.emitted)
 
 
@@ -211,9 +205,9 @@ def test_the_hook_stays_quiet_for_node_evidence(tmp_path):
     st = _RecordingState(tmp_path)
     declare_read_only(st)
     st.append_transcript("child_workspace_changed", paths=list(_INCIDENT_FILES))
-    assert _hook().on_before_finish(_Ctx(st)) is None
+    assert _hook().on_end(_Ctx(st), None) is None
 
     nobody_asked = _RecordingState(tmp_path / "other")
     (tmp_path / "other").mkdir()
     nobody_asked.append_transcript("workspace_changed", paths=["src/a.py"])
-    assert _hook().on_before_finish(_Ctx(nobody_asked)) is None
+    assert _hook().on_end(_Ctx(nobody_asked), None) is None

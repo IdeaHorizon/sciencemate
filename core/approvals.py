@@ -31,6 +31,7 @@ PERMISSION_TYPES = frozenset({"highrisk_confirm", "permission", "capability_gran
 _invocation = ContextVar("approval_invocation", default=None)
 _depth = ContextVar("approval_invocation_depth", default=0)
 _claim = ContextVar("approval_execution_claim", default=None)
+_physical_unknown = ContextVar("invocation_physical_unknown", default=None)
 
 
 class ApprovalError(RuntimeError):
@@ -47,6 +48,11 @@ def _json(value):
 
 def _digest(value):
     return hashlib.sha256(_json(value).encode()).hexdigest()
+
+
+def invocation_arguments_digest(arguments):
+    """Use the same canonical arguments for process receipts and dispatch recovery."""
+    return _digest(arguments)
 
 
 def _operation(state, tool, arguments, call_id):
@@ -72,6 +78,48 @@ def _same_operation(left, right):
     return {k: v for k, v in left.items() if k != "dispatch_anchor"} == {
         k: v for k, v in right.items() if k != "dispatch_anchor"
     }
+
+
+def current_operation(state):
+    """Read the dispatcher's current invocation without exposing mutable state.
+
+    Composite tools may checkpoint their prepared payload under this identity.
+    Approval, claiming and recovery remain owned by this module.
+    """
+    operation = _invocation.get()
+    if not operation or operation.get("run_id") != getattr(state, "run_id", None):
+        return None
+    return json.loads(_json(operation))
+
+
+def current_physical_unknown(state):
+    """The original invocation's actual unsettled process scope, if any.
+
+    This transient projection is not an authorization or a second effect
+    registry. The runtime's process_tree_settlement event and normal operation
+    result/checkpoint own its persistent facts.
+    """
+    operation = _invocation.get()
+    holder = _physical_unknown.get()
+    if (not operation or not holder or operation.get("run_id") != getattr(state, "run_id", None)
+            or holder["run_id"] != operation["run_id"] or holder["receipt"] is None):
+        return None
+    return json.loads(_json(holder["receipt"]))
+
+
+def record_physical_unknown(state, receipt):
+    """Called only by the subprocess primitive after real cleanup uncertainty."""
+    operation = _invocation.get()
+    holder = _physical_unknown.get()
+    if (not operation or not holder or operation.get("run_id") != getattr(state, "run_id", None)
+            or not isinstance(receipt, dict) or receipt.get("cleanup_confirmed") is not False):
+        return
+    owner = receipt.get("owner") or {}
+    if (owner.get("run_id") != operation["run_id"]
+            or owner.get("dispatch_anchor") != operation.get("dispatch_anchor")):
+        return
+    if holder["receipt"] is None:
+        holder["receipt"] = json.loads(_json(receipt))
 
 
 @contextmanager
@@ -102,11 +150,13 @@ def invocation(state, tool, arguments, *, call_id=None):
             else getattr(state, "_tool_dispatches", {}).get(call_id) or uuid4().hex
         )
     token = _invocation.set(operation)
+    physical = _physical_unknown.set({"run_id": getattr(state, "run_id", None), "receipt": None})
     depth = _depth.set(1)
     try:
         yield operation
     finally:
         _depth.reset(depth)
+        _physical_unknown.reset(physical)
         _invocation.reset(token)
 
 
@@ -150,7 +200,11 @@ def _challenge(payload):
     meta = payload.get("metadata") or {}
     key = meta.get("authorization_key")
     if meta.get("type") == "capability_grant":
-        key = _json({k: meta.get(k) for k in ("capability", "host", "gpus")})
+        capability = {k: meta.get(k) for k in ("capability", "host", "gpus")}
+        # Keep old run-only decisions valid within their original scope.
+        if meta.get("scope", "run") != "run":
+            capability["scope"] = meta["scope"]
+        key = _json(capability)
     if not isinstance(key, str) or not key:
         raise ApprovalError("Permission request has no operation authorization boundary")
     return _digest(key)
@@ -265,6 +319,19 @@ async def capture(state, result):
     operation = _invocation.get()
     if _depth.get() != 1:
         return result
+    unsettled = current_physical_unknown(state)
+    if unsettled is not None:
+        # A composite's prose/status cannot overwrite a primitive's physical
+        # uncertainty, nor turn it into permission to submit another action.
+        result = dict(result) if isinstance(result, dict) else {"wrapper_result": result}
+        if result.get("status") != "unknown":
+            result["wrapper_status"] = result.get("status")
+        if result.get("error"):
+            result["wrapper_error"] = result["error"]
+        result.update(status="unknown", outcome="unknown", execution_outcome="unconfirmed",
+                      returncode=None, do_not_resubmit=True, safe_to_retry=False,
+                      process_tree_receipt=unsettled,
+                      error="The original operation still owns an unconfirmed process scope.")
     if operation is None:
         if _is_permission(result):
             raise ApprovalError("A permission requires an addressable persistent run")
@@ -413,7 +480,8 @@ def apply_capability_decision(state, record):
         granted = bool(granted and grants.gpu_lease(state) is not None)
     elif approved:
         granted = grants.grant_from_answer(
-            state, str(meta.get("host") or ""), "approve", reason=str(meta.get("reason") or "")
+            state, str(meta.get("host") or ""), "approve", reason=str(meta.get("reason") or ""),
+            scope=meta.get("scope", "run")
         )
         granted = bool(granted and grants.is_granted(state, str(meta.get("host") or "")))
     else:

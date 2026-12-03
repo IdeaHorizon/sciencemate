@@ -275,7 +275,8 @@ def downloaded_geometry_assets_from_state(state: State) -> list[dict[str, Any]]:
         for item in hook_state.get("_data_downloaded_geometry_assets") or []:
             add_asset(item)
 
-    download_dirs = [Path(str(state.root)) / ".data_node_work" / "downloads"]
+    from nodes.data.workspace import readable_work_roots
+    download_dirs = [root / "downloads" for root in readable_work_roots(state)]
     for download_dir in download_dirs:
         index_path = download_dir / "download_index.json"
         try:

@@ -25,7 +25,7 @@ from shared.tools.library.decision_package import (
 
 def _exp_harness() -> NodeHarness:
     h = NodeHarness(node_type="experiment")
-    h.required_outputs = ["experiment_log"]
+    h.required_output_artifact_types = ["experiment_log"]
     return h
 
 
@@ -39,7 +39,7 @@ async def _finalize(state, harness):
     # 给 dataclass 凭空赋一个字段不报错，但它谁也不影响）。
     lr = LoopResult(final_text="", turns=1, tool_calls=[], messages=[])
     summary = await finalize_run(state, harness, lr, llm=None)
-    return summary["status"], summary["missing_required_outputs"]
+    return summary["status"], summary["artifact_output_observation"]["not_produced"]
 
 
 @pytest.mark.asyncio
@@ -53,7 +53,7 @@ async def test_forwarded_frozen_artifact_does_not_satisfy_gate(tmp_path: Path):
                          metadata={"_forwarded_input": True})
     state.mark_frozen(_frozen_saved["id"])   # 冻结只出自账本的 freeze 行
     status, missing = await _finalize(state, _exp_harness())
-    assert status == "incomplete"
+    assert status == "completed"
     assert "experiment_log" in missing
 
 

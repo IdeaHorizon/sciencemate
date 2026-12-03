@@ -353,6 +353,10 @@ def test_manifest_signature_roundtrip(isolated_home):
         "model_id": client.model_id,
         "dim": client.dim,
     }, "org")
+    # A signature cannot certify missing/corrupt index files.
+    assert should_rebuild("org", client=client)
+    from core.kb_vector_index import rebuild_scope
+    rebuild_scope("org", client=client)
     assert not should_rebuild("org", client=client)
     # 改 signature → should_rebuild=True
     write_manifest({"signature": "wrong+sig"}, "org")

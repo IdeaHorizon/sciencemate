@@ -154,14 +154,30 @@ async def test_known_title_keeps_strategy_and_related_remote_results(
 
 
 @pytest.mark.asyncio
-async def test_title_match_does_not_hide_failed_question_translation(index, monkeypatch):
-    monkeypatch.setattr(
-        academic_strategy, "generate_academic_strategy",
-        lambda question: ({"english_query": ""}, {"translation_status": "failed"}),
-    )
-    with pytest.raises(runtime.RequestError) as error:
-        await runtime.run_literature_search({"query": TRANSLATED})
-    assert error.value.code == "strategy_translation_failed"
+async def test_title_match_survives_unavailable_question_planning(index, monkeypatch):
+    monkeypatch.setattr(academic_strategy, "generate_academic_strategy",
+                        lambda question: ({"english_query": ""}, {"translation_status": "failed"}))
+    calls = []
+    class EmptyResults(list):
+        def audit_dict(self):
+            return {"attempted_sources": ["crossref"], "warnings": [], "from_cache": False}
+    class Manager:
+        local_index = index
+        def __init__(self, **kwargs): pass
+        async def search_all(self, query, **kwargs):
+            calls.append(query)
+            return EmptyResults()
+        def _merge_results(self, left, right): return left + right
+        async def _enrich_metadata_cross_source(self, *args): pass
+    async def empty(*args, **kwargs): return []
+    monkeypatch.setattr(search_engines, "SearchManager", Manager)
+    monkeypatch.setattr(search_engines.CrossrefSearch, "search", empty)
+    from nodes.literature.tools import academic_search
+    result = await academic_search.run_literature_search({"query": TRANSLATED}, enabled_sources={"crossref"})
+    assert calls == [TRANSLATED]
+    assert result["strategy_diagnostics"]["direct_query"] is True
+    assert any(p["doi"] == "10.1/wanted" for p in result["papers"])
+    assert result["search_plan"][0]["en"] == ""
 
 
 @pytest.mark.parametrize("hyphen", ["-", "‐", "‑", "﹣", "－"])

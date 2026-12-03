@@ -58,40 +58,41 @@ def test_boundary_not_confused_with_highrisk():
     assert dc.match_high_risk("echo x > artifacts/a.json", mode="shell") is None
 
 
-# ── 第一层端到端：框架 run_bash / execute_python 硬拒 ───────────────────────
+# Process enforcement uses actual roots, regardless of lexical classification.
 
-def test_framework_run_bash_denies_boundary_write(tmp_path):
+def test_framework_run_bash_cannot_write_actual_control_files(tmp_path):
     import shared.tools.builtin as b
-    st = State.new(node_type="_orchestrator", base_dir=tmp_path, project_id="p1")
-    fake = st.records_dir / "manuscript__sneaky.tex"
+    st = State.new(node_type="postprocess", base_dir=tmp_path, project_id="p1")
+    fake = st.root / "approvals" / "original.json"
+    fake.parent.mkdir()
+    fake.write_text("original")
     res = asyncio.run(b._run_bash(st, cmd=f'echo x > "{fake}"'))
     assert res["status"] == "error"
-    assert "越界" in res["error"]
-    assert not fake.exists()   # 命令根本没执行
+    assert fake.read_text() == "original"
 
 
 def test_framework_run_bash_allows_readonly(tmp_path):
     import shared.tools.builtin as b
     st = State.new(node_type="_orchestrator", base_dir=tmp_path, project_id="p2")
-    res = asyncio.run(b._run_bash(st, cmd="echo hello"))
-    assert res["status"] == "success"
+    assert asyncio.run(b._run_bash(st, cmd="echo hello"))["status"] == "success"
 
 
-def test_boundary_deny_ignores_bypass(tmp_path, monkeypatch):
-    """越界拦截不受 /bypass 影响 —— bypass 只豁免高危确认。"""
+def test_kernel_control_boundary_ignores_bypass(tmp_path, monkeypatch):
     import shared.tools.builtin as b
     monkeypatch.setattr(dc, "BYPASS_ENABLED", True)
-    st = State.new(node_type="_orchestrator", base_dir=tmp_path, project_id="p3")
-    fake = st.records_dir / "manuscript__x.tex"
+    st = State.new(node_type="postprocess", base_dir=tmp_path, project_id="p3")
+    fake = st.root / "ledger" / "events.jsonl"
+    fake.parent.mkdir()
+    fake.write_text("original")
     res = asyncio.run(b._run_bash(st, cmd=f'echo x > "{fake}"'))
-    assert res["status"] == "error" and "越界" in res["error"]
-    assert not fake.exists()
+    assert res["status"] == "error" and fake.read_text() == "original"
 
 
-def test_framework_python_denies_boundary_write(tmp_path):
+def test_ordinary_workspace_artifacts_and_ledger_names_are_writable(tmp_path):
     from shared.tools.library import python_exec as pe
-    st = State.new(node_type="_orchestrator", base_dir=tmp_path, project_id="p4")
-    res = asyncio.run(pe._execute_python(
-        st, code="open('artifacts/manuscript__x.json','w').write('x')"))
-    assert res["status"] == "error"
-    assert "越界" in res["error"]
+    from core.project_workspace import working_directory
+    st = State.new(node_type="postprocess", base_dir=tmp_path, project_id="p4")
+    result = asyncio.run(pe._execute_python(st, code="from pathlib import Path\nPath('artifacts').mkdir()\nPath('artifacts/results.json').write_text('{}')\nPath('ledger').mkdir()\nPath('ledger/scientific-notes.json').write_text('{}')"))
+    assert result["status"] == "success", result
+    assert (working_directory(st) / "artifacts/results.json").is_file()
+    assert (working_directory(st) / "ledger/scientific-notes.json").is_file()

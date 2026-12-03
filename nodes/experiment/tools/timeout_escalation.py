@@ -1,32 +1,9 @@
-"""safe_run_bash 的超时升级阶梯。
+"""Observed timeout history and practical recovery guidance.
 
-背景（2026-07-31 实证，项目 e2e-jicq221-poiseuille）：experiment 节点和
-orchestrator 先后 6 次尝试下载同一份 21MB 源码，网络实测 ~17KB/s（需 ~20 分钟），
-每次都同步挂在一个 bash 调用里等，被 300/600 秒超时砍断，然后**从头再来**。
-6 次累计下载 >60MB，最终留在磁盘上的是 0 字节 —— 因为 git clone 被打断后会自己
-删掉半成品目录。全程没有任何一次改用后台执行、加大 timeout、或问一句用户
-"要不要延长时间"。最后 agent 的结论是"环境不可行"，而实际上只是没人告诉它
-超时之后还有别的路可走。
-
-根因不在模型，在工具返回值：超时时只返回
-
-    {"status": "timeout", "cmd": ..., "timeout_s": ...}
-
-这个返回值有三个问题：
-  1. **丢弃了已有进展**。执行器已经保留 stdout/stderr 尾部，但调用点没往外传 —— agent 看不到
-     "Receiving objects: 68%"，无从判断"快好了"还是"根本没动"，只能当纯失败重试。
-  2. **没给出路**。超时是所有失败里最不像死路的一种（进程可能只差 10 秒），
-     但返回值里没有任何"下一步可以怎么办"，于是模型只会原样重试。
-  3. **没有记忆**。同一个目标超时第 5 次和第 1 次拿到的返回值一模一样，
-     不累积状态就不可能有升级行为。
-
-本模块把这三点补上：返回值带**残留输出** + **按次数升级的阶梯** + **跨调用的账本**，
-首次超时后对同一目标的后续同步执行硬拒（受管提交或问人是唯一出口）。
-
-⚠️ 作用域：只覆盖 experiment 节点自己的 ``safe_run_bash``。框架版
-``shared/tools/builtin.py:_run_bash``（orchestrator 等节点在用）有**完全相同的三个
-缺陷**，外加"超时只 kill shell 不 kill 进程组"的孤儿进程 bug —— 那份不在本节点
-所有权范围内，已单独报给 owner，不在这里改。
+Counts, coarse target signatures and partial logs describe previous attempts.
+They never decide execution admission or require a tool switch. The physical
+executor owns termination and cleanup; an unconfirmed process tree remains
+with its original owner and must not be blindly resubmitted.
 """
 from __future__ import annotations
 
@@ -39,10 +16,6 @@ from .bash_semantics import BashAnalysis, analyze_bash, analyzer_unavailable_rea
 
 # 超时账本存放位置（state.hook_state 跨 pause/resume 保持，正合适）
 _LEDGER_KEY = "_timeout_ledger"
-
-# 同一目标首次同步超时后，后续同步重试就必须改为受管提交。
-# 超时后的进程已被杀；再靠加长前台 timeout 只会占用 agent 并无法跨 chat 恢复。
-_HARD_BLOCK_AT = 1
 
 # 残留输出保留长度：够看清进度条和最后的报错，又不至于灌爆上下文
 _PARTIAL_TAIL = 2000
@@ -166,35 +139,18 @@ def record_timeout(state: Any, cmd: str) -> int:
 
 
 
-def _ladder_text(level: int, timeout_s: int, has_partial: bool) -> str:
-    """Timeout recovery has one durable route: managed submission or user direction."""
-    submit_hint = (
-        "改为受管提交：先 `submit_job(dry_run=true, workdir=<声明的 build_root/run_root>, ...)` "
-        "检查脚本，再 `submit_job(dry_run=false, ...)`。提交后用一次 `job_status` 确认身份/输出，"
-        "随后结束节点交给 external-job handoff；不要 nohup/setsid/& 后在本节点轮询。"
-    )
-    ask_hint = (
-        "`request_human_input` 问用户：说明已跑了多久、进展到哪、"
-        "预估还需多久，请对方在\"受管提交 / 换个方案 / 手动提供产物\"里选。"
-        "用户在旁边时，问一句比猜便宜得多。"
-    )
-    resume_hint = (
-        "⚠️ 下载/编译类**不要删掉半成品重来**：curl 用 `-C -` 续传、"
-        "git 用 `git fetch` 接着拉、make 直接重跑会复用 .o。"
-        "确认服务端不支持续传（curl 报 33）再考虑从头下。"
-    )
-
-    head = (
-        "⏱️ 同步命令已超时并被终止；这不是可跨会话恢复的作业。"
-        + ("先看 partial_stdout/partial_stderr 判断已有进展。"
-           if has_partial else "本次没有可用残留输出。")
-    )
+def _timeout_guidance(level: int, timeout_s: int, has_partial: bool) -> str:
+    """Offer choices based on actual progress, without an admission counter."""
+    progress = ("先查看 partial_stdout/partial_stderr 和已有文件，保留可复用的进展。"
+                if has_partial else "本次没有可用残留输出；先检查已有文件和实际瓶颈。")
     return (
-        f"{head}\n\n⛔ 不允许以更大的 timeout 再次同步执行同一目标。必须二选一：\n"
-        f"   ① {submit_hint}\n"
-        f"   ② {ask_hint}\n\n"
-        f"如果输出显示可续传或增量构建，须把续跑命令放进 submit_job；"
-        f"不要删掉半成品或用 nohup/setsid/& 绕过。\n\n{resume_hint}"
+        f"本次执行在 {timeout_s} 秒后超时；同一粗粒度目标累计超时 {level} 次，次数仅作观察。"
+        f"{progress}\n"
+        "确认前次进程已收敛、任务仍有界且不会重复不可逆副作用后，可以按任务继续同步执行，"
+        "合理调整 timeout、续传或复用增量构建结果；不要自动删除半成品重来。\n"
+        "需要跨调用存活、调度或持续恢复的工作可使用 submit_job，由其真实 owner 跟踪。"
+        "缺少会改变任务决策的信息时再询问用户，无需为超时次数补批准。\n"
+        "如果清理结果是 unknown，应由原 owner 对账；不要把未知执行当作已失败后盲目重提。"
     )
 
 
@@ -228,13 +184,8 @@ def build_timeout_payload(
         "made_output_before_kill": has_partial,
         "partial_stdout": out_tail,
         "partial_stderr": err_tail,
-        "next_steps": _ladder_text(level, timeout_s, has_partial),
+        "next_steps": _timeout_guidance(level, timeout_s, has_partial),
     }
-    if level >= _HARD_BLOCK_AT:
-        payload["warning"] = (
-            f"对 {target_signature(cmd)} 的后续同步执行将被拒绝，"
-            f"请改为受管提交或调用 request_human_input。")
-
     try:
         state.append_transcript(
             "bash_timeout", tool=tool, cmd_preview=cmd[:200],
@@ -243,43 +194,3 @@ def build_timeout_payload(
     except Exception:
         pass                      # 观测性失败不能影响命令返回
     return payload
-
-
-def check_sync_block(state: Any, *, tool: str, cmd: str) -> dict | None:
-    """执行前检查：同一目标已同步超时够多次，就不再让它同步跑第 N 次。
-
-    返回 ``None`` 表示放行；返回 dict 表示拦截（调用方直接把它当结果返回）。
-    自行后台化不是本节点的恢复路径：safe_bash 会在更早的 guard 拒绝它；
-    这里也不再把它当作熔断豁免。
-
-    判决拆除二审（te:402 保留·升 A，2026-08-31）：这是算力熔断（A 类，守护
-    不可逆资源边界），不是充分性判决；其文案形态 —— 明列可走的出口 +
-    「这是执行方式限制不是不可行判定」—— 立为全仓熔断措辞范本。
-    """
-    n = timeout_count(state, cmd)
-    if n < _HARD_BLOCK_AT:
-        return None
-
-    sig = target_signature(cmd)
-    try:
-        state.append_transcript(
-            "bash_sync_retry_blocked", tool=tool,
-            cmd_preview=cmd[:200], target=sig, prior_timeouts=n)
-    except Exception:
-        pass
-    return {
-        "status": "error",
-        "error": (
-            f"⛔ 同步执行被拒绝：目标 `{sig}` 在本 run 内已同步超时 {n} 次，"
-            f"继续原路重试只会再烧一轮。\n\n"
-            f"两个出口（任选其一即可放行）：\n"
-            f"   ② 受管提交：用 `submit_job` 提交到声明的 build_root/run_root，"
-            f"由 external-job handoff 交接；\n"
-            f"   ③ `request_human_input`：向用户说明已尝试 {n} 次、每次卡在哪，"
-            f"请对方决定「延长时长 / 换方案 / 手动提供产物」。\n\n"
-            f"注意：这是执行方式的限制，不是「此事不可行」的判定 —— "
-            f"在走完 ③ 之前不要写 infeasible。"
-        ),
-        "target": sig,
-        "prior_timeouts": n,
-    }

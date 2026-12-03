@@ -7,7 +7,6 @@ before asking the model to act again. Submission is deliberately not a wait.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
@@ -94,24 +93,13 @@ def acknowledge(state) -> None:
 
 def check_cancelled(state) -> None:
     signal = signal_for(state)
-    event = getattr(state, "kill_event", None)
-    if not signal and event is not None and event.is_set():
-        signal = {"reason": "job wait cancelled"}
     if signal:
         raise RunCancelled("job_wait", signal)
 
 
 async def cancellable(state, awaitable):
-    task = asyncio.ensure_future(awaitable)
-    try:
-        while not task.done():
-            check_cancelled(state)
-            await asyncio.wait({task}, timeout=_CANCEL_CHECK_S)
-        return task.result()
-    finally:
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+    from core.cancellation import run
+    return await run(awaitable, state=state, where="job_wait")
 
 
 async def poll(

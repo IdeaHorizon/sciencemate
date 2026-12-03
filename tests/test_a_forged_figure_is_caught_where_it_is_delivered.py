@@ -87,10 +87,10 @@ def _code(y: float) -> str:
     )
 
 
-def _render(state: State, *, y: float = 4.0) -> dict:
+def _render(state: State, *, y: float = 4.0, output_name: str = "demo") -> dict:
     result = asyncio.run(execute(
         "render_figure", state,
-        output_name="demo", caption="y grows with x", alt_text="line chart of y vs x",
+        output_name=output_name, caption="y grows with x", alt_text="line chart of y vs x",
         code=_code(y), output_files=["demo.png"], source_artifact_ids=[],
     ))
     assert result.get("status") == "success", result
@@ -160,7 +160,7 @@ def test_writing_does_not_take_a_forged_record_as_a_figure(tmp_path):
         assert item["record_id"] == "figure__laundered"
         assert item["check"] == "figure_hash"
         # 给模型的话要能照着做：哪张、哪道、怎么修
-        assert "figure__laundered" in item["message"] and "request_figures" in item["message"]
+        assert "figure__laundered" in item["message"] and "不能认证当前文件" in item["message"]
 
 
 def test_the_model_reads_why_a_figure_is_missing_from_the_list(tmp_path):
@@ -205,22 +205,16 @@ def test_a_figure_file_changed_after_its_record_is_withheld(tmp_path):
 # ── 收集点二：run 收尾 ────────────────────────────────────────────────────
 
 
-def test_the_run_that_delivers_a_forged_record_ends_blocked(tmp_path):
+def test_forged_record_remains_unverified_without_vetoing_completion(tmp_path):
     wt = _worktree(tmp_path)
     state = _bound(wt, "postprocess", "pp-1")
     _forge(state, wt)
-
     summary = _finalize(state)
-
-    assert summary["status"] == "blocked"
-    # 一张图一条 blocker：记录正文和它认领的 PNG 是同一件事
-    [blocker] = _integrity_blockers(summary)
-    assert set(blocker["evidence_paths"]) == {"figures/figure__laundered.md", "figures/laundered.png"}
-    assert "figure__laundered" in blocker["summary"] and "【figure_hash】" in blocker["summary"]
-    assert "render_figure" in blocker["requested_action"]
-    assert blocker["suggested_owner"] == "postprocess"
-    findings = summary[FIGURE_DELIVERY_AUDIT_KEY]["findings"]
-    assert {f["check"] for f in findings} == {"figure_hash"}
+    assert summary["status"] == "completed" and _integrity_blockers(summary) == []
+    audit = summary[FIGURE_DELIVERY_AUDIT_KEY]
+    assert {f["path"] for f in audit["findings"]} == {"figures/figure__laundered.md", "figures/laundered.png"}
+    assert {f["check"] for f in audit["findings"]} == {"figure_hash"}
+    assert audit["current_files"] == [] and audit["historical_outputs"] == []
 
 
 def test_a_genuine_figure_finishes_completed_and_says_it_was_checked(tmp_path):
@@ -237,17 +231,17 @@ def test_a_genuine_figure_finishes_completed_and_says_it_was_checked(tmp_path):
     assert set(audit["checked"]) == {"figures/figure__demo.md", minted["files"][0]["path"]}
 
 
-def test_a_figure_file_changed_after_its_record_blocks_the_finish(tmp_path):
+def test_unexplained_changed_bytes_remain_unverified_without_a_finish_veto(tmp_path):
     wt = _worktree(tmp_path)
     state = _bound(wt, "postprocess", "pp-1")
     minted = _render(state)
     png = wt / minted["files"][0]["path"]
     png.write_bytes(png.read_bytes() + b"retouched")
-
     summary = _finalize(state)
-
-    assert summary["status"] == "blocked"
-    checks = {f["path"]: f["check"] for f in summary[FIGURE_DELIVERY_AUDIT_KEY]["findings"]}
+    assert summary["status"] == "completed" and _integrity_blockers(summary) == []
+    audit = summary[FIGURE_DELIVERY_AUDIT_KEY]
+    assert audit["current_files"] == [] and audit["historical_outputs"] == []
+    checks = {f["path"]: f["check"] for f in audit["findings"]}
     assert checks[minted["files"][0]["path"]] == "file_bytes"
 
 
@@ -278,22 +272,18 @@ def test_writing_delivering_a_genuine_copy_finishes_completed(tmp_path):
     assert summary[FIGURE_DELIVERY_AUDIT_KEY]["checked"] == ["paper/manuscript/figures/demo.png"]
 
 
-def test_writing_delivering_a_copy_of_a_forged_figure_is_blocked_on_the_upstream_record(tmp_path):
-    """读图那一步已经不给它；这是兜底 —— 早先拷进稿件的那份（_stage_figures「已在 figures/
-    里的也算」）照样会被编进 PDF。"""
+def test_forged_copy_is_observed_without_certifying_or_blocking_writing(tmp_path):
     wt = _worktree(tmp_path)
     _forge(_bound(wt, "postprocess", "pp-1"), wt)
     _commit(wt)
     writing = _bound(wt, "writing", "w-1")
     _stage_into_paper(wt, {"files": [{"path": "figures/laundered.png"}]})
-
     summary = _finalize(writing)
-
-    assert summary["status"] == "blocked"
-    [blocker] = _integrity_blockers(summary)
-    assert blocker["category"] == "upstream_quality"
-    assert blocker["evidence_paths"] == ["paper/manuscript/figures/laundered.png"]
-    assert "figure__laundered" in blocker["summary"] and "【figure_hash】" in blocker["summary"]
+    assert summary["status"] == "completed" and _integrity_blockers(summary) == []
+    audit = summary[FIGURE_DELIVERY_AUDIT_KEY]
+    assert audit["current_files"] == []
+    assert {f["path"] for f in audit["findings"]} == {"paper/manuscript/figures/laundered.png"}
+    assert {f["check"] for f in audit["findings"]} == {"figure_hash"}
 
 
 def test_a_genuine_copy_stays_genuine_when_the_original_is_tampered_later(tmp_path):
@@ -326,7 +316,7 @@ def test_a_same_named_file_with_other_bytes_is_not_taken_for_a_doctored_figure(t
     summary = _finalize(experiment)
 
     assert _integrity_blockers(summary) == []
-    assert summary[FIGURE_DELIVERY_AUDIT_KEY] == {"checked": [], "findings": []}
+    assert summary[FIGURE_DELIVERY_AUDIT_KEY] == {"checked": [], "findings": [], "current_files": [], "historical_outputs": []}
 
 
 def test_a_copy_of_an_earlier_genuine_render_is_stale_not_forged(tmp_path):
@@ -344,3 +334,54 @@ def test_a_copy_of_an_earlier_genuine_render_is_stale_not_forged(tmp_path):
     assert copy.is_file()
     assert summary["status"] == "completed", summary["blockers"]
     assert summary[FIGURE_DELIVERY_AUDIT_KEY]["findings"] == []
+
+
+def test_overwrite_keeps_historical_hash_and_authenticates_current_file(tmp_path):
+    wt = _worktree(tmp_path)
+    state = _bound(wt, "postprocess", "pp-1")
+    first = _render(state, y=4.0, output_name="blue")
+    second = _render(state, y=5.0, output_name="green")
+    assert first["files"][0]["path"] == second["files"][0]["path"]
+    assert first["files"][0]["content_hash"] != second["files"][0]["content_hash"]
+    summary = _finalize(state)
+    assert summary["status"] == "completed" and _integrity_blockers(summary) == []
+    audit = summary[FIGURE_DELIVERY_AUDIT_KEY]
+    assert audit["current_files"] == [{"path": second["files"][0]["path"],
+        "content_hash": second["files"][0]["content_hash"], "record_ids": [second["figure_id"]]}]
+    assert audit["historical_outputs"] == [{"record_id": first["figure_id"],
+        "path": first["files"][0]["path"], "record_content_hash": first["files"][0]["content_hash"],
+        "current_content_hash": second["files"][0]["content_hash"], "current_record_ids": [second["figure_id"]]}]
+    assert [(f["record_id"], f["check"]) for f in audit["findings"]] == [(first["figure_id"], "historical_output")]
+    assert "无需因此重绘" in audit["findings"][0]["message"]
+    # No history hash was repaired; the current figure can still be read with its own caption.
+    assert state.read_artifact(first["figure_id"])["metadata"]["files"][0]["content_hash"] == first["files"][0]["content_hash"]
+    dossier = _dossier(wt)
+    assert "demo.png" in {f["name"] for f in dossier["figures"]}
+    assert any(f["check"] == "historical_output" for f in dossier["withheld_figures"])
+
+
+def test_inspecting_an_old_record_never_reviews_replacement_pixels_with_its_caption(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from core import model_roles
+    from shared.tools.library import visual_source
+    wt = _worktree(tmp_path)
+    state = _bound(wt, "postprocess", "pp-1")
+    old = _render(state, y=4.0, output_name="old")
+    current = _render(state, y=5.0, output_name="current")
+    monkeypatch.setattr(model_roles, "resolve", lambda role: SimpleNamespace(provider="openai",
+        model="fixture", api_key="unused", base_url="http://invalid") if role == "visual_review" else None)
+    calls = []
+    async def observe(**kwargs):
+        calls.append(kwargs)
+        return {"status": "success", "completed": True, "observations": "The current pixels were seen."}
+    monkeypatch.setattr(visual_source, "_observe_visual_source", observe)
+    changed = asyncio.run(execute("inspect_figure", state, figure_id=old["figure_id"]))
+    assert changed["status"] == "not_observed" and changed["reason"] == "figure_target_changed"
+    assert changed["completed"] is False and changed["model_called"] is False and calls == []
+    assert changed["record_content_hash"] == old["files"][0]["content_hash"]
+    assert changed["current_file"]["content_hash"] == current["files"][0]["content_hash"]
+    assert changed["current_candidates"] == [{"path": current["files"][0]["path"],
+        "content_hash": current["files"][0]["content_hash"], "record_ids": [current["figure_id"]]}]
+    inspected = asyncio.run(execute("inspect_figure", state, figure_id=current["figure_id"]))
+    assert inspected["status"] == "success" and inspected["completed"] is True and len(calls) == 1
+    assert state.read_artifact(old["figure_id"])["metadata"]["files"][0]["content_hash"] == old["files"][0]["content_hash"]

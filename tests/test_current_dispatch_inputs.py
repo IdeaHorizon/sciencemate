@@ -80,6 +80,16 @@ def test_explicit_new_facts_reach_the_child_after_the_old_size_cutoff(tmp_path, 
     assert "result__old@v1" in consumed["text"]
     assert "PRIVATE_PARENT_DISCUSSION" not in consumed["text"]
     assert consumed["state"].hook_state["node_inputs"] == request
+    from core.llm import _msg_to_dict, is_primary_input
+    from core.conversation_store import msg_to_jsonable, jsonable_to_msg
+    from core.summarizer import _render_messages_for_compression
+    assignment = consumed["messages"][-1]
+    assert assignment.origin == "delegation" and is_primary_input(assignment)
+    assert jsonable_to_msg(msg_to_jsonable(assignment)).origin == "delegation"
+    assert "[parent delegation]" in _msg_to_dict(assignment)["content"]
+    assert "[parent delegation]" in _render_messages_for_compression([assignment])
+    human = LLMMessage(role="user", content=assignment.content)
+    assert _msg_to_dict(human)["content"] == assignment.content
     receipt = read_first_turn_node_inputs_receipt(consumed["state"])
     if resume:
         assert (old.root / "first_turn_node_inputs.json").read_bytes() == original_receipt

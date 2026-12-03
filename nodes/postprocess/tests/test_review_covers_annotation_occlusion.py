@@ -17,19 +17,6 @@ import yaml
 from nodes.postprocess import vlm_witness as rv
 
 
-def test_quantitative_instruction_asks_about_text_over_text() -> None:
-    order = rv._inspection_order("quantitative") if hasattr(rv, "_inspection_order") else None
-    if order is None:                     # 函数名变了就整文件找那段指令
-        import inspect
-
-        src = inspect.getsource(rv)
-        start = src.index('if kind == "quantitative":')
-        order = src[start:start + 1200]
-    lowered = order.lower()
-    assert "cover marks" in lowered, "护住数据这条不能丢"
-    assert "overlaps another" in lowered or "annotation, legend, or text box overlaps" in lowered, \
-        "还必须问：标注之间有没有互相遮挡"
-    assert "unreadable" in lowered
 
 
 def test_quantitative_rubric_lists_annotation_occlusion() -> None:

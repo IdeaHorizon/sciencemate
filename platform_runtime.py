@@ -397,9 +397,11 @@ class SecretFilter:
             )
 
     def text(self, value: str) -> str:
-        from shared.lib.secret_values import redact_values
+        from shared.lib.secret_values import redact_values, secret_values
 
-        clean = redact_values(value, self._secrets)
+        from core.model_roles import credential_values
+
+        clean = redact_values(value, secret_values([*self._secrets, *credential_values()]))
         clean = _BEARER_RE.sub("Bearer [REDACTED]", clean)
         return _COMMON_KEY_RE.sub("[REDACTED]", clean)
 
@@ -1381,6 +1383,7 @@ def _project_lock(state_root: Path) -> Iterator[None]:
                 "spawn_token": os.environ.get("HARNESS_SPAWN_TOKEN", ""),
                 "code_version": _code_version(),
                 "protocol_version": PROTOCOL_VERSION,
+                "model_binding_scope": "request",
                 "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION,
                 "events_path": str(session_events_path(state_root)),
                 # 命令面地址。reattach 的新后端靠它接回来（P0-4）——
@@ -1763,6 +1766,7 @@ def run_kb_query(request: dict[str, Any]) -> dict[str, Any]:
 
     with _temporary_home(home_dir, org_home, request.get("projects_home")):
         from core import api as harness_api
+        workspace = Path(request["workspace_dir"]) if request.get("workspace_dir") else None
 
         if entity == "memory":
             if project_id is None:
@@ -1774,15 +1778,15 @@ def run_kb_query(request: dict[str, Any]) -> dict[str, Any]:
                 raise RequestError("invalid_entity", "待审提案挂在项目上，按项目问")
             records = harness_api.pending_proposals(project_id)[offset:offset + limit]
         elif entity == "stats":
-            return {"entity": entity, "stats": harness_api.kb_stats(project_id)}
+            return {"entity": entity, "stats": harness_api.kb_stats(project_id, workspace=workspace)}
         elif entity in _KB_ENTITIES:
             if query:
                 records = harness_api.kb_search(
-                    query, entity=entity, project_id=project_id, limit=limit + offset
+                    query, entity=entity, project_id=project_id, limit=limit + offset, workspace=workspace
                 )[offset:]
             else:
                 records = harness_api.kb_list(
-                    entity, project_id=project_id, limit=limit, offset=offset
+                    entity, project_id=project_id, limit=limit, offset=offset, workspace=workspace
                 )
         else:
             raise RequestError(
@@ -3244,28 +3248,13 @@ def _an_organisations_own_entry(request: dict[str, Any], action: str, *, by: str
     return {"action": action, "entry": result["entry"]}
 
 
-#: 够到端点所必需的环境变量 —— **一处回答**。
-#:
-#: `LLM_API_KEY` 不在里面（2026-09-15）：自建端点（vLLM / SGLang / Ollama /
-#: llama.cpp）默认不鉴权，"没有 key"是它们的正常形态。要不要鉴权由端点自己回答
-#: （它回 401，那条路已经有正确的归属）。托管 provider 缺 key 的情况由平台侧拦
-#: （`model_backends.credential_is_optional`），worker 这里不重复判一遍 —— 同一个
-#: 问题两处各答一次，迟早分叉。
-#:
-#: 这两行原本在这个文件里**抄了两份**（`run_platform_request` 与 `Session.start`）。
-#: PR#1019 改对了平台侧三处和 core/llm.py，漏掉这里的两份，于是 yuankk 的自建端点
-#: 照旧 `provider_not_configured`。判据见 test 里的扫盘闸：这个文件里只许有一处。
-_PROVIDER_ENVIRONMENT = ("LLM_BASE_URL", "LLM_MODEL")
-
-
 def _require_provider_environment() -> None:
-    """调模型的**唯一**前提。`start()` 里只有这一处 require，其余全是 probe（RFC §G1）。"""
-    missing = [name for name in _PROVIDER_ENVIRONMENT if not os.environ.get(name)]
-    if missing:
-        raise ProviderNotConfigured(
-            "provider_not_configured",
-            "missing provider environment variables: " + ", ".join(missing),
-        )
+    """Use the same platform or CLI model binding that will serve the request."""
+    from core import model_roles
+
+    if not model_roles.available(model_roles.REASONING_ROLE):
+        raise ProviderNotConfigured("provider_not_configured", model_roles.delivery_error() or
+            "No reasoning model is configured. Select a model in the App, or configure LLM_BASE_URL and LLM_MODEL for the CLI.")
 
 
 async def run_platform_request(
@@ -3315,7 +3304,7 @@ async def run_platform_request(
 
         bootstrap()
         state = chat._make_or_load_orchestrator_state(project_id, base_dir)
-        harness = load_harness("_orchestrator")
+        harness = load_harness(state.node_type)
         client = llm if llm is not None else LLMClient()
 
         existing = chat._load_conversation(state)
@@ -3498,6 +3487,7 @@ class PlatformSession:
         self._tail_task: asyncio.Task | None = None
         self._closed = False
         self._operation_active = False
+        self._last_result: dict | None = None
         #: 活动自报的写入面（D10）。`start()` 拿到 session 锁之后才建 ——
         #: 没拿到锁就不该有人自称在为这个 session 干活。
         self._activity: Any | None = None
@@ -3645,7 +3635,7 @@ class PlatformSession:
                                "en": "This turn starts empty: the previous conversation and run records cannot be read back"},),
                 fallback=self._state_fallback,
             )
-            self.harness = load_harness("_orchestrator")
+            self.harness = load_harness(self.state.node_type)
             self.client = self.injected_llm or LLMClient()
 
             def stream_display(delta: str | None) -> None:
@@ -3717,6 +3707,7 @@ class PlatformSession:
                     else None
                 ),
                 sandbox_protocol_version=SANDBOX_PROTOCOL_VERSION,
+                model_binding_scope="request",
                 # 每项持久化前提成立与否 + 每项降级的事实。**没有**的键读作「未报告」。
                 capabilities=dict(self._report.capabilities),
                 warnings=list(self._report.warnings),
@@ -3944,6 +3935,7 @@ class PlatformSession:
             "platform_session_start",
             request_id=self.request_id,
             project_id=self.project_id,
+            node_type=self.state.node_type,
         )
 
     async def _wait_for_background(self) -> None:
@@ -4048,6 +4040,8 @@ class PlatformSession:
         # mis-correlate old transcript bytes with this new request.
         if self._tailer is not None:
             self._tailer.drain()
+        from core.cancellation import begin
+        begin(self.state, request_id, resume=operation == "answer")
         self.request_id = request_id
         before_artifacts = _artifact_snapshot(self.base_dir)
         self.state.append_transcript(
@@ -4104,6 +4098,8 @@ class PlatformSession:
         from core.side_effect_contract import append_statement
 
         final_text = append_statement(self.state, final_text)
+        from core.closing_manifest import append_to_reply
+        final_text = append_to_reply(self.state, final_text)
         chat._save_conversation(self.state, self.messages)
         # ── 无界等待之前必须先落盘（RFC D12 硬不变量）───────────────────────
         #
@@ -4122,14 +4118,15 @@ class PlatformSession:
         #
         # 顺序要紧：**落盘在发 `pause_required` 之前**。反过来的话，人可以在
         # 事实进 Git 之前就答复，而那一瞬间进程要是没了，答复指向的东西不存在。
-        from core.project_workspace import request_completion_checkpoint
-
-        try:
-            request_completion_checkpoint(self.state, status)
-        except Exception as exc:  # noqa: BLE001 —— 落盘失败不能反过来把这次暂停搞没
-            self.state.append_transcript(
-                "workspace_checkpoint_failed", phase=status, error=repr(exc)
-            )
+        from core.session_driver import checkpoint_session
+        if self.state.execution.signal:
+            await self.state.execution.join_children()
+            status, final_text = "cancelled", "本轮已停止。"
+        checkpoint_session(self.state, self.messages, status)
+        if not self._suppress_terminal_result:
+            self.state.execution.finish(status)
+        if status == "cancelled":
+            self.state.append_transcript("run_end", status="cancelled", execution_id=self.state.execution.id)
         self.state.append_transcript(
             "platform_request_end",
             request_id=self.request_id,
@@ -4147,6 +4144,7 @@ class PlatformSession:
             before_artifacts=before_artifacts,
             tokens_used_before=tokens_used_before,
         )
+        self._last_result = result
         self._operation_active = False
         # 活动维如实跟着走（D10）：停在问题上 = waiting_human（可以合法地静默
         # 到天荒地老，因此没有心跳租约）；一趟还没走完 = 仍然 working；
@@ -4191,6 +4189,23 @@ class PlatformSession:
         if not self._suppress_terminal_result:
             self.emit("result", request_id=self.request_id, data=result)
         return result
+
+    async def _operation_error(self, operation: str, error: BaseException) -> None:
+        from core.session_driver import fail_execution
+
+        if self.state.execution.ended is not None and not self._operation_active:
+            return
+        await fail_execution(self.state, self.messages, error)
+        self._last_result = None
+        self._operation_active = False
+        self.state.append_transcript(
+            "platform_request_end", request_id=self.request_id,
+            operation=operation, status="error",
+        )
+        if self._activity is not None:
+            self._activity.set_state("idle")
+        if self._tailer is not None:
+            self._tailer.drain()
 
     async def _auto_resume_pauses(self) -> tuple[str, str] | None:
         """autonomous 下就地消化非高风险暂停 —— 实现在 session_driver（共享）。"""
@@ -4257,24 +4272,11 @@ class PlatformSession:
                 before_artifacts=before,
                 tokens_used_before=tokens_used_before,
             )
-        except BaseException:
-            # checkpoint + 对话存盘已在 run_turn 的共享错误路径里做完；
-            # 这里只收平台自己的账：operation 状态、request 终止记录、tailer。
-            self._operation_active = False
-            self.state.append_transcript(
-                "platform_request_end",
-                request_id=request_id,
-                operation="turn",
-                status="error",
-            )
-            if self._tailer is not None:
-                self._tailer.drain()
+        except BaseException as exc:
+            await self._operation_error("turn", exc)
             raise
 
-    #: 收件箱轮询间隔。人打完字到 agent 看见之间的延迟上限。
-    #: 停止的端到端时延 = 这里 + 生成侧 _GENERATION_ABORT_POLL_S（0.5s）——
-    #: 停止是最高优先级指令，1s 是"立刻"的上界，不是性能取舍（列目录一次
-    #: 的成本对每秒一次可忽略）。插话沾同一个轮询的光。
+    #: 收件箱消息轮询间隔。执行中断直达控制面，不经过此轮询。
     INTERRUPT_POLL_S = 1.0
 
     @contextlib.asynccontextmanager
@@ -4293,6 +4295,8 @@ class PlatformSession:
         import asyncio as _asyncio
 
         self._inbox_consumers = getattr(self, "_inbox_consumers", 0) + 1
+        if self._inbox_consumers == 1:
+            self._inbox_consumer_stop = _asyncio.Event()
         task = (
             _asyncio.create_task(self._drain_interrupts_forever())
             if self._inbox_consumers == 1
@@ -4302,6 +4306,8 @@ class PlatformSession:
             yield
         finally:
             self._inbox_consumers = max(0, self._inbox_consumers - 1)
+            if self._inbox_consumers == 0 and hasattr(self, "_inbox_consumer_stop"):
+                self._inbox_consumer_stop.set()
             if task is not None:
                 # Finish the current reply/tool once before draining again.
                 # Cancelling it mid-effect and immediately taking the same item
@@ -4367,7 +4373,10 @@ class PlatformSession:
 
         while self._inbox_consumers > 0:
             if not await self.consume_inbox():
-                await asyncio.sleep(self.INTERRUPT_POLL_S)
+                try:
+                    await asyncio.wait_for(self._inbox_consumer_stop.wait(), self.INTERRUPT_POLL_S)
+                except TimeoutError:
+                    pass
 
     async def consume_inbox(self) -> bool:
         """把邮箱里现有的全部消费掉。消费过任何一条就返回 True。
@@ -4418,29 +4427,7 @@ class PlatformSession:
             return consumed_any
 
     def stop_now(self, *, author: str) -> str:
-        """**到达即生效**的停止。返回当下的占用状态（随回执送回）。
-
-        ## 为什么它不入队（2026-08-24 事故）
-
-        停止曾经是收件箱里的一条 `KIND_STOP`，由跑轮期间的消费者取走后施加。
-        队列必须有人取，而消费者的寿命绑在"某一种操作"上 —— `turn` 建一个、
-        `run_unattended` 建一个、`answer` **一个都没有**。于是自主档的典型
-        路径（无人值守跑到高危点 paused → 平台走 `answer` 答复并续跑）整段
-        没有消费者：node20 会话 a6f156e4 实测，用户点了 19 次停止，19 条
-        `inbox_item_received`、**0 条 consumed**，停止后 12 分钟 agent 还在
-        调工具。后端每次都如实回 200「已送达」—— 送到了，只是没人会来取。
-
-        修法不是"给 answer 也补一个消费者"（那是往一份会变长的操作名单里
-        再添一行，下一条长跑操作照样漏）。停止根本不需要消费者：它是一个
-        布尔，施加它只是几次字典写入 —— 没有 I/O、不调模型、不碰对话状态，
-        因此可以就在 socket 分发点同步做完。**没有队列，就没有"谁来取"这个
-        问题。**
-
-        施加的三件事全部不经过模型（与 CLI `/stop` 同一份 `_do_stop_signal`）：
-        关 continuous 续轮、给顶层 state 写 kill_signal、给每个运行中的子节点
-        写 kill_signal。生效点仍是那三处：在飞生成被切断（≤0.5s）、模型与
-        工具两个咽喉挡住下一次调用、本轮就地以 cancelled 收尾。
-        """
+        """Request interruption of the current owned execution, without queuing."""
         import chat
 
         # 排队还没被取走的话，是说给"这一轮"听的；这一轮马上就没了，它们也
@@ -4462,15 +4449,11 @@ class PlatformSession:
             request_id=self.request_id,
             event="user.stop",
             detail=(
-                "收到停止请求 —— 已切断正在进行的生成，本轮就地收尾"
+                "已请求停止，正在等待当前操作和子执行收尾"
                 f"（已通知 {n_children} 个运行中的子节点）"
             ),
         )
-        # 停靠中的循环要醒过来看一眼：`next_action` 第一问就是"continuous
-        # 还在跑吗"，而刚才那一下把它关了。不叫醒它，停止的时延就变成
-        # "最长等到下一个复查点"（可能几小时）。
-        self._wake_signal().set()
-        return "working" if self._operation_active else "idle"
+        return "working" if (self._operation_active or self._suppress_terminal_result) else "idle"
 
     def stop_because_no_one_is_watching(self, *, alone_for_s: float) -> int:
         """没有人在看这一轮了 —— 就地收尾。返回被通知的子节点数。
@@ -4494,7 +4477,6 @@ class PlatformSession:
             "progress", request_id=self.request_id, event="worker.no_watcher",
             detail=reason,
         )
-        self._wake_signal().set()
         return n_children
 
     def receive(self, item) -> str:
@@ -4527,32 +4509,16 @@ class PlatformSession:
         return self._wake
 
     async def _park_until_woken(self, delay_s: float) -> bool:
-        """停靠等待：`min(定时器, 有人说话)`。被叫醒返回 True。
-
-        ## 为什么原来那行 `asyncio.sleep(delay_s)` 是个坑
-
-        无人值守报 blocked 时会**停靠**并按小时退避复查（30min → 2h → 4h…）。
-        原来这段等待是一个不可中断的 sleep，于是：
-
-        - 用户 2026-08-21 早上问「怎么样了？」，那句话确实被收件箱取走了 ——
-          但循环要到 4 小时后才醒，中间对研究的推进是零；
-        - **停止按钮也一起被拖住**：停止的时延上界本该由我方节拍定（1s 收件箱
-          + 0.5s 生成侧，PR#556），而这里把它变成"最长等到下一个复查点"。
-          CLI 那边的退避是 1 秒一跳、每跳查一次 `_continuous_running`；平台这边
-          没有 —— 同一份策略，两个前端的 I/O 层各判各的。
-
-        停靠的语义从来就是「最长别叫我」，不是「必须睡够」（`chat.py` 里那句
-        注释原文）。语义早就写对了，只有这一行没照做。
-        """
-        import asyncio
-
+        """Inbox messages and execution interruption can both wake a parked run."""
+        from core import cancellation
         woken = self._wake_signal()
-        # clear 与 wait 之间没有 await —— 单线程事件循环里这两步是原子的，
-        # 不存在"刚清掉就错过一次置位"的窗口。
         woken.clear()
         try:
-            await asyncio.wait_for(woken.wait(), timeout=delay_s)
-        except (TimeoutError, asyncio.TimeoutError):
+            await cancellation.run(asyncio.wait_for(woken.wait(), timeout=delay_s),
+                                   where="session.park", state=self.state)
+        except cancellation.RunCancelled:
+            return True
+        except TimeoutError:
             return False
         return True
 
@@ -4854,21 +4820,34 @@ class PlatformSession:
                 else:
                     self.state.append_transcript(
                         "unattended_loop_bounded", turns=turns, max_turns=max_turns)
+        except BaseException as exc:
+            await self._operation_error("run_unattended", exc)
+            raise
         finally:
             self._suppress_terminal_result = False
-            # 这一趟到此为止。内层每一轮的 `_operation_end` 都被上面那个标记
-            # 压着没有回 idle（那是对的：一趟还没走完），所以收尾要在这里说
-            # 一次。停在问题上的那种不算走完 —— 它已经自报 waiting_human 了。
-            if self._activity is not None and str(
-                (result or {}).get("status") or ""
-            ) != "paused":
-                self._activity.set_state("idle")
             # 复位自动续轮：这次调用结束后，同一个 session 上的**交互式**
             # 轮次不该继承"自己往下跑"的语义。档位不动 —— 它是会话的属性，
             # 由库里那一行说了算，不随一次 RPC 起落。
             if not previous_loop:
                 chat._set_continuous_loop(self.state, False)
         # 到界、走完、还是要人，都在这里如实收一次尾。
+        if self.state.execution.signal:
+            self._suppress_terminal_result = True
+            result = await self._operation_end(
+                operation="run_unattended",
+                status="cancelled",
+                final_text="本轮已停止。",
+                before_artifacts=_artifact_snapshot(self.base_dir),
+                tokens_used_before=self.state.tokens_used,
+            )
+            self._suppress_terminal_result = False
+            self.state.execution.finish("cancelled")
+        else:
+            self.state.execution.finish(str(result.get("status") or "completed"))
+        if self._activity is not None:
+            self._activity.set_state(
+                "waiting_human" if result.get("status") == "paused" else "idle"
+            )
         result = {**result, "unattended_turns": turns}
         self.emit("result", request_id=request_id, data=result)
         return result
@@ -4886,7 +4865,6 @@ class PlatformSession:
         才回落到按文案/序号解析。文案回传是兼容层，不是主路径 —— 它正是
         2026-08-19 那次"屏幕印的选项框架已经撤下"能造成静默丢弃的原因。
         """
-        import chat
         from core import pause_driver
         from core.executor import finalize_run
         from core.pause import get_deepest_paused
@@ -4989,26 +4967,8 @@ class PlatformSession:
                 tokens_used_before=tokens_used_before,
                 dialogue_only=dialogue_only,
             )
-        except BaseException:
-            self._operation_active = False
-            try:
-                from core.project_workspace import request_completion_checkpoint
-
-                request_completion_checkpoint(self.state, "failed")
-            except Exception as checkpoint_exc:
-                self.state.append_transcript(
-                    "workspace_checkpoint_request_failed",
-                    error=f"{type(checkpoint_exc).__name__}: {checkpoint_exc}"[:500],
-                )
-            self.state.append_transcript(
-                "platform_request_end",
-                request_id=request_id,
-                operation="answer",
-                status="error",
-            )
-            chat._save_conversation(self.state, self.messages)
-            if self._tailer is not None:
-                self._tailer.drain()
+        except BaseException as exc:
+            await self._operation_error("answer", exc)
             raise
 
     async def close(self, *, request_id: str | None = None, reason: str = "eof") -> None:
@@ -5040,9 +5000,7 @@ class PlatformSession:
         from shared.tools.run_node import set_child_event_sink
 
         try:
-            background_tasks = [
-                task for task in list(run_node_module._BACKGROUND_TASKS) if not task.done()
-            ]
+            background_tasks = list(self.state.execution.pending_tasks)
             for task in background_tasks:
                 task.cancel()
             if background_tasks:
@@ -5228,6 +5186,13 @@ async def serve_jsonl(
         nonlocal session
         assert session is not None
         try:
+            binding = raw.get("app_binding") or {}
+            if binding.get("run_id"):
+                session.state.platform_run_id = binding["run_id"]
+                if op in {"turn", "run_unattended"} and raw.get("cancelled_run_ids"):
+                    from core.conversation_store import retire_cancelled_dispatches
+                    retire_cancelled_dispatches(session.state, session.messages,
+                                                set(raw["cancelled_run_ids"]) - {binding["run_id"]})
             if op == "turn":
                 message = raw.get("message")
                 if not isinstance(message, str) or not message.strip():
@@ -5510,6 +5475,7 @@ async def serve_jsonl(
                         "completion_resume": True,
                         "suspended_runs": suspended_runs() if session is not None else [],
                         "protocol_version": PROTOCOL_VERSION,
+                        "model_binding_scope": "request",
                         "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION,
                         "code_version": _code_version(),
                         "spawn_token": os.environ.get("HARNESS_SPAWN_TOKEN", ""),
@@ -5542,7 +5508,7 @@ async def serve_jsonl(
 
                 if op in _MANAGEMENT_OPS:
                     # 管理面：就地办，毫秒级，不排在对话后面。
-                    _handle_management_op(session, op, raw, request_id)
+                    await _handle_management_op(session, op, raw, request_id)
                     continue
 
                 # 入队即受理。会话面严格串行由那个消费任务保证，读循环不等它。
@@ -5625,9 +5591,9 @@ def _apply_request_scope(session: "PlatformSession", raw: dict) -> None:
         if not hasattr(session.state, "hook_state"):
             session.state.hook_state = {}
         session.state.hook_state["approval_principal"] = str(app_binding.get("user_id") or "")
-        from core.remote_resources import bind_worker
+        from core.platform_services import bind_worker
         bind_worker(user_id=str(app_binding.get("user_id") or ""),
-                    project_id=session.state.project_id)
+                    project_id=session.state.project_id, session_id=session.state.session_id)
         attempt_id = str(app_binding.get("sandbox_attempt_id") or "")
         manifest = app_binding.get("sandbox_manifest")
         manifest_hash = str(app_binding.get("sandbox_manifest_hash") or "")
@@ -5747,27 +5713,10 @@ def _apply_execution_target(session: "PlatformSession", raw: dict, present: tupl
             "execution_target_declared", target=wanted.spec, previous=previous.spec)
 
 
-def _handle_management_op(
+async def _handle_management_op(
     session: "PlatformSession", op: str, raw: dict, request_id: str
 ) -> None:
-    """`stop` / `interject` / `sync` —— 直达在跑的那一轮（P1-2，文件收件箱的归宿）。
-
-    都**立刻回执**：收下 ≠ 马上被处理，两句都要说，不许黑洞
-    （D10 的"永远收下"配套：ack 必须带当前占用状态，否则入队黑洞比一个
-    响亮的 409 更糟 —— 409 至少是响的）。
-
-    ## `sync` 为什么是一个空操作
-
-    它自己什么都不做 —— 它存在的全部意义是**发生一次派发**。会话级字段
-    （档位、派活方绑定）挂在派发的必经点 `_apply_request_scope` 上，所以任何
-    一条请求进门都会把它们带到位。
-
-    缺的从来不是"改档位的接口"，是**一条在没有对话请求时也能进门的路**：
-    一轮无人值守可以跑几十分钟不产生任何派发，于是人在 UI 上切了档，worker
-    手里还是出发时那份（2026-08-23 实测）。管理面本来就能与飞行中的 turn
-    并发，这里只是让它多一个不带副作用的入口，而不是给"改档位"另造一套通道
-    —— 另造一套就会有第二个写点，然后是第二个真相源。
-    """
+    """Concurrent control RPCs; stop is scoped, durable and never queued."""
     from core import session_inbox
 
     if op == "resume_completion":
@@ -5797,24 +5746,29 @@ def _handle_management_op(
         return
 
     if op == "stop":
-        # 停止**在这里就生效**，不入队。它是一个布尔，施加它是几次字典写入 ——
-        # 没有 I/O、不调模型、不碰对话状态，所以分发点自己做得完。
-        #
-        # 曾经它是收件箱里的一条 `KIND_STOP`，要等跑轮期间的消费者取走。而
-        # 消费者的寿命绑在"某一种操作"上，`answer` 那条路一个都没有 —— 自主档
-        # 于是整段没人取（node20 会话 a6f156e4：19 次点击、19 条 received、
-        # **0 条 consumed**）。到达即生效之后，"停不停得下来"不再取决于当时
-        # 在跑哪种操作，新增操作也不会再默认漏掉一条。
-        occupancy = session.stop_now(author=str(raw.get("author") or "user"))
+        expected_run = str(raw.get("run_id") or "")
+        bound_run = str(session._app_binding.get("run_id") or "")
+        if bound_run and expected_run != bound_run:
+            raise RequestError("execution_conflict", "the requested execution is no longer current")
+        settled = None
+        if session.state.execution.ended is None:
+            occupancy = session.stop_now(author=str(raw.get("author") or "user"))
+            if not session._operation_active and not session._suppress_terminal_result:
+                settled = await session._operation_end(
+                    operation="interrupt", status="cancelled", final_text="本轮已停止。",
+                    before_artifacts=_artifact_snapshot(session.base_dir),
+                    tokens_used_before=session.state.tokens_used)
+        else:
+            occupancy = "idle"
+            settled = session._last_result
         session.emit(
             "accepted",
             request_id=request_id,
             op=op,
-            # 停止没有队列条目，也就没有 item_id 可回。回执的意义从"收下了"
-            # 变成"**已经施加了**"—— 这才是调用方真正想知道的那件事。
             item_id="",
             message_id="",
             occupancy=occupancy,
+            result=settled,
         )
         return
 

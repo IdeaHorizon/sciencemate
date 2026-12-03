@@ -228,8 +228,8 @@ async def test_finalized_child_carries_dispatch_contract_into_review_flow(tmp_pa
         child, harness, LoopResult(final_text="done", turns=1, messages=[]), None
     )
     _finish_child(parent, "analysis", {"research_goal": "original"}, summary, harness, None)
-    flow = parent.hook_state["pending_post_node_flow"][-1]
-    assert flow["producing_dispatch_contract"] == {
+    assert not parent.hook_state.get("pending_post_node_flow")
+    assert summary["dispatch_contract"] == {
         "node_type": "analysis",
         "task_instance_uuid": "exact-task",
         "task_contract_digest": "exact-revision",

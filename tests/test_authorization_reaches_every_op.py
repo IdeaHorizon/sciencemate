@@ -26,8 +26,8 @@ App Server 的 `_rpc_locked`（每条请求都挂上），worker 的请求分发
 损坏的改动照样绿。同事在 `04552d7` 点过这个毛病：复刻判据等于自己给
 自己打分。
 
-这里改成真起 `serve_jsonl`、真发 JSONL 请求、真让模型调一条 `sudo`
-命令，看**它到底停不停**。
+这里真起 `serve_jsonl`、真发 JSONL 请求，并派发有显式权限语义的 effect
+工具。探针经过真实授权记录、原调用冻结和续执行；不执行服务管理或本地命令。
 """
 from __future__ import annotations
 
@@ -41,12 +41,55 @@ from platform_runtime import serve_jsonl
 
 from tests.test_platform_runtime import _FakeLLM
 
-#: 一条真会命中 `_SHELL_PATTERNS` 的命令（提权）。用真词表里的东西，
-#: 而不是自己造一个假类别 —— 造假类别就测不到"真实的高危路径"。
-HIGH_RISK_COMMAND = "sudo systemctl restart nginx"
-#: 另一条同样命中词表的命令。测"档位变了"时必须换一条 —— 高危门对同一条
-#: 命令留有已批准的残留标记，复用它会让测试假绿。
-ANOTHER_HIGH_RISK_COMMAND = "sudo systemctl restart postgresql"
+EFFECT_TOOL = "authorization_effect_probe"
+EFFECT_CATEGORY = "真实外部作业提交"
+FIRST_TARGET = "cluster-one/job-one"
+SECOND_TARGET = "cluster-one/job-two"
+
+
+@pytest.fixture(autouse=True)
+def permission_effects(monkeypatch):
+    """Use a typed permission owner through the real JSONL/session dispatcher."""
+    from core import loader, pause, tool_registry
+    from shared.lib import dangerous_commands as dc
+
+    pause.clear_all()
+    monkeypatch.setattr(dc, "BYPASS_ENABLED", False)
+    effects = []
+
+    async def effect(*, state, target, **_):
+        identity = json.dumps({"operation": "submit_external_job", "target": target}, sort_keys=True)
+        if not dc.is_confirmed(state, identity):
+            return dc.build_pause_payload(state, tool=EFFECT_TOOL, text=identity,
+                category=EFFECT_CATEGORY, preview=identity)
+        effects.append(target)
+        return {"status": "success", "target": target}
+
+    registry = tool_registry._REGISTRY
+    mappings = (registry.tools, registry.executors, registry.tool_sources, registry.tool_source_files, registry.tool_overrides)
+    missing = object()
+    previous = [mapping.get(EFFECT_TOOL, missing) for mapping in mappings]
+    tool_registry.register_tool(tool_registry.ToolDefinition(
+        name=EFFECT_TOOL, description="Typed external-effect authorization regression owner",
+        parameters_schema={"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]}), effect)
+    original_loader = loader.load_harness
+
+    def load_with_probe(*args, **kwargs):
+        harness = original_loader(*args, **kwargs)
+        if harness.node_type == "_orchestrator" and EFFECT_TOOL not in harness.tools:
+            harness.tools.append(EFFECT_TOOL)
+        return harness
+
+    monkeypatch.setattr(loader, "load_harness", load_with_probe)
+    try:
+        yield effects
+    finally:
+        pause.clear_all()
+        for mapping, value in zip(mappings, previous):
+            if value is missing:
+                mapping.pop(EFFECT_TOOL, None)
+            else:
+                mapping[EFFECT_TOOL] = value
 
 
 @pytest.fixture(autouse=True)
@@ -67,20 +110,20 @@ def _restore_authorization_scope():
         dc.set_preauthorized_categories(saved)
 
 
-def _bash_call(cmd: str) -> dict:
+def _effect_call(target: str) -> dict:
     return {
-        "id": f"call_{abs(hash(cmd)) % 10**8}",
+        "id": f"effect_{abs(hash(target)) % 10**8}",
         "type": "function",
         "function": {
-            "name": "run_bash",
-            "arguments": json.dumps({"cmd": cmd}, ensure_ascii=False),
+            "name": EFFECT_TOOL,
+            "arguments": json.dumps({"target": target}, ensure_ascii=False),
         },
     }
 
 
-def _calls_bash(cmd: str) -> LLMResponse:
+def _calls_effect(target: str) -> LLMResponse:
     return LLMResponse(
-        content=None, tool_calls=[_bash_call(cmd)], finish_reason="tool_calls",
+        content=None, tool_calls=[_effect_call(target)], finish_reason="tool_calls",
         usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
     )
 
@@ -161,7 +204,7 @@ def _pauses(events: list[dict], request_id: str) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_an_unauthorized_run_stops_at_the_high_risk_point(tmp_path: Path) -> None:
+async def test_an_unauthorized_run_stops_at_the_permission_boundary(tmp_path: Path, permission_effects) -> None:
     """基线：没声明授权，高危点必须停 —— 默认永远是"停下问人"。"""
     events = await _drive(
         tmp_path,
@@ -169,21 +212,22 @@ async def test_an_unauthorized_run_stops_at_the_high_risk_point(tmp_path: Path) 
             _init(tmp_path),
             {
                 "op": "run_unattended", "request_id": "un-1",
-                "message": "去重启服务", "max_turns": 4,
+                "message": "执行指定的外部操作", "max_turns": 4,
                 "authorized_risk_classes": [],
             },
         ],
-        [_calls_bash(HIGH_RISK_COMMAND), _says("做完了")],
+        [_calls_effect(FIRST_TARGET), _says("做完了")],
     )
     assert _pauses(events, "un-1"), "空授权居然没停 —— 默认必须是停下问人"
+    assert permission_effects == [], "The unauthorized effect must not execute."
 
 
 @pytest.mark.asyncio
-async def test_authorization_granted_while_answering_takes_effect(tmp_path: Path) -> None:
+async def test_authorization_granted_while_answering_takes_effect(tmp_path: Path, permission_effects) -> None:
     """核心：空授权起跑、停在高危点，**答复时**给授权 —— 后续高危点不再停。
 
-    这是 2026-08-13 那个死循环的直接判据。`op=answer` 不带授权时，这条会红：
-    答复之后模型再调一次 `sudo`，它会第二次停下来问人。
+    The original frozen operation executes once after the answer. A distinct
+    subsequent effect must use the session scope received on that answer.
     """
     events = await _drive(
         tmp_path,
@@ -191,7 +235,7 @@ async def test_authorization_granted_while_answering_takes_effect(tmp_path: Path
             _init(tmp_path),
             {
                 "op": "run_unattended", "request_id": "un-1",
-                "message": "去重启服务", "max_turns": 4,
+                "message": "执行指定的外部操作", "max_turns": 4,
                 "authorized_risk_classes": [],
             },
             {
@@ -202,9 +246,8 @@ async def test_authorization_granted_while_answering_takes_effect(tmp_path: Path
             },
         ],
         [
-            _calls_bash(HIGH_RISK_COMMAND),         # 第 1 次：停下问人
-            _calls_bash(HIGH_RISK_COMMAND),         # 拿到通行证后重调（框架契约）
-            _calls_bash("sudo systemctl restart redis"),  # 第 2 个高危点
+            _calls_effect(FIRST_TARGET),          # Original invocation pauses, then Core resumes it once.
+            _calls_effect(SECOND_TARGET),         # A genuinely distinct permission-bearing invocation.
             _says("都做完了"),
         ],
     )
@@ -212,6 +255,7 @@ async def test_authorization_granted_while_answering_takes_effect(tmp_path: Path
         "答复时给了全类别授权，后面的高危点还是停下来问人了 —— "
         "「连续」在 answer 这条路径上没有生效"
     )
+    assert permission_effects == [FIRST_TARGET, SECOND_TARGET], "Original resume and later authorization must each execute exactly once."
 
 
 @pytest.mark.asyncio
@@ -307,7 +351,7 @@ def _accepted(events: list[dict], request_id: str) -> dict | None:
 
 
 @pytest.mark.asyncio
-async def test_a_sync_op_upgrades_the_scope_without_a_conversation(tmp_path: Path) -> None:
+async def test_a_sync_op_upgrades_the_scope_without_a_new_conversation(tmp_path: Path, permission_effects) -> None:
     """档位可以在**没有任何对话请求**的情况下改掉，并且立刻生效。
 
     这是 2026-08-23 那个 bug 的核心：UI 上改设置只写库行，worker 手里是派发时
@@ -315,7 +359,8 @@ async def test_a_sync_op_upgrades_the_scope_without_a_conversation(tmp_path: Pat
     "改设置"自己成为一次派发 —— 它不做任何事，只负责走一次必经点。
 
     先空授权跑一轮（必停），再 sync 成全授权，同一个会话再跑一轮（必不停）。
-    两轮之间没有任何东西重启，也没有人手动答复过。
+    Nothing restarts. The pending original call is then answered without sending
+    another authorization declaration; the later effect must inherit sync's scope.
     """
     events = await _drive(
         tmp_path,
@@ -323,7 +368,7 @@ async def test_a_sync_op_upgrades_the_scope_without_a_conversation(tmp_path: Pat
             _init(tmp_path),
             {
                 "op": "run_unattended", "request_id": "before",
-                "message": "去重启服务", "max_turns": 4,
+                "message": "执行指定的外部操作", "max_turns": 4,
                 "authorized_risk_classes": [],
             },
             {
@@ -331,14 +376,14 @@ async def test_a_sync_op_upgrades_the_scope_without_a_conversation(tmp_path: Pat
                 "authorized_risk_classes": ["*"],
             },
             {
-                "op": "turn", "request_id": "after",
-                "message": "接着重启",
-                "authorized_risk_classes": ["*"],
+                "op": "answer", "request_id": "after",
+                "answer": "批准",
+                # Omit authorization: sync must already have changed the session scope.
             },
         ],
         [
-            _calls_bash(HIGH_RISK_COMMAND), _says("做完了"),
-            _calls_bash(HIGH_RISK_COMMAND), _says("做完了"),
+            _calls_effect(FIRST_TARGET),
+            _calls_effect(SECOND_TARGET), _says("做完了"),
         ],
     )
     assert _pauses(events, "before"), "前置条件不成立：空授权那一轮居然没停"
@@ -351,10 +396,11 @@ async def test_a_sync_op_upgrades_the_scope_without_a_conversation(tmp_path: Pat
     assert not _pauses(events, "after"), (
         "改档之后那一轮还是停下来问人了 —— 声明送到了但没有被施加"
     )
+    assert permission_effects == [FIRST_TARGET, SECOND_TARGET], "sync must authorize the later real effect, not merely avoid a pause_pending error."
 
 
 @pytest.mark.asyncio
-async def test_revoking_the_scope_takes_effect_too(tmp_path: Path) -> None:
+async def test_revoking_the_scope_takes_effect_too(tmp_path: Path, permission_effects) -> None:
     """降级方向：连续 → 协作。这个方向 2026-08-23 之前**完全不生效**。
 
     接收端写着 `if declared and …`，空列表被当成"这次不谈授权"沿用旧值；
@@ -370,7 +416,7 @@ async def test_revoking_the_scope_takes_effect_too(tmp_path: Path) -> None:
                 # 回答提前吃光，第二轮直接 IndexError —— 那时"没停下来"是因为
                 # 它根本没跑到高危点，测试会假绿（实测栽过一次）。
                 "op": "turn", "request_id": "wide-open",
-                "message": "去重启服务",
+                "message": "执行指定的外部操作",
                 "authorized_risk_classes": ["*"],
             },
             {
@@ -379,15 +425,14 @@ async def test_revoking_the_scope_takes_effect_too(tmp_path: Path) -> None:
             },
             {
                 "op": "turn", "request_id": "after-revoke",
-                "message": "再重启一次",
+                "message": "执行另一个指定的外部操作",
                 "authorized_risk_classes": [],
             },
         ],
         [
-            _calls_bash(HIGH_RISK_COMMAND), _says("做完了"),
-            # 第二轮换一条命令：高危门对**同一条命令**留有已批准的残留标记，
-            # 复用它就测不到"档位变了没有"（会稳稳地绿，而且是假绿）。
-            _calls_bash(ANOTHER_HIGH_RISK_COMMAND), _says("做完了"),
+            _calls_effect(FIRST_TARGET), _says("做完了"),
+            # A distinct frozen operation must honor the newly revoked scope.
+            _calls_effect(SECOND_TARGET), _says("做完了"),
         ],
     )
     assert not _pauses(events, "wide-open"), "前置条件不成立：全授权那一轮居然停了"
@@ -400,3 +445,4 @@ async def test_revoking_the_scope_takes_effect_too(tmp_path: Path) -> None:
         "切回协作之后高危点还是自动放行 —— 降级根本没生效，"
         "而这正是「切回协作应该立刻开始问」那半边"
     )
+    assert permission_effects == [FIRST_TARGET], "Revocation must prevent the second actual effect."

@@ -132,6 +132,9 @@ def test_every_benchmark_stays_clean(name: str) -> None:
         # 290/223 也是估算世界里的数；按实测字宽重摆是 281/217（盒子变宽把几条
         # 边推开了）。钉紧到真实值 —— 松着的上限抓不住退化。
         # 带子走廊 74→62 之后 281 → 278。钉紧到真值。
+        for group in contract["groups"]:
+            for rank in group["ranks"]:
+                assert sorted(rank, key=lambda node: geometry["nodes"][node]["rect"][0]) == rank
         assert metrics["edge_crossings"] <= 278, metrics["edge_crossings"]
         assert len(metrics["collinear_overlaps"]) <= 217
         assert geometry["layout_findings"], "这张图不该是干净的 —— 判据必须说话"
@@ -925,15 +928,9 @@ def test_every_emphasis_level_still_clears_the_readability_floors() -> None:
         assert contrast(node["fill"], node["stroke"]) >= 2.0, (level, node)
 
 
-def test_everything_primary_is_a_contradiction() -> None:
-    """「全都是主角」= 没有主角。
-
-    强调是一个**相对关系**，需要一个安静的多数做底；全体 primary 时这个声明
-    无法成立 —— 这是自相矛盾，所以拒绝录入，而不是一条质量 finding
-    （拒绝分支只加在自相矛盾上）。
-    """
-
-    from nodes.postprocess.contracts import VisualContractError
+def test_everything_primary_remains_usable_with_a_design_finding() -> None:
+    """Weak emphasis hierarchy is feedback, not permission to render a figure."""
+    from nodes.postprocess.figure_contract import plan_design_findings
 
     raw = {
         "title": "t",
@@ -944,12 +941,12 @@ def test_everything_primary_is_a_contradiction() -> None:
         "edges": [{"from": "a", "to": "b"}],
         "assertions": [],
     }
-    with pytest.raises(VisualContractError, match="emphasis is a relation"):
-        normalize_contract(raw, family="schematic")
+    contract = normalize_contract(raw, family="schematic")
+    assert plan_design_findings(contract)
 
     # 一个主角一个陪衬是合法的
     raw["nodes"][1]["emphasis"] = "muted"
-    normalize_contract(raw, family="schematic")
+    assert not plan_design_findings(normalize_contract(raw, family="schematic"))
 
 
 # ── 判据看得见渲染器画的每一类东西吗 ────────────────────────────────────────
@@ -1681,3 +1678,20 @@ def test_a_failed_assertion_hands_back_what_the_selector_matched() -> None:
         if r["holds"]
     ]
     assert ok and all("detail" not in r for r in ok)
+
+
+def test_cluster_uses_the_printed_heading_width_even_for_equal_character_counts():
+    from nodes.postprocess import dot_layout, text_metrics
+    from nodes.postprocess.diagram_compiler import GROUP_LABEL_FS
+
+    if not dot_layout.dot_available():
+        pytest.skip("Graphviz dot is required to measure a cluster")
+    config = {"nodes": [{"id": "sample"}], "edges": []}
+    titles = ("iii", "WWW")
+    widths = {}
+    with text_metrics.measured({(titles[0], GROUP_LABEL_FS): 12, (titles[1], GROUP_LABEL_FS): 150}):
+        for title in titles:
+            group = {"id": "group", "label": title, "label_position": "top", "ranks": [["sample"]]}
+            unit = dot_layout.layout_unit(config, {"sample": (30, 20)}, members=["sample"], groups=[group])
+            widths[title] = unit["size"][0]
+    assert widths["WWW"] >= 150 and widths["iii"] < widths["WWW"], widths

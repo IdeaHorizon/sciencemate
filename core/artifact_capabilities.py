@@ -60,6 +60,7 @@ TYPED_ONLY_ARTIFACT_OWNERS: dict[str, frozenset[str]] = {
     # 证据、冻结 prereg 假说必须在册）都在 update_research_state 里；若通用
     # save_artifact 也能造一份，那些判据就只是建议 —— 绕过它只要换个工具名。
     "research_state": frozenset({"analysis"}),
+    "planned_task_proposal": frozenset({"analysis"}),
 }
 
 
@@ -89,7 +90,7 @@ TYPED_ONLY_ARTIFACT_OWNERS: dict[str, frozenset[str]] = {
 #: 而伪造只有一个对手：**模型**。模型碰得到这件事的地方只有注册的工具面，
 #: 一个都跑不掉。所以闸放在那儿，且靠 `tests/test_freezing_cannot_be_forged.py`
 #: 里的**扫盘**测试保证「以后新开的写产物工具也逃不掉」—— 扫盘，不是名单。
-_FREEZE_OWNED_METADATA = ("frozen", "frozen_at", "freeze_reason")
+_FREEZE_OWNED_METADATA = ("frozen", "frozen_at", "freeze_reason", "selected_test")
 
 
 def freeze_fields_being_claimed(metadata: dict[str, Any] | None) -> list[str]:
@@ -125,6 +126,7 @@ def validate_artifact_write(
     artifact_type: str,
     capability: object | None,
     provenance: dict[str, Any] | None,
+    metadata: dict[str, Any] | None = None,
 ) -> None:
     """Reject untrusted creation of a typed-only artifact.
 
@@ -136,6 +138,11 @@ def validate_artifact_write(
     上方的说明（放这里会把 157 处合法夹具一起打死）。
     """
 
+    from .artifact_delivery import SUBMISSION_FIELD
+    if ((metadata or {}).get(SUBMISSION_FIELD) is not None and capability is not _WRITE_CAPABILITY
+            and not _is_transfer(provenance)):
+        raise PermissionError("Delivery registration belongs to the producer submission tool; "
+                              "ordinary saves/imports must omit it and resubmit after editing")
     owners = TYPED_ONLY_ARTIFACT_OWNERS.get(artifact_type)
     if owners is None or _is_transfer(provenance):
         return
@@ -163,6 +170,7 @@ def save_typed_artifact(
     name: str,
     content: str,
     metadata: dict[str, Any] | None = None,
+    amendment_reason: str | None = None,
 ) -> dict[str, Any]:
     """Trusted write entry point used only by lifecycle tool implementations."""
 
@@ -174,4 +182,15 @@ def save_typed_artifact(
         content=content,
         metadata=metadata,
         _write_capability=_WRITE_CAPABILITY,
+        amendment_reason=amendment_reason,
     )
+
+
+def save_submitted_artifact(state: Any, *, artifact_type: str, name: str, content: str,
+                            metadata: dict, amendment_reason: str | None = None) -> dict:
+    """Trusted lifecycle tools may register their actual output without freezing it."""
+    from .artifact_delivery import SUBMISSION_FIELD, submission_receipt
+    values = dict(metadata)
+    values[SUBMISSION_FIELD] = submission_receipt(state, content, values)
+    return state.save_artifact(artifact_type, name, content, metadata=values,
+                              amendment_reason=amendment_reason, _write_capability=_WRITE_CAPABILITY)

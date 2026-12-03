@@ -1,12 +1,91 @@
-# writing 节点
+# Writing
 
-用户要什么体裁，就交付那个体裁的成品（PDF + LaTeX 源 + 作者备注）。方案与四条不变量见
-docs/WRITING_NODE_REBUILD_PLAN_20260918.md；工具面见 tools/README.md；体裁包在 genres/，
-写作技艺在 craft/，渲染模板在 renderers/。测试 tests/test_w_rebuild.py 的样本是夹具真跑出来的成品。
+正常主作者循环拥有整篇论文与原始项目材料，直接编辑真实工程，按证据与反馈全局修订。
+当前完整任务执行见 `docs/WRITING_OWNER_EXECUTION_20261129.md`，实际最终页面观察见
+`docs/WRITING_RUNTIME_PIXELS_20261129.md`。完整任务保留同一作者与原请求，实际科学审读
+返回该作者继续修订；局部、只读及未明确范围的旧调用仍走普通循环。
+`docs/WRITING_NODE_REBUILD_20261128.md` 保留历史方案与调研，不作为恢复旧流程门的依据。
 
-夹具运行器：`scripts/writing_fixture.py --fixture <夹具目录> --inputs user --project-id iterN`（夹具数据不进仓库）。
+工作区：`brief.yaml` 保留原请求、修订、语言与目标；`argument.md` 是短的论证工作记忆；
+`outline.yaml` 声明实际章节顺序及证据位置；`manuscript/` 是真实稿件；`analysis/` 保存可重算检查。
+原件通过普通文件工具和 `read_writing_source` 读取，卷宗只是导航，不是证据全集或结论认证。
 
-研究论文用 `sci_article_zh`，逐项回顾项目可用 `project_summary`，共用现有渲染与验收路径。
-简报保留原写作请求和用户明确的 `required_questions`；提纲可用 `editorial_focus` 记录主张、
-必要子问及证据去向，`question_coverage` 指向必答问题的实际部件。选材不改变研究状态或项目原件，
-旧简报/提纲不补新字段也可继续起草。图按比较目标与读者所得信息安排，证明或反例不必配图。
+旧体裁 `sci_article_en`、`nature_article`、`sci_article_zh`、`project_summary` 保留兼容。
+语言、研究指导、章节组织、目标期刊/类型/阶段与实际模板资源分别选择。旧名称不认证期刊合规。
+明确必答问题、`editorial_focus` 和 `question_coverage` 保留；安全自定义章节可用于各语言。
+研究完整性按实际内容阅读判断，不要求固定 Methods/Results 名称或文献/图表数量。
+科学局限和反证保留给读者，操作待办进 `author_notes.md`。
+
+`list_manuscript_formats` 列出通用、REVTeX、IEEEtran、acmart、Springer Nature、elsarticle、
+PLOS、TMLR 八组资源。`prepare_manuscript_format` 在新目录安装完整真实资源，选定原生入口；
+不覆盖已有工程，明确改投才另建目标版本并由作者迁移全文。资源的下载日期、来源、原字节及
+上游 docstrip 派生记录保留，样例作者/数据/参考文献不植入稿件。官方资源实施代码不挤入
+论文正文预览；全工程依旧保存并绑定，未知或改过的宏源不能借用原版身份。
+这表示资源可用，不代表八组具体期刊均完成生产写作验收。Word 原生路线仍单独验证，
+不能把 LaTeX 或 reference-doc 转换成功称为任意 Word 模板支持。
+
+`web_fetch/web_search` 可直接读取本次实际目标的官方指南；`fetch_manuscript_resource` 下载
+真实资源而不执行，`record_manuscript_target` 保存有来源、阶段和未知项的实际要求。
+研究 craft 按需组合 theory/numerical/systems/empirical/review/resources 和 structure/venue。
+`inspect_manuscript_structure` 读取真实入口与包含顺序，观察缺文件、重复标签、字面引用及模板残留；
+它不是全文论述、引文支持或公式正确性的判定器。
+
+已有 TeX 目录/ZIP 用 `configure_manuscript_project` 选定真实根、入口、引擎及编译 cwd，
+保留原宏、目录、书目和可编辑资源；无源码才使用 `manuscript/sections` 脚手架。
+原构建配置只作原件保留，不自动执行。工程不能选择框架 `paper/` 根或框架输出树，避免覆盖源码。
+
+`read_argument_context` 一次分页读取整篇实际源码（包括定义和 Methods），不重复塞入整份论断元数据。
+reviewer 读取自己的原生冻结对象，不会读到后来变化的工作稿；继续分页时带 `expected_revision`
+可检测改版，避免混读。先重建中心问题、实际量、比较与推断，再用 `read_claim_context`
+并列读取争议段落、原始证据和保存的计算。两者都只返回真实内容、位置、字节指纹和分页，不做科学裁决。
+审稿人对图像提出异议时，此处也能看到该审稿人对所引图像版本的原始像素观察，可与其意见、绘图程序和当前图像对照。
+最终核查位置来自实际编译 TeX 的标题、摘要、表格、图注和全部正文；特殊发现标题、裸 input 也覆盖。
+它们是审读导航，不是事实数据库或科学通过标签。命名上下文在普通 turn/checkpoint/compaction 后
+重读选定段落和证据，工作论证和审稿意见仍是可核查、可反驳的输入。
+
+已经实际查阅的来源另有有界、替换式命名上下文：从真实 reader 的 host 来源观察及 Core 原工具结果的字节绑定引用投影原文，
+保留早期材料及当前选定的证据/计算，避免仅剩作者摘要或算术。原件、派生计算与现稿读取分别标注；
+`argument.md` 不成为独立证据。片段与索引合计最多 32000 字符，小窗口进一步收窄；重叠原文去重，
+未展示部分用既有 `read_tool_result` 引用分页取回，不重执行原工具。原件变动、不可读或历史引用失配
+只标 stale/unknown；字节相符不等于科学验证，来源内容也不是新的用户指令。此机制不决定能否结束或交付。
+
+`render_manuscript` 只用实际编译输入判定 PDF 是否过期；工作笔记改动不要求无意义重编译。
+已查阅科学材料单独绑定审读版本，原始证据改变会使其旧审读失效。
+`referee_review` 通过正常 `_reviewer` 产生原生 critique，逐组给出 supported/contradicted/unverified/out_of_scope
+及理由、原件引用；未核查不能当支持，缺材料不能当实验失败。
+返修的 `response_path` 和前轮原生 critique 冻结为本轮输入；重要旧意见须逐项保留、解决、撤回或标未核实。
+作者可以依据证据反驳；单改本地报告、换审稿人、改冻结答复无法更新原生凭据。导出时记录真实绑定，结束后只读观察；缺失不变成收尾许可。
+`submit_manuscript` 导出实际稿件与源码包；`ready/draft/needs_research` 是作者阶段标记，不能决定任务结局或授予科研通过。
+已有非空源稿不需先补 brief、作者备注、评分或审读登记；缺 PDF 可导出源稿。结束钩子只读观察身份与检查，不否决完成。
+`inspect_visual_source` 通过已配置 `visual_review` 模型发送实际原图/PDF 页像素，可选裁剪；
+记录原件 SHA、页码/裁剪、像素指纹、实际请求指纹、观察、请求/响应模型及用量。
+模型拒绝、截断、失败不计完成；未配置角色也不退化为文字“看图”。共享论文库遵循 Core 只读范围。
+视觉覆盖如实区分完整、部分、未核验；文字、PNG 路径或旧 PDF 的观察不算看过当前页面，也不为拿到文件强迫补齐覆盖记录。
+这仍不保证图意判断正确，更不保证科学质量或期刊接收。
+`inspect_manuscript` 是显式的最终文档视觉能力：默认分批实际发送所有页像素（长文档单次最多40页），
+每批最多4页，每批保留独立真实请求。作者读当前渲染稿，reviewer 读其冻结对象；只看部分页时列出全部未看页。
+中途改版或服务失败不会伪称完整；unknown 保留原进程归属、不继续下一批。作者自己的当前像素回执
+可随导出保存，独立于同行审读是否完整，不为记录最终视觉再强迫开一次 reviewer。
+恢复绑定原 host dispatch 和原参数；provider call ID 重用不借用旧图，恢复旧操作也不冒充新版本核验。
+
+源码 ZIP 绑定并保留完整可编辑工程；实际编译清单与完整源码包是不同用途。
+Core 使用相同编译版本算法与声明的本地查找候选，交付视图只展示提交者绑定的文件，
+不会让审稿引用或来源图 PDF 挤掉真正论文和源码包。
+每次导出把实际源码输入、PDF和源码包保存在`paper/deliveries/<内容指纹>/`，不是新增冻结/审批手续。
+工作稿继续改动不会覆盖旧配对；目录分别显示已保存稿件与工作稿是否同版。尚未重编译的工作源码
+可以单独导出，旧PDF不能冒充该源码的当前输出。可选作者备注不决定印刷稿的新旧。
+
+`referee_review`首次`scope=auto`覆盖全篇论证；focus/paths 只是该次全篇审读的优先问题，
+不会再因填了 focus 静默降为局部。`scope=focused`保留真正单句/局部任务。
+后续有真实前轮对象时`scope=auto`聚焦实际修订及其论证后果，旧未核查内容继续显式保留。
+同一源码/PDF/证据、同一问题返回已认证的原生观察并标记reused，不再暗中启动相同审读；
+有新问题、新证据或`fresh_review=true`仍可请求独立意见，`scope=full`可明确请求整篇审读。
+复用不增加已完成审读轮次，不继承科学通过，也不抹掉旧重大异议。
+
+旧 `draft_section/revise_section` 代码只保留兼容读写和旧回归，不在现行作者工具面。
+不要恢复其无工具隐藏模型调用。工具说明见 `tools/README.md`。
+
+代码回归使用项目 pytest，覆盖材料可读、同版交付、native critique 与完成准入。
+质量验收必须通过真实 ScienceMate 生产入口，以同材料、任务、模型和预算对照；
+临时 fixture、脚本探查和 pytest 成功不算质量提升证据。
+生产 App 载荷与开发树分离；版本加载及新 worker 必须单独核实。旧会话未发布材料也不自动进入新会话。

@@ -291,13 +291,10 @@ def test_hook_dedups_across_turns(tmp_path):
 def test_reviewer_yaml_includes_citation_integrity_rule():
     from core.loader import load_harness
     h = load_harness("_reviewer")
-    sp = h.system_prompt
-    # 必含 v0.9 关键 phrase
-    assert "citation_validation" in sp
-    assert "n_phantom" in sp
-    # rules 列表也应该有
-    rules_text = " ".join(h.rules)
-    assert "citation_validation" in rules_text or "phantom" in rules_text.lower()
+    rules = " ".join(h.rules)
+    assert "citation_validation" in rules and "critical concern" in rules
+    assert "真实来源" in rules
+
 
 
 def test_writing_yaml_enables_citation_hook_and_write_time_enforcement():

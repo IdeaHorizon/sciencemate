@@ -212,7 +212,7 @@ async def collect_page(manager, query: str, sources: set[str], limits: dict[str,
                        state: dict | None, *, date_from=None, category=None):
     from .config import SEARCH_ENGINES
     from .search_engines import (ArxivSearch, EuropePmcPreprintSearch, PubMedSearch,
-        SemanticScholarSearch, CrossrefSearch, OpenAlexSearch, GoogleScholarSearch)
+        SemanticScholarSearch, CrossrefSearch, OpenAlexSearch, GoogleScholarSearch, source_failure_warning)
     engines = {"arxiv":ArxivSearch, "pubmed":PubMedSearch, "crossref":CrossrefSearch,
                "crossref_journals":CrossrefSearch, "openalex":OpenAlexSearch,
                "google_scholar":GoogleScholarSearch}
@@ -250,9 +250,7 @@ async def collect_page(manager, query: str, sources: set[str], limits: dict[str,
         diag = manager._last_search_diagnostics.get(source,{})
         if diag.get("status") != "ok":
             unavailable.add(canonical)
-            warnings.append({"code":"source_request_failed","sources":[canonical],"reason":diag.get("status"),
-                             "http_status":diag.get("http_status"),
-                             "detail":f"{canonical} 后续分页暂未完成：{diag.get('error','请求失败')}"})
+            warnings.append(source_failure_warning(canonical, diag))
         elif clients[source].next_state is not None:
             next_states[source] = clients[source].next_state
         papers.extend(batch)

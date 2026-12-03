@@ -1204,3 +1204,34 @@ def test_explicit_build_kind_strengthens_nonbuild_scope(
 
     assert result["status"] == "error", result
     assert result["error_code"] == "operation_real_execution_required"
+
+
+def test_producer_receipt_metadata_does_not_change_the_exact_frozen_assignment(tmp_path):
+    from nodes.experiment.tools.run_contract import load_run_contract
+
+    state = State.new("experiment", tmp_path)
+    selected_id, record = _save_frozen_prereg(state, "main_simulation")
+    state.hook_state["node_inputs"] = {
+        "prereg_assignment": {"kind": "bound", "artifact_id": selected_id,
+                             "version": int(record["version"]), "content_hash": record["content_hash"],
+                             "chunk_id": "knowledge-index-entry", "title": "Main simulation"},
+    }
+    assert _classify(state, "scientific")["status"] == "success"
+    receipt = resolve_run_acceptance(state, bind_if_absent=False)["receipt"]
+    assert _assignment(receipt) == {
+        "kind": "bound", "artifact_id": selected_id, "version": int(record["version"]),
+        "content_hash": record["content_hash"], "source": "explicit_node_input",
+    }
+    contract = load_run_contract(state)
+    assert contract["run_role"] == "primary" and contract["requires_hypothesis_verdict"]
+
+
+def test_unresolvable_primary_reference_is_not_reported_as_secondary(tmp_path):
+    from nodes.experiment.tools.run_contract import load_run_contract
+
+    state = State.new("experiment", tmp_path)
+    state.hook_state["node_inputs"] = {"prereg_assignment": {
+        "kind": "bound", "artifact_id": "pre_registration__missing", "version": 1, "content_hash": "0"*64}}
+    contract = load_run_contract(state)
+    assert contract["run_role"] == "unknown" and not contract["execution_contract_valid"]
+    assert _classify(state, "scientific")["status"] == "error"

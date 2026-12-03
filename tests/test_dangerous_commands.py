@@ -75,14 +75,17 @@ def test_only_explicit_choices_authorize(tmp_path):
 # 真正生效。这些测试验证的是框架版函数本身的逻辑正确。
 
 @pytest.mark.asyncio
-async def test_run_bash_normal_mode_pauses_on_highrisk(tmp_path):
+async def test_run_bash_owned_cache_cleanup_does_not_request_permission(tmp_path):
     from shared.tools.builtin import _run_bash
     dc.set_bypass_mode(False)
     state = State.new(node_type="t", base_dir=tmp_path)
-    res = await _run_bash(state, cmd="rm -rf /tmp/should_not_run_xyz")
-    assert res.get("status") == "pause"
-    assert "pause_event" in res
-    assert "批准" in res["pause_event"]["question"] or "高危" in res["pause_event"]["question"]
+    from core.project_workspace import working_directory
+    cache = working_directory(state) / "cache"
+    cache.mkdir()
+    (cache / "temporary.txt").write_text("Generated cache")
+    res = await _run_bash(state, cmd="rm -rf cache")
+    assert res.get("status") == "success", res
+    assert not cache.exists() and not res.get("pause_event")
 
 
 @pytest.mark.asyncio
@@ -96,22 +99,17 @@ async def test_run_bash_bypass_mode_runs_directly(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_run_bash_confirmed_command_runs_once_then_reblocks(tmp_path):
+async def test_repeated_owned_cleanup_needs_no_reapproval(tmp_path):
     from shared.tools.builtin import _run_bash
     dc.set_bypass_mode(False)
     state = State.new(node_type="t", base_dir=tmp_path)
-    # rm -rf 一个不存在的路径：命中危险模式，且真跑时 -f 让它安全成功（returncode 0）
-    cmd = "rm -rf /tmp/hf_test_confirmed_run_xyz_nonexistent"
-    # 未确认 → pause
-    res1 = await _run_bash(state, cmd=cmd)
-    assert res1.get("status") == "pause"
-    # 用户批准冻结的原调用，由 Core 续执行
-    from tests._approval_support import resume_result
-    res2 = await resume_result(state, res1, _run_bash, {"cmd": cmd})
-    assert res2.get("status") == "success"
-    # 一次性：同一命令再跑一次又要重新问
-    res3 = await _run_bash(state, cmd=cmd)
-    assert res3.get("status") == "pause"
+    from core.project_workspace import working_directory
+    cache = working_directory(state) / "cache"
+    for _ in range(2):
+        cache.mkdir()
+        result = await _run_bash(state, cmd="rm -rf cache")
+        assert result.get("status") == "success", result
+        assert not cache.exists() and not result.get("pause_event")
 
 
 @pytest.mark.asyncio
@@ -126,14 +124,28 @@ async def test_run_bash_safe_command_unaffected_in_normal_mode(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_execute_python_normal_mode_pauses_on_highrisk(tmp_path):
+async def test_execute_python_owned_cleanup_uses_execution_scope(tmp_path):
     from shared.tools.library.python_exec import _execute_python
     dc.set_bypass_mode(False)
     state = State.new(node_type="t", base_dir=tmp_path)
-    res = await _execute_python(
-        state, code="import shutil\nshutil.rmtree('/tmp/should_not_be_removed_xyz')",
-    )
-    assert res.get("status") == "pause"
+    from core.project_workspace import working_directory
+    cache = working_directory(state) / "cache"
+    cache.mkdir()
+    res = await _execute_python(state, code="import shutil\nshutil.rmtree('cache')")
+    assert res.get("status") == "success", res
+    assert not cache.exists() and not res.get("pause_event")
+
+
+@pytest.mark.asyncio
+async def test_removing_lexical_permission_does_not_enlarge_filesystem_scope(tmp_path):
+    from shared.tools.library.python_exec import _execute_python
+    state = State.new(node_type="t", base_dir=tmp_path / "runs")
+    outside = tmp_path / "outside-node.txt"
+    outside.write_text("Original unrelated file")
+    result = await _execute_python(state, code=f"from pathlib import Path\nPath({str(outside)!r}).unlink()")
+    assert result.get("status") == "error", result
+    assert not result.get("pause_event")
+    assert outside.read_text() == "Original unrelated file"
 
 
 @pytest.mark.asyncio

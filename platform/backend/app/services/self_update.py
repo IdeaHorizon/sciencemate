@@ -484,7 +484,8 @@ class UpdateStatus:
     reachable: bool = False
     error: str | None = None
     #: `error` 是哪一种：unreachable（网络 / 超时 / 404）、nothing_published（源上还没有
-    #: 发完的版本）、rejected（拉到了但验不过）、source_checkout（源码目录不自更新）。
+    #: 发完的版本）、rejected（拉到了但验不过）、source_checkout（源码目录不自更新）、
+    #: developer_mode（当前进程由开发者源码接管，载荷更新不会被使用）。
     #: `error` 那句是后端的诊断原文（中文）；界面按这个种类用看的人的语言说头一句 ——
     #: 只给原文的话，英文界面上离线那一下就是一句中文（2026-10-19）。
     error_kind: str | None = None
@@ -570,23 +571,35 @@ def staged_version(data_root: Path) -> str | None:
 def check_for_update(data_root: Path, harness_dir: Path | None, configured_source: str,
                      http_get_json: Callable[[str], Any],
                      http_get_bytes: Callable[[str], bytes], *, lang: str,
+                     developer_mode: bool = False,
                      ) -> tuple[UpdateStatus, dict | None, Source | None, dict[str, str]]:
     """`lang`：状态里那几句说给哪一屏听（`error`、`apply_error`）。不给默认值 —— 漏传就是
     英文界面上一句中文，类型检查不吭声。"""
     installed, installed_from = describe_installed(data_root, harness_dir)
     status = UpdateStatus(installed_version=installed, installed_from=installed_from,
-                          self_updatable=is_self_updatable(harness_dir),
+                          self_updatable=not developer_mode and is_self_updatable(harness_dir),
                           staged_version=staged_version(data_root),
                           checked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                           # 壳自报的家门跟着每一份状态走：没报就是 None，上层按「不知道」处理。
                           shell=read_shell_declaration(data_root),
                           # 离线也要说：这件事发生在本机，不取决于更新源够不够得着。
                           just_updated=just_updated(data_root))
+    # A pointer can have switched while developer mode still runs another tree.
+    # Announce success only when this process actually runs the updated version.
+    if status.just_updated and (developer_mode or status.just_updated["to"] != installed):
+        status.just_updated = None
     try:
         status.apply_error = said_by_the_record(
             apply_error_path(data_root).read_text(encoding="utf-8").strip(), lang) or None
     except OSError:
         status.apply_error = None
+    if developer_mode:
+        status.staged_version = None
+        status.error = say({"zh": "正在使用开发者源码。请在开发者模式中切回安装版，重启后使用已安装的更新。",
+                            "en": "Developer source is active. Switch back to the installed app in Developer mode "
+                                  "and restart to use installed updates."}, lang)
+        status.error_kind = "developer_mode"
+        return status, None, None, {}
     if not status.self_updatable:
         status.error = say({"zh": "这份 harness 是源码 checkout（有 .git），版本归 git 管，不自更新",
                             "en": "This harness is a source checkout (it has .git); git manages its version, "
@@ -676,7 +689,8 @@ def _reject_unsafe_members(tar: tarfile.TarFile, allowed: tuple[str, ...] = UNIT
 
 
 def fetch_verified(target: Path, url: str, expected: dict,
-                    http_stream: Callable[[str, Callable[[bytes], None]], None], what: str, what_en: str) -> None:
+                    http_stream: Callable[[str, Callable[[bytes], None]], None], what: str, what_en: str,
+                    on_bytes: Callable[[int], None] | None = None) -> None:
     """流式下到 `target`，边下边算摘要；大小、sha256 都得和签过名的 manifest 一致。"""
     digest = hashlib.sha256()
     received = 0
@@ -689,6 +703,8 @@ def fetch_verified(target: Path, url: str, expected: dict,
                                   en=f"the {what_en} download exceeded the size the manifest declared ({expected['size']})")
             digest.update(chunk)
             out.write(chunk)
+            if on_bytes is not None:
+                on_bytes(len(chunk))
         http_stream(url, _sink)
     if received != expected["size"]:
         raise UpdateError(f"{what}下载 {received} 字节，manifest 说 {expected['size']}",
@@ -701,7 +717,8 @@ def fetch_verified(target: Path, url: str, expected: dict,
 def download_and_stage(data_root: Path, manifest: dict, archive_url: str,
                        http_stream: Callable[[str, Callable[[bytes], None]], None],
                        extras_url: str | None = None, *,
-                       from_version: str | None = None, notes_url: str | None = None) -> Path:
+                       from_version: str | None = None, notes_url: str | None = None,
+                       on_progress: Callable[[dict], None] | None = None) -> Path:
     """下载 → 摘要 → 安全解压 → 校验标记 → 暂存。任何一步失败：清干净、不动现网。
 
     manifest 带 `extras` 且给了 `extras_url` 时，第二个归档一起下、一起验、解到
@@ -714,15 +731,35 @@ def download_and_stage(data_root: Path, manifest: dict, archive_url: str,
     archive = updates / manifest["archive"]
     extras = manifest.get("extras") if extras_url else None
     extras_archive = updates / extras["archive"] if extras else None
-    try:
-        fetch_verified(archive, archive_url, manifest, http_stream, "载荷", "payload")
+    total = manifest["size"] + (extras["size"] if extras else 0)
+    downloaded = 0
+    started = time.monotonic()
 
+    def report(stage: str) -> None:
+        if on_progress is not None:
+            elapsed = time.monotonic() - started
+            on_progress({"stage": stage, "downloaded_bytes": downloaded, "total_bytes": total,
+                         "bytes_per_second": downloaded / elapsed if elapsed > 0 else 0})
+
+    def received(size: int) -> None:
+        nonlocal downloaded
+        downloaded += size
+        report("downloading")
+
+    try:
+        report("downloading")
+        fetch_verified(archive, archive_url, manifest, http_stream, "载荷", "payload", received)
+        if extras is not None:
+            fetch_verified(extras_archive, extras_url, extras, http_stream, "附加归档", "extras archive", received)
+
+        report("extracting")
         staging = payload_root(data_root) / "staging" / version
         shutil.rmtree(staging, ignore_errors=True)
         staging.mkdir(parents=True)
         with tarfile.open(archive, "r:gz") as tar:
             _reject_unsafe_members(tar)
             tar.extractall(staging, filter="data")
+        report("verifying")
         if not _looks_like_a_payload(staging):
             raise UpdateError("解出来的载荷缺 core/agent_loop.py 或 PAYLOAD_VERSION",
                               en="the unpacked payload lacks core/agent_loop.py or PAYLOAD_VERSION")
@@ -732,12 +769,12 @@ def download_and_stage(data_root: Path, manifest: dict, archive_url: str,
                               en=f"the payload is marked {marked!r} but the manifest says {version!r}")
 
         if extras is not None:
-            fetch_verified(extras_archive, extras_url, extras, http_stream, "附加归档", "extras archive")
             extras_dir = staging / "extras"
             extras_dir.mkdir()
             with tarfile.open(extras_archive, "r:gz") as tar:
                 _reject_unsafe_members(tar, EXTRA_UNITS)
                 tar.extractall(extras_dir, filter="data")
+            report("verifying")
             for platform, digest in (extras.get("shell") or {}).items():
                 binary = extras_dir / "shell" / platform / SHELL_BINARY[platform]
                 if not binary.is_file():
@@ -752,6 +789,7 @@ def download_and_stage(data_root: Path, manifest: dict, archive_url: str,
                 raise UpdateError("附加归档说带了后端 app/，解出来却没有 app/launcher.py —— 拒收",
                                   en="the extras archive claims a backend app/, but app/launcher.py is not in it — rejected")
 
+        report("staging")
         staged = payload_root(data_root) / "staged" / version
         shutil.rmtree(staged, ignore_errors=True)
         staged.parent.mkdir(parents=True, exist_ok=True)

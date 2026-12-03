@@ -443,6 +443,16 @@ def test_an_unknown_declared_code_with_no_content_signal_still_falls_back() -> N
     assert failure.code == "some_new_thing"
 
 
+def test_research_conflicts_preserve_the_project_and_name_the_review_action():
+    from app.services.project_repository import ResearchWorkspaceConflictError
+    from app.services.run_failures import describe
+    failure = describe(ResearchWorkspaceConflictError("Divergent versions"), reference="run_x")
+    assert failure.code == "research_workspace_conflict"
+    assert failure.retryable is False
+    assert "证据链均已保留" in failure.body
+    assert "完整保留的版本" in failure.recovery
+
+
 def test_provider_failure_names_the_model_service() -> None:
     """模型服务挂了就说模型服务 —— 别让"平台内部错误"替供应商背锅。
 

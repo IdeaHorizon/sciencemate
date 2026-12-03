@@ -89,12 +89,12 @@ async def test_full_phase_pipeline(e2e_state):
         "confidence": 0.7,
     }
     final_b, created_b = state.write_kb("claims", rec_b)
-    assert created_b is False
-    assert final_b["id"] == final_a["id"]
-    assert len(final_b["sources"]) == 2
-    assert final_b["independent_source_count"] == 2
-    # 1 次跨同 project 复现 → replication_count = 1
-    assert final_b.get("replication_count") == 1
+    assert created_b is True
+    assert final_b["id"] != final_a["id"]
+    assert final_b["sources"] == ["doi:10.2/paperB"]
+    assert final_a["sources"] == ["doi:10.1/paperA"]
+    assert final_b.get("replication_count", 0) == 0
+    assert final_b["derived"]["dedup_info"]["action"] == "warn_similar"
 
     # ── Step 3: dead_end → pending dreaming ────────────────────────────────
     rec_dead = {

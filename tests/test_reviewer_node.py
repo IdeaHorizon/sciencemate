@@ -1,11 +1,7 @@
-"""v0.4 _reviewer + post-producing flow tests.
+"""Explicit review, delivery without paperwork, and owned legacy decisions.
 
-涉及：
-  - _reviewer harness 能 load + 含必要工具
-  - present_decision_package 工具能渲染 + 生成 pause event
-  - post_node_review_flow_reminder hook 按 3 阶段渐进
-  - skip_post_node_review opt-out 字段被 loader 读对
-  - auto_approve toggle 工作
+Ordinary research does not automatically acquire a review/approval chain.
+Existing legacy decisions retain their original identity and human choice.
 """
 from __future__ import annotations
 
@@ -49,13 +45,26 @@ def _review_provenance(state: State) -> dict:
 
 # test_reviewer_harness_loads 已随 QC 层删除（2026-08-22）：改为下方新断言
 
-def test_reviewer_checks_delivery_format_against_the_current_use():
+def test_reviewer_checks_delivery_format_against_the_current_use(tmp_path):
     h = load_harness("_reviewer")
-    assert "当前简报" in h.system_prompt
-    assert "研究论文必须有图" in h.system_prompt  # explicitly rejected as a generic rule
+    # Exercise the actual delivery below; the review prompt can be rewritten
+    # without retaining two particular Chinese phrases from its predecessor.
     assert "缺图 → critical" not in " ".join(h.rules)
-    spec = Path("nodes/writing/review_spec.md").read_text(encoding="utf-8")
-    assert "简报" in spec and "venue" in spec and "hard_lines_passed" in spec
+    from nodes.writing.tests.test_project_native_review import _bound_author
+    from nodes.writing.tests.test_author_delivery import _rendered
+    from nodes.writing.tools.w_common import paper_dir, write_json
+    from nodes.writing.tools.w_deliver import _submit_manuscript
+    author = _bound_author(tmp_path)
+    render = _rendered(author)
+    render.pop("hard_lines")
+    write_json(author, paper_dir(author) / "render_report.json", render)
+    for name in ("brief.yaml", "author_notes.md"):
+        (paper_dir(author) / name).unlink(missing_ok=True)
+    delivered = asyncio.run(_submit_manuscript(author))
+    assert delivered["status"] == "success", delivered
+    assert Path(delivered["pdf_path"]).is_file()
+    assert Path(delivered["source_bundle_path"]).is_file()
+    assert delivered["known_gaps"]  # no review is not scientific approval or a finish veto.
 
 
 def test_reviewer_in_kb_heuristic_injection():
@@ -241,6 +250,10 @@ async def test_present_decision_package_redirect_upstream_metadata():
             {"produced_by_node_type": "_reviewer"},
             provenance=_review_provenance(state),
         )
+        state.hook_state["pending_post_node_flow"] = [{
+            "producing_node": "hypothesis", "producing_run_id": "r_test",
+            "review_state": "done", "review_critique_artifact_id": art["id"],
+            "curator_state": "done", "decision_state": "pending"}]
         res = await execute_tool(
             "present_decision_package", state,
             source_node_type="hypothesis",
@@ -251,21 +264,14 @@ async def test_present_decision_package_redirect_upstream_metadata():
         assert res["status"] == "pause"
         pe = res["pause_event"]
         md = pe["metadata"]
-        # recommended 是**呈递的**事实，在 pause_event 顶层（Offer 投影摊开），
-        # 不再在 metadata 里另存一份。
-        #
-        # 2026-09-17：这条原来断言"推荐 REDIRECT 到 literature"。literature 后来
-        # 改成了服务节点（`post_run_flow: none`）—— 退回它，那条审查义务永远关不掉，
-        # 而空转熔断在这一档看不见（yuankk 实测空转 40 轮）。所以框架**撤下这个推荐**，
-        # 但绝不静默：reviewer 的诊断与它点名的目标一个字不丢，REDIRECT 也仍在菜单里
-        # （人可以自己指一个合法上游）。
-        assert pe["recommended_choice_id"] == "revise"
-        assert md["recommended_action"] == "revise"
-        assert not md["recommended_target_node"]
-        assert "补 X 主题" in md["recommended_feedback"], "reviewer 的反馈不许丢"
-        assert "literature" in md["recommended_feedback"], "它点名的目标也不许丢"
-        assert "框架撤下 REDIRECT 推荐" in pe["context"], "撤下必须写在脸上，不许静默"
-        assert any("REDIRECT" in opt for opt in pe["options"]), "菜单里仍要有 REDIRECT"
+        # An actual owned legacy choice preserves the reviewer's upstream
+        # diagnosis. A service target is usable; no deleted flow qualification
+        # silently converts the scientific recommendation into "revise".
+        assert pe["recommended_choice_id"] == "redirect_upstream"
+        assert md["recommended_action"] == "redirect_upstream"
+        assert md["recommended_target_node"] == "literature"
+        assert "补 X 主题" in md["recommended_feedback"]
+        assert any("REDIRECT" in opt for opt in pe["options"])
 
 
 # 2026-08-19：`test_run_node_hard_gates_producing_when_pending_decision` 随
@@ -339,15 +345,8 @@ async def test_run_node_unblocked_after_decision_clears_entry():
 
 
 @pytest.mark.asyncio
-async def test_redirect_upstream_missing_target_degrades_to_revise():
-    """reviewer 写 redirect_upstream 但漏 target_node → **不得降级为 revise**。
-
-    v3.6 行为变更（本测试原先固化的是 bug）：旧实现把它静默改判 revise，等于
-    因为一个 schema 疏漏抹掉"根因在上游"的诊断，然后继续重跑一个修不好的节点。
-    E2E#1 实测代价：reviewer 建议 redirect 5 次 → 实际执行 0 次，74 次全是 revise。
-    新行为：依赖图能唯一确定上游就自动补全并保留 REDIRECT（hypothesis 的上游
-    只有 literature）；有歧义则转 retry_reviewer 要求指名，仍然不退化成 revise。
-    """
+async def test_owned_redirect_infers_the_actual_unique_upstream_service():
+    """A missing target uses the real unique dependency, preserving the diagnosis."""
     import json as _json
     import tempfile
     from pathlib import Path
@@ -372,6 +371,10 @@ async def test_redirect_upstream_missing_target_degrades_to_revise():
             {"produced_by_node_type": "_reviewer"},
             provenance=_review_provenance(state),
         )
+        state.hook_state["pending_post_node_flow"] = [{
+            "producing_node": "hypothesis", "producing_run_id": "r_bad",
+            "review_state": "done", "review_critique_artifact_id": art["id"],
+            "curator_state": "done", "decision_state": "pending"}]
         res = await execute_tool(
             "present_decision_package", state,
             source_node_type="hypothesis",
@@ -380,168 +383,46 @@ async def test_redirect_upstream_missing_target_degrades_to_revise():
             human_decision_reason="需要负责人确认本次研究取舍。",
         )
         md = res["pause_event"]["metadata"]
-        # hypothesis 唯一的依赖图上游 literature 后来改成了服务节点，退回它这条
-        # 义务永远关不掉 → 候选集为空，补不出来。此时**仍然保留 REDIRECT 意图**，
-        # 让人看见"根因在上游"这个诊断，由人决定改 revise 还是 abort。
-        assert md["recommended_action"] == "redirect_upstream", (
-            "绝不能降级为 revise —— 那会抹掉'根因在上游'的诊断并继续重跑修不好的节点"
-        )
-        assert not md.get("recommended_target_node"), (
-            "补出了一个目标？那它必须是能关掉 flow 的节点"
-        )
+        # The current Analysis dependency graph has one upstream service.
+        # Preserve the upstream diagnosis and the actual inferred destination.
+        assert md["recommended_action"] == "redirect_upstream"
+        assert md["recommended_target_node"] == "literature"
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# post_node_review_flow_reminder hook
-# ─────────────────────────────────────────────────────────────────────────────
-
-def test_hook_no_pending_no_inject():
-    from core.loop_hooks_builtin import _post_node_review_flow_reminder_on_turn_start
-    from core.loop_hooks import HookContext
-    with tempfile.TemporaryDirectory() as td:
-        state = make_state(Path(td))
-        ctx = HookContext(
-            harness=NodeHarness(node_type="_orchestrator"),
-            state=state, messages=[], turn=1,
-        )
-        result = _post_node_review_flow_reminder_on_turn_start(ctx)
-        assert result is None
-        print("  ✓ pending 空 → 不注入")
-
-
-def test_hook_leaves_review_automatic_and_explanation_to_the_orchestrator():
-    """不重复派审查；审完提醒调度器自然解释，原有恢复/授权路径继续可用。"""
-    from core.loop_hooks_builtin import _post_node_review_flow_reminder_on_turn_start
-    from core.loop_hooks import HookContext
-    with tempfile.TemporaryDirectory() as td:
-        state = make_state(Path(td))
-        entry = {
-            "producing_node": "hypothesis",
-            "producing_run_id": "r_hyp",
-            "artifact_ids": ["pre_registration__t1"],
-            "at": "r_hyp",
-            "review_state": "pending",
-            "review_critique_artifact_id": None,
-            "review_failed_reason": None,
-            "decision_state": "pending",
-        }
-        state.hook_state["pending_post_node_flow"] = [entry]
-        ctx = HookContext(
-            harness=NodeHarness(node_type="_orchestrator"),
-            state=state, messages=[], turn=1,
-        )
-
-        # 审查由运行时完成；只有拿到结果后才提醒调度器解释和呈递。
-        for state_name in ("pending", "done"):
-            entry["review_state"] = state_name
-            if state_name == "done":
-                entry["review_critique_artifact_id"] = "review_critique__xx"
-            out = _post_node_review_flow_reminder_on_turn_start(ctx)
-            text = out[0].content if out else ""
-            assert "call _reviewer" not in text, "运行时自己派 reviewer，别再教调度器抄"
-            if state_name == "done":
-                assert "先在对话中向用户说明" in text
-                assert "present_decision_package" in text
-            else:
-                assert out is None
-
-        # 人选了 REVISE → 起指定节点，这一步运行时替不了（是人的决定的执行面）
-        entry["decision_state"] = "action_authorized"
-        entry["authorized_action"] = "revise"
-        entry["authorized_target_node"] = "hypothesis"
-        r = _post_node_review_flow_reminder_on_turn_start(ctx)
-        assert r and "execute the authorized review action" in r[0].content
-        assert "'hypothesis'" in r[0].content
-
-        # 进程重启丢了 pause → 需要重新呈递，这条也只有账本知道
-        entry["decision_state"] = "awaiting_human"
-        r = _post_node_review_flow_reminder_on_turn_start(ctx)
-        assert r and "重新呈递决策包" in r[0].content
-
-        # 全 done → 不注入
-        entry["decision_state"] = "done"
-        assert _post_node_review_flow_reminder_on_turn_start(ctx) is None
-
-
-def test_hook_re_presents_stale_awaiting_decision_after_restart():
-    """Persisted flow remains actionable after the in-memory pause is lost."""
-    from core.loop_hooks_builtin import _post_node_review_flow_reminder_on_turn_start
-    from core.loop_hooks import HookContext
-    with tempfile.TemporaryDirectory() as td:
-        state = make_state(Path(td))
+@pytest.mark.parametrize("review_state,decision_state", [
+    (None, None), ("pending", "pending"), ("done", "pending"),
+    ("done", "awaiting_human"), ("skipped", "pending"), ("failed", "pending"),
+])
+def test_current_turn_hooks_do_not_recreate_an_automatic_review_or_decision_chain(tmp_path, review_state, decision_state):
+    import copy
+    from core.loop_hooks import HookContext, list_hooks, run_on_turn_start
+    state = make_state(tmp_path)
+    harness = load_harness("_orchestrator")
+    if review_state is not None:
         state.hook_state["pending_post_node_flow"] = [{
-            "producing_node": "writing",
-            "producing_run_id": "r-writing",
-            "artifact_ids": ["manuscript__draft"],
-            "review_state": "done",
-            "review_critique_artifact_id": "review_critique__writing",
-            "curator_state": "done",
-            "decision_state": "awaiting_human",
+            "producing_node": "writing", "producing_run_id": "old-writing-run",
+            "artifact_ids": ["manuscript__draft"], "review_state": review_state,
+            "review_critique_artifact_id": "review_critique__old" if review_state == "done" else None,
+            "review_failed_reason": "Original reviewer timed out" if review_state == "failed" else None,
+            "decision_state": decision_state,
         }]
-        ctx = HookContext(
-            harness=NodeHarness(node_type="_orchestrator"),
-            state=state, messages=[], turn=1,
-        )
-
-        result = _post_node_review_flow_reminder_on_turn_start(ctx)
-
-        assert result is not None
-        assert "重新呈递决策包" in result[0].content
-        assert "r-writing" in result[0].content
-        assert "present_decision_package" in result[0].content
+    original = copy.deepcopy(state.hook_state.get("pending_post_node_flow"))
+    ctx = HookContext(harness=harness, state=state, messages=[], turn=1)
+    messages = asyncio.run(run_on_turn_start(list_hooks(harness.loop_hooks), ctx))
+    text = "\n".join(message.content or "" for message in messages)
+    assert "present_decision_package" not in text and "call _reviewer" not in text
+    assert state.hook_state.get("pending_post_node_flow") == original
 
 
-def test_hook_review_skipped_path():
-    """跳过审查时，提醒调度器如实解释后自行呈递选择。"""
-    from core.loop_hooks_builtin import _post_node_review_flow_reminder_on_turn_start
-    from core.loop_hooks import HookContext
-    with tempfile.TemporaryDirectory() as td:
-        state = make_state(Path(td))
-        state.hook_state["pending_post_node_flow"] = [{
-            "producing_node": "hypothesis",
-            "producing_run_id": "r_hyp",
-            "artifact_ids": ["pre_registration__t1"],
-            "at": "r_hyp",
-            "review_state": 'skipped',
-            "review_failed_reason": None,
-            "decision_state": "pending",
-        }]
-        ctx = HookContext(
-            harness=NodeHarness(node_type="_orchestrator"),
-            state=state, messages=[], turn=1,
-        )
-        result = _post_node_review_flow_reminder_on_turn_start(ctx)
-        assert result and "独立审查已跳过" in result[0].content
-        assert "present_decision_package" in result[0].content
+def test_an_unowned_legacy_decision_cannot_manufacture_a_new_approval_flow(tmp_path):
+    from core.tool_registry import execute
+    state = make_state(tmp_path)
+    result = asyncio.run(execute("present_decision_package", state,
+        source_node_type="writing", producing_run_id="unowned-run",
+        human_decision_reason="An explanation does not establish actual decision ownership."))
+    assert result["status"] == "error" and result["error_code"] == "legacy_decision_not_found"
+    assert not state.hook_state.get("pending_post_node_flow")
 
-
-def test_hook_review_failed_path():
-    """审查失败的原由交给调度器，不能误报为科研产物的问题。"""
-    from core.loop_hooks_builtin import _post_node_review_flow_reminder_on_turn_start
-    from core.loop_hooks import HookContext
-    with tempfile.TemporaryDirectory() as td:
-        state = make_state(Path(td))
-        state.hook_state["pending_post_node_flow"] = [{
-            "producing_node": "hypothesis",
-            "producing_run_id": "r_hyp",
-            "artifact_ids": ["pre_registration__t1"],
-            "at": "r_hyp",
-            "review_state": 'failed',
-            "review_failed_reason": 'reviewer 子 run 没产出可解析 critique',
-            "decision_state": "pending",
-        }]
-        ctx = HookContext(
-            harness=NodeHarness(node_type="_orchestrator"),
-            state=state, messages=[], turn=1,
-        )
-        result = _post_node_review_flow_reminder_on_turn_start(ctx)
-        assert result and "reviewer 子 run 没产出可解析 critique" in result[0].content
-        assert "present_decision_package" in result[0].content
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# skip_post_node_review 字段
-# ─────────────────────────────────────────────────────────────────────────────
 
 def test_skip_post_node_review_default_false():
     for n in ("hypothesis", "experiment", "writing", "_curator", "_reviewer"):
@@ -566,31 +447,6 @@ def test_auto_approve_toggle():
     print("  ✓ auto_approve toggle 工作 (set_auto_approve + 全局变量)")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 主入口
-# ─────────────────────────────────────────────────────────────────────────────
-
-if __name__ == "__main__":
-    print("== v0.4 _reviewer + post-producing flow tests ==\n")
-    tests = [
-        test_reviewer_harness_loads,
-        test_reviewer_in_kb_heuristic_injection,
-        test_present_decision_package_tool_registered,
-        test_decision_package_render_with_review,
-        test_decision_package_render_review_failed,
-        test_decision_package_render_review_skipped,
-        test_decision_package_recommended_index_from_action,
-        test_hook_no_pending_no_inject,
-        test_hook_progression_through_3_steps,
-        test_hook_review_skipped_path,
-        test_hook_review_failed_path,
-        test_skip_post_node_review_default_false,
-        test_auto_approve_toggle,
-    ]
-    for t in tests:
-        print(f"- {t.__name__}")
-        t()
-    print(f"\nALL {len(tests)} TESTS PASS ✓")
 
 
 def _offer_for_test(action="proceed", *, review_failed=False, target=None):

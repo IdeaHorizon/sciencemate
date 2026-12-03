@@ -100,7 +100,7 @@ export function DeveloperSourcePanel({ phase, restart }: {
           <span>
             <strong>{t({ zh: "当前状态", en: "Status" })}</strong>
             <small>{restarting
-              ? <UpdateProgress phase={phase} version={null} elapsedSeconds={0} />
+              ? <UpdateProgress phase={phase} version={null} />
               : sayWhereItRuns(told, t)}</small>
           </span>
           {told?.restart_needed && !restarting ? (

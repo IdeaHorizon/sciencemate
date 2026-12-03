@@ -216,7 +216,7 @@ def test_early_finish_does_not_invalidate_an_unsettled_owned_modifier(tmp_path, 
     target.write_bytes(b"49\n")
     os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
     early = _success(state)
-    assert early["status"] in {"live_external_effect", "success_unsupported"}, early
+    assert early["status"] == "success_unsupported" or (early["status"], early["outcome"]) == ("success", "partial"), early
     assert _invalidations(state) == []
     assert action_boundary.settle(state, modifier, outcome="settled", exit_code=0)["status"] == "recorded"
     assert _success(state)["status"] == "success"

@@ -15,8 +15,7 @@ KEY = "Zq7vR2mXp9LwT4cN"
 
 def _session(secrets: list[str]) -> _ProjectHarnessSession:
     return _ProjectHarnessSession(
-        project_id="p", session_id="s", owner_user_id="u", backend_id="", backend_fingerprint="",
-        platform_context_hash=None, process=None, stderr_task=None, provider_secrets=secrets,
+        project_id="p", session_id="s", owner_user_id="u", platform_context_hash=None, process=None, stderr_task=None, provider_secrets=secrets,
     )
 
 

@@ -104,3 +104,42 @@ def test_chat_and_dogfood_share_the_store():
         assert "core.conversation_store" in src, f"{fname} 未使用共享 conversation_store"
         # 不允许再出现本地私有的 conversation.json 写入逻辑
         assert src.count('json.dumps(payload') == 0, f"{fname} 仍有自带的持久化副本"
+
+
+def test_explicit_cancel_retires_only_its_local_execution(tmp_path):
+    from core.child_dispatch import checkpoint
+    from core.conversation_store import (checkpoint_path, msg_to_jsonable, retire_cancelled_dispatches,
+                                         unresolved_tool_calls, write_snapshot)
+
+    for legacy in (True, False):
+        state = _make_state(tmp_path / str(legacy))
+        state.platform_run_id = "replacement"
+        calls = [{"id": key, "function": {"name": "run_node", "arguments": "{}"}}
+                 for key in ("completed", "inflight")]
+        messages = [LLMMessage(role="assistant", tool_calls=calls)]
+        state.append_transcript("platform_request_start", request_id="turn-old")
+        data = {"messages": [msg_to_jsonable(m) for m in messages], "tool_dispatch": "inflight",
+                "written_at": "2029-01-01T01:00:00Z",
+                "child_dispatches": {"a": {"call_id": "inflight", "child_run_id": "real",
+                                           "node_type": "experiment"},
+                                     "b": {"call_id": "different", "background": True,
+                                           "node_type": "analysis", "platform_run_id": "another"}}}
+        if not legacy:
+            data["platform_run_id"] = "old"
+            data["child_dispatches"]["a"]["platform_run_id"] = "old"
+        state.append_transcript("tool_result", tool_call_id="completed", name="run_node",
+                                content='{"status":"success","value":42}')
+        write_snapshot(checkpoint_path(state), data)
+        retire_cancelled_dispatches(state, messages, {"unrelated"})
+        assert checkpoint(state)["tool_dispatch"] == "inflight"
+        retire_cancelled_dispatches(state, messages, {"old"})
+        facts = {m.tool_call_id: json.loads(m.content) for m in messages if m.role == "tool"}
+        assert facts["completed"]["value"] == 42
+        assert facts["inflight"]["status"] == "cancelled"
+        assert facts["inflight"]["physical_outcome"] == "unconfirmed"
+        assert not unresolved_tool_calls(messages)
+        assert set(checkpoint(state)["child_dispatches"]) == {"b"}
+        assert checkpoint(state)["tool_dispatch"] is None
+        before = checkpoint_path(state).read_bytes()
+        retire_cancelled_dispatches(state, messages, {"old"})
+        assert checkpoint_path(state).read_bytes() == before

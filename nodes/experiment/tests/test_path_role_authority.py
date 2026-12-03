@@ -245,11 +245,13 @@ def test_destructive_commands_are_seen_inside_baseline(tmp_path, workspace, cmd)
         cwd=str(src),
         allow_authorization=False,
     )
-    assert blocked is not None and blocked["status"] == "error"
-    assert blocked["blocker"]["scope"] in {
-        "protected_source_tree",
-        "unresolved_target",
-    }
+    if cmd.startswith("find "):
+        # Unresolved operands are observations, not a permission. Real baseline
+        # protection is verified through find's actual process in local_bash_methods.
+        assert blocked is None
+    else:
+        assert blocked is not None and blocked["status"] == "error"
+        assert blocked["blocker"]["scope"] == "protected_source_tree"
 
 @pytest.mark.parametrize("cmd,expect_unresolved", [
     ("rm -rf $UNSET_BUILD_DIR", True),
@@ -336,7 +338,7 @@ def test_shell_path_effects_ignore_redirection_character_inside_quotes(workspace
     assert sb._analyze_shell_path_effects(command, base) == []
 
 
-def test_unresolved_target_is_rejected_before_running(tmp_path, workspace):
+def test_unresolved_local_target_does_not_create_a_second_admission(tmp_path, workspace):
     build = workspace / "gromacs-2024.6-build"
     state = _FakeState(tmp_path, roles={"build_root": str(build)})
     blocked = sb._bash_path_effects_guard(
@@ -345,8 +347,7 @@ def test_unresolved_target_is_rejected_before_running(tmp_path, workspace):
         cwd=str(build),
         allow_authorization=False,
     )
-    assert blocked is not None and blocked["status"] == "error"
-    assert blocked["blocker"]["scope"] == "unresolved_target"
+    assert blocked is None
 
 
 @pytest.mark.parametrize("protected", [False, True])
@@ -531,19 +532,6 @@ def test_explicit_build_root_keeps_run_local_default(tmp_path, workspace):
 
 # ── 6. 端到端：原始 GROMACS 序列的批准次数 ──────────────────────────────────
 
-
-
-def test_removing_the_approved_directory_itself_still_asks(tmp_path, workspace):
-    """登记授予的是"可写 + 可清空内容"，删除目录本身仍需再次确认。"""
-    build = workspace / "gromacs-2024.6-build"
-    state = _FakeState(tmp_path)
-    sb._register_approved_write_root(state, str(build), op="rm")
-
-    assert sb._contained_cleanup(state, f"cd {build} && rm -rf *", None)
-    gate = sb._unified_highrisk_gate(
-        state, f"rm -rf {build}", mode="shell", tool="safe_run_bash",
-        kind="bash")
-    assert gate is not None and gate["status"] == "pause"
 
 
 # ── 7. 授权的存活范围 ───────────────────────────────────────────────────────

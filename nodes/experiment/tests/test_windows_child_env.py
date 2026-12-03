@@ -1,16 +1,9 @@
-"""模型 python 子进程在 Windows 上要能起来：`env -i` 保留系统变量、审计钩子不炸。
+"""Clean model child environments retain required Windows system variables.
 
-两条都是"Mac 全绿、Windows 全红且指向别处"的坑：`env -i` 剥掉 SYSTEMROOT → python.exe
-加载不了网络/加密 DLL；审计钩子引用不存在的 `socket.AF_UNIX` → 每次 socket 以 AttributeError
-炸而不是给出该给的 PermissionError。
+Process and socket methods are governed by the real executor; no Python audit
+hook substitutes for the physical capability boundary.
 """
 from __future__ import annotations
-
-import socket
-import subprocess
-import sys
-
-import pytest
 
 from nodes.experiment.tools import safe_bash as sb
 from shared.lib import platform_env
@@ -68,45 +61,3 @@ def test_caller_value_wins_over_the_system_default(monkeypatch):
     command = sb._command_with_safe_child_env("python foo.py", {"TEMP": "/run/local/tmp", "PYTHONPATH": "/x"})
     assert "TEMP=/run/local/tmp" in command
     assert r"TEMP=C:\Windows\Temp" not in command
-
-
-def test_audit_hook_blocks_all_sockets_when_af_unix_is_absent():
-    """模拟 Windows（socket 没有 AF_UNIX）：审计钩子必须给 PermissionError，不能以
-    AttributeError 炸。这条同时钉住那处 getattr —— 改回 `_hf_socket.AF_UNIX` 就红。"""
-    payload = (
-        "import socket\n"
-        "try:\n"
-        "    socket.socket(socket.AF_INET)\n"
-        "    print('NOT_BLOCKED')\n"
-        "except PermissionError:\n"
-        "    print('BLOCKED')\n"
-    )
-    # 先把 AF_UNIX 删掉（socket 已缓存进 sys.modules），preamble 里的 getattr 就回落 None。
-    # 模拟：删掉 AF_UNIX（Windows 上本就没有，容忍）。socket 已缓存进 sys.modules，
-    # preamble 里的 getattr 就回落 None。
-    strip = "import socket\ntry:\n del socket.AF_UNIX\nexcept AttributeError:\n pass\n"
-    code = strip + sb._with_no_child_process_audit(payload)
-    result = subprocess.run(
-        [sys.executable, "-c", code], stdin=subprocess.DEVNULL,
-        capture_output=True, text=True, timeout=10, check=False,
-    )
-    assert "BLOCKED" in result.stdout, result.stderr
-    assert "AttributeError" not in result.stderr, "审计钩子不该因缺 AF_UNIX 而崩"
-
-
-@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="平台没有 AF_UNIX（Windows）")
-def test_audit_hook_still_allows_af_unix_where_it_exists():
-    """POSIX 上 AF_UNIX 在 → 行为不变（放行 AF_UNIX）。用一对真 socketpair 验，避开
-    AF_UNIX 路径长度上限。"""
-    payload = (
-        "import socket\n"
-        "a, b = socket.socketpair(socket.AF_UNIX)\n"   # AF_UNIX 通过审计
-        "a.close(); b.close()\n"
-        "print('OK')\n"
-    )
-    code = sb._with_no_child_process_audit(payload)
-    result = subprocess.run(
-        [sys.executable, "-c", code], stdin=subprocess.DEVNULL,
-        capture_output=True, text=True, timeout=10, check=False,
-    )
-    assert result.returncode == 0 and "OK" in result.stdout, result.stderr

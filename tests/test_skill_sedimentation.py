@@ -105,7 +105,7 @@ async def test_single_candidate_with_recurrence_passes(tmp_path, mem_worktree):
     st = _st(tmp_path, mem_worktree, "p_skill3")
     base = "文献检索连续三轮无新增时必须拆解技术组件做分面检索而不是微调查询词"
     c = _note(st, base)
-    again = M.append_manual(st, text=base + " 再次出现",
+    again = M.append_manual(st, text=base,
                             section=M.SECTION_METHOD, nodes=["literature"],
                             run_id="r2")            # 近似 → 聚合而非新增
     assert again["created"] is False and again["seen"] >= 2

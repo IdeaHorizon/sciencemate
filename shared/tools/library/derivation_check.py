@@ -702,21 +702,19 @@ async def _dimensional_check(
         return {"status": "error", "error": f"sympy.physics.units 不可用：{exc}"}
 
     unit_names = {k: getattr(u, k) for k in dir(u) if not k.startswith("_")}
+    def parse_unit(text):
+        parsed = _parse(sympy, str(text), unit_names)
+        if parsed.free_symbols or parsed.has(sympy.core.function.AppliedUndef):
+            raise ValueError(f"Unknown unit in {text}")
+        return parsed
+
     table: dict[str, Any] = {}
     unknown: list[str] = []
     for name, unit_text in (units or {}).items():
         try:
-            parsed = _parse(sympy, str(unit_text), dict(unit_names))
+            parsed = parse_unit(unit_text)
         except Exception:
             unknown.append(f"{name}={unit_text}")
-            continue
-        # ⚠️ `parse_expr` 对不认识的名字**自动造一个 Symbol**，于是拼错的单位名
-        # 解析"成功"，然后被当成一个无量纲自由变量算进去 —— 量纲检查静默给出
-        # 错误答案。实测 `furlongs_per_fortnight` 就这样一路通过。
-        # 判据：单位表达式解析完不许剩下自由符号（真单位都是 Quantity）。
-        leftover = sorted(s.name for s in getattr(parsed, "free_symbols", ()))
-        if leftover:
-            unknown.append(f"{name}={unit_text}（不认识：{'、'.join(leftover)}）")
             continue
         table[str(name)] = parsed
     if unknown:
@@ -726,8 +724,18 @@ async def _dimensional_check(
                           "joule / kelvin，组合写 `kilogram*meter**2/second**2`。")}
 
     try:
-        expr = _parse(sympy, expression, dict(table))
-        substituted = expr.subs(table)
+        variables = {name: sympy.Symbol(name) for name in table}
+        expr = _parse(sympy, expression, variables)
+        missing = expr.free_symbols - set(variables.values())
+        if missing:
+            return {"status": "error", "error": "Declare the units of " + ", ".join(sorted(map(str, missing)))
+                    + ". Use 1 for a dimensionless variable."}
+        if expr.is_zero:
+            return {"status": "inconclusive", "reason": "A bare zero does not determine a physical dimension."}
+        # Giving two measurements the same unit does not give them the same value.
+        # Keep independent coefficients so a difference of two lengths retains its dimension.
+        substituted = expr.xreplace({symbol: sympy.Dummy(name, positive=True) * table[name]
+                                     for name, symbol in variables.items()})
     except Exception as exc:
         return {"status": "error", "error": f"表达式解析失败：{exc}"}
 
@@ -755,7 +763,7 @@ async def _dimensional_check(
         return {"status": "error",
                 "error": (f"量纲推导失败（工具侧，不是你的式子的问题）："
                           f"{type(exc).__name__}: {exc}")}
-    def _basis(dim: Any) -> dict[str, int] | None:
+    def _basis(dim: Any) -> dict[str, Any] | None:
         """把量纲规约成基本量纲的幂次 —— 判"两个量纲相不相等"的唯一可靠判据。
 
         表达式长相不能当判据：`joule` 是 `Dimension(energy, E)`，而
@@ -766,7 +774,7 @@ async def _dimensional_check(
         """
         try:
             deps = SI.get_dimension_system().get_dimensional_dependencies(dim)
-            return {str(getattr(k, "name", k)): int(v) for k, v in deps.items()}
+            return {str(getattr(k, "name", k)): v for k, v in deps.items()}
         except Exception:
             return None
 
@@ -784,16 +792,14 @@ async def _dimensional_check(
     }
     if expected:
         try:
-            _wf, want_dim = SI._collect_factor_and_dimension(
-                _parse(sympy, str(expected), {
-                    k: getattr(u, k) for k in dir(u) if not k.startswith("_")}))
+            _wf, want_dim = SI._collect_factor_and_dimension(parse_unit(expected))
             want = sympy.simplify(
                 want_dim.name if hasattr(want_dim, "name") else want_dim)
             want_basis = _basis(want_dim)
             matches = (None if (dimension_basis is None or want_basis is None)
                        else dimension_basis == want_basis)
         except Exception:
-            want, matches = expected, None
+            return {"status": "error", "error": f"Could not determine the expected dimension from {expected!r}."}
         result["expected"] = str(expected)
         result["matches_expected"] = matches
         result["checks"]["dimensional"]["expected"] = str(expected)

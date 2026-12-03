@@ -1362,7 +1362,7 @@ def test_local_operation_class_job_reuses_legacy_v0_receipt_after_cleanup(
         manager._EXTERNAL_JOB_OPERATION_CLOSURE_TYPE)) == 1
 
 
-def test_operation_class_job_receipt_audit_lists_current_run_only(
+def test_operation_class_job_receipt_audit_reads_project_history_but_reuses_own_receipt(
     tmp_path, monkeypatch,
 ):
     submission = _local_submission()
@@ -1385,7 +1385,7 @@ def test_operation_class_job_receipt_audit_lists_current_run_only(
 
     assert receipt["status"] == "success"
     assert receipt["artifact_id"] == artifact["id"]
-    assert own_only_values == [True]
+    assert own_only_values == [False]
 
 
 def test_operation_receipt_identity_schema_ignores_future_cancellation_field(

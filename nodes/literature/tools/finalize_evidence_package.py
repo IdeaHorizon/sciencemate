@@ -14,9 +14,9 @@ from core.tool_registry import ToolDefinition, register_tool
 from .reference_metadata import compare_reference_metadata
 
 
-def _json_list(raw: str, field: str) -> tuple[list[Any] | None, str | None]:
+def _json_list(raw: str | list, field: str) -> tuple[list[Any] | None, str | None]:
     try:
-        value = json.loads(raw or "[]")
+        value = raw if isinstance(raw, list) else json.loads(raw or "[]")
     except Exception as exc:
         return None, f"{field} 必须是 JSON 数组: {exc}"
     if not isinstance(value, list):
@@ -235,18 +235,18 @@ register_tool(
     ToolDefinition(
         name="finalize_evidence_package",
         description=(
-            "定向文献检索的强制收尾：把查询、纳入/排除论文、证据总结和未知项"
+            "可选的文献证据包保存工具：把查询、纳入/排除论文、证据总结和未知项"
             "保存为 literature_evidence_package。没有找到论文时必须在 unknowns 中说明原因。"
         ),
         parameters_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "artifact 名称"},
-                "queries_json": {"type": "string", "description": "查询条件 JSON 数组"},
-                "included_papers_json": {"type": "string", "description": "纳入论文 JSON 数组"},
-                "excluded_papers_json": {"type": "string", "default": "[]", "description": "排除论文及原因 JSON 数组"},
+                "queries_json": {"type": ["array", "string"], "items": {}, "description": "查询条件 JSON 数组"},
+                "included_papers_json": {"type": ["array", "string"], "items": {}, "description": "纳入论文 JSON 数组"},
+                "excluded_papers_json": {"type": ["array", "string"], "items": {}, "default": "[]", "description": "排除论文及原因 JSON 数组"},
                 "evidence_summary": {"type": "string", "description": "基于检索结果的简短证据结论；证据不足也要明确写出"},
-                "unknowns_json": {"type": "string", "default": "[]", "description": "未知项/未解决问题 JSON 数组"},
+                "unknowns_json": {"type": ["array", "string"], "items": {}, "default": "[]", "description": "未知项/未解决问题 JSON 数组"},
             },
             "required": ["name", "queries_json", "included_papers_json", "evidence_summary"],
         },

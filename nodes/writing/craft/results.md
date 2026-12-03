@@ -1,29 +1,9 @@
-# 结果
+# Results
 
-结果节由本文主张与证据带着走。图、表、证明和反例各有用途，选能使读者理解比较或推论的形式。
+Organize by the scientific argument and dependencies, using informative finding-based subsections where helpful. A result can be a proof, counterexample, observation, null finding or interaction. Preserve explicit user questions without assigning every question its own chapter or figure.
 
-## 结构
-- 按全稿提纲的论证依赖组织：需要时先给必要的格局或方法依据，不默认放全项目总览图。
-- 回答本文选定的问题和必要子问，不要求每题独占一节。用户明确要求覆盖多问时保留各问的回答位置。
-- 证明、反例、交互效应与不符合预期的结果，只要支撑主张或界定边界，都可以成为论证中心；不能自动降为附属的逐项工作回顾。
-- 最后不加总结小节，结论留给讨论与结论。
+Each paragraph advances a claim with the evidence and comparison needed to understand it. Quantities need units, denominators, independent units and scope. Recompute extrema, ratios and uncertainty from the actual comparison set. Unknown outcomes do not become failures; contradictory outcomes do not disappear. Distinguish measured outcomes, derived results and mechanistic interpretation.
 
-## 每一段的写法
-- 主题句先给结论：「拓扑 6 在四种模型上均取得最低平均 wall time（表 7）」。
-- 然后给证据：具体数字、比较对象、范围。「相对拓扑 1 降低 53% 至 58%」。
-- 不复述图里所有的数，选能支撑主题句的两三个。
-- 不解释机理，机理留给讨论；可以指出「与……一致」的观察。
+Use figures/tables that discriminate alternatives or reveal structure. Existing valid figures may be reused. Captions state what is measured, experimental unit, comparison and uncertainty, with enough context to interpret the display. Reference every included display and discuss what it establishes. Keep important qualifications with the claim they constrain.
 
-## 图与表
-- 每张图在正文里至少被引用一次，第一次引用出现在它被解释的那一段。
-- 图题说信息不说形式：「TP 增大时不同拓扑的收益拐点不同」。
-- 表题带口径：「六种拓扑下四模型的平均 wall time（对 TP/EP、网络、算法求平均，单位 s）」。
-- 用 \begin{figure}[htbp] \centering \includegraphics[width=...\linewidth]{figures/<file>} \caption{...} \label{fig:...} \end{figure}。宽度：全景图 \linewidth，单图 0.8\linewidth，拓扑示意图 0.6\linewidth。
-
-## 不要
-- 定量断言要有对应数据、表格或可核对的推导；数学结论可由证明和反例支撑，不为凑图而制图。
-- 不在结果里堆限定语；边界在讨论的局限性里说。
-- 不写「从图中可以看出」，直接说看出了什么并引用图。
-
-## 输出格式
-以 \section{结果} 开头。只用给你的图文件名和参考文献 key。数字取自给你的数据表或原稿，不自行估算。
+Write the actual LaTeX source in the brief's language. Update the whole paper when this section changes. Do not mechanically enforce a results/discussion boundary when the article type supports an integrated structure.

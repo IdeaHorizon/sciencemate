@@ -287,17 +287,24 @@ def audit_svg(
     medium: str | None = None,
     enforce_print: bool = False,
 ) -> dict[str, Any]:
-    """机械审计主入口。拒绝级抛 VisualContractError；披露级进 findings。
+    """Parse actual SVG and record design/structure observations.
 
-    `policy` 是 `contracts.caller_policy` 的形状；`medium` 是结算后的版心；
-    `enforce_print` 与 declare 同尺：版心是调用方/作者绑定时印刷下限才拒绝，
-    只是按 purpose 推出来的记 finding 不罚。
+    Malformed XML is an execution input error. Typography, text policy, print
+    estimates and author assertions never block saving a parseable source.
     """
 
     policy = policy or {}
     root = parse_svg(svg_text)
-    vx, vy, vw, vh = _viewbox(root)
     findings: list[dict[str, Any]] = []
+    try:
+        vx, vy, vw, vh = _viewbox(root)
+    except VisualContractError:
+        # SVG has a browser default viewport. Missing physical dimensions prevent
+        # print estimates, not saving a valid source document.
+        vx, vy, vw, vh = 0.0, 0.0, 300.0, 150.0
+        medium = None
+        findings.append({"collector": "SVG-SIZE-UNKNOWN",
+                         "message": "No explicit viewport; physical print checks are unverified"})
     structure = extract_dom_structure(root)
 
     def note(collector: str, message: str, **details: Any) -> None:
@@ -364,19 +371,16 @@ def audit_svg(
     texts = _iter_texts(root)
     all_text = [text for _, text, _ in texts if text]
     failures = text_policy_failures(all_text, policy)
-    if failures:
-        raise VisualContractError("; ".join(failures))
+    for message in failures:
+        note("SVG-TEXT-POLICY", message)
 
     # ── 缺字形：字没了没有任何报错，正是要拦的事（矛盾级）──────────────
     stack = sans_stack()
     missing = missing_glyphs("".join(all_text), stack)
     if missing:
-        raise VisualContractError(
-            "these characters have no glyph in the available font stack "
-            f"({'/'.join(stack[:3])}…): {' '.join(missing[:12])} — they would "
-            "render as tofu boxes or vanish silently. Change the text or pick "
-            "characters the fonts actually cover"
-        )
+        note("SVG-GLYPH", "Characters absent from the available font stack: "
+             + " ".join(missing[:12]), missing=missing)
+
 
     # ── 印刷字号下限：px(user units) → pt 按版心缩放系数换算（§六-B7）───
     floor_pt = font_floor_pt(medium, policy.get("min_font_pt")) if medium else None
@@ -395,13 +399,9 @@ def audit_svg(
                 f"< floor {floor_pt:.1f}pt at medium={medium} "
                 f"(viewBox {vw:.0f} units → {MEDIA[medium]['w']:.0f}mm)"
             )
-            if enforce_print:
-                raise VisualContractError(
-                    message + "; shrink what sits side by side, fold a layer, or "
-                    "drop the text — scaling the whole figure does not help"
-                )
-            note("SVG-FONT-FLOOR", message + "（版心是按 purpose 推的，未拒绝）",
+            note("SVG-FONT-FLOOR", message,
                  smallest_pt=round(smallest[0], 2), floor_pt=floor_pt)
+
 
     # ── 几何启发式（估计值，披露级）─────────────────────────────────────
     oob: list[str] = []

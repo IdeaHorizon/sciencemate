@@ -488,6 +488,7 @@ async def _audit_definition_fidelity(
 register_tool(
     ToolDefinition(
         name="audit_definition_fidelity",
+        internal_only=True,
         description=(
             "按请求的结构化 locked_taxonomy / operation_categories（source + request scope）审计分类定义保真；"
             "不从自由文本、派生缓存或本工具参数建立强制约束；无显式分类约束时不适用。"

@@ -215,6 +215,7 @@ def apply_owner_config(harness: Any, cfg: OwnerConfig) -> None:
         harness.max_turns = int(cfg.max_turns)
     if cfg.max_context_tokens is not None:
         harness.max_context_tokens = int(cfg.max_context_tokens)
+        harness.context_window_from_model = False
     if cfg.max_output_tokens is not None:
         harness.max_output_tokens = int(cfg.max_output_tokens)
 

@@ -14,6 +14,8 @@
 """
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import json
 import os
@@ -252,7 +254,7 @@ def test_an_unknown_capability_never_reaches_a_wall() -> None:
 class _ThroatState:
     def __init__(self) -> None:
         self.events: list[dict] = []
-        self.kill_event = None
+        _test_cancellation.execution_for(self)
 
     def append_transcript(self, event_type: str, **payload) -> None:
         self.events.append({"event": event_type, **payload})

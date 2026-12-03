@@ -1,14 +1,12 @@
-"""read_producer_transcript —— _reviewer 节点的按需深查工具。
+"""Read retained public execution facts for an actual visible producer.
 
-reviewer 默认不看 producer 的 transcript（黑盒 review）。但当 artifact 哪儿可疑
-时，可以主动调本工具拉 producer 的完整 transcript 看它的 reasoning 链。
-
-Sibling-run path resolution: 所有子 run 共享同一 base_dir (state.root.parent)，
-所以 producer 的 transcript 在 `state.root.parent / producer_run_id / transcript.jsonl`。
+Run history locates siblings or published producers in this Git Project.
+Private messages, reasoning and input contents do not cross the boundary.
 """
 from __future__ import annotations
 
 import json
+import asyncio
 from typing import Any
 
 from core.state import State
@@ -30,16 +28,19 @@ async def _read_producer_transcript(
     limit: 最多返多少条 event（保护 context）。
     """
     # producer_run_id 的必填与非空由 parameters_schema 声明，派发口核一次。
-    producer_path = state.root.parent / producer_run_id / "transcript.jsonl"
-    if not producer_path.exists():
+    from core.run_history import producer_run_dir
+    producer_root = await asyncio.to_thread(producer_run_dir, state, producer_run_id)
+    producer_path = producer_root / 'transcript.jsonl' if producer_root else None
+    if (producer_path is None or not producer_path.is_file()
+            or not producer_path.resolve().is_relative_to(producer_root.resolve())):
         return {
-            "status": "error",
-            "error": f"transcript 不存在: {producer_path}",
-            "hint": "确认 producer_run_id 正确，且跟本 run 是 sibling（共享 base_dir）",
+            "status": "unavailable", "producer_run_id": producer_run_id,
+            "reason": "No retained execution trace for this visible producer is accessible in this Project.",
+            "note": "Existing source records remain usable with this missing evidence disclosed; no re-execution or parameter resubmission is required.",
         }
 
     events: list[dict] = []
-    for line in producer_path.read_text(encoding="utf-8").splitlines():
+    for line in await asyncio.to_thread(lambda: producer_path.read_text(encoding='utf-8').splitlines()):
         line = line.strip()
         if not line:
             continue
@@ -47,7 +48,23 @@ async def _read_producer_transcript(
             e = json.loads(line)
         except json.JSONDecodeError:
             continue
-        events.append(e)
+        # A published artifact grants scientific execution provenance, not the
+        # original Session's messages, reasoning, credentials or input contents.
+        event = e.get('event')
+        if event not in {'run_start', 'run_end', 'tool_call', 'tool_result',
+                         'loop_finished', 'loop_cancelled_at_chokepoint'}:
+            continue
+        public = {key: e[key] for key in ('event', 'at', 'node_type', 'name', 'status',
+            'runtime_build', 'turn', 'failure_category', 'failure_subcategory') if key in e}
+        if event == 'tool_result':
+            value = e.get('content')
+            try:
+                value = json.loads(value) if isinstance(value, str) else value
+            except ValueError:
+                value = None
+            if isinstance(value, dict):
+                public['result'] = {key: value[key] for key in ('status', 'returncode', 'error_code') if key in value}
+        events.append(public)
 
     total = len(events)
 
@@ -72,6 +89,8 @@ async def _read_producer_transcript(
         "n_events_returned": len(events),
         "truncated": truncated,
         "events": events,
+        "scope": "public_execution_facts",
+        "scientific_approval_implied": False,
     }
 
 
@@ -82,16 +101,17 @@ register_tool(
         # 声明（core/tool_call_cache.cacheable_tools），不再各写一份名单。
         replayable_read=True,
         description=(
-            "读 producer 子 run 的 transcript（按需深查工具）。\n\n"
+            "读取可见产物原 producer 的公开执行事实，可跨同一 Project 的 Session；"
+            "原对话、私有推理和输入正文不在返回中。缺失日志如实返回 unavailable，"
+            "不要求重新运行或搬运原参数。\n\n"
             "**Use when**（_reviewer 节点）：\n"
-            "  - 看完 artifact 觉得 producer 的某个判断不合理 → 拉 transcript 看 reasoning\n"
+            "  - 需核对 producer 实际调用了哪些工具、如何结束\n"
             "  - 想确认 producer 是否调过某个 tool / 是否被某个 tool 错误干扰\n"
-            "  - debug producer 的 LLM 决策链\n\n"
+            "\n"
             "**Do NOT use when**：\n"
             "  - 默认审稿（黑盒 review 通常更接近真实 peer review）\n"
             "  - 想看 artifact 内容 → 用 read_artifact / read_external_artifact\n\n"
-            "**事件类型常用值**: llm_call_start / llm_call_end / tool_call_start / "
-            "tool_call_end\n\n"
+            "**事件类型常用值**: run_start / run_end / tool_call / tool_result\n\n"
             "**参数**：\n"
             "  - producer_run_id：producer 子 run 的 id（从 decision package 拿）\n"
             "  - event_filter：None=所有；'all'=所有；list=指定 event types\n"

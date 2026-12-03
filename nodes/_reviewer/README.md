@@ -1,77 +1,35 @@
-# `_reviewer` — 独立科学审稿节点
+# `_reviewer` — 独立科学审读
 
-## 它是什么
+调用方按当前问题、用途和风险选择是否请求独立审读。普通 producing run 结束不会自动
+创建 reviewer、curator 或人工决策链；审读缺失、失败或不完整也不会隐藏已经生成的文件。
 
-每个 producing 节点产出 artifact 后，框架**自动**调起 `_reviewer` 跑一次独立审查，产 `review_critique` 给 orchestrator 综合成 decision package 问 user。
+审读使用独立 agent loop，读取实际材料、稿件及来源。节点独立不保证科学判断正确，
+仍需说明依据、适用范围、分母、复算方法和未核查项。不能用模型评分、冻结状态或
+`approve` 字符串代替这些证据。
 
-## 为什么是独立节点
+## 专业核查说明
 
-- 同 model 自己审自己有 confirmation bias → 独立 agent loop 破 bias
-- quality_checks 的 LLM-as-judge 看不到 metadata values + 没工具调用 → 太弱
-- 中段 artifact（prereg / experiment_log）当前没人审，等到 manuscript 才被 review 节点抓 → 太晚
+调用时提供 `source_node_type`、真实对象及审读用途。框架加载
+`nodes/<source_node_type>/review_spec.md`，没有专业 spec 时使用诚实性、内部一致性和
+来源可追溯性的通用说明。专业 spec 应指导相关核查，避免固定样本数、通用评分底线
+或对本任务不适用的检查变成流程许可证。
 
-## 它**不**领域化
+## 保存与送达
 
-reviewer 节点本身没有任何具体节点的 review 标准（不写"hypothesis 应该这样审"）。它启动时按 `source_node_type` 去 `nodes/<source>/review_spec.md` 加载 owner 写的标准。
+`submit_scientific_review` 一次保存连贯的科学意见，可同时附实际 strengths、concerns、来源和判断，并绑定当次对象
+版本与内容哈希；稿件按实际提供的 PDF 版本绑定。评分可选；尚未形成的判断不补造。
+漏核的旧重大异议保留为本轮未核查并携带真实原评审、对象与异议hash；后续轮次不会因新意见未提到它就消失。
+同名新异议与旧异议分别绑定；有来源支持的解决或撤回可正常结束该异议，不制造永久审稿门。
+身份、版本、PDF与来源hash由host从实际输入读取，不让模型自报；不需要逐字段调用或数字评分。
+旧`compose_review_critique`隐藏在正常模型schema之外，保留内部及旧checkpoint执行兼容。可以保存部分审读，`review_incomplete` 与未核查范围继续可见。轮次用尽时，现有 hook
+会尽力保存已经形成的内容；它不拦结束，也不代填结论。
 
-→ **producing 节点 owner 在自己 folder 自由迭代审稿标准，完全不碰 reviewer node**。
+`verdict` 表达对当前对象和用途的审读意见：`approve`、`approve_with_revisions`、
+`major_concerns`、`block`。实际重大缺陷应说明受影响的主张和修复方式，不能被高平均分
+抵消。`recommended_action` 是建议，不是项目交付许可或必须呈递给用户的新问题。
 
-## Owner 怎么配自己节点的 review spec
+作者可以继续修改；旧审读仍对应旧快照。需要沿用“已核查”结论时核对受影响的来源、
+推理及版本；没有新审读时直接交付已有文件并说明范围，不要求再跑整条流程。
+历史已呈递的 decision/pause 仍由原操作处理，不能因兼容恢复制造新许可链。
 
-在你节点 folder 加一份 markdown：
-
-```
-nodes/<your_node>/review_spec.md
-```
-
-内容自由（reviewer LLM 当 prompt 读），举例：
-
-```markdown
-# Review spec for hypothesis 节点产物
-
-审 pre_registration artifact 时重点检查：
-
-1. 每个 H 必须有 falsification_criteria_structured，criteria 机械可判
-2. predicted_outcome 量化（不要 "expects improvement"）
-3. N seeds ≥ 5（否则 H underpowered）
-4. about_concept_ids ≥ 1
-
-警惕：
-- predicted_outcome 跟 criteria 不一致
-- 用 "should" / "expect" hedge 词替代具体阈值
-```
-
-可选：在 `nodes/<your_node>/skills/review_*.md` 写结构化 review skill（procedural checklist），reviewer 加载时一起拿。
-
-如果你**啥都不写**，reviewer 用 fallback baseline：诚实性 / 内部一致性 / 数据 traceability 三条。
-
-## Owner 怎么选择性 skip reviewer
-
-如果你节点产物简单不值得每次都 review（比如 `data` 节点产的 dataset），在你 harness.yaml 加：
-
-```yaml
-skip_post_node_review: true
-```
-
-框架自动跳过 reviewer，仍跑 curator + decision package（package 里标 `Review: skipped (owner opt-out)`）。默认 false。
-
-## Verdict + recommended_action
-
-reviewer 输出的 `verdict` 4 档：
-- `approve` — 没问题或全 minor
-- `approve_with_revisions` — 有 major concerns 但 downstream 可推进
-- `major_concerns` — 强烈建议 revise
-- `block` — fundamental 错误，不可推进
-
-`recommended_action` 4 个可执行选项给 orchestrator decision package 用：
-- `proceed` / `revise` / `abort` / `escalate_to_human`
-
-**verdict 不直接 block pipeline** —— 走 advisory 路径，user 在 decision package 看 verdict + recommended action 后自己选（或开 `--auto-approve` 默认走 recommended）。
-
-## reviewer 失败怎么办
-
-reviewer agent 自己挂掉（LLM 超时 / max_turns / schema 错）→ orchestrator 给 user 个 fallback decision package（只有 producing + curator，没 review 那段，标 `⚠️ review failed, proceeding without`）。**reviewer 故障不 block pipeline**。
-
-## 与现有 review 节点的关系
-
-`nodes/review/` 已删（manuscript 审稿归 `_reviewer` 统一处理；原 6 维 rubric 迁移到 `nodes/writing/review_spec.md`）。
+`nodes/review/` 已退役，稿件专业说明由 `nodes/writing/review_spec.md` 维护。

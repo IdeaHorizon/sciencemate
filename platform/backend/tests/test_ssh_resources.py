@@ -304,7 +304,7 @@ def test_worker_socket_path_does_not_enter_app_settings(tmp_path):
         )
     }
     code = """import os
-from core.remote_resources import bind_worker,DELIVERY_ENV
+from core.platform_services import bind_worker,DELIVERY_ENV
 bind_worker(user_id='user',project_id='project')
 assert DELIVERY_ENV not in os.environ
 assert os.environ['HARNESS_CONTROL_SOCKET'].endswith('.sock')
@@ -318,7 +318,7 @@ print('bound')
         env={
             **os.environ,
             "HARNESS_CONTROL_SOCKET": str(tmp_path / "worker.sock"),
-            "HARNESS_RESOURCE_RUNTIME": json.dumps(context),
+            "HARNESS_PLATFORM_RUNTIME": json.dumps(context),
             "PYTHONPATH": os.pathsep.join((str(repo), str(repo / "platform/backend"))),
         },
     )

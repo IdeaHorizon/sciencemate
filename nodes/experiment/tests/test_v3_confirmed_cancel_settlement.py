@@ -125,7 +125,7 @@ def test_unconfirmed_stop_never_settles_or_allows_finish(tmp_path, monkeypatch, 
     assert result is None or result.get("settled") is False
     assert _terminals(state) == []
     closed = asyncio.run(finish._finish(state, outcome="cancelled", summary="Cannot establish the stop."))
-    assert closed["status"] == "live_external_effect", closed
+    assert closed["status"] == "success" and closed["outcome"] == "partial", closed
 
 
 def test_remote_cancellation_ack_is_not_physical_terminal(tmp_path, monkeypatch):
@@ -134,7 +134,7 @@ def test_remote_cancellation_ack_is_not_physical_terminal(tmp_path, monkeypatch)
     assert result["cancel"]["ok"] is True
     assert _terminals(state) == []
     closed = asyncio.run(finish._finish(state, outcome="cancelled", summary="Awaiting scheduler terminal."))
-    assert closed["status"] == "live_external_effect"
+    assert closed["status"] == "success" and closed["outcome"] == "partial"
 
 
 def test_other_nonce_receipt_cannot_settle_this_job(tmp_path, monkeypatch):
@@ -305,3 +305,27 @@ def test_reconciled_other_job_id_cannot_authorize_original_cancellation(tmp_path
     result = job_settlement.settle_terminal(state, record, evidence=_cancellation_evidence(record))
     assert result["settled"] is False
     assert _terminals(state) == []
+
+
+@pytest.mark.parametrize("legacy_binding", [True, False])
+def test_runtime_observes_the_original_local_job_using_its_scheduler_name(tmp_path, monkeypatch, legacy_binding):
+    from nodes.experiment.completion_admission import observe_effect_change
+    from types import SimpleNamespace
+
+    state, record, _, _ = _prepared(tmp_path, monkeypatch, planned=False, legacy_binding=legacy_binding)
+    calls = []
+    def status(scheduler, job_id, namespace=None, **kwargs):
+        calls.append((scheduler, job_id, kwargs["container_runtime_id"]))
+        return {"status": "success", "raw": {"ok": True, "stdout": "NOT_RUNNING", "sandbox_state": {
+            "exists": True, "running": False, "status": "exited", "exit_code": 0}}}
+    monkeypatch.setattr(rm, "_job_status_sync", status)
+    wrong = asyncio.run(rm._job_status(state, scheduler="local", job_id=record["container_runtime_id"], submission_nonce="another-job"))
+    assert wrong["status"] == "error" and not calls
+    decision = SimpleNamespace(code="experiment_live_or_unknown_effect")
+    assert asyncio.run(observe_effect_change(state, decision))
+    assert calls == [("local", record["job_id"], record["container_runtime_id"])]
+    assert not ledger.open_jobs(ledger.open_ledger(state).records())
+    old_address = asyncio.run(rm._job_status(state, scheduler="local", job_id=record["container_runtime_id"],
+                                           submission_nonce=record["submission_nonce"]))
+    assert old_address["status"] == "success"
+    assert calls[-1] == ("local", record["job_id"], record["container_runtime_id"])

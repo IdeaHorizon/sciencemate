@@ -9,6 +9,8 @@ missing-module/library symptoms to promote an observed dependency edge.
 """
 from __future__ import annotations
 
+from core.cancellation import execution_for
+
 import asyncio
 import hashlib
 import json
@@ -48,7 +50,7 @@ async def _run(cmd: str, *, state: Any, cwd: str, timeout: int = 20) -> tuple[in
             readonly = [*readonly, command_cwd]
         from shared.lib.shell import bash_shell
 
-        if (signal := getattr(state, "kill_event", None)) is not None and signal.is_set():
+        if (signal := execution_for(state).event) is not None and signal.is_set():
             raise asyncio.CancelledError
         status, code, stdout, stderr = await spawn_and_wait(
             bash_shell(), "-o", "pipefail", "-c", cmd,

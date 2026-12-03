@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harness-framework"
-version = "0.5.17"
+version = "0.5.18"
 description = "Minimal teaching scaffold for the AI4S research platform's node harness layer."
 requires-python = ">=3.11"
 dependencies = [
@@ -12,6 +12,9 @@ dependencies = [
     "pyyaml>=6.0",
     "python-dotenv>=1.0",
     "numpy>=1.24",
+    # Local scientific KB retrieval must work in the packaged CPU runtime.
+    "onnxruntime>=1.20",
+    "tokenizers>=0.21,<0.23",
     "matplotlib>=3.8",
     "pillow>=10.0",
     # TikZ 后端的 PDF 光栅化器。**必须是 base dep**：没有它，出版级 schematic
@@ -147,6 +150,7 @@ visualization-advanced = [
 
 [project.scripts]
 hf = "core.cli:main"
+hf-install-embeddings = "core.embedding_assets:main"
 
 # 显式声明包结构 —— 仓库是 flat-layout（core/、shared/、nodes/、templates/ 并列在根）
 # 不写这个，setuptools 看到多个 top-level dir 不敢自动 discover 就 refuse build。

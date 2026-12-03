@@ -54,7 +54,7 @@ def test_single_candidate_is_resolved_for_the_caller(tmp_path):
     assert ids == ["experiment_log__run1"]
 
 
-def test_two_candidates_refuse_and_list_them(tmp_path):
+def test_two_candidates_are_listed_without_refusal_or_an_arbitrary_selection(tmp_path):
     root = _worktree(tmp_path)
     experiment = _bound(tmp_path, "experiment", root)
     experiment.save_artifact("experiment_log", "round1", "log v1", {})
@@ -64,13 +64,10 @@ def test_two_candidates_refuse_and_list_them(tmp_path):
     ids, refusal = _canonical_input_selection(caller, "writing", ["experiment_log"])
     assert ids == []
     assert refusal is not None
-    assert refusal["blocker"]["kind"] == "input_version_conflict"
-    listed = refusal["version_conflict"]["experiment_log"]
+    assert refusal["kind"] == "input_selection_unresolved"
+    listed = refusal["candidates"]["experiment_log"]
     assert set(listed) == {"experiment_log__round1", "experiment_log__round2"}
-    # 报错必须让**调用方**能直接动手：候选 + 怎么指名
-    assert "forward_artifact_ids" in refusal["error"]
-    for artifact_id in listed:
-        assert artifact_id in refusal["error"]
+    assert "status" not in refusal and "blocker" not in refusal
 
 
 def test_new_version_of_one_identity_is_not_a_conflict(tmp_path):

@@ -94,16 +94,12 @@ def test_subprocess_grant_does_not_extend_core_file_writer_ownership(state, tmp_
     assert not _writes(state)
 
 
-def test_existing_file_still_requires_read_before_overwrite(state):
+def test_owned_existing_file_can_be_revised_without_an_access_ritual(state):
     target = _root(state) / "existing.txt"
     target.write_text("original\n")
     path = str(target.relative_to(working_directory(state)))
-    denied = asyncio.run(safe_bash._safe_write_file(state, path, "replacement\n"))
-    assert denied["status"] == "error", denied
-    assert target.read_text() == "original\n"
-    state.files_read.add(str(target))
-    allowed = asyncio.run(safe_bash._safe_write_file(state, path, "replacement\n"))
-    assert allowed["status"] == "success", allowed
+    result = asyncio.run(safe_bash._safe_write_file(state, path, "replacement\n"))
+    assert result["status"] == "success", result
     assert target.read_text() == "replacement\n"
 
 

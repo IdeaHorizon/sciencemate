@@ -1,8 +1,8 @@
 """Methods for checking a frozen natural-language task, not a second task contract.
 
-The model interprets requirements; the runtime executes checks and records their
-results. The runtime binds explanations to the frozen received task; neither
-verbatim quotation nor paraphrase proves semantic completeness.
+The model interprets requirements; the runtime executes optional checks and
+records their results. A proposed checking method is not a new required task
+condition. Neither verbatim quotation nor paraphrase proves completeness.
 """
 from __future__ import annotations
 
@@ -81,14 +81,14 @@ def prepare(state: Any, verification: Any) -> dict[str, Any]:
                     f"accepted fields: {', '.join(sorted(_FIELDS[kind]))}. "
                     f"Valid shape: {_METHOD_SHAPES[kind]}. "
                     "Results, IDs and required flags belong to the runtime. "
-                    "No verification checks have run in this finish call; correct the fields and retry finish."
+                    "This optional declaration is recorded without executing its checks."
                 )
             primary = {"file": "path", "glob": "pattern", "check": "command"}[kind]
             if not isinstance(method.get(primary), str) or not method[primary].strip():
                 raise VerificationError(
                     f"{location}: {kind} needs a non-empty {primary}. "
                     f"Valid shape: {_METHOD_SHAPES[kind]}. "
-                    "No verification checks have run in this finish call; correct the field and retry finish."
+                    "This optional declaration is recorded without executing its checks."
                 )
             for key in ("note", "expect_stdout_contains", "cwd"):
                 if key in method and not isinstance(method[key], str):
@@ -101,6 +101,10 @@ def prepare(state: Any, verification: Any) -> dict[str, Any]:
             if method.get("min_count", 1) < 1 or not 1 <= method.get("timeout_s", 120) <= 300:
                 raise VerificationError("verification min_count must be positive and timeout_s between 1 and 300")
             row = obligations._normalize(method, len(checks), source="model_interpretation")
+            # Model-authored checks are observations, never additions to the
+            # frozen task. A mistaken grep must not require rewriting correct
+            # research files or repeating finish to obtain a completion license.
+            row["required"] = False
             if kind == "file":
                 # A method does not silently add a task-level size condition.
                 # Keep the frozen formal-obligation default in _normalize intact.
@@ -122,36 +126,37 @@ def prepare(state: Any, verification: Any) -> dict[str, Any]:
 CHECK_SCHEMA = {
     "type": "object",
     "properties": {
-        "kind": {"type": "string", "enum": ["file", "glob", "check"],
-                 "description": "file 用 path；glob 用 pattern/min_count；check 用 command/cwd，只读核验。不要混用字段。"},
+        "kind": {"type": "string",
+                 "description": "file 用 path；glob 用 pattern/min_count；check 用 command/cwd，只读核验。其他方法不执行，仅记录观察。"},
         "path": {"type": "string", "description": "仅 kind=file：单个文件路径，按 Core 工具工作区坐标解释；glob 不使用 path。"},
         "pattern": {"type": "string", "description": "仅 kind=glob：用 pattern（不是 path）给工作区 glob，例如 results/*.json。"},
         "non_empty": {"type": "boolean", "default": False,
                       "description": "仅 kind=file：默认 false，只核对存在、身份与来源，不要求内容非空；false 不证明零字节。任务要求确实为空时，用只读 check 检查实际大小；要求非空时显式 true。"},
-        "min_count": {"type": "integer", "minimum": 1, "default": 1,
+        "min_count": {"type": "integer", "default": 1,
                       "description": "仅 kind=glob：至少匹配的文件数，正整数，默认 1；配合 pattern，不是每个文件的字节数。"},
         "command": {"type": "string", "description": "仅 kind=check：实际执行的只读核验命令；命令内相对路径基于 cwd。先用执行工具完成写入和作业操作，这里不重做副作用。"},
         "expect_exit": {"type": "integer"},
         "expect_stdout_contains": {"type": "string",
                                    "description": "仅 kind=check：按字面子串匹配标准输出，不作数值等价判断。数值先在检查脚本内断言（浮点比较使用适合任务及精度的容差），全部通过后输出稳定文本标记，避免依赖浮点打印格式。"},
-        "timeout_s": {"type": "integer", "minimum": 1, "maximum": 300},
-        "cwd": {"type": "string", "description": "仅 kind=check：命令工作目录，建议显式绝对路径；省略时使用当前运行的默认工作目录。"},
+        "timeout_s": {"type": "integer", "description": "只读观察的运行上限（1至300秒）；无效值只记录问题，不执行方法。"},
+        "cwd": {"type": "string", "description": "仅 kind=check：命令工作目录；省略使用当前默认目录，也可用项目相对路径，无需重复长绝对路径。"},
         "note": {"type": "string"},
     },
     "required": ["kind"], "additionalProperties": False,
 }
 
 SCHEMA = {
-    "type": "array", "maxItems": 100,
+    "type": "array",
     "description": (
-        "自然任务的实际验收：逐项说明任务要求 requirement，给 file/glob 产物和/或只读 check 命令。"
-        "框架实际核验，不接受自报 passed。说明怎样覆盖原要求；不得降低要求或只挑已成功部分。"
+        "可选的核验观察：可给 file/glob 或只读 check 方法；省略也可正常交付。"
+        "运行时记录实际结果；模型提出的方法不成为新增的必过条件，不认证任务语义完整性。"
         "需写文件或管理进程的实际操作先用执行工具完成，这里只读核对其结果，不重做副作用。"
-        "检查方法可以调整，不修改原任务；已有正式检查仍全部生效。工具路径相对工作区，check 内路径相对其 cwd。"
+        "失败或无效方法保留为观察，不要求重发 finish 或改写正确产物。原有明确任务条件仍独立核验。"
+        "工具路径相对工作区，check 内路径相对其 cwd。"
     ),
     "items": {"type": "object", "properties": {
-        "requirement": {"type": "string", "minLength": 1, "description": "对任务要求的忠实解释，无需逐字引句；不能降低要求"},
-        "checks": {"type": "array", "minItems": 1, "maxItems": 100, "items": CHECK_SCHEMA},
+        "requirement": {"type": "string", "description": "可选方法针对的实际问题，无需逐字重述原任务；方法不产生新任务条件"},
+        "checks": {"type": "array", "items": CHECK_SCHEMA},
         "explanation": {"type": "string"},
     }, "required": ["requirement", "checks"], "additionalProperties": False},
 }

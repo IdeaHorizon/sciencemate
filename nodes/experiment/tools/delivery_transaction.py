@@ -35,9 +35,9 @@ MANIFEST_SCHEMA = "ExperimentClosureManifestV3"
 TRIO = ("raw_results", "clean_results", "experiment_log")
 MODEL_DELIVERY_CONTRACT = {
     "experiment_v3_delivery": (
-        "仅对 Experiment v3：raw_results / clean_results / experiment_log 由 finish 自动生成并冻结。"
-        "把 outcome、摘要、实际文件路径和核验方法交给 finish；不要逐个 save_artifact / freeze_artifact，"
-        "本段是入口说明，不是待填写的 content 字段，不要补内部事务字段。其他节点和非三件套产物仍遵循各自契约。"
+        "按任务交付实际文件、执行事实与未核查项；不要求每个任务都生成三件套。"
+        "需要专业核验与结构化报告时，finish 可生成 raw_results / clean_results / experiment_log，"
+        "无需另抄内部事务字段。这个专业工具不是执行或结束许可。"
     ),
 }
 _CLOSURE_DIRNAME = "closure"
@@ -806,6 +806,11 @@ def _sealed(state: Any, led: _ledger.Ledger, manifest: dict[str, Any]) -> dict[s
             raise DeliveryTransactionError(
                 "closure_not_sealed", f"{artifact_type} is missing")
         identities[artifact_type] = identity
+    return committed_receipt(led, manifest, identities)
+
+
+def committed_receipt(led, manifest, identities):
+    """Read the original immutable commit; its artifact heads may since have been revised."""
     key = f"finish:{manifest['closure_id']}:{manifest['prepared_digest']}"
     commits = [row for row in led.records()
                if row.get("kind") == "finish"

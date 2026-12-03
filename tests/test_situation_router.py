@@ -67,12 +67,8 @@ def test_tool_rounds_do_not_reshuffle_messages() -> None:
         assert _situation_router_on_turn_start(make_ctx(state, turn=2)) is None
 
 
-def test_a_fresh_project_routes_to_hypothesis_not_literature() -> None:
-    """没有 research_state 的项目：开题入口是 hypothesis(Analysis)。
-
-    这是本次实测事故的直接回归：模型先铺了一轮 landscape 综述。
-    局面消息必须把"别先替 Analysis 跑 literature"送到眼前。
-    """
+def test_missing_registered_state_does_not_choose_a_research_stage() -> None:
+    """A new App container may hold an existing complete research project."""
     with tempfile.TemporaryDirectory() as td:
         state = make_state(Path(td))
         result = _situation_router_on_turn_start(make_ctx(state))
@@ -81,12 +77,14 @@ def test_a_fresh_project_routes_to_hypothesis_not_literature() -> None:
         assert body.startswith(_SITUATION_MARKER)
         assert "fresh" in body
         assert "analysis" in body
+        assert "writing" in body
+        assert "主交付" in body
         assert "landscape" in body          # 明说别先铺综述
         assert "import_artifact" in body    # 外部材料的合法出口也在场
 
 
-def test_flow_debt_outranks_everything() -> None:
-    """收尾三步欠着时，局面 = flow_debt —— 指向 🚨 提醒，不再自由发挥。"""
+def test_historical_flow_feedback_cannot_seize_current_work() -> None:
+    """Retired post-node annotations are not an active research stage."""
     with tempfile.TemporaryDirectory() as td:
         state = make_state(Path(td))
         state.hook_state["pending_post_node_flow"] = [{
@@ -100,9 +98,9 @@ def test_flow_debt_outranks_everything() -> None:
         result = _situation_router_on_turn_start(make_ctx(state))
         assert result is not None
         body = result[0].content
-        assert "flow_debt" in body
-        assert "run_abc" in body
-        assert "POST-PRODUCING FLOW" in body
+        assert "fresh" in body
+        assert "flow_debt" not in body
+        assert "run_abc" not in body
 
 
 def test_a_project_with_research_state_routes_by_verdict() -> None:
@@ -139,19 +137,20 @@ def test_reinjection_replaces_instead_of_appending() -> None:
         messages.extend(first)          # run_loop 会 append 注入结果
         messages.append(LLMMessage(role="user", content="开始研究"))
 
-        # 局面变化：欠下收尾三步
-        state.hook_state["pending_post_node_flow"] = [{
-            "producing_node": "analysis", "producing_run_id": "r9",
-            "review_state": "pending", "curator_state": "pending",
-            "decision_state": "pending", "artifact_ids": [],
-        }]
+        # A real registered state changes the observed facts.
+        worktree = Path(td) / "wt"
+        worktree.mkdir()
+        write_record(worktree, artifact_type="research_state", name="research_state",
+                     content="Actual existing state", directory="plan", metadata={"verdict": "continue"},
+                     produced_by_node_type="analysis", produced_by_run_id="actual-analysis")
+        state.project_worktree = worktree
         second = _situation_router_on_turn_start(make_ctx(state, messages))
         assert second is not None
         markers = [m for m in messages
                    if m.role == "system"
                    and (m.content or "").startswith(_SITUATION_MARKER)]
         assert markers == []            # 旧的已被移除（新的由 run_loop append）
-        assert "flow_debt" in second[0].content
+        assert "in_research" in second[0].content
 
 
 def test_an_unchanged_situation_is_a_byte_identical_noop() -> None:

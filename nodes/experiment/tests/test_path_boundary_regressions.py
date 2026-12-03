@@ -481,6 +481,24 @@ def test_owned_workspace_cannot_be_a_scheduler_workdir(tmp_path):
     assert block["blocker"]["kind"] == "scheduler_path_not_declared"
 
 
+def test_owned_workspace_is_already_authorized_for_a_local_job(tmp_path):
+    state = _planned_state(tmp_path)
+    _bind_worktree(state, tmp_path / "worktree")
+
+    workdir = str(state.workspace_root)
+    assert rm._scheduler_role_guard(
+        state, "local", "python stop_probe.py", workdir, workdir,
+        [workdir]) is None
+    assert rm._local_job_boundary_block(state, "local", workdir, workdir) is None
+    role = next(r for r in collect_path_roles(state) if r.role == "workspace_root")
+    assert role.cleanup == "none"
+    # A sibling node still has no write grant, and no remote execution root
+    # has been invented by successfully using the local workspace.
+    sibling = str(Path(state.workspace_root).parent / "postprocess")
+    assert rm._scheduler_role_guard(state, "local", "python x.py", sibling, None, [])
+    assert rm._scheduler_role_guard(state, "slurm", "python x.py", workdir, None, [])
+
+
 def test_node_inputs_cannot_declare_the_owned_workspace_role(tmp_path):
     """workspace_root 只能由 State 注入：它表达的是框架分配的事实，
     不是编排方可以主张的权限。"""
@@ -649,9 +667,8 @@ def test_scheduler_scratch_is_still_unknown_on_the_submit_host(tmp_path):
     assert sb._classify_write_path(sb.REMOTE_SCRATCH, state, remote=True)[0] == "safe"
 
 
-def test_scratch_marker_never_leaks_into_a_source_write_confirmation(tmp_path):
-    """标记不是路径：它会被按相对路径解析到 cwd，而 cwd 可能正好在
-    source_worktree_root 里 —— 那样会为一个并不存在的文件弹源码写入确认。"""
+def test_scheduler_scratch_marker_is_not_a_literal_source_target(tmp_path):
+    """调度器 scratch 标记不能被按 source cwd 下的相对路径分类。"""
     state = _planned_state(tmp_path)
     worktree = tmp_path / "src"
     worktree.mkdir()
@@ -1399,73 +1416,6 @@ def test_python_benign_dynamic_import_is_not_reported_as_process_launch():
     assert sb._python_process_launches(
         "__import__(\"math\").sqrt(4)"
     ) == []
-
-
-def test_python_audit_hook_allows_run_local_unix_socket():
-    # AF_UNIX has a byte-length limit (104 on macOS); pytest node names
-    # can exceed it before the behavior under test is reached.
-    with tempfile.TemporaryDirectory(prefix="hf-sock-") as socket_dir:
-        local_socket = Path(socket_dir) / "normal.sock"
-        code = sb._with_no_child_process_audit(
-            "import socket\n"
-            "server = socket.socket(socket.AF_UNIX)\n"
-            f"server.bind({str(local_socket)!r})\n"
-            "server.listen(1)\n"
-            "client = socket.socket(socket.AF_UNIX)\n"
-            f"client.connect({str(local_socket)!r})\n"
-            "peer, _ = server.accept()\n"
-            "peer.close(); client.close(); server.close()\n"
-        )
-
-        result = subprocess.run(
-            [sys.executable, "-c", code],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-
-        assert result.returncode == 0, result.stderr
-
-
-def test_python_audit_hook_still_blocks_inet_socket():
-    code = sb._with_no_child_process_audit(
-        "import socket\nsocket.socket(socket.AF_INET)\n"
-    )
-
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-
-    assert result.returncode != 0
-    assert "safe_execute_python only permits AF_UNIX sockets" in result.stderr
-
-
-def test_python_audit_hook_still_blocks_reflective_child_process():
-    code = sb._with_no_child_process_audit(
-        "mod = __import__(\"subprocess\")\n"
-        "getattr(mod, \"Popen\")([\"/bin/true\"])\n"
-    )
-
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-
-    assert result.returncode != 0
-    assert "safe_execute_python forbids child-process creation: subprocess.Popen" in (
-        result.stderr
-    )
 
 
 def test_python_source_worktree_requires_target_and_local_capability(tmp_path):

@@ -16,7 +16,6 @@ from core.llm import (
     LLMClient,
     LLMMessage,
     StreamSanitizer,
-    set_stream_abort_check,
 )
 
 # ── StreamSanitizer：增量清洗（逐 token 显示的核心）─────────────────────────
@@ -110,7 +109,6 @@ class _FakeClient:
 def _stream_on(monkeypatch):
     monkeypatch.setenv("LLM_STREAM", "1")
     yield
-    set_stream_abort_check(None)
 
 
 def _client() -> LLMClient:
@@ -174,30 +172,6 @@ async def test_stream_reasoning_delta_split_out(monkeypatch):
     assert resp.reasoning_content == "先想想"
 
 
-@pytest.mark.asyncio
-async def test_stream_abort_keeps_partial_drops_tool_calls(monkeypatch):
-    """abort check 命中 → 断流：保留已生成正文，丢半截 tool_calls（/stop 语义）。"""
-    fired = {"n": 0}
-
-    def abort_after_two():
-        fired["n"] += 1
-        return fired["n"] > 2      # 第 3 个 chunk 前中止
-
-    _FakeClient.lines = [
-        _delta_chunk({"content": "已生成的部分"}),
-        _delta_chunk({"content": "内容"}),
-        _delta_chunk({"tool_calls": [{
-            "id": "c1", "type": "function", "index": 0,
-            "function": {"name": "run_bash", "arguments": '{"cmd": "l'}}]}),
-        _delta_chunk({"content": "不该出现"}),
-        "data: [DONE]",
-    ]
-    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
-    set_stream_abort_check(abort_after_two)
-    resp = await _client().chat([LLMMessage(role="user", content="?")])
-    assert resp.content == "已生成的部分内容"
-    assert resp.tool_calls == []          # 半截参数不可执行 → 丢弃
-    assert "不该出现" not in (resp.content or "")
 
 
 @pytest.mark.asyncio
@@ -236,11 +210,12 @@ async def test_empty_200_stream_falls_back_to_same_non_stream_payload(monkeypatc
         }
 
     monkeypatch.setattr(LLMClient, "_post_with_retry", fake_post)
-    resp = await _client().chat([LLMMessage(role="user", content="?")])
+    resp = await _client().chat([LLMMessage(role="user", content="?")], max_retries=1)
 
     assert resp.content == "recovered"
     assert len(seen) == 1
     assert "stream" not in seen[0]
+
 
 
 @pytest.mark.asyncio
@@ -279,10 +254,44 @@ async def test_one_token_eos_stream_falls_back_to_non_stream(monkeypatch):
     resp = await _client().chat(
         [LLMMessage(role="user", content="?")],
         tools=[{"type":"function","function":{"name":"run_bash","parameters":{"type":"object"}}}],
+        max_retries=1,
     )
 
     assert called["post"] == 1
     assert [call["function"]["name"] for call in resp.tool_calls] == ["run_bash"]
+
+
+
+@pytest.mark.asyncio
+async def test_tool_turn_with_only_private_reasoning_retries_transport_without_executing_it(monkeypatch):
+    _FakeClient.lines = [
+        _delta_chunk({"role": "assistant", "reasoning_content": "A private plan to inspect the material."}),
+        _delta_chunk({}, finish="stop", usage={"completion_tokens": 37}),
+        "data: [DONE]",
+    ]
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
+    requests = []
+    async def recover(self, payload, *, timeout, max_retries, deadline=None):
+        requests.append(payload)
+        return {"choices": [{"message": {"content": None, "tool_calls": [{
+            "id":"actual","type":"function","function":{"name":"read_file","arguments":'{"path":"sources/raw.csv"}'}
+        }]}, "finish_reason": "tool_calls"}]}
+    monkeypatch.setattr(LLMClient, "_post_with_retry", recover)
+    response = await _client().chat([LLMMessage(role="user", content="Use the original data.")], max_retries=1,
+        tools=[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}])
+    assert len(requests) == 1 and "A private plan" not in str(requests[0]["messages"])
+    assert response.tool_calls[0]["id"] == "actual" and response.provider_recovery["reason"] == "reasoning_only_sse"
+    assert not response.provider_recovery["still_empty"]
+
+
+@pytest.mark.parametrize("finish,extra,aborted", [
+    ("stop", {"content": "An answer"}, False), ("stop", {"refusal": "declined"}, False),
+    ("length", {}, False), ("content_filter", {}, False), ("stop", {}, True),
+    ("stop", {"tool_calls": [{"id": "actual"}]}, False)])
+def test_reasoning_only_fallback_preserves_answer_refusal_length_and_user_stop(finish,extra,aborted):
+    data={"choices":[{"finish_reason":finish,"message":{"reasoning_content":"private",**extra}}],
+          "_stream_aborted":aborted}
+    assert llm_mod._empty_stream_reason(data,require_public_action=True) is None
 
 
 @pytest.mark.asyncio
@@ -305,7 +314,7 @@ async def test_non_stream_fallback_can_remain_void_for_agent_loop(monkeypatch):
         }
 
     monkeypatch.setattr(LLMClient, "_post_with_retry", fake_post)
-    resp = await _client().chat([LLMMessage(role="user", content="?")])
+    resp = await _client().chat([LLMMessage(role="user", content="?")], max_retries=1)
 
     assert resp.content is None
     assert resp.tool_calls == []
@@ -313,21 +322,7 @@ async def test_non_stream_fallback_can_remain_void_for_agent_loop(monkeypatch):
     assert resp.usage["completion_tokens"] == 1
 
 
-@pytest.mark.asyncio
-async def test_empty_stream_after_user_abort_does_not_restart_request(monkeypatch):
-    """Cancellation is authoritative even if it happens before the first token."""
-    _FakeClient.lines = [_delta_chunk({"content": "should not be consumed"})]
-    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
-    set_stream_abort_check(lambda: True)
 
-    async def forbidden_post(self, payload, *, timeout, max_retries):
-        raise AssertionError("cancelled stream must not restart non-streaming")
-
-    monkeypatch.setattr(LLMClient, "_post_with_retry", forbidden_post)
-    resp = await _client().chat([LLMMessage(role="user", content="?")])
-
-    assert resp.content is None
-    assert resp.tool_calls == []
 
 
 @pytest.mark.asyncio
@@ -557,23 +552,114 @@ def test_scaffold_evidence_comes_from_source_not_from_message_position():
 
 # ── 生成中止不靠前端记得注册（2026-08-17 平台停止按钮实测）───────────────────
 
-def test_bound_run_cancellation_aborts_generation_without_registration():
-    """kill_signal 写进绑定 run 的 state 后，无需任何 set_stream_abort_check
-    注册，_generation_abort_requested 也必须回 True —— 平台进程从来没注册过
-    回调，靠注册的中止只对 CLI 生效，在途长生成会把"立即停"拖成"跑完再停"。
-    """
-    import tempfile
-    from pathlib import Path
 
-    from core import cancellation
-    from core.llm import _generation_abort_requested, set_stream_abort_check
-    from core.state import State
 
-    set_stream_abort_check(None)
-    state = State.new(node_type="literature", base_dir=Path(tempfile.mkdtemp()))
-    with cancellation.bind_run(state):
-        assert _generation_abort_requested() is False, "没取消不许中止"
-        state.hook_state["kill_signal"] = {"reason": "stop", "requested_by": "user"}
-        assert _generation_abort_requested() is True, \
-            "绑定 run 已被取消，生成必须在下一个 chunk 停下"
-    assert _generation_abort_requested() is False, "解绑后不许把别的 run 的生成杀掉"
+@pytest.mark.asyncio
+async def test_premature_stream_eof_never_executes_partial_tool_or_certifies_reasoning(monkeypatch):
+    _FakeClient.lines = [
+        _delta_chunk({"reasoning_content": "unpublished draft"}),
+        _delta_chunk({"tool_calls": [{"index": 0, "id": "unfinished", "function": {
+            "name": "write_file", "arguments": '{"path":"draft.tex"}'}}]}),
+    ]
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
+    seen = []
+    async def nonstream(self, payload, *, timeout, max_retries, deadline=None):
+        seen.append(payload)
+        return {"choices": [{"message": {"content": "Complete response"}, "finish_reason": "stop"}]}
+    monkeypatch.setattr(LLMClient, "_post_with_retry", nonstream)
+    messages = [LLMMessage(role="user", content="Continue the manuscript")]
+    response = await _client().chat(messages, max_retries=1)
+    assert response.content == "Complete response" and not response.tool_calls
+    assert response.provider_recovery["reason"] == "premature_sse_eof" and len(seen) == 1
+    with pytest.raises(llm_mod.httpx.RemoteProtocolError):
+        await _client().chat(messages, max_retries=0)
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools_enabled,retries,finish,expected", [
+    (True, 1, "stop", True), (False, 1, "stop", False),
+    (True, 0, "stop", False), (True, 1, "length", False),
+])
+async def test_tool_capable_reasoning_only_stop_recovers_once(monkeypatch, tools_enabled, retries, finish, expected):
+    _FakeClient.lines = [_delta_chunk({"reasoning_content": "private", "content": "  "}),
+                         _delta_chunk({}, finish=finish), "data: [DONE]"]
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
+    seen = []
+
+    async def nonstream(self, payload, *, timeout, max_retries, deadline=None):
+        assert deadline and payload["tools"]
+        seen.append(payload)
+        return {"choices": [{"message": {"reasoning_content": "private again"}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(LLMClient, "_post_with_retry", nonstream)
+    specs = [{"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}}]
+    response = await _client().chat([LLMMessage(role="user", content="Continue")],
+                                    tools=specs if tools_enabled else None, max_retries=retries)
+    assert len(seen) == int(expected)
+    if expected:
+        assert response.provider_recovery["reason"] == "reasoning_only_sse"
+        assert response.provider_recovery["still_empty"] is True
+
+
+@pytest.mark.asyncio
+async def test_explicit_stream_refusal_survives_eof_without_replay(monkeypatch):
+    _FakeClient.lines = [_delta_chunk({"refusal": "declined"}),
+                         _delta_chunk({"tool_calls": [{"index": 0, "id": "partial", "function": {
+                             "name": "write_file", "arguments": "{}"}}]})]
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
+    async def unexpected(*args, **kwargs):
+        pytest.fail("explicit refusal must not reopen the request")
+    monkeypatch.setattr(LLMClient, "_post_with_retry", unexpected)
+    response = await _client().chat([LLMMessage(role="user", content="Continue")], max_retries=1)
+    assert not response.tool_calls and response.refusal == "declined"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta", [
+    {"content": "I have the evidence. Writing the report now."},
+    {"tool_calls": [{"index": 0, "id": "partial", "type": "function",
+                     "function": {"name": "save_artifact", "arguments": '{"content":'}}]},
+])
+async def test_incomplete_eof_cannot_become_successful_stop(monkeypatch, delta):
+    """A clean socket EOF is not a completed assistant turn without a boundary."""
+    monkeypatch.setattr(_FakeClient, "status", 200)
+    _FakeClient.lines = [_delta_chunk(delta)]
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
+    with pytest.raises(llm_mod.httpx.RemoteProtocolError, match="completion"):
+        await _client().chat([LLMMessage(role="user", content="Save the report")], _no_cache=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["finish_reason", "done"])
+async def test_one_explicit_stream_boundary_is_sufficient_without_usage(monkeypatch, terminal):
+    monkeypatch.setattr(_FakeClient, "status", 200)
+    _FakeClient.lines = [_delta_chunk({"content": "The answer is ready."})]
+    _FakeClient.lines += [_delta_chunk({}, finish="stop")] if terminal == "finish_reason" else ["data: [DONE]"]
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
+    response = await _client().chat([LLMMessage(role="user", content="Answer")], _no_cache=True)
+    assert response.content == "The answer is ready."
+    assert response.finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_incomplete_stream_retries_before_returning_any_tool_call(monkeypatch):
+    _FakeClient.lines = [_delta_chunk({"content": "Writing the report now."})]
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
+    attempts = []
+
+    async def recover(self, payload, **kwargs):
+        attempts.append(payload)
+        return {"choices": [{"message": {"tool_calls": [{"id": "complete", "type": "function",
+                "function": {"name": "save_artifact", "arguments": '{"content":"actual report"}'}}]},
+                "finish_reason": "tool_calls"}], "usage": {"total_tokens": 42}}
+
+    monkeypatch.setattr(LLMClient, "_post_with_retry", recover)
+    tools = [{"type": "function", "function": {"name": "save_artifact",
+              "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}}}]
+    response = await _client().chat([LLMMessage(role="user", content="Save report")], tools=tools,
+                                    max_retries=1, _no_cache=True)
+    assert len(attempts) == 1
+    assert [call["function"]["name"] for call in response.tool_calls] == ["save_artifact"]
+    assert response.usage["total_tokens"] == 42
+    assert not response.content

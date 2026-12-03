@@ -482,6 +482,7 @@ def real_probe_state(tmp_path):
 
 
 @requires_sandbox
+@pytest.mark.skipif(platform.system() != "Linux", reason="Real /usr/bin/ldd and ELF linkage are Linux-only")
 def test_sandbox_probe_real_hardened_ldd_is_read_only(real_probe_state):
     state, runtime = real_probe_state
     sentinel = runtime / "probe-must-not-write"

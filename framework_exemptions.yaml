@@ -61,35 +61,17 @@ hook_mutable_response:
 # nodes/<x>/agent_loop.py，条件 = 在此登记（rationale + framework owner 批准）。
 # tests/test_custom_agent_loop.py 断言实际存在的 custom loop 集合 == 此列表。
 custom_agent_loops:
-  - node_type: data
-    owner: cuib
-    # ⚠️ 2026-08-31 变更：批准时的前提**已经不成立**，登记如实改写。
-    #
-    # 原文写的是「Wrapper 模式（import run_default 包装框架默认 loop，保留全部
-    # 框架保证）… 代码审查确认非重写型 loop —— 正门制的标准放行案例」。PR #715
-    # （codex/data-sync）把 `run_default` 整个删掉了：现在的 data_agent_loop.py
-    # 是一条确定性流水线 + 受约束的 LLM 子代理，不再回落到框架 loop。
-    #
-    # 正门制的判据是 rationale 为真，而这张表只有 test_custom_agent_loop.py 在
-    # 比对**节点名集合**，从来没人核对过 rationale —— 于是一份已经作废的批准
-    # 理由可以原样躺着。改判据代价太大（"是不是 wrapper" 不机械可判），所以
-    # 这里只做一件机械能做的事：把事实写对，并把重新批准的问题摆到 framework
-    # owner 面前。
+  - node_type: writing
+    owner: scientific-writing
     rationale: >-
-      重写型 loop（2026-08-31 起）：确定性前处理流水线自己编排
-      requirement-analyst → designer → critic → approve → execute，LLM 只作为
-      受约束的子代理被直接调用，**不经过 core.agent_loop.run_loop**。
-      代价是明确的、已在代码里对齐：框架 loop 提供的装备（loop_hooks 触发、
-      模型工具面/轮循环、跨轮 scratchpad、定向层注入）在本节点上都不在场，
-      三道通用扫盘闸因此按 runs_the_framework_loop() 机械豁免它；
-      结构文件机械校验（issue #166）改由 run_loop 的 finally 显式兜底，
-      不再依赖 on_end hook。实现在 nodes/data/data_agent_loop.py，
-      agent_loop.py 仅为 discovery 入口。
-    approved_by: wangd
-    approved_at: "2026-07-02"
-    # 原批准针对 wrapper 模式；重写型形态待 framework owner 重新确认。
-    rewrite_since: "2026-08-31"
-    rewrite_reapproved_by: ""
+      Explicit complete-manuscript task owner wraps the ordinary Core loop,
+      one real runtime scientific-review child, same-author revision and actual
+      final-page observations. Legacy/focused/read-only/unknown requests retain
+      the normal loop. Provider messages, permissions, Stop, real pause recovery
+      and explicit finite cumulative turn limits remain Core-owned. Native
+      opinions and missing checks never grant approval or suppress draft export.
+    approved_by: project-owner
+    approved_at: "2026-11-29"
   - node_type: postprocess
     owner: scientific-visualization
     rationale: >-
@@ -144,6 +126,14 @@ blocking_check_aggregates:
 # 重新生成登记表骨架：
 #   python tests/test_model_commands_reach_the_os_through_one_throat.py
 subprocess_call_sites:
+  - file: core/run_history.py
+    sites: [producer_run_dir]
+    argv_source: framework
+    reason: "运行时在已知项目执行固定的 git worktree list，按已记录的产出者身份查找历史工作目录。"
+  - file: platform/backend/app/services/diagnostics_process.py
+    sites: [build_isolated]
+    argv_source: framework
+    reason: "后端启动固定的诊断构建模块；请求以数据交给子进程，后端负责取消、超时和回收。"
   - file: core/ssh_transport.py
     sites: [call, _windows_askpass]
     argv_source: framework
@@ -294,9 +284,9 @@ subprocess_call_sites:
       `asyncio.windows_utils.Popen`（overlapped 管道，proactor 才接得上），
       POSIX 走 `subprocess.Popen`；两条都在同一个函数里，所以它在名单上出现两次。
   - file: platform/backend/app/services/project_repository.py
-    sites: [_git_blob_bytes, _run_git]
+    sites: [_git_binary, _run_git]
     argv_source: framework
-    reason: "项目仓库 git plumbing：_run_git 是文本模式 git 的唯一出口（UTF-8/replace + C locale），_git_blob_bytes 按字节取 blob"
+    reason: "项目仓库 git plumbing：_run_git 是文本模式 git 的唯一出口（UTF-8/replace + C locale），_git_binary 处理 blob 的原始字节与 Git 对象 ID"
   - file: platform/backend/app/services/self_update.py
     sites: [why_the_payload_cannot_start]
     argv_source: framework
@@ -341,11 +331,16 @@ subprocess_call_sites:
     reason: "git 只读查询"
 
   # ── nodes/writing（owner qinp）──
-  - file: nodes/writing/tools/w_render.py
-    sites: [_convert_svg, _pdf_pages, hard_lines, hard_lines, hard_lines, hard_lines]
+  - file: nodes/writing/replay_measurement.py
+    sites: [main]
     argv_source: framework
     owner: qinp
-    reason: "渲染器：rsvg-convert 把卷宗里的 svg 转 pdf；pdftotext/pdfinfo 读本 run 编译出的 PDF 与暂存的图 PDF 做硬线（argv 全由框架拼，路径来自工作区）"
+    reason: "Standalone reproducibility program invoked by the reader. Runs the verified archived Python producer and ordered inputs in a temporary directory, outside the model tool loop."
+  - file: nodes/writing/tools/w_render.py
+    sites: [_pdf_pages, hard_lines, hard_lines, hard_lines, hard_lines]
+    argv_source: framework
+    owner: qinp
+    reason: "渲染器：pdftotext/pdfinfo 读本 run 编译出的 PDF 与暂存的图 PDF 做硬线（argv 全由框架拼，路径来自工作区）"
   - file: nodes/writing/tools/w_common.py
     sites: [figure_text_sample]
     argv_source: framework

@@ -149,13 +149,18 @@ def supervise(directory):
 
 
 def read_job(directory):
-    record = json.loads((directory / "record.json").read_text())
+    record_path = directory / "record.json"
+    record = json.loads(record_path.read_text())
     if record["state"] in ("launching", "running"):
         pid = record.get("supervisor_pid")
         if pid and identity(pid) != record.get("supervisor_identity"):
-            record.update(
-                state="lost", error="Supervisor is no longer alive; completion is unknown"
-            )
+            # A supervisor publishes its terminal receipt before exiting. It can
+            # finish between our first read and the process-identity observation.
+            record = json.loads(record_path.read_text())
+            if record["state"] in ("launching", "running"):
+                record.update(
+                    state="lost", error="Supervisor is no longer alive; completion is unknown"
+                )
         elif not pid and time.time() - record["created_at"] > 30:
             record.update(
                 state="unknown", error="Launch outcome is unknown; do not automatically resubmit"

@@ -86,11 +86,10 @@ class NodeHarness:
     # 检索 / 上下文预算
     memory_query: str = ""
     kb_query: str = ""
-    # 注意：max_context_tokens 是 summarizer 触发阈值（compress at threshold×0.7），
-    # 不是 API hard limit。设满了 = summarizer 永远不触发 = 长 session 必撞 API。
-    # 优先级：yaml 显式值 > LLM_CONTEXT_WINDOW env（后端按所选连接的
-    # context_window_tokens 注入）> 这个默认值。
+    # Explicit node/owner budgets constrain the request's physical model window.
+    # Loaded nodes without an override follow the selected model per request.
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS
+    context_window_from_model: bool = field(default=False, kw_only=True)
     max_output_tokens: int = 16384
     temperature: float = 0.7
 
@@ -214,46 +213,27 @@ class NodeHarness:
 
     @property
     def owes_post_node_review(self) -> bool:
-        """跑完是否要挂 reviewer（老字段与新字段的唯一合流点）。"""
-        if self.post_run_flow in ("none", "review_only"):
-            return False
-        return not self.skip_post_node_review
+        """Deprecated compatibility property: review is an explicit capability."""
+        return False
 
     @property
     def owes_post_node_flow(self) -> bool:
-        """跑完是否要登记 post-node flow（reviewer/curator/决策包整条链）。
-
-        False = 服务型：不进 pending_post_node_flow，因此也不会被
-        "上一个 flow 没走完就不许起新 producing 节点"那道门禁挡住 —— 那道门是
-        为科学产出的审查链设的，服务被消费方随时调用，卡在那里就没法用了。
-        """
-        return self.post_run_flow != "none"
+        """No node automatically owes a review/decision permit chain."""
+        return False
 
     @property
     def is_service(self) -> bool:
+        # Legacy role metadata remains readable; it grants no workflow authority.
         return self.post_run_flow == "none"
 
     @property
     def defers_decision_to_analysis(self) -> bool:
-        """跑完走 reviewer + curator，但**不**停下来问人 —— 顺延给下一个 Analysis。
+        """Retained for old callers; new work is never forcibly routed."""
+        return False
 
-        动机：Analysis ↔ Experiment 每转一圈就要人工答两次 decision，是纯粹的
-        决策疲劳；而 Analysis 本来就是"下一步做什么"的裁决者，让它连着裁决
-        实验结果，比把同一个判断切成"先问人、再问 Analysis"更顺。
-
-        红线：**只在 review 成功时顺延**。review 挂了（failed_awaiting_human）
-        照旧立刻出 REVIEW-FAILED decision package 并继续拦下游 —— 顺延的前提
-        是"有一份可信的独立审查"，没有审查就没有可顺延的东西。
-        """
-        return self.post_run_flow == "review_curate"
-
-    # v3.3（2026-07-09）：shell 探查专用模式。true → 本节点的框架版 run_bash
-    # **机械拒绝**一切写操作（重定向/tee/cp/mv/rm/mkdir/sed -i/pip install…）和
-    # 内联解释器（heredoc / python -c / bash -c）——只留真·只读探查
-    # （ls/grep/which/nproc/nvidia-smi/git status）。给"协调不干活"类节点
-    # （_orchestrator）用：此前"run_bash 只用于只读探查"是纯 prompt 文字，实测
-    # orchestrator 被 write_file 白名单弹回后直接绕道 run_bash heredoc 替
-    # producing 节点干活，零机械后果。
+    # Legacy field name for a read-only, network-isolated execution role.
+    # Python/CLI/subprocess methods are allowed; the runtime enforces the actual
+    # persistent write boundary rather than classifying command text.
     shell_probe_only: bool = False
 
     # 2026-08-31：协调者的交付写权。true → 本节点的 write_file/edit_file 除了

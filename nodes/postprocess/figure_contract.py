@@ -1,56 +1,9 @@
-"""图合同（figure contract）—— 「要求」和「像素」之间唯一的中间真相源。
+"""Optional figure plans, compiler input and diagnostic comparisons.
 
-## 病（2026-09-16 实证，project `astra` 8 版渲染）
-
-出图这条路上，所有**检查**都在看像素，所有**要求**都在自由文本里，两边从来
-没有对过账：
-
-- 审图 rubric 的 `forbidden_vlm_outputs` 第一条就是 `scientific correctness`，
-  prompt 写死 "do not infer … source fidelity" —— 它只审「渲染有没有坏」。
-- 于是 agent 朝着「不重叠不裁切」一路优化：第 1 版每个 PCIe Switch 扇出 4 条
-  线到 4 张 GPU（内容对、排版烂），第 8 版排版干净了，**4 条线塌成 1 条**，
-  上联从机箱边框而不是网卡引出，两颗 CPU 全程一条线都没有。
-- 没有任何东西比较第 N 版和第 N-1 版，所以这种回归不可见。
-
-根因不是「VLM 不够强」也不是「prompt 没写清楚」：是**图里的结构性事实从来
-没有被写下来过**。没写下来的东西，既不能被机械核对，也不能跨版本比较，更
-不能在渲染时被保证。
-
-## 药：合同先于像素，且合同就是渲染源
-
-一份 figure contract 是 agent 在写任何渲染代码之前声明的、机械可核的事实集。
-两种家族、两条落地路径，同一个概念：
-
-- **compiled 家族**（`schematic`）：合同**就是渲染源**。框架按声明的
-  nodes/edges/bands 算几何、画图。声明了 8 条边就画 8 条边 —— 图和声明
-  不可能分叉，因为它们是同一个东西。「忘了画一条线」这类缺陷在架构上消失。
-- **asserted 家族**（`quantitative` / `composite`）：统计图用代码画更合适，
-  所以合同不当渲染源，而是**断言**：渲染后读 matplotlib 的对象模型
-  （`fig.axes` / `ax.lines` / `get_yscale()`…）逐条核对。分叉被检测出来。
-
-两条路都落在同一条链上：**要求 → 断言 → 图 → 像素**，每一环机械地扣住下
-一环。
-
-## 为什么「合同不符」可以拒绝，而这不是判决复辟
-
-[[project_verdict_demolition]] 拆掉的是「够不够发表」这类**质量判决**：那归
-referee 与用户，不该由铸记录时算出的字段代答。
-
-合同核查问的是另一个问题：**你声明的和你做出来的是不是同一件事。** 声明
-「每张 GPU 一条边」却画出一条线，这不是「质量不够好」，是**自相矛盾** ——
-和 figure_hash 对不上时拒绝录入是同一类机械事实。所以：
-
-- 合同结构不自洽 / 断言不成立 → 拒绝铸记录（`VisualContractError`）；
-- 「这张图够不够好看 / 够不够发表」→ 仍然没有任何字段回答，仍归 referee。
-
-削弱合同（删条目、放松断言）逃不掉：合同逐版冻结，`contract_diff()` 把
-「上一版有、这一版没有」当作回归如实记账（见 tools/figure.py 的回归闸）。
-
-## Owner 说明
-
-`nodes/postprocess/` 的 owner 是 cuikl。本模块由架构组（wangd 指派）在
-2026-09-16 按「老板点名代办」例外实现，不是 owner 本人的声明；判断依据写在
-各函数的注释里，owner 有权直接改本文件。
+Executable compiler input still needs resolvable identifiers and valid syntax.
+Author assertions and editorial expectations are observations, never permission
+for saving, delivering or ending work. A source/code/file identity contradiction
+is handled separately by the provenance owner.
 """
 
 from __future__ import annotations
@@ -165,7 +118,6 @@ def font_floor_pt(medium: str, caller_min_font_pt: float | None = None) -> float
 
 #: 数据图（quantitative / composite）一张图最多几个面板。iter11 实测 8 面板
 #: 在 170mm 下刻度 5.2pt；4 面板是「一栏两行」还读得了的上限。超过就是两张图。
-MAX_PANELS = 4
 
 _AXIS_SCALES = ("linear", "log", "symlog", "logit")
 #: 「这根轴没有单位」要**明说**，不许留空 —— 留空分不清是忘了还是没有。
@@ -324,7 +276,7 @@ FAMILY_CHECKLIST: dict[str, tuple[str, ...]] = {
         "`400 Gbps`），这是它「看起来更专业」的主要来源之一。判据：**这条规格是"
         "读者看这个盒子时就想知道的吗**？是 → sublabel；只是分类 → 交给 role 和图例。",
         "**谁是主角**：`emphasis=primary` 标一两个，别的不写 —— 强调是相对关系，"
-        "需要一个安静的多数做底（全体 primary 会被当作自相矛盾拒绝录入）。"
+        "需要一个安静的多数做底（全体 primary 可能削弱视觉层次，作为质量反馈记录）。"
         "实测一张「两个 switch 各挂 4 张 GPU」的图，把两个 switch 标成 primary，"
         "全图立刻有了视觉重心。",
         # 这条原先写着「3 块≈画幅 1.0、4 块≈0.86」。**那是编的** —— 从 45 个
@@ -344,7 +296,7 @@ FAMILY_CHECKLIST: dict[str, tuple[str, ...]] = {
         "一句话的注记不要单独成块：分栏边框加标题条一块固定 55pt，而一行注记"
         "内容只有 17pt（效率 22%）。框架会把没标题的 note 块降级成页脚并点名提醒你。",
         "每条连线都是 edges 里声明的一条；框架按声明画，声明漏了图上就没有。",
-        "没有孤立节点：画在图上却不连任何东西的组件，要么补边，要么显式 isolated=true。",
+        "检查孤立节点是否符合科学含义；必要时连接或注明其独立性。",
         "detail_of 指的组必须在**另一个** block 里 —— 折叠形态和展开形态同栏，等于把"
         "同一个东西并排画两遍，「详见」也无处可指。",
         "多栏图里同一个东西的两种画法要连起来：概览栏那个盒子若是细节栏某个组的"
@@ -422,43 +374,19 @@ FAMILY_CHECKLIST: dict[str, tuple[str, ...]] = {
         "同一个型号，既占宽又让读者分不出谁是谁。",
     ),
     "quantitative": (
-        "**先问这张图印出来多大**：medium 由调用方的 constraints.width 绑定（没给按 "
-        "purpose 推）。渲染后框架按 figsize 换算每段文字的印刷字号：figsize 宽度不超过"
-        "版心（double_column 6.69in / single_column 3.31in）时字号 1:1；超过就按比例缩，"
-        "8pt 的刻度在 10in 宽的图里只剩 5.3pt —— 低于下限拒绝铸记录。declare 返回的 "
-        "render_guidance 里有这些数，照着写 figsize 和字号。",
-        f"**一张图最多 {MAX_PANELS} 个面板**：多了在声明时就拒绝。8 面板的全景图拆成"
-        "两张、或按模型/网络各一张，各自声明合同。",
-        "**≥2 条序列就必须有图例**：条目逐字等于 series[].label、不多不少不重复、整个"
-        "图例在画布之内 —— 渲染后从对象模型读 legend 对账。堆叠柱每类只标一次 label"
-        "（label=... if first else None），否则图例里出现 48 个重复条目。",
-        f"**每根轴写 label 与 unit**（分类/无量纲轴明写 {NO_UNIT!r}）：纸上要出现 "
-        "`Label (unit)` 至少一次（共享轴只标外侧面板是允许的）。",
-        "**配色用框架给的调色板**：渲染前框架已把 axes.prop_cycle 设成学术调色板，"
-        "不指定 color 就自动用它；要指定就从 render_guidance.palette 里挑（中性色可用于"
-        "参考线）。matplotlib 默认的橙蓝（#1f77b4/#ff7f0e）会被当作「没选过配色」拒绝。",
-        "每条序列绑定一个上游字段；序列数按图例条目（有标签的艺术家）机械读出，不按 "
-        "ax.bar 调用次数 —— 4 面板 × 4 组 × 6 根堆叠柱是 192 个 container、2 条序列。",
-        "坐标轴刻度（linear/log）、是否截断、误差棒语义都要声明 —— 核对读的是 Axes 对象模型。",
-        "不在本节点聚合/平滑/去异常值/算显著性；显示变换必须在渲染代码里可见。",
-        "把需求里每一条可数事实（几条序列、几个面板、哪个轴是什么）写成 assertion。",
-        "**同一个 request_id 最多渲染 3 次**：第 4 次返回「画不出合同要求的样子」和原因，"
-        "由调用方决定。所以先 execute_python 试画自查，定稿再 render_figure。",
+        "最终尺寸检查字体与图例可读性；默认调色板可按科学内容调整。",
+        "面板数量由叙事决定；多条序列可通过图例、直接标注或其他清晰编码区分。",
+        "轴标签、单位、刻度和不确定性语义应对应真实来源；问题记录为发现。",
+        "可选 assertions 可对 matplotlib 对象模型求值，不成立也保留真实图稿与失败结果。",
+        "不在绘图节点静默聚合、拟合、平滑或重算显著性。资源预算由 runtime 管理。",
     ),
     "composite": (
-        "**先问这张图印出来多大**：medium 由调用方绑定；渲染后按 figsize 换算每段文字的"
-        "印刷字号，低于下限拒绝。declare 返回的 render_guidance 里有 figsize 上限与字号下限。",
-        f"**一张图最多 {MAX_PANELS} 个面板**；≥2 条序列必须有图例（条目逐字等于 "
-        "series[].label，且在画布内）；配色从 render_guidance.palette 里选。",
-        "每个面板声明它讲什么、用哪些源数据；panel 数与 fig.axes 会被核对（colorbar 不算面板）。",
-        "有坐标轴的面板写 axes.x / axes.y 的 label 与 unit；纸上要出现 `Label (unit)`。",
-        "panel label 用专用留白带，不叠在数据上。",
-        "把需求里「几个面板、什么顺序」写成 assertion。",
-        "**同一个 request_id 最多渲染 3 次**：第 4 次返回「画不出合同要求的样子」和原因，"
-        "由调用方决定。先 execute_python 试画自查，定稿再 render_figure。",
+        "面板数量和版面按科学叙事决定；记录各面板来源与解释。",
+        "检查最终印刷尺寸、字体、图例与视觉层次；这些发现不影响保存和交付。",
+        "合同和断言是可选计划与诊断，缺席不能描述成科学通过。",
     ),
     "illustration": (
-        "**铁律：合同里声明的每个 id，必须在 SVG DOM 里以标记出现且恰好一次** —— "
+        "DOM 标记有助于对照合同的元素身份，建议每个 id 唯一 —— "
         "节点主形状 data-role+data-node、连线 data-edge-from/to、文字标签 data-label、"
         "组容器 data-group、占位框 data-placeholder。缺标记即 finding，断言会对着 DOM 核。",
         "角色色由框架发色（declare 返回的 role_colors），fill 或 stroke 其一承载即可；"
@@ -897,11 +825,19 @@ def normalize_contract(raw: Any, *, family: str) -> dict[str, Any]:
             )
             if str(item).strip()
         ],
-        "assertions": [
-            _normalize_assertion(item, index)
-            for index, item in enumerate(_require_list(body.get("assertions") or [], "assertions"))
-        ],
+        "assertions": [],
     }
+    raw_assertions = body.get("assertions") or []
+    if not isinstance(raw_assertions, list):
+        raw_assertions = [raw_assertions]
+    for index, item in enumerate(raw_assertions):
+        try:
+            out["assertions"].append(_normalize_assertion(item, index))
+        except (VisualContractError, TypeError, ValueError) as exc:
+            out.setdefault("assertion_issues", []).append({
+                "collector": "OB-CONTRACT-UNVERIFIED", "message": str(exc),
+                "assertion_index": index,
+            })
 
     if family in COMPILED_FAMILIES:
         # 平铺旧式（顶层直接写 nodes/groups/bands/edges）= 只有一个 diagram block
@@ -986,11 +922,6 @@ def normalize_contract(raw: Any, *, family: str) -> dict[str, Any]:
             _normalize_node(item, index)
             for index, item in enumerate(_require_list(body.get("nodes") or [], "nodes"))
         ]
-        if not nodes:
-            raise VisualContractError(
-                "an illustration contract must declare nodes: the contract is what "
-                "the SVG DOM gets checked against — an empty node list proves nothing"
-            )
         out["nodes"] = nodes
         out["groups"] = [
             _normalize_group(item, index)
@@ -1540,44 +1471,35 @@ def check_structure(contract: dict[str, Any]) -> None:
             if not edge[end].startswith("group:"):
                 degree[edge[end]] += 1
 
-    # 悬空组件：v1 的两颗 CPU 就死在这里 —— 画在图上、八版没有一条线、
-    # 八次审图无人报。现在它是一条机械拒绝。
-    # 「全都是主角」= 没有主角。强调是一个**相对关系**，它需要一个安静的多数
-    # 做底 —— 全体 primary 时这个声明无法成立，这是自相矛盾，不是审美判断
-    # （拒绝分支只加在自相矛盾上，这条落在那儿）。
-    emphasised = [n for n in nodes if n.get("emphasis") == "primary"]
-    if nodes and len(emphasised) == len(nodes):
-        raise VisualContractError(
-            "every node is emphasis=primary — emphasis is a relation, and a relation "
-            "that holds for everything distinguishes nothing. Mark the one or two "
-            "things the reader should look at first, and leave the rest unmarked "
-            f"({len(nodes)} nodes)."
-        )
+    # Emphasis and disconnected nodes are design observations, not parser errors.
 
-    # 引出线也是线。这条拒绝的理由是「画在图上、一条线都没有」—— 一个挂着
-    # annotation 的节点旁边就画着一支箭头加一句话，那个理由在它身上不成立，
-    # 于是拒绝也跟着撤销（同上面自环那条）。
-    #
-    # 2026-09-17：这不是假想。清单教的「图太密时把细节那层折叠到另一栏」，细节
-    # 栏朝外的连接**只能**写成 annotation（边是按 block 校验的，跨栏边不存在）。
-    # 按教的做，那些只朝外连的服务就全成了「孤儿」——框架教一个技法，然后拒绝
-    # 用了这个技法的合同。22 节点 / 65 边那张图的最优解就卡在这儿。
-    for annotation in contract.get("annotations") or []:
-        anchor = annotation.get("anchor")
-        if anchor in degree:
-            degree[anchor] += 1
 
-    orphans = sorted(
-        node["id"]
-        for node in nodes
-        if degree[node["id"]] == 0 and not node["isolated"]
-    )
-    if orphans:
-        raise VisualContractError(
-            f"nodes are drawn but connected to nothing: {orphans}; either declare the "
-            "edges that connect them, or mark them isolated=true if standing alone is "
-            "the intended meaning"
-        )
+def plan_design_findings(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    """Retain former style rejections as observations on the declared plan."""
+    messages = []
+    nodes = contract.get("nodes") or []
+    if nodes and all(node.get("emphasis") == "primary" for node in nodes):
+        messages.append("All nodes are emphasis=primary; visual hierarchy may be weak")
+    connected = {str(edge.get(end)) for edge in contract.get("edges") or [] for end in ("from", "to")}
+    for group in contract.get("groups") or []:
+        if "group:" + group["id"] in connected:
+            connected.update(_group_member_ids(contract, group["id"]))
+    connected.update(str(item.get("anchor")) for item in contract.get("annotations") or [])
+    isolated = [node["id"] for node in nodes if node["id"] not in connected and not node.get("isolated")]
+    if isolated:
+        messages.append(f"Nodes connected to nothing: {isolated}; check whether independence is intended")
+    for panel in contract.get("panels") or []:
+        if contract.get("family") == "quantitative":
+            for axis in ("x", "y"):
+                spec = (panel.get("axes") or {}).get(axis) or {}
+                if not spec.get("label") or not spec.get("unit"):
+                    messages.append(f"Panel {panel['id']} {axis} axis has no declared label or unit")
+    series = contract.get("series") or []
+    if len(series) > 1:
+        labels = [item.get("label") for item in series]
+        if any(not label for label in labels) or len(set(labels)) != len(labels):
+            messages.append("Multiple series have empty or repeated labels; check distinguishability")
+    return [{"collector": "OB-DESIGN", "message": message} for message in messages]
 
 
 def _check_asserted_structure(contract: dict[str, Any]) -> None:
@@ -1598,58 +1520,6 @@ def _check_asserted_structure(contract: dict[str, Any]) -> None:
                     f"series {item['id']!r} targets unknown panel {item['panel']!r}; "
                     f"declared panels: {panel_ids}"
                 )
-    if not panels and not series:
-        raise VisualContractError(
-            "an asserted-family contract must declare panels and/or series: without "
-            "them there is nothing for the object-model check to compare against"
-        )
-    # ── 数据图的设计合同（2026-09-18 iter11）──────────────────────────────
-    # 8 面板 5.2pt、y 轴无单位、六根柱无图例：这些过去只核「对象模型自洽」
-    # （面板数/序列数对得上），难看但自洽就通过。设计约束里能机械判的三件事
-    # 在这里判，其余（图例在场、字号、配色）渲染后从对象模型对账。
-    if len(panels) > MAX_PANELS:
-        raise VisualContractError(
-            f"{len(panels)} panels declared but a single figure carries at most "
-            f"{MAX_PANELS}: at print size every panel of an 8-panel figure is a "
-            "postage stamp (iter11 measured 5.2pt ticks). Split into several "
-            "figures — one per model / per network family — each with ≤ "
-            f"{MAX_PANELS} panels, and declare each as its own contract."
-        )
-    if contract.get("family") == "quantitative":
-        for panel in panels:
-            axes = panel.get("axes") or {}
-            for axis in ("x", "y"):
-                spec = axes.get(axis)
-                if not spec or not spec.get("label"):
-                    raise VisualContractError(
-                        f"panels[{panel['id']}].axes.{axis} must declare a label "
-                        "(what the axis measures): a reader cannot use an axis "
-                        "that is not named. Write axes={\"x\": {\"label\": ..., "
-                        f"\"unit\": ...}}, \"y\": {{...}}}}; the unit may be {NO_UNIT!r} "
-                        "for a categorical or dimensionless axis"
-                    )
-                if not spec.get("unit"):
-                    raise VisualContractError(
-                        f"panels[{panel['id']}].axes.{axis} must declare a unit "
-                        f"(e.g. 'ms', 'K', 'MPa') or explicitly {NO_UNIT!r} for a "
-                        "categorical / dimensionless axis. A number without a unit "
-                        "is not a measurement, and an empty field cannot tell "
-                        "'forgot' from 'has none'"
-                    )
-    if len(series) > 1:
-        labels = [item["label"] for item in series]
-        if any(not label for label in labels):
-            raise VisualContractError(
-                "every series must carry a label when a figure has more than one: "
-                "the legend is built from these labels, and a reader cannot tell "
-                "unlabelled series apart"
-            )
-        dupes = sorted({label for label in labels if labels.count(label) > 1})
-        if dupes:
-            raise VisualContractError(
-                f"series labels must be distinct, these repeat: {dupes} — two legend "
-                "entries with the same name are one entry to the reader"
-            )
 
 
 # ── 断言求值 ──────────────────────────────────────────────────────────────
@@ -1886,7 +1756,7 @@ def _assertion_head(assertion: dict[str, Any]) -> dict[str, Any]:
 
 
 def failed_assertions(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [item for item in results if not item.get("holds")]
+    return [item for item in results if item.get("holds") is False]
 
 
 def evaluate_svg_dom_assertions(
@@ -2558,9 +2428,9 @@ def _medium_schema() -> dict[str, Any]:
             "调用方在 constraints.width 里说了就按调用方的（你写了不同的会被拒）；"
             "没说时按 purpose 推（presentation→slide，其余→double_column）。"
             "**它有机械后果**：schematic 按它算「印出来之后最小的字还剩几 pt」，"
-            "低于该版心下限（印刷 7pt）在声明这一刻就拒绝并给出改法；"
+            "低于建议字号（印刷 7pt）时记录发现并给出改法；"
             "quantitative/composite 渲染后按 figsize 换算每段文字的印刷字号，"
-            "低于下限拒绝铸记录。画布的 pt 数就是物理英寸数 —— 一张 10 英寸宽的"
+            "低于建议值时保留质量发现。画布的 pt 数就是物理英寸数 —— 一张 10 英寸宽的"
             "图放进 170mm，8pt 的刻度只剩 5.3pt。"
         ),
     }
@@ -2664,7 +2534,7 @@ def contract_schema(family: str) -> dict[str, Any]:
                                     "图 / 地：primary=读者该先看的那一两个；"
                                     "muted=退成背景的陪衬（外部依赖、上下文）。"
                                     "不写=正常档，**多数节点都该不写** —— 强调是相对"
-                                    "关系，全体 primary 会被当作自相矛盾拒绝录入。"
+                                    "关系，全体 primary 可能削弱视觉层次，作为质量反馈记录。"
                                     "只动亮度与线宽，不动色相（色相已被「类别」占着）。"
                                 ),
                             },
@@ -2848,9 +2718,8 @@ def contract_schema(family: str) -> dict[str, Any]:
             "medium": _medium_schema(),
             "panels": {
                 "type": "array",
-                "maxItems": MAX_PANELS,
                 "description": (
-                    f"最多 {MAX_PANELS} 个面板；更多就拆成几张图各自声明。"
+                    "按科学叙事需要组织面板；检查最终印刷尺寸的可读性。"
                     "quantitative 的每个面板都要写 axes.x / axes.y 的 label 与 unit。"
                 ),
                 "items": {
@@ -3144,7 +3013,6 @@ def render_guidance(contract: dict[str, Any], *, medium: str, floor_pt: float) -
         "print_box_mm": [spec["w"], spec["h"]],
         "figsize_max_inches": [round(spec["w"] / 25.4, 2), round(spec["h"] / 25.4, 2)],
         "font_floor_pt": floor_pt,
-        "max_panels": MAX_PANELS,
         "palette": list(DATA_PALETTE),
         "neutrals": list(DATA_NEUTRALS),
         "legend_required": len(contract.get("series") or []) >= 2,
@@ -3166,9 +3034,9 @@ def render_guidance(contract: dict[str, Any], *, medium: str, floor_pt: float) -
             f"keep figsize within {spec['w'] / 25.4:.2f}×{spec['h'] / 25.4:.2f} in "
             "(then every fontsize prints 1:1); a wider figure is scaled down and its "
             f"smallest text must still be ≥ {floor_pt:.0f}pt",
-            "≥2 series ⇒ one legend whose entries are exactly series[].label, inside the canvas",
+            "Make multiple series distinguishable; legend wording and placement are editorial choices.",
             "each declared axis label `Label (unit)` must appear on at least one panel",
-            "series colours from the palette (omit color= to get it automatically)",
+            "The palette supplies defaults; use other colours when scientifically appropriate.",
         ],
     }
 

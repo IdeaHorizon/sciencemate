@@ -32,8 +32,7 @@ class _Channel(hs._WorkerChannel):
 
 def _session(channel) -> hs._ProjectHarnessSession:
     return hs._ProjectHarnessSession(
-        project_id="p", session_id="s", owner_user_id="u", backend_id="b", backend_fingerprint="f",
-        platform_context_hash=None, process=None, stderr_task=None, provider_secrets=[], channel=channel,
+        project_id="p", session_id="s", owner_user_id="u", platform_context_hash=None, process=None, stderr_task=None, provider_secrets=[], channel=channel,
     )
 
 

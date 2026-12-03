@@ -93,7 +93,8 @@ def _resolve_mesh_path(state: State, value: Any) -> Path | None:
     if candidate.is_file():
         return candidate.resolve()
     if not candidate.is_absolute():
-        roots = [Path(str(state.root))]
+        from nodes.data.workspace import work_root
+        roots = [work_root(state), Path(str(state.root))]
         workspace_root = getattr(state, "workspace_root", None)
         if workspace_root is not None:
             roots.insert(0, Path(str(workspace_root)))
@@ -907,7 +908,7 @@ register_tool(
                 "spec": {"type": "string", "default": "", "description": "用户原始网格/结构需求。"},
                 "discipline": {"type": "string", "default": "", "description": "可选学科；留空自动识别。"},
                 "mesh_type": {"type": "string", "default": "", "description": "可选网格类型；留空按学科和几何路由。"},
-                "case_dir": {"type": "string", "default": "", "description": "可选输出目录，最终限制在当前 state.root。"},
+                "case_dir": {"type": "string", "default": "", "description": "可选输出目录，限制在本节点工作目录的本次中间产物区；旧输入仅供读取。"},
                 "parameters": {"description": "JSON 对象或 JSON 字符串，包含几何、尺度、边界、密度和输出参数。"},
                 "operation": {
                     "type": "string",

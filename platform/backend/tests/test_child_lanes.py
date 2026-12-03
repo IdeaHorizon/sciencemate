@@ -427,3 +427,22 @@ def test_checkpointing_a_lane_that_is_not_open_is_a_clear_error(repository, sess
             node_type="experiment", run_id="run-1", run_status="completed",
             workspace_prefix="experiments", paths=["experiments/x.md"],
         )
+
+def test_research_owner_checkpoints_an_existing_manuscript_with_legacy_permissions(repository, session):
+    import yaml
+    from app.services.project_repository import ProjectRepositoryError
+
+    canonical = repository.project_path("p1")
+    policy = yaml.safe_load((canonical / "access/nodes.yaml").read_text())
+    assert policy["nodes"].pop("research")["write"] == ["paper"]
+    _write_and_commit(canonical, "access/nodes.yaml", yaml.safe_dump(policy), "Original author-only project")
+    (Path(session.path) / "paper/draft.tex").write_text("Revised science")
+    def select_draft():
+        return repository._validate_checkpoint_paths(
+            Path(session.path), project_id="p1", node_type="research", run_id="owner",
+            workspace_prefix="paper", paths=["paper/draft.tex"])
+    assert select_draft().paths == ["paper/draft.tex"]
+    policy["nodes"]["research"] = {"write": []}
+    _write_and_commit(canonical, "access/nodes.yaml", yaml.safe_dump(policy), "Restrict research author")
+    with pytest.raises(ProjectRepositoryError):
+        select_draft()

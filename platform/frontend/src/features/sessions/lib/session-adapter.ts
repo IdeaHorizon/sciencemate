@@ -26,6 +26,7 @@ export interface CanonicalSessionPayload {
   behindBy?: number;
   projectHeadRevisionId?: string | null;
   projectHeadRevision?: { id: string; revisionNo: number } | null;
+  researchWorkspace?: ResearchSession["researchWorkspace"];
   gitBranch?: string | null;
   gitBaseCommitSha?: string | null;
   gitHeadCommitSha?: string | null;
@@ -203,6 +204,7 @@ export function adaptCanonicalSession(
     headCommitSha: payload.headCommitSha ?? null,
     aheadBy: payload.aheadBy ?? 0,
     behindBy: payload.behindBy ?? 0,
+    researchWorkspace: payload.researchWorkspace ?? null,
     gitBranch: payload.gitBranch ?? null,
     gitBaseCommitSha: payload.gitBaseCommitSha ?? null,
     gitHeadCommitSha: payload.gitHeadCommitSha ?? null,

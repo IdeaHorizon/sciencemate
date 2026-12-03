@@ -1,5 +1,7 @@
 """Evidence-driven recovery of missing atomistic structures."""
 from __future__ import annotations
+from nodes.data.workspace import work_root
+
 
 import hashlib
 import json
@@ -1118,7 +1120,7 @@ async def recover_atomic_structure(
         # 判决拆除 O9（随根 store:468 降格，2026-08-31）：未评审执行照跑，
         # 产物打 plan_approval_status:unapproved。
         approval_stamp = witness_plan_approval(state, "recover_atomic_structure")
-    output_dir = state.root / ".data_node_work" / "generated" / "structures" / _slug(structure_name)
+    output_dir = work_root(state) / "generated" / "structures" / _slug(structure_name)
     output_dir.mkdir(parents=True, exist_ok=True)
     if operation == "reconstruct":
         if not can_reconstruct:

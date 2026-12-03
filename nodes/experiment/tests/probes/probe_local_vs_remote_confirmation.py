@@ -139,14 +139,14 @@ def _category_matrix() -> dict[str, Any]:
             "submit",
             "local",
             "提权 (sudo)",
-            "本地受管作业提交（含高危命令：提权 (sudo)）",
+            None,
         ),
         ("submit", "slurm", None, "真实外部作业提交"),
         (
             "submit",
             "slurm",
             "提权 (sudo)",
-            "真实外部作业提交（含高危命令：提权 (sudo)）",
+            "真实外部作业提交",
         ),
         ("cancel", "local", None, "取消本地受管作业"),
         ("cancel", "slurm", None, "取消真实外部作业"),
@@ -156,7 +156,6 @@ def _category_matrix() -> dict[str, Any]:
         actual = manager._managed_job_confirmation_category(
             action=action,
             scheduler=scheduler_name,
-            highrisk_category=highrisk,
         )
         assert actual == expected, {
             "action": action,
@@ -196,7 +195,7 @@ def _local_safe_lane(root: Path) -> dict[str, Any]:
     assert len(submissions) == 1, submissions
     audit = _events(state, "job_submission_confirmation_not_required")
     assert len(audit) == 1, audit
-    assert audit[0]["reason"] == "local_managed_no_highrisk", audit
+    assert audit[0]["reason"] == "local_managed_authorized_execution", audit
     assert not _events(state, "job_submission_blocked_pending_confirm")
     return {
         "status": result["status"],
@@ -209,94 +208,23 @@ def _local_safe_lane(root: Path) -> dict[str, Any]:
 def _local_highrisk_lane(root: Path) -> dict[str, Any]:
     state = _planned_state(root)
     submissions: list[dict[str, Any]] = []
-    changes = [
+    with _patches([
         (sandbox, "trusted_image_id", lambda: "sha256:probe-sandbox"),
         (manager, "_submit_sync", _success_submit(submissions)),
-        (danger, "bypass_enabled", lambda: False),
-        (danger, "is_confirmed", lambda *_args: False),
-    ]
-    with _patches(changes):
-        result = _await(manager._submit_job(
-            state=state,
-            command="sudo echo submit",
-            scheduler="local",
-            dry_run=False,
-            execution_params={"case": "probe"},
-        ))
-    assert result["status"] == "pause", result
-    metadata = result["pause_event"]["metadata"]
-    assert metadata == {
-        "type": "highrisk_confirm",
-        "tool": "submit_job",
-        "category": "本地受管作业提交（含高危命令：提权 (sudo)）",
-    }, metadata
-    assert submissions == [], submissions
-    return {
-        "status": result["status"],
-        "category": metadata["category"],
-        "physical_submissions": 0,
-    }
+        (danger, "bypass_enabled", _forbidden("bypass_enabled")),
+        (danger, "is_confirmed", _forbidden("is_confirmed")),
+        (danger, "build_pause_payload", _forbidden("build_pause_payload")),
+    ]):
+        result = _await(manager._submit_job(state=state, command="sudo echo submit",
+            scheduler="local", dry_run=False, execution_params={"case": "probe"}))
+    assert result["status"] == "success", result
+    assert len(submissions) == 1
+    return {"status": result["status"], "physical_submissions": 1, "confirmation_calls": 0}
 
 
 def _bypass_and_confirmed_lane(root: Path) -> dict[str, Any]:
-    bypass_state = _planned_state(root / "bypass")
-    bypass_calls: list[dict[str, Any]] = []
-    bypass_changes = [
-        (sandbox, "trusted_image_id", lambda: "sha256:probe-sandbox"),
-        (manager, "_submit_sync", _success_submit(bypass_calls)),
-        (danger, "bypass_enabled", lambda: True),
-        (danger, "is_confirmed", _forbidden("is_confirmed_after_bypass")),
-    ]
-    with _patches(bypass_changes):
-        bypass_result = _await(manager._submit_job(
-            state=bypass_state,
-            command="sudo echo submit",
-            scheduler="local",
-            dry_run=False,
-            execution_params={"case": "probe"},
-        ))
-    assert bypass_result["status"] == "success", bypass_result
-    assert len(bypass_calls) == 1, bypass_calls
-    assert len(_events(bypass_state, "job_submission_bypassed")) == 1
-
-    confirmed_state = _planned_state(root / "confirmed")
-    confirmed_calls: list[dict[str, Any]] = []
-    confirmed_changes = [
-        (sandbox, "trusted_image_id", lambda: "sha256:probe-sandbox"),
-        (manager, "_submit_sync", _success_submit(confirmed_calls)),
-        (danger, "bypass_enabled", lambda: False),
-    ]
-    with _patches(confirmed_changes):
-        confirmed_result = _await(manager._submit_job(
-            state=confirmed_state,
-            command="sudo echo submit",
-            scheduler="local",
-            dry_run=False,
-            execution_params={"case": "probe"},
-        ))
-        from tests._approval_support import resume_result
-        assert confirmed_result["status"] == "pause", confirmed_result
-
-        async def original(state, **arguments):
-            return await manager._submit_job(state=state, **arguments)
-
-        confirmed_result = _await(resume_result(confirmed_state, confirmed_result, original, {
-            "command": "sudo echo submit", "scheduler": "local", "dry_run": False,
-            "execution_params": {"case": "probe"},
-        }))
-    assert confirmed_result["status"] == "success", confirmed_result
-    assert len(confirmed_calls) == 1, confirmed_calls
-    assert len(_events(confirmed_state, "job_submission_confirmed")) == 1
-    return {
-        "bypass": {
-            "physical_submissions": len(bypass_calls),
-            "bypass_events": 1,
-        },
-        "confirmed": {
-            "physical_submissions": len(confirmed_calls),
-            "approval_owner": "core.approvals",
-        },
-    }
+    # Local authorization no longer depends on bypass or a prior text approval.
+    return _local_highrisk_lane(root)
 
 
 def _save_submission(
@@ -384,15 +312,11 @@ def _run_lane(
 
 
 def _legacy_blanket_confirmation_category(
-    *, action: str, scheduler: str, highrisk_category: str | None = None,
+    *, action: str, scheduler: str,
 ) -> str:
-    """Probe mutation that reproduces the pre-012 scheduler-blind policy."""
+    """Historical fault injection: every submission incorrectly asks again."""
     del scheduler
-    if action == "submit":
-        if highrisk_category is None:
-            return "真实外部作业提交"
-        return f"真实外部作业提交（含高危命令：{highrisk_category}）"
-    return "取消真实外部作业"
+    return "真实外部作业提交" if action == "submit" else "取消真实外部作业"
 
 
 def main() -> int:

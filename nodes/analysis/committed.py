@@ -32,12 +32,8 @@ from core.state import State
 
 
 def latest_prereg_content(state: State) -> str:
-    """预注册 head 的正文。没有预注册时返回空串（早期阶段，审计各自判 applicable）。"""
-    arts = state.list_artifacts("pre_registration")
-    if not arts:
-        return ""
-    rec = state.read_artifact(arts[-1]["id"]) or {}
-    return str(rec.get("content") or "")
+    from core.study_history import protocol_for_analysis
+    return (protocol_for_analysis(state) or {}).get("content") or ""
 
 
 def committed_falsifiers(state: State) -> list[dict[str, Any]]:

@@ -99,12 +99,10 @@ class Redactor:
     def __call__(self, data: bytes) -> tuple[bytes, int]:
         from app.services.redaction import scrub_secrets_in_text
 
-        data, count = self._rule.redact_values_counted(data, self._values)
-        text, hits = scrub_secrets_in_text(data.decode("utf-8", errors="surrogateescape"))
+        text, hits = scrub_secrets_in_text(data.decode("utf-8", errors="surrogateescape"), known_secrets=self._values)
         if hits:
             data = text.encode("utf-8", errors="surrogateescape")
-            count += hits
-        return data, count
+        return data, hits
 
 
 async def known_secret_values(db: AsyncSession) -> list[str]:
@@ -460,7 +458,7 @@ def write_diagnostics_bundle(
     now: datetime | None = None,
     environment: dict | None = None,
 ) -> DiagnosticsBundle:
-    """把诊断包写进一个临时文件。同步、会读大量文件 —— 调用方放到线程里跑。"""
+    """Write a redacted temporary ZIP; HTTP runs this inside its owned process."""
     generated = now or datetime.now(UTC)
     created = _as_utc(session_created_at) or generated
     since_local = created.astimezone().replace(tzinfo=None) - LOG_WINDOW_LEAD
@@ -554,7 +552,7 @@ def session_runs_root(project_id: str, session_id: str) -> Path | None:
     return runtime_path(worktree, "runs")
 
 
-def build_for_session(
+def arguments_for_session(
     *,
     project_id: str,
     session_id: str,
@@ -562,8 +560,8 @@ def build_for_session(
     session_created_at: datetime | None,
     secrets: Iterable[str],
     environment: dict | None = None,
-) -> DiagnosticsBundle:
-    """按这台后端的配置找齐来源，写出诊断包。同步 —— 放到线程里调。"""
+) -> dict:
+    """Resolve host configuration for the isolated collector; do not collect here."""
     from app.assembly import profile_name, the_backend_log_is_shared
     from app.config import the_data_root
     from app.version import installed_version
@@ -572,7 +570,7 @@ def build_for_session(
         version = installed_version()
     except Exception:  # 版本号读不到不该让人拿不到诊断包
         version = None
-    return write_diagnostics_bundle(
+    return dict(
         project_id=project_id,
         session_id=session_id,
         session_facts=session_facts,
@@ -585,3 +583,8 @@ def build_for_session(
         app_version=version,
         environment=environment,
     )
+
+
+def build_for_session(**kwargs) -> DiagnosticsBundle:
+    """Synchronous library entry point; HTTP uses an independently owned process."""
+    return write_diagnostics_bundle(**arguments_for_session(**kwargs))

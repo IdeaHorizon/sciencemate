@@ -72,8 +72,11 @@ async def test_search_audit_preserves_order_params_and_failures(tmp_path, monkey
     async def search(request, progress=None, **options):
         received_requests.append(dict(request))
         progress({"stage": "search", "raw_count": 2})
+        progress({"stage": "partial_results", "partial_result": {"papers": []}})
         if request["query"] == "fail":
             raise ValueError("fixture failure")
+        progress({"stage": "partial_results", "partial_result": {"papers": [{"title": "preview-only"}]}})
+        progress({"stage": "partial_results", "partial_result": {"papers": [{"title": "B"}, {"title": "A"}]}})
         return {"query": request["query"], "papers": [{"title": "B"}, {"title": "A"}],
                 "decomposed_queries": ["topic AND example"], "timings": {"total": 0.1}}
     request = {"query": "topic", "limit": 50, "api_key": "do-not-record", "request_id": "caller-request-1"}
@@ -85,6 +88,9 @@ async def test_search_audit_preserves_order_params_and_failures(tmp_path, monkey
     assert received_requests[0]["request_id"] == saved["request_id"] == "caller-request-1"
     assert saved["audit_id"] != saved["request_id"]
     assert saved["options"]["year_from"] == 2020
+    assert saved["first_preview"]["paper_count"] == 1
+    assert 0 <= saved["first_preview"]["elapsed_seconds"] <= saved["elapsed_seconds"]
+    assert "preview-only" not in json.dumps(saved)
     assert [p["title"] for p in saved["papers"]] == ["B", "A"]
     assert "do-not-record" not in json.dumps(saved)
     assert request == before
@@ -93,6 +99,7 @@ async def test_search_audit_preserves_order_params_and_failures(tmp_path, monkey
     records = [json.loads(p.read_text()) for p in (tmp_path / "search_audits").glob("*.json")]
     assert sorted(r["status"] for r in records) == ["completed", "failed"]
     failed = next(r for r in records if r["status"] == "failed")
+    assert "first_preview" not in failed
     assert received_requests[1]["request_id"] == failed["request_id"] == failed["audit_id"]
     monkeypatch.setattr(search_audit, "write_search_audit", lambda record: False)
     assert (await search(request))["strategy_diagnostics"]["audit_status"] == "write_failed"

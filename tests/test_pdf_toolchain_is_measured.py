@@ -11,8 +11,8 @@
    → 这台机器的事（toolchain_missing），编得过 → 稿子的事。
 2. 样本要真的代表平台模板的需求：模板用到的文档类、宏包、biblatex 选项，样本里都要有。
 3. 宏包从哪来（2026-09-24，Mac 随包 tectonic）：墙里断网，tectonic 一个包都取不到。只有
-   框架**自己写死**的样本能联网取包；断网编译失败而 TeX 一句没说（取包撞墙）时，唯一的
-   编译路径自己去取、再断网重编 —— 模型的稿子永远断网。
+   框架**自己写死**的样本能联网取包；明确缺构建依赖或在 TeX 诊断前失败时，唯一的
+   编译路径受控取一批、再断网重编一次 —— 模型的稿子永远断网。
 """
 
 from __future__ import annotations
@@ -178,14 +178,16 @@ def _needs(tex: str) -> dict:
 def test_the_sample_needs_everything_the_platforms_templates_need():
     from nodes.writing.renderers import render_template
 
-    templates = sorted(RENDERERS.glob("*/main.tex.tmpl"))
-    assert templates, f"没找到平台模板：{RENDERERS}"
-    for template in templates:
-        samples = [("zh", pdf_toolchain.PROBE_TEX), ("en", pdf_toolchain.PROBE_EN_TEX)]
-        for language, source in samples:
-            need = _needs(render_template(template.parent.name, language))
-            sample = _needs(source)
-            assert need == sample, (template, language, need, sample)
+    # A language-specific article must exercise its real renderer. Testing the
+    # Cartesian product once concealed the English numeric-comp mismatch.
+    samples = [("zh_article", "zh", pdf_toolchain.PROBE_TEX),
+               ("en_article", "en", pdf_toolchain.PROBE_EN_TEX)]
+    assert {path.parent.name for path in RENDERERS.glob("*/main.tex.tmpl")} == {
+        renderer for renderer, _, _ in samples}
+    for renderer, language, source in samples:
+        need = _needs(render_template(renderer, language))
+        assert need == _needs(source), (renderer, language, need, _needs(source))
+    assert "style=numeric-comp" in pdf_toolchain.PROBE_EN_TEX
     assert _needs(pdf_toolchain.PROBE_EN_TEX)["class"] == "article"
 
 
@@ -297,17 +299,13 @@ def test_an_empty_cache_is_filled_by_the_frameworks_samples_then_recompiled_offl
 
     run = _run_tex(tmp_path)
 
-    assert fake.calls == [
-        ("paper.tex", False),        # 模型的稿子：断网，撞墙
-        ("probe.tex", True),         # 框架的样本：联网取包
-        ("probe-en.tex", True),
-        ("probe-tikz.tex", True),
-        ("paper.tex", False),        # 同一份稿子：仍然断网，用刚取进来的包
-    ]
+    assert fake.calls == [("paper.tex", False),
+                          *[(name, True) for name in pdf_toolchain.ACQUISITION_PROBES],
+                          ("paper.tex", False)]
     assert (run.status, run.returncode) == ("done", 0)
 
 
-def test_a_tex_complaint_is_the_manuscripts_and_fetches_nothing(monkeypatch, tmp_path):
+def test_an_undefined_macro_is_the_manuscripts_and_fetches_nothing(monkeypatch, tmp_path):
     _with_tectonic(monkeypatch)
     fake = _Compiles(offline_fails=1, offline_log="! Undefined control sequence.\nl.12 \\foo\n")
     monkeypatch.setattr(latex, "_run_process", fake)
@@ -316,6 +314,203 @@ def test_a_tex_complaint_is_the_manuscripts_and_fetches_nothing(monkeypatch, tmp
 
     assert fake.calls == [("paper.tex", False)], "TeX 已经说了稿子哪里错：不是缓存的事，不取包"
     assert run.returncode == 1
+
+
+@pytest.mark.parametrize("filename,diagnostic", [
+    ("size11.clo", "! LaTeX Error: File `size11.clo' not found."),
+    ("ecrm1000.tfm", "! Font T1/cmr/m/n/10=ecrm1000 at 10.0pt not loadable: Metric (TFM) file or inst\nalled font not found."),
+    ("cmr9.tfm", "! Font OT1/cmr/m/n/9=cmr9 at 9.0pt not loadable: Metric (TFM) file or installed\n font not found."),
+    ("authoryear.bbx", "Package biblatex Info: ... file 'authoryear.bbx' not found.\n! Package biblatex Error: Style 'authoryear' not found."),
+    ("numeric.cbx", "Package biblatex Info: ... file 'numeric.cbx' not found.\n! Package biblatex Error: Style 'numeric' not found."),
+    ("natbib.sty", "! LaTeX Error: File `natbib.sty' not found."),
+    ("microtype.sty", "! LaTeX Error: File `microtype.sty' not found."),
+    ("lmodern.sty", "! LaTeX Error: File `lmodern.sty' not found."),
+])
+def test_explicit_missing_standard_dependencies_are_not_source_errors(
+        monkeypatch, tmp_path, filename, diagnostic):
+    _with_tectonic(monkeypatch)
+    fake = _Compiles(offline_fails=2, offline_log=diagnostic)
+    monkeypatch.setattr(latex, "_run_process", fake)
+    run = _run_tex(tmp_path)
+    assert [entry["file"] for entry in run.missing_dependencies] == [filename]
+    assert run.missing_dependencies[0]["origin"] == "toolchain_dependency_missing"
+    assert fake.calls == [("paper.tex", False),
+                          *[(name, True) for name in pdf_toolchain.ACQUISITION_PROBES],
+                          ("paper.tex", False)]
+    assert len(run.dependency_acquisitions) == 1
+    attempt = run.dependency_acquisitions[0]
+    assert attempt["started_at"] <= attempt["finished_at"]
+    assert attempt["status"] == "completed"  # fixed profiles ran; source still failed
+    assert attempt["offline_retries"] == 1
+
+
+@pytest.mark.parametrize("filename", ["part.tex", "refs.bib", "result.pdf", "figure.png"])
+def test_missing_manuscript_inputs_do_not_become_toolchain_dependencies(filename):
+    assert latex.missing_build_dependencies(f"! LaTeX Error: File `{filename}' not found.") == []
+
+
+def test_optional_lookup_warnings_do_not_mask_an_undefined_citep():
+    text = ("Package example Info: file 'optional.cfg' not found.\n"
+            "Package example Info: file 'error.cfg' not found.\n"
+            "Package biblatex Info: file 'optional.bbx' not found.\n"
+            "! Undefined control sequence.\nl.1 Text \\citep{probe}\n")
+    assert latex.missing_build_dependencies(text) == []
+
+
+def test_texs_missing_support_file_form_keeps_unknown_dependency_origin():
+    missing = latex.missing_build_dependencies("! I can't find file `private-style.sty'.")
+    assert missing[0]["file"] == "private-style.sty"
+    assert missing[0]["origin"] == "project_or_toolchain_dependency_missing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename,kind", [("microtype.sty", "toolchain_dependency_missing"),
+                                           ("private-journal.cls", "build_dependency_missing")])
+async def test_missing_build_resources_have_actionable_attribution_without_source_rewrites(
+        monkeypatch, tmp_path, filename, kind):
+    _with_latexmk(monkeypatch)
+
+    async def fail(state, command, cwd, timeout, **_):
+        return "done", 1, b"", f"! LaTeX Error: File `{filename}' not found.".encode()
+
+    monkeypatch.setattr(latex, "_run_process", fail)
+    result = await _compile(tmp_path / "run")
+    assert result["error_code"] == _errs.TOOLCHAIN_MISSING
+    assert result["failure_kind"] == kind
+    assert result["missing_dependencies"][0]["file"] == filename
+    assert "改源码" not in result["recovery"]
+    assert result["dependency_acquisitions"] == []
+
+
+def test_online_profiles_use_only_framework_bytes_in_separate_trees(monkeypatch, tmp_path):
+    _with_tectonic(monkeypatch)
+    (tmp_path / "paper.tex").write_text(r"\input{private-data}")
+    calls = []
+
+    async def fake(state, command, cwd, timeout, *, home, network):
+        name = command[-1]
+        calls.append((name, network))
+        assert home == "own" and "--untrusted" in command
+        if network:
+            assert cwd != tmp_path and not (cwd / "paper.tex").exists()
+            assert (cwd / name).read_text() == pdf_toolchain.ACQUISITION_PROBES[name]
+            assert (cwd / "probe.bib").read_text() == pdf_toolchain.PROBE_BIB
+            assert "--only-cached" not in command
+            return "done", 0, b"", b""
+        assert "--only-cached" in command
+        return "done", 1, b"! LaTeX Error: File `microtype.sty' not found.", b""
+
+    monkeypatch.setattr(latex, "_run_process", fake)
+    run = _run_tex(tmp_path)
+    assert len([entry for entry in calls if not entry[1]]) == 2
+    assert run.returncode == 1
+    assert (tmp_path / "paper.tex").read_text() == r"\input{private-data}"
+
+
+def test_measure_does_not_open_a_second_acquisition_loop(monkeypatch):
+    _with_tectonic(monkeypatch)
+    fake = _Compiles(offline_fails=100, offline_log="! LaTeX Error: File `microtype.sty' not found.")
+    monkeypatch.setattr(latex, "_run_process", fake)
+    record = asyncio.run(pdf_toolchain.measure())
+    assert not record["works"]
+    assert len(record["dependency_acquisitions"]) == 1
+    assert sum(network for _, network in fake.calls) == len(pdf_toolchain.ACQUISITION_PROBES)
+    assert sum(not network for _, network in fake.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_fixed_dependency_does_not_mask_the_retried_sources_undefined_citep(monkeypatch, tmp_path):
+    _with_tectonic(monkeypatch)
+    offline_calls = []
+
+    async def fake(state, command, cwd, timeout, *, home, network):
+        if network:
+            return "done", 0, b"", b""
+        offline_calls.append(command[-1])
+        said = ("! LaTeX Error: File `microtype.sty' not found." if len(offline_calls) == 1 else
+                "! Undefined control sequence.\nl.1 \\citep{probe}")
+        return "done", 1, said.encode(), b""
+
+    monkeypatch.setattr(latex, "_run_process", fake)
+    result = await _compile(tmp_path / "run")
+    assert result["error"] == "LaTeX 编译失败"
+    assert result.get("error_code") is None
+    assert "Undefined control sequence" in str(result["latex_errors"])
+    assert len(result["dependency_acquisitions"]) == 1
+
+
+def test_acquisition_timeout_stops_the_batch_and_records_the_attempt(monkeypatch):
+    _with_tectonic(monkeypatch)
+    calls = []
+
+    async def fake(state, command, cwd, timeout, *, home, network):
+        calls.append(timeout)
+        assert network and timeout <= pdf_toolchain.ACQUIRE_TIMEOUT_S
+        return "timeout", None, b"", b""
+
+    monkeypatch.setattr(latex, "_run_process", fake)
+    attempts = []
+    reason = asyncio.run(pdf_toolchain.acquire_packages(None, attempts=attempts))
+    assert len(calls) == 1 and reason
+    assert attempts[0]["status"] == "failed"
+    assert attempts[0]["resources"][0]["status"] == "timeout"
+
+
+def test_all_profiles_share_the_same_acquisition_deadline(monkeypatch):
+    _with_tectonic(monkeypatch)
+    monkeypatch.setattr(pdf_toolchain, "ACQUIRE_TIMEOUT_S", 10)
+    budgets = []
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        now = [1000.0]
+
+        async def fake(state, command, cwd, timeout, *, home, network):
+            budgets.append(timeout)
+            elapsed = min(4, timeout)
+            now[0] += elapsed
+            return ("timeout", None, b"", b"") if timeout < 4 else ("done", 0, b"", b"")
+
+        with monkeypatch.context() as scope:
+            scope.setattr(loop, "time", lambda: now[0])
+            scope.setattr(latex, "_run_process", fake)
+            attempts = []
+            reason = await pdf_toolchain.acquire_packages(None, attempts=attempts)
+        return reason, attempts
+
+    reason, attempts = asyncio.run(exercise())
+    assert budgets == [10, 6, 2]
+    assert reason and attempts[0]["status"] == "failed"
+    assert len(attempts[0]["resources"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_fallback_measurement_cannot_retry_a_failed_acquisition_again(monkeypatch, tmp_path):
+    _with_tectonic(monkeypatch)
+    fake = _Compiles(offline_fails=100, online_fails=True)
+    monkeypatch.setattr(latex, "_run_process", fake)
+    result = await _compile(tmp_path / "run")
+    assert result["error_code"] == _errs.TOOLCHAIN_MISSING
+    assert sum(network for _, network in fake.calls) == len(pdf_toolchain.ACQUISITION_PROBES)
+    assert len(result["dependency_acquisitions"]) == 1
+    assert result["dependency_acquisitions"][0]["status"] == "failed"
+
+
+def test_compatibility_profiles_cover_normal_article_capabilities():
+    for size in (10, 11, 12):
+        source = pdf_toolchain.ARTICLE_PROBES[f"probe-article-{size}.tex"]
+        assert rf"\documentclass[{size}pt]{{article}}" in source
+        assert r"\usepackage[T1]{fontenc}" in source
+        assert "microtype" in source and r"\footnotesize" in source and r"\tiny" in source
+    sources = "\n".join(pdf_toolchain.ARTICLE_PROBES.values())
+    assert "style=authoryear" in sources and "style=numeric]" in sources
+    assert r"\usepackage{lmodern}" in sources and r"\usepackage{natbib}" in sources
+
+
+def test_a_profile_change_invalidates_toolchain_observations(monkeypatch):
+    before = pdf_toolchain.identity()["samples_sha256"]
+    monkeypatch.setitem(pdf_toolchain.ACQUISITION_PROBES, "probe-article-11.tex", "changed fixed profile")
+    assert pdf_toolchain.identity()["samples_sha256"] != before
 
 
 def test_a_stale_log_from_an_earlier_round_does_not_count_as_this_rounds_complaint(
@@ -369,8 +564,11 @@ def test_the_measurement_fetches_through_the_same_path(monkeypatch, tmp_path):
     record = asyncio.run(pdf_toolchain.measure())
 
     assert record["works"] is True, record
-    assert fake.calls[0] == ("probe.tex", False) and fake.calls[-1] == ("probe-en.tex", False)
-    assert [network for _, network in fake.calls].count(True) == 3
+    assert fake.calls[0] == ("probe.tex", False)
+    assert fake.calls[-1] == (list(pdf_toolchain.ARTICLE_PROBES)[-1], False)
+    assert [network for _, network in fake.calls].count(True) == len(pdf_toolchain.ACQUISITION_PROBES)
+    assert len(record["dependency_acquisitions"]) == 1
+    assert all(profile["network"] is False for profile in record["profiles"])
 
 
 def _network_keyword(call: ast.Call) -> ast.expr | None:
@@ -450,3 +648,29 @@ def test_the_figure_sample_needs_everything_the_figure_backend_needs(monkeypatch
         assert need["class"] == sample["class"]
         assert not need["packages"] - sample["packages"], sorted(need["packages"] - sample["packages"])
         assert not need["libraries"] - sample["libraries"], sorted(need["libraries"] - sample["libraries"])
+
+
+def test_classic_bibtex_entry_error_survives_a_printed_partial_pdf():
+    diagnostic = ('"A. Journal" is a string literal, `journal\' is a missing field\n'
+                  "---they aren't the same literal types for entry Record2020\n"
+                  "while executing---line 3515 of file example.bst")
+    log = diagnostic + "\n(There were 2 error messages)\nOutput written on main.pdf (27 pages)."
+    assert latex.tex_errors(log) == [diagnostic]
+    assert latex.tex_errors("Warning--empty journal in Record2020\n(There was 1 warning)") == []
+    assert latex.tex_errors("Repeated entry---line 72 of file references.bib") == [
+        "Repeated entry---line 72 of file references.bib"]
+
+
+def test_successive_compiler_logs_with_identical_timestamps_are_current(tmp_path):
+    import os
+    path = tmp_path / "paper.log"
+    path.write_text("A complaint from an earlier compilation.")
+    timestamp = path.stat().st_mtime_ns
+    with latex._current_logs(tmp_path, "paper.tex") as (log, _):
+        assert not log.exists()
+        log.write_text("An actual error from this invocation.")
+        os.utime(log, ns=(timestamp, timestamp))
+    assert path.read_text() == "An actual error from this invocation."
+    with latex._current_logs(tmp_path, "paper.tex") as (log, _):
+        assert not log.exists()
+    assert path.read_text() == "An actual error from this invocation."

@@ -211,6 +211,7 @@ def project_run_authority(records: list[dict[str, Any]]) -> dict[str, Any] | Non
                 "task_assignment_kind": row.get("task_assignment_kind"),
                 "input_witness": row.get("input_witness"),
                 "node_input_digest": row.get("node_input_digest"),
+                "task_requirements": row.get("task_requirements"),
             }
         elif authority is not None and kind == "run_authority_refreshed":
             refreshed = row.get("authority")
@@ -267,6 +268,7 @@ def materialize_writable_roots(state: Any) -> dict[str, Any]:
     created: list[str] = []
     skipped: list[str] = []
     failures: list[dict[str, str]] = []
+    unavailable: list[dict[str, str]] = []
     try:
         try:
             from .path_roles import collect_path_roles
@@ -283,6 +285,17 @@ def materialize_writable_roots(state: Any) -> dict[str, Any]:
         if not str(path):
             continue
         try:
+            from core.sandbox import model_path_is_writable
+            if not model_path_is_writable(state, path):
+                unavailable.append({"role": str(role.role), "path": str(path),
+                                    "reason": "not_in_current_write_scope"})
+                continue
+            from .path_roles import matching_path_roles, IMMUTABLE_ROLES
+            if any(not match.writable or match.container_only or match.role in IMMUTABLE_ROLES
+                   for match in matching_path_roles(path.resolve(), state)):
+                unavailable.append({"role": str(role.role), "path": str(path),
+                                    "reason": "explicitly_protected_path_role"})
+                continue
             if path.is_dir():
                 skipped.append(f"{role.role}:exists")
                 continue
@@ -300,17 +313,17 @@ def materialize_writable_roots(state: Any) -> dict[str, Any]:
             failures.append({"role": str(role.role), "path": str(path),
                              "error": f"{type(exc).__name__}: {exc}"})
     return {"status": "error" if failures else "ready", "created": created,
-            "skipped": skipped, "failures": failures,
+            "skipped": skipped, "failures": failures, "unavailable_roles": unavailable,
             **({"error": "one or more writable roots could not be materialized"} if failures else {})}
 
 
 def _writable_roots(state: Any) -> list[str]:
     try:
-        from core.sandbox import write_roots_for
+        from core.sandbox import model_tool_roots
     except Exception:
         return []
     try:
-        return [str(p) for p in (write_roots_for(state) or [])]
+        return [str(p) for p in model_tool_roots(state)[0]]
     except Exception:
         return []
 
@@ -360,15 +373,25 @@ async def _classify_experiment_scope_for_bootstrap(state: Any, scope: dict[str, 
 
 
 async def establish(state: Any) -> dict[str, Any]:
-    """幂等：建立 scope（可派生时）、打开账本、冻结 obligations。返回一页纸需要的事实。"""
+    """先建立持久记录 owner，再收集任务事实和可选准备结果。"""
     hook_state = getattr(state, "hook_state", {})
+    # Establish the recording owner before any optional preparation. An
+    # unexpected preparation failure must not look like an uninitialized legacy
+    # run and thereby permit unrecorded effects on a later tool call.
+    led = _ledger.open_ledger(state, write=True, bootstrap=True)
     candidate = derive_scope(state)
     materialized = materialize_writable_roots(state)
-    led = _ledger.open_ledger(state, write=True, bootstrap=True)
     existing = None if led.read_only else project_run_authority(led.records())
     if existing is None:
         scope = dict(candidate)
         if not led.read_only:
+            # This is the original task in the existing A record. The optional
+            # obligations file is not its only copy. A Core contract identity
+            # authenticates formal bindings, not arbitrary mutable node inputs.
+            try:
+                requirements = _obligations.derive_from_inputs(state)
+            except (TypeError, ValueError) as exc:
+                requirements = {"status": "unavailable", "error_type": type(exc).__name__}
             led.append(
                 "run_bootstrap", a_schema_version=_A_SCHEMA_VERSION,
                 scope=scope["scope"], scope_status=scope["scope_status"],
@@ -382,6 +405,7 @@ async def establish(state: Any) -> dict[str, Any]:
                 task_contract=scope.get("task_contract"), input_witness=scope.get("input_witness"),
                 task_assignment_kind=scope.get("task_assignment_kind"),
                 node_input_digest=scope.get("node_input_digest"),
+                task_requirements=requirements,
             )
     else:
         scope = dict(existing)
@@ -407,7 +431,8 @@ async def establish(state: Any) -> dict[str, Any]:
                 and candidate.get("prereg_status") == "bound_valid"
                 and existing.get("prereg_status") == "invalid"
                 and (not same_prereg or blocker != candidate.get("startup_blocker"))):
-            scope = {**candidate, "schema_version": _A_SCHEMA_VERSION}
+            scope = {**candidate, "schema_version": _A_SCHEMA_VERSION,
+                     "task_requirements": existing.get("task_requirements")}
             led.append("run_authority_refreshed", authority=scope,
                        previous_prereg_status=existing.get("prereg_status"))
             blocker = scope.get("startup_blocker")
@@ -462,17 +487,19 @@ async def establish(state: Any) -> dict[str, Any]:
             envelope = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
     ready = False
     if not led.read_only:
-        minimal_ok = (str(ob.get("status")) in {"frozen", "already_frozen", "clarification_required"}
-                      and str(envelope.get("status")) in {"frozen", "already_frozen"}
-                      and materialized.get("status") == "ready")
-        if minimal_ok:
-            try:
-                _ledger.mark_bootstrap_ready(state)
-                ready = True
-            except Exception as exc:
-                ob = {**ob, "ready_error": f"{type(exc).__name__}: {exc}"}
+        # Recording readiness belongs to the durable runtime owner. Optional
+        # requirement snapshots, remote envelopes and individual work folders
+        # are not a license to perform unrelated local work. Each actual effect
+        # still checks its own inputs, scope, resources and durable action intent.
+        try:
+            _ledger.mark_bootstrap_ready(state)
+            ready = True
+        except Exception as exc:
+            ob = {**ob, "ready_error": f"{type(exc).__name__}: {exc}"}
         if ready:
-            led.append("bootstrap_ready")
+            led.append("bootstrap_ready", obligations_status=ob.get("status"),
+                       envelope_status=envelope.get("status"),
+                       materialize_status=materialized.get("status"))
         else:
             # 停在 initializing：writer 会拒绝执行并交 runtime 修（Codex 27 号 P0-1），
             # 不会把它当普通 v3 run，也不会退回旧协议。
@@ -490,7 +517,14 @@ async def establish(state: Any) -> dict[str, Any]:
 
 def one_page(state: Any, established: dict[str, Any]) -> str:
     inputs = _node_inputs(state)
-    source = _obligations.task_source(state)
+    try:
+        source = _obligations.task_source(state)
+        obligations = _obligations.frozen(state)
+    except (OSError, ValueError) as exc:
+        source, obligations = None, []
+        requirements_problem = type(exc).__name__
+    else:
+        requirements_problem = None
     goal = (source["text"] if source is not None else str(
         inputs.get("experiment_spec") or inputs.get("experiment_focus")
         or inputs.get("requested_work") or "（调用方没有给任务正文）").strip())
@@ -519,7 +553,8 @@ def one_page(state: Any, established: dict[str, Any]) -> str:
     lines += ["", "## 交付物"]
     from .delivery_transaction import MODEL_DELIVERY_CONTRACT
     lines.append("- " + MODEL_DELIVERY_CONTRACT["experiment_v3_delivery"])
-    obligations = _obligations.frozen(state)
+    if requirements_problem or established["obligations"].get("status") == "error":
+        lines.append("- 结构化要求快照未能准备，原始任务仍保留。按实际任务继续，核验缺口如实记录；不为补内部快照重跑已完成工作。")
     for ob in obligations:
         if (ob["kind"] == "artifact" and ob.get("required")
                 and str(ob.get("source", "")).startswith("node_inputs.")):
@@ -527,7 +562,7 @@ def one_page(state: Any, established: dict[str, Any]) -> str:
             owners = _producing_output_owners().get(ob["artifact_type"], set())
             if owners and "experiment" not in owners:
                 lines.append(f"- 调用方要求的 `{ob['artifact_type']}` 由 {' / '.join(sorted(owners))} 产出。"
-                             "引用既有产物或请对应节点提供；若这就是整项任务，直接退回父调度器。")
+                             "保留已有来源与真实 producer；类型目录用于发现能力，不因类型名阻止当前任务。")
     deliverables = [ob for ob in obligations if ob["kind"] != "artifact"]
     if deliverables:
         for ob in deliverables:
@@ -536,11 +571,9 @@ def one_page(state: Any, established: dict[str, Any]) -> str:
             elif ob["kind"] == "glob":
                 lines.append(f"- {ob['id']}：至少 {ob.get('min_count', 1)} 个匹配 `{ob['pattern']}` 的文件")
             elif ob["kind"] == "task":
-                lines.append("- 原始任务全文已保存；没有把模型解释或现有结果倒推为用户的成功标准。")
-                lines.append("- 按原任务执行并核验，调用 `finish` 时用 `verification` 忠实解释任务要求（无需逐字引用）、"
-                             "检查方法与真实证据；无需预先声明清单，也无需补内部分类字段。")
-                lines.append("- 检查方法是你的专业解释，不是用户追加要求或语义完整性的机械证明；"
-                             "只有具体业务要求确实含糊时才澄清那个问题。")
+                lines.append("- 原始任务全文已保存（无需逐字引用）。按原任务交付。"
+                             "无需预先声明检查。只有结果主张需要补充核验时，才在 `verification` 提供相应的方法。"
+                             "具体业务要求确实含糊且影响执行时，只询问那个问题。")
             else:
                 marker = f"，标准输出含 `{ob['expect_stdout_contains']}`" if ob.get("expect_stdout_contains") else ""
                 lines.append(f"- {ob['id']}：检查命令 `{ob['command']}` 退出码 {ob.get('expect_exit', 0)}{marker}（收尾时由框架自己跑一遍）")
@@ -549,7 +582,7 @@ def one_page(state: Any, established: dict[str, Any]) -> str:
                      "不要要求用户填写内部清单或分类字段。")
     else:
         lines.append("- （未冻结）")
-    lines += ["", "## 你能写哪里（目录已经建好）"]
+    lines += ["", "## 当前实际可写范围"]
     role_lines = []
     try:
         try:
@@ -558,12 +591,16 @@ def one_page(state: Any, established: dict[str, Any]) -> str:
             from tools.path_roles import collect_path_roles  # type: ignore
         for role in collect_path_roles(state):
             if getattr(role, "writable", False) and not getattr(role, "container_only", False):
-                role_lines.append(f"- {role.role}：`{role.path}`")
+                from core.sandbox import model_path_is_writable
+                if model_path_is_writable(state, role.path):
+                    role_lines.append(f"- {role.role}：`{role.path}`")
             elif not getattr(role, "writable", False):
                 role_lines.append(f"- {role.role}：`{role.path}`（只读）")
     except Exception:
         role_lines = []
-    lines += role_lines or [f"- {r}" for r in roots] or ["- （框架未报告可写根）"]
+    lines += [f"- {r}" for r in roots] or ["- （当前没有可用的模型写范围）"]
+    if role_lines:
+        lines += ["- 路径角色仅描述用途，不增加权限：", *role_lines]
     board = str(getattr(state, "scratchpad", "") or "").strip()
     if board:
         # 恢复 / 跨会话：把模型上次的工作计划带回来，醒目标注它是模型自己写的、非权威（Codex 44）
@@ -591,7 +628,7 @@ def one_page(state: Any, established: dict[str, Any]) -> str:
     except Exception:
         pass
     lines += ["", "## 怎么结束",
-              "- 干完（或干不下去）就调 `finish`：说 outcome、一段如实的摘要、实际交付了什么。",
+              "- 按实际完成情况直接交付已有结果，不必为结束补工具手续。需要结构化核验与专业交付时可调用 `finish`。",
               "- 框架自己核对交付物在不在、是不是本 run 写出的、检查命令过不过、作业是不是都终态了。",
               "- success 站不住时它会一次告诉你缺什么、哪些诚实的 outcome 可达；partial / failed / blocked / cancelled 永远可达。"]
     return "\n".join(lines)
@@ -654,7 +691,7 @@ def _on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
         env = established.get("envelope") or {}
         roots = established.get("materialized_roots") or {}
         return [LLMMessage(role="system", content=(
-            "[启动未完成] 框架还没建立完本 run 的目标与约束（交付物清单："
+            "[记录 owner 未就绪] 框架还不能可靠记录本 run 的执行（交付物快照："
             f"{ob.get('status')}{'，' + str(ob.get('reason')) if ob.get('reason') else ''}；授权包络：{env.get('status')}"
             f"{'，' + str(env.get('reason')) if env.get('reason') else ''}；可写根：{roots.get('status')}"
             f"{'，' + str(roots.get('error')) if roots.get('error') else ''}）。有副作用的动作会被拒绝；"

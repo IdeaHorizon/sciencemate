@@ -72,7 +72,7 @@ def _build_evolution_plan(
     if audit_feedback:
         actions.append(f"Address audit: {audit_feedback}")
     if hif_feedback:
-        actions.append(f"Address HIF: {hif_feedback}")
+        actions.append(f"Optional historical scoring feedback (not a scientific threshold): {hif_feedback}")
     if merge_with and mode == "synthesize":
         other = merge_with.get("claim_text") or merge_with.get("hypothesis_text") or ""
         actions.append(f"Merge with {merge_with.get('label', '?')}: {other[:200]}")
@@ -92,14 +92,14 @@ def _build_evolution_plan(
         "evolution_actions": actions,
         "example": strategy["example"],
         "rewrite_checklist": [
-            "新 claim 必须与原文有 ≥1 个非显然差异（新 regime / metric / mechanism）",
+            "Explain the actual scientific change and why it improves the question or prediction; no difference quota.",
             "**禁止**改写用户 locked_definitions 的类别名/定义/互斥关系；只能改预测与 falsifier",
             "仅对本次请求显式 locked_taxonomy / operation_categories 保留用户定义；文本候选不自动锁定 ontology",
             "文献 taxonomy 仅可作对照，不得替换用户分类表",
             "改数值 threshold 必须同步写 threshold_rationale（source_type + citation_or_derivation + scientific_meaning）；"
             "定性/存在性用 comparison=qualitative|exists|not_exists + 清晰判据",
             "禁止无依据的比例阈值（如随意 +20% / 2×）；无依据则改相对效应量、加 pilot 或 request_human_input",
-            "重写后必须再调 audit_hypothesis_vs_conclusions + audit_definition_fidelity + audit_threshold_grounding + audit_resource_feasibility + audit_cost_instrumentation",
+            "Use relevant audits only for a consequential uncertainty changed by this revision; preserve failed findings without a mandatory rerun bundle.",
             "若改了 prediction，更新 falsification_criteria_structured",
             "若合成两条，确保 scope 正交或 interaction 可检验",
         ],
@@ -182,11 +182,11 @@ register_tool(
         description=(
             "为候选 hypothesis 生成 Evolution 式 refine 计划（Co-Scientist Evolution 轻量版）。\n\n"
             "**Use when**：\n"
-            "  - audit 有 minor flag 或 HIF 25–44，值得 refine 而非丢弃\n"
-            "  - 两条高 HIF 候选机制互补，需 synthesize\n"
+            "  - 具体证据揭示值得改进的假设、适用域或测量问题\n"
+            "  - 两条候选机制互补，合成后有可检验的新预测\n"
             "  - deep verification 标记 non-fundamental assumption 错误\n\n"
             "**mode**: synthesize | simplify | regime_shift | analogy | assumption_repair\n\n"
-            "**注意**：本工具产出 rewrite 计划，不直接改 KB；agent 按计划重写后再 audit。\n"
+            "**注意**：本工具只产出 rewrite 建议，不直接改 KB；后续验证由实际问题决定，不要求固定复审链。\n"
             "**红线**：不得改写用户 locked_definitions（类别名/定义）；只能 sharpen 预测与 falsifier。\n"
             "改数值 threshold 必须同步写 threshold_rationale，禁止无依据比例阈值；"
             "定性/存在性勿硬编伪精确数字。"

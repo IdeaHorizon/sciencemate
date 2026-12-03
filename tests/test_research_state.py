@@ -25,7 +25,7 @@ def _state(tmp_path) -> State:
     return State(run_id="r1", node_type="hypothesis", root=tmp_path / "run")
 
 
-def _freeze_prereg(state: State, ids: list[str]) -> None:
+def _freeze_prereg(state: State, ids: list[str]) -> dict:
     """冻结的事实只有账本 freeze 行一个出处（`mark_frozen`）；save 里手写
     `frozen` 会被剥掉，`hypothesis_ids` 这类普通 metadata 照留。"""
     saved = state.save_artifact(
@@ -34,7 +34,8 @@ def _freeze_prereg(state: State, ids: list[str]) -> None:
         "\n".join(f"### {h} something falsifiable" for h in ids),
         metadata={"hypothesis_ids": ids},
     )
-    state.mark_frozen(saved["id"])
+    frozen = state.mark_frozen(saved["id"])
+    return {"artifact_id": saved["id"], "version": frozen["version"], "sha256": frozen["content_hash"]}
 
 
 # ── 版本链 ────────────────────────────────────────────────────────────
@@ -116,9 +117,9 @@ async def test_withdrawn_reason_split_by_frozen_commitment(tmp_path):
     assert any("withdrawn_reason" in a for a in unfrozen["advisories"])
 
     state2 = _state(tmp_path / "frozen")
-    _freeze_prereg(state2, ["H1"])
+    selector = _freeze_prereg(state2, ["H1"])
     frozen = await _update_research_state(
-        state2, verdict="continue",
+        state2, protocol_version=selector, verdict="continue",
         hypotheses=[{"id": "H1", "status": "withdrawn"}])
     assert frozen["status"] == "error"
     assert any("withdrawn_reason" in p for p in frozen["problems"])
@@ -159,11 +160,11 @@ async def test_inconclusive_does_not_require_evidence(tmp_path):
 @pytest.mark.asyncio
 async def test_frozen_prereg_hypotheses_must_all_be_listed(tmp_path):
     state = _state(tmp_path)
-    _freeze_prereg(state, ["H1", "H2", "H3"])
+    selector = _freeze_prereg(state, ["H1", "H2", "H3"])
     assert frozen_prereg_hypothesis_ids(state) == {"H1", "H2", "H3"}
 
     partial = await _update_research_state(
-        state, verdict="continue",
+        state, protocol_version=selector, verdict="continue",
         hypotheses=[{"id": "H1", "status": "active"}])
     assert partial["status"] == "error"
     assert any("H2" in p and "H3" in p for p in partial["problems"])
@@ -336,54 +337,27 @@ class _Ctx:
 
 
 @pytest.mark.asyncio
-async def test_finish_gate_blocks_when_frozen_prereg_has_no_new_state(tmp_path):
-    from nodes.analysis.hooks import _research_state_before_finish
+@pytest.mark.parametrize("frozen,has_state", [(False, False), (True, False), (True, True)])
+async def test_analysis_receives_current_scientific_context_once_and_can_finish(tmp_path, frozen, has_state):
+    from core.loader import load_harness
+    from core.loop_hooks import get_loop_hook
+    from nodes.analysis import hooks  # Registers the Analysis entry point.
 
     state = _state(tmp_path)
-    _freeze_prereg(state, ["H1"])
-    state.hook_state["_research_state_baseline_version"] = 0
-
-    blocked = await _research_state_before_finish(_Ctx(state))
-    assert blocked is not None
-    assert "收尾被拦下" in blocked[0].content
-
-    await _update_research_state(
-        state, verdict="continue", hypotheses=[{"id": "H1", "status": "active"}])
-    assert await _research_state_before_finish(_Ctx(state)) is None
-
-
-@pytest.mark.asyncio
-async def test_finish_gate_silent_before_any_freeze(tmp_path):
-    """还没冻结协议 = 还没有科学产出，不该拦。"""
-    from nodes.analysis.hooks import _research_state_before_finish
-
-    state = _state(tmp_path)
-    assert await _research_state_before_finish(_Ctx(state)) is None
-
-
-@pytest.mark.asyncio
-async def test_finish_gate_requires_a_NEW_version_this_round(tmp_path):
-    """已有 v1 但本轮没更新 → 仍要拦。否则第二轮可以什么都不做就收尾。"""
-    from nodes.analysis.hooks import _research_state_before_finish
-
-    state = _state(tmp_path)
-    _freeze_prereg(state, ["H1"])
-    await _update_research_state(
-        state, verdict="continue", hypotheses=[{"id": "H1", "status": "active"}])
-    state.hook_state["_research_state_baseline_version"] = 1
-
-    blocked = await _research_state_before_finish(_Ctx(state))
-    assert blocked is not None and "收尾被拦下" in blocked[0].content
-
-
-def test_round_briefing_says_first_round_then_next_round(tmp_path):
-    from nodes.analysis.hooks import _analysis_round_briefing
-
-    state = _state(tmp_path)
-    first = _analysis_round_briefing(_Ctx(state))
-    assert first is not None and "第 1 轮" in first[0].content
-    # 同一 state 只注入一次
-    assert _analysis_round_briefing(_Ctx(state)) is None
+    if frozen:
+        _freeze_prereg(state, ["H1"])
+    if has_state:
+        await _update_research_state(
+            state, verdict="continue", hypotheses=[{"id": "H1", "status": "active"}])
+    harness = load_harness("analysis")
+    assert "analysis_round_state" in harness.loop_hooks
+    hook = get_loop_hook("analysis_round_state")
+    ctx = _Ctx(state)
+    first, = hook.on_turn_start(ctx)
+    assert "analysis context" in first.content
+    assert ("version=1" if has_state else "version=None") in first.content
+    assert hook.on_turn_start(ctx) is None
+    assert hook.on_before_finish(ctx) is None
 
 # ↓ 部分测试已随 #627（QC 判定层整体退场，core/quality_checks.py 删除）移除：
 #   它们的被测对象是该层本身（_try_mechanical_fastpath）。层删了测试跟着走。

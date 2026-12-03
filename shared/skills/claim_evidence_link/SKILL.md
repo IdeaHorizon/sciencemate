@@ -1,43 +1,26 @@
 ---
 name: claim_evidence_link
-description: |
-  防止幻觉式叙述的硬规则。当你在研究状态、证据记录或 manuscript 里
-  下定量结论时按本指引做：每个定量陈述必须能指到一个具体 chunk_id（artifact 走
-  freeze_artifact，冻结返回里带 chunk_id）或外部 URI（doi:/arxiv:/https:）作为 source。
-  不要用在：写 hypothesis / 设计文档 / 主观心得 —— 那些非定量陈述用
-  按本节点的设计产物或 memory_note 记录，不由本 skill 授予 KB 写权。
+description: 让研究陈述可追溯到实际来源，区分观测、推断与未知；内部定位不混入论文正文。
 applies_when:
-  - 写研究状态、观察记录、writing 节点的论文或任何含定量结论的产出
-  - 上游有 artifact 可读，需要把结论锚定到证据
+  - 编写研究记录、观察、论文或核查定量结论
 tools_used:
   - list_artifacts
   - read_artifact
-expected_outcome: 产出中**每一条**定量 claim 都标注了来源 artifact + 定位
+expected_outcome: 能定位到实际证据的陈述，以及明确的支持范围和缺口
 status: validated
 relevant_concepts: []
 ---
 
-## 工作流
+按实际授予的能力读取项目文件、artifact 或外部文献。保留原始文件身份和版本，
+定位到表格、行列、段落、图或计算回执，核对数值、单位、比较对象和条件。
+可用来源并不限于 chunk_id；不为开始写作或保存草稿强制 freeze、入 KB 或复制内部 JSON。
 
-只读当前节点可见产物，用 `list_artifacts` / `read_artifact` 获取；已绑定工作区文件可用
-`read_file`。`read_external_artifact` 仅在本节点实际授予该能力时使用。不可见的来源让调用方
-转交，或在获准调用 Literature 时委派查证；不要绕项目边界，也不要求开放额外读写权限。
-Observation 只写自己的证据记录；KB 的 create_claim 由 _curator 采纳时执行。
+找不到来源时不要把猜测写成已证实结果。可以删去无依据的具体结论、收窄表述、
+明确是推断，或在工作记录中标为待核实；现有草稿和证据仍可交付。
+文件哈希证明来源身份，不能证明来源支持某个科学结论。多个来源冲突时保留冲突。
 
-1. **拿 artifact 全景**：用 `list_artifacts` 列出本节点可见的上游 artifact id
-2. **起草 claim**：写下你的断言（"X 比 Y 高 23%"，"p < 0.05"，"effect size = 0.42 ± 0.05"）
-3. **逐条溯源**：对**每一条** claim，找出：
-   - 来自哪个 artifact（artifact id）
-   - 哪一段、哪一个数值（具体定位，e.g., table 2, row 3）
-4. **标注来源**：在 claim 末尾用 markdown 行内括号或脚注注明：
-   - 例：`X 比 Y 高 23%（see experiment_log__run42, table 2, row 3）`
-5. **无证据的处理**：找不到证据的 claim → 要么删掉，要么显式标注 `unsupported — derived from inference`。**绝不**让 unsupported claim 静默通过
-6. **（可选）KB 入库**：如果项目启用了 KB，让 _curator 节点之后把每条 claim 用 `create_claim(claim_text=..., sources=[...])` 入 KB
+论文使用读者可理解的参考文献、图表号与方法说明。内部 artifact ID、路径、回执 JSON 和
+审计状态放在内部来源映射或研究记录，不直接充当面向读者的论证。
 
-## Pitfalls
-
-- **claim 的 source 字段不能是 run-local artifact id**（v2 强制）—— 要先 `freeze_artifact`
-  把 artifact 内容固化，冻结返回里带 `chunk_id`，用它作 source（没有单独的登记工具）
-- 抽象 claim（"该方法有效"）必须能分解到具体数值/观察，否则不算 evidence-linked
-- 引用工具结果而非"我记得"
-- 一个 claim 跨多个 source 时全部列出来，单 source 的弱 claim 在 report 里要标 confidence=low
+只有实际需要不可变引用、复现快照或已有接口要求时才冻结对应版本。
+不能改写历史来源来适配新结论。本 skill 不授予额外读写能力或科学终态权。

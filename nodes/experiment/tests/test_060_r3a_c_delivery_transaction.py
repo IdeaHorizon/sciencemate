@@ -344,7 +344,7 @@ def test_delivery_cross_field_matrix_rejects_false_or_unexplained_claims(tmp_pat
     assert caught.value.code == "delivery_envelope_invalid"
 
 
-def test_manifest_and_frozen_record_metadata_drift_fail_closed(tmp_path):
+def test_manifest_and_frozen_record_metadata_drift_fail_closed(tmp_path, restore_legacy_freeze):
     state, led = _state(tmp_path)
     proposed = _manifest(state)
     proposed["artifacts"]["raw_results"]["metadata"]["schema_version"] = 2
@@ -357,19 +357,18 @@ def test_manifest_and_frozen_record_metadata_drift_fail_closed(tmp_path):
     clean_state, clean_ledger = _state(tmp_path / "clean")
     sealed = tx.settle_delivery(clean_state, clean_ledger, _manifest(clean_state))
     raw_id = sealed["artifact_ids"]["raw_results"]
-    clean_state.mark_frozen(raw_id, metadata_patch={"scope": "scientific"})
+    restore_legacy_freeze(clean_state, raw_id, scope="scientific")
     with pytest.raises(tx.DeliveryTransactionError) as caught:
         tx.settle_delivery(clean_state, clean_ledger, None)
     assert caught.value.code == "closure_head_mismatch"
     assert "metadata" in caught.value.facts["mismatches"]
 
 
-def test_a_second_freeze_timestamp_is_detected_as_identity_drift(tmp_path):
+def test_a_second_freeze_timestamp_is_detected_as_identity_drift(tmp_path, restore_legacy_freeze):
     state, led = _state(tmp_path)
     sealed = tx.settle_delivery(state, led, _manifest(state))
     raw_id = sealed["artifact_ids"]["raw_results"]
-    state.mark_frozen(raw_id, metadata_patch=dict(
-        tx.read_manifest(state)["artifacts"]["raw_results"]["metadata"]))
+    restore_legacy_freeze(state, raw_id)
     with pytest.raises(tx.DeliveryTransactionError) as caught:
         tx.settle_delivery(state, led, None)
     assert caught.value.code == "closure_head_mismatch"

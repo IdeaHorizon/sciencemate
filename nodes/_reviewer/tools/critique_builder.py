@@ -46,6 +46,7 @@ incomplete、review 门卡死，触发了后面 orchestrator 自产 critique 的
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -61,6 +62,10 @@ _ACTIONS = (
     "add_concern",
     "add_strength",
     "record_question",
+    "record_revision_assessment",
+    "record_revision_assessments",
+    "record_claim_check",
+    "record_claim_checks",
     "set_scores",
     "set_project_synthesis",
     "add_actionable_next_step",
@@ -85,8 +90,15 @@ _PROJECT_STEP_ACTIONS = (
 )
 
 
+_PRINTED_EVIDENCE = {"type": "object", "properties": {
+    "inspection_id": {"type": "string"}, "page": {"type": "integer", "minimum": 1}},
+    "required": ["inspection_id", "page"], "additionalProperties": False,
+    "description": "For a claim about what the final PDF shows, cite the actual visual inspection and printed PDF page. State what the pixels show in rationale. Empirical interpretations need their scientific sources as well."}
+
+
 def _review_subject_snapshot(state: State, artifact_id: str) -> dict[str, Any]:
     """Resolve and hash the exact review subject; names are never sufficient."""
+    artifact_id = state.resolve_artifact_id(artifact_id) or artifact_id
     record = state.read_artifact(artifact_id)
     if record is None:
         raise ValueError(f"artifact_under_review not found: {artifact_id}")
@@ -126,13 +138,16 @@ def _review_subject_snapshot(state: State, artifact_id: str) -> dict[str, Any]:
     # 「manuscript 评审必须同时有 review+clean 两个 PDF」已删（判决拆除批 3w，
     # critique_builder.py:123 档一：重复抄件+让同行评审做不成——变体齐不齐由
     # writing 侧披露，评审绑的是**实际存在**的那些字节）。
-    return {
+    subject = {
         "artifact_id": artifact_id,
         "artifact_type": record.get("type"),
         "version": record.get("version"),
         "content_hash": content_hash,
         "pdf_variant_sha256": pdf_hashes,
     }
+    if metadata.get("evidence_revision"):
+        subject["evidence_revision"] = metadata["evidence_revision"]
+    return subject
 
 
 def _draft(state: State) -> dict:
@@ -146,7 +161,7 @@ def _draft(state: State) -> dict:
 
 
 def _summarize(d: dict) -> dict:
-    """草稿现状（status / 每次调用后回给模型，便于它知道还缺什么）。"""
+    """Describe saved findings; missing opinions are not finalize prerequisites."""
     missing = []
     if not d.get("verdict"):
         missing.append("verdict（set_verdict）")
@@ -161,12 +176,45 @@ def _summarize(d: dict) -> dict:
             if c.get("severity") == "critical"),
         "n_strengths": len(d.get("strengths") or []),
         "n_question_findings": len(d.get("question_findings") or []),
+        "n_revision_assessments": len(d.get("revision_assessments") or []),
+        "n_final_claim_checks": len(d.get("final_claim_checks") or []),
         "recommended_action": (d.get("recommended_action") or {}).get("action"),
         "project_verdict": d.get("project_verdict"),
         "project_mode": d.get("project_mode"),
         "n_actionable_next_steps": len(d.get("actionable_next_steps") or []),
-        "missing_before_finalize": missing,
+        "unrecorded_optional_fields": missing,
     }
+
+
+def _apply_bound_findings(d: dict, checked: list[dict], context: dict, *, is_revision: bool) -> None:
+    """Apply already validated findings; shared by complete and legacy input."""
+    key, identity = ("revision_assessments", "prior_concern_id") if is_revision else ("final_claim_checks", "target_id")
+    rows = d.setdefault(key, [])
+    for finding in checked:
+        rows[:] = [row for row in rows if row[identity] != finding[identity]]
+        rows.append(finding)
+        if is_revision:
+            identifier = finding["prior_concern_id"]
+            d["concerns"][:] = [row for row in d["concerns"]
+                                if (row.get("revision_origin") or {}).get("prior_concern_id") != identifier]
+            if finding["disposition"] in {"maintained", "unverified"}:
+                old = next(row for row in context["prior_concerns"] if row["concern_id"] == identifier)
+                concern = {key: value for key, value in old.items()
+                           if key not in {"concern_id", "concern_hash", "prior_index"}}
+                concern.update(concern_id=_concern_id(d), description=finding["rationale"],
+                               references=finding["references"],
+                               revision_disposition=finding["disposition"],
+                               revision_origin={"prior_critique": context["prior_critique"],
+                                                "prior_concern_id": identifier,
+                                                "prior_concern_hash": finding["prior_concern_hash"]})
+                d["concerns"].append(concern)
+
+
+def _concern_id(d: dict) -> str:
+    """Stable within this immutable critique, even when a draft finding changes."""
+    sequence = max(int(d.get("_concern_sequence") or 0), len(d.get("concerns") or [])) + 1
+    d["_concern_sequence"] = sequence
+    return f"C{sequence}"
 
 
 async def _compose_review_critique(
@@ -180,6 +228,7 @@ async def _compose_review_critique(
     unverified_checks: list[str] | None = None,
     # add_concern
     severity: str | None = None,
+    issue_type: str = "",
     title: str = "",
     description: str = "",
     suggestion: str = "",
@@ -200,6 +249,16 @@ async def _compose_review_critique(
     question_reason: str = "",
     previous_review_id: str = "",
     previous_review_version: int | None = None,
+    # evidence-bound revision dialogue and final manuscript targets
+    prior_concern_id: str = "",
+    disposition: str = "",
+    rationale: str = "",
+    printed_evidence: dict | None = None,
+    references: list[dict] | None = None,
+    revision_assessments: list[dict] | None = None,
+    target_id: str = "",
+    claim_status: str = "",
+    claim_checks: list[dict] | None = None,
     # set_scores
     scores: dict | None = None,
     # set_project_synthesis
@@ -224,6 +283,8 @@ async def _compose_review_critique(
     source_node_type: str = "",
     **_: Any,
 ) -> dict:
+    if artifact_under_review and hasattr(state, 'resolve_artifact_id'):
+        artifact_under_review = state.resolve_artifact_id(artifact_under_review) or artifact_under_review
     # 取值契约归 schema（判决拆除三波）：action / verdict / severity /
     # project_verdict / mode / step_action / recommended_action 的 enum 与
     # confidence 的 [0,1] 区间都声明在 parameters_schema 里，`execute()` 派发口
@@ -240,6 +301,34 @@ async def _compose_review_critique(
 
     if action == "status":
         return {"status": "success", "draft": _summarize(d)}
+
+    if action in {"record_revision_assessment", "record_revision_assessments", "record_claim_check", "record_claim_checks"}:
+        from core.review_revision import claim_check, revision_assessment, subject_context
+
+        if not artifact_under_review.strip():
+            return {"status": "error", "error": "Evidence-bound findings need the current artifact_under_review"}
+        if d.get("_revision_subject_id") not in {None, artifact_under_review}:
+            return {"status": "error", "error": "Cannot mix findings for different review subjects; finalize or reset this draft"}
+        is_revision = action.startswith("record_revision")
+        batch = (revision_assessments if action == "record_revision_assessments" else
+                 claim_checks if action == "record_claim_checks" else
+                 [{"prior_concern_id": prior_concern_id, "disposition": disposition,
+                   "rationale": rationale, "references": references, "printed_evidence": printed_evidence}] if is_revision else
+                 [{"target_id": target_id, "status": claim_status,
+                   "rationale": rationale, "references": references, "printed_evidence": printed_evidence}])
+        if not isinstance(batch, list) or not batch:
+            return {"status": "error", "error": "Provide a nonempty findings list; small batches avoid long tool-call arguments"}
+        try:
+            # Validate the complete batch before changing the draft.
+            checked = [(revision_assessment if is_revision else claim_check)(state, artifact_under_review, row)
+                       for row in batch]
+            _, context = subject_context(state, artifact_under_review)
+        except (OSError, ValueError, TypeError) as exc:
+            return {"status": "error", "error": str(exc)}
+        d["_revision_subject_id"] = artifact_under_review
+        _apply_bound_findings(d, checked, context, is_revision=is_revision)
+        return {"status": "success", "recorded": checked, "draft": _summarize(d),
+                "note": "These are current independent reviewer judgments with actual source bindings, not automatic scientific validation."}
 
     if action == "record_question":
         from core.review_reuse import record_question
@@ -296,6 +385,7 @@ async def _compose_review_critique(
             return {"status": "error",
                     "error": "concern 至少要有 title 或 description（不接受空喊）"}
         concern = {
+            "concern_id": _concern_id(d),
             "severity": sev,
             "title": title.strip(),
             "description": description.strip(),
@@ -304,12 +394,33 @@ async def _compose_review_critique(
             # 两个消费方历史字段名不一致，双写保证都可读。
             "summary": (title or description).strip(),
         }
+        if issue_type:
+            concern["issue_type"] = issue_type
         if suggestion.strip():
             concern["suggestion"] = suggestion.strip()
         for key, value in (("basis", basis), ("evidence", evidence),
                            ("impact", impact), ("affected_use", affected_use)):
             if value.strip():
                 concern[key] = value.strip()
+        if references is not None:
+            from core.review_revision import capture_references
+            try:
+                if d.get("_composition_mode") == "single_submission" and isinstance(references, list):
+                    concern["references"] = []
+                    for index, reference in enumerate(references):
+                        try:
+                            concern["references"].extend(capture_references(state, [reference]))
+                        except ValueError as exc:
+                            # Retain the objection and its other sources. Only a
+                            # successfully captured reference may enter its evidence.
+                            d["_unbound_observations"].append({
+                                "field": "concern_references", "concern_id": concern["concern_id"],
+                                "path": f"concerns.{concern['concern_id']}.references[{index}]",
+                                "status": "unverified", "reason": str(exc), "requested_observation": reference})
+                else:
+                    concern["references"] = capture_references(state, references)
+            except (OSError, ValueError, TypeError) as exc:
+                return {"status": "error", "error": str(exc)}
         d["concerns"].append(concern)
         return {"status": "success", "draft": _summarize(d)}
 
@@ -368,40 +479,10 @@ async def _compose_review_critique(
 
     if action == "set_recommended_action":
         if recommended_action == "redirect_upstream":
-            # #153 的教训在源头挡：缺 target 的 redirect 下游会被降级成 revise，
-            # 不如在 reviewer 这里就要求写清楚。
-            #
-            # 2026-09-17 补：**"写了"还不够，得"写的那个真能关掉这条 flow"**。
-            # REDIRECT 授权出去之后，run_node 的绑定/空转计数/闭合全挂在
-            # node_owes_post_node_flow(target) 上；服务节点（post_run_flow: none）
-            # 满足不了它 → 义务永远关不掉，且空转熔断看不见。yuankk 那条会话就是
-            # reviewer 指向 postprocess（figures 服务）后空转 40 轮。
-            # 合法值在这里**当场列出来**送到调用方，不靠 harness 正文里举的例子
-            # —— 那三个例子（literature / postprocess / analysis）今天全都已经
-            # 不可执行了，正说明举例是会烂的，判据必须现算。
-            from core.loader import list_harnesses, node_owes_post_node_flow
-
-            _t = str(target_node or "").strip()
-            if not _t or not node_owes_post_node_flow(_t):
-                try:
-                    _legal = sorted(
-                        n for n in list_harnesses() if node_owes_post_node_flow(n)
-                    )
-                except Exception:
-                    _legal = []
-                _why = (
-                    "必须带 target_node（要退回哪个上游节点）" if not _t else
-                    f"{_t!r} 是服务节点/系统节点，跑完不进 post-node flow 账本 —— "
-                    f"退回它，这条审查义务永远关不掉"
-                )
-                return {"status": "error",
-                        "error": (
-                            f"redirect_upstream {_why}。\n"
-                            f"可退回的上游只有：{_legal or '（读不到节点清单）'}。\n"
-                            f"若症结在某个**服务**（文献检索、数据前处理、出图…），"
-                            f"那不是 redirect —— 用 revise 让产出节点自己重新调用它，"
-                            f"并把要改什么写进 feedback_to_next_run。"
-                        )}
+            from core.loader import node_is_runnable
+            target = str(target_node or "").strip()
+            if not target or not node_is_runnable(target):
+                return {"status": "error", "error": "redirect_upstream 需指明实际存在的修复节点；服务也可作为目标。"}
         d["recommended_action"] = {
             "action": recommended_action,
             "target_node": (str(target_node).strip() or None) if target_node else None,
@@ -424,9 +505,11 @@ async def _compose_review_critique(
         return {"status": "error", "error": "finalize requires artifact_under_review"}
 
     advisories: list[str] = []
+    single_submission = d.get("_composition_mode") == "single_submission"
     if not d.get("verdict"):
-        advisories.append("verdict 未设（set_verdict）——本评审不完整")
-    if not (d.get("recommended_action") or {}).get("action"):
+        advisories.append("未提供总体 verdict；记录的是实际审读意见，不代表全文通过。" if single_submission
+                          else "verdict 未设（set_verdict）——本评审不完整")
+    if not single_submission and not (d.get("recommended_action") or {}).get("action"):
         advisories.append("recommended_action 未设（set_recommended_action）——本评审不完整")
     for index, step in enumerate(d.get("actionable_next_steps") or []):
         if not str(step.get("why") or "").strip() or not str(step.get("how") or "").strip():
@@ -450,7 +533,7 @@ async def _compose_review_critique(
             )
         if d.get("scope") != "project_synthesis" or not d.get("project_verdict"):
             advisories.append("缺 project_synthesis（set_project_synthesis）")
-        if not d.get("per_dimension_scores"):
+        if not d.get("per_dimension_scores") and d.get("_composition_mode") != "single_submission":
             advisories.append("缺 scores（set_scores）")
         if not str(d.get("user_requirement_summary") or "").strip():
             advisories.append("user_requirement_summary 为空")
@@ -472,6 +555,36 @@ async def _compose_review_critique(
     except (OSError, ValueError) as exc:
         return {"status": "error", "error": str(exc)}
 
+    if d.get("_revision_subject_id") not in {None, artifact_under_review.strip()}:
+        return {"status": "error", "error": "Findings were recorded for a different review subject"}
+    from core.review_revision import assessment_summary, subject_context, carry_unassessed_concerns
+
+    try:
+        revision_review, claim_coverage = assessment_summary(
+            state, artifact_under_review.strip(), d.get("revision_assessments") or [],
+            d.get("final_claim_checks") or [])
+        _, revision_context = subject_context(state, artifact_under_review.strip())
+        current_concerns = carry_unassessed_concerns(
+            revision_context, d["concerns"], d.get("revision_assessments") or [])
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "error": str(exc)}
+    if revision_review["missing_required"]:
+        advisories.append("Previous critical/major concerns not reassessed: " + ", ".join(revision_review["missing_required"]))
+    unbound = d.get("_unbound_observations") or []
+    if unbound:
+        # Preserve requested wording/dispositions as unbound data, never in
+        # the canonical assessments that can resolve an authenticated concern.
+        if any(row["field"] == "revision_assessments" for row in unbound):
+            revision_review["incomplete"] = True
+        advisories.append("Optional observations could not be bound and remain unverified; "
+                          "their requested judgments do not resolve concerns or verify claims.")
+    subject_metadata = (state.read_artifact(artifact_under_review.strip()) or {}).get("metadata") or {}
+    if claim_coverage["unchecked"]:
+        if (subject_metadata.get("review_request") or {}).get("kind") == "focused":
+            advisories.append("Focused review: other manuscript passages remain unchecked. The full coverage record is retained; additional records are not required to save these findings or end.")
+        else:
+            advisories.append("Current final-claim targets not assessed: " + ", ".join(claim_coverage["unchecked"]))
+
     # rubric_source 机械盖章：spec 是否送达是框架事实（context engine 注入时
     # 记在 hook_state），不由模型申报。实测：让模型手写这个块，它把 JSON 写坏
     # —— 自报字段成了废纸，下游（决策包的"未按 owner spec"警示）就瞎了。
@@ -487,7 +600,8 @@ async def _compose_review_critique(
 
     rubric_source["review_policy_sha256"] = REVIEW_POLICY_SHA256
     recommended = d.get("recommended_action") or {}
-    review_incomplete = not d.get("verdict") or not recommended.get("action")
+    review_incomplete = (not d.get("verdict") or not recommended.get("action")
+                         or revision_review["incomplete"] or claim_coverage["incomplete"] or bool(unbound))
     # 副作用检查盖章（#973）：用户的副作用约束 + 被审 run 实际改了什么，框架算、
     # 框架盖，与 rubric_source 同一条理由 —— 让模型手写的字段会成为废纸。
     from core.side_effect_contract import producer_side_effect_check
@@ -497,7 +611,7 @@ async def _compose_review_critique(
         "verdict": d.get("verdict"),
         "confidence": d.get("confidence"),
         "summary": d.get("summary", ""),
-        "concerns": d["concerns"],
+        "concerns": current_concerns,
         "strengths": d["strengths"],
         "recommended_action": recommended,
         "rubric_source": rubric_source,
@@ -509,6 +623,26 @@ async def _compose_review_critique(
         "advisories": advisories,
         "_composed_by": "compose_review_critique",   # 审计：框架拼装，非模型单发
     }
+    if subject_metadata.get("revision_context") or unbound:
+        content_obj["revision_review"] = revision_review
+    if unbound:
+        content_obj["unbound_observations"] = unbound
+    if d.get("_prior_staged_decisions"):
+        content_obj["prior_staged_decisions"] = copy.deepcopy(d["_prior_staged_decisions"])
+    if isinstance(subject_metadata.get("final_claim_targets"), list):
+        content_obj["final_claim_checks"] = d.get("final_claim_checks") or []
+        content_obj["final_claim_coverage"] = claim_coverage
+    if subject_metadata.get("manuscript_scope"):
+        content_obj["manuscript_scope"] = subject_metadata["manuscript_scope"]
+    if isinstance(subject_metadata.get("review_request"), dict):
+        # This is the actual request bound to the immutable subject, not the
+        # reviewer's self-reported scope or inherited scientific approval.
+        content_obj["review_request"] = subject_metadata["review_request"]
+    visual_inspections = state.hook_state.get("visual_source_inspections") or []
+    if visual_inspections:
+        # These receipts are produced by the actual visual tool/LLM request,
+        # never by a model's assertion that it looked at an image path.
+        content_obj["visual_inspections"] = json.loads(json.dumps(visual_inspections))
     if side_effect_check is not None:
         content_obj["side_effect_check"] = side_effect_check
     if d.get("per_dimension_scores"):
@@ -527,13 +661,13 @@ async def _compose_review_critique(
         }
         content_obj.update(project_metadata)
 
-    n_critical = sum(1 for c in d["concerns"] if c.get("severity") == "critical")
+    n_critical = sum(1 for c in current_concerns if c.get("severity") == "critical")
     metadata = {
         "artifact_under_review": artifact_under_review or None,
         "source_node_type": source_node_type or None,
         "verdict": d.get("verdict"),
         "confidence": d.get("confidence"),
-        "n_concerns": len(d["concerns"]),
+        "n_concerns": len(current_concerns),
         "n_critical_concerns": n_critical,
         "recommended_action": recommended.get("action"),
         "recommended_target_node": recommended.get("target_node"),
@@ -544,6 +678,13 @@ async def _compose_review_critique(
         "review_subject": review_subject,
         "advisories": advisories,
     }
+    if d.get("_composition_mode"):
+        metadata["composition_mode"] = d["_composition_mode"]
+        metadata["composition_tool_call_id"] = d.get("_composition_tool_call_id")
+        metadata["composition_request_identity"] = d.get("_composition_request_identity")
+    for key in ("revision_review", "final_claim_checks", "final_claim_coverage", "manuscript_scope", "visual_inspections", "review_request", "unbound_observations"):
+        if key in content_obj:
+            metadata[key] = content_obj[key]
     if d.get("question_findings"):
         metadata["question_review_scope"] = d["question_findings"][0]["scope"]
     if side_effect_check is not None:
@@ -569,7 +710,7 @@ async def _compose_review_critique(
     state.append_transcript(
         "review_critique_composed",
         artifact_id=saved["id"],
-        n_concerns=len(d["concerns"]),
+        n_concerns=len(current_concerns),
         n_critical_concerns=n_critical,
         verdict=d.get("verdict"),
         project_verdict=d.get("project_verdict"),
@@ -594,6 +735,7 @@ async def _compose_review_critique(
 register_tool(
     ToolDefinition(
         name="compose_review_critique",
+        internal_only=True,  # Old checkpoints/internal builder API; new model schema uses one complete submission.
         description=(
             "**增量拼装并落盘 review_critique**（推荐路径）。`action` 决定操作：\n"
             "  - `set_verdict`：verdict（approve/approve_with_revisions/major_concerns/block）"
@@ -606,14 +748,22 @@ register_tool(
             "carried_forward须previous_review_id及version且本轮字节/用途/判据均适用；"
             "新疑点或独立抽查用reopened并给question_reason；缺绑定用unverified并披露局限。"
             "逐问题沿用不改变整份verdict或recommended_action。\n"
+            "  - `record_revision_assessments`：小批量重审旧critical/major意见，"
+            "artifact_under_review + revision_assessments=[{prior_concern_id,disposition,"
+            "rationale,references:[{path或artifact_id,location}]}]。disposition为"
+            "maintained/resolved/withdrawn/unverified；关闭或撤回须引用真实来源/计算。"
+            "单条兼容record_revision_assessment。缺少旧重大问题的实质重审会记录review_incomplete。\n"
+            "  - `record_claim_checks`：小批量核查当前subject.metadata.final_claim_targets，"
+            "claim_checks=[{target_id,status,rationale,references}]；status为"
+            "supported/contradicted/unverified/out_of_scope。给出来源、运算、比较范围和反例，"
+            "不是自评分；未记录的有限target会记录review_incomplete。单条兼容record_claim_check(target_id,claim_status,rationale,references)。\n"
             "  - `set_scores`：per_dimension_scores（维度 → 1-5）\n"
             "  - `set_project_synthesis`：project_synthesis 专用，写入 project_verdict、"
             "mode、user_requirement_summary、current_state_summary\n"
             "  - `add_actionable_next_step`：project_synthesis 专用，一次添加一条"
             " actionable_next_steps（避免长参数）\n"
             "  - `set_recommended_action`：proceed/revise/redirect_upstream/abort/"
-            "escalate_to_human（redirect 必须带 target_node，且目标必须是**科研产出节点** ——\n"
-            "  文献检索/数据前处理/出图这类服务节点退不回去，工具会当场列出合法值）\n"
+            "escalate_to_human（redirect 必须带 target_node，且目标必须是实际存在的节点，包括文献、数据与制图服务）\n"
             "  - `status`：看草稿还缺什么\n"
             "  - `finalize`：框架拼 JSON 落盘（name、artifact_under_review 必填；"
             "会绑定该版本正文及 PDF SHA-256）\n"
@@ -643,6 +793,8 @@ register_tool(
                     "description": "Relevant checks not completed; absence is not a passing check.",
                 },
                 "severity": {"type": "string", "enum": list(_SEVERITIES)},
+                "issue_type": {"type": "string", "enum": ["scientific", "citation_support", "exposition", "presentation", "metadata"],
+                    "description": "Optional nature of the actual issue. Pure exposition/presentation/metadata corrections normally stay with the author; scientific inference and citation support may need research judgment. Unknown classification may be omitted."},
                 "title": {"type": "string"},
                 "description": {"type": "string"},
                 "suggestion": {"type": "string"},
@@ -713,6 +865,35 @@ register_tool(
                 "question_reason": {"type": "string"},
                 "previous_review_id": {"type": "string"},
                 "previous_review_version": {"type": "integer", "minimum": 1},
+                "prior_concern_id": {"type": "string"},
+                "disposition": {"type": "string", "enum": ["maintained", "resolved", "withdrawn", "unverified"]},
+                "rationale": {"type": "string"},
+                "printed_evidence": _PRINTED_EVIDENCE,
+                "references": {"type": "array", "items": {"type": "object", "properties": {
+                    "path": {"type": "string"}, "artifact_id": {"type": "string"},
+                    "location": {"type": "string"}}, "additionalProperties": False}},
+                "revision_assessments": {"type": "array", "minItems": 1, "items": {
+                    "type": "object", "properties": {
+                        "prior_concern_id": {"type": "string"},
+                        "printed_evidence": _PRINTED_EVIDENCE,
+                        "disposition": {"type": "string", "enum": ["maintained", "resolved", "withdrawn", "unverified"]},
+                        "rationale": {"type": "string"},
+                        "references": {"type": "array", "items": {"type": "object", "properties": {
+                            "path": {"type": "string"}, "artifact_id": {"type": "string"},
+                            "location": {"type": "string"}}, "additionalProperties": False}}},
+                    "required": ["prior_concern_id", "disposition", "rationale"], "additionalProperties": False}},
+                "target_id": {"type": "string"},
+                "claim_status": {"type": "string", "enum": ["supported", "contradicted", "unverified", "out_of_scope"]},
+                "claim_checks": {"type": "array", "minItems": 1, "items": {
+                    "type": "object", "properties": {
+                        "target_id": {"type": "string"},
+                        "printed_evidence": _PRINTED_EVIDENCE,
+                        "status": {"type": "string", "enum": ["supported", "contradicted", "unverified", "out_of_scope"]},
+                        "rationale": {"type": "string"},
+                        "references": {"type": "array", "items": {"type": "object", "properties": {
+                            "path": {"type": "string"}, "artifact_id": {"type": "string"},
+                            "location": {"type": "string"}}, "additionalProperties": False}}},
+                    "required": ["target_id", "status", "rationale"], "additionalProperties": False}},
                 "scores": {"type": "object"},
                 "project_verdict": {"type": "string", "enum": list(_PROJECT_VERDICTS)},
                 "mode": {"type": "string", "enum": list(_PROJECT_MODES)},

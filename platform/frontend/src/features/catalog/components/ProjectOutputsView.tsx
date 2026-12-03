@@ -11,6 +11,7 @@ import { useWorkspacePanel } from "@/stores/workspace-panel";
 import { useProjectCatalog } from "../hooks/useCatalog";
 import { artifactKindLabel } from "../lib/kind-label";
 import { TIER_ORDER, groupByTier } from "../lib/group-by-tier";
+import { OUTPUT_STATUS_LABEL, outputStatus } from "../lib/output-status";
 import { nodeDisplayName } from "@/features/execution/lib/display-names";
 import { useT, type Phrase, useLanguage } from "@/shared/i18n";
 
@@ -45,7 +46,7 @@ const TIER_LABEL: Record<CatalogTier, Phrase> = {
 };
 
 const TIER_HINT: Record<CatalogTier, Phrase> = {
-  deliverable: { zh: "已定稿的论文、图、预注册和结果数据。", en: "Finalized papers, figures, pre-registrations and result data." },
+  deliverable: { zh: "已交付的论文、图、预注册和结果数据；草稿与待补研究状态单独标明。", en: "Delivered papers, figures, pre-registrations and result data; draft and research gaps are labeled." },
   output: { zh: "还没定稿的成果，以及作为证据使用的材料。", en: "Outputs not yet finalized, and material used as evidence." },
   working: { zh: "研究过程中自动生成的记录、快照和日志，一般不需要查看。", en: "Records, snapshots and logs generated automatically during research. You usually don't need to open these." },
 };
@@ -137,6 +138,7 @@ function OutputRow({
   const lang = useLanguage();
   const Icon = iconFor(entry);
   const kind = artifactKindLabel(entry.kind, lang);
+  const status = outputStatus(entry);
   return (
     <li className="project-outputs-row">
       <Icon size={14} />
@@ -145,10 +147,10 @@ function OutputRow({
         <small>
           {kind} · v{entry.version}
           {entry.ownerNode ? ` · ${nodeDisplayName(entry.ownerNode, lang)}` : ""}
-          {entry.frozen ? t({ zh: " · 已定稿", en: " · finalized" }) : ""}
+          {status !== "working" ? ` · ${t(OUTPUT_STATUS_LABEL[status])}` : ""}
         </small>
       </div>
-      {entry.frozen && <Snowflake size={12} className="project-outputs-frozen" />}
+      {status === "finalized" && <Snowflake size={12} className="project-outputs-frozen" />}
       <div className="project-outputs-files">
         {/* 点得开的东西排在前面（后端已按可呈现性排过序）。记录本身放最后 ——
             用户要的是论文，不是那份 JSON 信封。 */}

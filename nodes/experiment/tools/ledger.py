@@ -67,7 +67,7 @@ _META = "ledger.meta.json"
 _EVENTS = "events.jsonl"
 _EVENTS_LOCK = "events.lock"
 _LOCK = "owner.lock"
-_READY = "bootstrap.ready"   # bootstrap 成功建立最低 A 之后才写；没有它 = initializing
+_READY = "bootstrap.ready"   # 持久记录 owner 已就绪；不是格式、分类或科学质量许可证
 
 #: 旧协议（v2：路线 / 收据 / verify / finalize 手续）**只有旧 run 才会有**的落盘痕迹。
 #: 注意：v2 的分类会在同一进程里留下 .run_acceptance_receipt.lock 与 transcript，

@@ -35,6 +35,14 @@ from shared.tools.run_node import (  # noqa: E402
 )
 
 
+@pytest.fixture(autouse=True)
+def no_model_calls_from_legacy_control_flow_tests(monkeypatch):
+    async def unavailable_child(**kwargs):
+        return {"run_id": "legacy-control-flow-probe", "status": "error",
+                "artifacts": [], "turns": 0, "state_dir": str(kwargs["state_dir"])}
+    monkeypatch.setattr("core.executor.execute_node", unavailable_child)
+
+
 def _child_record(cdir: Path, *, node_type: str, run_id: str, artifact_type: str,
                   name: str, content: str, metadata: dict | None = None,
                   created_at: str = "2026-07-14T00:00:00Z") -> str:
@@ -85,9 +93,12 @@ def _orch_state(td: Path, project_id="p143") -> State:
 # ── gap 2：reviewer gate ─────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_reviewer_not_gate_blocked_when_matching_pending_flow():
+async def test_reviewer_not_gate_blocked_when_matching_pending_flow(monkeypatch):
     """completed producer（有 matching pending entry）→ 不被本 gate 拦（可能因别的
     原因失败，但不能是 'no matching pending' 这条）。"""
+    async def unavailable_child(**kwargs):
+        return {"run_id": "review-attempt", "status": "error", "artifacts": [], "turns": 0}
+    monkeypatch.setattr("core.executor.execute_node", unavailable_child)
     with tempfile.TemporaryDirectory() as td:
         state = _orch_state(Path(td))
         state.hook_state["pending_post_node_flow"] = [{
@@ -107,8 +118,11 @@ async def test_reviewer_not_gate_blocked_when_matching_pending_flow():
 
 
 @pytest.mark.asyncio
-async def test_reviewer_project_scope_not_gated():
+async def test_reviewer_project_scope_not_gated(monkeypatch):
     """source_node_type='_project'（项目级 synthesis reviewer）不被 producer gate 拦。"""
+    async def unavailable_child(**kwargs):
+        return {"run_id": "review-attempt", "status": "error", "artifacts": [], "turns": 0}
+    monkeypatch.setattr("core.executor.execute_node", unavailable_child)
     with tempfile.TemporaryDirectory() as td:
         state = _orch_state(Path(td))
         res = await execute_tool(
@@ -172,7 +186,7 @@ def test_finish_child_blocks_task_on_cancelled():
         assert tl.get(tid).status == "blocked"
 
 
-def test_finish_child_leaves_task_on_completed():
+def test_finish_child_completes_task_without_claiming_review():
     """completed → 不 block（常规 review→decision 流程接管）。"""
     with tempfile.TemporaryDirectory() as td:
         state = _orch_state(Path(td))
@@ -184,7 +198,7 @@ def test_finish_child_leaves_task_on_completed():
                    "state_dir": str(cdir), "artifacts": []}
         _finish_child(state, "analysis", {}, summary, _lit_harness(),
                       None, task_id=tid)
-        assert tl.get(tid).status == "in_progress"   # 保持，不被 block
+        assert tl.get(tid).status == "completed"
 
 
 def test_task_helpers_safe_without_project_root():
@@ -526,7 +540,7 @@ def test_redirect_without_target_stays_fail_closed():
         # 断在**要点**上，不逐字比对文案 —— 文案改一个字就红的断言，
         # 保护的是字符串不是行为。
         _err = out["decision_validation_error"]
-        assert "recommended_target_node" in _err and "REDIRECT" in _err
+        assert "REDIRECT" in _err and "目标" in _err
         assert len(state.hook_state["pending_post_node_flow"]) == 1
 
 
@@ -556,7 +570,7 @@ def test_interrupted_authorized_action_is_retryable_after_restart():
         assert recover_interrupted_decision_actions(state) == 0
 
 
-def test_completed_revision_replaces_old_flow_with_fresh_review_flow():
+def test_completed_legacy_revision_closes_only_its_dispatch_without_new_review_flow():
     with tempfile.TemporaryDirectory() as td:
         state = _orch_state(Path(td))
         old = _eligible_flow_entry()
@@ -569,6 +583,7 @@ def test_completed_revision_replaces_old_flow_with_fresh_review_flow():
                 "accepted_action": "revise",
                 "authorized_action": "revise",
                 "authorized_target_node": "analysis",
+                "action_dispatch_id": "accepted-dispatch",
             }
         )
         state.hook_state["pending_post_node_flow"] = [old]
@@ -600,13 +615,10 @@ def test_completed_revision_replaces_old_flow_with_fresh_review_flow():
                 node_type="analysis",
                 required_output_artifact_types=["pre_registration"],
             ),
-            None,
+            None, dispatch_id="accepted-dispatch",
         )
         flow = state.hook_state["pending_post_node_flow"]
-        assert len(flow) == 1
-        assert flow[0]["producing_run_id"] == "r_revised"
-        assert flow[0]["review_state"] == "pending"
-        assert flow[0]["decision_state"] == "pending"
+        assert flow == []
 
 
 def test_failed_revision_returns_to_authorized_retry_state():
@@ -618,6 +630,7 @@ def test_failed_revision_returns_to_authorized_retry_state():
                 "decision_state": "action_in_progress",
                 "authorized_action": "revise",
                 "authorized_target_node": "analysis",
+                "action_dispatch_id": "failed-dispatch",
             }
         )
         state.hook_state["pending_post_node_flow"] = [entry]
@@ -638,7 +651,7 @@ def test_failed_revision_returns_to_authorized_retry_state():
                 node_type="analysis",
                 required_output_artifact_types=["pre_registration"],
             ),
-            None,
+            None, dispatch_id="failed-dispatch",
         )
         assert entry["decision_state"] == "action_authorized"
         assert "status='incomplete'" in entry["action_last_failure"]

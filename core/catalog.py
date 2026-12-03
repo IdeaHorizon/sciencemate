@@ -72,8 +72,8 @@ class CatalogEntry:
     owner_node: str
     version: int
     frozen: bool
-    #: 冻结且 permanent = 交付物。两个条件缺一不可：没冻的是草稿，
-    #: 非 permanent 的是中间件（`artifact_policy` 说了算）。
+    #: Permanent records may be explicitly submitted, or use the legacy freeze
+    #: lifecycle. Submission stage distinguishes ready from delivered drafts.
     permanent: bool
     #: TIER_DELIVERABLE / TIER_OUTPUT / TIER_WORKING —— 见 `_TIER_BY_RETENTION`。
     tier: str
@@ -84,10 +84,17 @@ class CatalogEntry:
     created_at: str = ""
     frozen_at: str = ""
     produced_by_run_id: str = ""
+    delivery_basis: str = ""
+    quality_status: str = ""
+    delivery_errors: list[str] = field(default_factory=list)
+    #: Factual working-source/PDF currency; a saved pair remains available when False.
+    working_copy_matches: bool | None = None
+    content_revision: str = ""
 
     @property
     def is_deliverable(self) -> bool:
-        return self.frozen and self.permanent
+        return self.permanent and (self.delivery_basis in {"registered", "frozen"}
+                                   or not self.delivery_basis and self.frozen)
 
     def as_dict(self) -> dict:
         """给界面读的那一份 —— 键名是 camelCase。
@@ -101,7 +108,7 @@ class CatalogEntry:
 
 
 #: 三个分层。名字回答的是"用户现在要看的是不是它"，不是"它值不值钱"。
-TIER_DELIVERABLE = "deliverable"   # 冻结且永久：论文、图、预注册、结果表
+TIER_DELIVERABLE = "deliverable"   # submitted, or legacy frozen permanent output
 TIER_OUTPUT = "output"             # 研究产出，但还没冻 / 是证据不是交付物
 TIER_WORKING = "working"           # 工作过程与框架内务：收据、快照、压缩日志
 
@@ -163,15 +170,34 @@ def build(worktree: Path | str | None) -> list[CatalogEntry]:
         policy = _policy(kind)
         is_frozen = bool(head.frozen_version)
         permanent = policy.get("retention") == "permanent"
+        from .artifact_delivery import SUBMISSION_FIELD, submission_status
+        registration = {"registered": False, "stage": "", "errors": []}
+        basis = "frozen" if is_frozen else "unsubmitted"
+        if SUBMISSION_FIELD in head.metadata:
+            registration = submission_status(store.record(head.artifact_id), root)
+            basis = "registered" if registration["registered"] else "stale_submission"
+        if head.metadata.get("deliverable") is False:
+            basis = "excluded"
         if policy.get("framework_internal"):
             tier = TIER_WORKING
-        elif is_frozen and permanent:
+        elif basis in {"registered", "frozen"} and permanent:
             tier = TIER_DELIVERABLE
         else:
             tier = _TIER_BY_RETENTION.get(str(policy.get("retention") or ""), TIER_WORKING)
         record_path = head.path
+        companions_metadata = head.metadata
+        if basis in {"registered", "stale_submission"}:
+            # A typed producer submission explicitly binds its deliverable files
+            # with top-level *_path/*_sha256 pairs. Nested review references and
+            # compilation/package manifests describe provenance, not companions.
+            # Keep legacy artifacts' recursive discovery below unchanged.
+            companions_metadata = {
+                key: value for key, value in head.metadata.items()
+                if key.endswith("_path") and value
+                and head.metadata.get(key[:-5] + "_sha256")
+            }
         files = [
-            path for path in closing_manifest._companions_of(root / record_path, head.metadata, root)
+            path for path in closing_manifest._companions_of(root / record_path, companions_metadata, root)
             if path != record_path
         ]
         entries.append(
@@ -180,8 +206,8 @@ def build(worktree: Path | str | None) -> list[CatalogEntry]:
                 kind=kind,
                 name=head.name or head.artifact_id,
                 owner_node=head.produced_by_node_type,
-                version=head.frozen_version if is_frozen else head.version,
-                frozen=is_frozen,
+                version=head.frozen_version if basis == "frozen" else head.version,
+                frozen=is_frozen if SUBMISSION_FIELD not in head.metadata else bool(head.frozen),
                 permanent=permanent,
                 tier=tier,
                 record_path=record_path,
@@ -189,6 +215,11 @@ def build(worktree: Path | str | None) -> list[CatalogEntry]:
                 created_at=head.created_at,
                 frozen_at=head.frozen_at,
                 produced_by_run_id=head.produced_by_run_id,
+                delivery_basis=basis,
+                quality_status=registration["stage"] if registration["registered"] else "",
+                delivery_errors=registration["errors"],
+                working_copy_matches=registration.get("working_copy_matches"),
+                content_revision=str(head.metadata.get("content_revision") or "") if kind == "manuscript" else "",
             )
         )
     entries.sort(key=_ordering)
@@ -238,7 +269,7 @@ def _ordering(entry: CatalogEntry) -> tuple:
 
 
 def deliverables(entries: list[CatalogEntry]) -> list[CatalogEntry]:
-    """冻结且永久 = 交付物。"""
+    """Producer-submitted or legacy frozen permanent outputs, with honest stages."""
     return [entry for entry in entries if entry.is_deliverable]
 
 

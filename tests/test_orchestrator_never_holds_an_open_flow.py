@@ -48,11 +48,6 @@ def test_the_deleted_walls_stay_deleted():
     assert "不能对 " not in src or "producer 起标准 _reviewer" not in src
 
 
-def test_the_idling_breaker_is_not_collateral_damage():
-    """空转熔断必须**留着** —— 运行时自动执行之后，无限重跑比以前更容易发生。
-
-    删墙不是拆防：这道闸拦的不是"顺序错了"，是"同一件事做了 N 次还没成"。
-    """
-    src = inspect.getsource(rn)
-    assert "_MAX_ACTION_ATTEMPTS" in src
-    assert "已经起过" in src and "这是空转不是进展" in src
+def test_cross_run_research_retries_are_not_approval_eligibility():
+    assert not hasattr(rn, "_MAX_ACTION_ATTEMPTS")
+    assert not hasattr(rn, "_repeated_failure_for")

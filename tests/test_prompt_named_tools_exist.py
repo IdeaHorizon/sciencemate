@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import ast
 import re
+import unicodedata
 from pathlib import Path
 
 from core.bootstrap import bootstrap
@@ -145,7 +146,7 @@ def _named_tools(text: str) -> set[str]:
             | {m.group(1) for m in _CALL_VERB.finditer(text)})
 
 
-def _defined_functions() -> set[str]:
+def _defined_functions(root: Path, candidates: set[str]) -> set[str]:
     """仓库里定义过的**公开**函数名 —— 文档引用内部函数不算指使模型调工具。
 
     ⚠️ 名字必须**逐字**相等，不许把 `_kb_register_artifact_as_chunk` 去掉下划线
@@ -155,16 +156,23 @@ def _defined_functions() -> set[str]:
     模型看不见私有函数，`_` 开头的一律不算。
     """
     names: set[str] = set()
-    for path in REPO_ROOT.rglob("*.py"):
+    for path in root.rglob("*.py"):
+        if names == candidates:
+            break
         if ".venv" in path.parts or "node_modules" in path.parts:
             continue
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            source = path.read_text(encoding="utf-8")
+            # Python normalizes identifiers before constructing FunctionDef.name.
+            normalized = unicodedata.normalize("NFKC", source)
+            if not any(name in normalized for name in candidates - names):
+                continue
+            tree = ast.parse(source)
         except (SyntaxError, OSError, UnicodeDecodeError):
             continue
         for node in ast.walk(tree):
             if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and not node.name.startswith("_")):
+                    and node.name in candidates and not node.name.startswith("_")):
                 names.add(node.name)
     return names
 
@@ -202,10 +210,9 @@ def test_every_tool_named_in_model_facing_text_resolves() -> None:
     """
     bootstrap()
     known = set(all_tool_names())
-    internal = _defined_functions()
     sources = _model_facing_sources()
 
-    phantom = _phantom_mentions(sources, known, internal)
+    phantom = _phantom_mentions(sources, known)
 
     assert not phantom, (
         "模型看得见的文案点名了不存在的工具 —— 模型会照着去找、找不到，然后"
@@ -215,7 +222,7 @@ def test_every_tool_named_in_model_facing_text_resolves() -> None:
 
 
 def _phantom_mentions(
-    sources: list[tuple[str, str]], known: set[str], internal: set[str],
+    sources: list[tuple[str, str]], known: set[str], internal: set[str] | None = None,
 ) -> dict[str, list[str]]:
     """两遍扫的实现体。抽出来是为了让判据自己也能被测。"""
     # 第一遍：**只认带括号的调用形状**。
@@ -229,7 +236,10 @@ def _phantom_mentions(
     callable_like: set[str] = set()
     for _, text in sources:
         callable_like |= {m.group(1) for m in _CALL_SHAPE.finditer(text)}
-    ghosts = {n for n in callable_like if n not in known and n not in internal}
+    candidates = callable_like - known
+    if internal is None:
+        internal = _defined_functions(REPO_ROOT, candidates)
+    ghosts = candidates - internal
 
     # 第二遍：这些幽灵名的**任何**提及都算点名，裸提及也算。
     phantom: dict[str, list[str]] = {}
@@ -238,6 +248,14 @@ def _phantom_mentions(
         if hit:
             phantom[label] = hit
     return phantom
+
+
+def test_only_actual_public_definitions_resolve_candidates(tmp_path: Path) -> None:
+    (tmp_path / "helpers.py").write_text(
+        "async def ｇet_result(): pass\n"
+        "def _private_tool(): pass\n"
+        "hint = 'def missing_tool(): pass'\n", encoding="utf-8")
+    assert _defined_functions(tmp_path, {"get_result", "private_tool", "missing_tool"}) == {"get_result"}
 
 
 def _public_functions_in(node: str) -> set[str]:
@@ -420,6 +438,9 @@ def test_the_legal_shape_is_described_in_exactly_one_place() -> None:
     ]
     for path in sources:
         text = path.read_text(encoding="utf-8")
-        assert "closure_shape_hint()" in text, f"{path.name} 没用共用文案"
+        if path.name == "research_questions.py":
+            assert "closure_shape_hint()" in text
+        else:
+            assert "closure_shape_hint()" not in text, "freezing should not require reformatting a research question"
         assert "- statement: \\\"成分" not in text, (
             f"{path.name} 里又抄了一份闭合条件写法 —— 抄件会各自演化")

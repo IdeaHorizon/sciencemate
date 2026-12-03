@@ -5,7 +5,7 @@
 `shared/tools/library/blockers.py` 的 `report_blocker` 是**给模型用的入口**，
 但 blocker 本身不是工具的私有数据结构：`core/executor.py` 读
 `hook_state["blockers"]` 决定 run 的终态（有 blocker → `status="blocked"`），
-`core/dispatch_gate.py` 读它决定要不要再派一次，`core/run_history.py` 把它
+`core/run_history.py` 把它
 读成历史。也就是说**消费方全在 core**，只有生产方在工具层。
 
 于是框架自己也需要能记一条 blocker：

@@ -229,6 +229,8 @@ def test_same_request_cannot_replay_success_after_selected_member_disappears(tmp
             }
             if selection == "directory":
                 request["deliverables"] = [{"path": str(bundle)}]
+            else:
+                request["deliverables"] = [{"path": str(target)}]
             first = runner.run(finish._finish(state, **request))
             assert first.get("status") == "success" and first.get("outcome") == "success", first
             before = tx.manifest_path(state).read_bytes()

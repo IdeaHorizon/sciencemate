@@ -38,6 +38,7 @@ class SessionCreate(ApiModel):
     title: str = Field(min_length=1, max_length=300)
     summary: str | None = None
     model_backend_id: str | None = None
+    research_workspace_id: str | None = None
 
 
 class SessionUpdate(ApiModel):
@@ -157,6 +158,20 @@ class ExecutionViewOut(ApiModel):
     answer: AnswerAffordanceOut | None = None
 
 
+class ResearchWorkspaceCreate(ApiModel):
+    title: str = Field(default="Independent research", min_length=1, max_length=200)
+    source_workspace_id: str | None = Field(default=None, max_length=128)
+
+
+class ResearchMigrationResolve(ApiModel):
+    path: str = Field(min_length=1, max_length=1000)
+    source_workspace_id: str = Field(min_length=1, max_length=200)
+
+
+class ResearchProjectDefaults(ApiModel):
+    model_backend_id: str
+
+
 class SessionOut(ApiModel):
     id: str
     project_id: str
@@ -181,6 +196,7 @@ class SessionOut(ApiModel):
     project_advanced: bool
     ahead_by: int = 0
     behind_by: int = 0
+    research_workspace: dict | None = None
     git_branch: str | None
     git_base_commit_sha: str | None
     git_head_commit_sha: str | None
@@ -212,16 +228,6 @@ class SessionOut(ApiModel):
     created_at: datetime
     updated_at: datetime
     archived_at: datetime | None
-
-
-class SessionRecoveryOut(ApiModel):
-    status: Literal["created", "existing"]
-    action: Literal["start_new_session"] = "start_new_session"
-    reason: Literal["lost_runtime_state"] = "lost_runtime_state"
-    source_session_id: str
-    source_run_id: str
-    suggested_message: str
-    session: SessionOut
 
 
 class SessionMessageOut(ApiModel):

@@ -236,10 +236,27 @@ async def _refuse_to_serve_where_the_data_is_not() -> None:
     repository = get_project_repository()
     default_paths = []
     custom_stranded: dict[str, int] = {}
+    catalogues = {}
     for project_id, session_id, path in recorded:
-        if repository.locations.custom_root(project_id) is None:
+        project = repository.project_path(project_id)
+        recorded_path = Path(path).resolve()
+        if recorded_path == project.resolve():
+            continue
+        custom = repository.locations.custom_root(project_id)
+        if project_id not in catalogues:
+            catalogues[project_id] = (
+                repository.workspace_catalogue(project_id).read() if (project / ".git").is_dir() else {}
+            )
+        catalogue = catalogues[project_id]
+        binding = catalogue.get("sessions", {}).get(session_id, {})
+        workspace = catalogue.get("workspaces", {}).get(binding.get("workspace_id"))
+        if workspace and (custom or recorded_path.is_relative_to(configured)):
+            if recorded_path == Path(workspace["path"]).resolve():
+                continue
+        # Pre-catalogue sessions retain their original worktree addresses.
+        if custom is None:
             default_paths.append(path)
-        elif Path(path).resolve() != repository.session_path(project_id, session_id).resolve():
+        elif catalogue or recorded_path != repository.session_path(project_id, session_id).resolve():
             root = str(Path(path).parent.parent)
             custom_stranded[root] = custom_stranded.get(root, 0) + 1
     stranded = stranded_by_root(configured, default_paths)
@@ -617,6 +634,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await feed_collector.stop()
         # 交付对账同理：它每轮持一条 DB 事务，让它在自己的节拍边界退出。
         await delivery_reconciler.stop()
+
+        # Diagnostic CPU work is an ephemeral backend-owned process, unlike
+        # detached scientific workers. Reuse its one physical cleanup owner.
+        from app.services import diagnostics_process
+        try:
+            await diagnostics_process.prepare_restart()
+        except diagnostics_process.DiagnosticsUnavailable:
+            logger.error("Diagnostics process cleanup remains unconfirmed during shutdown")
 
         # 先立旗再动手：下面每一次在途执行被撤销，都要能分辨"研究失败了"和
         # "我们自己在关机"。旗立晚了，第一条被撤销的 run 就会被记成 failed

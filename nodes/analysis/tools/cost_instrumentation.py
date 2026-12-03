@@ -487,6 +487,7 @@ async def _audit_cost_instrumentation(
 register_tool(
     ToolDefinition(
         name="audit_cost_instrumentation",
+        internal_only=True,
         description=(
             "审计步骤级/计算成本分析是否落实数据采集方案。\n\n"
             "检测到 per-step cost、token/GPU/墙钟、成本分解等诉求时，"

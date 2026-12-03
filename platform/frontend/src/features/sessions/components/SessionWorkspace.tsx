@@ -32,11 +32,13 @@ import {
 import {
   addFileToSession,
   fetchSessionDiagnostics,
-  stopSessionTurn,
+  interruptRun,
   resumeSessionCompletion,
   resetSessionConversation,
   undoLastSessionWrite,
+  setProjectDefaultModel,
 } from "../api/session-repository";
+import { ResearchWorkspaces } from "./ResearchWorkspaces";
 import { saveBlobAs } from "@/shared/save-file";
 import { ContractViolation } from "@/shared/contract-violation";
 import { SessionComposerBar, type OperationMode }
@@ -311,8 +313,7 @@ export function SessionWorkspace({
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: qk.project(projectId) }),
   });
   // 模型可换（PATCH …/sessions/{id}）。锁死会话挡不住配错的后端，只挡住修正：
-  // 默认后端配错时，会话里每一轮都 401 且没有出口。归因改由每条 run 记录自己
-  // 实际用的 modelBackendId 承担。
+  // 下一次模型请求读取当前选择；每次请求的实际绑定单独记入执行记录。
   const modelBackendsQuery = useQuery({
     // 用 qk 而不是手写 —— 设置页那边写的是 qk.modelBackends()
     // （`["settings","model-backends"]`）。手写成 `["model-backends"]` 就是
@@ -373,6 +374,11 @@ export function SessionWorkspace({
     },
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "切换模型失败", en: "Could not switch the model" })),
   });
+  const modelDefaultMutation = useMutation({
+    mutationFn: (backendId: string) => setProjectDefaultModel(projectId, backendId),
+    onSuccess: () => pushSuccess(t({ zh: "项目的新会话将使用当前模型", en: "New sessions will use this model" })),
+    onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "无法更新项目模型", en: "Could not update project model" })),
+  });
   // 会话附件（不是资料库上传）：文件进本会话工作区，附件行写进草稿 ——
   // 你看到什么，模型就看到什么，不走隐藏注入通道。
   /**
@@ -393,8 +399,9 @@ export function SessionWorkspace({
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "继续处理失败", en: "Could not continue" })),
   });
   const stopMutation = useMutation({
-    mutationFn: () => stopSessionTurn(projectId, sessionId),
+    mutationFn: (runId: string) => interruptRun(runId),
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.session(projectId, sessionId, "api") });
       // 不弹提示：停止的结果**就在同一屏上** —— 按钮变回发送、状态徽标
       // 从「运行中」消失。再弹一句"已投递"是拿 toast 复述屏幕上的事。
     },
@@ -873,6 +880,7 @@ export function SessionWorkspace({
       onOpenFile={openWorkspaceFile}
     >
     <main className="session-workspace">
+      {mode === "api" && <details><summary>{t({ zh: "研究工作区", en: "Research workspace" })}</summary><ResearchWorkspaces projectId={projectId} canWrite={canOperate} /></details>}
       <header className="session-workspace-header">
         {/* 顶栏只留会话名称和常用操作。执行进展在消息和输入框旁展示；
             冲突在改动面板里处理，避免再用常驻标签重复这些信息。 */}
@@ -930,7 +938,7 @@ export function SessionWorkspace({
                   type="button"
                   className="session-menu-sectioned"
                   disabled={stopMutation.isPending}
-                  onClick={() => void withDriver(() => stopMutation.mutate()).catch(() => {})}
+                  onClick={() => void withDriver(() => stopMutation.mutate(stoppableRunId!)).catch(() => {})}
                 >
                   <Square size={13} />{t({ zh: "停止执行", en: "Stop run" })}</button>
               )}
@@ -1021,8 +1029,8 @@ export function SessionWorkspace({
             ? t({ zh: "正在执行，可以继续发消息调整方向或询问进度", en: "Running. Send a message to steer it or ask about progress" })
             : t({ zh: "描述下一步研究任务，或提一个问题", en: "Describe the next research task or ask a question" })}
           error={chat.error}
-          onStop={turnRunning && canCompose
-            ? () => stopMutation.mutate()
+          onStop={turnRunning && canCompose && stoppableRunId
+            ? () => stopMutation.mutate(stoppableRunId!)
             : undefined}
           stopping={stopMutation.isPending}
           // 后端一直支持中途插话（同一入口机械分流成 routed=interject）。
@@ -1083,11 +1091,8 @@ export function SessionWorkspace({
               }))}
               onModelChange={(backendId) => modelMutation.mutate(backendId)}
               modelBusy={modelMutation.isPending || modelBackendsQuery.isLoading}
-              contextWindow={contextWindow}
-              target={storedTarget}
-              targets={executionTargetsQuery.data?.targets ?? []}
-              onTargetChange={(value) => targetMutation.mutate(value)}
-              targetBusy={targetMutation.isPending}
+              onUseModelAsProjectDefault={mode === "api" && session.modelBackendId && session.capabilities.includes("manage_settings")
+                ? () => modelDefaultMutation.mutate(session.modelBackendId!) : undefined}
               branch={session.gitBranch ?? null}
               // 与面板同一个答案（见 sessionUnpublishedCount）：session 字段只数
               // ChangeItem，而研究产出是直接提交进 session 分支的，那个数常年为

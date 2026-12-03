@@ -221,8 +221,9 @@ def test_cancelled_summary_carries_appeals_and_missing(tmp_path):
 
     summary = asyncio.run(_run())
     assert summary["status"] == "cancelled"
-    assert summary["missing_required_outputs"] == ["dataset"], \
-        "取消时没产出的必需产物必须记账，否则派发拦截看不见"
+    assert summary["missing_required_outputs"] == []
+    assert summary["artifact_output_observation"]["declared_by_node"] == ["dataset"]
+    assert summary["artifact_output_observation"]["workflow_blocking"] is False
     appeals = summary["upstream_rework_requests"]
     assert appeals and appeals[0]["upstream_node"] == "_orchestrator", \
         "节点的申诉必须活着进 summary，否则永远浮不到 orchestrator 面前"
@@ -300,6 +301,31 @@ async def test_a_persistent_outage_still_surfaces_the_original_exception(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_interrupted_busy_child_continues_its_bound_checkpoint(tmp_path):
+    import json
+    import shared.tools.run_node as rn
+    parent = _state(tmp_path)
+    run_id = "original-reviewer"
+    child = parent.root.parent / run_id
+    child.mkdir()
+    (child / "messages_checkpoint.json").write_text(json.dumps({"turn": 24, "messages": []}))
+    (child / "summary.json").write_text(json.dumps({
+        "run_id": run_id, "status": "error", "failure_category": "provider_unavailable",
+        "failure_subcategory": "ReadTimeout", "has_checkpoint": True,
+        "tool_call_count": 23, "produced_artifact_types": ["review_notes"],
+    }))
+    calls = []
+    async def resumed(**args):
+        calls.append(args["resume_run_id"])
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("provider disconnected during the review")
+        return {"run_id": run_id, "status": "completed"}
+    result = await rn._execute_with_infra_retry_inner(parent, "_reviewer", {"resume_run_id": run_id}, resumed)
+    assert calls == [run_id, run_id]
+    assert result["status"] == "completed"
+
+
+@pytest.mark.asyncio
 async def test_a_child_that_already_produced_something_is_not_rerun(tmp_path, monkeypatch):
     """已经产出了东西的 run 不重跑：重跑既浪费又可能覆盖成果。
 
@@ -327,3 +353,27 @@ async def test_a_child_that_already_produced_something_is_not_rerun(tmp_path, mo
 
     assert calls["n"] == 1, "这一轮已经产出了 survey_report，不该原样重跑"
     assert summary["failure_category"] == "provider_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_read_phase_returns_its_terminal_blank_after_doing_real_work(tmp_path):
+    from core import runtime_phase
+    from shared.tools.run_node import _execute_with_infra_retry_inner
+
+    state = _state(tmp_path)
+    key = "read_for_author"
+    phases = runtime_phase.load(state)
+    intent = {"read_only": True}
+    phases["phases"][key] = {"phase_key": key, "intent": intent, "intent_sha256": runtime_phase._digest(intent)}
+    runtime_phase._save(state, phases)
+    calls = []
+    async def ended(**kwargs):
+        calls.append(kwargs)
+        return {"status": "incomplete", "run_id": "the-original-reader",
+                "failure_category": "provider_tool_call_protocol_error", "failure_subcategory": "blank_stop",
+                "tool_call_count": 8, "turns": 12, "produced_artifact_types": [],
+                "loop_terminal": {"kind": "failure", "cause": "provider_void"}}
+    with runtime_phase._origin(state, key):
+        result = await _execute_with_infra_retry_inner(state, "_reviewer", {}, ended)
+    assert result["status"] == "incomplete" and len(calls) == 1
+    assert "runtime_read_returned_provider_failure" in state.transcript_path.read_text()

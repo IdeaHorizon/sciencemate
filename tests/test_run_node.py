@@ -4,7 +4,7 @@
   1. callable_nodes 白名单生效（空列表拒绝，"*" 通过，列表精确匹配）
   2. 递归深度上限拒绝
   3. forward_artifact_ids 解析
-  4. 子节点 required_output 回填到父 artifacts
+  4. 子节点实际可读产物带原结果回填到父 artifacts
   5. read_external_artifact 能读到非 required output 的子产物
 """
 from __future__ import annotations
@@ -125,7 +125,7 @@ def test_resolve_forward_artifacts():
 
 
 def test_import_required_outputs():
-    """模拟子 summary，验证只复制 required type 的 artifact。"""
+    """任务要求和整体完成标签不能隐藏子节点已有的可读产物。"""
     from shared.tools.run_node import _import_required_outputs
     from core.harness import NodeHarness
 
@@ -144,7 +144,7 @@ def test_import_required_outputs():
         child_summary = {
             "run_id": "child_run_xyz",
             "node_type": "literature",
-            "status": "completed",   # v3.1：只有 completed 的子 run 才自动回填
+            "status": "completed",
             "state_dir": str(child_dir),
             "artifacts": [
                 {"id": "survey_report__x", "type": "survey_report", "name": "x"},
@@ -157,27 +157,31 @@ def test_import_required_outputs():
         )
 
         imported = _import_required_outputs(parent, child_summary, child_harness)
-        assert len(imported) == 1
-        assert imported[0]["type"] == "survey_report"
+        assert {a["type"] for a in imported} == {"survey_report", "scratch_note"}
 
         parent_artifacts = parent.list_artifacts()
-        assert len(parent_artifacts) == 1
-        assert parent_artifacts[0]["type"] == "survey_report"
+        assert len(parent_artifacts) == 2
 
         # provenance metadata
         rec = parent.read_artifact(parent_artifacts[0]["id"])
         assert rec["metadata"]["source_run_id"] == "child_run_xyz"
 
-        # v3.1（审计）：qc 失败 / incomplete 的子 run —— artifact 隔离，不回填
-        quarantined = _import_required_outputs(
+        # 可见性不铸造成功：同一子节点未完成时原记录和状态仍可读。
+        partial = _import_required_outputs(
             parent,
-            {**child_summary, "run_id": "child_run_bad", "status": "incomplete"},
+            {**child_summary, "status": "incomplete",
+             "node_task_outcome": {"outcome": "partial"}},
             child_harness,
         )
-        assert quarantined == []
-        assert len(parent.list_artifacts()) == 1   # 没有新增
+        assert len(partial) == 2
+        assert all(a["child_status"] == "incomplete" and a["task_outcome"] == "partial" for a in partial)
+        assert len(parent.list_artifacts()) == 2
+        current = parent.read_artifact("survey_report__x")
+        assert current["content"] == "...survey body..."
+        assert current["metadata"]["handoff_child_status"] == "incomplete"
+        assert current["metadata"]["handoff_task_outcome"] == "partial"
         assert rec["metadata"]["source_node_type"] == "literature"
-        print("  ✓ _import_required_outputs 只复制 survey_report，scratch_note 不带")
+        print("  ✓ actual child records remain readable, with the original outcome")
         print("  ✓ 复制的 artifact 有 source_run_id / source_node_type metadata")
 
 

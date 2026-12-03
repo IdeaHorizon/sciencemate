@@ -111,11 +111,9 @@ def test_open_or_unknown_jobs_block_success_but_a_superseded_failure_does_not(tm
     led.append("intent", nonce="n2", scheduler="slurm", output_root="r2", retry_of="n1")
     led.append("job_bound", nonce="n2", external_id="12")
     out = _run(finish._finish(state, outcome="success", summary="done"))
-    # n2 还在跑：活作业先于 success 谓词挡住收尾；失败的 n1 要由成功重试 n2 supersede。
-    assert out["status"] == "live_external_effect"
-    assert out["error_code"] == "terminal_closure_with_live_or_unknown_effect"
-    assert out["live_jobs"] == [{"nonce": "n2", "state": "submitted",
-                                  "scheduler": "slurm", "external_id": "12"}]
+    assert out["status"] == "success" and out["outcome"] == "partial"
+    assert any(row["nonce"] == "n2" and row["state"] == "submitted"
+               for row in out["delivery"]["external_job_refs"])
     led.append("job_terminal", nonce="n2", derived_state="COMPLETED", exit_code="0:0", raw="12|COMPLETED|0:0")
     out = _run(finish._finish(state, outcome="success", summary="done"))
     assert out["status"] == "success", out
@@ -161,7 +159,7 @@ def test_blocked_needs_a_blocker_and_a_read_only_session_cannot_finish(tmp_path,
 
 # ── P0-D：活作业不许被任何 outcome 的收尾留成孤儿 ─────────────────────────────
 
-def test_a_live_external_job_blocks_terminal_closure_for_every_outcome(tmp_path, check_ok):
+def test_report_preserves_the_live_job_for_every_outcome(tmp_path, check_ok):
     """"诚实的非成功总有出口"说的是 outcome 语义，不是"有活作业也可以终结"。"""
     state, led = _prepared(tmp_path, with_check=False)
     led.append("intent", nonce="n1", scheduler="slurm", output_root="r")
@@ -169,14 +167,11 @@ def test_a_live_external_job_blocks_terminal_closure_for_every_outcome(tmp_path,
     for outcome in ("success", "partial", "failed", "blocked", "cancelled"):
         kwargs = {"blocker": {"summary": "x"}} if outcome == "blocked" else {}
         out = _run(finish._finish(state, outcome=outcome, summary="收个尾", **kwargs))
-        assert out["status"] == "live_external_effect", (outcome, out)
-        assert out["error_code"] == "terminal_closure_with_live_or_unknown_effect"
-        assert out["live_jobs"][0]["state"] == "submitted"
-        assert {item["action"] for item in out["exits"]} == {
-            "wait_for_external_job", "cancel_job", "report_blocker",
-        }
-        assert out["retryable"] is True and out["owner"] == "experiment_runtime"
-    assert state.list_artifacts("experiment_log", own_only=True) == []  # 一件都没冻
+        assert out["status"] == "success", (outcome, out)
+        assert out["outcome"] == ("partial" if outcome in {"success", "cancelled"} else outcome)
+        assert out["delivery"]["external_job_refs"][0]["state"] == "submitted"
+        assert ledger.open_jobs(led.records())[0]["external_id"] == "55"
+    assert state.list_artifacts("experiment_log", own_only=True)
 
 
 def test_once_the_job_reaches_a_terminal_state_the_honest_closure_goes_through(tmp_path, check_ok):

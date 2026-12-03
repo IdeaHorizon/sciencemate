@@ -148,28 +148,10 @@ def test_closure_present_but_closed_does_not_block():
 
 # ── 防漂移：降级来源必须登记 ────────────────────────────────────────────────
 
-def test_no_unregistered_downgrade_source():
-    """机械数 executor 里把 status 降级为 incomplete 的赋值点。
-
-    新增一个却不登记进 _INCOMPLETE_GROUNDS，复核就会把那道新门当作"看不懂
-    就当没有"静默放行 —— 正是本次要根除的缺陷的镜像。加了不登记，这条红。
-    """
-    src = Path(inspect.getfile(run_history)).parent / "executor.py"
-    # 只数**真赋值**：注释里提到这个字符串不算（本条守卫自己就先踩了一次 ——
-    # 我写的告警注释里含 `final_status = "incomplete"`，第一版正则把它数了进去）。
-    code = [ln for ln in src.read_text(encoding="utf-8").splitlines()
-            if not ln.lstrip().startswith("#")]
-    sites = re.findall(r'^\s*final_status\s*=\s*(?:"completed"\s*if.*?else\s*)?"incomplete"',
-                       "\n".join(code), re.MULTILINE)
-    assert len(sites) == len(run_history._INCOMPLETE_GROUNDS), (
-        f"executor 里有 {len(sites)} 个降级点，_INCOMPLETE_GROUNDS 登记了 "
-        f"{len(run_history._INCOMPLETE_GROUNDS)} 个。新增降级来源必须同时登记，"
-        f"并教会 reevaluated_success 认它。")
-
-
-def test_grounds_are_documented_not_just_counted():
-    assert "orchestration_closure" in run_history._INCOMPLETE_GROUNDS
-    assert "quality_or_missing" in run_history._INCOMPLETE_GROUNDS
+def test_historical_no_delivery_classification_is_still_readable():
+    """New runs no longer infer task failure from Git, without rewriting old facts."""
+    record = _rec(raw={"delivery_empty": True})
+    assert record.is_completed is False
 
 
 # ── 真磁盘接缝：load_runs 出来的记录也要现算 ────────────────────────────────

@@ -18,7 +18,7 @@ from __future__ import annotations
 import pathlib
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -33,14 +33,11 @@ from core.session_driver import (
 
 # ── 假件 ──────────────────────────────────────────────────────────────────
 
-@dataclass
-class _FakeState:
-    run_id: str = "run-1"
-    hook_state: dict = field(default_factory=dict)
-    transcript: list = field(default_factory=list)
+def _FakeState():
+    import tempfile
 
-    def append_transcript(self, kind: str, **fields: Any) -> None:
-        self.transcript.append((kind, fields))
+    from core.state import State
+    return State.new(node_type="_orchestrator", base_dir=pathlib.Path(tempfile.mkdtemp()))
 
 
 @dataclass
@@ -76,9 +73,12 @@ def spine(monkeypatch):
 
     monkeypatch.setattr(chat_mod, "_run_one_turn_raw", _raw)
     monkeypatch.setattr(chat_mod, "_post_loop_reply", _post)
-    monkeypatch.setattr(chat_mod, "_save_conversation",
-                        lambda state, messages: seen.__setitem__(
-                            "saved", seen["saved"] + 1))
+    import core.conversation_store as store
+    save = store.save_conversation
+    def observed_save(state, messages):
+        seen["saved"] += 1
+        save(state, messages)
+    monkeypatch.setattr(store, "save_conversation", observed_save)
     import core.pause as pause_mod
     monkeypatch.setattr(pause_mod, "get_deepest_paused", lambda: None)
     seen["loop_result"] = _FakeLoopResult(status="completed")
@@ -166,18 +166,19 @@ def test_error_path_checkpoints_and_saves_before_reraising(spine, monkeypatch):
 def test_background_children_are_awaited_only_when_the_frontend_says_so(spine):
     """turn 的边界因入口而异：平台等后台（RPC 结果带 artifact delta），
     CLI 不等（提示符要还给人）。"""
-    from shared.tools import run_node as run_node_module
+    from core.cancellation import begin
 
     async def _one_turn(waits: bool) -> list:
         fe = _Frontend(waits_for_background=waits)
-        task = asyncio.ensure_future(asyncio.sleep(0.01))
-        run_node_module._BACKGROUND_TASKS.add(task)
+        state = _FakeState()
+        execution = begin(state)
+        task = execution.create_task(asyncio.sleep(0.01))
         try:
-            await run_turn(_FakeState(), None, [], None, "msg", frontend=fe)
+            await run_turn(state, None, [], None, "msg", frontend=fe)
         finally:
-            run_node_module._BACKGROUND_TASKS.discard(task)
             if not task.done():
                 task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         return [(e, f) for e, f in fe.events if e == "background_wait"]
 
     waited = _run(_one_turn(True))

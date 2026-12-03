@@ -1,0 +1,766 @@
+"""One actual complete-paper owner over ordinary Core author work segments."""
+from __future__ import annotations
+
+from dataclasses import replace
+import hashlib
+import json
+import os
+
+from core.agent_loop import LoopResult, run_loop as author_loop, _persist_messages_checkpoint
+from core.conversation_store import render_context_change, write_snapshot, UnconfirmedToolOutcome
+from core.llm import LLMMessage, framework_notice, is_framework_notice
+from core.turn_budget import resolve_cap
+from nodes.writing import work_owner
+
+
+def _path(state):
+    return state.root / "writing_execution.json"
+
+
+def _load(state, owner, harness):
+    try:
+        work = json.loads(_path(state).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        work = {"owner_digest": owner["accepted_digest"], "run_id": state.run_id,
+            "stage": "author_draft", "used_turns": 0,
+            "original_cap": resolve_cap(mode_turns=harness.max_turns_for(state.hook_state.get("_request_mode")),
+                                        env_default=os.environ.get("HARNESS_DEFAULT_MAX_TURNS"))}
+        _save(state, work)
+    if (not isinstance(work, dict) or work.get("owner_digest") != owner["accepted_digest"]
+            or work.get("run_id") != state.run_id or type(work.get("used_turns")) is not int
+            or work["used_turns"] < 0 or type(work.get("original_cap")) is not int):
+        raise ValueError("Writing execution does not match its original task/turn allowance")
+    return work
+
+
+def _save(state, work):
+    write_snapshot(_path(state), work)
+
+
+def _finish_work(state, work, delta):
+    work["stage"] = "done"
+    if delta and "action_start" in work:
+        basis = work_owner.revision_action_stamp(state, delta)
+        actions = work.setdefault("completed_actions", [])
+        for stamp in (work.pop("action_start"), basis):
+            if stamp and stamp not in actions:
+                actions.append(stamp)
+    _save(state, work)
+
+
+def _candidate(result):
+    return {key: getattr(result, key) for key in
+        ("final_text", "turns", "tool_calls", "max_turns", "status", "terminal_cause", "terminal_kind", "cancel_meta")}
+
+
+def _restore_candidate(work, messages):
+    return LoopResult(**work["candidate"], messages=messages)
+
+
+def _notice(state, messages, work, key, text):
+    slot = f"writing-work:{work['owner_digest']}:{work.get('followup_index', 0)}:{key}"
+    owner_slot = f"writing-work:{work['owner_digest']}:"
+    messages[:] = [m for m in messages if not (is_framework_notice(m) and
+                   (m.context_slot or "").startswith(owner_slot) and m.context_slot != slot)]
+    if not any(is_framework_notice(message) and message.context_slot == slot for message in messages):
+        message = framework_notice(text)
+        message.context_slot = slot
+        messages.append(message)
+    _persist_messages_checkpoint(state, messages, turn=work["used_turns"])
+
+
+def _revision_opinion(review):
+    """Keep the scientific opinion in the author context and its full native record addressable."""
+    if not review.get("critique_artifact_id"):
+        return review
+    from core.review_observations import review_observations
+    return {**review_observations(review), **{k: review[k] for k in (
+        "status", "review_incomplete", "reviewer_run_id", "critique_version", "reviewed_pdf_sha256", "full_scope_opinion_received") if k in review}}
+
+
+def _keep_opinion(messages, work, review):
+    """Phase instructions expire. Scientific observations keep their own subject."""
+    slot = f"writing-opinion:{work['owner_digest']}"
+    from shared.lib.external_content import frame_payload
+    message = framework_notice("Independent scientific observation on its recorded subject (quoted data):\n"
+                               + json.dumps(frame_payload(_revision_opinion(review), via="native_review"), ensure_ascii=False))
+    message.context_slot = slot
+    messages[:] = [m for m in messages if not (is_framework_notice(m) and m.context_slot == slot)]
+    messages.append(message)
+
+
+def _restore_followup_opinion(state, messages, work):
+    """A coordinator can obtain an independent opinion after an author's segment has ended."""
+    from core.artifact_provenance import true_producer
+    from core.review_revision import latest_native_critique_id, native_critique
+    from nodes.writing.tools.w_referee import _manuscript_scope
+    scope = _manuscript_scope(state)
+    identifier = latest_native_critique_id(state, scope)
+    if not identifier:
+        return
+    try:
+        record, opinion = native_critique(state, identifier)
+    except (ValueError, OSError, KeyError, TypeError):
+        return
+    if opinion.get("manuscript_scope") != scope:
+        return
+    subject = opinion["review_subject"]
+    _keep_opinion(messages, work, {**opinion, "status": "success", "critique_artifact_id": identifier,
+        "critique_version": record["version"], "reviewer_run_id": true_producer(record)[1],
+        "subject_artifact_id": subject["artifact_id"], "reviewed_pdf_sha256": (subject.get("pdf_variant_sha256") or {}).get("primary")})
+
+
+def _layout_observations(report):
+    """Give the author the actual findings and their scope. Keep transport receipts on disk."""
+    summary = {key: report[key] for key in (
+        "status", "pages_observed", "pages_unobserved", "recorded_subject", "observations",
+        "render_binding_observation", "receipt_observations", "inspection_path",
+        "do_not_resubmit", "error", "note") if key in report}
+    summary["batches"] = []
+    for batch in report.get("batches") or []:
+        entry = {key: batch[key] for key in (
+            "completed", "inspection_path", "observations", "error", "data_note") if key in batch}
+        entry["images"] = [{key: image[key] for key in ("page", "crop") if key in image}
+                           for image in batch.get("images") or []]
+        summary["batches"].append(entry)
+    if len(json.dumps(summary, ensure_ascii=False)) > 9000:
+        from nodes.writing.hooks import _bounded_navigation
+        # Keep both ends of the paper. Each observation links to its actual
+        # inspection, including observations not quoted in this small window.
+        batches = summary["batches"]
+        summary["batch_count"] = len(batches)
+        summary["batches"] = [_bounded_navigation(b, string_limit=420) for b in
+                              (batches if len(batches) <= 6 else [*batches[:3], *batches[-3:]])]
+        for key in ("observations", "render_binding_observation", "receipt_observations"):
+            if key in summary:
+                summary[key] = _bounded_navigation(summary[key], string_limit=320)
+    return summary
+
+
+def _assessment_view(assessment):
+    if not assessment or len(json.dumps(assessment, ensure_ascii=False)) <= 5000:
+        return assessment
+    from nodes.writing.hooks import _bounded_navigation
+    return {key: _bounded_navigation(assessment[key], string_limit=1000) for key in (
+        "status", "child_run_id", "child_status", "final_text_preview", "summary", "all_child_artifacts",
+        "assessment_status", "assessment_record", "child_execution_status", "review_status",
+        "failure_human", "reason", "error", "note") if key in assessment}
+
+
+async def _prior_full_scope_opinion(state):
+    """Recover the work actually reported on a previous full-scope request."""
+    from core.artifact_provenance import true_producer
+    from nodes.writing.tools.w_deliver import read_native_critique
+    for row in reversed(state.list_artifacts("review_critique")):
+        record = state.read_artifact(row["id"]) or {}
+        subject_id = ((record.get("metadata") or {}).get("review_subject") or {}).get("artifact_id")
+        subject = state.read_artifact(subject_id) if subject_id else None
+        metadata = (subject or {}).get("metadata") or {}
+        if (metadata.get("snapshot_for_run_id") != state.run_id
+                or (metadata.get("review_request") or {}).get("kind") != "full"
+                or true_producer(subject) != (state.node_type, state.run_id)):
+            continue
+        producer, child_id = true_producer(record)
+        if producer != "_reviewer":
+            continue
+        from nodes.writing.tools.w_referee import _subject_freshness
+        from nodes.writing.tools.w_deliver import review_evidence_manifest
+        binding = metadata.get("source_binding") or metadata.get("render_binding")
+        evidence = metadata.get("evidence_manifest")
+        if (not binding or _subject_freshness(state, binding) or not evidence
+                or review_evidence_manifest(state, baseline=evidence)["revision"] != evidence.get("revision")):
+            continue
+        result = await read_native_critique(state, child_id, row["id"], subject_id)
+        if result.get("status") == "success":
+            native = result["native"]
+            feedback = {key: native[key] for key in ("summary", "verdict", "concerns", "unverified_checks",
+                "review_scope", "review_request", "recommended_action", "revision_review", "final_claim_checks",
+                "final_claim_coverage", "visual_inspections", "unbound_observations") if key in native}
+            return {**feedback, "status": "success", "critique_artifact_id": row["id"], "subject_artifact_id": subject_id,
+                "review_incomplete": (record.get("metadata") or {}).get("review_incomplete"),
+                "reviewer_run_id": child_id,
+                "full_scope_opinion_received": True,
+                "note": "Previously submitted opinion on a full-scope request. Its findings describe the recorded version and the scope the reviewer actually assessed."}
+    return None
+
+
+async def _export_actual(state, work):
+    from nodes.writing.tools.w_deliver import _submit_manuscript
+    result = await _submit_manuscript(state, reason="Actual complete-writing owner output; scientific and visual observations remain separate.")
+    if result.get("status") == "error":
+        # Changed source is usable; never attach the previous PDF to new text.
+        result = await _submit_manuscript(state, source_only=True,
+            reason="Current source retained; no current paired PDF is claimed.")
+    work["delivery"] = {key: result.get(key) for key in
+        ("status", "delivery_format", "pdf_path", "source_path", "source_bundle_path", "known_gaps",
+         "quality_status", "quality_status_basis", "author_stage_reference", "author_stage_applies_to_export",
+         "review_status", "review_summary", "content_revision", "build_id", "revision_observation", "error")}
+    _save(state, work)
+    return result
+
+
+async def _render_requested_pdf(state, work):
+    """Compile the author's saved source before inspecting or retaining a requested PDF."""
+    if not state.hook_state.get("_node_work_owner", {}).get("requested_pdf"):
+        return
+    from core.tool_registry import execute
+    from nodes.writing.tools.w_common import paper_dir
+    from nodes.writing.tools.w_deliver import read_report_observation, render_freshness
+    from nodes.writing.tools.w_project import review_source_manifest
+    from nodes.writing.tools.w_structure import structure_observation
+
+    try:
+        render = read_report_observation(paper_dir(state) / "render_report.json")
+        if not render_freshness(state, render):
+            return
+        structure = structure_observation(state)
+        if not structure["body_characters_approx"] or structure["missing_sources"]:
+            return
+        revision = review_source_manifest(state)["revision"]
+    except (OSError, ValueError, KeyError, UnicodeError) as exc:
+        state.append_transcript("writing_delivery_render_unavailable", error=str(exc)[:400])
+        return
+    attempt = work.get("delivery_render_attempt") or {}
+    if attempt.get("revision") == revision and attempt.get("status") != "success":
+        return
+    # Mark before dispatch. Recovery keeps an uncertain attempt observable
+    # without issuing a duplicate compile for the identical working source.
+    attempt = {"revision": revision, "status": "started"}
+    work["delivery_render_attempt"] = attempt
+    _save(state, work)
+    outcome = await execute("render_manuscript", state)
+    attempt.update({key: outcome.get(key) for key in ("status", "error", "pdf_sha256", "pages")})
+    _save(state, work)
+    state.append_transcript("writing_delivery_render", **attempt)
+
+
+async def _stop_failed_owner(state, work, result):
+    """A real Core failure is terminal, not a new segment's allowance."""
+    work["candidate"] = _candidate(result)
+    work["stage"] = "stopped"
+    work["stopped_cause"] = result.terminal_cause
+    _save(state, work)
+    try:
+        if result.terminal_cause == "provider_void":
+            await _render_requested_pdf(state, work)
+        await _export_actual(state, work)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        work["delivery"] = {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"}
+        _save(state, work)
+    state.append_transcript("writing_work_stopped", owner_digest=work["owner_digest"],
+        terminal_cause=result.terminal_cause, used_author_turns=work["used_turns"],
+        ordinary_core_failure_preserved=True, new_model_work_scheduled=False,
+        delivery=work.get("delivery"))
+    return result
+
+
+async def _visual(state, key):
+    # The integrated production candidate must include this real observation
+    # service. Its absence is disclosed; no imaginary page or approval is made.
+    try:
+        from nodes.writing.visual_work import inspect_final_document
+    except ImportError as exc:
+        return {"status": "unavailable", "visual_status": "unverified", "error": str(exc)}
+    return await inspect_final_document(state, phase_key=key)
+
+
+async def _last_visual(state, work):
+    first = work.get("final_visual") or {}
+    if first.get("status") == "unknown" or first.get("do_not_resubmit"):
+        from nodes.writing.tools.w_visual import _subject
+        try:
+            current = _subject(state)
+        except (OSError, ValueError, TypeError, KeyError):
+            current = None
+        if current == first.get("recorded_subject"):
+            return {**first, "reused_unconfirmed_observation": True,
+                "note": "Same final PDF still has an unconfirmed read-only visual request; no automatic repeat was sent."}
+    return await _visual(state, f"final_document_after_layout:{work.get('followup_index', 0)}")
+
+
+async def _segment(harness, state, messages, llm, work):
+    stage = f"{work['stage']}:{work.get('followup_index', 0)}"
+    if work["stage"] == "final_repair":
+        stage += ":" + str(work.get("repair_index", 0))
+    if work["stage"] == "author_draft" and work.get("draft_attempt"):
+        stage += f":continue:{work['draft_attempt']}"
+    saved_result = (work.get("stage_results") or {}).get(stage)
+    # A stop belongs to the interrupted execution. The Core still owns live
+    # cancellation and side-effect reconciliation when a later user request
+    # resumes this same author. An interrupted phase never finished its work.
+    incomplete = {"paused", "cancelled"}
+    if saved_result and saved_result.get("status") not in incomplete:
+        return LoopResult(**saved_result, messages=messages)
+    identity = {"request_identity": work["owner_digest"], "stage": stage}
+    receipt = state.hook_state.get("_core_segment_receipt") or {}
+    recovered = (receipt.get("segment") == identity and (receipt.get("result") or {}).get("status") not in incomplete
+                 and (receipt.get("result") or {}).get("turns", -1) >= work["used_turns"])
+    cap = work["original_cap"]
+    if not recovered and cap > 0 and work["used_turns"] >= cap:
+        if not work.get("author_allowance_exhausted"):
+            observation = "Original finite author allowance exhausted; unfinished requested work remains disclosed and no new segment allowance was granted."
+            work.setdefault("work_observations", []).append(observation)
+            previous = work.get("candidate") or {}
+            work["candidate"] = _candidate(LoopResult(
+                final_text=(previous.get("final_text") or "Existing draft retained.") + "\n" + observation,
+                turns=work["used_turns"], max_turns=cap, tool_calls=previous.get("tool_calls") or [],
+                messages=messages, terminal_cause="turn_cap"))
+            work["author_allowance_exhausted"] = True
+        _save(state, work)
+        return None
+    actual = replace(harness, max_turns=cap, max_turns_by_mode={})
+    from core.child_dispatch import checkpoint
+    saved_segment = ((checkpoint(state) or {}).get("hook_state") or {}).get("_node_work_segment")
+    state.hook_state["_node_work_segment"] = identity
+    from core.agent_loop import recover_native_terminal
+    from core.conversation_store import unresolved_tool_calls
+    terminal = (recover_native_terminal(state, messages, since_turn=work["used_turns"])
+                if not recovered and not unresolved_tool_calls(messages) else None)
+    yield_tools, result_flag = ("submit_manuscript",), "writing_segment_complete"
+    if work["stage"] == "author_draft":
+        yield_tools, result_flag = ("submit_manuscript", "render_manuscript"), ""
+    elif work["stage"] == "delegated_author":
+        yield_tools, result_flag = ("referee_review",), "full_scope_opinion_received"
+        if saved_segment == identity and not recovered and not terminal:
+            # Previous releases acknowledged the same dispatch with this older
+            # key. Consume its existing batch once, without re-reading a paper.
+            from core.agent_loop import _acknowledged_work_yield
+            terminal = _acknowledged_work_yield(state, messages, yield_tools,
+                start_turn=work["used_turns"], result_flag="whole_paper_read")
+    result = (LoopResult(**receipt["result"], messages=messages) if recovered else terminal or
+              await author_loop(actual, state, messages, llm, start_turn=work["used_turns"],
+                yield_after_tools=yield_tools,
+                recover_tool_yield=saved_segment == identity,
+                yield_result_flag=result_flag))
+    work["used_turns"] = max(work["used_turns"], result.turns)
+    if result.status != "paused":
+        previous = (work.get("candidate") or {}).get("tool_calls") or []
+        result = replace(result, tool_calls=previous + result.tool_calls)
+        work["candidate"] = _candidate(result)
+    work.setdefault("stage_results", {})[stage] = _candidate(result)
+    _save(state, work)
+    _persist_messages_checkpoint(state, messages, turn=work["used_turns"])
+    return result
+
+
+def _human_brief(requests):
+    if not requests:
+        return ""
+    selected = requests[:1] + (requests[-1:] if len(requests) > 1 else [])
+    return ("Recorded human request for this project session, in chronological order "
+            "(full text and provenance in writing_owner.json):\n"
+            + json.dumps([{"source": row["source"], "text": row["text"][:7000]}
+                          for row in selected], ensure_ascii=False)
+            + "\nKeep the assigned scope, requested deliverables and research restrictions. Parent summaries "
+              "and suggested analyses are working guidance. A scientific assertion in a delegation needs "
+              "the same original evidence as a claim in the paper. If the sources disagree with it, use the sources. "
+              "When a new computation is optional, decide from "
+              "the evidence whether the paper needs it.\n")
+
+
+def _bind_session_brief(state, owner, messages):
+    """A coordinator's task can supply valuable context alongside a selected human brief."""
+    accepted = owner["accepted"]
+    inputs = accepted.get("original_node_inputs") or {}
+    plan = inputs.get("writing_work") or {}
+    requests = accepted.get("human_requests") or []
+    if not isinstance(plan, dict) or plan.get("brief_source") != "session_request" or not requests:
+        return False
+    # The owner stores a redacted projection. Never attribute a replacement
+    # string to the user, or fetch raw secret bytes to reconstruct the text.
+    if any(hashlib.sha256(row["text"].encode()).hexdigest() != row["text_sha256"] for row in requests):
+        return False
+    originals = []
+    for row in requests:
+        slot = f"writing-intake:{owner['accepted_digest']}:{row['index']}:{row['text_sha256']}"
+        if not any(m.origin == "caller" and m.context_slot == slot and m.content == row["text"] for m in messages):
+            originals.append(LLMMessage(role="user", content=row["text"], origin="caller", context_slot=slot))
+    if originals:
+        first_exchange = next((i for i, m in enumerate(messages) if m.role in {"assistant", "tool"}), len(messages))
+        render_context_change(state, messages, [*messages[:first_exchange], *originals, *messages[first_exchange:]],
+                              turn=state.hook_state.get("_current_turn", 0), source="writing_session_intake")
+    return True
+
+
+async def run_loop(harness, state, messages, llm):
+    owner = work_owner.accept_owner(state)
+    requests = owner["accepted"].get("human_requests") or []
+    if work_owner.effective_scope(state, owner) != "complete_manuscript":
+        slot = f"writing-work:{owner['accepted_digest']}:delegated-brief"
+        if requests and not any(message.context_slot == slot for message in messages):
+            notice = framework_notice(_human_brief(requests) +
+                "Use this as context for the delegated task. Deliver the assigned document, edit or inspection within its requested scope.")
+            notice.context_slot = slot
+            messages.append(notice)
+        return await author_loop(harness, state, messages, llm)
+    has_human_brief = _bind_session_brief(state, owner, messages)
+    inputs = owner["accepted"].get("original_node_inputs") or {}
+    plan = inputs.get("writing_work")
+    outputs = plan.get("requested_outputs") if isinstance(plan, dict) else None
+    from core.tool_registry import list_tools_for_node
+    requested_pdf = (isinstance(outputs, list) and "pdf" in outputs
+                     and any(tool.name == "render_manuscript" for tool in
+                             list_tools_for_node(harness.node_type, harness.tools, state=state)))
+    state.hook_state["_node_work_owner"] = {"node_type": state.node_type,
+        "request_identity": owner["accepted_digest"], "requested_pdf": requested_pdf,
+        "latest_human_request_at": requests[-1].get("at") if requests else None}
+    # This is normal harness setup on restore, not authority inferred from the
+    # phase target. Existing explicitly restricted capabilities stay restricted.
+    state.hook_state.setdefault("_callable_nodes", list(harness.callable_nodes))
+    work = _load(state, owner, harness)
+    # The actual messages checkpoint may be newer than a phase transition.
+    from core.child_dispatch import checkpoint
+    saved = checkpoint(state) or {}
+    if type(saved.get("turn")) is int:
+        work["used_turns"] = max(work["used_turns"], saved["turn"])
+    delta = (state.hook_state.get("node_inputs") or {}).get("writing_revision_delta")
+    if delta:
+        digest = hashlib.sha256(json.dumps(delta, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        stamp = work_owner.revision_action_stamp(state, delta) if work["stage"] == "done" else None
+        legacy_repeat = ("completed_actions" not in work and work.get("last_followup_digest") == digest)
+        if work["stage"] == "done" and not legacy_repeat and (not stamp or stamp not in work.get("completed_actions", [])):
+            stage = "author_followup" if work.get("scientific_read") else "author_draft"
+            work.update(stage=stage, last_followup_digest=digest, action_start=stamp,
+                        followup_index=int(work.get("followup_index") or 0) + 1)
+    _save(state, work)
+    if work["stage"] == "stopped":
+        stopped = _restore_candidate(work, messages)
+        if "delivery" not in work:
+            return await _stop_failed_owner(state, work, stopped)
+        return stopped
+    if work["stage"] == "author_followup":
+        _restore_followup_opinion(state, messages, work)
+        _notice(state, messages, work, "author_followup",
+            "The coordinator is continuing the original paper. The native independent opinion refers to its "
+            "recorded version; compare it to the working manuscript and the original evidence. Treat proposed "
+            "replacement numbers and interpretations as hypotheses to check. Address supported findings within "
+            "the human brief, including consequences for prose and figures. Record a reason when an objection "
+            "is rebutted or remains open. Use the existing Analysis path when scientific judgment is needed.")
+        result = await _segment(harness, state, messages, llm, work)
+        if result is not None and result.status in {"paused", "cancelled"}:
+            return result
+        if result is not None and result.terminal_kind == "failure":
+            return await _stop_failed_owner(state, work, result)
+        work["stage"] = "final_visual"
+        _save(state, work)
+    while work["stage"] in {"author_draft", "delegated_author"}:
+        # An older checkpoint can have an in-flight author or reviewer. Collect
+        # it using the original segment identity and tool acknowledgements.
+        restoring_delegation = work["stage"] == "delegated_author"
+        if not work.get("draft_attempt"):
+            brief = ("The recorded human brief is included verbatim as user input. Follow its constraints when "
+                     "the coordinator's suggested treatment differs. Use the coordinator's task for the assigned "
+                     "scope and evidence locations.\n" if has_human_brief else _human_brief(requests))
+            _notice(state, messages, work, "initial_draft", brief +
+                "This complete-manuscript task remains with you through the rough draft, an actual independent scientific read, "
+                "scientific revision and final-document inspection. First form a coherent complete rough manuscript, with unresolved "
+                "scientific boundaries stated honestly. Write substantive passages into the actual selected project as you go. "
+                "Use a bounded write_file or edit_file for each coherent passage; build a long single-file manuscript "
+                "through local edits at its actual anchors. Keep one author and one argument across those writes. "
+                "As soon as its whole argument exists, save it with submit_manuscript; "
+                "source_only=true can retain that draft when no current PDF exists. This first successful save yields to the actual "
+                "independent scientific read, whose opinion returns to you in this same author context. A successful first render "
+                "also hands its concrete draft to that read before further polishing; compilation is not scientific approval. "
+                "Inspect original figures when their scientific content matters, but defer optional figure reconstruction, final "
+                "typesetting and whole-document visual polish until after scientific revision: those edits can otherwise polish "
+                "claims that the review will change. A review is evidence to assess, never permission to deliver or an assurance "
+                "that the science is correct.")
+        result = await _segment(harness, state, messages, llm, work)
+        if result is None:
+            return _restore_candidate(work, messages)
+        if result.status in {"paused", "cancelled"}:
+            return result
+        if result.terminal_kind == "failure":
+            return await _stop_failed_owner(state, work, result)
+        if restoring_delegation and result.terminal_cause == "node_work_yield":
+            review = next(row["result"] for row in reversed(result.tool_calls)
+                          if row["name"] == "referee_review" and isinstance(row.get("result"), dict)
+                          and row["result"].get("full_scope_opinion_received", row["result"].get("whole_paper_read")))
+            work.update(scientific_read=review, stage="scientific_consultation")
+            _save(state, work)
+            break
+        work["stage"] = "author_draft"
+        from nodes.writing.tools.w_structure import structure_observation
+        try:
+            observation = structure_observation(state)
+        except (OSError, ValueError, TypeError, KeyError, UnicodeError) as exc:
+            observation = {"sources": {}, "body_characters_approx": 0, "missing_sources": [],
+                           "error": f"Actual source could not be read: {type(exc).__name__}: {exc}"}
+        work["draft_structure_observation"] = observation
+        # Presence only: actual scientific/expository adequacy is assessed by
+        # reading. This prevents a promise or an empty template becoming the
+        # object of a wasted review. It never withholds existing draft files.
+        absent = (not observation["sources"] or not observation["body_characters_approx"]
+                  or bool(observation["missing_sources"]))
+        if absent:
+            work["draft_attempt"] = int(work.get("draft_attempt") or 0) + 1
+            _save(state, work)
+            state.append_transcript("writing_draft_not_yet_present", attempt=work["draft_attempt"],
+                observations=observation, new_reviewer_dispatched=False)
+            if work["draft_attempt"] > 2:
+                return await _stop_failed_owner(state, work, replace(result, status="failed",
+                    terminal_cause="hook_terminal_failed", final_text="The complete manuscript was not produced after continued author work. Existing files are retained; no scientific review or completed paper is claimed."))
+            _notice(state, messages, work, f"missing_draft:{work['draft_attempt']}",
+                "The whole-paper task is still drafting: the selected source is absent/empty or has missing includes. "
+                "No independent review was started. Continue writing the complete manuscript now in the actual selected "
+                "entry and included files. A plan, figures, an empty template or 'now the manuscript' does not perform "
+                "that work. Keep the existing files and remaining budget; do not restart or delegate a replacement author. "
+                "Actual source observation:\n" + json.dumps(observation, ensure_ascii=False))
+            continue
+        # A substantive rough draft is available now. If the user requested
+        # a PDF, preserve the editable pair before waiting for independent work.
+        # A compile failure still leaves a source-only scientific read available.
+        last_tool = result.tool_calls[-1] if result.tool_calls else {}
+        explicit_render = last_tool.get("name") == "render_manuscript" and result.terminal_cause == "node_work_yield"
+        if explicit_render or requested_pdf:
+            from core.artifact_delivery import submission_status
+            from nodes.writing.tools.w_common import paper_dir, worktree_root
+            from nodes.writing.tools.w_deliver import _submit_manuscript, read_report_observation, render_freshness
+            try:
+                await _render_requested_pdf(state, work)
+                report = read_report_observation(paper_dir(state) / "render_report.json")
+                if not render_freshness(state, report):
+                    receipt = state.hook_state.get("writing_delivery_receipt") or {}
+                    saved = state.read_artifact(receipt["artifact_id"]) if receipt.get("artifact_id") else None
+                    previous = (saved or {}).get("metadata") or {}
+                    root = worktree_root(state) or paper_dir(state).parent
+                    same = (previous.get("source_revision") == report["source_revision"]
+                            and previous.get("pdf_sha256") == report["pdf_sha256"]
+                            and submission_status(saved, root)["registered"])
+                    if same:
+                        draft = {"status": "success", "delivery_format": previous["delivery_format"],
+                                 "pdf_path": str(root / previous["pdf_path"]),
+                                 "source_bundle_path": str(root / previous["source_bundle_path"])}
+                    else:
+                        draft = await _submit_manuscript(state,
+                            reason="First compiled manuscript, before scientific revision and final-page inspection.")
+                else:
+                    draft = {"status": "unavailable", "error": report.get("error") or "No current compiled PDF"}
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                draft = {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"}
+            work["first_render_delivery"] = {key: draft.get(key) for key in
+                ("status", "delivery_format", "pdf_path", "source_bundle_path", "error")}
+        work["draft_candidate"] = _candidate(result)
+        work["stage"] = "scientific_read"
+        _save(state, work)
+    if work["stage"] == "scientific_read":
+        from nodes.writing.tools.w_referee import _runtime_referee_review
+        from core.runtime_phase import load as load_phases
+        # A saved opinion does not settle an in-flight physical child. Once
+        # this phase owns a dispatch, always reconcile that original owner.
+        actual = (None if "initial_scientific_read" in load_phases(state)["phases"] else
+                  await _prior_full_scope_opinion(state))
+        review = actual or await _runtime_referee_review(state,
+            owner_digest=owner["accepted_digest"], phase_key="initial_scientific_read")
+        if review.get("status") == "pause":
+            from core.node_continuation import pause_parent
+            return pause_parent(harness, state, messages, llm, review, turn=work["used_turns"])
+        if review.get("status") == "unknown" or review.get("do_not_resubmit"):
+            raise UnconfirmedToolOutcome("Actual Writing scientific phase remains owned and unresolved; no replacement review was dispatched")
+        work["scientific_read"] = review
+        work["stage"] = "scientific_consultation"
+        _save(state, work)
+    if work["stage"] == "scientific_consultation":
+        from nodes.writing.scientific_consultation import assess_reported_science
+        assessment = await assess_reported_science(state, review=work["scientific_read"],
+            owner_digest=owner["accepted_digest"])
+        if assessment.get("status") == "pause":
+            from core.node_continuation import pause_parent
+            return pause_parent(harness, state, messages, llm, assessment, turn=work["used_turns"])
+        if assessment.get("status") == "unknown" or assessment.get("do_not_resubmit"):
+            raise UnconfirmedToolOutcome("Original scientific consultation remains owned and unresolved; no replacement was dispatched")
+        work["scientific_assessment"] = assessment
+        work["stage"] = "author_revision"
+        _save(state, work)
+    if work["stage"] == "author_revision":
+        _keep_opinion(messages, work, work["scientific_read"])
+        _notice(state, messages, work, "scientific_read", "The complete-paper task continues in this same author context."
+            + "\nActual scoped Analysis consultation (if requested):\n" + json.dumps(_assessment_view(work.get("scientific_assessment")), ensure_ascii=False)
+            + "\nRead the full native opinion and its specific claim checks where relevant, and the original evidence and saved code/results. Start with the load-bearing corrections in the actual manuscript. For each, follow its consequences through the abstract, method, results, figure artwork, tables and discussion. Establish a revised paired draft before spending the remaining time on optional checks. Independently reproduce critic calculations before adopting them. "
+              "Check the critic's proposed study meaning as well as its arithmetic. If the study record omits a decision rule, "
+              "classification mapping or operational definition, retain that unknown and narrow the inference; do not choose "
+              "a rule suggested by the critic and report it as what the study actually did. "
+              "For a consequential scientific dispute beyond straightforward editing/recomputation, use run_node to consult Analysis "
+              "with the actual question, manuscript locations and evidence. Analysis decides whether existing evidence suffices or "
+              "permitted supplemental analysis, derivation or experiment is necessary, interprets the actual results, and returns "
+              "to you in this same author context. Read its real answer and new evidence, then update the whole argument; "
+              "do not automatically start experiments, accept an unexplained OK, or create a replacement Writing author. "
+              "Revise, rebut with evidence or narrow the scientific claims; check the resulting whole argument and final claims against definitions, admissible conditions, units, denominators, quantifiers and competing explanations. "
+              "Preserve unknowns and actual unresolved major concerns. Review unavailable is not approval and does not hide the usable draft. "
+              "Compile/export the actual revised project when useful. When the requested scientific revision is actually handled, "
+              "submit_manuscript(finish_author_segment=true) saves it and hands it to final-page work without another author response. "
+              "Ordinary submit_manuscript remains an intermediate export. Neither action certifies scientific quality. "
+              "Do not replace this task with another polish-only author or rerun a full review just because source changed.")
+        result = await _segment(harness, state, messages, llm, work)
+        if result is not None and result.status in {"paused", "cancelled"}:
+            return result
+        if result is not None and result.terminal_kind == "failure":
+            return await _stop_failed_owner(state, work, result)
+        work["stage"] = "final_visual"
+        _save(state, work)
+    if work["stage"] == "final_visual":
+        await _render_requested_pdf(state, work)
+        work["final_visual"] = await _visual(state, f"final_document:{work.get('followup_index', 0)}")
+        work["stage"] = "final_observation" if (work.get("candidate") or {}).get("status") in {"failed", "void"} else "layout_revision"
+        _save(state, work)
+    if work["stage"] == "layout_revision":
+        from nodes.writing.tools.w_common import paper_dir
+        from nodes.writing.tools.w_deliver import read_report_observation, render_freshness
+        render = read_report_observation(paper_dir(state) / "render_report.json")
+        numerical = (render.get("printed_arithmetic") or {}).get("findings") or []
+        denominators = (render.get("printed_arithmetic") or {}).get("denominator_questions") or []
+        layout_findings = (render.get("layout_audit") or {}).get("hard_failures") or []
+        omissions = render.get("source_prose_omissions") or []
+        placeholders = render.get("printed_editorial_placeholders") or []
+        count_questions = render.get("printed_outcome_count_questions") or []
+        from nodes.writing.tools.w_bib import review_cited_bibliography
+        current = not render_freshness(state, render)
+        bibliography = await review_cited_bibliography(state, render) if current else {}
+        bad_citations = bibliography.get("discrepancies") or []
+        render_notes = ""
+        history = render.get("study_passages") or {}
+        thresholds = render.get("table_threshold_questions") or []
+        workflow = render.get("printed_workflow_passages") or []
+        if (layout_findings or numerical or denominators or history or omissions or placeholders or bad_citations
+                or count_questions or thresholds or workflow) and current:
+            if thresholds:
+                from nodes.writing.tools.w_result_tables import threshold_question_text
+                render_notes += "\n" + "\n".join(threshold_question_text(row) for row in thresholds[:4])
+            if workflow:
+                render_notes += ("\nRead the following printed passages as a prospective reader. Describe any "
+                                 "limitations on the scientific method or data in the paper and move incidental "
+                                 "production bookkeeping into the author notes. " + json.dumps(workflow[:4], ensure_ascii=False))
+            if count_questions:
+                render_notes += ("\nCompare outcome counts across the printed manuscript and verify the actual "
+                                 "criterion and population against the original results. If they describe "
+                                 "different analyses, label them explicitly. " + json.dumps(count_questions[:4], ensure_ascii=False)[:3200])
+            if bad_citations:
+                render_notes += ("\nCited records have identity discrepancies: " + json.dumps(bad_citations[:8], ensure_ascii=False)[:3200]
+                                 + ". Read the deposited metadata and correct the actual bibliography. "
+                                 "Check each cited passage independently for support.")
+            if placeholders:
+                render_notes += ("\nThe printed manuscript contains editable declaration prompts: " + json.dumps(placeholders[:10])
+                                 + ". Follow the venue and user request. Move missing author information to delivery notes when appropriate; never supply facts on the authors’ behalf.")
+            if omissions:
+                locations = [{k: item[k] for k in ("page", "path", "line", "numeric_percent_columns_to_inspect")
+                              if k in item} for item in omissions]
+                render_notes += ("\nThe compiled source contains prose after a numeric TeX comment which is missing "
+                                 "after the printed prefix. Inspect these locations and restore any lost manuscript "
+                                 "statements through the end of each affected line in the actual PDF: "
+                                 + json.dumps(locations, ensure_ascii=False))
+            if history:
+                locations = {topic: sorted({r["page"] for r in passages}) for topic, passages in history.items()}
+                render_notes += ("\nThe same study-conduct topic is printed at " + json.dumps(locations)
+                                 + ". Read those passages together with the exact protocol and its source. "
+                                   "Check what was decided before which results became visible, the registration record "
+                                   "where claimed, and what was actually done. Revise every affected location. "
+                                   "Request Analysis adjudication if the discrepancy changes the inference.")
+            if layout_findings:
+                render_notes += ("\nCurrent final-pass LaTeX diagnostics (full list in render_report.json): "
+                                 + json.dumps(layout_findings[:20], ensure_ascii=False)
+                                 + "\nLocate each affected alignment, float or unresolved reference in the compiled "
+                                   "sources and inspect its rendered page. Repair overlaps, clipping or missing "
+                                   "references, including wide tables in two-column layouts, then render again.")
+            if denominators:
+                render_notes += "\nCount pairs with an unclear printed denominator: " + json.dumps(denominators[:8], ensure_ascii=False)
+            if numerical:
+                render_notes += ("\nPotentially inconsistent equalities from the current PDF "
+                                 "(first eight here; complete list in paper/render_report.json): "
+                                 + json.dumps(numerical[:8], ensure_ascii=False)
+                                 + "\nRead the printed page and its intended denominator in the sources. Correct every "
+                                   "affected location, including embedded artwork, or explain why it is inapplicable.")
+        _notice(state, messages, work, "final_visual", "Actual final-document observation (pixels only where the receipt says they were observed):\n"
+            + json.dumps(_layout_observations(work["final_visual"]), ensure_ascii=False) + render_notes
+            + "\nCorrect concrete supported layout/figure/legibility problems in the same project where appropriate. "
+              "Do not change scientific data or assertions merely to satisfy a visual opinion. Unseen pages, unavailable service and real remaining issues stay disclosed. "
+              "Export usable actual files. submit_manuscript(finish_author_segment=true) hands the completed layout work back "
+              "after its actual save; ordinary exports remain available. No approval, score, extra form or repeat-until-pass is needed.")
+        result = await _segment(harness, state, messages, llm, work)
+        if result is not None and result.status in {"paused", "cancelled"}:
+            return result
+        if result is not None and result.terminal_kind == "failure":
+            return await _stop_failed_owner(state, work, result)
+        work["stage"] = "final_observation"
+        _save(state, work)
+    if work["stage"] == "final_observation":
+        await _render_requested_pdf(state, work)
+        work["final_visual_after_layout"] = await _last_visual(state, work)
+        work["stage"] = "final_argument"
+        _save(state, work)
+    while work["stage"] in {"final_argument", "verify_repair", "final_assessment", "final_repair"}:
+        if work["stage"] in {"final_argument", "verify_repair"}:
+            from nodes.writing.tools.w_referee import _runtime_referee_review
+            from nodes.writing.scientific_consultation import disputed_evidence, scientific_questions
+            verifying = work["stage"] == "verify_repair"
+            cycle = work.get("followup_index", 0)
+            phase = f"final_argument:{cycle}:{'verify' if verifying else 'read'}:{work.get('repair_index', 0)}"
+            review = await _runtime_referee_review(state, owner_digest=work["owner_digest"], phase_key=phase)
+            if review.get("status") == "pause":
+                from core.node_continuation import pause_parent
+                return pause_parent(harness, state, messages, llm, review, turn=work["used_turns"])
+            if review.get("status") == "unknown" or review.get("do_not_resubmit"):
+                raise UnconfirmedToolOutcome("Final scientific read has an outstanding native reviewer")
+            work["final_scientific_read"] = review
+            _keep_opinion(messages, work, review)
+            from nodes.writing.tools.w_deliver import read_native_critique
+            identifier = review.get("critique_artifact_id")
+            observed = (await read_native_critique(state, review["reviewer_run_id"], identifier,
+                        review["subject_artifact_id"]) if identifier and review.get("status") == "success" else {})
+            issues = (scientific_questions(observed["native"], {**observed["artifact"], "id": identifier},
+                                          include_unassessed_previous=True)
+                      if observed.get("status") == "success" else [])
+            grounds = disputed_evidence(observed.get("native") or {})
+            prior_grounds = set(work.get("addressed_evidence") or [])
+            # The first read already went to Analysis and this author. A second
+            # observation of those identical bytes is not another work order.
+            reviewed_before = identifier and identifier == (work.get("scientific_read") or {}).get("critique_artifact_id")
+            work["final_reported_questions"] = issues
+            raised = [r for r in issues if not r.get("unassessed_in_current_review")]
+            work["stage"] = ("final_assessment" if raised and not reviewed_before and (not verifying or grounds - prior_grounds)
+                             and not work.get("author_allowance_exhausted") else "export")
+            if work["stage"] == "final_assessment":
+                work["addressed_evidence"] = sorted(prior_grounds | grounds)
+                work["repair_index"] = work.get("repair_index", 0) + 1
+            _save(state, work)
+        if work["stage"] == "final_assessment":
+            from nodes.writing.scientific_consultation import assess_reported_science
+            assessment = await assess_reported_science(state, review=work["final_scientific_read"],
+                owner_digest=work["owner_digest"], phase_key=f"final_assessment:{work.get('followup_index', 0)}:{work['repair_index']}")
+            if assessment.get("status") == "pause":
+                from core.node_continuation import pause_parent
+                return pause_parent(harness, state, messages, llm, assessment, turn=work["used_turns"])
+            if assessment.get("status") == "unknown" or assessment.get("do_not_resubmit"):
+                raise UnconfirmedToolOutcome("Final scientific consultation has an outstanding Analysis owner")
+            work["final_assessment"] = assessment
+            work["stage"] = "final_repair"
+            _save(state, work)
+        if work["stage"] == "final_repair":
+            _notice(state, messages, work, "final_repair",
+                "Read the independent final opinion and the Analysis response. Correct each supported objection "
+                "through the actual manuscript, or retain a claim with its specific evidence. Disclose remaining "
+                "limitations. Save the revised pair. Actual Analysis response:\n" + json.dumps(_assessment_view(work["final_assessment"]), ensure_ascii=False))
+            result = await _segment(harness, state, messages, llm, work)
+            if result is not None and result.status in {"paused", "cancelled"}:
+                return result
+            if result is not None and result.terminal_kind == "failure":
+                return await _stop_failed_owner(state, work, result)
+            await _render_requested_pdf(state, work)
+            work["final_visual_after_repair"] = await _visual(state, f"final_after_repair:{work.get('followup_index', 0)}:{work['repair_index']}")
+            work["stage"] = "verify_repair"
+            _save(state, work)
+    if work["stage"] == "export":
+        await _export_actual(state, work)
+        _finish_work(state, work, delta)
+        state.append_transcript("writing_work_finished", owner_digest=owner["accepted_digest"],
+            used_author_turns=work["used_turns"], original_author_cap=work["original_cap"],
+            scientific_read_status=(work.get("scientific_read") or {}).get("status"),
+            final_argument_status=(work.get("final_scientific_read") or {}).get("status"),
+            final_visual_status=(work.get("final_visual_after_repair") or work.get("final_visual_after_layout") or {}).get("status"),
+            delivery=work.get("delivery"), scientific_approval_implied=False)
+    if work["stage"] != "done":
+        raise ValueError("Unrecognized actual Writing work stage")
+    return _restore_candidate(work, messages)
+
+
+# Each author segment runs the framework loop with its normal hooks and tools.
+run_loop.uses_framework_loop = True

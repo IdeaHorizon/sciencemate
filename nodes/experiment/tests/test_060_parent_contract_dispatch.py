@@ -1,7 +1,7 @@
 """Parent task revisions reach fresh Experiment runs through the real dispatcher.
 
 These tests cover blocked dispatch, bounded local scientific delivery, and the
-manifest-only completion boundary.  They keep the production task tool,
+optional-report completion and real-effect boundaries.  They keep the production task tool,
 run_node dispatcher, executor, agent loop, Experiment tools, and sandbox in the
 path; only the external LLM response is scripted.  They are not UI, real-model,
 or scheduler acceptance.  The contract writer proves which revision the parent
@@ -228,7 +228,8 @@ def _assert_child_selected(
     # This fixture takes the node's existing structured blocked exit.  A
     # successful dispatch is not evidence of a scientific completion.
     assert result["child_status"] == "blocked", result
-    assert result["can_start_standard_review"] is False, result
+    assert result["review_status"] == "not_requested", result
+    assert "post_node_review" not in result
 
     child = _child_view(result, session_id=session_id)
     records = _assert_child_authority(
@@ -381,7 +382,7 @@ def _completed_scientific_child(
     return child, summary, manifest, records
 
 
-def _assert_parent_review_returned(
+def _assert_parent_delivery_returned(
     parent: State,
     result: dict,
     *,
@@ -391,30 +392,17 @@ def _assert_parent_review_returned(
     assert result["status"] == "success", result
     assert result["child_status"] == "completed", result
     assert "pause_event" not in result, result
-    flow, = [
-        entry
-        for entry in (parent.hook_state.get("pending_post_node_flow") or [])
-        if entry.get("producing_run_id") == child_run_id
-    ]
-    assert flow["decision_state"] == "pending", flow
-    review = result["post_node_review"]
-    assert review["review_state"] == "failed_awaiting_human", review
-    assert review["critique"] is None, review
-    assert "callable_nodes" in review["review_failed_reason"], review
-    trio_ids = {
-        manifest["artifacts"][role]["id"]
-        for role in ("raw_results", "clean_results", "experiment_log")
-    }
-    assert trio_ids.issubset(set(flow["artifact_ids"]))
-    failures = [
-        row
-        for row in _events(parent.transcript_path)
-        if row.get("event") == "runtime_reviewer_dispatch_failed"
-        and row.get("producing_run_id") == child_run_id
-    ]
-    assert len(failures) == 1, failures
-    assert "callable_nodes" in failures[0]["error"]
-    assert "_reviewer" in failures[0]["error"]
+    assert result["review_status"] == "not_requested", result
+    assert "post_node_review" not in result
+    assert not parent.hook_state.get("pending_post_node_flow")
+    trio_ids = {manifest["artifacts"][role]["id"]
+                for role in ("raw_results", "clean_results", "experiment_log")}
+    actual_ids = {record["id"] for record in result["all_child_artifacts"]}
+    assert trio_ids.issubset(actual_ids)
+    assert not any(row.get("event") in {
+        "runtime_reviewer_dispatch_failed", "decision_deferred_to_analysis"
+    } and row.get("producing_run_id") == child_run_id
+        for row in _events(parent.transcript_path))
 
 
 @pytest.mark.asyncio
@@ -522,21 +510,7 @@ async def test_parent_selected_contract_revisions_deliver_fresh_scientific_resul
                 finish_reason="tool_calls",
                 usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             )
-        if call_number == 3:
-            finish_result = next(
-                json.loads(row.content)
-                for row in reversed(messages)
-                if getattr(row, "role", "") == "tool"
-                and getattr(row, "name", "") == "finish"
-            )
-            assert finish_result["status"] == "success", finish_result
-            return LLMResponse(
-                content="The parent-selected scientific delivery is sealed.",
-                tool_calls=[],
-                finish_reason="stop",
-                usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            )
-        raise AssertionError("scientific child exceeded its three-call script")
+        raise AssertionError("sealed scientific delivery requested another model turn")
 
     monkeypatch.setattr(LLMClient, "chat", _bounded_scientific_script, raising=True)
     first = await execute_tool(
@@ -568,9 +542,9 @@ async def test_parent_selected_contract_revisions_deliver_fresh_scientific_resul
         value=7,
         output=outputs[7],
     )
-    # The Experiment delivery succeeded.  This fixture cannot dispatch Reviewer;
-    # return that failure to the orchestrator so it can explain before presenting.
-    _assert_parent_review_returned(
+    # Actual delivery returns even though this parent cannot dispatch Reviewer;
+    # no automatic review or human-permission chain is created.
+    _assert_parent_delivery_returned(
         fixture["parent"],
         first,
         child_run_id=child_v1.run_id,
@@ -578,7 +552,7 @@ async def test_parent_selected_contract_revisions_deliver_fresh_scientific_resul
     )
     manifest_v1_snapshot = json.loads(json.dumps(manifest_v1))
     flow_v1_snapshot = json.loads(
-        json.dumps(fixture["parent"].hook_state["pending_post_node_flow"])
+        json.dumps(fixture["parent"].hook_state.get("pending_post_node_flow") or [])
     )
     output_v1_bytes = outputs[7].read_bytes()
     output_v1_stat = outputs[7].stat()
@@ -590,7 +564,7 @@ async def test_parent_selected_contract_revisions_deliver_fresh_scientific_resul
         output_v1_stat.st_ctime_ns,
     )
 
-    # The first parent's real pending review remains untouched.  A second
+    # The first parent's actual delivery remains untouched. A second
     # authorized parent session selects the amended task contract and asks for
     # a genuinely fresh child instead of mutating or resuming the old run.
     parent_v2 = State.new(
@@ -665,7 +639,7 @@ async def test_parent_selected_contract_revisions_deliver_fresh_scientific_resul
         value=8,
         output=outputs[8],
     )
-    _assert_parent_review_returned(
+    _assert_parent_delivery_returned(
         parent_v2,
         second,
         child_run_id=child_v2.run_id,
@@ -673,7 +647,7 @@ async def test_parent_selected_contract_revisions_deliver_fresh_scientific_resul
     )
 
     assert child_v2.run_id != child_v1.run_id
-    assert calls == {7: 3, 8: 3}
+    assert calls == {7: 2, 8: 2}
     assert output_v1_bytes.strip() == b"49"
     assert outputs[7].read_bytes() == output_v1_bytes
     output_v1_stat_after = outputs[7].stat()
@@ -688,7 +662,7 @@ async def test_parent_selected_contract_revisions_deliver_fresh_scientific_resul
     assert ledger.open_ledger(child_v1).records() == records_v1
     assert delivery_transaction.read_manifest(child_v1) == manifest_v1_snapshot
     assert (
-        fixture["parent"].hook_state["pending_post_node_flow"]
+        (fixture["parent"].hook_state.get("pending_post_node_flow") or [])
         == flow_v1_snapshot
     )
     trio_v1 = {
@@ -729,38 +703,30 @@ async def test_parent_contract_revision_requires_a_fresh_exact_dispatch(
     ) -> LLMResponse:
         call_number = len(llm_calls) + 1
         llm_calls.append(call_number)
-        if call_number > 4:
-            raise AssertionError("the two fresh children exceeded their bounded exits")
-        if call_number % 2:
-            return LLMResponse(
-                content="",
-                tool_calls=[
-                    {
-                        "id": f"call_fixture_blocker_{call_number}",
-                        "type": "function",
-                        "function": {
-                            "name": "finish",
-                            "arguments": json.dumps(
-                                {
-                                    "summary": (
-                                        "Integration fixture intentionally stops before "
-                                        "executing an Experiment action."
-                                    ),
-                                    "outcome": "blocked",
-                                    "blocker": {"blocker_id": "dispatch-probe",
-                                                "summary": "fixture intentionally executes no action"},
-                                }
-                            ),
-                        },
-                    }
-                ],
-                finish_reason="tool_calls",
-                usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            )
+        assert call_number <= 2, "a sealed blocker requested another model turn"
         return LLMResponse(
-            content="The integration fixture is blocked without executing an action.",
-            tool_calls=[],
-            finish_reason="stop",
+            content="",
+            tool_calls=[
+                {
+                    "id": f"call_fixture_blocker_{call_number}",
+                    "type": "function",
+                    "function": {
+                        "name": "finish",
+                        "arguments": json.dumps(
+                            {
+                                "summary": (
+                                    "Integration fixture intentionally stops before "
+                                    "executing an Experiment action."
+                                ),
+                                "outcome": "blocked",
+                                "blocker": {"blocker_id": "dispatch-probe",
+                                            "summary": "fixture intentionally executes no action"},
+                            }
+                        ),
+                    },
+                }
+            ],
+            finish_reason="tool_calls",
             usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         )
 
@@ -849,7 +815,7 @@ async def test_parent_contract_revision_requires_a_fresh_exact_dispatch(
     assert ledger.open_ledger(child_v1).records() == records_v1
     assert run_bootstrap.project_run_authority(records_v1)["prereg"] == binding_v1
     assert not [row for row in records_v2 if row.get("kind") == "action_started"]
-    assert llm_calls == [1, 2, 3, 4]
+    assert llm_calls == [1, 2]
 
     parent_events = _events(parent.transcript_path)
     starts = [row for row in parent_events if row.get("event") == "subagent_call_start"]
@@ -867,22 +833,18 @@ async def test_parent_contract_revision_requires_a_fresh_exact_dispatch(
 
 
 @pytest.mark.asyncio
-async def test_text_only_manifest_cannot_complete_or_advance_downstream(
+async def test_text_only_ending_returns_without_inventing_execution_or_task_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dataclasses import replace
     from core import executor
     from core.completion_driver import suspended_runs
-    from core.pause import get_active_run
 
     fixture = await _initial_contract(tmp_path, monkeypatch, project_id="manifest-only-completion-gap")
-    parent = fixture["parent"]
-    contract = fixture["contract"]
+    parent, contract = fixture["parent"], fixture["contract"]
     real_load = executor.load_harness
 
     def bounded_harness(*args, **kwargs):
-        # This is deliberately a one-response probe. Keep the official
-        # admission provider and all task, capability and delivery contracts.
         return replace(real_load(*args, **kwargs), max_turns=1)
 
     monkeypatch.setattr(executor, "load_harness", bounded_harness)
@@ -891,51 +853,41 @@ async def test_text_only_manifest_cannot_complete_or_advance_downstream(
     async def text_only_stop(_client, _messages, **_kwargs):
         nonlocal llm_calls
         llm_calls += 1
-        assert llm_calls == 1, "completion recovery silently expanded the probe budget"
+        assert llm_calls == 1, "optional report recovery expanded the probe budget"
         return LLMResponse(content="No experiment was executed or delivered.", tool_calls=[],
                            finish_reason="stop", usage={"total_tokens": 2})
 
     monkeypatch.setattr(LLMClient, "chat", text_only_stop)
-    dispatch = asyncio.create_task(execute_tool(
+    result = await asyncio.wait_for(execute_tool(
         "run_node", parent, node_type="experiment",
-        user_note="验证只有文字、没有动作与三件套时不能完成或推动下游。",
+        user_note="No open effect: return the honest report without requiring a sealed package.",
         node_inputs={"experiment_spec": "Do not execute; this is a completion-boundary probe."},
         task_instance_uuid=fixture["task_instance_uuid"],
-        task_contract_digest=contract["task_contract_digest"], resume_run_id="fresh"))
-    child = None
-    try:
-        async with asyncio.timeout(5):
-            while child is None:
-                if dispatch.done():
-                    pytest.fail(f"unsealed dispatch returned to its parent: {dispatch.result()}")
-                for waiting in suspended_runs():
-                    info = get_active_run(waiting["run_id"])
-                    if info and info.parent_run_id == parent.run_id:
-                        child = info.state
-                        assert waiting["decision"]["code"] == "closure_manifest_missing", waiting
-                        break
-                await asyncio.sleep(0.01)
-        assert llm_calls == 1
-        assert not child.summary_path.exists()
-        _assert_child_authority(child, task_instance_uuid=fixture["task_instance_uuid"],
-            revision=contract["task_contract_revision"], digest=contract["task_contract_digest"],
-            binding=fixture["binding"])
-        parent_events = _events(parent.transcript_path)
-        assert not any(row.get("event") in {"subagent_call_end", "decision_deferred_to_analysis"}
-                       for row in parent_events)
-        assert not parent.hook_state.get("pending_post_node_flow")
-        assert not {"raw_results", "clean_results", "experiment_log"}.intersection(
-            entry["type"] for entry in child.list_artifacts(own_only=True))
-        child.hook_state["kill_signal"] = {"reason": "probe inspected", "requested_by": "test"}
-        result = await asyncio.wait_for(dispatch, 3)
-        assert result["child_status"] == "cancelled", result
-        assert result.get("can_start_standard_review") is not True
-        summary = json.loads(child.summary_path.read_text())
-        assert summary["status"] == "cancelled"
-        assert summary["tool_call_count"] == 0
-    finally:
-        if not dispatch.done():
-            if child is not None:
-                child.hook_state["kill_signal"] = {"reason": "test cleanup"}
-            dispatch.cancel()
-        await asyncio.gather(dispatch, return_exceptions=True)
+        task_contract_digest=contract["task_contract_digest"], resume_run_id="fresh"), 10)
+    assert result["child_status"] == "completed", result
+    assert llm_calls == 1 and not suspended_runs()
+    child = _child_view(result, session_id=fixture["session_id"])
+    _assert_child_authority(child, task_instance_uuid=fixture["task_instance_uuid"],
+        revision=contract["task_contract_revision"], digest=contract["task_contract_digest"],
+        binding=fixture["binding"])
+    summary = json.loads((child.root / "summary.json").read_text())
+    decision = summary["completion_admission"]
+    assert decision["disposition"] == "allow"
+    assert decision["facts"]["delivery_status"] == "unsealed"
+    assert decision["facts"]["quality_status"] == "unverified"
+    assert decision["facts"]["effects"]["job_count"] == 0
+    assert decision["facts"]["effects"]["action_count"] == 0
+    assert decision.get("task_outcome") is None
+    assert (summary.get("node_task_outcome") or {}).get("outcome") != "success"
+    assert summary["tool_call_count"] == 0
+    assert not delivery_transaction.manifest_path(child).exists()
+    records = ledger.open_ledger(child).records()
+    assert not any(row.get("kind") in {"action_started", "intent", "finish"} for row in records)
+    assert not {"raw_results", "clean_results", "experiment_log"}.intersection(
+        entry["type"] for entry in result["all_child_artifacts"])
+    assert result["review_status"] == "not_requested"
+    assert not parent.hook_state.get("pending_post_node_flow")
+    parent_events = _events(parent.transcript_path)
+    assert any(row.get("event") == "subagent_call_end" for row in parent_events)
+    assert not any(row.get("event") in {"decision_deferred_to_analysis", "runtime_reviewer_dispatch_failed"}
+                   for row in parent_events)

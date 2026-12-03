@@ -112,12 +112,13 @@ def test_local_attempt_freezes_the_state_capability_not_a_narrow_command_root(
     later.mkdir()
     state = SimpleNamespace(run_id="local-run", root=run_root)
 
-    manifest = sandbox.manifest_for(state, writable_roots=[first])
+    manifest = sandbox.manifest_for(state, writable_roots=[first], readonly_roots=[run_root])
 
     assert manifest.mounts == ((str(run_root.resolve()), "rw"),)
     assert manifest.backend == "darwin" and manifest.version == 4
     assert state.sandbox_manifest_hash == manifest.sha256
-    assert sandbox.manifest_for(state, writable_roots=[later]).sha256 == manifest.sha256
+    assert sandbox.parse_manifest(state.sandbox_manifest).sha256 == manifest.sha256
+    assert sandbox.manifest_for(state, writable_roots=[later], readonly_roots=[run_root]).sha256 == manifest.sha256
 
 
 def test_most_specific_mount_mode_cannot_be_widened_by_a_writable_parent(

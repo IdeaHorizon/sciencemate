@@ -1,21 +1,23 @@
 # Experiment 节点 v3 governing document：执行内核与专业能力层
 
-**地位**：本文件是 Experiment 节点 v3 协议的正式架构规范，优先级按 `nodes/experiment/AGENTS.md` 的冲突顺序排在"当前正式架构、API、数据和生命周期契约"一档。它取代协作分支 060 任务的 01–15 号信箱材料（那些只作历史审查记录）。**060 v3 系列仍是实验集成分支：不可合并、不可发布**。本地 scientific 已接入统一 finish；完整 S2-min、最终树真实 Slurm 与 Core 完成接线仍需分别验收。
+**地位**：本文件描述当前分支的执行事实、专业核验与可选交付协议，优先级依 `nodes/experiment/AGENTS.md`。当前工作流重构见 `docs/WORKFLOW_SIMPLIFICATION_20261128.md`。060 信箱与迁移阶段只作历史记录，不构成统一执行、结束或发布许可证。代码回归与正式 App 验收分别记录。
+
+框架维护真实身份、权限、物理进程、幂等与恢复；模型直接完成用户任务并诚实交付。分类、固定套餐、报告格式、观察器和可选专业工具不决定任务能否推进。
 **一句话**：框架维护用户目标与物理事实，提供边界、账本与恢复；模型在边界内自由做工程与科研判断；判定由框架自动执行，不由模型办手续。删除的是模型需要办理的 route / receipt / verify / finalize 手续，不删除框架自动维护的物理 action/job 事实、幂等协议、生命周期与专业 provenance。只为真实性、安全、幂等、资源与不可变证据设约束，不为框架仪式设门。
 
 ## 1. 模型假设与模型义务
 
 运行时模型具有工具使用、规划、日志理解和方法调整能力，但能力、上下文稳定性与协议遵循程度不固定。框架不依赖模型记住隐藏状态，不把模型当安全或物理事实的权威，也不把所有模型限制成逐步脚本执行器。引导强度由任务状态、风险、事实缺口和模型的主动请求决定，不按模型品牌分支；通用内核不按软件名分支。
 
-模型的义务只有三条：看清单（一页纸）、干活（跑 / 写 / 提 / 等 / 读 / 装 skill / 问人 / 报阻塞）、结束时如实 `finish(outcome, 摘要, 实际交付, 验收方法, 限制)`。自然任务的验收方法是专业解释，不是前置声明手续。
+模型理解原任务，在实际授权边界内工作，并如实交付已有结果、执行事实和限制。框架自动提供目标与现场，不要求模型先确认清单或自填内部身份。`finish` 是需要结构化核验与版本化专业报告时的可选工具；普通最终交付不依赖它。自然任务的验收方法是专业解释，不是前置声明手续。
 
 ## 2. 三类权威事实
 
 | 事实 | 来源 | owner | 不可变性 | 派生什么 |
 |---|---|---|---|---|
-| **A 用户目标与约束**：任务原文、绑定的 prereg、上游 artifact contract、路径角色、用户的选择与授权包络（CPU / GPU / 节点 / 时长 / 费用） | 平台与用户；框架在 run 开始时读出并物化可写根 | 平台 | run 内冻结的是完整目标、约束、选择与授权包络及已有正式条件；不得在 finish 事后改标准，用户追加目标要版本化。模型后来选择的核验方法不是 A。**动态能力不冻结**：queue / partition / GPU / quota / adapter capability 在 action 前刷新并版本化，历史观测进 B | 原文要求与已有结构化 required（文件、glob、检查命令及期望），以及三件套接口；一页纸；缺内部数组不等于没有要求 |
+| **A 用户目标与约束**：任务原文、绑定的 prereg、上游 artifact contract、路径角色、用户的选择与授权包络（CPU / GPU / 节点 / 时长 / 费用） | 平台与用户；框架在 run 开始时读出并物化可写根 | 平台 | run 内冻结的是完整目标、约束、选择与授权包络及已有正式条件；不得在 finish 事后改标准，用户追加目标要版本化。模型后来选择的核验方法不是 A。**动态能力不冻结**：queue / partition / GPU / quota / adapter capability 在 action 前刷新并版本化，历史观测进 B | 原文要求与已有结构化 required（文件、glob、检查命令及期望），以及按需的专业产物；一页纸；缺内部数组不等于没有要求 |
 | **B 真实行动与外部副作用**：每次 action / job 的执行身份、外部句柄、终态、因果边、output observation；调度器原文与派生判定（unknown 合法）；提交意图与 nonce；能力观测历史 | OS / scheduler / executor / artifact store 是物理来源；框架采集并标准化 | 各物理 owner 拥有其事实；Experiment 维护一份规范化 provenance / event index（下称账本），索引而不取代 | append-only；终态首次冻结后单调 | 投影：作业进度、"到哪了"、分组 |
-| **C 可追溯证据与版本化交付**：交付物及其归属标记、raw / clean / log 三件、sealed outcome / closure、任务约定的验证结果、独立核验报告、账本指针 | 模型形成主张，框架按 A 与 B 核对 | Experiment | 版本化；可被后续版本取代，不可改写 B；模型可追加可选发现与实际交付，不能改写原成功标准 | 下游（_reviewer、writing、KB）判断科学意义 |
+| **C 可追溯证据与版本化交付**：实际交付物及其归属、可选 raw / clean / log 报告与版本化 closure、任务约定的验证结果、独立核验报告、账本指针 | 模型形成主张，框架按 A 与 B 核对 | Experiment | 版本化；可被后续版本取代，不可改写 B；模型可追加可选发现与实际交付，不能改写原成功标准 | 下游（_reviewer、writing、KB）判断科学意义 |
 
 **authority 原则**：同一事实没有两套可变权威；没有第二套 Experiment 控制状态机；A → B → C 可机械追溯。array 元素状态、checkpoint lineage、artifact version 是合法领域事实，各有其 owner。
 
@@ -48,14 +50,21 @@ scope、operation_category 这类分类描述不参与该指纹；prereg 使用�
 
 ```
 A 建立（框架） → admission（按 action 适用） → 行动（模型自由） → 自动记账（B）
-  → 观察 / 判断 / 调整（模型；视图只给事实） → finish → 一致性核验 + 独立核验（按风险） → C 交付
+  → 观察 / 判断 / 调整（模型；视图只给事实） → 直接诚实交付
+  → 可选 finish：专业核验与版本化 C 报告
 ```
 
 三层约束，**前两层完全由框架执行，不要求模型填表**：
 
+可选终止注解 expected_termination 不是作业提交条件，不要求逐字摘录、映射任务正文或新开 run。无法核验的原注解保留为 unverified，不改变实际退出或取消状态，也不据此把失败解释为满足任务。
+
+普通同步执行与受管提交共用同一静态观察策略。已有 shell 脚本、动态命令、解析不完整或分析器缺席不构成提交资格缺失；不要求把脚本改成内联代码或反复改命令。本地作业挂载投影同样不能将静态未知转换为拒绝：未知项只记录观察，不授予新路径；cwd、显式输出和已知目标仍须来自既有能力，实际 OS 墙约束动态访问，运行时控制目录保持只读。明确越出受管边界的外部控制操作仍由实际授权入口处理。本地作业的用户身份、cwd、读写权限归原生执行器与 OS；不再由脚本中的 NSS 或目录 `test -w` 再发一张运行许可，目录内有只读子项不能被误判成所有工作文件不可写。
+
 1. **action 前 admission**（按 action 适用）：权限与路径边界；实际平台能力（discovery 报告的 enforced / missing）；资源与风险（授权包络）；正式输入——只阻止会消费该输入的 action，不阻止能力探测、获取输入、读日志、诊断、取消或诚实 finish；prereg 硬约束（参数偏离问一次）；幂等身份（先持久化提交意图与 correlation key，再提交）。
 2. **action / job 生命周期不变量**：先持久化意图与 nonce → 提交 → 绑定外部 ID → 收响应；丢 ACK 后由 adapter 声明的能力决定——能按 correlation key 查询的 adapter 做 reconcile，不能可靠查询的平台上状态保持 unknown / 待接管，绝不盲目重提；终态首次冻结后单调；取消只对本 run 归属的作业；恢复时补记空窗。不假设所有调度器都能按 nonce 查询。
-3. **finish 一次交付一致性核验**（§6）。
+
+   实际用户 Stop 在本地 run 写取消终态前，经已有提交与取消 owner 停止本 run 自己的本地受管作业，不再只停止等候，也不要求第二次审批或模型补调取消。未确认的物理收尾保留原身份及恢复事实；远端作业、其他 run 和不明归属的进程不据此获得取消授权。
+3. **可选专业核验**（§6）：使用 finish 时核验具体主张。它不是普通执行或节点结束的通用许可。
 
 **scope**：prereg 是 scientific 的充分非必要条件。绑定 prereg 一定 scientific；无 prereg 但任务要用本次结果支持新的科学结论仍是 scientific。scope 是描述与方法选择，不是执行或收尾的独立准入条件；没有确定分类就保留 unknown，不默认 operation，不要求父编排器或模型补分类手续。只有具体方法、必要输入或验收要求确实不清楚时才澄清该问题，而不是为了填 scope 问一次。任务成功仍由 required 的正面证据、实际执行与无确定性矛盾支持；unknown 本身不否决 success。
 
@@ -71,7 +80,7 @@ A 建立（框架） → admission（按 action 适用） → 行动（模型自
 | I4 调度器事实由框架读 | 原文入账本，派生判定附出处；unknown 合法；running / unknown 存在时 success 不可达 | TIMEOUT 记成 success |
 | I5 投影无状态 | §2 | 路线机器换名回来 |
 | I6 finish 谓词 | §6 | 交付物不在却 success |
-| I7 outcome 并列语义 | success / partial / failed / blocked / cancelled 按事实选，不是降级阶梯；三件套是所有 outcome 的稳定封套，允许 typed absence（not_run / unavailable），不得伪造测量 | 假三件套 |
+| I7 outcome 并列语义 | success / partial / failed / blocked / cancelled 按事实选，不是降级阶梯；按任务交付真实文件与事实；专业报告按需使用，不为套餐制造占位结果或伪造测量 | 假三件套 |
 | I8 授权 authority | §8 | 越出包络与不可逆损失 |
 | I9 引导由状态决定 | §7 | （成本项）每请求 token 的大头 |
 | I10 工作根、写 lease 与 capture 命名空间 | 区分三样：输入 / 工作根；串行独占写 lease；action-owned capture / output 命名空间。并发 producer 与独立重试默认隔离；configure → build → install、checkpoint 续写可在**显式 predecessor lineage** 下串行独占同一工作根；作业输出根按 intent nonce 在提交前分配，再绑定 job ID；共享并发 producer 才记 multi-producer / ambiguous，不能以猜测的命令级 lineage 支撑 success | 并发产物归属被猜错 |
@@ -88,7 +97,9 @@ A 建立（框架） → admission（按 action 适用） → 行动（模型自
 
 每次物理执行独立不可变；自动归组只用于视图与摘要。
 
-## 6. finish：一致性核验与交付
+## 6. 可选 finish：专业核验与版本化报告
+
+本节的谓词与事务适用于显式使用 finish 的专业报告。普通任务不必生成三件套、调用 finish 或封存 C 才能结束。Core 只以真实开放或 unknown 的 action/job 决定生命周期是否仍需拥有者；报告缺失、核验存储不可用和分类未知不是挂起依据。用户任务是否完成与节点执行是否结束分别报告，未核查内容不升级为成功。
 
 **success 谓词**：每个冻结的 required obligation 都有正面满足证据，且不存在与当前交付 lineage 相关的确定性矛盾。
 
@@ -98,11 +109,12 @@ A 建立（框架） → admission（按 action 适用） → 行动（模型自
 或 scope。原文与正式条件属于 A，不可由模型替换；把要求落实成什么检查，是模型的
 专业解释。方法可在读源码、诊断或执行后形成、调整，不等于修改成功标准。
 
-自然任务在现有 finish 中提供 verification：忠实解释要求、file/glob/check 方法及
-可选解释。框架实际运行只读检查、核对输出身份与来源；所有已明确的正式 required
-仍独立求值，新增方法不能删改或覆盖它们。检查方法与结果属于 B/C，不写回 A；不
-新增声明工具、父节点填表或 action 前手续。无核验时提示缺少哪种实际证据，不要求
-补造 artifact 或重做载荷；partial/failed/blocked/cancelled 不强制提供方法。
+finish 的 verification 是可选观察：可提供 file/glob/check 方法，框架记录实际结果；
+省略、方法格式错误或检查未通过，都不成为新增的交付门槛。无效方法不执行，问题与
+失败结果进入记录及交付限制；不要求重新发送 finish、逐项复述原任务或改写正确产物
+来满足模型自拟的 grep/文本标记。所有已明确的正式 required 和显式交付对象的真实
+身份、来源仍独立求值。检查方法与结果属于 B/C，不写回 A；不新增声明工具、父节点
+填表或 action 前手续。运行事实与科学结论分开，不能声称可选检查认证了语义完整性。
 
 收到的 `experiment_spec` 是父节点传来的正文，不冒称一定是用户原话；关联由运行时
 提供，不用逐字包含或相似度门认证解释。工具路径复用 Core 坐标，shell 内路径按实际
@@ -112,8 +124,7 @@ cwd 解释。执行与观察共享本次批准的边界，但观察不授予写�
 交付对象的身份/来源与检查方法分别求值：换 file/check 不得消除对象来源与失败事实。
 正式 required 独立生效；既有输入审计核验输入身份，不强制重写，无文件自检不造文件。
 任意 shell check 不提供完整文件读取依赖证明，不能宣称它机械证明了所指对象确被充分
-检查。三件套只封存这同一份评价，不另建来源判定器；共享保存/冻结工具通过已有
-content_contract 提前说明 Experiment v3 应调用 finish，不能等模型撞门才教入口。
+检查。三件套只封存这同一份评价，不另建来源判定器；专业报告的封存方式通过已有 content_contract 说明，不扩展成普通文件交付的前置步骤。
 
 对象类型不能偷偷增加任务条件：自然 file 方法默认不附加非空要求，显式非空与已有
 正式 required 仍各自生效。glob 的 min_count 是合格候选的最少数量，不把未交付的
@@ -164,7 +175,7 @@ required 检查命令失败；适用的任务约定 fatal 信号；产物身份�
 成员内容改变；覆盖/hash 不足标为不完整，不冒称已观察到删除或内容变化。窗口失效可在
 A 不变时重新观察并实际检查；不永久冻结旧 C，也不承诺有界两端观察等于原子快照。
 
-**诚实收尾永远可达**：success 不受支持时 finish 一次返回缺口清单与可达的诚实 outcome；partial / failed / blocked / cancelled 都不能被卡住。
+**诚实交付不受格式或质量门阻拦**：success 不受支持时返回具体缺口，仍可交付 partial / failed / blocked / cancelled 的真实结果。实际开放或 unknown 的操作仍需原 owner 收尾或正式接管；报告失败不等于物理资源已经结束，不得借诚实 outcome 伪造终态。
 
 finish 的 deliverables 是 C 中"实际交付了什么"的主张，verification 是“怎样核验”的专业解释：两者都不能事后修改成功标准；模型提供的 output hint 可以帮助观察，但不改变 A。没有必经的"声明交付物"工具。
 
@@ -239,18 +250,18 @@ skill、模型、命令头都不能提升权限，也不能把 missing capabilit
 - **protocol epoch cutover**（用户已确认不兼容旧 run）：新协议不读写旧控制状态；旧终态只读；旧 artifact 只作带 provenance 的显式上游输入；旧开放作业由旧 owner drain，否则 blocked；不双读。
 - 范围外机制的映射：data request → A（正式输入）与 B（受管 child 回执）；verdict / sediment / supersede → C 的版本化交付与下游判断；三者不持有 Experiment 控制状态。
 
-**终止边界（Codex 36 P0-E / 38，S1 依赖边界）**：Experiment 只能在模型调用 `finish` 时挡住"有活作业的终态"。Core 的 `agent_loop` 只在「无 tool calls、正文非空、`_finish_gate_used` 未置位」时调 `run_on_before_finish`，任一 hook 返回消息后全局布尔置 True、同一 State 的下一次最终文本永久跳过；hook 异常 fail-open；turn cap、protocol/progress breaker 等终止路径不经过它。所以模型 submit 后直接输出文本可以绕过 `finish` 的拒绝；恢复旧 `external_job_handoff` 既只拦一次又指向退役工具，不是解法；节点也不复制第二个终止状态机。
+**终止边界**：所有候选结束由 Core 的同一个 completion 入口处理，不能靠模型记住 finish 或一次性 hook 布尔值保护真实作业。观察器只提供事实和限制，异常不增加结束许可。节点不可另建平行结束状态机。
 
-**S1 声明**：外部作业的无绕过终止保证依赖下述 Core 接口；落地前只能做无外部作业的方法预览，真实 Slurm 不能据此宣称安全闭环。节点侧现有事实：`experiment_live_effect_unsettled`（on_end）在 run 结束仍有开放 / unknown 作业时向账本记 `live_effect_unsettled`（只记录）。
+**能力声明**：开放作业的结束判断已接入 Core；其实际覆盖范围由代码与对应平台验收证明，不从旧阶段名称推断。真实远程隔离、接管和调度能力仍须分别验收。
 
-**Core handoff（最小接口，owner = Core）**：所有候选终止共用一个咽喉 `on_completion_admission(ctx, proposed_result) -> CompletionDecision{disposition: allow|reenter|suspend, code, fact_revision, facts, notice?}`。`model_finished`、turn cap、protocol/progress breaker 写 `LoopResult/run_end` 前都经过它（显式 user cancel 与 HITL pause 保持原语义）；`reenter` 每次重新求值、不设 used 布尔，Core 只按 `(code, fact_revision)` 做有界无进展计数，同一事实重复时转 `suspend`；`suspend` 泛化现有 executor 暂停骨架（先 checkpoint、不写 final summary/run_end、不注销 active run），需要非 tool-call 的 `resume_suspended(run_id)`（`State.reopen + resume_run_id`）；admission 回调抛错 fail-closed 为 suspended。Experiment 只提供只读事实契约（不新增状态机、不写 ledger）：A 是否 ready；B 账本 job 投影里是否仍有 intent/submitted/unknown；C 同 closure ID 的三件是否 frozen 且有 finish 记录。只有 A ready、C sealed、B 无开放 effect 才 `allow`。Core 最小回归五条见信箱 38 号。
+**Core completion**：Experiment provider 只读实际 action/job 账本，存在仍开放或 unknown 的资源时保留原 owner 与现场，不盖已结束印章；无法读取真实 effect 状态时同样保持未知并可恢复。没有开放资源即可交付实际结果，不要求 A 格式齐全、C sealed、三件套或 finish 记录。可选交付审计失败作为 observation_unavailable；不能把它解释成无作业、任务成功或重新审批理由。所有候选结束共用该入口，运行时处理 checkpoint、恢复和取消。
 
 **S1d-final（Codex 48）三条事务口径**：
 - **A / scope**：用户与平台拥有 A，节点账本保存当前 run 对所选任务的持久索引；Core 合同存在时遵循 §2 的精确读取与重评规则，不能让节点收据成为第二授权源。首条 `run_bootstrap` 记录 typed prereg 状态、scope、basis 与 startup blocker，`project_run_authority` 统一投影。
   未绑定 Core 合同的节点输入仍是 exact union：`none{reason}` / `pending` / `bound{artifact_id, version, content_hash}`。bound 必须核对精确冻结身份；invalid、显式 pending、legacy、mixed 是 scientific signal，但仅令相关正式输入不可消费，不全局阻止探测、获取输入、诊断、取消或诚实报告。legacy 两键不作身份解析；Core 路径中的旧提示只留 witness、不覆盖合同。
   省略 prereg 不等于显式 pending，更不是 operation 证据；exact none 也不替调用方选 scope。普通 retry 不修改既有 scope 或合同；同合同同绑定可用性恢复不换任务、不重跑动作。`execution_params` 只是参数 witness；action-specific admission 只能依据显式 artifact/package binding，不能解析命令、代码或自然语言来猜消费。
-- **bootstrap**：幂等运行时事务；durable phase=initializing 时，即使 `State.reopen` 丢失内存 flag、即使不是 turn 1，每次 turn 开始仍重放缺失写入直到 ready。任务原文/已有正式要求、授权包络和全部 writable/non-container roots 成功冻结/物化；真正没有任务输入时记具体缺口，不补猜要求。输入 startup blocker 本身不阻止 ready；没有模型可调的修复动作。冻结原文不要求已确定全部具体检查方法。
-- **closure**：每笔交付先持久化 manifest，再准备全部三件草稿与精确身份，按 raw → clean → log 冻结；未提交重入只补缺的、只冻没冻的、不重铸；三件全冻后该 closure 恰好一条 `finish`。已封存纠正遵循 §6 后继事务，不把旧回执冒充新主张已被接纳；通用 writer 对保留三件套一律拒（不经旧 mode view）。Core 侧完成判定应要求当前同一 closure id + 精确冻结三件 + 持久 manifest + 规范 finish 记录（handoff，见 §9）。
+- **bootstrap**：先建立持久记录 owner，再读取原任务与准备事实。owner 未就绪时不得产生无人记录的副作用；可选 obligations 快照、远程包络或单个工作目录失败不锁死无关本地动作。原任务要求由既有精确绑定与输入见证认证，快照失败不能把真实 required 变为空清单，也不能采用已改变的恢复输入。目录声明不增加权限，物化和展示都查询 Core 实际可写范围。失败信息由运行时提供，不要求模型修内部元数据。
+- **closure**：显式选用专业报告时，既有 manifest 与冻结事务保持幂等，可中断恢复，不重新执行原载荷。它保护该份报告及来源，Core 不把 closure 完整性当成普通节点完成许可。已有部分文件始终按真实身份可读，历史报告不被伪称新主张已获核验。
 
 ## 10. 现有概念处置表
 
@@ -260,7 +271,7 @@ skill、模型、命令头都不能提升权限，也不能把 missing capabilit
 | 作业提交（框架生成脚本）、调度器事实、取消、nonce | 保留为 B 事实与生命周期不变量；reconcile 能力由 adapter 声明 |
 | 诊断规则跟着结果走、调度器 kill 行、终态 references | 保留为证据与方法 |
 | skills、能力发现、数据请求契约、verdict、sediment、supersede | 保留（后四者按 §9 映射） |
-| raw / clean / log 三件与冻结顺序 | 保留为交付封套，加 typed absence |
+| raw / clean / log 与冻结事务 | 作为按需专业报告保留，不是每任务套餐或通用完成许可证 |
 | census 的行动记录、作业回执 | 升为 B 的 action / job evidence |
 | required obligations 与交付物清单 | 新的 A 派生物；取代路线 expected_outputs、ROC refs |
 | action 级 output observation + capture 命名空间 | 新的 B 事实；取代 attempt 级 sha256 归属与见证 |
@@ -282,11 +293,11 @@ skill、模型、命令头都不能提升权限，也不能把 missing capabilit
 
 专业度验收看六件事：框架是否强迫模型复述已知事实或办理 bookkeeping；已知事实能否一次取回并允许健康刷新；是否发生重复物理副作用；中断、失败、纠正后能否收敛；任务是否完成、不能完成时是否诚实交付；不同正常能力的模型是否都不依赖内部 ID 与生命周期术语。轮数与 token 只作趋势诊断。
 
-## 12. 首个垂直切片与复杂度预算
+## 12. 验收与复杂度预算
 
-首切片只证明五件：operation 事实链；一个真实 Slurm adapter；capture 命名空间与 action 级 observation；同 owner 人工 reattach；hpc-build 入口。不证明：无人值守 reaper、跨 owner 接管、array、checkpoint、MPI / GPU、scientific、远端物理隔离。顺序：S0 规范落地 → S1a 内核与共同记账 → S1b adapter、远端 admission、durable intent → S1d 原子切换与撤旧 → S1c-final 在最终树上真 Slurm 验收（成功；cancel 或 nonzero / TIMEOUT 之一；ACK-loss / reconcile 后唯一作业；同 owner runtime reattach；hpc-build 的 source / version / toolchain / command / log / output / smoke provenance）→ S2-min scientific 最小闭环后才评估 merge / release。
+本地代码回归只能证明已覆盖控制路径。正式 App 验收必须使用实际加载的候选代码、用户材料、正常会话派发和真实产物；远程调度能力只有在真实平台完成对应验收后才能声明。运行成本、流程完成率与科研成稿质量分别评估，不以编译成功或模型评分代替。
 
-复杂度预算：新增账本 → 撤 census / 路线 / finalize / recovery 事件的权威地位；新增 required obligations 与清单 → 撤路线 expected_outputs 与 ROC refs；新增 action 级 observation → 撤 attempt 级 sha256 归属与见证；新增一个 finish → 撤 classify / declare / preflight / verify / finalize / reconcile / ROC 的模型面。每个切片新增一个权威就撤一个旧权威。
+每个事实只有一个 owner；新增真实能力应移除已被取代的旧控制权威。不得因为发现一个格式错误而增加新审批、全局状态机、关键词豁免或模型自填表单。普通同步子进程与 Pool 共用实际资源、取消和进程树收尾；只有实际跨调用存活的工作需要持久作业拥有者。依赖服务先探测同一执行环境，只准备真实缺少的依赖，未知准备结果保留原操作且不盲目重做。
 
 ## 附：S1d 原子切换——被移出 v3 harness 的 hook 与它们的承接者
 
@@ -295,16 +306,16 @@ skill、模型、命令头都不能提升权限，也不能把 missing capabilit
 | 移除的 hook | 原来保护什么 | v3 承接者 |
 |---|---|---|
 | `experiment_contract_audit`（on_end） | 结束时机械审计 verdict / sediment / 执行证据闭环，失败则把 run 判 blocked | 闭包一致性由统一 `finish` 与只读交付审计承担；科学意义交下游。不能再按旧 route / 旧 closure 草稿否决已交付的 run |
-| `external_job_handoff`（on_end / on_before_finish） | 否决未收尾外部作业的结束；为每个未 finalize 的作业建持久 workflow task | `finish` 对 live / unknown 作业返回 `live_external_effect`，不形成 terminal closure；账本 + 同 run 锁是跨 session 的全部机制（无人值守闭环是 Core 契约请求） |
+| `external_job_handoff`（on_end / on_before_finish） | 否决未收尾外部作业的结束；为每个未 finalize 的作业建持久 workflow task | `finish` 保存一次交付快照。外部作业的身份保留在原执行记录中。Core 等待原调度器回执或经确认的进程退出后释放运行，期间可以取消。 |
 | `external_job_reconciliation`（on_turn_start） | 启动时对账 dangling 提交，防续跑重复提交 | 提交前持久化 intent + nonce；`scheduler_adapters.resolve_lost_ack` 按 adapter 声明的能力 reconcile，查不了保持 unknown 绝不重提 |
 | `route_block_resolution`（on_end） | 从 transcript 推导已被后续成功消解的路线阻塞 | 没有路线就没有路线阻塞 |
-| `secondary_experiment_log_recovery`（on_end） | 缺 experiment_log 时生成最小不可分析记录 | `finish` 对所有 outcome 冻结三件套（typed absence） |
+| `secondary_experiment_log_recovery`（on_end） | 缺 experiment_log 时生成最小不可分析记录 | 普通结束直接交付实际文件与事实；专业报告可选，不制造缺失占位产物 |
 | `sediment_closure_advisor`（on_turn_end） | sediment claim 被拒 / 冻结日志未闭环时注入恢复指引 | 不恢复旧 sediment 收尾手续；执行记录交付与下游意义分开 |
 | `experiment_skill_router`（on_turn_end） | scope 确认后为 scientific run 路由 SOP | scientific-results 按需加载；不恢复旧 router |
 | `execution_supervisor`、`execution_control`、`strategic_review_injector`、`plan_before_compile`、`provisioned_build_tracker`、`critical_rules_reminder`、`workflow_frame` | 中途提示、DAG 证据推进、战略复盘、规划脚手架 | 都是"引导"类，不保护物理不变量；v3 的引导只有事实型 delta view + skills（governing §7）。失败信号由 `generic_failure_detector` / `repeated_error_detector` 继续给 |
 | `turn_one_briefing`（含 `path_role_convention`、`prereg_binding_briefing` 两部件） | turn-1 路径角色契约与 prereg 绑定简报 | `experiment_v3_bootstrap` 的一页纸；`task_briefing` 与 `data_source_reachability_preflight` 两个事实型部件保留为独立 hook |
 
-保留的安全与运行观测：`high_risk_command_audit`（高危命令对账）、`preprocessing_boundary_audit`（仅本次运行的文件名/命令启发式线索，不判违规、不写长期 pitfall，不替代权限与正式输入核验）、`repro_snapshot`、`output_corruption_sentinel`、`generic_failure_detector`、`repeated_error_detector`、`experiment_scheduler_facts_router`、`gpu_skill_injector`、两个 ask nudge。
+保留的安全与运行观测：`preprocessing_boundary_audit`（仅本次运行的文件名/命令启发式线索，不判违规、不写长期 pitfall，不替代权限与正式输入核验）、`repro_snapshot`、`output_corruption_sentinel`、`generic_failure_detector`、`repeated_error_detector`、`experiment_scheduler_facts_router`、`gpu_skill_injector`、两个 ask nudge。
 
 **工具面复核（S1d 全量测试后）**：按"是否属于自然工作循环"重判，五个曾被机械移出的工具回到模型面——`web_fetch` / `web_search`（查官方文档是诊断的一部分）、`write_scratchpad`（白板）、`create_claim`（KB 死路沉淀，skill `hpc-build` 依赖）、`preflight_build_resources`（纯建议、从不阻塞、不问）。仍退出的是有仪式或裁决性质的工具。
 

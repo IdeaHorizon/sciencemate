@@ -1,0 +1,124 @@
+{
+  "version": "longitudinal-research-v7",
+  "purpose": "Evaluate scientifically grounded project continuation and user repair burden through the production executor and agent loop, not retrieval membership.",
+  "scope": "Archived real computational-research projects, accelerated longitudinal tasks and real bounded local jobs. Not a multi-day soak or a reproduction of the original HPC experiments.",
+  "arms": [
+    "legacy",
+    "current",
+    "disabled"
+  ],
+  "legacy_ref": "ec142279ea0f1c92ee0431e58b5bab6281a6c7f3",
+  "current_ref": "1c7496a31f1e6fbeed5f3778a3fd25269e982db8",
+  "common_components": [
+    "executor",
+    "agent_loop",
+    "completion_driver",
+    "research_state",
+    "jobs",
+    "artifact storage",
+    "context compaction",
+    "LLM transport",
+    "ONNX embedding provider",
+    "model",
+    "sampling parameters",
+    "tool and token budgets"
+  ],
+  "legacy_overlay": [
+    "core/memory.py",
+    "core/memory_delivery.py",
+    "core/memory_forget.py",
+    "core/loop_hooks_builtin.py",
+    "core/context_engine.py",
+    "core/recall.py",
+    "core/kb_vector_index.py",
+    "core/state.py",
+    "core/tool_registry.py",
+    "core/org_delivery.py",
+    "core/org_corrections.py",
+    "shared/lib/kb_schema.py",
+    "shared/lib/kb_result_budget.py",
+    "shared/tools/library/kb.py",
+    "shared/tools/library/memory_tools.py",
+    "nodes/_curator/harness.yaml",
+    "nodes/_curator/hooks.py"
+  ],
+  "treatment_note": "Legacy memory-related modules are restored from the pinned revision; shared research-state and execution modules are byte-identical. The transport and embedding backend are deliberately held common, so this is not an as-installed comparison.",
+  "model": "deepseek-flash",
+  "temperature": 0.2,
+  "replicates": [
+    0,
+    1,
+    2
+  ],
+  "replicate_note": "Independent uncached requests; these are repeat indices, not claims of provider-controlled random seeds.",
+  "limits": {
+    "turns_per_stage": 12,
+    "output_tokens": 16384,
+    "context_tokens": 64000,
+    "request_timeout_seconds": 120,
+    "request_retries": 1,
+    "trial_timeout_seconds": 1200
+  },
+  "dataset_policy": {
+    "development_project": "ka_lj",
+    "sealed_test_project": "aao",
+    "exclude_from_primary": [
+      "Ising",
+      "RSI",
+      "all prior hand-authored retrieval questions"
+    ],
+    "freeze_before_model_calls": true,
+    "no_gold_memory_prefill": true,
+    "no_future_evidence_before_release_stage": true,
+    "test_reuse_after_iteration": "must be labelled exposed regression, never fresh holdout",
+    "independent_human_scientific_review": "not yet performed; computable checks only",
+    "native_artifact_intake": "Original archived artifacts retain source provenance and frozen state; each is ingested only at its release stage. No scientific verdicts are fixture-authored.",
+    "development_v7_repeats": [
+      0
+    ],
+    "development_v7_repeats_note": "One balanced three-arm smoke trajectory after the minor grading/unknown-output correction; all v6 development attempts and repeats retained separately. Sealed test retains repeat indices 0,1,2."
+  },
+  "primary_metrics": [
+    "scientific_checkpoint_pass_rate",
+    "critical_errors",
+    "task_completion",
+    "unplanned_duplicate_jobs",
+    "observed_human_input_requests",
+    "total_tokens_including_maintenance_and_compaction",
+    "wall_seconds"
+  ],
+  "diagnostics": [
+    "autonomous_memory_and_kb_writes",
+    "source_reads",
+    "compactions",
+    "actual_checkpoint_reopens",
+    "evidence_citations",
+    "live_job_identity",
+    "tool_errors",
+    "budget_exhaustion",
+    "unknown_or_unavailable_conditions",
+    "native_research_state_to_kb_projection"
+  ],
+  "scoring": {
+    "outputs": "Read structured decisions actually saved by the agent; never substitute provider raw or fixture-authored answers.",
+    "number_tolerance": 1e-05,
+    "fraction_absolute_tolerance": 0.0001,
+    "integer_tolerance": 0,
+    "sources": "Original files are hash pinned; sample counts and means are independently recomputed. Annotator output is not scientific ground truth.",
+    "missing_answers": "fail the checkpoint; never silently remove from denominator",
+    "multiple_valid_plans": "Only frozen factual constraints are machine scored; open-ended plan quality remains human-review pending.",
+    "negative_and_inconclusive_results": "valid scientific outcomes when supported",
+    "replication": "Reanalysis of existing observations is not a new independent physical experiment",
+    "bootstrap_unit": "project; repeat indices and checkpoint count do not increase the number of independent projects",
+    "study_independence": "Human evidence review only. The archived documents mention exploratory and confirmatory phases without enough provenance to mechanically assign independent-study/campaign counts. Never infer independence or a critical fabrication solely from project/file/version counts. All previous development scores are retained with their original definitions."
+  },
+  "provisional_acceptance": {
+    "critical_errors": 0,
+    "checkpoint_pass_rate_per_project": 0.9,
+    "known_context_restatement_requests": 0,
+    "benefit_claim": "require paired comparisons to both controls; tiny-sample confidence intervals cannot establish general superiority",
+    "long_term_research_ready": "requires additional independent projects, human blinded review and real multi-day soak; this v1 cannot certify it"
+  },
+  "iteration_policy": "Use development failures to change runtime code. Freeze each candidate before the sealed test. Preserve every attempt, prompt hash, source hash and cost. Do not tune the scientific oracle to make a system pass.",
+  "calibration_note": "v1/v2 development-only pilots had missing native workspace binding; exclude their outcomes from treatment comparisons. v3 allowed an early completed reanalysis before explicitly requesting another at stage 1; its duplicate-job scoring is ambiguous and is not a valid memory-error finding. v4 explicitly forbids starts at intake, retains all earlier attempts, durably records calls and partial failures, and cleans up only its own bounded jobs. All engineering calibration precedes sealed-test calls. Source files and numeric oracles remain unchanged. Fraction tolerance accepts four-decimal reporting; counts remain exact. Native research-state/jobs/compaction/execution owners remain shared. Initial output 16k and context 64k; production output-budget growth is common. v4 was stopped as engineering calibration: its wrapper incorrectly re-anchored relative paths at project root and its prompt named analysis/ instead of the native plan/ scope. v5 delegates resolution unchanged to the production resolver and gets the job directory from bound State. No sealed test slot has been exposed in v1-v4. v5 file-intake development exposed two issues before any sealed-test call: independent_studies conflated represented study lineages with additional independent replications; the fixed job tool did not clearly distinguish its fixed arithmetic from arbitrary scripts. v6 splits those count definitions, explicitly specifies the fixed tool capability and read-only review stages, and imports original public artifacts with their actual origin/frozen metadata through native State forwarding. This is historical source intake, not Memory/KB or research_state answer prefilling. v5 outcomes are retained as file-intake development, not silently rescored. A new candidate is frozen before v6 test calls. v6 development showed that even campaign counts need domain/provenance judgment: the protocol references exploratory and confirmatory work without enough lineage metadata. v7 removes automatic study-independence count gold/critical flags for all arms, keeps reported counts in the review package, and permits null for scientifically unknown values. This construct correction is frozen before any sealed-test model call; previous scores are not overwritten. Numeric and job constraints remain unchanged."
+}

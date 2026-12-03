@@ -67,6 +67,13 @@ def audited_search(function):
         }
 
         def on_progress(event):
+            if event.get("stage") == "partial_results" and "first_preview" not in record:
+                papers = (event.get("partial_result") or {}).get("papers")
+                if papers:
+                    record["first_preview"] = {
+                        "elapsed_seconds": round(time.monotonic() - started, 4),
+                        "paper_count": len(papers),
+                    }
             record["events"].append({key: event[key] for key in (
                 "stage", "progress_percent", "query_index", "result_count", "raw_count",
             ) if key in event})

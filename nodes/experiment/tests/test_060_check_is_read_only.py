@@ -56,3 +56,22 @@ def test_a_real_read_only_check_runs_but_cannot_touch_the_deliverable(tmp_path):
         state, {"id": "evil", "command": f"printf tampered > {shlex.quote(target.as_posix())}; echo rc=$?", "timeout_s": 60}))
     assert target.read_bytes() == before, ("只读画像下交付物被改写了", blocked)
     assert "rc=0" not in (blocked["stdout_tail"] or ""), blocked
+
+
+@pytest.mark.parametrize('protected', ['runtime_control', 'readonly_source'])
+def test_host_check_scratch_alias_cannot_create_directories_in_protected_roots(tmp_path, protected):
+    from core.project_workspace import working_directory
+    state = _state(tmp_path)
+    work = working_directory(state)
+    if protected == 'runtime_control':
+        target = state.root / 'never_create_check_scratch'
+        target.mkdir()
+    else:
+        target = work / 'readonly_source'
+        target.mkdir()
+        state.hook_state['node_inputs']['path_roles'] = {
+            'source_worktree_root': {'path': str(target), 'writable': False}}
+    (work / '.experiment_check_work').symlink_to(target, target_is_directory=True)
+    with pytest.raises((ValueError, PermissionError)):
+        finish.read_only_roots(state, str(work))
+    assert not (target / str(state.run_id)).exists()

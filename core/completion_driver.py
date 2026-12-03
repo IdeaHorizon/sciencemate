@@ -7,6 +7,7 @@ custom loop's candidate. It is call-stack ownership, never durable run state.
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -22,6 +23,7 @@ from core.completion import (
 )
 
 _OWNER: ContextVar[Any] = ContextVar("completion_owner", default=None)
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -113,6 +115,44 @@ def publish_finished(state, candidate) -> None:
         managed_finalization=bool(state.hook_state.get("_executor_finalizes")),
         completion_admission=current_decision(state),
     )
+
+
+async def _wait_for_owner(frame, decision) -> bool:
+    """Wake on the original owner's evidence or an explicit UI resume. Only the latter grants reentry."""
+    from core.job_wait import cancellable, poll
+    from core.loop_hooks import get_loop_hook
+
+    hook = get_loop_hook(frame.harness.completion_provider)
+    observe = hook.observe_completion_change if hook else None
+    if not observe:
+        await cancellable(frame.state, frame.wake.wait())
+        return True
+
+    async def read_owner():
+        try:
+            return await observe(frame.state, decision)
+        except Exception as exc:
+            # A failed read does not release the owner or disable future reads.
+            log.debug("Could not observe completion for %s: %s", frame.state.run_id, exc)
+            return False
+
+    manual = asyncio.create_task(frame.wake.wait())
+    physical = asyncio.create_task(
+        poll(frame.state, read_owner, lambda changed: changed is not False, initial=False)
+    )
+    try:
+        await cancellable(frame.state, asyncio.wait({manual, physical}, return_when=asyncio.FIRST_COMPLETED))
+        if manual.done():
+            return True
+        if physical.result():
+            return False
+        await cancellable(frame.state, manual)
+        return True
+    finally:
+        for task in (manual, physical):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(manual, physical, return_exceptions=True)
 
 
 async def drive(harness, state, messages, llm, runner, *, candidate=None):
@@ -227,26 +267,28 @@ async def drive(harness, state, messages, llm, runner, *, candidate=None):
                     except cancellation.RunCancelled:
                         raise
                     except Exception as exc:
-                        decision = CompletionDecision(
-                            "suspend",
-                            "completion_observer_failed",
-                            type(exc).__name__,
-                            {"owner": "framework", "error_type": type(exc).__name__},
-                            "收尾观察失败。保留已有交付，修正运行条件后可继续。",
-                        )
-                    else:
-                        # Observers cannot invalidate an already-published ending.
-                        # Recheck facts before publishing the first ending instead.
-                        decision = await evaluate(
-                            CompletionContext(
-                                harness,
-                                state,
-                                messages,
-                                candidate.turns,
-                                llm is not None and (not cap or frame.used < cap),
-                            ),
-                            candidate,
-                        )
+                        observation = {"status": "observation_unavailable", "phase": "on_end",
+                                       "owner": "framework", "error_type": type(exc).__name__[:100]}
+                        state.hook_state.setdefault("_completion_admission", {})[
+                            "last_observer_observation"] = observation
+                        try:
+                            state.append_transcript("completion_observation_unavailable", **observation)
+                        except Exception as record_error:
+                            log.warning("completion observation record unavailable: %s",
+                                        type(record_error).__name__)
+                    # An observer failure is a missing observation, not a new
+                    # completion license. Recheck actual effects even if the
+                    # observer changed them before failing.
+                    decision = await evaluate(
+                        CompletionContext(
+                            harness,
+                            state,
+                            messages,
+                            candidate.turns,
+                            llm is not None and (not cap or frame.used < cap),
+                        ),
+                        candidate,
+                    )
                 if decision.disposition == "allow":
                     from core.task_outcome import status_floor
 
@@ -307,14 +349,13 @@ async def drive(harness, state, messages, llm, runner, *, candidate=None):
                 pass
             if llm is None:
                 return replace(candidate, status="suspended", terminal_cause="completion_suspended")
-            await cancellable(state, frame.wake.wait())
+            explicit_cycle = await _wait_for_owner(frame, decision)
             frame.wake.clear()
-            # A wake is explicit permission for one bounded period. It does
-            # not reset the durable same-fact automatic reentry counters.
-            frame.used = 0
-            explicit_cycle = True
+            if explicit_cycle:
+                frame.used = 0
             frame.suspended = False
-            state.append_transcript("completion_resumed", run_id=state.run_id)
+            state.append_transcript("completion_resumed", run_id=state.run_id,
+                                    source="explicit_resume" if explicit_cycle else "owner_observation")
     except cancellation.RunCancelled:
         accepted = True
         raise

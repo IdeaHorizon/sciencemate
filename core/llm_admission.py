@@ -238,7 +238,8 @@ async def llm_slot(endpoint: str, *, priority: str = "normal"):
                     "应调大 %s 或减少并行 run。",
                     cap, priority, waited_s, _ENV_CAP,
                 )
-            await asyncio.sleep(delay)
+            from core.cancellation import run
+            await run(asyncio.sleep(delay), where="llm.admission")
     try:
         yield fh
     finally:

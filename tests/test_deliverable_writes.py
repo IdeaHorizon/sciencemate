@@ -15,6 +15,9 @@ producing 节点——实测一次 9 文件的文献梳理走了 26 分钟 / 82 
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -81,6 +84,95 @@ async def test_edit_follows_the_same_scope(tmp_path: Path) -> None:
     assert (project / "NOTES.md").read_text() == "draft two\n"
 
 
+@pytest.mark.asyncio
+async def test_root_changes_are_reported_and_checkpointed_without_picking_up_unrelated_edits(tmp_path: Path) -> None:
+    from core.project_workspace import request_completion_checkpoint
+
+    state, project = _orchestrator(tmp_path)
+    (project / "other.md").write_text("existing user work")
+    for name in ("handoff [T2].md", "summary.md"):
+        out = await execute("write_file", state, path="project/" + name, content="result")
+        assert out["status"] == "success" and "workspace_scope_warning" not in out, out
+    (project / "summary.md").write_text("newer edit by someone else")
+    snapshot = request_completion_checkpoint(state, "completed")
+    assert snapshot["paths"] == ["handoff [T2].md"]
+    event = json.loads(state.transcript_path.read_text().splitlines()[-1])
+    assert event["root_file_hashes"] == {"handoff [T2].md": hashlib.sha256(b"result").hexdigest()}
+
+
+@pytest.mark.asyncio
+async def test_absolute_delivery_path_and_read_only_request(tmp_path: Path) -> None:
+    from core.side_effect_contract import declare_read_only
+
+    state, project = _orchestrator(tmp_path)
+    target = project / "handoff.md"
+    assert (await execute("write_file", state, path=str(target), content="draft"))["status"] == "success"
+    declare_read_only(state, "只读")
+    result = await execute("edit_file", state, path=str(target), old_string="draft", new_string="final")
+    assert result["status"] == "error"
+    assert target.read_text() == "draft"
+
+
+@pytest.mark.asyncio
+async def test_explicit_read_only_resource_at_root_remains_read_only(tmp_path: Path) -> None:
+    state, project = _orchestrator(tmp_path)
+    target = project / "raw.csv"
+    target.write_text("source")
+    state.sandbox_manifest = {"mounts": [{"mode": "ro", "path": str(target)}]}
+    result = await execute("edit_file", state, path="project/raw.csv", old_string="source", new_string="copy")
+    assert result["status"] == "error"
+    assert target.read_text() == "source"
+
+
+@pytest.mark.asyncio
+async def test_project_controls_and_source_directories_are_preserved(tmp_path: Path) -> None:
+    state, project = _orchestrator(tmp_path)
+    for name in ("PROJECT.YAML", "Profile.md", ".gitignore", "credential.key",
+                 "sources/raw.csv", "artifacts", "project/source/../../outside", "records.jsonl"):
+        target = project / name
+        original = target.read_bytes() if target.is_file() else None
+        result = await execute("write_file", state, path="project/" + name, content="changed")
+        assert result["status"] == "error", name
+        assert (target.read_bytes() if target.is_file() else None) == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "notes-symlink"])
+async def test_root_delivery_only_replaces_ordinary_files(tmp_path: Path, kind: str) -> None:
+    state, project = _orchestrator(tmp_path)
+    original = project / ("notes" if kind == "notes-symlink" else "sources") / "raw.csv"
+    original.parent.mkdir(exist_ok=True)
+    original.write_text("original")
+    alias = project / "handoff.csv"
+    if kind == "hardlink":
+        os.link(original, alias)
+    else:
+        try:
+            alias.symlink_to(original)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable on this volume: {exc}")
+    for tool, args in [("write_file", {"content": "changed"}),
+                       ("edit_file", {"old_string": "original", "new_string": "changed"})]:
+        result = await execute(tool, state, path="project/handoff.csv", **args)
+        assert result["status"] == "error", result
+    assert original.read_text() == alias.read_text() == "original"
+
+
+def test_root_grant_is_specific_to_orchestrator_file_tools(tmp_path: Path) -> None:
+    from core.project_workspace import ProjectWorkspaceError, resolve_tool_path
+    from core.sandbox import model_path_is_writable
+
+    state, project = _orchestrator(tmp_path)
+    target = project / "handoff.md"
+    assert not model_path_is_writable(state, target)
+    with pytest.raises(ProjectWorkspaceError):
+        resolve_tool_path(state, str(target), write=True)
+    writer = State.new("writing", tmp_path / "runtime", project_id="project-1", project_worktree=project)
+    writer.hook_state["_deliverable_writes"] = True
+    with pytest.raises(ProjectWorkspaceError):
+        resolve_tool_path(writer, str(target), write=True, root_file=True)
+
+
 # ── 第 1 道：属主地盘照旧拦，报错指路 ──────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -89,7 +181,7 @@ async def test_producing_node_scope_still_owned(tmp_path: Path) -> None:
     out = await execute("write_file", state,
                         path="project/literature/notes.md", content="x\n")
     assert out["status"] == "error"
-    assert "literature" in out["error"] and "run_node" in out["error"]
+    assert "literature" in out["error"] and "notes" in out["error"]
     assert not (project / "literature/notes.md").exists()
 
 

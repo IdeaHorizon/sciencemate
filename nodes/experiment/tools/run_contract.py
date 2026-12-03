@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from core.prereg_parameters import declared_execution_contract, valid_execution_contract
 from core.tool_registry import ToolDefinition, register_tool
 from shared.lib.filelock import exclusive
 
@@ -34,7 +35,7 @@ _RUN_CONTRACT_KEYS = (
     "review_eligible",
     "execution_mode", "operation_kind",
     "protocol_version", "dataset_id", "scope_manifest_id",
-    "protocol_amendment_id", "exclusion_reason", "expected_params", "execution_contract", "requires_gpu",
+    "protocol_amendment_id", "exclusion_reason", "expected_params", "execution_contract", "runtime_params", "requires_gpu",
     "input_delivery_policy",
 )
 
@@ -182,11 +183,13 @@ def _validated_prereg_assignment(
     if kind == "bound":
         allowed = {"kind", "artifact_id", "version", "content_hash", "source"}
         required = allowed if require_bound_source else allowed - {"source"}
-        if not required.issubset(value) or not set(value).issubset(allowed):
-            return None, (
-                "bound prereg_assignment requires artifact_id, version, "
-                "content_hash and a receipt source"
-            )
+        if not required.issubset(value):
+            return None, "bound prereg_assignment is missing its exact artifact identity"
+        # Producer receipts can include a KB chunk, title or other observations.
+        # Persist only the exact artifact identity. Stored authority receipts
+        # themselves stay closed and digest-verified.
+        if require_bound_source and not set(value).issubset(allowed):
+            return None, "stored prereg_assignment has unexpected fields"
         binding = {
             "artifact_id": value.get("artifact_id"),
             "version": value.get("version"),
@@ -1826,19 +1829,20 @@ def load_run_contract(state: Any) -> dict[str, Any]:
     if node_declared_version_invalid and preclassification_acceptance_missing:
         source = "declared_prereg_version_invalid"
 
-    execution_contract = raw.get("execution_contract")
+    execution_contract = declared_execution_contract(raw)
+    if execution_contract is not None:
+        raw["execution_contract"] = execution_contract
     execution_contract_valid = execution_contract is None
     if isinstance(execution_contract, dict):
-        execution_contract_valid = (
-            execution_contract.get("version") == 1
-            and isinstance(execution_contract.get("scientific_params"), dict)
-            and isinstance(execution_contract.get("runtime_params", {}), dict)
-        )
+        execution_contract_valid = valid_execution_contract(execution_contract)
         if execution_contract_valid:
             raw["expected_params"] = execution_contract["scientific_params"]
 
     declared_role = str(raw.get("run_role") or "").strip().lower()
-    if declared_role == "primary":
+    if input_assignment_error or declared_not_found:
+        role = "unknown"
+        run_role_source = "unresolved_prereg_assignment"
+    elif declared_role == "primary":
         role = "primary"
         run_role_source = (
             RUN_ROLE_SOURCE_LEGACY_HOOK_PRIMARY
@@ -1902,6 +1906,8 @@ def load_run_contract(state: Any) -> dict[str, Any]:
         if execution_mode == "scientific" and role == "primary"
         else "not_required"
     )
+    if role == "unknown":
+        verdict_obligation_status = "unknown_fail_closed_required"
     run_authority_identity_status = (
         "verified" if acceptance.get("passed") else "unbound"
     )
@@ -2576,6 +2582,35 @@ def _human_write_grants(state: Any) -> list[dict[str, Any]]:
     return sorted(grants, key=lambda g: g["path"])
 
 
+def run_manifest_reference(state, path: Path, content_hash: str | None) -> dict | None:
+    """Identify this run's versioned lifecycle record independently of experiment actions."""
+    if (not content_hash or path.suffix != ".json"
+            or not (path.stem == "run_manifest" or path.stem.startswith("run_manifest__"))):
+        return None
+    identifier = path.stem
+    if identifier == "run_manifest":
+        # The live repro path is shared; resolve it only to this producer's
+        # registered version, never to whichever run wrote the path last.
+        name = f"run_manifest_{state.run_id}"
+        identifiers = [row["id"] for row in state.list_artifacts("run_manifest", own_only=True)
+                       if row["name"] == name]
+        if len(identifiers) != 1:
+            return None
+        identifier = identifiers[0]
+    head = state.artifact_head(identifier)
+    if (not head or head.retired or head.artifact_type != "run_manifest"
+            or head.produced_by_node_type != "experiment" or head.produced_by_run_id != state.run_id
+            or head.provenance.get("kind") != "produced" or head.sha256 != content_hash
+            or head.metadata.get("run_id") != state.run_id
+            or head.metadata.get("manifest_sha256") != content_hash):
+        return None
+    native = experiment_output_dir(state, "repro", create=False) / "run_manifest.json"
+    if head.metadata.get("manifest_path") != str(native) or path not in (state.find_artifact_path(identifier), native):
+        return None
+    return {"type": "run_manifest", "artifact_id": identifier, "version": head.version,
+            "content_hash": head.sha256, "run_id": state.run_id}
+
+
 def create_run_manifest(
     state: Any,
     result_info: dict[str, Any] | None = None,
@@ -2824,10 +2859,10 @@ def _preprocessing_routing_advice(state: Any, bound_prereg_id: str) -> dict[str,
             f"先 validate_data_request_spec(request_kind={request_kind})，再 "
             "dispatch_data_request(spec_id=<返回的 spec_id>, user_note=...)；该工具复用既有 "
             "run_node(data) 路径并持久化当前请求与子 run receipt。若 Data 因权限 pause，"
-            "恢复后先调 reconcile_data_dispatch() 回收同一 child 的完整终态 artifact receipt；同步等它返回后用 "
-            "verify_dataset_consumption 验收。"
-            "不要自己就地生成，也不要把这活退回 orchestrator —— 服务是同步调用的，"
-            "退回去只会在两个节点之间来回弹。"
+            "恢复后先调 reconcile_data_dispatch() 核对同一子任务。终态确认后查看 data_handoff："
+            "用 verify_dataset_consumption 验收有效数据，保留已核的部分文件，方法指引可用于"
+            "按原请求续办缺项。用 formal-input-recovery 中的规则核对来源与权限；"
+            "旧动作结果未知时先对账，只有既有条件发生变化才重试 Data。"
             "确属运行化轻调（按 prereg 复制已有输入、CONTCAR→POSCAR 续跑、MPI/walltime 调整）"
             "则不适用本提示，正常执行即可。"
         ),

@@ -254,11 +254,14 @@ def test_a_tikz_figure_really_crosses_the_wall_into_tectonics_own_home(monkeypat
         bindir = tmp_path / "bin"
         bindir.mkdir()
         fake = bindir / "tectonic"
-        # argv: --keep-logs --outdir <dir> figure.tex
         fake.write_text(
             "#!/bin/sh\n"
-            'printf "%s" "$HOME" > "$3/seen_home"\n'
-            'printf "%%PDF-1.4 fake" > "$3/figure.pdf"\n')
+            'while [ "$#" -gt 0 ]; do\n'
+            '  if [ "$1" = "--outdir" ]; then shift; out="$1"; break; fi\n'
+            '  shift\n'
+            'done\n'
+            'printf "%s" "$HOME" > "$out/seen_home"\n'
+            'printf "%%PDF-1.4 fake" > "$out/figure.pdf"\n')
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         monkeypatch.setenv("PATH", os.pathsep.join([str(bindir), "/usr/bin", "/bin"]))
         if latex.shutil.which("latexmk"):

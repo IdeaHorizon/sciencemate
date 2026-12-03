@@ -538,7 +538,8 @@ def test_continuous_repairs_dangling_and_orphan_tool_messages():
     ]
     assert messages[2].tool_call_id == "c1"
     assert messages[3].tool_call_id == "c2"
-    assert "deferred" in (messages[3].content or "")
+    assert json.loads(messages[3].content)["outcome"] == "unknown"
+    assert json.loads(messages[3].content)["status"] == "deferred"
 
 
 def test_orchestrator_messages_initial():

@@ -168,6 +168,7 @@ def begin(state: Any, *, tool: str, effect_class: str = EXPERIMENT, command: str
           output_roots: list[Any] | None = None, predecessor: str | None = None,
           correlation_key: str | None = None, execution_params: Any = None,
           input_observation: dict[str, Any] | None = None,
+          enforced_write_roots: list[Path] | None = None,
           observation_boundary: dict[str, Any] | None = None) -> ActionHandle | BoundaryRefusal:
     """记下"要动手了"并拍前置快照。账本写不进去就返回拒绝，调用方不许继续。"""
     action_id = f"{tool}-{uuid.uuid4().hex[:16]}"
@@ -203,6 +204,8 @@ def begin(state: Any, *, tool: str, effect_class: str = EXPERIMENT, command: str
             predecessor=predecessor, correlation_key=correlation_key,
             capture_record=str(_capture.allocate_record_dir(state, action_id)),
             candidates=[str(p) for p in candidates][:IDENTITY_ROWS_LIMIT],
+            **({"enforced_write_roots": [str(p.resolve()) for p in enforced_write_roots]}
+               if enforced_write_roots is not None else {}),
             observation_boundary=observation_boundary or {"roots": list(map(str, roots)), "excluded_roots": []},
             execution_context=capture_context(
                 state, execution_params=execution_params, input_observation=input_observation),
@@ -402,3 +405,74 @@ def record_completed_effect(state: Any, *, tool: str, effect_class: str = SUPPOR
                 "next_action": {"owner": "experiment_runtime", "action": "reconcile_or_handoff",
                                 "model_callable": False}}
     return {"status": "recorded", "action_id": action_id, "created": produced}
+
+def confirmed_process_exits(state, actions, *, dispatch=None):
+    """Read native exit evidence for the selected actions; never relaunch their payloads."""
+    import json
+    from shared.lib.process_control import observe_previous_exit
+
+    journal = Path(state.root) / "transcript.jsonl"
+    if not actions or not journal.is_file():
+        return {}
+    observations = {}
+    settled = {}
+    with journal.open(encoding="utf-8") as stream:
+        for line in stream:
+            if '"process_tree_settlement"' not in line and '"execution_lifecycle_unconfirmed"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("session_id") != state.session_id or event.get("tenant_id") != getattr(state, "tenant_id", None):
+                continue
+            receipt = event if event.get("event") == "process_tree_settlement" else event.get("process_tree_receipt", {})
+            owner = receipt.get("owner") or {}
+            if (owner.get("run_id") != state.run_id or not owner.get("tool")
+                    or not owner.get("tool_call_id") or not owner.get("dispatch_anchor")):
+                continue
+            if dispatch and any(owner.get(k) != v for k, v in dispatch.items()):
+                continue
+            key = (owner["tool_call_id"], owner["dispatch_anchor"], (receipt.get("scope") or {}).get("launch_marker"))
+            if event.get("event") == "process_tree_settlement":
+                observations[key] = receipt
+                action_id = owner.get("action_id")
+            elif event.get("event") == "execution_lifecycle_unconfirmed":
+                # A legacy native receipt links through the original wrapper's event.
+                action_id = event.get("action_id")
+                original = observations.get(key)
+                if (not original or owner != original.get("owner") or receipt.get("root") != original.get("root")
+                        or event.get("tool") != owner["tool"] or owner.get("action_id", action_id) != action_id):
+                    continue
+                receipt = original
+            else:
+                continue
+            if action_id not in actions or action_id in settled or owner["tool"] != actions[action_id]["tool"]:
+                continue
+            if receipt.get("cleanup_confirmed") is True and receipt.get("payload_status") in {"done", "cancelled", "timeout"}:
+                settled[action_id] = (receipt, "process_tree_settlement")
+            elif receipt.get("cleanup_confirmed") is False:
+                try:
+                    if observe_previous_exit(receipt):
+                        settled[action_id] = (receipt, "process_tree_reobserved")
+                except (OSError, RuntimeError, SystemError):
+                    continue
+    return settled
+
+
+def reobserve_unsettled_actions(state, led, records):
+    """Settle physically confirmed actions once, without attributing any files to them."""
+    opened = {row["action_id"]: row for row in _ledger.project_actions(records)
+              if row.get("state") == "started" and row.get("tool") in {"safe_run_bash", "safe_execute_python"}}
+    settled = confirmed_process_exits(state, opened)
+    if not settled:
+        return records
+    writable = led if not led.read_only else _ledger.open_ledger(state, write=True)
+    if writable.read_only:
+        return records
+    for action_id, (receipt, source) in settled.items():
+        status = {"done": "settled", "cancelled": "cancelled", "timeout": "timed_out"}[receipt["payload_status"]]
+        writable.append_once("action_settled", f"observed-exit:{action_id}", action_id=action_id,
+                             state=status, exit_code=receipt["payload_returncode"], observation_source=source,
+                             original_dispatch=receipt["owner"])
+    return led.records()

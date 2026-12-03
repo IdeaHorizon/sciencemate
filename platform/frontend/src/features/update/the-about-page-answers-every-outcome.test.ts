@@ -117,3 +117,14 @@ test("a failed check says the backend's sentence, and the raw cause stays in the
   assert.match(PANEL, /status\?\.error_cause \? \(\s*<details className="settings-technical">/,
     "异常原文没有地方看 —— 人拿什么去查");
 });
+
+
+test("a downloaded update takes priority over the still-available release", () => {
+  assert.equal(sayWhatTheCheckFound(checked({ available_version: "0.5.15", staged_version: "0.5.15" }),
+    "idle", null, zh), "更新 0.5.15 已下载，重启后生效。");
+});
+
+test("developer mode explains why the installed update is not running", () => {
+  assert.match(sayWhatTheCheckFound(checked({ self_updatable: false, error_kind: "developer_mode",
+    error: "正在使用开发者源码，请切回安装版。" }), "idle", null, zh), /切回安装版/);
+});

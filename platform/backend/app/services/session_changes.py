@@ -113,8 +113,7 @@ def _read_session_changes(project_id: str, session: SessionProjection) -> Sessio
         workspace = repository.session_status(
             project_id, session.session_id, base_commit=session.git_base_commit_sha
         )
-        ours = repository.changed_paths(project_id, session.session_id)
-        theirs = repository.paths_changed_on_main_since(project_id, session.session_id)
+        ours, theirs = repository.session_change_paths(project_id, session.session_id)
         differing = set(repository.paths_differing_from_main(project_id, session.session_id))
     except ProjectRepositoryError as exc:
         logger.warning("cannot read session changes for %s: %s", session.session_id, exc)
@@ -127,7 +126,10 @@ def _read_session_changes(project_id: str, session: SessionProjection) -> Sessio
         behind_by=workspace.behind_by,
         worktree_clean=workspace.clean,
         changed_paths=tuple(ours),
-        conflicting_paths=tuple(sorted(set(ours) & set(theirs) & differing)),
+        # Native ledger streams are merged by actual record identity at the
+        # publish owner. A shared append-only filename is not a user conflict.
+        conflicting_paths=tuple(sorted((set(ours) & set(theirs) & differing)
+                                       - {repository._LEDGER_RELATIVE})),
     )
 
 
@@ -226,6 +228,9 @@ async def publish_session(
                                                         language_for(user)))
 
     repository = get_project_repository()
+    # Capture CAS before deriving conflicts. A main update during/after that
+    # observation must not be silently adopted as a newly authorized base.
+    main_head = (await run_in_repository_thread(repository.status, str(project.id))).head_commit
     changes = await read_session_changes(str(project.id), session)
     if changes.has_conflicts:
         raise PublishConflictsFoundError(
@@ -235,7 +240,6 @@ async def publish_session(
     if not changes.changed_paths:
         return None
 
-    main_head = (await run_in_repository_thread(repository.status, str(project.id))).head_commit
     if expected_main_commit and expected_main_commit != main_head:
         raise HTTPException(
             status_code=409, detail=say({"zh": "项目已有新的改动，请刷新后再发布",
@@ -248,6 +252,7 @@ async def publish_session(
             project_id=str(project.id),
             session_id=session.session_id,
             expected_main_commit=main_head,
+            expected_session_commit=changes.head_commit,
             paths=list(changes.changed_paths),
             message=message,
             change_set_id=change_key,
@@ -271,6 +276,12 @@ async def publish_session(
     for version in candidates:
         version.lifecycle_status = "published"
         version.git_commit_sha = commit
+    # Clean worktrees align to published main; an editor's pending changes keep
+    # their original Session branch. The projection must describe actual HEAD.
+    workspace = await run_in_repository_thread(
+        repository.session_status, str(project.id), session.session_id,
+    )
+    session.git_head_commit_sha = workspace.head_commit
     await db.flush()
     return commit
 
@@ -463,6 +474,7 @@ async def stage_artifact_candidate(
     from app.services.project_repository import (
         ProjectRepositoryError,
         get_project_repository,
+        run_in_repository_thread,
     )
 
     repository = get_project_repository()

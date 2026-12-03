@@ -1,147 +1,704 @@
-"""审读官：拿着体裁的审读规则读 PDF 文字，出带页码的意见。独立上下文，一次有界调用。"""
+"""Independent review uses the normal reviewer agent and native critique ledger."""
 from __future__ import annotations
 
+import re
+import hashlib
 import json
+import yaml
+from pathlib import Path
 from typing import Any
 
+from core.review_findings import receive as published_review_findings
 from core.tool_registry import ToolDefinition, register_tool
+from shared.tools.run_node import _run_node_tool
 
-from .w_bib import _read_bibliography
-from .w_brief import load_brief
-from .w_common import (
-    WritingResponseError,
-    bounded_llm,
-    clip,
-    extract_json,
-    figure_text_sample,
-    graphics_files,
-    load_genre,
-    manuscript_dir,
-    paper_dir,
-    read_json,
-    worktree_root,
-    write_json,
-)
-from .w_dossier import build_dossier
+from .w_bib import review_cited_bibliography
+from .w_brief import load_brief, load_outline
+from .w_common import figure_text_sample, graphics_files, manuscript_dir, paper_dir, read_json, worktree_root, write_json, ensure_directory
+from .w_deliver import (file_sha, manuscript_content, render_freshness,
+                        read_native_critique, review_binding_errors, review_consistency, reviewer_source_audit,
+                        read_report_observation)
 
 
-def _figure_crosswalk(state: Any) -> str:
-    """审读官看不见图：把每个图环境的文件、图表服务记录的图题、稿件图题并排给它。"""
-    import re
-    from pathlib import Path
-    mdir = manuscript_dir(state)
-    main = mdir / "main.tex"
-    order = (re.findall(r"\\input\{sections/([^}]+)\}", main.read_text(encoding="utf-8")) if main.is_file()
-             else sorted(p.stem for p in (mdir / "sections").glob("*.tex")))
-    caps = {Path(f["name"]).stem: f["caption"] for f in build_dossier(state).get("figures", []) if f.get("caption")}
-    rows: list[str] = []
-    n = 0
-    for pid in order:
-        p = mdir / "sections" / f"{pid}.tex"
-        if not p.is_file():
-            continue
-        for env in re.finditer(r"\\begin\{figure\*?\}(.*?)\\end\{figure\*?\}", p.read_text(encoding="utf-8"), re.S):
-            n += 1
-            body = env.group(1)
-            files = graphics_files(body)
-            cap = re.search(r"\\caption\{((?:[^{}]|\{[^{}]*\})*)\}", body)
-            rec = "；".join(caps[Path(x).stem] for x in files if caps.get(Path(x).stem))
-            if not rec:
-                root = worktree_root(state)
-                samples = [figure_text_sample(Path(x).stem, [mdir / "figures", (root / "figures") if root else None])
-                           for x in files]
-                samples = [t for t in samples if t]
-                rec = ("（无记录；图内文字：" + " ‖ ".join(samples) + "）") if samples else "（无记录，也抽不到图内文字：无法核对这张图画的是什么）"
-            rows.append(f"图 {n}：文件 {files}\n  图表服务记录：{rec[:320]}\n  稿件图题：{(cap.group(1) if cap else '（无）')[:200]}")
-    return "\n".join(rows) or "（稿件里没有图环境）"
-
-MAX_ROUNDS = 3
+def _optional_metadata(state, loader) -> dict:
+    try:
+        value = loader(state)
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("Optional working metadata must be a mapping")
+        return value
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+        return {"observation_error": f"{loader.__name__}: {type(exc).__name__}: {exc}"}
 
 
 def _pdf_sha(path: str | None) -> str | None:
-    import hashlib
-    from pathlib import Path
-    if not path or not Path(path).is_file():
-        return None
-    return "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    """Compatibility with older reports; native subjects use the raw hex digest."""
+    return file_sha(path)
 
 
-async def _referee_review(state: Any, focus: str = "", **_: Any) -> dict:
-    brief = load_brief(state)
-    if not brief:
-        return {"status": "error", "error": "先 write_brief"}
-    pages_path = paper_dir(state) / "pages.txt"
-    render = read_json(paper_dir(state) / "render_report.json") or {}
-    if not pages_path.is_file() or render.get("status") != "success":
-        return {"status": "error", "error": "先 render_manuscript 成功"}
-    rounds = int(state.hook_state.get("writing_referee_rounds") or 0)
-    if rounds >= MAX_ROUNDS:
-        return {"status": "error", "error": f"审读已达 {MAX_ROUNDS} 轮上限；按最近一份报告修完后 submit_manuscript，未采纳的意见写进作者备注"}
-    genre = load_genre(brief["genre"])
-    pages = pages_path.read_text(encoding="utf-8").split("\f")
-    text = "\n".join(f"===== 第 {i} 页 =====\n{p}" for i, p in enumerate(pages, start=1))
-    hl = render.get("hard_lines") or {}
-    bibliography = await _read_bibliography(state)
-    reference_facts = [{"key": r["key"], **{k: v for k, v in r["check"].items()
-                       if k in ("status", "scope", "comparisons", "reason", "legacy_observation")}}
-                      for r in bibliography.get("entries", [])]
-    system = "\n\n".join([
-        "你是独立审稿人。你读到的是排好版的 PDF 逐页文字。按规则先判硬线，再打软维，再给带页码、可执行的意见。只输出 JSON。",
-        genre["rubric"],
-        genre["reader"],
-    ])
-    user = "\n\n".join([
-        f"# 简报\n{json.dumps(brief, ensure_ascii=False, indent=1)}",
-        f"# 框架机械硬线结果（供参考，你仍要自己核）\n{json.dumps({k: {'passed': v.get('passed')} for k, v in hl.items() if k.startswith('H')}, ensure_ascii=False)}",
-        ("# 参考文献事实（unavailable 是未知；标识可达与书目身份均不证明引用支持）\n"
-         + json.dumps(reference_facts, ensure_ascii=False)),
-        (f"# 本轮重点\n{focus}" if focus else ""),
-        ("# 图文件对照（你看不见图。图表服务记录说明每个文件画的是什么；稿件图题与正文对这张图的描述必须与记录说的是同一张图，"
-         f"文件放错、图题张冠李戴一律 critical）\n{_figure_crosswalk(state)}"),
-        f"# 稿件（{len(pages)} 页）\n{clip(text, 90000)}",
-        ("# 输出格式（严格 JSON）\n"
-         '{"verdict":"accept|minor|major|reject","hard_lines":{"H1":true,"H2":true,"H3":true,"H4":true,"H5":true,"H6":true},'
-         '"scores":{"contribution_clarity":1,"argument_chain":1,"evidence_support":1,"figures_tables":1,"writing_quality":1,"brief_compliance":1},'
-         '"must_haves":[{"id":"R1","met":true,"evidence":"…"}],'
-         '"comments":[{"id":1,"page":3,"location":"引言第二段","severity":"major","issue":"…","fix":"…"}],'
-         '"summary":"三句话"}'),
-    ])
+def _figure_crosswalk(state: Any, render: dict | None = None) -> str:
+    """Navigation to actual figure files; extracted text is not a visual check."""
+    from .w_dossier import build_dossier
+    from .w_project import project_tex_sources
+    mdir = manuscript_dir(state)
+    captions = {Path(f["name"]).stem: f["caption"] for f in build_dossier(state).get("figures", []) if f.get("caption")}
+    rows = []
+    root = worktree_root(state)
+    for path in project_tex_sources(state, render=render):
+        text = path.read_text(encoding="utf-8")
+        for env in re.finditer(r"\\begin\{figure\*?\}(.*?)\\end\{figure\*?\}", text, re.S):
+            files = graphics_files(env.group(1))
+            caption = re.search(r"\\caption\{((?:[^{}]|\{[^{}]*\})*)\}", env.group(1))
+            recorded = "；".join(captions[Path(f).stem] for f in files if captions.get(Path(f).stem))
+            if not recorded:
+                samples = [figure_text_sample(Path(f).stem, [path.parent, mdir, mdir / "figures", root / "figures" if root else None]) for f in files]
+                recorded = "；".join(s for s in samples if s) or "无记录，需直接核对图文件"
+            source = str(path.relative_to(root)) if root and path.is_relative_to(root) else str(path)
+            line = text[:env.start()].count("\n") + 1
+            rows.append(f"源码图环境 {source}:{line}（编号以实际 PDF 为准）：文件 {files}\n图表服务记录：{recorded}\n稿件图题：{caption.group(1) if caption else '无'}")
+    return "\n\n".join(rows) or "未提取到图导航；请检查实际源码/编译依赖和 PDF，不据此断言无图。"
+
+
+def _manuscript_scope(state: Any) -> dict:
+    root = (worktree_root(state) or paper_dir(state).parent).resolve()
+    manuscript = manuscript_dir(state).resolve()
+    return {"project_id": getattr(state, "project_id", None),
+            "session_id": getattr(state, "session_id", None),
+            "manuscript_path": str(manuscript.relative_to(root)) if manuscript.is_relative_to(root) else str(manuscript)}
+
+
+def _request_identity(state, render, evidence, *, focus, paths, target_ids,
+                      previous_critique_id, response_path, scope):
+    root = (worktree_root(state) or paper_dir(state).parent).resolve()
+    response_sha = None
+    if response_path:
+        from core.secrets import is_sensitive_path
+        path = (root / response_path).resolve()
+        if not path.is_relative_to(root) or is_sensitive_path(path):
+            return None
+        response_sha = file_sha(path)
+    values = {"source_revision": render.get("source_revision"), "pdf_sha256": render.get("pdf_sha256"),
+              "review_subject_mode": render.get("review_subject_mode", "pdf"),
+              "evidence_revision": evidence.get("revision"), "focus": focus, "paths": paths or [],
+              "target_ids": target_ids or [], "scope": scope,
+              "previous_critique_id": previous_critique_id, "response_path": response_path,
+              "response_sha256": response_sha}
+    from .w_format import format_context
+    values["format_requirements"] = format_context(state)
+    return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False,
+                                    separators=(",", ":")).encode()).hexdigest()
+
+
+def _invocation_identity(state, tool_call_id, arguments):
+    from core.approvals import current_operation
+    operation = current_operation(state) or {}
+    if operation.get("tool") != "referee_review" or operation.get("tool_call_id") != tool_call_id:
+        operation = {}
+    anchor = operation.get("dispatch_anchor") or getattr(state, "_tool_dispatches", {}).get(tool_call_id)
+    values = {key: arguments.get(key, default) for key, default in {
+        "focus": "", "previous_critique_id": "", "response_path": "", "scope": "auto",
+        "fresh_review": False, "source_only": False, "mode": "auto"}.items()}
+    values.update(paths=arguments.get("paths") or [], target_ids=arguments.get("target_ids") or [])
+    return {"tool_call_id": tool_call_id, "dispatch_anchor": anchor,
+            "helper_turn": state.hook_state.get("_current_turn") if not anchor else None,
+            "arguments_sha256": hashlib.sha256(json.dumps(values, sort_keys=True,
+                ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()}
+
+
+async def _same_review_observation(state, render, identity, invocation):
     try:
-        raw = await bounded_llm(state, phase=f"referee:{rounds+1}", system=system, user=user,
-                                max_tokens=6000, temperature=0.2)
-    except WritingResponseError as exc:
-        return exc.result
-    report = extract_json(raw)
-    if not isinstance(report, dict) or "verdict" not in report:
-        return {"status": "error", "error": "审读官没有返回合法 JSON", "raw": clip(raw, 1500)}
-    rounds += 1
+        report = read_json(paper_dir(state) / "referee_report.json") or {}
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(report, dict):
+        return None
+    if not identity or report.get("status") != "success":
+        return None
+    subject = state.read_artifact(report.get("subject_artifact_id") or "") or {}
+    if (subject.get("metadata") or {}).get("review_request_identity") != identity:
+        return None
+    from core.review_revision import latest_native_critique_id
+    if latest_native_critique_id(state, _manuscript_scope(state)) != report.get("critique_artifact_id"):
+        return None  # A convenience report cannot resurrect an older favourable opinion.
+    try:
+        if await review_binding_errors(state, report, render):
+            return None
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if worktree_root(state) is not None and "research_issue_keys" not in report:
+        from core.research_workspace import observe_review
+        read = await read_native_critique(state, report["reviewer_run_id"], report["critique_artifact_id"],
+                                         report["subject_artifact_id"])
+        if read.get("status") == "success":
+            report["research_issue_keys"] = observe_review(state, report["critique_artifact_id"],
+                read["artifact"]["content_hash"], read["native"])
+    state.append_transcript("writing_referee_reused", subject_artifact_id=report["subject_artifact_id"],
+                            critique_artifact_id=report["critique_artifact_id"],
+                            request_identity=identity, new_model_call=False)
+    result = {**_review_receipt(report), "reused_existing_observation": True,
+              "note": "Same source/PDF/evidence and same question: returning the authenticated earlier observation, not a new review or approval. Use fresh_review=true for another independent assessment."}
+    state.hook_state["writing_last_review_reuse"] = {
+        "invocation_identity": invocation, "request_identity": identity, "result": result}
+    return result
+
+
+def _subject_freshness(state: Any, binding: dict) -> list[str]:
+    if binding.get("review_subject_mode") == "source_only":
+        from .w_project import review_source_freshness
+        return review_source_freshness(state, binding.get("source_manifest") or {})
+    return render_freshness(state, binding)
+
+
+async def _referee_review(state: Any, focus: str = "", previous_critique_id: str = "",
+                          response_path: str = "", paths: list[str] | None = None,
+                          target_ids: list[str] | None = None, scope: str = "auto",
+                          fresh_review: bool = False, source_only: bool = False,
+                          mode: str = "auto", **_: Any) -> dict:
+    return await _prepare_and_review(state, focus=focus, previous_critique_id=previous_critique_id,
+        response_path=response_path, paths=paths, target_ids=target_ids, scope=scope,
+        fresh_review=fresh_review, source_only=source_only, mode=mode)
+
+
+async def _runtime_referee_review(state: Any, *, owner_digest: str, phase_key: str) -> dict:
+    """Actual runtime-origin scientific work, with a recoverable typed subject."""
+    from nodes.writing.work_owner import load_owner, effective_scope
+    owner = load_owner(state)
+    if not owner or owner["accepted_digest"] != owner_digest or effective_scope(state, owner) != "complete_manuscript":
+        raise ValueError("Runtime scientific work needs its actual complete Writing owner")
+    binding = {"owner_digest": owner_digest, "phase_key": phase_key}
+    active = state.hook_state.get("writing_active_review") or {}
+    if active and active.get("runtime_phase") != binding:
+        raise ValueError("Another real review already owns this Writing continuation")
+    # The subject may commit before the phase intent/checkpoint. Recover only
+    # this exact owner/phase metadata, never the latest manuscript or a new round.
+    matches = []
+    for row in state.list_artifacts("manuscript", own_only=True):
+        record = state.read_artifact(row["id"]) or {}
+        metadata = record.get("metadata") or {}
+        if metadata.get("runtime_phase") == binding and metadata.get("snapshot_for_run_id") == state.run_id:
+            matches.append((row["id"], record))
+    if len(matches) > 1:
+        raise ValueError("Runtime scientific phase has multiple native subjects")
+    if matches:
+        identifier, record = matches[0]
+        metadata = record["metadata"]
+        active = {"round": metadata["review_round"], "subject_artifact_id": identifier,
+            "render": metadata.get("source_binding") or metadata.get("render_binding"),
+            "revision_context": metadata.get("revision_context"), "evidence_manifest": metadata.get("evidence_manifest"),
+            "tool_call_id": None, "runtime_phase": binding, "node_inputs": {
+                "artifact_id": identifier, "source_node_type": "writing", "producer_run_id": state.run_id,
+                "rubric_hint": metadata["runtime_rubric_hint"]}}
+        state.hook_state["writing_active_review"] = active
+        return await _dispatch_review_attempt(state, active)
+    scope = "auto" if phase_key.startswith("final_argument:") and ":verify:" in phase_key else "full"
+    return await _prepare_and_review(state, scope=scope, mode="auto", runtime_phase=binding)
+
+
+async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id: str = "",
+                          response_path: str = "", paths: list[str] | None = None,
+                          target_ids: list[str] | None = None, scope: str = "auto",
+                          fresh_review: bool = False, source_only: bool = False,
+                          mode: str = "auto", runtime_phase: dict | None = None) -> dict:
+    active = state.hook_state.get("writing_active_review") or {}
+    call_id = state.hook_state.get("_current_tool_call_id_being_executed")
+    if active.get("child_run_id"):
+        # A human pause is resumed by Core, not by a hidden Writing loop. Collect
+        # that original child on the next review call instead of launching again.
+        run = (state.root.parent / str(active["child_run_id"])).resolve()
+        summary = (read_json(run / "summary.json") or {}) if run.parent == state.root.parent.resolve() else {}
+        if summary.get("status") in {"completed", "incomplete", "failed", "cancelled", "blocked"}:
+            return await _record_review(state, active, {"child_run_id": active["child_run_id"],
+                "all_child_artifacts": summary.get("artifacts") or [], "child_status": summary.get("status")})
+        return {**active["pause_result"], "subject_artifact_id": active["subject_artifact_id"],
+                "note": "原 reviewer 仍在等待人工答复；由正常子节点生命周期续跑，不另起审读。"}
+    if active and call_id and active.get("tool_call_id") == call_id:
+        return await _dispatch_review_attempt(state, active)
+    if mode not in {"auto", "source", "pdf"} or (source_only and mode == "pdf"):
+        return {"status": "error", "error": "mode must be auto/source/pdf; source_only cannot request PDF mode"}
+    execution_arguments = {"scope": scope, "fresh_review": fresh_review,
+        **({"source_only": True} if source_only else {}), **({"mode": mode} if mode != "auto" else {})}
+    invocation_arguments = {"focus": focus, "previous_critique_id": previous_critique_id,
+        "response_path": response_path, "paths": paths, "target_ids": target_ids,
+        "scope": scope, "fresh_review": fresh_review, "source_only": source_only, "mode": mode}
+    brief = _optional_metadata(state, load_brief)
+    render = read_report_observation(paper_dir(state) / "render_report.json")
+    render_observation = render
+    source_only = source_only or mode == "source" or (mode == "auto" and bool(render_freshness(state, render)))
+    if source_only:
+        from .w_project import review_source_manifest
+        manifest = review_source_manifest(state)
+        render = {"review_subject_mode": "source_only", "source_manifest": manifest,
+                  "source_revision": manifest["revision"]}
+    stale = _subject_freshness(state, render)
+    if stale:
+        return {"status": "error", "error": "不能审读旧稿：" + "；".join(stale)}
+    if scope not in {"auto", "full", "focused"}:
+        return {"status": "error", "error": "scope must be auto, full or focused"}
+    from .w_deliver import review_evidence_manifest
+    evidence_manifest = review_evidence_manifest(state)
+    identity = _request_identity(state, render, evidence_manifest, focus=focus, paths=paths,
+        target_ids=target_ids, previous_critique_id=previous_critique_id,
+        response_path=response_path, scope=scope)
+    final_read = runtime_phase and runtime_phase["phase_key"].startswith("final_argument:")
+    if not fresh_review and (not runtime_phase or final_read):
+        invocation = _invocation_identity(state, call_id, invocation_arguments)
+        cached = await _same_review_observation(state, render, identity, invocation)
+        if not cached and final_read and scope == "auto" and not any((focus, paths, target_ids, response_path, previous_critique_id)):
+            # A full reading of these exact bytes and evidence already covers this
+            # verification. A changed subject gets a focused, authenticated diff.
+            full_identity = _request_identity(state, render, evidence_manifest, focus="", paths=None,
+                target_ids=None, previous_critique_id="", response_path="", scope="full")
+            cached = await _same_review_observation(state, render, full_identity, invocation)
+        if cached:
+            return cached
+    bibliography = await review_cited_bibliography(state, render)
+    if _subject_freshness(state, render):
+        return {"status": "error", "error": "准备审读时稿件已改变，请基于当前版本重试"}
+    revision = render["source_revision"].removeprefix("sha256:")
+    pdf_hash = str(render.get("pdf_sha256") or "").removeprefix("sha256:")
+    snapshot_dir = paper_dir(state) / "review_snapshots" / f"{revision[:16]}-{pdf_hash[:16] if pdf_hash else 'source'}"
+    ensure_directory(state, snapshot_dir)
+    snapshot_pdf = snapshot_dir / "manuscript.pdf"
+    from core.review_revision import _write_once, prepare_revision_context
+    from .w_author import build_final_claim_targets
+    from .w_deliver import review_evidence_manifest
+    from .w_review_scope import build_review_request, review_request_hint
+
+    manuscript_scope = _manuscript_scope(state)
+    try:
+        source_snapshots = []
+        root = (worktree_root(state) or paper_dir(state).parent).resolve()
+        for entry in render["source_manifest"]["files"]:
+            original = (root / entry["path"]).resolve()
+            if not original.is_relative_to(root):
+                raise ValueError("Source snapshot escaped the project")
+            raw = original.read_bytes()
+            if "sha256:" + hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+                raise ValueError("Source changed during review capture")
+            frozen = snapshot_dir / "project" / original.relative_to(root)
+            _write_once(state, frozen, raw)
+            source_snapshots.append({**entry, "snapshot_path": str(frozen)})
+        if not source_only:
+            # Re-evaluate the archived text for this opinion even if its render
+            # report predates the current checks. Do not rewrite a previous opinion.
+            from .w_result_tables import range_count_questions
+            verified_tex = [(entry["path"], Path(entry["snapshot_path"]).read_text("utf-8", errors="replace"))
+                            for entry in source_snapshots if entry["path"].lower().endswith(".tex")]
+            render = {**render, "table_threshold_questions": range_count_questions(verified_tex)}
+            pdf_bytes = Path(render["pdf_path"]).read_bytes()
+            page_bytes = (paper_dir(state) / "pages.txt").read_bytes()
+            if (hashlib.sha256(pdf_bytes).hexdigest() != pdf_hash
+                    or "sha256:" + hashlib.sha256(page_bytes).hexdigest() != render.get("pages_sha256")):
+                raise ValueError("Rendered bytes changed before the review snapshot; render again")
+            _write_once(state, snapshot_pdf, pdf_bytes)
+            _write_once(state, snapshot_dir / "pages.txt", page_bytes)
+        revision_context = prepare_revision_context(state, scope=manuscript_scope, snapshot_dir=snapshot_dir,
+            previous_critique_id=previous_critique_id, response_path=response_path,
+            inherited_report=read_report_observation(paper_dir(state) / "referee_report.json"))
+        # Freeze the exact build's cited estimator definitions beside the PDF for independent reading.
+        trace = render.get("measurement_trace") or {}
+        estimates = trace.get("cited_estimates") or {}
+        estimates_path = None
+        if (estimates or trace.get("recalculations")) and not source_only:
+            cited_groups = {key.partition(".")[0] for key in estimates}
+            evidence_index = {"estimates": estimates,
+                              "builds": {g: trace["groups"][g] for g in sorted(cited_groups)}}
+            if trace.get("recalculations"):
+                evidence_index["recalculations"] = trace["recalculations"]
+            if trace.get("literal_interval_differences"):
+                evidence_index["literal_interval_differences"] = trace["literal_interval_differences"]
+            if trace.get("changes_since_review"):
+                evidence_index["changes_since_review"] = trace["changes_since_review"]
+            raw = json.dumps(evidence_index, sort_keys=True).encode()
+            estimates_path = snapshot_dir / ("estimates-" + hashlib.sha256(raw).hexdigest() + ".json")
+            _write_once(state, estimates_path, raw)
+        final_targets = build_final_claim_targets(state, render=render)
+        evidence_manifest = review_evidence_manifest(state)
+        protocol_snapshots = []
+        original_records = set(evidence_manifest.get("protocol_source_candidates", []))
+        for entry in evidence_manifest["files"]:
+            if entry["path"] not in original_records:
+                continue
+            original = (root / entry["path"]).resolve()
+            if not original.is_relative_to(root):
+                raise ValueError("Protocol source outside project")
+            raw = original.read_bytes()
+            if "sha256:" + hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+                raise ValueError("Original protocol changed during review capture")
+            frozen = snapshot_dir / "evidence" / entry["path"]
+            _write_once(state, frozen, raw)
+            protocol_snapshots.append({**entry, "snapshot_path": str(frozen)})
+        identity = _request_identity(state, render, evidence_manifest, focus=focus, paths=paths,
+            target_ids=target_ids, previous_critique_id=previous_critique_id,
+            response_path=response_path, scope=scope)
+        content = manuscript_content(state, binding=render)
+        if not content.strip():
+            raise ValueError("No actual manuscript source is available for scientific review")
+        if _subject_freshness(state, render):
+            raise ValueError("Source changed during review capture; no reviewer was started")
+        review_request = build_review_request(state, focus=focus, paths=paths, target_ids=target_ids,
+            targets=final_targets, render=render, evidence=evidence_manifest,
+            revision_context=revision_context, snapshot_dir=snapshot_dir, content=content, scope=scope)
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "error": f"Cannot prepare evidence-bound review: {exc}"}
+    rounds = int(state.hook_state.get("writing_referee_rounds") or 0) + 1
     state.hook_state["writing_referee_rounds"] = rounds
-    report["round"] = rounds
-    report["mechanical_hard_lines_passed"] = bool(hl.get("passed"))
-    # 结论绑定它读的那一版 PDF：改稿重渲染后这份结论就不再算数（验收按交付的 PDF 算）
-    report["pdf_sha256"] = _pdf_sha(render.get("pdf_path"))
-    report["pages"] = len(pages)
-    write_json(paper_dir(state) / "referee_report.json", report)
-    comments = report.get("comments") or []
-    by_sev = {s: sum(1 for c in comments if c.get("severity") == s) for s in ("critical", "major", "minor")}
-    state.append_transcript("writing_referee", round=rounds, verdict=report.get("verdict"), **by_sev)
-    return {"status": "success", "round": rounds, "verdict": report.get("verdict"), "scores": report.get("scores"),
-            "hard_lines": report.get("hard_lines"), "n_comments": by_sev, "comments": comments[:25],
-            "summary": report.get("summary"), "rounds_left": MAX_ROUNDS - rounds,
-            "next": ("verdict 为 accept 且硬线全过 → submit_manuscript。verdict 为 minor：按 comments 改完、render_manuscript 后"
-                     "必须再 referee_review 一次拿到对新 PDF 的结论才能提交（结论绑定它读的那版 PDF）；"
-                     "轮次用完还想改，只能 force 提交并在备注里写明。major/reject：逐条 revise_section → render → referee_review。")}
+    metadata = {"format": "latex", "deliverable": False, "quality_status": "review_snapshot",
+                "source_revision": render["source_revision"], "source_manifest": render["source_manifest"],
+                "brief": brief, "outline": _optional_metadata(state, load_outline), "mechanical_checks": render.get("hard_lines"),
+                "bibliography_verification": bibliography.get("entries", []),
+                "figure_crosswalk": _figure_crosswalk(state, render=render),
+                "visual_review": "unverified", "review_focus": focus, "snapshot_for_run_id": state.run_id,
+                "review_round": rounds, "review_tool_call_id": call_id,
+                "manuscript_scope": manuscript_scope, "final_claim_targets": final_targets,
+                "study_passages": render.get("study_passages", {}), "protocol_sources": protocol_snapshots,
+                "review_request": review_request,
+                "review_request_identity": identity,
+                "review_request_arguments": {"paths": paths or [], "target_ids": target_ids or []},
+                "review_execution_arguments": execution_arguments,
+                "evidence_manifest": evidence_manifest, "evidence_revision": evidence_manifest["revision"],
+                "revision_context": revision_context,
+                "review_dialogue_arguments": {"previous_critique_id": previous_critique_id,
+                                              "response_path": response_path}}
+    from .w_format import format_context
+    metadata["manuscript_format"] = format_context(state, render.get("source_manifest"))
+    if source_only:
+        metadata.update(review_subject_mode="source_only", source_binding=render, source_snapshots=source_snapshots,
+                        render_observation={key: render_observation[key] for key in
+                            ("status", "error", "observation_status", "observation_error") if key in render_observation})
+    else:
+        metadata.update(frozen_inputs_root=str(snapshot_dir / "project"),
+                        pdf_path=str(snapshot_pdf), pdf_sha256=render["pdf_sha256"],
+                        pages_path=str(snapshot_dir / "pages.txt"), pages=render.get("pages"),
+                        render_binding=render)
+    argument_hint = (
+        "先用read_argument_context完整读实际冻结稿（含Methods，按next_offset续读），独立重建问题/构念→实际定义与测量→比较→推断→结论。"
+        "先尝试用模型可容许条件、量纲、极限、反例或竞争解释推翻承重推断，再做局部核对；"
+        if review_request["kind"] == "full" else
+        "先回答本次具体问题并检查其实际依赖；read_argument_context可用于定位或必要扩读，不要求先读无关全文、跑全篇检查或填配额。"
+        "发现与本题有关的实质问题时再扩展检查并说明影响，局部有利意见不认证整篇。")
+    subject_hint = (
+        "本轮为真实源码科学审读，没有绑定PDF、页码或页面像素。metadata.source_snapshots提供冻结工程原件路径；"
+        "source_manifest是保守源码树而非实际编译依赖。可检查原始图文件，最终页面排版仍未核验。"
+        if source_only else
+        "按source_manifest中的相对路径从frozen_inputs_root读取冻结的实际编译输入，pages_path和PDF属于同一版本。结合render_binding.printed_arithmetic中的findings和denominator_questions核对具体等式与原始分母，查看承载关键比较的图表页；修稿后的最终排版检查另行进行。")
+    if render.get("table_threshold_questions"):
+        subject_hint += (" Inspect render_binding.table_threshold_questions for numerical ranges or detailed rows inconsistent with the "
+                         "reported passing or failing fraction. Recompute the predicate on the original population.")
+    if render.get("result_table_observations"):
+        subject_hint += (" In render_binding.result_table_observations, keyed numerical rows differ from a project "
+                         "result file. Check the actual file, parameter definitions and strata against the printed "
+                         "table, derive the correct comparison, and trace its consequences through the main argument.")
+    if render.get("source_prose_omissions"):
+        subject_hint += (" The frozen render records source_prose_omissions with TeX lines and physical PDF pages. "
+                         "Compare those manuscript passages with the printed conclusions.")
+    if evidence_manifest.get("analysis_file_sources"):
+        subject_hint += ("evidence_manifest.analysis_file_sources links the Analysis answer to its input and output files. "
+                         "For a disputed decision, check which rule the original source actually specifies, the population "
+                         "it covers, and what was measured. If several interpretations fit, report the conditional outcomes. ")
+    if estimates_path:
+        subject_hint += (f"本次实际编译引用的统计量、总体、单位、比较分母及对应原文位置可读 {estimates_path}。"
+                         "如有 changes_since_review，优先从原件独立重算影响结论的新比较或改动；对照图、摘要和旧意见确认分母与定义。")
+    hint = (review_request_hint(review_request) + argument_hint + subject_hint +
+            "忠实抄对原稿不是科学验证，不能因原件写passed就照认。缺原始数据也不免除与本题相关、可由已有定义推导的基础核查。"
+            "先 read_artifact 读取当前源码快照及 metadata；evidence_manifest定位本轮科学来源/计算；直接检查相关原件、代码、图文件与书目。禁止只根据摘要打分。"
+            "如evidence_manifest.saved_calculation_outputs中有承重表格的计算结果，对照冻结稿的组别、阈值与实际单元格；"
+            "检查输出和原始记录是否支持图表、结论及公式中的边界条件。"
+            "按 Writing owner review_spec 和本轮请求检查实际科学问题；逐条指出具体 claim/图/引用或页码。"
+            "书目 unavailable 表示未知，标识可达不证明引用支持。无需数字评分，不以分数表达科研通过，"
+            "如实记录所有 critical/major 与 unverified_checks。文字读取不能证明看过页面或图片；视觉未核验请明确披露。"
+            "若发现evidence_manifest之外的新证据，列出原始路径与科学影响；承重缺陷须给出具体 major/critical 意见，读过文件不等于已科学核查。"
+            "metadata.final_claim_targets 是本版实际标题/摘要/结果比较/图表/结论的有限核查对象，不是科学判断。"
+            "study_passages 按主题列出同版 PDF 各处的实际文字；与 final_claim_targets 对应段落合读。"
+            "对涉及研究历史的承重陈述，核对原件、具体检验、方案版本、结果可见时间及实际执行。"
+            "evidence_manifest.study_history 的平台接收、固定时间与原作者申报分列。"
+            "protocol_sources列出候选协议的只读副本；核对属于哪项研究及哪次检验。归档中其他项目的方案不能替代本研究凭证。"
+            "已有登记应核对登记凭证、范围和日期；没有凭证时保留不确定性。把矛盾涉及的各处及依据写入同一条意见。"
+            "用一次submit_scientific_review(review={summary:完整科学意见,concerns:[...],claim_checks:[...],revision_assessments:[...]})保存实际发现，"
+            "不逐字段调用或填满记录。claim_checks只记录实际核查target的supported/contradicted/unverified/out_of_scope、具体rationale、references（实际原件path或artifact_id+location）。"
+            "rationale写可复核运算、比较集合/分母/量词和反例；不把当前稿重述自身当独立证据。未核查/未记录范围照实披露，勿为填满记录捏造检查；unverified不等于false，"
+            "请说明其科学影响并独立决定concern等级。"
+            "若metadata.revision_context存在，读取其冻结的前轮native critique与author_response.snapshot_path；"
+            "作者答复是可质疑的论证，不是通过凭证。对本轮复审的旧critical/major在review.revision_assessments中记录"
+            "prior_concern_id、maintained/resolved/withdrawn/unverified、rationale与实际references。"
+            "resolved/withdrawn须亲自查证；缺少旧重大问题的重审记录不能靠新approve抹去。"
+            "若绑定了PDF，整稿最终视觉可显式用inspect_manuscript覆盖本次冻结PDF，精确记未看页；需要细节时使用inspect_visual_source看原件或裁图；"
+            "其视觉模型观察不是科学裁决。未观察页和无视觉配置明确unverified。"
+            "仅审读，不修改作者稿件或证据。" + ("本轮重点：" + focus if focus else ""))
+    if runtime_phase:
+        hint += ("这是首稿的科学审读。只为决定承重科学问题查看相关图页；排版和全部页面由修稿后的专门步骤处理。"
+                 "先保存足以指导修稿的独立意见。问答表、逐条摘录、全篇视觉和分数均非提交条件。")
+        metadata.update(runtime_phase=runtime_phase, runtime_rubric_hint=hint)
+    from core.immutable_artifacts import save_snapshot
+    snapshot = save_snapshot(state, "manuscript", "runtime_review" if runtime_phase else "review_snapshot",
+                             content, metadata=metadata)
+    state.append_transcript("writing_referee_started", round=rounds, subject_artifact_id=snapshot["id"],
+                            source_revision=render["source_revision"], pdf_sha256=render.get("pdf_sha256"),
+                            review_subject_mode="source_only" if source_only else "pdf")
+    attempt = {"round": rounds, "subject_artifact_id": snapshot["id"], "render": render,
+               "revision_context": revision_context,
+               "evidence_manifest": evidence_manifest,
+               **({"runtime_phase": runtime_phase} if runtime_phase else {}),
+               "tool_call_id": call_id, "node_inputs": {
+        "artifact_id": snapshot["id"], "source_node_type": state.node_type, "producer_run_id": state.run_id,
+        "rubric_hint": hint}}
+    if estimates_path:
+        attempt["reviewed_estimates"] = estimates_path.relative_to(paper_dir(state)).as_posix()
+    state.hook_state["writing_active_review"] = attempt
+    return await _dispatch_review_attempt(state, attempt)
 
 
-register_tool(
-    ToolDefinition(
-        name="referee_review",
-        description=(
-            "请独立审读官读渲染出的 PDF（逐页文字），按体裁审读规则判硬线、打六个软维、给带页码的意见。"
-            "最多三轮。verdict 是 accept/minor 才能提交。"
-        ),
-        parameters_schema={"type": "object", "properties": {"focus": {"type": "string", "description": "本轮想让审读官重点看的地方（可选）"}}},
-        allowed_node_types=["writing"],
-    ),
-    _referee_review,
-)
+async def _dispatch_review_attempt(state: Any, attempt: dict) -> dict:
+    # Framework dispatch owns cancellation, checkpoints and child lifecycle.
+    # Keeping the exact subject and inputs also makes replay after interruption
+    # use Core's existing child dispatch rather than mint a different subject.
+    forwarded = [attempt["subject_artifact_id"]]
+    prior_id = ((attempt.get("revision_context") or {}).get("prior_critique") or {}).get("artifact_id")
+    if prior_id:
+        forwarded.append(prior_id)
+    if attempt.get("runtime_phase"):
+        from core.runtime_phase import dispatch_child
+        subject = state.read_artifact(attempt["subject_artifact_id"])
+        phase = attempt["runtime_phase"]
+        result = await dispatch_child(state, phase_key=phase["phase_key"], request_identity=phase["owner_digest"],
+            subject_identity={"artifact_id": attempt["subject_artifact_id"], "version": subject["version"],
+                "content_hash": subject["content_hash"], "evidence_revision": (subject.get("metadata") or {}).get("evidence_revision")},
+            node_type="_reviewer", node_inputs=attempt["node_inputs"], forward_artifact_ids=forwarded, read_only=True)
+    else:
+        result = await _run_node_tool(state, node_type="_reviewer", node_inputs=attempt["node_inputs"],
+                                      forward_artifact_ids=forwarded)
+    if (result.get("status") in {"unknown", "cancelled"}
+            or result.get("outcome") == "unknown" or result.get("do_not_resubmit")):
+        # Missing critique is not evidence of a failed child while the original
+        # runtime operation is unsettled. Preserve that owner and do not mint a
+        # replacement report or start another review.
+        if result.get("child_run_id"):
+            attempt.update(child_run_id=result["child_run_id"], pause_result=result,
+                published_findings=published_review_findings(state, result["child_run_id"], attempt["subject_artifact_id"]))
+        return result
+    if result.get("status") == "pause":
+        result = {**result, "published_findings": published_review_findings(
+            state, result["child_run_id"], attempt["subject_artifact_id"])}
+        attempt.update(child_run_id=result["child_run_id"], pause_result=result)
+        write_json(state, paper_dir(state) / "referee_report.json", {"status": "pending",
+            "round": attempt["round"], "subject_artifact_id": attempt["subject_artifact_id"],
+            "reviewer_run_id": result["child_run_id"], "source_revision": attempt["render"]["source_revision"],
+            "published_findings": result["published_findings"]})
+        return {**result, "subject_artifact_id": attempt["subject_artifact_id"]}
+    return await _record_review(state, attempt, result)
+
+
+async def _record_review(state: Any, attempt: dict, result: dict) -> dict:
+    render, rounds = attempt["render"], attempt["round"]
+    snapshot = {"id": attempt["subject_artifact_id"]}
+    candidates = [a for a in (result.get("all_child_artifacts") or result.get("imported_artifacts") or [])
+                  if isinstance(a, dict) and a.get("id") and a.get("type") == "review_critique"]
+    child_id = result.get("child_run_id")
+    published = published_review_findings(state, child_id, snapshot["id"])
+    # A real child can use the shared project store or a run-local store. Resolve
+    # its actual credential through the native reader, not the caller's store
+    # alone, and never mistake another same-role run's output for this child.
+    admitted = []
+    rejected = []
+    for row in candidates:
+        observed = await read_native_critique(state, child_id, row["id"], snapshot["id"])
+        if observed.get("status") == "success":
+            admitted.append((row, observed))
+        else:
+            rejected.append({"artifact_id": row["id"], "observation": observed})
+    previous = read_report_observation(paper_dir(state) / "referee_report.json")
+    if ((attempt.get("tool_call_id") or attempt.get("runtime_phase"))
+            and previous.get("tool_call_id") == attempt.get("tool_call_id")
+            and previous.get("runtime_phase") == attempt.get("runtime_phase")
+            and previous.get("round") == rounds
+            and previous.get("subject_artifact_id") == snapshot["id"]
+            and previous.get("reviewer_run_id") == child_id
+            and previous.get("critique_artifact_id") in {row["id"] for row, _ in admitted}):
+        # The report can commit before the parent's final receipt/checkpoint.
+        # Revalidate the same native credential; never mint a second review.
+        errors = _subject_freshness(state, render) + await review_binding_errors(state, previous, render)
+        if errors:
+            previous.update(status="error", error="审读未绑定当前版本：" + "；".join(errors))
+        else:
+            previous["status"] = "success"
+            previous.pop("error", None)
+        previous["review_observations"] = review_consistency(previous) + errors
+        previous["published_findings"] = published
+        write_json(state, paper_dir(state) / "referee_report.json", previous)
+        state.hook_state.pop("writing_active_review", None)
+        return _review_receipt(previous)
+    if not admitted or not child_id:
+        partials = [item["observation"]["partial_opinion"] for item in rejected if item["observation"].get("partial_opinion")]
+        report = {"status": "error", "round": rounds, "source_revision": render["source_revision"],
+                  "pdf_sha256": render.get("pdf_sha256"), "review_subject_mode": render.get("review_subject_mode", "pdf"), "subject_artifact_id": snapshot["id"],
+                  "tool_call_id": attempt.get("tool_call_id"), "reviewer_run_id": child_id,
+                  "error": "reviewer 未产出可读取的原生 review_critique", "child_result": result,
+                  "unverified_candidate_observations": rejected, "published_findings": published,
+                  "partial_opinions": partials, "complete_review": False}
+        if partials or published:
+            report["review_incomplete"] = True
+            report["next"] = ("Use these attributed observations to revise or rebut the affected passages now. "
+                              "If a consequential question remains, focus any follow-up on that question and its evidence.")
+            if partials or result.get("child_status") in {"completed", "incomplete"}:
+                report["status"] = "partial"
+        if result.get("failure_category") == "provider_unavailable":
+            report.pop("error", None)
+            report.update(status="partial", review_incomplete=True,
+                unverified_reason=result.get("failure_human") or "The model service interrupted the reviewer.",
+                reviewer_checkpoint_available=bool(child_id and result.get("has_checkpoint")),
+                note="No complete verdict is available. Inspect the saved work and actual evidence. A service outage does not require new experiments or another full read of an unchanged paper.")
+        write_json(state, paper_dir(state) / "referee_report.json", report)
+        state.hook_state.pop("writing_active_review", None)
+        return report
+    row, read = admitted[-1]
+    critique_id = row["id"]
+    critique = read["artifact"]
+    native = read["native"]
+    report = {"status": "success", "round": rounds, "reviewer_run_id": child_id, "published_findings": published,
+              **({"runtime_phase": attempt["runtime_phase"]} if attempt.get("runtime_phase") else {}),
+              "tool_call_id": attempt.get("tool_call_id"),
+              "critique_artifact_id": critique_id, "critique_version": critique.get("version"), "subject_artifact_id": snapshot["id"],
+              "source_revision": render["source_revision"], "pdf_sha256": render.get("pdf_sha256"),
+              "review_subject_mode": render.get("review_subject_mode", "pdf"),
+              "evidence_manifest": attempt.get("evidence_manifest"),
+              "evidence_revision": (attempt.get("evidence_manifest") or {}).get("revision"),
+              "native_verdict": native.get("verdict"), "verdict": native.get("verdict"),
+              "scores": native.get("per_dimension_scores") or {}, "concerns": native.get("concerns") or [],
+              "comments": native.get("concerns") or [], "summary": native.get("summary"),
+              "recommended_action": native.get("recommended_action") or {},
+              "unverified_checks": native.get("unverified_checks") or [],
+              "review_incomplete": bool((critique.get("metadata") or {}).get("review_incomplete")),
+              "review_subject": native.get("review_subject"), "visual_review": "unverified",
+              "mechanical_hard_lines_passed": bool((render.get("hard_lines") or {}).get("passed")), "pages": render.get("pages")}
+    for key in ("revision_review", "final_claim_checks", "final_claim_coverage", "visual_inspections", "manuscript_scope", "review_request", "review_scope", "unbound_observations", "prior_staged_decisions"):
+        if key in native:
+            report[key] = native[key]
+    visual = native.get("visual_inspections") or []
+    current = [row for row in visual if row.get("completed") and row.get("visual_status") == "observed"
+               and row.get("wire_request_sha256") and row.get("images")
+               and render.get("pdf_sha256")
+               and row.get("source_sha256") == render["pdf_sha256"].removeprefix("sha256:")]
+    pages_seen = {image.get("page") for row in current for image in row.get("images") or []
+                  if image.get("crop") in (None, [], [0, 0, 1, 1])}
+    if current:
+        page_count = int(render.get("pages") or 0)
+        report["visual_review"] = ("completed" if page_count and pages_seen == set(range(1, page_count + 1)) else "partial")
+    report["visual_pages_seen"] = sorted(page for page in pages_seen if isinstance(page, int))
+    report["reviewer_additional_sources"] = reviewer_source_audit(state, child_id, attempt.get("evidence_manifest") or {})
+    errors = _subject_freshness(state, render) + await review_binding_errors(state, report, render)
+    if errors:
+        report.update(status="error", error="审读未绑定当前版本：" + "；".join(errors))
+    report["review_observations"] = review_consistency(report) + errors
+    if published:
+        report["published_findings"] = published
+    if worktree_root(state) is not None and report["status"] == "success":
+        from core.research_workspace import observe_review
+        report["research_issue_keys"] = observe_review(state, critique_id, critique["content_hash"], native)
+    write_json(state, paper_dir(state) / "referee_report.json", report)
+    state.hook_state.pop("writing_active_review", None)
+    state.append_transcript("writing_referee", round=rounds, verdict=report["native_verdict"],
+                            subject_artifact_id=snapshot["id"], critique_artifact_id=critique_id,
+                            source_revision=render["source_revision"], review_findings=len(report["review_observations"]))
+    if report["status"] == "success" and read.get("status") == "success":
+        state.hook_state["last_reviewed_estimates"] = {
+            "path": attempt.get("reviewed_estimates"), "critique": critique_id,
+            "reviewed_pdf": render.get("pdf_sha256")}
+    return _review_receipt(report)
+
+
+def _review_receipt(report: dict) -> dict:
+    focused = (report.get("review_request") or {}).get("kind") == "focused"
+    return {**{key: value for key, value in report.items() if key != "ready_blockers"},
+            "full_scope_opinion_received": (report.get("status") == "success" and bool(report.get("critique_artifact_id"))
+                                 and (report.get("review_request") or {}).get("kind") == "full"),
+            "review_observations": report.get("review_observations") or report.get("ready_blockers") or [],
+            "next": ("本次是聚焦问题审读，整篇未核查范围保留，不必重跑全篇或填满记录。" if focused else "") +
+                    "按实际科学问题继续修订或核查；原生审读的缺口与未知保留。现有稿件随时可导出，不需为结束补评分、记录或作者备注。"}
+
+
+async def _recover_referee_review(arguments: dict, *, state: Any, tool_call_id: str) -> dict | None:
+    """Collect only this call's existing child and immutable native review subject."""
+    from core import child_dispatch
+
+    reuse = state.hook_state.get("writing_last_review_reuse") or {}
+    if (tool_call_id and reuse.get("invocation_identity") == _invocation_identity(state, tool_call_id, arguments)
+            and reuse.get("result")):
+        return {"result": {**reuse["result"], "recovered_original_observation": True,
+            "note": "Recovered this call's original reused observation and its recorded source/scope identities, not another review or proof about subsequent edits."}}
+
+    saved = child_dispatch.checkpoint(state) or {}
+    active = state.hook_state.get("writing_active_review") or {}
+    report = read_report_observation(paper_dir(state) / "referee_report.json")
+    child_id = (active.get("child_run_id") if active.get("tool_call_id") == tool_call_id
+                else report.get("reviewer_run_id") if report.get("tool_call_id") == tool_call_id else None)
+    records = [record for record in saved.get("child_dispatches", {}).values()
+               if record.get("call_id") == tool_call_id and record.get("node_type") == "_reviewer"
+               and not record.get("background") and record.get("child_run_id") == child_id]
+    if not child_id or len(records) != 1:
+        return None
+    record = records[0]
+    inputs = (record.get("execution") or {}).get("node_inputs") or {}
+    subject_id = inputs.get("artifact_id")
+    if inputs.get("producer_run_id") != state.run_id or inputs.get("source_node_type") != state.node_type:
+        return None
+    snapshot = state.read_artifact(subject_id) or {}
+    metadata = snapshot.get("metadata") or {}
+    if active:
+        if (active.get("tool_call_id") != tool_call_id
+                or active.get("child_run_id") != record["child_run_id"]
+                or active.get("subject_artifact_id") != subject_id):
+            return None
+        attempt = active
+    else:
+        if (report.get("tool_call_id") != tool_call_id
+                or report.get("reviewer_run_id") != record["child_run_id"]
+                or report.get("subject_artifact_id") != subject_id):
+            return None
+        attempt = {"round": metadata.get("review_round"), "render": metadata.get("source_binding") or metadata.get("render_binding"),
+                   "subject_artifact_id": subject_id, "tool_call_id": tool_call_id,
+                   "revision_context": metadata.get("revision_context"),
+                   "evidence_manifest": metadata.get("evidence_manifest")}
+    if (metadata.get("snapshot_for_run_id") != state.run_id
+            or metadata.get("review_tool_call_id") != tool_call_id
+            or metadata.get("review_focus") != arguments.get("focus", "")
+            or (metadata.get("review_request_arguments") or {"paths": [], "target_ids": []}) != {
+                "paths": arguments.get("paths") or [], "target_ids": arguments.get("target_ids") or []}
+            or (metadata.get("source_binding") or metadata.get("render_binding")) != attempt.get("render")
+            or metadata.get("review_round") != attempt.get("round")
+            or (metadata.get("review_execution_arguments") or {"scope": "auto", "fresh_review": False}) != {
+                "scope": arguments.get("scope", "auto"), "fresh_review": arguments.get("fresh_review", False),
+                **({"source_only": True} if arguments.get("source_only") else {}),
+                **({"mode": arguments["mode"]} if arguments.get("mode", "auto") != "auto" else {})}
+            or (metadata.get("review_dialogue_arguments") or {"previous_critique_id": "", "response_path": ""}) != {
+                "previous_critique_id": arguments.get("previous_critique_id", ""),
+                "response_path": arguments.get("response_path", "")}):
+        return None
+    _, summary = child_dispatch.child_facts(state, record)
+    if summary is None:
+        return None
+    result = await _record_review(state, attempt, {"child_run_id": record["child_run_id"],
+        "all_child_artifacts": summary.get("artifacts") or [], "child_status": summary.get("status")})
+    return {"result": result}
+
+
+def _compact_referee_result(raw):
+    from core.review_observations import review_observations
+    report = json.loads(raw)
+    return json.dumps({**review_observations(report), **{k: report[k] for k in (
+        "status", "round", "reviewer_run_id", "critique_version", "source_revision", "pdf_sha256", "error")
+        if k in report}}, ensure_ascii=False)
+
+
+register_tool(ToolDefinition(name="referee_review", result_compactor=_compact_referee_result,
+    description="按实际科学问题请求独立审读。完整源码/PDF可读；focus、paths、target_ids可聚焦修订，自动提供与前轮真实源码/来源变化；不因小修强制全篇重审。未检查范围和旧重大问题保留，不继承科学通过。可带response_path证据答复；审读不是交付或结束的许可。",
+    parameters_schema={"type": "object", "properties": {"focus": {"type": "string"},
+        "mode": {"type": "string", "enum": ["auto", "source", "pdf"], "description": "Default auto attaches a real current PDF when available, otherwise reviews the actual frozen source project without a PDF. source always reviews source only; pdf explicitly requires a current PDF for page/layout work. No mode certifies science or permits export."},
+        "source_only": {"type": "boolean", "description": "Alias for an explicit source-only scientific review, independent of missing/stale builds. Final PDF layout remains unseen; cannot combine with mode=pdf."},
+        "scope": {"type": "string", "enum": ["auto", "full", "focused"], "description": "Default auto: initial full review, then focus on actual revision consequences and prior concerns. Explicit full requests a whole-paper assessment; scope is not approval."},
+        "fresh_review": {"type": "boolean", "description": "Request another independent assessment even if the source/PDF/evidence and question are identical. Otherwise an authenticated identical previous observation can be returned explicitly as reused, never a new review."},
+        "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional project-relative source paths/directories to focus on. Selectors do not restrict the reviewer's project access or certify unaffected claims."},
+        "target_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional existing final_claim_targets IDs. Unmatched selectors are reported; other relevant targets may still be checked."},
+        "previous_critique_id": {"type": "string", "description": "Optional actual native critique ID, especially for an inherited manuscript; cannot replace this session's newer review."},
+        "response_path": {"type": "string", "description": "Project-local author response file. Identify each concern, proposed correction/rebuttal/narrowing and actual evidence/calculation locations. Its original bytes are frozen; it is not an approval credential."}}},
+    allowed_node_types=["writing", "research"], interrupted_recovery=_recover_referee_review), _referee_review)

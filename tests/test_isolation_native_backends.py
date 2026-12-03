@@ -42,7 +42,8 @@ pytestmark = pytest.mark.skipif(
 class _State:
     def __init__(self) -> None:
         self.events: list[dict] = []
-        self.kill_event = None
+        from core.cancellation import Execution
+        self.execution = Execution()
 
     def append_transcript(self, event_type: str, **payload) -> None:
         self.events.append({"event": event_type, **payload})
@@ -197,19 +198,22 @@ def test_secrets_in_the_host_environment_do_not_reach_the_model(roots, monkeypat
     assert "PATH=" in text
 
 
-def test_a_kill_event_from_a_dead_loop_is_not_a_cancel(roots) -> None:
+def test_each_new_execution_has_its_own_loop_event(roots) -> None:
     """同一个 state 跨两次 asyncio.run：kill_event 绑在第一个 loop 上，第二次 wait 立刻抛
     RuntimeError。这不是取消 —— 以前咽喉把它当取消，把健康命令 SIGKILL 成 rc=-9
     （writing 的 sci_project 双次编译真撞了）。"""
     state = _State()
 
     async def first():
-        state.kill_event = asyncio.Event()  # 绑在这个 loop 上
+        from core.cancellation import Execution
+        state.execution = Execution()
         return await spawn_and_wait("echo one", state=state, timeout=30, shell=True,
                                     cwd=str(roots["mine"]), writable_roots=[roots["mine"]],
                                     readonly_roots=[roots["worktree"]])
 
     async def second():
+        from core.cancellation import Execution
+        state.execution = Execution()
         return await spawn_and_wait("echo two", state=state, timeout=30, shell=True,
                                     cwd=str(roots["mine"]), writable_roots=[roots["mine"]],
                                     readonly_roots=[roots["worktree"]])

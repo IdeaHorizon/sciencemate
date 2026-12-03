@@ -114,7 +114,7 @@ def test_the_file_shows_up_in_the_file_tree_as_one_row(tmp_path: Path) -> None:
 def test_publishing_carries_the_file_to_a_brand_new_session(tmp_path: Path) -> None:
     """跨会话复用走 publish —— 和其它任何改动同一条路，没有第二套账。"""
     repository = _repository(tmp_path)
-    project = _project(repository)
+    _project(repository)
     repository.ensure_session_workspace(
         project_id="p1", session_id="s1", base_commit=None,
         title="First", created_by="owner",
@@ -124,7 +124,7 @@ def test_publishing_carries_the_file_to_a_brand_new_session(tmp_path: Path) -> N
 
     published = repository.publish_linear(
         project_id="p1", session_id="s1",
-        expected_main_commit=project.head_commit,
+        expected_main_commit=repository.status("p1").head_commit,
         paths=[reference.ref_path, f"{_materials().MATERIALS_RELATIVE}/.gitignore"],
         message="Publish the corpus the user handed over",
         change_set_id="change-1", actor_id="owner",
@@ -150,7 +150,7 @@ def test_publishing_carries_the_file_to_a_brand_new_session(tmp_path: Path) -> N
 def test_one_copy_of_the_bytes_serves_every_session(tmp_path: Path) -> None:
     """一份 800MB 的材料不该在每个会话里各占一份盘。"""
     repository = _repository(tmp_path)
-    project = _project(repository)
+    _project(repository)
     repository.ensure_session_workspace(
         project_id="p1", session_id="s1", base_commit=None,
         title="First", created_by="owner",
@@ -158,7 +158,7 @@ def test_one_copy_of_the_bytes_serves_every_session(tmp_path: Path) -> None:
     reference, _ = _add(repository, "p1", "s1", "shared.bin", b"shared" * 2_000)
     published = repository.publish_linear(
         project_id="p1", session_id="s1",
-        expected_main_commit=project.head_commit,
+        expected_main_commit=repository.status("p1").head_commit,
         paths=[reference.ref_path, f"{_materials().MATERIALS_RELATIVE}/.gitignore"],
         message="Publish", change_set_id="c1", actor_id="owner",
     )

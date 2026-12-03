@@ -140,7 +140,7 @@ def test_incidental_never_satisfies_the_obligation_on_its_own(tmp_path):
 
 def _pending_state_with_run_root(tmp_path: Path) -> tuple[State, Path]:
     state = _operation_state(tmp_path, None)
-    run_root = Path(state.root) / "work" / "CTRL"
+    run_root = safe_bash.experiment_output_dir(state, "receipt-fixture", create=True) / "CTRL"
     run_root.mkdir(parents=True, exist_ok=True)
     state.hook_state["path_roles"] = {
         "experiment_root": str(run_root.parent), "run_root": str(run_root)}

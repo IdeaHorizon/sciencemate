@@ -67,10 +67,15 @@ def test_check_only_task_can_withdraw_an_unrelated_changed_debug_object(tmp_path
                 verification=[{"requirement": task, "checks": first_methods}],
                 deliverables=[{"path": str(debug)}] if mistaken_object_source == "deliverable" else None,
             ))
-            assert first.get("status") == "success_unsupported", first
-            assert any(row.get("gap") == "identity_changed_since_the_action"
-                       for row in first.get("gaps", [])), first
-            assert delivery_transaction.read_manifest(state) is None
+            if mistaken_object_source == 'deliverable':
+                assert first.get("status") == "success_unsupported", first
+                assert any(row.get("gap") == "identity_changed_since_the_action"
+                           for row in first.get("gaps", [])), first
+                assert delivery_transaction.read_manifest(state) is None
+            else:
+                assert first.get('status') == 'success', first
+                clean = json.loads(state.read_artifact(first['artifact_ids']['clean_results'])['content'])
+                assert any(not c['passed'] and not c['required'] for c in clean['evaluation']['checks'])
 
             corrected = runner.run(finish._finish(
                 state, outcome="success", summary="The arithmetic self-test passed; the debug file is not a deliverable.",

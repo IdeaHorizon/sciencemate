@@ -140,3 +140,35 @@ def test_observation_results_is_a_required_permanent_owner_output() -> None:
     harness = load_harness("observation")
     assert "observation_results" in harness.required_output_artifact_types
     assert is_permanent("observation_results")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [
+    "specimen,measurement,unit\ncontrol,-0.02,mV\nexposed,0.13,mV\n",
+    '[{"source":"archive-A","text":"observed","value":null}]',
+])
+async def test_raw_observations_do_not_need_a_visualization_contract(state, content):
+    result = await _save_artifact(state, "observation_results", "raw-records", content=content, metadata={})
+    assert result["status"] == "success"
+    record = state.read_artifact(result["id"])
+    assert record["content"] == content
+    quality = record["metadata"]["quality_observations"]
+    assert quality["workflow_blocking"] is False and quality["source_linkage"] == "unverified"
+
+
+@pytest.mark.asyncio
+async def test_a_display_mismatch_keeps_the_actual_negative_measurement(state):
+    metadata = {"table_kind":"radar_profile", "field_roles":{"axis":"axis","value":"value","group":"group"}}
+    content = "axis,value,group\nvoltage,-0.02,A\n"
+    result = await _save_artifact(state, "observation_results", "negative-observation", content=content, metadata=metadata)
+    assert result["status"] == "success"
+    record = state.read_artifact(result["id"])
+    assert record["content"] == content
+    assert "radar_values" in record["metadata"]["quality_observations"]["failures"]
+
+
+@pytest.mark.asyncio
+async def test_an_unparseable_records_document_is_a_local_input_error(state):
+    result = await _save_artifact(state, "observation_results", "bad-json", content='[{"value":', metadata={})
+    assert result["status"] == "error"
+    assert state.read_artifact("observation_results__bad-json") is None

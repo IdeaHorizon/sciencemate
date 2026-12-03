@@ -97,7 +97,7 @@ def test_prefix_is_byte_identical_across_turns(tmp_path):
     assert _prefix_of(p1) == _prefix_of(p2) == _prefix_of(p3)
 
 
-def test_memory_written_midrun_does_not_move_the_prefix(tmp_path):
+def test_user_laws_written_midrun_refresh_before_next_request(tmp_path):
     """run 中途改 MEMORY.md：本 run 的 prompt 不变（下个 run 才拿到新快照）。
 
     这是拿"本 run 内的新鲜度"换"整段前缀可复用" —— 工具读到的仍是最新值。
@@ -116,8 +116,8 @@ def test_memory_written_midrun_does_not_move_the_prefix(tmp_path):
     M.append_law(st, text="第二版铁律 —— 中途写入", derived_from=["y"])
     p2 = _build_system_prompt(h, st)
 
-    assert "第二版铁律" not in p2          # 本 run 不刷新
-    assert _prefix_of(p1) == _prefix_of(p2)
+    assert "第二版铁律" in p2          # 用户约束的新鲜度优先
+    assert _prefix_of(p1) != _prefix_of(p2)
 
     # 新 run（新 state）拿到新快照
     st2 = _State(tmp_path)

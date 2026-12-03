@@ -145,8 +145,6 @@ async def docked_worker(worker_paths):
         project_id=PROJECT,
         session_id=SESSION,
         owner_user_id="u1",
-        backend_id="backend-1",
-        backend_fingerprint="fp",
         platform_context_hash=None,
         process=proc,
         stderr_task=asyncio.create_task(_drain_stderr(proc.stderr)),
@@ -241,8 +239,7 @@ async def test_detaching_an_old_stdio_worker_does_not_wait_for_it():
         start_new_session=True,
     )
     session = _ProjectHarnessSession(
-        project_id="p", session_id="s", owner_user_id="u", backend_id="b",
-        backend_fingerprint="fp", platform_context_hash=None,
+        project_id="p", session_id="s", owner_user_id="u", platform_context_hash=None,
         process=proc, stderr_task=asyncio.create_task(_drain_stderr(proc.stderr)),
         provider_secrets=(),
     )
@@ -557,11 +554,8 @@ async def test_startup_adopts_a_live_worker_through_the_real_entry(
 
 
 @pytest.mark.asyncio
-async def test_spawning_over_a_live_worker_adopts_it_first(registry, worker_paths, monkeypatch):
-    """上一代后端放走的空闲 worker 还攥着 session 的 flock。下一条消息要 spawn 时，
-    先接回来、体面 terminate（锁释放）、再 spawn —— 而不是让新 worker 撞锁以
-    project_busy 退场（那句"会话被占用"里占用它的正是我们自己放走的进程）。
-    """
+async def test_a_compatible_idle_worker_is_adopted_without_spawning_over_it(registry, worker_paths, monkeypatch):
+    """Adopt a compatible idle worker; selecting models never requires replacing it."""
     from app.models.model_backend import ModelBackendConfig
     from app.models.user import User
     from app.services.model_backends import encrypt_api_key
@@ -593,12 +587,9 @@ async def test_spawning_over_a_live_worker_adopts_it_first(registry, worker_path
             platform_context_snapshot=None,
             on_progress=_noop, on_protocol_event=_noop,
         )
-        assert old_worker_alive_at_spawn == [False], (
-            "spawn 时老 worker 还攥着锁 —— 没先接回来，或者没等它退场"
-        )
-        assert "terminated" in event_types(state_root), (
-            "老 worker 不是体面退场的（该是 op=terminate，不是 SIGKILL）"
-        )
+        assert old_worker_alive_at_spawn == []
+        assert _process_is_a_runtime_worker(proc.pid)
+        assert "terminated" not in event_types(state_root)
     finally:
         kill_if_alive(proc.pid)
 

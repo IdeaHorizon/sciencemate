@@ -1,0 +1,552 @@
+"""Select an existing editable TeX project and record its real build inputs.
+
+The project descriptor selects files; it is not a scientific verification ledger.
+Original imported files remain unchanged. Build manifests describe the inputs of
+one compilation and deliberately exclude unrelated author notes and analysis.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import stat
+import tempfile
+import zipfile
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from core.tool_registry import ToolDefinition, register_tool
+from .w_common import (paper_dir, read_json, worktree_root, write_json,
+                       checked_write_path, ensure_directory)
+
+_DESCRIPTOR = "manuscript_project.json"
+_DEPENDENCIES = "compilation_inputs.json"
+_ENGINES = {"auto", "pdflatex", "xelatex", "lualatex"}
+_GENERATED_SUFFIXES = {".aux", ".bcf", ".blg", ".log", ".out", ".fls", ".fdb_latexmk",
+                       ".toc", ".lof", ".lot", ".xdv", ".dvi", ".synctex.gz", ".run.xml"}
+_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+_MAX_EXPANDED_BYTES = 256 * 1024 * 1024
+_MAX_PROJECT_FILES = 4096
+
+
+def _sha(path: Path) -> str | None:
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def _relative(raw: str, *, tex: bool = False) -> str:
+    if not isinstance(raw, str) or not raw or "\\" in raw or "\0" in raw:
+        raise ValueError("Use a non-empty relative POSIX project path")
+    path = PurePosixPath(raw)
+    if path.is_absolute() or ".." in path.parts or re.match(r"^[A-Za-z]:", raw):
+        raise ValueError("Project paths must stay inside their selected root")
+    if tex and path.suffix.lower() != ".tex":
+        raise ValueError("main_tex must name a .tex file")
+    return path.as_posix()
+
+
+def _boundary(state: Any) -> Path:
+    return (worktree_root(state) or paper_dir(state).parent).resolve()
+
+
+def _display(state: Any, path: Path) -> str:
+    root = _boundary(state)
+    return path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+
+
+def _validate_working_root(state: Any, root: Path) -> None:
+    paper = paper_dir(state).resolve()
+    if not root.is_relative_to(paper):
+        raise ValueError("Configured manuscript project is outside the author's working scope")
+    relative = root.relative_to(paper)
+    if not relative.parts:
+        raise ValueError("The paper root holds framework outputs and cannot be a native manuscript working root. Select an existing specific project subdirectory, or import a source ZIP/directory into a dedicated subdirectory.")
+    if relative.parts[0] in {"latex_build", "review_snapshots", "rendered"}:
+        raise ValueError("Select a manuscript source subdirectory outside the framework's build/review output trees, or import its original sources into a dedicated subdirectory.")
+
+
+def _import_destination(state: Any, raw: str) -> Path:
+    """Accept absolute author paths only at this interface, not inside archives."""
+    from core.secrets import is_sensitive_path
+
+    if not isinstance(raw, str) or not raw or "\\" in raw or "\0" in raw:
+        raise ValueError("Use a non-empty manuscript destination path")
+    paper = paper_dir(state).resolve()
+    supplied = Path(raw)
+    if supplied.is_absolute():
+        # Check the spelling as well as the resolved target: a symlink must not
+        # hide a protected/out-of-scope destination behind an acceptable alias.
+        _validate_working_root(state, supplied)
+        if ".." in supplied.parts:
+            raise ValueError("Destination must not contain parent traversal")
+        local = supplied.relative_to(paper).as_posix()
+    else:
+        local = _relative(raw)
+    spelled = paper / local
+    if is_sensitive_path(spelled):
+        raise ValueError("Select a non-sensitive manuscript destination")
+    target = checked_write_path(state, spelled)
+    _validate_working_root(state, target)
+    if is_sensitive_path(target):
+        raise ValueError("Select a non-sensitive manuscript destination")
+    return target
+
+
+def configured_project(state: Any) -> dict | None:
+    saved = read_json(paper_dir(state) / _DESCRIPTOR)
+    if not saved:
+        return None
+    root = (_boundary(state) / str(saved["working_root"])).resolve()
+    _validate_working_root(state, root)
+    main = _relative(str(saved["main_tex"]), tex=True)
+    if not (root / main).resolve().is_relative_to(root):
+        raise ValueError("Configured manuscript entry escapes its project")
+    engine = saved.get("engine", "auto")
+    if engine not in _ENGINES:
+        raise ValueError("Invalid configured TeX engine")
+    cwd = saved.get("project_cwd", "root")
+    if cwd not in {"main", "root"}:
+        raise ValueError("Invalid configured compilation working directory")
+    return {**saved, "root": str(root), "main_tex": main, "engine": engine, "mode": "native", "project_cwd": cwd}
+
+
+def project_spec(state: Any) -> dict:
+    return configured_project(state) or {
+        "schema_version": 1, "mode": "scaffold", "root": str((paper_dir(state) / "manuscript").resolve()),
+        "working_root": _display(state, (paper_dir(state) / "manuscript").resolve()),
+        "main_tex": "main.tex", "engine": "xelatex", "project_cwd": "main", "imported_from": None,
+    }
+
+
+def manuscript_main(state: Any) -> Path:
+    spec = project_spec(state)
+    return Path(spec["root"]) / spec["main_tex"]
+
+
+def _identity(state: Any) -> dict:
+    spec = project_spec(state)
+    return {"working_root": _display(state, Path(spec["root"])), "main_tex": spec["main_tex"],
+            "engine": spec["engine"], "mode": spec["mode"], "project_cwd": spec["project_cwd"]}
+
+
+def _project_file_exclusions(state: Any) -> dict:
+    spec = project_spec(state)
+    native = spec["mode"] == "native"
+    stored = _stored_dependencies(state)
+    generated_paths = set(stored.get("generated_paths") or []) - set(stored.get("paths") or [])
+    main = Path(spec["main_tex"])
+    output_base = main.with_suffix("") if spec["project_cwd"] == "main" else Path(main.stem)
+    output_names = {str(output_base) + suffix for suffix in _GENERATED_SUFFIXES | {".pdf"}}
+    excluded = {"author_notes.md", "argument.md", "argument.yaml", "argument_map.json", _DESCRIPTOR,
+                _DEPENDENCIES, "render_report.json", "delivery_report.json", "referee_report.json",
+                "figure_staging.json", "pages.txt", "manuscript-source.zip", "bib_check.json", "bibliography_check.json"}
+    return {"exclude_parts": sorted({".git", ".research", ".state", ".ssh", "__pycache__"}
+                                    | (set() if native else {"latex_build", "review_snapshots"})),
+            "exclude_paths": sorted(output_names | generated_paths),
+            "exclude_names": [] if native else sorted(excluded),
+            "exclude_suffixes": [] if native else sorted(_GENERATED_SUFFIXES),
+            "exclude_hidden": not native}
+
+
+def _project_files(state: Any) -> list[Path]:
+    from core.secrets import is_sensitive_path
+    source = Path(project_spec(state)["root"])
+    excluded = _project_file_exclusions(state)
+    paths = []
+    for path in sorted(source.rglob("*")) if source.is_dir() else []:
+        if not path.is_file() or path.is_symlink():
+            continue
+        if is_sensitive_path(path):
+            continue
+        local = path.relative_to(source)
+        if any(part in excluded["exclude_parts"] or (excluded["exclude_hidden"] and part.startswith("."))
+               for part in local.parts):
+            continue
+        if local.as_posix() in excluded["exclude_paths"] or (len(local.parts) == 1 and local.name in excluded["exclude_names"]):
+            continue
+        if any(path.name.endswith(suffix) for suffix in excluded["exclude_suffixes"]):
+            continue
+        paths.append(path)
+    return paths
+
+
+def compile_source_snapshot(state: Any) -> dict[str, str | None]:
+    """Pre-compile race observation. Only actually consumed paths are compared."""
+    root = Path(project_spec(state)["root"])
+    return {path.relative_to(root).as_posix(): _sha(path) for path in _project_files(state)}
+
+
+def review_source_manifest(state: Any) -> dict:
+    """Conservative selected project, independently of a previous TeX recorder."""
+    from core.artifact_delivery import source_manifest_revision
+
+    files = [{"path": _display(state, path), "sha256": _sha(path), "purpose": "manuscript_source"}
+             for path in _project_files(state)]
+    descriptor = paper_dir(state) / _DESCRIPTOR
+    if descriptor.is_file():
+        files.append({"path": _display(state, descriptor), "sha256": _sha(descriptor),
+                      "purpose": "project_descriptor"})
+    payload = {"schema_version": 2, "project": _identity(state), "files": files, "lookup_inventory": []}
+    observation = _stored_dependencies(state).get("dependency_observation_error")
+    return {**payload, "revision": source_manifest_revision(payload),
+            "dependency_mode": "review_source_tree",
+            **({"dependency_observation_error": observation} if observation else {}),
+            "limitations": ["Selected source-tree observation, not compiler consumption or PDF layout."]
+                + (["Old compiler observation unavailable: " + observation] if observation else [])}
+
+
+def review_source_freshness(state: Any, manifest: dict) -> list[str]:
+    """Compare actual reviewed files; recorder availability is not a source edit."""
+    if manifest.get("project") != _identity(state):
+        return ["审读所选原工程或入口已改变"]
+    root = _boundary(state)
+    before = {row["path"]: row.get("sha256") for row in manifest.get("files") or []}
+    errors = []
+    for local, digest in before.items():
+        path = (root / local).resolve()
+        if not path.is_relative_to(root) or _sha(path) != digest:
+            errors.append(f"审读源码已改变或不可读取：{local}")
+    # Include newly added tree files and actual compiler dependencies, without
+    # confusing a different manifest shape with different scientific bytes.
+    current = review_source_manifest(state)
+    consumed = compilation_manifest(state)
+    for row in current["files"] + consumed["files"]:
+        if row["path"] not in before and row.get("sha256"):
+            errors.append(f"审读快照未包含新增工程输入：{row['path']}")
+    return list(dict.fromkeys(errors))
+
+
+def _stored_dependencies(state: Any) -> dict:
+    # This is a derived recorder observation, not the selected project or its
+    # source. Preserve a bad old file and inspect the conservative actual tree.
+    path = paper_dir(state) / _DEPENDENCIES
+    try:
+        stored = read_json(path)
+    except (OSError, ValueError, TypeError) as exc:
+        return {"dependency_observation_error": f"{type(exc).__name__}: {exc}"}
+    if stored is None and not path.is_file():
+        return {}
+    if not isinstance(stored, dict):
+        return {"dependency_observation_error": "Old compiler observation is not an object"}
+    if not stored or stored.get("project") != _identity(state):
+        return {}
+    try:
+        for field in ("paths", "generated_paths", "lookup_basenames"):
+            values = stored.get(field)
+            if values is None:
+                continue
+            if not isinstance(values, list):
+                raise ValueError(f"Old compiler {field} must be a list of relative paths")
+            for value in values:
+                _relative(value)
+    except (ValueError, TypeError) as exc:
+        return {"dependency_observation_error": f"{type(exc).__name__}: {exc}"}
+    return stored
+
+
+def compilation_manifest(state: Any) -> dict:
+    """Current hashes of the last compiler's project inputs, not research notes."""
+    spec = project_spec(state)
+    project_root = Path(spec["root"])
+    stored = _stored_dependencies(state)
+    paths = stored.get("paths")
+    recorded_inputs = stored.get("mode") == "tex_recorder" and isinstance(paths, list) and bool(paths)
+    if not recorded_inputs:
+        # A fallback snapshot is not a discovered dependency graph. Reproject
+        # the live conservative tree so newly added inputs cannot evade currency.
+        paths = [path.relative_to(project_root).as_posix() for path in _project_files(state)]
+    paths = sorted(set(paths) | {spec["main_tex"]})
+    files = []
+    for local in paths:
+        path = (project_root / _relative(local)).resolve()
+        if not path.is_relative_to(project_root):
+            raise ValueError("Recorded compile dependency escapes the manuscript project")
+        files.append({"path": _display(state, path), "sha256": _sha(path), "purpose": "compile_input"})
+    descriptor = paper_dir(state) / _DESCRIPTOR
+    if descriptor.is_file():
+        files.append({"path": _display(state, descriptor.resolve()), "sha256": _sha(descriptor),
+                      "purpose": "project_descriptor"})
+    # New lookup candidates may shadow an earlier system style or a graphic
+    # selected without an extension. Content changes in unrelated notes do not.
+    graphic_types = {".png", ".jpg", ".jpeg", ".pdf", ".eps", ".svg"}
+    lookup_names = set(stored.get("lookup_basenames") or []) | {Path(path).name for path in paths}
+    graphic_stems = {Path(path).stem for path in paths if Path(path).suffix.lower() in graphic_types}
+    watch = {"root": _display(state, project_root), "names": sorted(lookup_names),
+             "stems": sorted(graphic_stems), "suffixes": sorted(graphic_types),
+             "all_files": not recorded_inputs, **_project_file_exclusions(state)}
+    from core.artifact_delivery import project_lookup_inventory
+
+    lookup = project_lookup_inventory(_boundary(state), watch)
+    payload = {"project": _identity(state), "files": files, "lookup_inventory": lookup, "lookup_watch": watch}
+    from core.artifact_delivery import source_manifest_revision
+
+    return {"schema_version": 2, "revision": source_manifest_revision({"schema_version": 2, **payload}),
+        **payload, "dependency_mode": "tex_recorder" if recorded_inputs else "project_fallback",
+        **({"dependency_observation_error": stored["dependency_observation_error"]}
+           if stored.get("dependency_observation_error") else {}),
+        "limitations": stored.get("limitations") or ["No recorder input list yet; conservative project source files"]}
+
+
+def capture_compilation_inputs(state: Any, compile_result: dict, before_snapshot: dict) -> dict:
+    """Store actual compiler dependencies, then compare consumed source bytes.
+
+    New dependencies discovered on a first build are not themselves a race. The
+    shared compiler hashes its copied inputs before TeX starts; these hashes are
+    compared to current editable files after the asynchronous compilation.
+    """
+    source = Path(project_spec(state)["root"])
+    observed = compile_result.get("project_dependencies") or {}
+    entries = observed.get("files") or []
+    if entries:
+        expected = {str(item["path"]): item.get("sha256") for item in entries}
+    else:
+        expected = dict(before_snapshot)
+    expected.setdefault(project_spec(state)["main_tex"], before_snapshot.get(project_spec(state)["main_tex"]))
+    errors = []
+    for relative, expected_sha in expected.items():
+        path = (source / _relative(relative)).resolve()
+        if not path.is_relative_to(source) or _sha(path) != expected_sha:
+            errors.append(f"Compile input changed while compiling: {relative}")
+    stored = {"schema_version": 1, "project": _identity(state), "paths": sorted(expected),
+              "compiled_hashes": expected, "mode": observed.get("mode", "project_fallback"),
+              "lookup_basenames": observed.get("lookup_basenames") or [],
+              "generated_paths": observed.get("generated_paths") or [],
+              "limitations": observed.get("limitations") or ["Compiler recorder unavailable; conservative source-tree observation"]}
+    write_json(state, paper_dir(state) / _DEPENDENCIES, stored)
+    manifest = compilation_manifest(state)
+    return {"source_manifest": manifest, "source_revision": manifest["revision"],
+            "compilation_input_errors": errors, "manuscript_project": project_spec(state)}
+
+
+def project_source_paths(state: Any, render: dict | None = None,
+                         suffixes: set[str] | None = None, *, include_unused: bool = False) -> list[Path]:
+    root = _boundary(state)
+    source = Path(project_spec(state)["root"])
+    if include_unused:
+        return [path for path in _project_files(state) if suffixes is None or path.suffix.lower() in suffixes]
+    manifest = (render or {}).get("source_manifest") or compilation_manifest(state)
+    paths = []
+    for item in manifest.get("files") or []:
+        p = Path(item["path"])
+        p = (root / p).resolve() if not p.is_absolute() else p.resolve()
+        if p.is_relative_to(source) and (suffixes is None or p.suffix.lower() in suffixes) and p.is_file():
+            paths.append(p)
+    return sorted(set(paths))
+
+
+def project_tex_sources(state: Any, render: dict | None = None) -> list[Path]:
+    return project_source_paths(state, render, {".tex"})
+
+
+def project_argument_sources(state: Any, render: dict | None = None) -> list[Path]:
+    """Read authored TeX, retaining the compiler's complete manifest for reproduction."""
+    root = _boundary(state)
+    spec = project_spec(state)
+    source = Path(spec["root"]).resolve()
+    entry = source / spec["main_tex"]
+    generated = {}
+    from core.measurement_records import observed_builds
+    for group, build in observed_builds(state).items():
+        path = source / "measured" / group / "values.tex"
+        if path.is_relative_to(root):
+            generated[path] = build["files"].get(path.relative_to(root).as_posix())
+    paths = [path for path in project_tex_sources(state, render)
+             if not generated.get(path) or _sha(path) != "sha256:" + generated[path]]
+    return sorted(paths, key=lambda path: (path != entry, str(path)))
+
+
+def project_bibliography_sources(state: Any, render: dict | None = None) -> list[Path]:
+    return project_source_paths(state, render, {".bib"})
+
+
+def _main_candidates(root: Path) -> list[str]:
+    candidates = []
+    for path in sorted(root.rglob("*.tex")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")[:131072]
+        if re.search(r"\\documentclass(?:\[[^\]]*\])?\s*\{", re.sub(r"(?<!\\)%[^\n]*", "", text)):
+            candidates.append(path.relative_to(root).as_posix())
+    return candidates
+
+
+def _archive_entries(path: Path) -> tuple[zipfile.ZipFile, list[zipfile.ZipInfo]]:
+    from core.secrets import is_sensitive_path
+    if path.stat().st_size > _MAX_ARCHIVE_BYTES:
+        raise ValueError("Source ZIP exceeds the 64 MiB import limit")
+    archive = zipfile.ZipFile(path)
+    try:
+        entries = archive.infolist()
+        if len(entries) > _MAX_PROJECT_FILES:
+            raise ValueError("Source ZIP has too many members")
+        total = 0
+        names = set()
+        for info in entries:
+            name = _relative(info.filename.rstrip("/"))
+            if name in names:
+                raise ValueError(f"Duplicate source ZIP member: {name}")
+            names.add(name)
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise ValueError(f"Source ZIP contains a symlink: {name}")
+            if info.flag_bits & 1:
+                raise ValueError("Encrypted source ZIPs are not supported")
+            if any(part in {".git", ".research", ".ssh"} for part in PurePosixPath(name).parts):
+                raise ValueError(f"Source ZIP contains a non-manuscript private directory: {name}")
+            if is_sensitive_path(Path(name)):
+                raise ValueError(f"Source ZIP contains a sensitive path: {name}")
+            total += info.file_size
+            if total > _MAX_EXPANDED_BYTES or (info.file_size > 1024 * 1024 and
+                    info.file_size > max(1, info.compress_size) * 250):
+                raise ValueError("Source ZIP expansion exceeds the import limits")
+        return archive, entries
+    except Exception:
+        archive.close()
+        raise
+
+
+def _copy_source_directory(source: Path, destination: Path) -> list[str]:
+    from core.secrets import is_sensitive_path
+    skipped = []
+    files = []
+    size = 0
+    for path in sorted(source.rglob("*")):
+        local = path.relative_to(source)
+        if any(part in {".git", ".research", ".ssh", "__pycache__"} for part in local.parts):
+            continue
+        if path.is_symlink():
+            skipped.append(local.as_posix())
+            continue
+        if not path.is_file():
+            continue
+        if is_sensitive_path(path):
+            raise ValueError(f"Source directory contains a sensitive path: {local}")
+        files.append(path)
+        size += path.stat().st_size
+        if len(files) > _MAX_PROJECT_FILES or size > _MAX_EXPANDED_BYTES:
+            raise ValueError("Source directory exceeds the manuscript import limits")
+    for path in files:
+        target = destination / path.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        # Frozen source directories often have read-only entries. Grant the
+        # owner write access on this newly created working copy only.
+        target.chmod((target.stat().st_mode & 0o777) | stat.S_IWUSR)
+    return skipped
+
+
+def _archive_project_root(staging: Path) -> Path:
+    """Recognize ordinary ZIP wrapper folders without moving any source bytes."""
+    root = staging
+    while True:
+        children = [p for p in root.iterdir() if p.name not in {"__MACOSX", ".DS_Store"}]
+        if len(children) != 1 or not children[0].is_dir():
+            return root
+        root = children[0]
+
+
+async def _configure_manuscript_project(state: Any, source_path: str = "", main_tex: str | None = None,
+                                        engine: str = "auto", destination: str = "native-project",
+                                        source_dir: str = "", project_cwd: str = "root", **_: Any) -> dict:
+    from core.project_workspace import resolve_tool_path
+    from core.secrets import is_sensitive_path
+    if not isinstance(source_path, str) or not isinstance(source_dir, str):
+        return {"status": "error", "error": "source_path and its source_dir alias must be path strings"}
+    source_arg = source_path or source_dir
+    if not source_arg.strip():
+        return {"status": "error", "error": "Provide source_path (directory or ZIP), or its source_dir alias"}
+    if engine not in _ENGINES:
+        return {"status": "error", "error": "engine must be auto/pdflatex/xelatex/lualatex"}
+    if project_cwd not in {"main", "root"}:
+        return {"status": "error", "error": "project_cwd must be root or main"}
+    try:
+        source = resolve_tool_path(state, source_arg).resolve()
+        if source_path and source_dir and resolve_tool_path(state, source_dir).resolve() != source:
+            raise ValueError("source_path and source_dir refer to different inputs; choose one source or use matching aliases")
+        if not source.is_relative_to(_boundary(state)) or is_sensitive_path(source):
+            raise ValueError("Select a non-sensitive source inside the current project")
+        paper = checked_write_path(state, paper_dir(state))
+        # All fixed outputs and the final import target are checked before
+        # allocating staging or touching an existing directory.
+        checked_write_path(state, paper / _DESCRIPTOR)
+        is_archive = source.is_file() and source.suffix.lower() == ".zip"
+        if not is_archive and not source.is_dir():
+            raise ValueError("source_path must be an existing source directory or ZIP")
+        imported = is_archive or not source.is_relative_to(paper)
+        target = _import_destination(state, destination) if imported else source
+        _validate_working_root(state, target)
+        target = checked_write_path(state, target)
+        if imported and source.is_dir() and target.is_relative_to(source):
+            raise ValueError("Import destination must not be inside the source directory")
+        if imported and target.exists() and any(target.iterdir()):
+            raise ValueError("Destination already contains files; existing author edits are preserved. Choose another destination or configure that existing directory.")
+        origin_sha = _sha(source) if is_archive else None
+        skipped_paths = []
+        ensure_directory(state, paper)
+        with tempfile.TemporaryDirectory(prefix="manuscript-import-", dir=paper) as temporary:
+            staging = Path(temporary) / "project"
+            if imported:
+                staging.mkdir()
+                if is_archive:
+                    archive, members = _archive_entries(source)
+                    try:
+                        for info in members:
+                            path = staging / _relative(info.filename.rstrip("/"))
+                            if info.is_dir():
+                                path.mkdir(parents=True, exist_ok=True)
+                            else:
+                                path.parent.mkdir(parents=True, exist_ok=True)
+                                with archive.open(info) as reader, path.open("wb") as writer:
+                                    shutil.copyfileobj(reader, writer, length=1024 * 1024)
+                    finally:
+                        archive.close()
+                else:
+                    skipped_paths = _copy_source_directory(source, staging)
+                working = _archive_project_root(staging) if is_archive else staging
+            else:
+                working = target
+            candidates = _main_candidates(working)
+            if is_archive and main_tex:
+                wrapper = working.relative_to(staging)
+                supplied = Path(_relative(main_tex, tex=True))
+                if wrapper.parts and supplied.is_relative_to(wrapper):
+                    main_tex = supplied.relative_to(wrapper).as_posix()
+            selected = _relative(main_tex, tex=True) if main_tex else (candidates[0] if len(candidates) == 1 else None)
+            if selected is None:
+                return {"status": "needs_selection", "main_candidates": candidates,
+                        "error": "Specify main_tex; no unique document entry was found. Original source and author files remain unchanged."}
+            entry = (working / selected).resolve()
+            if not entry.is_relative_to(working.resolve()) or not entry.is_file():
+                raise ValueError("The selected main_tex is not a file inside the supplied project")
+            if imported:
+                if is_archive and _sha(source) != origin_sha:
+                    raise ValueError("Original source ZIP changed during import; author files remain unchanged")
+                target = checked_write_path(state, target)
+                if target.exists():
+                    target.rmdir()  # only an empty directory is permitted above
+                selected_root = working.relative_to(staging)
+                staging.replace(target)
+                target = target / selected_root
+        config = {"schema_version": 1, "working_root": _display(state, target), "main_tex": selected,
+                  "engine": engine, "project_cwd": project_cwd,
+                  "imported_from": _display(state, source) if imported else None,
+                  "imported_source_sha256": origin_sha, "import_kind": "zip" if is_archive else "directory",
+                  "original_source_preserved": True, "skipped_symlink_paths": skipped_paths}
+        write_json(state, paper / _DESCRIPTOR, config)
+        state.hook_state.pop("writing_generated_main_sha256", None)
+        state.append_transcript("writing_project_selected", **config)
+        return {"status": "success", **config, "source_root": _display(state, source),
+                "working_root": _display(state, target), "copied": imported, "preserved_tree": True,
+                "main_candidates": candidates, "next": "Edit this existing project directly. render_manuscript compiles the selected entry without scaffolding or changing its assets."}
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile, RuntimeError) as exc:
+        return {"status": "error", "error": str(exc), "original_source_preserved": True}
+
+
+register_tool(ToolDefinition(
+    name="configure_manuscript_project",
+    description="Select an existing LaTeX project directory or safely import its original source ZIP. Supply source_path or its source_dir alias; if both are supplied they must identify the same input. Preserve its tree/macros/figures and compile its real main_tex; no migration into sections or template regeneration. Imports preserve the original and never overwrite existing author edits.",
+    parameters_schema={"type": "object", "properties": {
+        "source_path": {"type": "string", "description": "Existing project-relative or absolute directory/ZIP path. Supply this or source_dir."},
+        "source_dir": {"type": "string", "description": "Alias of source_path; valid without source_path, including for a source ZIP."},
+        "main_tex": {"type": "string"}, "engine": {"type": "string", "enum": sorted(_ENGINES)},
+        "destination": {"type": "string", "description": "Import subdirectory relative to paper, or its absolute path strictly inside paper. Existing edits are never overwritten."}, "project_cwd": {"type": "string", "enum": ["root", "main"]}}},
+    allowed_node_types=["writing", "research"], risk_level="low"), _configure_manuscript_project)

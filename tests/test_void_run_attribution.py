@@ -66,12 +66,12 @@ def test_void_after_many_tool_calls_is_blank_stop():
     assert sub == "blank_stop"
 
 
-def test_void_with_outputs_complete_is_not_infra():
-    """产出齐了（只是 QC 挂）→ 不许赖到 provider 头上。"""
+def test_confirmed_void_remains_protocol_failure_even_after_outputs_exist():
+    """Existing output does not erase the runtime-observed exhausted empty response."""
     lr = LoopResult(final_text="", turns=8, tool_calls=_SEARCH_RECORDS,
                     status="void")
     assert _classify_incomplete_failure_detail(
-        lr, missing_required_outputs=[]) == (None, None)
+        lr, missing_required_outputs=[]) == ("provider_tool_call_protocol_error", "blank_stop")
 
 
 def test_normal_finish_with_tool_calls_still_not_infra():

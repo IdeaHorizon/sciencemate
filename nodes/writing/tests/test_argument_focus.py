@@ -371,3 +371,12 @@ def test_existing_brief_and_outline_remain_usable_without_new_fields(writing):
     assert asyncio.run(w_brief._write_outline(state, old))["status"] == "success"
     assert asyncio.run(w_draft._draft_section(state, "results"))["status"] == "success"
     assert calls
+
+
+def test_title_block_identifies_sample_authors_on_the_rendered_byline(writing):
+    from nodes.writing.tools.w_render import hard_lines
+    state = writing[0]
+    for byline, expected in [("Author One and Author Two", True), ("Anonymous Authors", False),
+                             ("Ada Lovelace", False)]:
+        observed = hard_lines(state, [f"Test title\n{byline}\nAbstract\nPeer-review draft."], "")["H1_title_block"]
+        assert bool(observed.get("sample_byline")) == expected

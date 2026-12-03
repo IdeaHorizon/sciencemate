@@ -15,7 +15,7 @@ _ARXIV_RE = re.compile(r"(?:arXiv[:\s]*|arxiv\.org/abs/)(\d{4}\.\d{4,5}(?:v\d+)?
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 _FIG_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _REF_ITEM_RE = re.compile(r"^\s*(?:\[(\d+)\]|(\d+)[\.、\)])\s*(.+)$")
-_TEXT_EXT = {".md", ".tex", ".txt", ".markdown"}
+_TEXT_EXT = {".md", ".tex", ".txt", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml", ".py", ".bib", ".log"}
 _FIG_EXT = {".png", ".jpg", ".jpeg", ".pdf", ".svg"}
 
 
@@ -24,7 +24,7 @@ def _sha(path: Path) -> str:
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()[:12]
+    return h.hexdigest()
 
 
 def _parse_markdown(doc_id: str, text: str, rel: str) -> tuple[dict[str, dict], list[dict]]:
@@ -73,6 +73,13 @@ def _parse_markdown(doc_id: str, text: str, rel: str) -> tuple[dict[str, dict], 
                                "level": level, "heading": title, "path_titles": " > ".join(stack)}
             in_refs = bool(re.search(r"参考文献|references|bibliography|文献", title, re.I))
             continue
+        # Unheaded text (including a Markdown preamble) is still evidence.  Keep
+        # the legacy S1 numbering for documents which begin with a heading.
+        if cur_id is None and line.strip():
+            cur_id = f"{doc_id}.P0"
+            entries[cur_id] = {"id": cur_id, "kind": "section", "doc": doc_id,
+                               "path": rel, "level": 0, "heading": "Document text",
+                               "path_titles": rel}
         if line.strip().startswith("|"):
             table_buf.append(line)
         else:
@@ -116,21 +123,7 @@ def _caption_for(stem: str, caps: dict[str, str]) -> str | None:
 def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
     out_path = paper_dir(state) / "dossier.json"
     root = worktree_root(state)
-    # 缓存失效看盘：sources/notes/figures 下任何文件比缓存新（图表服务刚交了图）就重建
-    if not force:
-        cached = read_json(out_path)
-        if cached:
-            try:
-                newest = 0.0
-                for d in (root / "sources", root / "notes", root / "figures") if root else ():
-                    if d.is_dir():
-                        for q in d.rglob("*"):
-                            if q.is_file():
-                                newest = max(newest, q.stat().st_mtime)
-                if newest <= out_path.stat().st_mtime + 1:
-                    return cached
-            except Exception:  # noqa: BLE001
-                return cached
+    root = root.resolve() if root else None
     docs: list[dict] = []
     entries: dict[str, dict] = {}
     refs: list[dict] = []
@@ -138,7 +131,7 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
     seen_sha: dict[str, str] = {}
     if root is None:
         dossier = {"docs": [], "entries": {}, "refs": [], "figures": [], "note": "no project worktree"}
-        write_json(out_path, dossier)
+        write_json(state, out_path, dossier)
         return dossier
     # 文档 id 按路径持久化：重建（图表服务交图、用户再传文件）不许挪动已发出去的 id ——
     # 提纲里的 evidence id 指着它们。新文档拿下一个空号。
@@ -148,11 +141,42 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
     # IMG 编号同样按路径持久化：图表服务多交几个文件，已写进提纲的 IMG6 不能变成另一张图（iter4 实测张冠李戴）
     figure_ids: dict[str, str] = dict(previous.get("figure_ids") or {})
     used_img = {int(v[3:]) for v in figure_ids.values() if v.startswith("IMG") and v[3:].isdigit()}
-    scan_dirs = [root / "sources", root / "notes", root / "figures"]
+    author_figures = (paper_dir(state) / "manuscript" / "figures").resolve()
+    scan_dirs = [root / "sources", root / "notes", root / "figures", author_figures]
     candidates: list[Path] = []
     for d in scan_dirs:
         if d.is_dir():
-            candidates.extend(p for p in d.rglob("*") if p.is_file() and not p.name.endswith(".ref"))
+            candidates.extend(p for p in d.rglob("*") if p.is_file() and not p.name.endswith(".ref")
+                              and (d != author_figures or p.suffix.lower() in _FIG_EXT))
+    # Index already-opened originals too; an index is not an access boundary.
+    for rel in (getattr(state, "hook_state", {}) or {}).get("writing_evidence_paths", []):
+        p = (root / rel).resolve()
+        if p.is_relative_to(root.resolve()) and p.is_file():
+            candidates.append(p)
+    # Staged copies must not shadow their originals: the renderer refreshes them
+    # from the external source when that source changes. New author plots with
+    # distinct stems remain first-class navigation entries in the paper folder.
+    external_stems = {p.stem for p in candidates if p.suffix.lower() in _FIG_EXT
+                      and not p.resolve().is_relative_to(author_figures)}
+    candidates = [p for p in candidates if not p.resolve().is_relative_to(author_figures)
+                  or p.stem not in external_stems]
+    from core.secrets import is_sensitive_path
+    candidates = sorted({p.resolve() for p in candidates
+                         if p.resolve().is_relative_to(root.resolve()) and not is_sensitive_path(p)})
+    signature = {}
+    for path in candidates:
+        rel = path.relative_to(root).as_posix()
+        size = path.stat().st_size
+        suffix = path.suffix.lower()
+        # Only content that can enter the dossier needs a byte identity.
+        # Large opaque inputs remain available for explicit reading.
+        indexed = suffix in _FIG_EXT or (
+            suffix in _TEXT_EXT and (size < 4_000_000 or rel.startswith("figures/figure__"))
+        )
+        signature[rel] = _sha(path) if indexed else size
+    if not force and previous.get("source_signature") == signature:
+        return previous
+    unreadable: list[dict] = []
     # 图记录完整性（#1200，框架侧代改，owner: qinp）：读图与图题这一步跑一次完整的
     # validate_figure_record —— 伪造的记录、指纹对不上、铸完又被换过的图文件不当真图用：
     # 图题不收、文件不进清单，原因（哪张、哪道检查、怎么修）进 withheld_figures 摆给模型。
@@ -183,8 +207,10 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
         # figures/ 下的 .md 是图表服务的记录与说明，不是证据文档
         if rel in refused or (rel.startswith("figures/") and p.suffix.lower() in _TEXT_EXT):
             continue
-        if p.suffix.lower() in _TEXT_EXT and p.stat().st_size < 4_000_000:
-            sha = _sha(p)
+        figure_location = rel.startswith("figures/") or p.is_relative_to(author_figures)
+        is_document = p.suffix.lower() in _TEXT_EXT or (p.suffix.lower() == ".pdf" and not figure_location)
+        if is_document and p.stat().st_size < 4_000_000:
+            sha = signature[rel][:12]
             if sha in seen_sha:
                 docs.append({"doc_id": None, "path": rel, "duplicate_of": seen_sha[sha]})
                 continue
@@ -197,11 +223,19 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
                 doc_id = f"D{n}"
                 doc_ids[rel] = doc_id
             seen_sha[sha] = doc_id
-            text = p.read_text(encoding="utf-8", errors="replace")
+            try:
+                from .w_author import source_text
+                text, extraction = source_text(p)
+            except Exception as exc:
+                unreadable.append({"path": rel, "reason": f"{type(exc).__name__}: {exc}"})
+                continue
+            if not text.strip():
+                unreadable.append({"path": rel, "reason": "No extractable text; use a native reader or OCR"})
+                continue
             ents, rs = _parse_markdown(doc_id, text, rel)
             entries.update(ents)
             refs.extend(rs)
-            docs.append({"doc_id": doc_id, "path": rel, "chars": len(text), "sha": sha,
+            docs.append({"doc_id": doc_id, "path": rel, "chars": len(text), "sha": sha, "extraction": extraction,
                          "sections": sum(1 for e in ents.values() if e["kind"] == "section"),
                          "tables": sum(1 for e in ents.values() if e["kind"] == "table"),
                          "refs": len(rs)})
@@ -217,10 +251,15 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
                 figure_ids[rel] = img_id
             figures.append({"id": img_id, "path": rel, "name": p.name,
                             "format": p.suffix.lower().lstrip("."), "bytes": p.stat().st_size,
+                            "inventory_only": True,
                             "caption": _caption_for(p.stem, figure_captions)})
+        else:
+            unreadable.append({"path": rel, "reason": "Too large for automatic indexing" if is_document else "Not automatically indexed; inspect with its native reader"})
     dossier = {"docs": docs, "doc_ids": doc_ids, "figure_ids": figure_ids, "entries": entries, "refs": refs, "figures": figures,
-               "withheld_figures": withheld}
-    write_json(out_path, dossier)
+               "withheld_figures": withheld, "unindexed": unreadable,
+               "index_version": 2, "source_signature": signature,
+               "scope": "Navigation over sources/notes/figures and explicitly opened sources; not a complete project inventory or verification."}
+    write_json(state, out_path, dossier)
     return dossier
 
 
@@ -243,17 +282,33 @@ def _index_text(dossier: dict, max_chars: int) -> str:
     lines.append(f"## 图文件：{len(dossier.get('figures', []))} 个（用 part='figures' 取清单）")
     if dossier.get("withheld_figures"):
         lines.append(f"## 不能当真图用的图：{len(dossier['withheld_figures'])} 个（part='figures' 末尾有原因与修法）")
+    lines.append("\n## 未自动索引（原件仍可直接读取）")
+    lines.extend(f"- {d['path']}: {d['reason']}" for d in dossier.get("unindexed", []))
+    lines.append("索引不证明主张成立，也不限制项目访问；用 read_writing_source / read_file / execute_python 核查原件。")
     return clip("\n".join(lines), max_chars)
 
 
-async def _read_dossier(state: Any, part: str = "index", ids: list[str] | None = None,
+async def _dossier_payload(state: Any, part: str = "index", ids: list[str] | None = None,
                         query: str = "", max_chars: int = 24000, rebuild: bool = False,
                         **_: Any) -> dict:
     dossier = build_dossier(state, force=bool(rebuild))
+    def register_sources(selected: list[dict]) -> None:
+        root = worktree_root(state)
+        if not root:
+            return
+        docs = {d.get("doc_id"): d.get("path") for d in dossier.get("docs", [])}
+        paths = state.hook_state.setdefault("writing_evidence_paths", [])
+        for entry in selected:
+            path = entry.get("path") or docs.get(entry.get("doc"))
+            if path:
+                state.files_read.add(str((root / path).resolve()))
+                if path not in paths:
+                    paths.append(path)
     max_chars = max(2000, min(int(max_chars or 24000), 60000))
     if part == "index":
         return {"status": "success", "index": _index_text(dossier, max_chars)}
     if part == "refs":
+        register_sources(dossier.get("refs", []))
         text = "\n".join(
             f"- {r['id']} [{r['num']}] {r['text']}" + (f"  (doi:{r['doi']})" if r.get("doi") else "")
             + (f"  (arXiv:{r['arxiv']})" if r.get("arxiv") else "")
@@ -276,6 +331,7 @@ async def _read_dossier(state: Any, part: str = "index", ids: list[str] | None =
             t = e.get("text") or ""
             i = t.find(q)
             if i >= 0:
+                register_sources([e])
                 hits.append(f"- {e['id']}（{e.get('heading') or e['kind']}）…{t[max(0, i-120):i+200].replace(chr(10), ' ')}…")
         return {"status": "success", "hits": clip("\n".join(hits) or "（无命中）", max_chars), "n": len(hits)}
     if part == "entries":
@@ -288,12 +344,18 @@ async def _read_dossier(state: Any, part: str = "index", ids: list[str] | None =
             if not e:
                 missing.append(i)
                 continue
+            register_sources([e])
             head = f"### {i} · {e.get('path_titles') or e.get('heading') or e['kind']}"
             chunks.append(head + "\n" + (e.get("text") or ""))
         text = "\n\n".join(chunks)
         return {"status": "success", "entries": clip(text, max_chars), "missing": missing,
                 "total_chars": len(text)}
     return {"status": "error", "error": "part 只能是 index / entries / search / refs / figures"}
+
+
+async def _read_dossier(state: Any, **kwargs: Any) -> dict:
+    from shared.lib.external_content import frame_payload
+    return frame_payload(await _dossier_payload(state, **kwargs), via="resources", source="project writing dossier")
 
 
 register_tool(
@@ -303,7 +365,7 @@ register_tool(
             "读证据卷宗。卷宗由框架从用户材料（sources/）与外来件（notes/）机械拆出：节、表、"
             "图引用、参考文献、图文件，每条有 id。先 part='index' 看目录，再 part='entries' 按 id 取正文，"
             "part='refs' 取参考文献，part='figures' 取图文件清单，part='search' 按关键词找。"
-            "提纲里的每条主张都要指向这里的 id；正文里的数字只能来自这里。"
+            "这是导航，不是验证结论；也可直接读项目原件。提纲 evidence 可用条目 id 或现存项目路径#定位。"
         ),
         parameters_schema={
             "type": "object",
@@ -316,7 +378,7 @@ register_tool(
             },
             "required": ["part"],
         },
-        allowed_node_types=["writing"],
+        allowed_node_types=["writing", "research"],
         replayable_read=True,
     ),
     _read_dossier,

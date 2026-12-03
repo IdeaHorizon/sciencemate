@@ -252,28 +252,44 @@ async def test_a_blank_text_is_refused_at_the_door(paused_client, tmp_path) -> N
 
 
 @pytest.mark.asyncio
-async def test_an_upgrade_never_converts_an_old_click_into_new_text_authorization(
-    paused_client, tmp_path, monkeypatch,
+@pytest.mark.parametrize("matching_offer", [True, False])
+async def test_an_adopted_pause_keeps_its_original_choice_identity(
+    paused_client, tmp_path, monkeypatch, matching_offer,
 ):
+    from types import SimpleNamespace
+
     client, db = paused_client
     user, project = await _seed_waiting_session(db, tmp_path)
     from app.services import harness_sessions, local_execution
     manager = harness_sessions.harness_session_manager
-    monkeypatch.setattr(manager, "paused_worker_is_stale", lambda *_: True)
-    retired = []
+    adopted = SimpleNamespace(alive=True, paused=True,
+        binding=_fake_binding(), offer_id=OFFER_ID)
+    monkeypatch.setitem(manager._sessions, manager._key(str(project.id), "s-waiting"), adopted)
 
-    async def retire(*args):
-        retired.append(args)
-        return _fake_binding()
+    async def available(*args, **kwargs):
+        return None
 
-    async def forbidden(*args, **kwargs):
-        pytest.fail("A retired card must not become a model turn")
+    executed = []
+    async def execute(_db, **kwargs):
+        executed.append(kwargs)
+        return {"reply": "", "run_id": "run_waiting", "status": "completed"}
 
-    monkeypatch.setattr(manager, "retire_paused_worker", retire)
-    monkeypatch.setattr(local_execution, "execute_local_turn", forbidden)
+    monkeypatch.setattr(harness_sessions, "assert_conversation_runtime_available", available)
+    monkeypatch.setattr(local_execution, "execute_local_turn", execute)
+    monkeypatch.setattr(local_execution, "retain_detached_execution", lambda task, **_: None)
+    monkeypatch.setattr("app.api.v1.chat.LOCAL_SSE_KEEPALIVE_SECONDS", 0.01)
+    supplied = OFFER_ID if matching_offer else "superseded-original-offer"
     response = await client.post(f"/api/v1/chat/projects/{project.id}/stream", json={
         "conversation_id": "s-waiting",
-        "answer": {"kind": "choice", "offer_id": OFFER_ID, "choice_id": "approve", "note": ""},
+        "answer": {"kind": "choice", "offer_id": supplied, "choice_id": "approve", "note": ""},
     }, headers=await _headers(client, user.email))
-    assert response.status_code == 409 and retired
-    assert response.json()["detail"]["code"] == "offer_superseded"
+    assert manager._sessions[manager._key(str(project.id), "s-waiting")] is adopted
+    if matching_offer:
+        assert response.status_code == 200, response.text[:500]
+        assert len(executed) == 1
+        assert executed[0]["choice"] == {"offer_id": OFFER_ID, "choice_id": "approve"}
+        assert executed[0]["message"] == "", "A choice must never become model text authorization"
+    else:
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "offer_superseded"
+        assert executed == []

@@ -54,13 +54,10 @@ def test_missing_declaration_is_rejected():
     assert declaration == {}
 
 
-def test_error_lists_both_legal_answers():
-    """报错必须给出正确答案——否则只能靠猜，而这一步不可逆。"""
-    violations, _ = _run_role_declaration_violations(_prereg(), None)
-    text = "\n".join(violations)
-    assert 'run_role="primary"' in text and 'run_role="secondary"' in text
-    # 后果要写清楚：不可逆 + 此后实验都不算正式证据
-    assert "不可逆" in text and "inconclusive" in text
+def test_missing_role_is_reported_without_assigning_a_verdict():
+    warnings, role = _run_role_declaration_violations(_prereg(), None)
+    assert "run_role" in warnings[0] and not role
+    assert "inconclusive" not in warnings[0]
 
 
 def test_the_error_does_not_ask_for_a_field_nobody_reads():
@@ -143,9 +140,9 @@ class _FakeState:
     def read_artifact(self, artifact_id):
         return self.store.record(artifact_id)
 
-    def mark_frozen(self, artifact_id, metadata_patch=None):
+    def mark_frozen(self, artifact_id, metadata_patch=None, **selection):
         return self.store.freeze(artifact_id, metadata_patch=dict(metadata_patch or {}),
-                                 by_node=self.node_type, by_run=self.run_id)
+                                 by_node=self.node_type, by_run=self.run_id, **selection)
 
 
 def _write(state, artifact_id, record, *, directory=None):
@@ -242,13 +239,10 @@ def test_primary_without_expected_params_is_rejected():
     assert "expected_params" in violations[0]
 
 
-def test_primary_error_explains_it_blocks_execution_not_just_records():
-    """报错要说清后果是"不让跑"，不是"记一笔"——否则没人会认真填。"""
-    violations, _ = _run_role_declaration_violations(_prereg(), "primary")
-    text = violations[0]
-    assert "拒绝执行" in text or "不让跑" in text
-    assert "不可逆" in text
-    assert "secondary" in text          # 给出合法的退出口
+def test_a_missing_parameter_map_does_not_erase_a_declared_primary_role():
+    warnings, declaration = _run_role_declaration_violations(_prereg(), "primary")
+    assert "expected_params" in warnings[0]
+    assert declaration == {"run_role": "primary"}
 
 
 def test_primary_with_expected_params_passes_and_records_them():
@@ -398,8 +392,8 @@ async def test_another_node_cannot_freeze_your_commitment(tmp_path) -> None:
 
     assert result["status"] == "error"
     assert result.get("owner_node") == "analysis"
-    # 报错必须指名下一步，否则调用方只能重试
-    assert "run_node" in result["error"]
+    # Report the actual owner so an outstanding author action can return to it.
+    assert "原 analysis 任务" in result["error"]
     assert "analysis" in result["error"]
     # 而且**没有动过**那份产物 —— 不是写了再回滚：账本上没有 freeze 行，文件原样
     assert state.store.head("pre_registration__P").frozen is False
@@ -424,3 +418,16 @@ async def test_the_owner_can_still_freeze_its_own(tmp_path) -> None:
     assert _meta(state, "pre_registration__P").get("frozen") is True
     # 冻结不碰文件
     assert target.read_text(encoding="utf-8") == _STUB_CONTENT
+
+
+
+@pytest.mark.asyncio
+async def test_repeated_freeze_returns_the_same_complete_identity(tmp_path):
+    state = _FakeState(tmp_path)
+    _write(state, "pre_registration__again", _prereg())
+    first = await _freeze_artifact(state, artifact_id="pre_registration__again", run_role="primary")
+    repeated = await _freeze_artifact(state, artifact_id="pre_registration__again")
+    assert first["run_role_undeclared"] is False
+    assert _meta(state, "pre_registration__again")["run_role"] == "primary"
+    assert repeated["already_frozen"] is True
+    assert first["content_hash"] and all(first[k] == repeated[k] for k in ("artifact_id", "version", "content_hash"))

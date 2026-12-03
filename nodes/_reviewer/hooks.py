@@ -1,41 +1,13 @@
-"""reviewer 的收尾不能靠"记得" —— 轮次耗尽也必须留下已经做出的判断。
+"""Persist a reviewer's actual draft at loop end, without a finish veto.
 
-## 现场
-
-_reviewer 打满 max_turns、一个 `review_critique` 都没产出，被独立报过三次：
-#194（nidy 2026-07-28）、#301（nidy 2026-08-05）、#395-Issue6（jicq 2026-08-11）。
-原话："reviewer 做了思考但没保存 review_critique，orchestrator 决策逻辑就看不见"、
-"重复 reviewer 尝试会浪费轮次"。一轮约一小时，三轮零进展。
-
-## 为什么光有收尾闸不够
-
-v2.1 的收尾闸 `on_before_finish` 只守"模型主动收手"这一条路 —— 它整个在
-`agent_loop` 的 `if not response.tool_calls:` 里面。**耗尽轮数是它的绕过路径，
-而且不吭声**。这条教训 hypothesis 的 hooks 里已经写下来了（E2E v16：烧满 40 轮，
-`on_before_finish` 0 次拦截记录）。`on_end` 在 for 循环之外，两条出口都会跑。
-
-## 三层，全部机械，不需要 LLM
-
-  1. `on_turn_end`       —— 还剩几轮时就把"现在就 finalize"摆到面前。
-                            拦在**还来得及做**的时候，这是唯一真能省下重跑的一层。
-  2. `on_before_finish`  —— 主动收手却没 finalize：否决一次，指名那一步。
-  3. `on_end`            —— 兜底。攒了东西却没落盘 → 框架替它落。
-
-## 第 3 层的红线：落证据，不落判决
-
-绝不替模型编 verdict。模型自己 `set_verdict` 过就用它 —— 那是它真做出的判断，
-只是没走完 finalize，属于**恢复已完成的工作**。没有 verdict 就写 `verdict: null`
-＋ `review_incomplete` 块，由 `decision_package` 接到既有的"review 不可用"状态
-（`retry_reviewer` 打头、动作集**不含 PROCEED**）。
-
-一份被截断的审查冒充一次通过的审查，比白跑一轮贵得多 —— 那正是"连实验都不做
-也能 approve"那一类事故。所以本 hook 的产物**永远不会**让下游拿到 PROCEED。
+A partial review retains the reviewer's own verdict, if any, and explicitly
+records missing work. The framework never invents an approval or a finding.
 """
 from __future__ import annotations
 
 import json
 
-from core.llm import LLMMessage
+from core.llm import LLMMessage, framework_notice
 from core.loop_hooks import LoopHook, register_loop_hook
 
 from .tools.critique_builder import _DRAFT_KEY, _summarize
@@ -60,6 +32,7 @@ def _draft_has_material(d: dict) -> bool:
         or (d.get("concerns") or [])
         or (d.get("strengths") or [])
         or (d.get("question_findings") or [])
+        or d.get("final_claim_checks") or d.get("revision_assessments")
         or (d.get("recommended_action") or {}).get("action")
         or d.get("per_dimension_scores")
     )
@@ -75,12 +48,84 @@ def _critique_landed(state) -> bool:
 
 
 def _finalize_call_hint(d: dict) -> str:
-    missing = _summarize(d)["missing_before_finalize"]
-    if not missing:
-        return ("现在就调 `compose_review_critique(action='finalize', name=..., "
-                "artifact_under_review=..., source_node_type=...)` 落盘。")
-    return ("先补齐 " + "、".join(missing)
-            + "，再调 `compose_review_critique(action='finalize', name=...)` 落盘。")
+    return ("可用一次submit_scientific_review(review={summary: 已形成的科学意见, ...})保存已有观察。"
+            "实际concerns、核查、旧异议重审和未核查范围可一并提交；不需要逐字段登记或补评分。"
+            "兼容草稿由原生结束钩子保存，不为落盘捏造判断或重新派发整份审读。")
+
+
+def _complete_actual_opinion(ctx):
+    """Return a durably saved one-call opinion, not another natural-stop turn."""
+    from core import cancellation
+    from core.conversation_store import unresolved_tool_calls, tool_result_is_unconfirmed
+    if ctx.state.node_type != "_reviewer" or unresolved_tool_calls(ctx.messages):
+        return None
+    if any(tool_result_is_unconfirmed(row.get("result")) or (row.get("result") or {}).get("status") in {"pause", "cancelled"}
+           for row in ctx.tool_call_records if isinstance(row.get("result"), dict)):
+        return None
+    for row in ctx.tool_call_records:
+        result = row.get("result") or {}
+        if row.get("name") != "submit_scientific_review" or result.get("status") != "success":
+            continue
+        identifier = result.get("artifact_id") or (result.get("artifact") or {}).get("id")
+        record = ctx.state.read_artifact(identifier) if identifier else None
+        from core.artifact_provenance import true_producer
+        if not record or true_producer(record) != (ctx.state.node_type, ctx.state.run_id):
+            continue
+        cancellation.check("reviewer.saved_opinion")
+        ctx.state.hook_state["_loop_terminal"] = {"status": "completed", "requested_by": "reviewer_critique_lands",
+            "reason": "The actual one-call opinion and its provider result are saved; optional fields require no repair loop.",
+            "final_text": f"Independent review saved as {identifier}. Its actual findings and unchecked scope remain in that opinion; this is not scientific approval."}
+        return None
+    return _finalize_budget_nudge(ctx)
+
+
+def _observe_unsaved_opinion_response(ctx, response):
+    state = ctx.state
+    if (state.hook_state.get("node_inputs") or {}).get("source_node_type") != "writing":
+        return
+    if (state.hook_state.get("_finish_gate_used") and response.finish_reason == "stop"
+            and response.reasoning_content and not response.tool_calls and not (response.content or "").strip()):
+        state.hook_state["review_missing_submission_response"] = True
+    else:
+        state.hook_state.pop("review_missing_submission_response", None)
+
+
+def _recover_unsaved_opinion(ctx):
+    if not ctx.state.hook_state.get("review_missing_submission_response") or _critique_landed(ctx.state):
+        return None
+    return [framework_notice(
+        "The previous response contained no public opinion or tool call. Only the actual submitted text "
+        "reaches the author. Use a small submit_scientific_review call now: in summary give the main "
+        "finding, its source location, and the consequence. When research judgment is needed, include "
+        "the concrete disputed claim in concerns. Other annotations can be omitted; preserve unchecked scope.")]
+
+
+def _missing_actual_opinion(ctx):
+    state = ctx.state
+    if state.node_type != "_reviewer":
+        return None
+    inputs = state.hook_state.get("node_inputs") or {}
+    if inputs.get("source_node_type") == "writing":
+        from .tools.submit_review import _subject_id
+        if _submitted_for_manuscript(state, _subject_id(state)):
+            return None
+    elif _critique_landed(state) or _draft_has_material(_draft(state)):
+        return None
+    ctx.state.append_transcript("review_opinion_not_saved", turn=ctx.turn)
+    return [framework_notice("This review task has no saved opinion. A promise such as 'submitting the review' is not its output. Save your actual reasoning and findings now with submit_scientific_review(review={summary: ...}); disclose what was not checked. Do not restart reading or invent findings, verdicts or optional fields to fill a form.")]
+
+
+def _submitted_for_manuscript(state, subject_id: str | None) -> bool:
+    from core.review_revision import native_critique
+
+    for row in state.list_artifacts("review_critique", own_only=True):
+        try:
+            _, opinion = native_critique(state, row["id"])
+        except ValueError:
+            continue  # An unfinished draft can still supply observations to the author.
+        if not subject_id or opinion["review_subject"]["artifact_id"] == subject_id:
+            return True
+    return False
 
 
 # ── 第 1 层：还来得及的时候就说 ────────────────────────────────────────────
@@ -114,36 +159,11 @@ def _finalize_budget_nudge(ctx) -> list | None:
         f"⏳ **本轮只剩约 {remaining} 轮**，而 `review_critique` 还没落盘。\n\n"
         "审查做到什么程度就落什么程度 —— 一份说明"
         "「审到哪、还缺什么」的 critique，远好过打满轮次一个产物都没有"
-        "（那样 orchestrator 看不到任何独立审查信号，只能把 reviewer 整个重派，"
-        "一轮约一小时）。\n\n"
+        "。未完成范围如实保留，不因此要求重新派发整份审读。\n\n"
         + _finalize_call_hint(d)
-        + "\n\n落盘之后若还有余轮，可以继续 `add_concern` 再 finalize 一次。"
+        + "\n\n落盘后若仍有实质新发现，可提交修订意见；不要为填可选字段反复续写。"
     )
     return [LLMMessage(role="user", content=body)]
-
-
-# ── 第 2 层：主动收手但没落盘 ──────────────────────────────────────────────
-def _critique_before_finish(ctx) -> list | None:
-    """模型准备结束却没产 critique —— 否决一次，指名那一步。
-
-    只在草稿里确实有东西时否决：什么都没做就结束是另一个问题（该由决策层
-    看 stop_reason 判），在这儿拦只会平白烧一轮。
-    """
-    state = ctx.state
-    if _critique_landed(state):
-        return None
-    d = _draft(state)
-    if not _draft_has_material(d):
-        return None
-    state.append_transcript("review_critique_finish_gate", turn=ctx.turn)
-    return [LLMMessage(
-        role="user",
-        content=(
-            "⛔ 还不能结束：你已经攒了审查内容，但 `review_critique` **没有落盘** "
-            "—— 就这样结束等于这一轮全部白做，orchestrator 拿不到任何独立审查信号。\n\n"
-            + _finalize_call_hint(d)
-        ),
-    )]
 
 
 # ── 第 3 层：两条出口都会跑的兜底 ──────────────────────────────────────────
@@ -154,17 +174,21 @@ def _land_partial_critique(ctx, _result) -> None:
     """
     state = ctx.state
     d = _draft(state)
-    if _critique_landed(state) and not d.get("question_findings"):
-        return
-    if not _draft_has_material(d):
+    working_notes = (getattr(state, "scratchpad", "") or "").strip()
+    if not _draft_has_material(d) and not working_notes:
         return          # 真的什么都没做，没有可抢救的东西 —— 不造产物
+    manuscript = (state.hook_state.get("node_inputs") or {}).get("source_node_type") == "writing"
+    if _critique_landed(state) and not d.get("question_findings"):
+        from .tools.submit_review import _subject_id
+        if not manuscript or _submitted_for_manuscript(state, _subject_id(state)):
+            return
 
     verdict = d.get("verdict")           # 有就是模型自己下的，没有就是 None
     rec = d.get("recommended_action") or {}
-    missing = _summarize(d)["missing_before_finalize"]
+    missing = _summarize(d)["unrecorded_optional_fields"]
     incomplete = {
         "reason": "reviewer run 结束时 critique 未 finalize（轮次耗尽或提前收手）",
-        "missing_before_finalize": missing,
+        "unrecorded_optional_fields": missing,
         "turns_used": ctx.turn,
         "landed_by": "framework",
         "verdict_is_reviewer_own": bool(verdict),
@@ -180,7 +204,15 @@ def _land_partial_critique(ctx, _result) -> None:
         "review_incomplete": incomplete,
         "_composed_by": "reviewer_critique_lands_hook",
     }
-    subject_id = state.hook_state.get("_question_review_subject_id")
+    if working_notes:
+        content_obj["working_notes"] = working_notes
+        content_obj["working_notes_status"] = (
+            "Verbatim unfinished reviewer work. May include plans, quotations and unverified "
+            "hypotheses. Not a finalized opinion or a complete subject-bound review credential.")
+    for key in ("final_claim_checks", "revision_assessments"):
+        if d.get(key):
+            content_obj[key] = d[key]
+    subject_id = d.get("_revision_subject_id") or state.hook_state.get("_question_review_subject_id")
     if subject_id:
         subject = state.read_artifact(subject_id) or {}
         content_obj["review_subject"] = {
@@ -189,6 +221,16 @@ def _land_partial_critique(ctx, _result) -> None:
         }
     if d.get("per_dimension_scores"):
         content_obj["per_dimension_scores"] = d["per_dimension_scores"]
+    if manuscript:
+        for row in state.list_artifacts("review_critique", own_only=True):
+            if row.get("name") == f"partial_critique_{state.run_id}":
+                try:
+                    prior = json.loads((state.read_artifact(row["id"]) or {}).get("content") or "")
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(prior, dict) and all(prior.get(k) == content_obj.get(k)
+                       for k in prior.keys() | content_obj.keys() if k != "review_incomplete"):
+                    return
 
     concerns = content_obj["concerns"]
     metadata = {
@@ -229,19 +271,40 @@ def _land_partial_critique(ctx, _result) -> None:
     )
 
 
+def _finish_review(ctx, result):
+    _land_partial_critique(ctx, result)
+    inputs = ctx.state.hook_state.get("node_inputs") or {}
+    if getattr(result, "status", None) != "completed" or inputs.get("source_node_type") != "writing":
+        return
+    from core.task_outcome import record_task_outcome, task_outcome
+    from .tools.submit_review import _subject_id
+
+    previous = task_outcome(ctx.state) or {}
+    owner = "reviewer_critique_lands"
+    if previous.get("outcome") in {"failed", "blocked", "cancelled"}:
+        return
+    if _submitted_for_manuscript(ctx.state, _subject_id(ctx.state)):
+        if previous.get("outcome") == "partial" and previous.get("reported_by") == owner:
+            record_task_outcome(ctx.state, "success", detail="The assigned opinion was submitted on resume.", reported_by=owner)
+    elif previous.get("outcome") != "partial":
+        record_task_outcome(ctx.state, "partial", detail="The reviewer ended without submitting an opinion on this manuscript. Any saved observations remain available.", reported_by=owner)
+
+
 register_loop_hook(
     LoopHook(
         name="reviewer_critique_lands",
         description=(
-            "reviewer 的审查结论必须留下来：轮次将尽时催 finalize、主动收手时"
-            "否决一次、loop 结束仍未落盘则由框架把草稿落成证据（绝不代填 verdict）。"
+            "reviewer 的审查结论必须留下来：轮次将尽时催 finalize、"
+            "loop 结束仍未落盘则由框架把草稿落成证据（绝不代填 verdict）。"
         ),
-        on_turn_end=_finalize_budget_nudge,
-        on_before_finish=_critique_before_finish,
-        on_end=_land_partial_critique,
+        on_turn_start=_recover_unsaved_opinion,
+        on_llm_response=_observe_unsaved_opinion_response,
+        context_slot="review_unsaved_opinion",
+        on_turn_end=_complete_actual_opinion,
+        on_before_finish=_missing_actual_opinion,
+        on_end=_finish_review,
         emits=(
             "review_critique_budget_nudge",
-            "review_critique_finish_gate",
             "review_critique_landed_partial",
         ),
     )

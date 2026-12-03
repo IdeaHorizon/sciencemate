@@ -1,21 +1,16 @@
-"""交付链自动 publish 的机械判据。
+"""Local file delivery uses canonical records, not a scientific approval license.
 
-命门语义：referee approve 即自动 publish，但**证据不足绝不伪造 approval**。
-锚在效果上（哪些 deliverable 会/不会被交付、缺什么证据、cleanliness 放不放行），
-变异 `plan_receipts`/`find_writing_approval`/`read_frozen_deliverables`/cleanliness
-任一处都应转红。
-
-夹具写的是**真记录**（RFC 2026-09-12 §6）：正文落节点目录的原生文件
-（`paper/writing_validation_report__v.json`、`reviews/review_critique__c.json`），
-事实进 `.research/ledger/records.jsonl`。写法走 `core.ledger.write_record`，
-经 `harness_contract.ledger_module` 加载 —— 后端读记录走的就是这条桥。
+Real source/version errors remain observable; a frozen record or an unrelated
+review must never mint a validation or approval. Existing checkpointed files
+are not re-staged into a second ArtifactVersion identity.
 """
 import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from app.services.deliverable_publishing import (
-    find_writing_approval,
     plan_receipts,
     read_frozen_deliverables,
 )
@@ -72,48 +67,57 @@ def test_read_frozen_deliverables_reads_frozen_permanent_records(tmp_path):
     assert manuscript["version"] == 1
 
 
-def test_manuscript_without_approval_is_not_delivered(tmp_path):
-    """铁律：没有 approve critique → review_approval 进 missing → 不该交付。"""
+@pytest.mark.parametrize("verdict", [None, "reject", "approve"])
+def test_existing_manuscript_bytes_do_not_need_a_review_license(tmp_path, verdict):
     wt = tmp_path / "wt"
-    _record(wt, "writing_validation_report", "v", directory="paper",
+    manuscript = _record(wt, "manuscript", "m", "Actual draft", directory="paper",
+                         produced_by="writing", frozen=True)
+    _record(wt, "writing_validation_report", "v", '{"passed":false}', directory="paper",
             produced_by="writing", frozen=True)
-    _critique(wt, "writing", "reject")
-
-    deliverable = {"type": "manuscript", "name": "m", "content": "x"}
-    receipts, missing = plan_receipts(deliverable, wt)
-    assert any("review_approval" in m for m in missing), missing
-    assert not any(r[0] == "review_approval" for r in receipts), receipts
-
-
-def test_manuscript_with_approval_and_validation_gets_both_receipts(tmp_path):
-    wt = tmp_path / "wt"
-    _record(wt, "writing_validation_report", "v", directory="paper",
-            produced_by="writing", frozen=True)
-    _critique(wt, "writing", "approve")
-
-    deliverable = {"type": "manuscript", "name": "m", "content": "x"}
-    receipts, missing = plan_receipts(deliverable, wt)
-    assert missing == [], missing
-    assert {r[0] for r in receipts} == {"writing_validation", "review_approval"}
-    ra = next(p for k, p in receipts if k == "review_approval")
-    assert ra["decision"] == "approve"
-
-
-def test_non_manuscript_gets_producer_validation(tmp_path):
-    receipts, missing = plan_receipts(
-        {"type": "clean_results", "name": "r", "content": "x"}, tmp_path / "wt"
-    )
+    if verdict is not None:
+        _critique(wt, "writing", verdict)
+    item = next(item for item in read_frozen_deliverables(wt) if item["artifact_id"] == manuscript["id"])
+    receipts, missing = plan_receipts(item, wt)
     assert missing == []
-    assert [r[0] for r in receipts] == ["producer_validation"]
+    assert [kind for kind, _ in receipts] == ["producer_version"]
+    observed = receipts[0][1]
+    assert observed["artifact_id"] == manuscript["id"]
+    assert observed["content_hash"] == manuscript["content_hash"]
+    assert observed["scientific_validation"] == "not_assessed"
+    assert "passed" not in observed and "decision" not in observed
 
 
-def test_find_writing_approval_ignores_non_approve_and_non_writing(tmp_path):
-    wt = tmp_path
-    _critique(wt, "experiment", "approve", "exp_critique")
-    assert find_writing_approval(wt) is None
-    _critique(wt, "writing", "approve", "writing_critique")
-    got = find_writing_approval(wt)
-    assert got is not None and got.get("name") == "writing_critique"
+def test_a_dictionary_without_a_real_artifact_cannot_mint_a_receipt(tmp_path):
+    receipts, missing = plan_receipts({"type": "clean_results", "name": "fake", "content": "{}"}, tmp_path)
+    assert receipts == [] and missing
+
+
+def test_changed_canonical_source_does_not_keep_an_old_version_attestation(tmp_path):
+    wt = tmp_path / "wt"
+    record = _record(wt, "clean_results", "r", "{}", directory="experiments",
+                     produced_by="experiment", frozen=True)
+    item = next(item for item in read_frozen_deliverables(wt) if item["artifact_id"] == record["id"])
+    item["path"].write_text("changed")
+    receipts, missing = plan_receipts(item, wt)
+    assert receipts == [] and missing
+
+
+@pytest.mark.asyncio
+async def test_existing_legacy_node_output_is_not_rewritten_into_a_parallel_artifact(tmp_path, monkeypatch):
+    from app.services.deliverable_publishing import stage_and_publish_deliverables
+    wt = tmp_path / "wt"
+    _record(wt, "manuscript", "m", "Actual draft", directory="paper",
+            produced_by="writing", frozen=True)
+    ledger_file = wt / ".research/ledger/records.jsonl"
+    before = ledger_file.read_bytes()
+    async def forbidden_rewrite(*args, **kwargs):
+        raise AssertionError("normal node output must retain its existing identity")
+    monkeypatch.setattr("app.services.session_changes.stage_artifact_candidate", forbidden_rewrite)
+    result = await stage_and_publish_deliverables(None, project=None, session=None, user=None,
+        state_root=tmp_path, worktree_root=wt)
+    assert result["delivered"] == ["manuscript:m"] and not result["skipped"] and not result["errors"]
+    assert result["evidence"]["manuscript:m"] == ["producer_version"]
+    assert ledger_file.read_bytes() == before
 
 
 def test_cleanliness_tolerates_lock_but_blocks_real_changes(tmp_path):

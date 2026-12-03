@@ -58,7 +58,7 @@ def test_orchestrator_has_reminder_hooks_enabled():
     from core.loader import load_harness
     # v0.4: post_node_review_flow_reminder 取代 producing_integration_reminder
     h = load_harness("_orchestrator")
-    assert "post_node_review_flow_reminder" in h.loop_hooks
+    assert "post_node_review_flow_reminder" not in h.loop_hooks
     assert "dreaming_due_reminder" in h.loop_hooks
     print("  ✓ _orchestrator harness 启用 post_node_review_flow + dreaming_due reminder hooks")
     return
@@ -317,16 +317,7 @@ def test_service_success_does_not_break_a_producing_failure_chain(tmp_path):
         break_on_other_producing_success=True) is None
 
 
-def test_repeat_dispatch_breaker_is_active_under_project_v2():
-    """曾因'v2 会交回结构化 blocker'把 v2 整个排除 → v2 下完全没有熔断。
-
-    判据本来就是按**信号**算的（同一失败信号连续出现），不是盲目重试计数，
-    所以那个排除理由不成立。这和 reviewer 门当初排除 v2 是同一个错误。
-    """
-    import inspect
-
+def test_cross_run_dispatch_eligibility_breaker_is_removed():
     from shared.tools import run_node
-
-    source = inspect.getsource(run_node)
-    assert "_repeat = _repeated_failure_for(state, node_type)" in source
-    assert 'if getattr(state, "project_worktree", None) is not None\n        else _repeated_failure_for' not in source
+    assert not hasattr(run_node, "_repeated_failure_for")
+    assert not hasattr(run_node, "_blocked_dispatch_refusal")

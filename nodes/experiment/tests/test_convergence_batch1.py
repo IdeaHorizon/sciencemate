@@ -187,9 +187,10 @@ def test_pip_counts_as_read_only_only_for_plain_list_and_show(args, expected):
 
 
 def test_the_rules_cover_the_three_behaviours_seen_in_live_runs():
-    """并进意思最近的现有规则，不新增规则行：每条规则每个 run 都要付一遍 prompt 成本
-    （test_data_source_reachability 钉住 16 条）。"""
+    """Execution authority, optional reports and honest facts remain distinct."""
     rules = _rules()
-    assert "被拒的调用不原样重发" in rules
-    # v3（060 S1d）：三件套由 finish 一次冻结，不再要求模型手工冻结；实测值要求并进"不得伪造输出"。
+    assert "不因命令词语另行审批" in rules
+    assert "拒绝时按具体边界与恢复指引处理" in rules
     assert "不得伪造输出" in rules
+    assert "按需要调 `finish`" in rules
+    assert "witness 不等于程序已实际使用" in rules

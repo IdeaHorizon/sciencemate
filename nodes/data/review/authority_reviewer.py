@@ -1,5 +1,7 @@
 """Semantic review of staged assets; file identity is owned by the framework."""
 from __future__ import annotations
+from nodes.data.workspace import work_root, require_writable_output
+
 
 import hashlib
 import inspect
@@ -491,7 +493,7 @@ def _cache_reference(state: State, evidence: Any, data: bytes) -> dict[str, str]
     if len(data) > _MAX_REFERENCE_BYTES:
         raise ValueError("Reference exceeds the 16 MiB source limit; select a narrower definition.")
     digest = hashlib.sha256(data).hexdigest()
-    root = state.root / ".data_node_work" / "review_sources"
+    root = require_writable_output(state, work_root(state) / "review_sources")
     root.mkdir(parents=True, exist_ok=True)
     path = root / (digest + ".txt")
     path.write_bytes(data)
@@ -627,7 +629,7 @@ async def _verify_requested_evidence(state: State, request: dict[str, Any], evid
         code = str(request.get("code") or "")
         if not code.strip() or len(code) > 8000:
             raise ValueError("Verification code must be a short nonempty read-back/measurement (at most 8000 characters).")
-        directory = state.root / ".data_node_work" / "review_checks"
+        directory = require_writable_output(state, work_root(state) / "review_checks")
         directory.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
             root = Path(temporary)
@@ -652,9 +654,11 @@ async def _verify_requested_evidence(state: State, request: dict[str, Any], evid
             capture = "import sys as _data_review_sys\n" + "".join(
                 f"_data_review_sys.{name} = open({str(path)!r}, 'w', encoding='utf-8')\n"
                 for name, path in streams.items())
-            result = await execute("execute_python", state,
-                code=capture + "input_files = " + repr(inputs) + "\n" + code, cwd=str(work), timeout=60,
-                _sandbox_writable_roots=[work], _sandbox_readonly_roots=list(inputs.values()))
+            from shared.tools.library.python_exec import execution_scope
+            with execution_scope(state, writable_roots=[work], readonly_roots=list(inputs.values())):
+                result = await execute("execute_python", state,
+                    code=capture + "input_files = " + repr(inputs) + "\n" + code,
+                    cwd=str(work), timeout=60)
             # The shared tool's tail is not the complete observation. Keep the
             # full bounded output before scratch cleanup, so paging can retrieve
             # early measurements without executing the same check again.

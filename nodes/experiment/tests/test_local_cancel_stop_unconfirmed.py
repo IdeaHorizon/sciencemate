@@ -6,6 +6,8 @@ main 起 core.sandbox.stop_container 在进程组没有按期退出时返回 Fal
 """
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 
 import pytest
@@ -34,7 +36,8 @@ def test_a_stop_that_leaves_the_process_running_is_an_unknown_outcome(monkeypatc
 
 
 @pytest.mark.parametrize("stopped", [True, False], ids=["stopped", "still_running"])
-def test_only_a_confirmed_stop_is_recorded_as_cancelled(tmp_path, monkeypatch, stopped):
+@pytest.mark.parametrize("run_stop", [False, True], ids=["explicit_cancel", "owning_run_Stop"])
+def test_only_a_confirmed_stop_is_recorded_as_cancelled(tmp_path, monkeypatch, stopped, run_stop):
     state = State.new("experiment", tmp_path)
     payload = _local_payload(state)
     stops: list = []
@@ -45,9 +48,16 @@ def test_only_a_confirmed_stop_is_recorded_as_cancelled(tmp_path, monkeypatch, s
     monkeypatch.setattr(
         "nodes.experiment.tools.execution_route.record_external_route_finalization",
         lambda *_a, **_k: {"status": "success", "attempt_id": "a"})
-    monkeypatch.setattr("shared.lib.dangerous_commands.bypass_enabled", lambda: True)
+    monkeypatch.setattr("shared.lib.dangerous_commands.bypass_enabled", lambda: not run_stop)
 
-    result = asyncio.run(manager._cancel_job(state, "local", payload["job_id"], reason="stop"))
+    if run_stop:
+        _test_cancellation.execution_for(state).interrupt({"reason": "actual user Stop"})
+        report = asyncio.run(manager.stop_owned_local_jobs(state))
+        assert report["status"] == "observed" and len(report["jobs"]) == 1
+        result = report["jobs"][0]
+        assert "job_cancel_blocked_pending_confirm" not in state.transcript_path.read_text()
+    else:
+        result = asyncio.run(manager._cancel_job(state, "local", payload["job_id"], reason="stop"))
 
     assert len(stops) == 1
     lifecycle = manager.lifecycle_for_submission(state, payload)["status"]

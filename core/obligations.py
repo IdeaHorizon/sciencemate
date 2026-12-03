@@ -43,7 +43,6 @@ from core import run_history
 KIND_APPEAL = "appeal"                     # 节点自己申诉：根因在别处
 KIND_REPEATED_FAILURE = "repeated_failure"  # 框架统计：同一节点反复挂同一处
 KIND_UNMEASURED = "unmeasured_commitment"   # 预注册承诺里没测的 metric
-KIND_UNANALYZED_RESULTS = "unanalyzed_results"  # 实验出了结果，Analysis 还没看
 KIND_UNFROZEN_MANUSCRIPT = "unfrozen_manuscript"  # 论文审过了却没冻结 = 没交付
 
 
@@ -223,212 +222,9 @@ def _collect_unmeasured(state: Any, runs: list) -> list[Obligation]:
     return out
 
 
-# ── 来源 4：实验出了结果，Analysis 还没看过 ─────────────────────────────────
-
-_ANALYSIS_NODE = "analysis"
+# 科研记录由执行历史与产物提供。状态版本的时间戳不能证明一次分析被请求或遗漏。
 _WRITING_NODE = "writing"
 
-
-def _iter_research_state_records(worktree):
-    """转发唯一实现 core/research_state_reader（一个问题一个真相源）。"""
-    from core import research_state_reader as _rs
-
-    yield from _rs.iter_records(worktree)
-
-
-def _research_state_version(record: dict) -> int:
-    from core import research_state_reader as _rs
-
-    return _rs.version_of(record)
-
-
-def _meta_of(record: dict) -> dict:
-    from core import research_state_reader as _rs
-
-    return _rs.metadata_of(record)
-
-
-def _latest_research_state(worktree) -> tuple[int, float, set[str]] | None:
-    """最新一版 research_state：(version, created_at 秒, 已入账的实验 run_id)。
-
-    读文件本身，不读任何"我已经分析过了"的自证字段作为唯一依据 ——
-    `created_at` 是产物层写的，进 Git；`completed_experiments` 是产出方写的，
-    只当作额外的了结路径。
-    """
-    from datetime import datetime
-
-    best: tuple[int, dict] | None = None
-    for record in _iter_research_state_records(worktree) or []:
-        version = _research_state_version(record)
-        if version >= 1 and (best is None or version > best[0]):
-            best = (version, record)
-    if best is None:
-        return None
-    version, record = best
-    meta = _meta_of(record)
-    try:
-        created = datetime.fromisoformat(str(record.get("created_at"))).timestamp()
-    except (TypeError, ValueError):
-        created = 0.0
-    accounted = {str(x) for x in (meta.get("completed_experiments") or []) if x}
-    return version, created, accounted
-
-
-def _runs_requiring_verdict(worktree) -> dict[str, bool]:
-    """每个 experiment run 自己声明的：这一趟跑出来的东西**需不需要**Analysis 裁决。
-
-    权威来源是 experiment 每次收尾写的 `run_manifest`（`run_manifest.v1`）：
-    `run_id` / `run_role` / `stage` / `requires_hypothesis_verdict` 全在里面，
-    最后一项就是 `run_role == "primary" and stage == "simulation"`。
-
-    ## 为什么要读它（issue #413）
-
-    "欠 Analysis" 这条账此前只按 `experiment + completed` 一刀切。可编译检查、
-    环境诊断、调试运行、secondary run 都会正常完成，却**没有任何科学结果需要
-    裁决** —— 于是框架反复把 Analysis 推去读一堆没有结论的运行。
-
-    experiment 早就把这个判断写进了 run_manifest，框架只是没读。属于典型的
-    "机制存在但没接到路径"，不是"缺一个机制"。
-
-    ## 读不到就保守
-
-    没有 manifest 的运行（manifest 写失败、或字段缺失）一律按 **True** 处理
-    —— 少做一次分析的代价远大于多提醒一次。
-    """
-    import json
-    from pathlib import Path
-
-    out: dict[str, bool] = {}
-    if not worktree:
-        return out
-    from core.ledger import iter_heads, workspace_store
-
-    # run_manifest 留在研究记录里（artifact_policy 里它不是 run_local）：它是实验对
-    # 预注册版本的绑定凭据，这里就是它的跨 run 读者。每个 run 一份身份
-    # （experiment 侧按 run_id 命名），账本按类型取全部 head，再读正文。
-    store = workspace_store(Path(worktree))
-    records: list[tuple[str, dict]] = []
-    for head in iter_heads(worktree, artifact_type="run_manifest"):
-        record = store.record(head.artifact_id)
-        if isinstance(record, dict):
-            records.append((str(record.get("created_at") or ""), record))
-    # 同一个 run 可能有起始版和收尾版 —— 按登记时间排序，后写的覆盖先写的。
-    for _, record in sorted(records, key=lambda item: item[0]):
-        manifest = record.get("content")
-        if isinstance(manifest, str):
-            try:
-                manifest = json.loads(manifest)
-            except ValueError:
-                manifest = None
-        if not isinstance(manifest, dict):
-            manifest = {}
-        meta = record.get("metadata")
-        if isinstance(meta, str):
-            try:
-                meta = json.loads(meta)
-            except ValueError:
-                meta = {}
-        meta = meta if isinstance(meta, dict) else {}
-        run_id = str(manifest.get("run_id") or meta.get("run_id")
-                     or record.get("produced_by_run_id") or "")
-        if not run_id:
-            continue
-        required = manifest.get("requires_hypothesis_verdict")
-        if required is None:
-            # manifest 没这个字段 → 用它的两个组成部分现算；连那两个都没有就保守。
-            role = manifest.get("run_role") or meta.get("run_role")
-            stage = manifest.get("stage")
-            if role is None and stage is None:
-                required = True
-            else:
-                required = (str(role) == "primary"
-                            and str(stage or "simulation") == "simulation")
-        out[run_id] = bool(required)
-    return out
-
-
-def _collect_unanalyzed_results(state: Any, runs: list) -> list[Obligation]:
-    """实验跑完了、Analysis 没被再调用过 —— 这条账框架能自己算，别靠模型想起来。
-
-    ## 为什么加这条（E2E v23，2026-08-10 → 08-11 实测）
-
-        08-10 06:47  research_state v1：completed_experiments=[]，
-                     next_steps 自己写着"分析拟合 Arrhenius 与 VFT，按预注册
-                     判定树裁决"
-        08-11 02:20  experiment 跑完：76 分钟、9 个真实 LAMMPS 模拟
-        08-11 02:25  → _reviewer → _curator → _reviewer 重试 → 进程死
-
-        research_state 至今 **还是 v1**。
-
-    计划自己写着下一步做分析，实验也真出了结果，然后没有任何机制提醒
-    orchestrator 该回 Analysis。研究回路断在这，全靠模型记性。
-
-    ## 判据用时间戳，不用列表
-
-    `completed_experiments` 是产出方自己写的（自证，改个字段就能造假）；
-    `created_at` 是产物层写的、进 Git。所以主判据是"最新 research_state 比
-    这次实验还早"，列表只作为**额外的**了结路径。
-
-    ## 只对"有结论要裁决"的运行记账（#413）
-
-    哪些运行有结论要裁决，是 experiment 自己在 run_manifest 里声明的
-    （`requires_hypothesis_verdict` = primary + simulation）。框架读那个声明，
-    不自己造判据，也不按 node_type 一刀切。
-
-    ## 它只看见，不判质量
-
-    这条账说的是"结果出来之后 Analysis 没被调用过"，不是"分析做得对不对"。
-    后者 reviewer 读得到产物，比任何计数器强。
-    """
-    worktree = getattr(state, "project_worktree", None)
-    requires_verdict = _runs_requiring_verdict(worktree)
-    finished = [
-        r for r in runs
-        if str(getattr(r, "node_type", "")) == "experiment"
-        and str(getattr(r, "status", "")) == "completed"
-        and float(getattr(r, "finished_at", 0) or 0) > 0
-        # #413：只有 run 自己声明"这次的结果要 Analysis 裁决"才欠这笔账。
-        # 编译检查 / 环境诊断 / 调试 / secondary run 正常完成，但没有科学结论。
-        # 读不到声明（老运行、manifest 写失败）→ 保守当作要裁决。
-        and requires_verdict.get(str(getattr(r, "run_id", "")), True)
-    ]
-    if not finished:
-        return []
-    latest = _latest_research_state(worktree)
-    if latest is None:
-        # 连 v1 都没有 = 还没走到 Analysis 这一步，是别的问题，不在这条账里吵。
-        return []
-    version, created, accounted = latest
-    stale = [
-        r for r in finished
-        if float(r.finished_at) > created and str(r.run_id) not in accounted
-    ]
-    if not stale:
-        return []
-    ids = [str(r.run_id) for r in sorted(stale, key=lambda r: float(r.finished_at))]
-    listed = ", ".join(ids[:4]) + ("…" if len(ids) > 4 else "")
-    return [Obligation(
-        kind=KIND_UNANALYZED_RESULTS,
-        what=(f"experiment 已出结果（{listed}），但 research_state 还停在 "
-              f"v{version}（早于这些实验）—— Analysis 没看过这批结果"),
-        owed_by=_ANALYSIS_NODE,
-        claimed_by="framework",
-        acceptance=(f"{_ANALYSIS_NODE} 读 research_state v{version} + 直接读 "
-                    f"experiments/ 的结果，产出 research_state v{version + 1}"),
-        blocking=True,
-        discharge_hint=(
-            f"用 run_node 启动 `{_ANALYSIS_NODE}`，在 node_inputs 里点名要它消化 "
-            f"{listed}：先 read_research_state()，再读 experiment/ 目录里的结果，"
-            f"按预注册的判定树裁决假说，然后 update_research_state() 出 "
-            f"v{version + 1}。\n"
-            "**结果没被分析过就去 writing/收尾 = 做完实验直接写论文。**"
-        ),
-        extra={"runs": ids, "research_state_version": version},
-    )]
-
-
-
-# ── 来源 6：论文审过了却没冻结 = 没交付 ─────────────────────────────────────
 
 def _latest_by_created(worktree, artifact_type: str):
     """worktree 账本里某类型最新（created_at 最大）的一份 record，连同它的路径。
@@ -600,6 +396,12 @@ def _collect_unfrozen_manuscript(state: Any, runs: list) -> list[Obligation]:
     rec, _ = found
     meta = rec.get("metadata") or {}
 
+    from .artifact_delivery import SUBMISSION_FIELD
+    if SUBMISSION_FIELD in meta:
+        # Current submission admission owns freshness and quality. An expired
+        # submission needs resubmission, not a second author run to freeze it.
+        return []
+
     # ① 完成态才欠冻结；材料不足报告 / 草稿不欠
     if str(meta.get("preflight_status") or "").strip().lower() != "passed":
         return []
@@ -627,19 +429,19 @@ def _collect_unfrozen_manuscript(state: Any, runs: list) -> list[Obligation]:
     return [Obligation(
         kind=KIND_UNFROZEN_MANUSCRIPT,
         what=(f"完成态论文 {artifact_id} 已写出并通过审查（preflight_status=passed、"
-              f"reviewer approve），但没有冻结 —— 没冻结 = 账本没钉死、没算交付"),
+              f"reviewer approve），但既未按旧版冻结，也未登记当前版本的作者提交"),
         owed_by=_WRITING_NODE,
         claimed_by="framework",
-        acceptance=(f"writing 自己 freeze_artifact(artifact_id='{artifact_id}') 冻结这份"
-                    f"论文（作者签字），触发升 deliverable"),
+        acceptance=(f"writing 读取现有 {artifact_id}，经当前交付检查后 submit_manuscript；"
+                    f"旧运行时真实 freeze_artifact 冻结的交付仍然兼容"),
         blocking=True,
         discharge_hint=(
-            f"用 run_node 启动 `writing`，node_inputs 里点名「freeze 已通过审查的 "
-            f"{artifact_id}」：writing 调 freeze_artifact(artifact_id='{artifact_id}')，"
-            f"**不要重写论文、不要另存新版**。冻结是作者签字，orchestrator 代签会被"
-            f"机械拒（owner!=here）。\n"
-            f"**审查 approve 了却没冻结 = 论文没交付**（v27 伪造 / v28 干脆没冻，"
-            f"都栽在这一格）。"
+            f"由 writing 读取现有 {artifact_id} 及其实际源码/PDF，保留原稿身份，"
+            f"按当前流程核对并 submit_manuscript 登记真实同版本交付。"
+            f"node_inputs 使用当前 Writing 声明的 research_question/rewrite_spec，"
+            f"不要传旧 finalize_freeze_manuscript_id。orchestrator 不能代造提交或审批。"
+            f"已有旧版真实 frozen 记录继续兼容；freeze_artifact 仅是旧运行时的路径，"
+            f"不要求当前 Writing 寻找其工具面上不存在的工具。"
         ),
         extra={"artifact_id": artifact_id},
     )]
@@ -648,7 +450,7 @@ def _collect_unfrozen_manuscript(state: Any, runs: list) -> list[Obligation]:
 # Execution coverage comes from the bound run's evidence and delivery.
 # Historical research_state design_accounting remains readable as commentary.
 _COLLECTORS = (_collect_appeals, _collect_repeated_failure, _collect_unmeasured,
-               _collect_unanalyzed_results, _collect_unfrozen_manuscript)
+               _collect_unfrozen_manuscript)
 
 
 # ── 汇总 / 渲染 / 门禁 ──────────────────────────────────────────────────────

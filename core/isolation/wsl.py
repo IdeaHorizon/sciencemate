@@ -295,12 +295,12 @@ class WslBackend:
         spec_file.write_text(json.dumps(payload), encoding="utf-8")
         entry = ["python3", "-I", "-B", self._entry_linux]
         base = [wsl_exe(), "-d", self.distro, "--cd", "/", "--exec", *entry]
-        from core.secrets import is_secret_name
+        from core.secrets import inherited_child_environment
 
         return WslLaunch(
             argv=[*base, "run", self.to_linux(spec_file)],
             cwd=spec.cwd,
-            env={k: v for k, v in os.environ.items() if not is_secret_name(k)},
+            env=inherited_child_environment(),
             stop_argv=[*base, "kill", ident],
             scratch_dir=handoff,
             cwd_in_argv=True,

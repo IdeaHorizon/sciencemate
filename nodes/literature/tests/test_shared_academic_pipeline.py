@@ -1,5 +1,6 @@
 """UI/E2E parity at the real retrieval pipeline, with deterministic providers."""
 import asyncio
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import platform_runtime as runtime
 from nodes.literature.tools import academic_search, academic_strategy, local_index, search_engines
 from nodes.literature.tools import academic_tool, platform_sources
 from nodes.literature.tools.search_papers import _dispatch_search_papers
-from nodes.literature.tools.search_engines import Paper, SearchResults
+from nodes.literature.tools.search_engines import Paper, SearchManager, SearchResults
 
 
 @pytest.fixture
@@ -98,6 +99,163 @@ async def test_query_round_keeps_every_original_keyword_group_without_seven_cate
     assert all(value is not None for value in second['continuation']['groups'].values())
     assert first['decomposed_queries']==second['decomposed_queries']==original
     assert len(second['continuation']['accepted']['预印本'])==45
+
+
+@pytest.mark.asyncio
+async def test_eligible_title_recall_streams_while_keyword_source_is_pending(providers, monkeypatch):
+    from nodes.literature.tools import academic_paging
+
+    waiting, release, preview = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first, later = deepcopy(providers.rows[:2])
+    first.source, later.source = "crossref", "arxiv"
+    old = deepcopy(providers.rows[2])
+    old.source, old.year = "crossref", 2018
+    editorial, unrelated = deepcopy(providers.rows[-2:])
+    editorial.source = unrelated.source = "crossref"
+    calls, snapshots = [], []
+    duplicate = deepcopy(first)
+    duplicate.source, duplicate.abstract = "arxiv", ""
+
+    def init_manager(self, **kwargs):
+        self.on_results = kwargs["results_callback"]
+
+    async def search_title(self, query, **kwargs):
+        calls.append("title")
+        return [first, old, editorial, unrelated]
+
+    async def collect(manager, query, sources, *args):
+        calls.append("page")
+        waiting.set()
+        await release.wait()
+        manager.on_results([duplicate, later])
+        return SearchResults([duplicate, later], attempted_sources=["arxiv"]), {}
+
+    def on_progress(event):
+        if event["stage"] == "partial_results":
+            snapshots.append(event["partial_result"]["papers"])
+            preview.set()
+
+    monkeypatch.setattr(search_engines.CrossrefSearch, "search_title", search_title)
+    monkeypatch.setattr(search_engines.SearchManager, "__init__", init_manager)
+    monkeypatch.setattr(search_engines.SearchManager, "_merge_results", SearchManager._merge_results)
+    monkeypatch.setattr(academic_paging, "collect_page", collect)
+    request = {"query": "颗粒沉降有哪些研究？", "limit": None, "pagination_scope": "query", "per_category_limit": 200}
+    task = asyncio.create_task(academic_search.run_literature_search(
+        request, progress=on_progress, enabled_sources={"crossref", "arxiv"}, year_from=2024))
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        await asyncio.wait_for(preview.wait(), 3)
+        assert not task.done()
+        assert [p["doi"] for p in snapshots[0]] == [first.doi]
+        assert snapshots[0][0]["exact_title_match"] is False
+    finally:
+        release.set()
+        final = await task
+    assert {p["doi"] for p in final["papers"]} == {first.doi, later.doi}
+    assert [p["abstract"] for p in snapshots[-1] if p["doi"] == first.doi] == [first.abstract]
+    assert sorted(calls) == ["page", "title"]
+
+
+@pytest.mark.asyncio
+async def test_international_preview_skips_cached_cnki_even_on_exact_title(providers, monkeypatch):
+    from nodes.literature.tools import academic_paging
+
+    paper = deepcopy(providers.rows[0])
+    paper.title, paper.source = "颗粒沉降", "cnki"
+    providers.index.add_papers([paper])
+    received = []
+
+    async def collect(manager, query, sources, *args):
+        assert "cnki" not in sources
+        await asyncio.sleep(0)
+        return SearchResults([]), {}
+
+    monkeypatch.setattr(academic_paging, "collect_page", collect)
+    await academic_search.run_literature_search(
+        {"query": paper.title, "limit": None, "pagination_scope": "query", "per_category_limit": 200},
+        progress=received.append)
+    assert not [p for event in received if event["stage"] == "partial_results"
+                for p in event["partial_result"]["papers"]]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_search_waits_for_title_recall_without_publishing(providers, monkeypatch):
+    from nodes.literature.tools import academic_paging
+
+    waiting, cancelled = asyncio.Event(), asyncio.Event()
+    received = []
+
+    async def search_title(self, query, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def collect(manager, query, sources, *args):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(search_engines.CrossrefSearch, "search_title", search_title)
+    monkeypatch.setattr(academic_paging, "collect_page", collect)
+    task = asyncio.create_task(academic_search.run_literature_search(
+        {"query": "颗粒沉降", "limit": None, "pagination_scope": "query", "per_category_limit": 200},
+        progress=received.append))
+    await asyncio.wait_for(waiting.wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled.is_set()
+    assert all(event["stage"] != "partial_results" for event in received)
+
+
+@pytest.mark.asyncio
+async def test_review_withdraws_preview_during_slow_source(providers, monkeypatch):
+    from nodes.literature.tools import academic_evidence, academic_paging
+
+    plan, _ = academic_strategy.generate_academic_strategy("颗粒沉降")
+    plan["study_requirements"] = [{"requirement": "study uses a simulation", "kind": "simulation"}]
+    monkeypatch.setattr(academic_strategy, "generate_academic_strategy", lambda q: (deepcopy(plan), {}))
+    monkeypatch.setattr(academic_evidence.sg, "LLM_CONFIG",
+                        {"api_base": "https://example.invalid", "api_key": "test", "model": "test"})
+    monkeypatch.setenv("ACADEMIC_EVIDENCE_REVIEW", "1")
+    release, withdrawn = asyncio.Event(), asyncio.Event()
+    paper = deepcopy(providers.rows[0])
+    verdict_calls, snapshots = [], []
+
+    async def verdict(*args, **kwargs):
+        verdict_calls.append(1)
+        review = {"id": 0, "concepts": [], "requirements": [
+            {"index": 0, "verdict": "contradicted", "quote": "studied experimentally"}]}
+        return {"choices": [{"message": {"content": json.dumps({"papers": [review]})}}]}
+
+    def init_manager(self, **kwargs):
+        self.on_results = kwargs["results_callback"]
+
+    async def collect(manager, query, sources, *args):
+        manager.on_results([paper])
+        await release.wait()
+        return SearchResults([paper], attempted_sources=["arxiv"]), {}
+
+    def on_progress(event):
+        if event["stage"] == "partial_results":
+            snapshots.append([p["doi"] for p in event["partial_result"]["papers"]])
+            if not snapshots[-1]:
+                withdrawn.set()
+
+    monkeypatch.setattr(academic_evidence, "request_completion", verdict)
+    monkeypatch.setattr(search_engines.SearchManager, "__init__", init_manager)
+    monkeypatch.setattr(academic_paging, "collect_page", collect)
+    request = {"query": "颗粒沉降", "limit": None, "pagination_scope": "query", "per_category_limit": 200}
+    task = asyncio.create_task(academic_search.run_literature_search(
+        request, progress=on_progress, enabled_sources={"arxiv"}))
+    try:
+        await asyncio.wait_for(withdrawn.wait(), 3)
+        assert not task.done()
+        assert snapshots == [[paper.doi], []]
+    finally:
+        release.set()
+        final = await task
+    assert final["papers"] == [] and verdict_calls == [1]
 
 
 @pytest.mark.asyncio
@@ -305,3 +463,30 @@ async def test_category_paging_skips_a_full_journal_lane_but_continues_theses(pr
     second=await academic_search.run_literature_search({**request,'continuation':cursor})
     assert calls==['期刊文章','学位论文']
     assert second['continuation'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["invalid_plan", "provider_error"])
+async def test_optional_query_planner_cannot_block_original_query_retrieval(providers, monkeypatch, failure):
+    def broken(question):
+        if failure == "provider_error":
+            raise TimeoutError("planning unavailable")
+        return {"english_query": ""}, {"bilingual_plan_required": True, "translation_status": "invalid_output"}
+    monkeypatch.setattr(academic_strategy, "generate_academic_strategy", broken)
+    query = "particle sedimentation"
+    result = await academic_search.run_literature_search({"query": query}, enabled_sources={"arxiv"})
+    assert providers.queries[0][0] == query and result["papers"]
+    assert result["strategy_diagnostics"]["direct_query"] is True
+    assert result["strategy_diagnostics"]["query_provenance"] == {
+        "origin": "user_query", "query": query, "translation_performed": False}
+    assert any(w["code"] == "query_plan_unavailable" for w in result["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_original_chinese_query_plan_does_not_claim_an_english_translation(monkeypatch):
+    def unavailable(question): raise TimeoutError("offline planning")
+    monkeypatch.setattr(academic_strategy, "generate_academic_strategy", unavailable)
+    result = await academic_search.run_literature_search_plan({"query": "颗粒沉降"})
+    assert result["search_plan"][0]["zh"] == "颗粒沉降"
+    assert result["search_plan"][0]["en"] == ""
+    assert result["strategy_diagnostics"]["query_provenance"]["translation_performed"] is False

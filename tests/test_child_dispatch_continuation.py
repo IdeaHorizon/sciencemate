@@ -1,5 +1,7 @@
 """Restarting a parent continues its accepted child before another model turn."""
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import json
 
@@ -413,7 +415,7 @@ async def test_background_handle_survives_parent_result_and_is_rejoined_once(
     monkeypatch.setattr(owner, "_resume_child_dispatch", recover)
     await child_dispatch.resume_background(parent)
     await child_dispatch.resume_background(parent)
-    await asyncio.gather(*list(owner._BACKGROUND_TASKS))
+    await asyncio.gather(*list(_test_cancellation.execution_for(parent).pending_tasks))
     assert resumed == [child.run_id]
     assert child_dispatch.checkpoint(parent)["child_dispatches"] == {}
 
@@ -501,10 +503,10 @@ async def test_cancelling_recovery_observation_does_not_cancel_the_live_child(bo
 
     parent, child, _, args = bound_pair
     register_active(ActiveRunInfo(child.run_id, child.node_type, child))
-    parent.kill_event.set()
+    _test_cancellation.execution_for(parent).interrupt({"reason": "test stop", "requested_by": "test"})
     with pytest.raises(RunCancelled):
         await owner._recover_run_node(args, state=parent, tool_call_id="same-call")
-    assert get_active_run(child.run_id) is not None and not child.kill_event.is_set()
+    assert get_active_run(child.run_id) is not None and not _test_cancellation.execution_for(child).event.is_set()
 
 
 @pytest.mark.asyncio
@@ -915,7 +917,7 @@ async def test_an_unknown_background_effect_remains_guarded_across_new_turns(
 
     monkeypatch.setattr(owner, "_resume_child_dispatch", unknown)
     await child_dispatch.resume_background(parent)
-    await asyncio.gather(*list(owner._BACKGROUND_TASKS))
+    await asyncio.gather(*list(_test_cancellation.execution_for(parent).pending_tasks))
     assert child_dispatch.unconfirmed_background(parent) == {"background:d": child.node_type}
 
     class Explain:
@@ -929,7 +931,7 @@ async def test_an_unknown_background_effect_remains_guarded_across_new_turns(
         messages,
         Explain(),
     )
-    await asyncio.gather(*list(owner._BACKGROUND_TASKS))
+    await asyncio.gather(*list(_test_cancellation.execution_for(parent).pending_tasks))
     assert child_dispatch.unconfirmed_background(parent) == {"background:d": child.node_type}
     child_dispatch.release_background(parent, child.run_id)
     assert not parent.hook_state["_unconfirmed_tool_calls"]
@@ -1031,3 +1033,43 @@ async def test_parallel_question_retains_its_owner_until_the_child_finishes(
     assert (await run_loop(harness, parent, messages, Finished())).status == "completed"
     assert child_dispatch.checkpoint(parent)["child_dispatches"] == {}
     assert len(list(parent.root.parent.iterdir())) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cnki,recorded,expected", [
+    (False, False, "search_result_unavailable_after_interruption"),
+    (False, True, "found"),
+    (True, False, None),
+    (None, False, None),
+])
+async def test_interrupted_literature_search_preserves_only_confirmed_evidence(
+    tmp_path, monkeypatch, cnki, recorded, expected
+):
+    from core import tool_registry
+    from core.conversation_store import reconcile_reentrant_calls, unresolved_tool_calls
+
+    bootstrap()
+    state = State.new("literature", tmp_path / "runs", session_id="session")
+    arguments = {"query": "Methods for clustered observations", "query_mode": "keywords"}
+    if cnki is not None:
+        arguments["include_cnki"] = cnki
+    call = {"id": "lookup", "type": "function", "function": {
+        "name": "search_papers", "arguments": json.dumps(arguments)}}
+    messages = [LLMMessage(role="assistant", tool_calls=[call])]
+    state.hook_state["_current_tool_call_id_being_executed"] = "lookup"
+    _persist_messages_checkpoint(state, messages, turn=3)
+    if recorded:
+        state.append_transcript("tool_result", tool_call_id="lookup", name="search_papers",
+                                content=json.dumps({"status": "success", "code": "found"}))
+    def no_replay(*args, **kwargs):
+        pytest.fail("Recovery dispatched the external search again")
+    monkeypatch.setattr(tool_registry, "execute", no_replay)
+    await reconcile_reentrant_calls(state, messages, turn=3)
+    if expected is None:
+        assert unresolved_tool_calls(messages) == {"lookup": "search_papers"}
+    else:
+        assert not unresolved_tool_calls(messages)
+        result = json.loads(next(m.content for m in messages if m.tool_call_id == "lookup"))
+        assert result["code"] == expected
+        if not recorded:
+            assert result["status"] == "error" and "total" not in result and "papers" not in result

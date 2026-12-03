@@ -165,7 +165,7 @@ def _resolve(entries: list[M.ManualEntry], prefixes: list[str]
     ambiguous: list[dict] = []
     for raw in prefixes:
         p = M._norm(raw)
-        found = [e for e in entries if p and M._norm(e.text).startswith(p)]
+        found = [e for e in entries if e.entry_id == raw.strip() or (p and M._norm(e.text).startswith(p))]
         if len(found) == 1:
             if found[0] not in hits:
                 hits.append(found[0])
@@ -183,20 +183,22 @@ def retire_entries(state: Any, prefixes: list[str]) -> dict:
     每个前缀必须**唯一**指向一条；歧义的前缀一条都不动、把候选列出来
     （`ambiguous`），没命中的进 `not_found` —— 静默失败会让人以为删掉了。
     """
-    entries = M.manual_entries(state)
-    targets, missed, ambiguous = _resolve(entries, prefixes)
-    removed: list[str] = []
-    for section in M.MANUAL_SECTIONS:
-        section_entries = [e for e in entries if e.section == section]
-        keep = [e for e in section_entries if e not in targets]
-        if len(keep) != len(section_entries):
-            removed.extend(e.text[:80] for e in section_entries if e in targets)
-            M.replace_manual(state, section, keep)
-    return {"status": "success", "retired": removed, "not_found": missed,
-            "ambiguous": ambiguous,
-            "note": "退休 = 不再被送达。Git 历史里仍查得到，遗忘不是销毁。"
-                    + ("歧义前缀一条都没动 —— 给更长的前缀，撤错一条比撤不掉贵得多。"
-                       if ambiguous else "")}
+    def edit(entries):
+        targets, missed, ambiguous = _resolve(entries, prefixes)
+        updates = {}
+        removed: list[str] = []
+        for section in M.MANUAL_SECTIONS:
+            section_entries = [e for e in entries if e.section == section]
+            keep = [e for e in section_entries if e not in targets]
+            if len(keep) != len(section_entries):
+                removed.extend(e.text[:80] for e in section_entries if e in targets)
+                updates[section] = keep
+        return updates, {"status": "success", "retired": removed, "not_found": missed,
+                "ambiguous": ambiguous,
+                "note": "退休 = 不再被送达。Git 历史里仍查得到，遗忘不是销毁。"
+                        + ("歧义前缀一条都没动 —— 给更长的前缀，撤错一条比撤不掉贵得多。"
+                           if ambiguous else "")}
+    return M.update_manual(state, edit)
 
 
 def merge_entries(state: Any, prefixes: list[str], text: str) -> dict:
@@ -206,28 +208,36 @@ def merge_entries(state: Any, prefixes: list[str], text: str) -> dict:
     就没有合并的对象 —— 那会变成静默改写单条。
     """
     text = (text or "").strip()
-    entries = M.manual_entries(state)
-    targets, missed, ambiguous = _resolve(entries, prefixes)
-    for section in M.MANUAL_SECTIONS:
-        hits = [e for e in targets if e.section == section]
-        if len(hits) < 2:
-            continue
-        merged = M.ManualEntry(
-            text=text, section=section,
-            tools=tuple(dict.fromkeys(t for e in hits for t in e.tools)),
-            nodes=tuple(dict.fromkeys(n for e in hits for n in e.nodes)),
-            run_id=next((e.run_id for e in hits if e.run_id), ""),
-            commit=next((e.commit for e in hits if e.commit), ""),
-            seen=max(e.seen for e in hits),
-            last_seen=max((e.last_seen for e in hits), default=""),
-            defect=any(e.defect for e in hits),
-        )
-        keep = [e for e in entries if e.section == section and e not in hits] + [merged]
-        M.replace_manual(state, section, keep)
-        return {"status": "success", "merged_count": len(hits),
-                "section": section, "entry": merged.as_dict()}
-    return {"status": "error", "code": "need_two_matches",
-            "error": "同一节里至少要唯一命中 2 条才谈得上合并",
-            "hint": "每个前缀要唯一指向一条已有条目（判据是唯一匹配，不是长度）；"
-                    "命中多条的前缀见 ambiguous，没命中的见 not_found",
-            "not_found": missed, "ambiguous": ambiguous}
+    if not text:
+        return {"status": "error", "code": "merged_text_required",
+                "error": "合并后的正文不能为空；原条目已保留"}
+    def edit(entries):
+        targets, missed, ambiguous = _resolve(entries, prefixes)
+        for section in M.MANUAL_SECTIONS:
+            hits = [e for e in targets if e.section == section]
+            if len(hits) < 2:
+                continue
+            merged = M.ManualEntry(
+                text=text, section=section,
+                tools=tuple(dict.fromkeys(t for e in hits for t in e.tools)),
+                nodes=tuple(dict.fromkeys(n for e in hits for n in e.nodes)),
+                run_id=next((e.run_id for e in hits if e.run_id), ""),
+                commit=next((e.commit for e in hits if e.commit), ""),
+                seen=max(e.seen for e in hits),
+                last_seen=max((e.last_seen for e in hits), default=""),
+                defect=any(e.defect for e in hits),
+                evidence_runs=tuple(dict.fromkeys(r for e in hits for r in e.evidence_runs)),
+                evidence_commits=tuple(dict.fromkeys(c for e in hits for c in e.evidence_commits)),
+                revision=max(e.revision for e in hits) + 1,
+                created_at=min((e.created_at for e in hits if e.created_at), default=M._now()),
+                updated_at=M._now(),
+            )
+            keep = [e for e in entries if e.section == section and e not in hits] + [merged]
+            return {section: keep}, {"status": "success", "merged_count": len(hits),
+                    "section": section, "entry": merged.as_dict()}
+        return {}, {"status": "error", "code": "need_two_matches",
+                "error": "同一节里至少要唯一命中 2 条才谈得上合并",
+                "hint": "每个前缀要唯一指向一条已有条目（判据是唯一匹配，不是长度）；"
+                        "命中多条的前缀见 ambiguous，没命中的见 not_found",
+                "not_found": missed, "ambiguous": ambiguous}
+    return M.update_manual(state, edit)

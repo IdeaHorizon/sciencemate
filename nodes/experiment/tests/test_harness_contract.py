@@ -25,16 +25,12 @@ def test_experiment_yaml_tools_and_hooks_are_registered():
     assert missing_hooks == []
 
 
-def test_experiment_declares_main_closure_outputs_without_legacy_qc():
+def test_experiment_offers_closure_outputs_without_requiring_a_bundle():
     config = yaml.safe_load(
         (Path(__file__).resolve().parents[1] / "harness.yaml").read_text(encoding="utf-8")
     )
-    # 成员是契约，顺序按实际冻结顺序 raw→clean→log（2026-09-09 #919：这里原本
-    # 把倒序钉死成常量，反而让 YAML 与 rules 的矛盾长期存活 —— 断言应该验语义，
-    # 不是验某个排列）。顺序本身另由 test_harness_triplet_contract.py 单独把关。
-    assert set(config["required_output_artifact_types"]) == {
-        "raw_results", "clean_results", "experiment_log",
-    }
+    assert config["required_output_artifact_types"] == []
+    assert {"raw_results", "clean_results", "experiment_log"} <= set(config["expected_outputs"])
     # quality_checks 已从 Core 删除；Experiment 的专属证据完整性由 freeze gates
     # 与 contract_audit 的可回放审计实现，不能留下 YAML 死配置制造假安全感。
     assert "quality_checks" not in (config.get("completion_criteria") or {})
@@ -69,9 +65,9 @@ def test_experiment_declares_the_full_scientific_dispatch_contract():
     assert "prereg_artifact_id" not in expected
     assert "prereg_version" not in expected
     assert "run_role" not in expected
-    assert "artifact_id/version/content_hash" in expected["prereg_assignment"]
-    assert "kind=pending" in expected["prereg_assignment"]
-    assert "额外键" in expected["prereg_assignment"]
+    for field in ("forward_artifact_ids", "kind=bound", "artifact_id", "version", "content_hash", "kind=none"):
+        assert field in expected["prereg_assignment"]
+    assert "附加说明只作资料" in expected["prereg_assignment"]
     assert "simulation" in expected["stage"]
     assert "diagnostic" in expected["stage"]
     assert "toolchain_build" in expected["stage"]
@@ -242,7 +238,7 @@ def test_experiment_exposes_only_the_preflighted_log_freeze_route():
 
 
 def test_experiment_remains_the_unique_producing_owner_of_result_artifacts():
-    """Owner protection is derived from required outputs, not duplicated in Core."""
+    """Optional delivery does not remove its actual producing owner."""
     from shared.tools.builtin import _producing_output_owners
 
     bootstrap(force=True)
@@ -256,7 +252,7 @@ def test_safe_execute_python_exposes_input_package_artifact_id():
     bootstrap(force=True)
     properties = _REGISTRY.tools["safe_execute_python"].parameters_schema["properties"]
     assert properties["input_package_artifact_id"]["type"] == "string"
-    assert "requirements" not in properties
+    assert properties["requirements"]["type"] == "array"
 
 
 @pytest.mark.skip(reason="v2 模型面：route_step_id 已从 schema 删除；v3 承接见 test_060_s1d_no_route_authority.py / test_060_s1d_natural_flows.py")

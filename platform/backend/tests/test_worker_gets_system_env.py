@@ -16,7 +16,7 @@ def _stub_provider(monkeypatch):
     monkeypatch.setattr(hs, "reasoning_backend", lambda _rb: backend)
     monkeypatch.setattr(hs, "_provider_base_url", lambda _b: "http://127.0.0.1:1/v1")
     monkeypatch.setattr(hs, "resolved_api_key", lambda _b: "key")
-    monkeypatch.setattr(hs, "_role_delivery_payload", lambda _rb: "payload")
+    monkeypatch.setattr(hs, "role_delivery_payload", lambda _rb: "payload")
     return backend
 
 

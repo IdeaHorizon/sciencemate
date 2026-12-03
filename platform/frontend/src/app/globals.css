@@ -3802,8 +3802,14 @@ pre {
 }
 .organisation-connect { max-width: 560px; }
 
-/* 更新进行中：转圈 + 一句话（横幅与关于页同一个 UpdateProgress）。 */
-.update-progress { display: inline-flex; align-items: center; gap: .45rem; }
+/* 横幅与关于页共用真实下载进度。 */
+.update-progress { display: inline-flex; flex-direction: column; align-items: stretch; gap: .4rem; min-width: 0; max-width: 100%; }
+.update-progress-label { display: inline-flex; align-items: center; gap: .45rem; }
+.update-progress-label > svg { flex-shrink: 0; }
+.update-progress progress { appearance: none; width: 100%; height: 5px; border: 0; border-radius: 3px; overflow: hidden; background: var(--color-border); accent-color: var(--blue); }
+.update-progress progress::-webkit-progress-bar { background: var(--color-border); border-radius: 3px; }
+.update-progress progress::-webkit-progress-value { background: var(--blue); border-radius: 3px; }
+.update-progress progress::-moz-progress-bar { background: var(--blue); border-radius: 3px; }
 .update-progress .is-spinning { animation: update-progress-spin 1s linear infinite; }
 :root[data-reduce-motion="true"] .update-progress .is-spinning { animation: none; }
 @keyframes update-progress-spin { to { transform: rotate(360deg); } }

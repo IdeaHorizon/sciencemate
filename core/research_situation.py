@@ -58,6 +58,7 @@ class EvidenceInventory:
     supporting: int
     #: KB 里带外部锚点（DOI/arXiv/PMID 等）的 claim 数
     anchored_claims: int
+    observed: bool = True
 
     @property
     def record_total(self) -> int:
@@ -65,7 +66,7 @@ class EvidenceInventory:
 
     @property
     def is_empty(self) -> bool:
-        """一份权威记录都没有 —— 此时任何"裁决/写作"类派发都会撞空。"""
+        """No registered execution records; original materials may still exist."""
         return self.record_total == 0
 
 
@@ -91,6 +92,7 @@ def _evidence_inventory(state: Any) -> EvidenceInventory:
     """盘点证据 —— 类型性质查注册表，不认节点名也不写死类型名单。"""
     records: dict[str, int] = {}
     supporting = 0
+    observed = True
     try:
         for artifact in state.list_artifacts() or []:
             artifact_type = str(artifact.get("type") or "")
@@ -99,14 +101,14 @@ def _evidence_inventory(state: Any) -> EvidenceInventory:
             elif carries_discharge_ledger(artifact_type):
                 supporting += 1
     except Exception:
-        # 盘点不出来不该让整轮注入失败：返回空盘点，调度器会看到"零证据"并
-        # 据此谨慎行事 —— 与真的零证据同一个方向，不会误导成"证据充足"。
-        pass
+        # Unknown inventory is not a scientific observation of absent evidence.
+        observed = False
 
     return EvidenceInventory(
         records=records,
         supporting=supporting,
         anchored_claims=_anchored_claim_count(state),
+        observed=observed,
     )
 
 
@@ -226,11 +228,13 @@ def render_situation_facts(situation: ResearchSituation) -> list[str]:
         )
 
     evidence = situation.evidence
-    if evidence.is_empty:
+    if not evidence.observed:
+        lines.append("- 已登记执行记录的盘点未完成，数量未知；原始材料是否支持当前论断仍需实际读取，不能据此认定无证据。")
+    elif evidence.is_empty:
         lines.append(
-            "- 📭 盘上**零份**研究执行记录"
+            "- 📭 已登记研究执行记录 **0 份**"
             f"（支撑材料 {evidence.supporting} 份，带锚点 claim {evidence.anchored_claims} 条）。"
-            "此时派裁决/写作类工作会撞空，先把证据备上。"
+            "这是平台记录数，不代表用户材料、数据或源码缺失，也不是 Analysis/Writing 的准入条件；先读取实际来源再判断证据。"
         )
     else:
         summary = "、".join(
@@ -279,6 +283,12 @@ def research_under_way(state: Any) -> bool:
     项目，不该因为一次读盘失败把正在跑的研究停下来。
     """
     try:
+        # A direct research owner can produce the actual work itself. Requiring
+        # a non-system child here silently disables native autonomous follow-up
+        # for exactly that architecture. Idle roots/greetings still do not count.
+        from core.research_continuation import has_actual_owner_work
+        if has_actual_owner_work(state):
+            return True
         if (getattr(state, "hook_state", None) or {}).get("pending_post_node_flow"):
             return True
         root = getattr(state, "root", None)

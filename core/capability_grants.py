@@ -61,10 +61,10 @@ class NetworkGrant:
     asked_by_node_type: str = ""
     asked_by_run_id: str = ""
     answer: str = ""
-    #: 谁批的：``person``（人在卡片上点了允许）或 ``dispatch``（批准派发时按冻结预注册里
-    #: 显式声明的数据源一并授予，#1244 / RFC D7）。两种在账上必须分得开。
+    #: Original user approval or inheritance within its explicitly approved scope.
     source: str = "person"
     basis: str = ""
+    scope: str = "run"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +74,7 @@ class NetworkGrant:
             "asked_by_run_id": self.asked_by_run_id,
             "answer": self.answer,
             "source": self.source,
+            "scope": self.scope,
             **({"basis": self.basis} if self.basis else {}),
         }
 
@@ -116,10 +117,11 @@ _ALLOW_OPTION_PREFIX = "允许"
 _DENY_OPTION_PREFIX = "拒绝"
 
 
-def grant_options(host: str) -> tuple[str, str]:
+def grant_options(host: str, scope: str = "run") -> tuple[str, str]:
     """确认卡的两个选项（顺序固定：0=允许，1=拒绝）。"""
+    reach = "本次运行及其子运行" if scope == "descendants" else "本次 run 内"
     return (
-        f"{_ALLOW_OPTION_PREFIX} —— 本次 run 内准许连接 {host}",
+        f"{_ALLOW_OPTION_PREFIX} —— {reach}准许连接 {host}",
         f"{_DENY_OPTION_PREFIX} —— 不连它，节点换一条路或如实报卡住",
     )
 
@@ -231,7 +233,7 @@ def request_network_grant(
     reason: str,
     *,
     what_for: str = "",
-    redirect_of: str = "",
+    redirect_of: str = "", scope: str = "run",
 ) -> dict[str, Any]:
     """把"要连这个主机"呈到人面前。返回一个 pause 结果。
 
@@ -244,7 +246,10 @@ def request_network_grant(
     host = normalize_host(host_or_url)
     if not host:
         raise ValueError("request_network_grant needs a host or URL")
-    question = f"允许这次课题连接 {host} 吗？"
+    if scope not in ("run", "descendants"):
+        raise ValueError("Unknown network access scope")
+    question = (f"允许本次运行和它派生的子运行连接 {host} 吗？" if scope == "descendants" else
+                f"允许这次课题连接 {host} 吗？")
     context_lines = [
         f"主机：{host}",
         f"用途：{reason.strip() or '（调用方没说，这本身是个问题）'}",
@@ -286,12 +291,13 @@ def request_network_grant(
             "header": "出网授权",
             "asking_node_type": getattr(state, "node_type", "") or "",
             "asking_run_id": getattr(state, "run_id", "") or "",
-            "options": list(grant_options(host)),
+            "options": list(grant_options(host, scope)),
             "recommended_option_index": 1,
             "metadata": {
                 "type": GRANT_PAUSE_TYPE,
                 "header": "出网授权",
                 "capability": "network_egress",
+                "scope": scope,
                 "host": host,
                 "reason": reason,
                 "redirect_of": normalize_host(redirect_of) if redirect_of else "",
@@ -306,7 +312,7 @@ def grant_from_answer(
     host_or_url: str,
     answer: str | None,
     *,
-    reason: str = "",
+    reason: str = "", scope: str = "run",
 ) -> bool:
     """把人的答复落成授权。返回是否批准。
 
@@ -317,7 +323,7 @@ def grant_from_answer(
     if not host:
         return False
     verdict = read_answer(answer)
-    if verdict is not True:
+    if verdict is not True or scope not in ("run", "descendants"):
         return False
     grants = _grants(state)
     grants[host] = NetworkGrant(
@@ -325,7 +331,7 @@ def grant_from_answer(
         reason=reason,
         asked_by_node_type=getattr(state, "node_type", "") or "",
         asked_by_run_id=getattr(state, "run_id", "") or "",
-        answer=str(answer or ""),
+        answer=str(answer or ""), scope=scope,
     )
     _save_grants(state, grants)
     return True
@@ -336,41 +342,20 @@ def grants_ledger(state: Any) -> list[dict[str, Any]]:
     return [g.as_dict() for _, g in sorted(_grants(state).items())]
 
 
-# ── 派发即授权（#1244 / RFC D7）────────────────────────────────────────────────
-#
-# 冻结预注册的「数据源 / 许可与前提」里显式写了的主机，是人批准这份计划时就看过、批过的；
-# 派发绑定它的 run 时一并落成授权，无人值守的长课题第一次取数据就不会停下来等一个没人
-# 答的问题。边界：只认显式声明的主机（`core.prereg_sources`，宁可漏报不可误报）；运行中新
-# 冒出来的主机照旧问人；授权跟着本 run 的 checkpoint 恢复，不成为全局名单。
-
-
-def grant_declared_hosts(state: Any, hosts: list[str], *, basis: str) -> list[str]:
-    """把派发依据里声明的主机落成本 run 的出网授权。返回这次新授予的主机（已有的不重复记）。"""
-    granted: list[str] = []
+def inherit_network_grants(state: Any, parent: Any) -> list[str]:
+    """A run-only decision, including a historical protocol-based grant, ends at that run."""
     grants = _grants(state)
-    for raw in hosts:
-        host = normalize_host(raw)
-        if not host or host in grants:
+    inherited = []
+    for host, grant in _grants(parent).items():
+        if grant.scope != "descendants" or host in grants:
             continue
-        grants[host] = NetworkGrant(
-            host=host,
-            reason="冻结预注册里声明的数据源，批准派发时一并授予",
-            asked_by_node_type=getattr(state, "node_type", "") or "",
-            asked_by_run_id=getattr(state, "run_id", "") or "",
-            source="dispatch",
-            basis=basis,
-        )
-        granted.append(host)
-    _save_grants(state, grants)
-    return granted
-
-
-def dispatch_granted_hosts(state: Any) -> tuple[str, ...]:
-    """本 run 手里**派发时**授予的主机 —— 它再派子 run（Experiment → Data）时原样带下去。
-
-    人在卡片上批的不带：那张卡问的是「这个 run 能不能连」，答案不外推到别的 run。
-    """
-    return tuple(sorted(h for h, g in _grants(state).items() if g.source == "dispatch"))
+        grants[host] = NetworkGrant(host=host, reason=grant.reason, source="dispatch",
+                                    asked_by_node_type=state.node_type, asked_by_run_id=state.run_id,
+                                    scope="descendants", basis=grant.basis or f"approved:{parent.run_id}")
+        inherited.append(host)
+    if inherited:
+        _save_grants(state, grants)
+    return sorted(inherited)
 
 
 # ── 无人值守下没人答 = 没批，并且如实记成被挡住（RFC D6）─────────────────────────
@@ -407,8 +392,7 @@ def record_not_granted(state: Any, metadata: dict[str, Any]) -> dict[str, Any] |
                  f"用到它的那一步没有做。"),
         category="permission",
         requested_action=(
-            "有人在场时重跑这一步并在卡片上允许；数据源主机写进冻结预注册的「数据源 / 许可与前提」"
-            "小节，批准派发时就会一并授予（#1244）。"),
+            "需要访问该主机时，通过网络访问授权卡批准实际主机与使用范围。"),
         retryable_after_change=True,
         reported_by="framework:capability_grants",
         facts={"kind": "capability_not_granted", "capability": kind, "subject": subject,

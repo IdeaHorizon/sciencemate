@@ -106,7 +106,7 @@ def test_low_similarity_writes_as_new(dedup_state):
 
 # ── 2. cosine ≥ 0.95 + 独立 source → merge ────────────────────────────────
 
-def test_high_similarity_merges_independent_source(dedup_state, monkeypatch):
+def test_high_similarity_preserves_observations_without_false_replication(dedup_state, monkeypatch):
     state, client = dedup_state
     # 给定一个固定向量，让两条 claim embed 后高度相似
     v1 = np.zeros(384, dtype=np.float32)
@@ -140,18 +140,12 @@ def test_high_similarity_merges_independent_source(dedup_state, monkeypatch):
         "confidence": 0.7,
     }
     final2, created2 = state.write_kb("claims", r2)
-    # 没创建新；merge 到 r1
-    assert created2 is False
-    assert final2["id"] == final1["id"]
-    # sources 合并了
-    assert "doi:10.1/paperA" in final2["sources"]
-    assert "doi:10.2/paperB" in final2["sources"]
-    # independent_source_count bump
-    assert final2.get("independent_source_count") == 2
-    # 审计 log
-    assert final2.get("derived", {}).get("semantic_merge_log")
-    # 跨同 project：replication_count++（v1 r1 是 project；r2 也是 project → 1 次复现）
-    assert final2.get("replication_count") == 1
+    assert created2 is True
+    assert final2["id"] != final1["id"]
+    assert final1["sources"] == ["doi:10.1/paperA"]
+    assert final2["sources"] == ["doi:10.2/paperB"]
+    assert final2.get("replication_count", 0) == 0
+    assert final2["derived"]["dedup_info"]["action"] == "warn_similar"
 
 
 # ── 3. 0.80 ≤ cosine < 0.95 → 写新但带 warn_similar ────────────────────────
@@ -265,8 +259,8 @@ def test_same_source_no_replication_bump(dedup_state, monkeypatch):
     r2 = dict(r1)
     r2["claim_text"] = "X is the cause of Y"  # 字面不同，sim=1
     final2, created2 = state.write_kb("claims", r2)
-    assert created2 is False
-    assert final2["id"] == final1["id"]
+    assert created2 is True
+    assert final2["id"] != final1["id"]
     # source 没新；replication_count 仍 0（无新 indep source）
     assert final2.get("replication_count", 0) == 0
     # sources 不重复
@@ -388,7 +382,6 @@ def test_concepts_also_get_semantic_dedup(dedup_state, monkeypatch):
           "concept_type": "method",
           "description": "Same method different name"}
     final2, created2 = state.write_kb("concepts", c2)
-    # concept dedup: cosine=1, merge_into existing
-    assert created2 is False
-    # ID 同 final1
-    assert final2["id"] == final1["id"]
+    assert created2 is True
+    assert final2["id"] != final1["id"]
+    assert final2["derived"]["dedup_info"]["action"] == "warn_similar"

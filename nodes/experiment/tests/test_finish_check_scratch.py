@@ -1,4 +1,5 @@
 """A real verification may write scratch, never the evidence it verifies."""
+from pathlib import Path
 from nodes.experiment.tests.test_060_directory_member_lineage import directory_run, _payload
 from nodes.experiment.tests.test_060_finish_common_window import _command
 from nodes.experiment.tools import finish
@@ -17,7 +18,8 @@ def test_check_scratch_is_discoverable_without_granting_evidence_write(directory
         state, dict(command=command, cwd="runtime/child", timeout_s=20)))
     assert result["executed"] is True and result["exit_code"] == 0, result
     assert "ALL_MATCH" in result["stdout_tail"]
-    assert (state.root / "ledger/check_scratch/recomputed.json").exists()
+    assert (Path(result["execution_profile"]["writable_roots"][0]) / "recomputed.json").exists()
+    assert not (state.root / "ledger/check_scratch").exists()
     attempted_mutation = runner.run(finish._default_check_runner(state, dict(
         command=_command("from pathlib import Path; Path('../bundle/result.txt').write_text('50\\n')"),
         cwd="runtime/child", timeout_s=20)))

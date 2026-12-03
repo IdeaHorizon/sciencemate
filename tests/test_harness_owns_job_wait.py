@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import hashlib
 import json
@@ -292,14 +294,15 @@ async def test_cancel_wait_uses_run_cancellation_without_cancelling_another_job(
         run_loop(harness(), state, [LLMMessage(role="user", content="wait")], llm)
     )
     await until(lambda: job_wait.load(state) is not None)
-    state.hook_state["kill_signal"] = {"reason": "user stopped the wait"}
+    _test_cancellation.execution_for(state).interrupt({"reason": "user stopped the wait"})
     result = await asyncio.wait_for(run, 2)
     assert result.status == "cancelled" and llm.calls == 1
     assert not job_wait.load(state)
     assert not any(action == "cancel" for _, action, _ in requests)
-    from core.cancellation import clear
+    from core.cancellation import begin
 
-    clear(state)
+    state.execution.finish("cancelled")
+    begin(state)
     await execute("remote_job", state, action="cancel", resource_id="r", job_id=receipt["job_id"])
 
 

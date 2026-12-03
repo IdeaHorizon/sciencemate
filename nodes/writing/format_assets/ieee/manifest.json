@@ -1,0 +1,116 @@
+{
+  "source_url": "https://mirrors.ctan.org/macros/latex/contrib/IEEEtran.zip",
+  "retrieved_on": "2026-11-30",
+  "archive_sha256": "e0cd4f5afbd42c8076092280e72b3e0a5111efe501d35de9f715cfb8da313cb4",
+  "files": [
+    {
+      "path": "upstream/IEEEtran/bare_jrnl.tex",
+      "sha256": "7a5e5dfdb7c17d6dcc827d1a985245b873e7e903d9d66882392c47bee4be47ed"
+    },
+    {
+      "path": "upstream/IEEEtran/changelog.txt",
+      "sha256": "05e917896f4a33994d68057a855b0477c3fa98f329f0ec619dfc5480985ccdc6"
+    },
+    {
+      "path": "upstream/IEEEtran/extras/README",
+      "sha256": "f8b1f079e0f64e11462404476b50c61675d5e6f171a027dd7db61a554b1230aa"
+    },
+    {
+      "path": "upstream/IEEEtran/bare_jrnl_compsoc.tex",
+      "sha256": "61414ad995e5dfc9294f967122796eb1973101cde74891c2d6ce0c2d43c84f43"
+    },
+    {
+      "path": "upstream/IEEEtran/README",
+      "sha256": "cc2de809d6e86ab95cd4e88d97b41cb81dd96cf224e6445474aeb7419f4a0462"
+    },
+    {
+      "path": "upstream/IEEEtran/testflow/README",
+      "sha256": "4fa3292debcfd735d3382bf16276f8971441775953274c7768615157de4cffc7"
+    },
+    {
+      "path": "upstream/IEEEtran/testflow/testflow.tex",
+      "sha256": "ad798fc6cecf81f60d47dde4757c5324dd35d7a06d87015d34a022de8c155ada"
+    },
+    {
+      "path": "upstream/IEEEtran/tools/changelog.txt",
+      "sha256": "cf9fbadc3275f48ea6cb6caf70f165cf6d1312330b98714bbf5bb09335dc0d59"
+    },
+    {
+      "path": "upstream/IEEEtran/tools/IEEEtrantools.sty",
+      "sha256": "89b8d8efe9416b99d1d3497a18d948cfb8c3e87e03cb2412f3a9177d5c6ea7bf"
+    },
+    {
+      "path": "upstream/IEEEtran/tools/IEEEtrantools_doc.txt",
+      "sha256": "9ee780b809009aa3711f7ed1d55d9e116373e95cce4dc2ff65d9cde3559005a2"
+    },
+    {
+      "path": "upstream/IEEEtran/tools/README",
+      "sha256": "2d196667f202eccca065e257af66ec806ec57f1c1c3f2d1073ed654ff1603e02"
+    },
+    {
+      "path": "upstream/IEEEtran/bare_conf.tex",
+      "sha256": "cc4fa258aa90115ad6afbd8ca5555f448880b29a971398bf1a20ee5f240b45f7"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/IEEEfull.bib",
+      "sha256": "7fd3e3c4ed92366fcf82082cb91da3312fdfca02b84c4f1ad7c485256e4057e2"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/IEEEtran.bst",
+      "sha256": "314f0ece704568faf827011bac498650691b2b5ee06320720830e782416d5a5f"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/IEEEtranSN.bst",
+      "sha256": "568f5ecee1bba358851d5aaa83adff758402bad0cfdc9ab4cb7f9b546083bf4d"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/IEEEtranS.bst",
+      "sha256": "810fa241745fc0e2956099c1fe8f5fa9c66930f9857980715ac07ace2f0318b6"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/IEEEexample.bib",
+      "sha256": "fa34a8b72d4e41458efbd5b2a36763547520824b055f10a64db87848da58bb0c"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/changelog.txt",
+      "sha256": "7ce9cc155009fd225a5a1dae42aa8ee9a7d86073de6cf39f6ffa5f659a454d8e"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/README",
+      "sha256": "797417f3c4f37349f24869ceaf015fac36d4d147262d17b2ce50b36f32e806a7"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/IEEEtranN.bst",
+      "sha256": "cd37a56e325947955b5ecc64d66c9699f3b633d0bb06e3ef8e4acaf3602a96fe"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/IEEEtranSA.bst",
+      "sha256": "d4cac8926ca8d193d3f2eda3af25d65d9dda571f0803e8c5832588e0ff7a4635"
+    },
+    {
+      "path": "upstream/IEEEtran/bibtex/IEEEabrv.bib",
+      "sha256": "46a9279202a6f7e641387e797381c2fd25e3a146256bac1c36097887555942df"
+    },
+    {
+      "path": "upstream/IEEEtran/IEEEtran.cls",
+      "sha256": "da751920a317ed318b7b5cd7fa585a6cc7d28502d457856382e9be24b10a3bd7"
+    },
+    {
+      "path": "upstream/IEEEtran/bare_jrnl_comsoc.tex",
+      "sha256": "8a397c36f6d482c1543f4fa679df05e5c0d99f213ca2604ff56a9fae334ccbf9"
+    },
+    {
+      "path": "upstream/IEEEtran/bare_jrnl_transmag.tex",
+      "sha256": "b9a7cdb60793bb3bf50be2b7071488ae0a3df68e3d7f51f3f66a82d3ff3aa9a6"
+    },
+    {
+      "path": "upstream/IEEEtran/bare_conf_compsoc.tex",
+      "sha256": "3579569baaea141dee8644c3858251fec6d2611bd48dabccea57b5d277cd345c"
+    },
+    {
+      "path": "upstream/IEEEtran/bare_adv.tex",
+      "sha256": "7df2595a68d8124ac0d24dff093f74c1f538c4dc4c96ed9aaeff00a3bf9b1428"
+    }
+  ],
+  "note": "Unmodified upstream source assets. Documentation PDFs and sample images omitted; no sample scientific content is installed into manuscripts."
+}

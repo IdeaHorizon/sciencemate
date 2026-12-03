@@ -21,10 +21,11 @@ import copy
 import json
 import logging
 import os
-import time as _time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+
+import httpx
 
 from . import context_view as _ctx_view
 from . import loop_hooks, tool_registry
@@ -152,17 +153,53 @@ _VOID_COMPLETION_MAX = int(os.environ.get("HARNESS_VOID_COMPLETION_MAX", "8") or
 _MIN_OUTPUT_TOKENS = int(os.environ.get("HARNESS_MIN_OUTPUT_TOKENS", "4096") or 4096)
 #: context 超限 400 的有界重试：每次重试前校准已被服务端权威数字修正过，
 #: 连撞两次以上 = 修正不收敛，是结构性问题，抛回上层归因。
+
+def interrupted_result(state, messages, *, where: str) -> LoopResult:
+    """Close the conversational protocol without claiming unknown tool effects."""
+    from core.cancellation import signal_for
+    signal = signal_for(state) or {"reason": "execution interrupted"}
+    pending = {}
+    for message in messages:
+        if message.role == "assistant":
+            for call in message.tool_calls or []:
+                pending[call["id"]] = (call.get("function") or {}).get("name", "unknown")
+        elif message.role == "tool":
+            pending.pop(message.tool_call_id, None)
+    for call_id, name in pending.items():
+        messages.append(
+            LLMMessage(
+                role="tool",
+                tool_call_id=call_id,
+                name=name,
+                content=json.dumps(
+                    {
+                        "status": "interrupted",
+                        "outcome": "unknown",
+                        "note": (
+                            "Execution interrupted before a result was recorded. "
+                            "Verify existing effects before retrying."
+                        ),
+                    }
+                ),
+            )
+        )
+    state.append_transcript("loop_cancelled", reason=signal.get("reason"),
+                            requested_by=signal.get("requested_by"), where=where)
+    _persist_messages_checkpoint(state, messages,
+                                 turn=int(state.hook_state.get("_current_turn") or 0))
+    return LoopResult(final_text=f"(interrupted: {signal.get('reason')})",
+        turns=int(state.hook_state.get("_current_turn") or 0), messages=messages,
+        status="cancelled", terminal_cause="external_kill",
+        cancel_meta={**signal, "cancelled_at": where,
+                     "cancelled_at_turn": int(state.hook_state.get("_current_turn") or 0)})
+
 _CTX400_MAX_RETRIES = 2
 
 
 
 async def _void_backoff_sleep(state, delay_s: float) -> None:
-    """空轮退避等待 —— 1s 切片，kill_signal 秒级生效（不吞信号，留给轮初检查）。"""
-    end = _time.monotonic() + delay_s
-    while _time.monotonic() < end:
-        await asyncio.sleep(min(1.0, max(0.0, end - _time.monotonic())))
-        if state.hook_state.get("kill_signal"):
-            return
+    from core.cancellation import run
+    await run(asyncio.sleep(delay_s), where="empty_response_backoff", state=state)
 
 
 # ── 请求可重建性（issue #734，抄 DSH「模型看到的一切都在日志里」）─────────
@@ -202,7 +239,12 @@ def _inject_notice(state, messages: list, *, turn: int, source: str,
     直接 `messages.append(framework_notice(...))` 会让那句话只活在内存里 ——
     transcript 重建不出请求，注入类事故只能靠抓真请求取证。"""
     from core.llm import framework_notice
-    messages.append(framework_notice(text))
+    message = framework_notice(text)
+    if source == "progress_breaker_warn":
+        from core.context_lifecycle import _slot
+        message.context_slot = "progress_warning"
+        messages[:] = [m for m in messages if _slot(m) != message.context_slot]
+    messages.append(message)
     state.append_transcript(
         "framework_notice_injected", turn=turn, source=source, text=text)
 
@@ -362,8 +404,10 @@ _TERMINAL_CAUSES: dict[str, tuple[str, str]] = {
     "progress_circuit_break":  (TERMINAL_FAILURE, "failed"),
     "hook_terminal_failed":    (TERMINAL_FAILURE, "failed"),
     "provider_void":           (TERMINAL_FAILURE, "void"),
+    "provider_protocol":       (TERMINAL_FAILURE, "incomplete"),
     "pause_event":             (TERMINAL_SUSPENDED, "paused"),
     "completion_suspended":    (TERMINAL_SUSPENDED, "suspended"),
+    "node_work_yield":         (TERMINAL_SUSPENDED, "suspended"),
     "unconfirmed_cancellation": (TERMINAL_FAILURE, "incomplete"),
 }
 
@@ -381,7 +425,7 @@ class LoopResult:
                      **或达到 max_turns（cause=turn_cap，kind=cancelled ——
                      旧词表分不开这两者，新读者请看 terminal_kind）**
       - "paused"：某个工具产生了 pause 事件，等待外部 resume（kind=suspended）
-      - "cancelled"：外部 kill_signal（cause=external_kill）
+      - "cancelled"：execution interruption（cause=external_kill）
       - "void"：空轮重试用尽（cause=provider_void，kind=failure —— provider 侧账）
       - "failed"：退化复读 / 协议熔断 / 进展熔断 / hook 判失败
     """
@@ -470,6 +514,9 @@ async def restore_pause(harness, state, messages, llm):
     path = state.root / "pause_pending.json"
     if path.exists():
         saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved.get("origin") == "runtime_phase":
+            from core.node_continuation import restore_parent
+            return await restore_parent(harness, state, messages, llm, saved)
         from core.child_dispatch import checkpoint
         from core.conversation_store import unresolved_tool_calls
         cursor = checkpoint(state) or {}
@@ -541,7 +588,8 @@ async def restore_pause(harness, state, messages, llm):
             if not already_accepted:
                 state.append_transcript("loop_resume", pending_tool_call_id=call_id,
                                         recovered_approval=True)
-            return await run_loop(harness, state, messages, llm)
+            from core.node_continuation import continue_node
+            return await continue_node(harness, state, messages, llm)
     if result.get("status") != "pause" or not isinstance(result.get("pause_event"), dict):
         raise ValueError("Paused run has no complete original question receipt")
     child_run_id = result.get("child_run_id")
@@ -557,9 +605,87 @@ async def restore_pause(harness, state, messages, llm):
             _persist_messages_checkpoint(state, messages, turn=saved["paused_at_turn"])
             if result.get("status") != "pause":
                 path.unlink(missing_ok=True)
-                return await run_loop(harness, state, messages, llm)
+                from core.node_continuation import continue_node
+                return await continue_node(harness, state, messages, llm)
     return _pause_loop(harness, state, messages, llm, call, result,
                        turn=saved["paused_at_turn"], all_tool_calls=[], max_turns=harness.max_turns)
+
+
+def recover_native_terminal(state, messages, *, since_turn):
+    """Recover only recorded Core failure facts, never infer a new verdict."""
+    path = state.transcript_path
+    if not path.is_file():
+        return None
+    last = None
+    causes = {"progress_circuit_break": "progress_circuit_break",
+              "protocol_circuit_break": "protocol_circuit_break",
+              "degenerate_repetition_break": "degenerate_repetition"}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        cause = causes.get(event.get("event"))
+        if event.get("event") == "loop_terminal_requested_by_hook" and event.get("status") == "failed":
+            cause = "hook_terminal_failed"
+        if event.get("event") == "loop_finished" and event.get("terminal_kind") == "failure":
+            candidate = event.get("terminal_cause")
+            if candidate in _TERMINAL_CAUSES and _TERMINAL_CAUSES[candidate][0] == TERMINAL_FAILURE:
+                cause = candidate
+        turn = event.get("turn", event.get("turns"))
+        if cause and type(turn) is int and turn >= since_turn:
+            last = (cause, turn, event.get("reason"))
+    if last is None:
+        return None
+    cause, turn, reason = last
+    return LoopResult(final_text=reason or f"Recovered the recorded Core termination: {cause}. Existing context/source is retained.",
+        turns=turn, max_turns=int(state.hook_state.get("_max_turns") or 0), messages=messages,
+        status=_TERMINAL_CAUSES[cause][1], terminal_cause=cause)
+
+
+def _acknowledged_work_yield(state, messages, names, *, start_turn, result_flag=""):
+    """Recover an actual successful batch boundary without another model turn."""
+    if not names:
+        return None
+    from core.conversation_store import tool_result_is_unconfirmed, unresolved_tool_calls
+    from core import cancellation
+    cancellation.check("agent_loop.restored_work_yield")
+    if unresolved_tool_calls(messages):
+        return None
+    terminal = recover_native_terminal(state, messages, since_turn=max(start_turn or 0, int(state.hook_state.get("_current_turn") or 0)))
+    if terminal is not None:
+        return terminal
+    index = next((i for i in range(len(messages) - 1, -1, -1)
+                  if messages[i].role == "assistant"), None)
+    if index is None or not messages[index].tool_calls:
+        return None
+    calls = messages[index].tool_calls
+    results = {message.tool_call_id: message for message in messages[index + 1:] if message.role == "tool"}
+    records = []
+    for call in calls:
+        result_message = results.get(call["id"])
+        if result_message is None:
+            return None
+        try:
+            value = json.loads(result_message.content)
+            args = call["function"].get("arguments") or "{}"
+            args = json.loads(args) if isinstance(args, str) else args
+        except (ValueError, TypeError):
+            return None
+        if tool_result_is_unconfirmed(value) or (isinstance(value, dict) and value.get("status") == "pause"):
+            return None
+        records.append({"name": call["function"]["name"], "args": args, "result": value,
+                        "tool_call_id": call["id"], "restored_from_acknowledged_batch": True})
+    if not any(row["name"] in names and isinstance(row["result"], dict)
+               and row["result"].get("status") == "success"
+               and (not result_flag or row["result"].get(result_flag) is True) for row in records):
+        return None
+    turn = max(start_turn or 0, int(state.hook_state.get("_current_turn") or 0))
+    _persist_messages_checkpoint(state, messages, turn=turn)
+    state.append_transcript("node_work_yield", turn=turn, source="restored_actual_batch",
+        provider_batch_acknowledged=True, tools=[row["name"] for row in records if row["name"] in names])
+    return LoopResult(final_text="", turns=turn, max_turns=int(state.hook_state.get("_max_turns") or 0),
+        tool_calls=records, messages=messages, status="suspended", terminal_cause="node_work_yield")
 
 
 async def run_loop(
@@ -567,6 +693,8 @@ async def run_loop(
     state: State,
     messages: list[LLMMessage],
     llm: LLMClient,
+    *, start_turn: int | None = None, yield_after_tools: tuple[str, ...] = (),
+    recover_tool_yield: bool = True, yield_result_flag: str = "",
 ) -> LoopResult:
     """run_loop 本体 + 取消收口（#284）。
 
@@ -576,13 +704,25 @@ async def run_loop(
     """
     from core import cancellation as _cancel
 
+    if start_turn is not None and (type(start_turn) is not int or start_turn < 0):
+        raise ValueError("A continued Core segment needs a nonnegative actual turn offset")
+    if not isinstance(yield_after_tools, (tuple, list)) or any(not isinstance(name, str) or not name for name in yield_after_tools):
+        raise ValueError("Work-yield tools must be an explicit runtime sequence of tool names")
+    if type(recover_tool_yield) is not bool or not isinstance(yield_result_flag, str):
+        raise ValueError("Work-yield recovery and result flag must have explicit boolean/string types")
+
     with _cancel.bind_run(state):
         try:
             from core.completion_driver import drive
 
             async def candidate_loop():
                 result = await restore_pause(harness, state, messages, llm)
-                return result if result is not None else await _run_loop_body(harness, state, messages, llm)
+                if result is not None:
+                    return result
+                recovered = (_acknowledged_work_yield(state, messages, yield_after_tools,
+                    start_turn=start_turn, result_flag=yield_result_flag) if recover_tool_yield else None)
+                return recovered if recovered is not None else await _run_loop_body(harness, state, messages, llm,
+                    start_turn=start_turn, yield_after_tools=yield_after_tools, yield_result_flag=yield_result_flag)
 
             result = await drive(harness, state, messages, llm, candidate_loop)
             # A stop may arrive during the last generation/tool/hook, after
@@ -590,27 +730,23 @@ async def run_loop(
             # loop_finished event, including direct callers without executor.
             if result.status != "cancelled":
                 _cancel.check("run_loop.result")
-        except _cancel.RunCancelled as e:
-            state.append_transcript(
-                "loop_cancelled_at_chokepoint",
-                where=e.where, reason=e.signal.get("reason"),
-                requested_by=e.signal.get("requested_by"),
-            )
-            _cancel.mark_cancelled(state, e.signal)
-            _turn = int(state.hook_state.get("_current_turn") or 0)
-            result = LoopResult(
-                max_turns=harness.max_turns,
-                final_text=f"(cancelled: {e.signal.get('reason') or 'run 已取消'})",
-                turns=_turn, tool_calls=[], messages=messages, status="cancelled",
-                terminal_cause="external_kill",
-                cancel_meta={**e.signal, "cancelled_at": e.where,
-                             "cancelled_at_turn": _turn},
-            )
+        except (_cancel.RunCancelled, asyncio.CancelledError) as exc:
+            if not _cancel.signal_for(state):
+                raise
+            result = interrupted_result(state, messages, where=getattr(exc, "where", "loop.await"))
         # 终局盖章（#735）：每一次 run_loop 返回（含 pause 挂起）在此留一条
         # 统一记录 —— 取证从此问一个事件，不用按九个终止路径各翻各的。
         from core.completion import configured
         from core.completion_driver import owned, publish_finished
-        if not configured(harness) or (not owned(state) and result.status != "suspended"):
+        if start_turn is not None and isinstance(state.hook_state.get("_node_work_segment"), dict):
+            # A real segment ending can commit before its adapter receives the
+            # return value. Preserve that actual candidate with its messages.
+            state.hook_state["_core_segment_receipt"] = {
+                "segment": dict(state.hook_state["_node_work_segment"]), "start_turn": start_turn,
+                "result": {key: getattr(result, key) for key in
+                    ("final_text", "turns", "tool_calls", "max_turns", "status", "terminal_cause", "terminal_kind", "cancel_meta")}}
+            _persist_messages_checkpoint(state, result.messages, turn=result.turns)
+        if result.terminal_cause != "node_work_yield" and (not configured(harness) or (not owned(state) and result.status != "suspended")):
             publish_finished(state, result)
         return result
 
@@ -620,6 +756,8 @@ async def _run_loop_body(
     state: State,
     messages: list[LLMMessage],
     llm: LLMClient,
+    *, start_turn: int | None = None, yield_after_tools: tuple[str, ...] = (),
+    yield_result_flag: str = "",
 ) -> LoopResult:
     """为单个节点跑一次 LLM 调用工具的循环。
 
@@ -662,7 +800,6 @@ async def _run_loop_body(
     # v3.4 context 真校准（其一）：tool schemas 每轮全量随请求发送但不在 messages
     # 里 —— 此前 summarizer 估算完全没数它（orchestrator 几十个工具是 E2E#2 本地
     # 132k vs 服务端 245.8k 差距的一大来源）。算一次落 hook_state 给 should_compress。
-    _summarizer.bind_context_model(state, llm)
     state.hook_state["_tool_schema_tokens"] = _summarizer.estimate_text_tokens(
         json.dumps(tool_schemas, ensure_ascii=False)) if tool_schemas else 0
 
@@ -726,7 +863,7 @@ async def _run_loop_body(
 
     from core.completion_driver import turn_offset
 
-    for turn in range(turn_offset(state) + 1, _max_turns + 1):
+    for turn in range(max(turn_offset(state), start_turn or 0) + 1, _max_turns + 1):
         # Resuming an approved tool finishes its owner hooks before the next
         # model turn. Honor a terminal owner result through this same exit.
         final_result = _hook_terminal_result(
@@ -764,37 +901,10 @@ async def _run_loop_body(
             harness=harness, state=state, messages=messages, turn=turn,
         )
 
-        # ── (-1) 外部 kill_signal 检查（最先做，比 summarizer / hook 都早）─────
-        # 写法：上层 / 主 harness 用 `cancel_node` 工具往本 run 的
-        # state.hook_state['kill_signal'] = {reason, requested_by} 写信号；
-        # 下一轮 turn 开始就被检测、立刻退出。不打断当前 tool 调用，保 message 一致。
-        kill_sig = state.hook_state.pop("kill_signal", None)
-        if kill_sig:
-            # #284：pop 掉之后信号就没了 —— 自定义 loop 再进来一次就看不到任何
-            # 取消痕迹，于是接着跑（实测 loop_cancelled 后 0.7ms 又起 recovery）。
-            # 固化成 run 级终态，咽喉检查照此拒绝后续调用。
-            from core import cancellation as _cancel
-            _cancel.mark_cancelled(state, kill_sig)
-            reason = kill_sig.get("reason") or "(no reason)"
-            requested_by = kill_sig.get("requested_by") or "external"
-            state.append_transcript(
-                "loop_cancelled", turn=turn,
-                reason=reason, requested_by=requested_by,
-            )
-            return LoopResult(
-                max_turns=_max_turns,
-                final_text=f"(cancelled at turn {turn}: {reason})",
-                turns=turn,
-                tool_calls=all_tool_calls,
-                messages=messages,
-                status="cancelled",
-                terminal_cause="external_kill",
-                cancel_meta={
-                    "reason": reason,
-                    "requested_by": requested_by,
-                    "cancelled_at_turn": turn,
-                },
-            )
+        from core.cancellation import check
+        check("loop.turn_start")
+        from core.workspace_runtime import refresh_context
+        refresh_context(state, messages)
 
         # A child can finish while the user is still talking to the scheduler.
         # Take the completed dialogue/tool results before the next model call.
@@ -846,7 +956,7 @@ async def _run_loop_body(
             if unresolved:
                 state.append_transcript("tool_outcome_unconfirmed", calls=unresolved,
                                         do_not_resubmit=True)
-                if harness.node_type != "_orchestrator":
+                if harness.node_type != "_orchestrator" and not state.is_conversational_owner:
                     raise UnconfirmedToolOutcome("Original child action still needs reconciliation")
                 _inject_notice(state, messages, turn=turn, source="tool_outcome_unconfirmed",
                     text="以下原动作的结果尚未确认：" + json.dumps(unresolved, ensure_ascii=False)
@@ -898,7 +1008,7 @@ async def _run_loop_body(
         #   该**软提醒**"花得多了、若接近完成请收尾"，不该杀合法重活。
         # 所以：token 预算改为 warn-only（一次），移除累计硬停；硬边界交给 max_turns。
         _tl = int(getattr(state, "tokens_limit", 0) or 0)
-        if state.node_type == "_orchestrator":
+        if state.node_type == "_orchestrator" or state.is_conversational_owner:
             _tl = 0    # 协调者计数是全项目 rollup，不适用 per-node 预算
         if _tl > 0 and state.tokens_used >= _tl and not state.hook_state.get("_budget_warned"):
             state.hook_state["_budget_warned"] = True
@@ -914,6 +1024,9 @@ async def _run_loop_body(
                 tokens_used=state.tokens_used, tokens_limit=_tl,
             )
 
+        from .llm import bind_model_request, model_request_identity
+        request_llm = await bind_model_request(llm)
+        _summarizer.bind_context_model(state, request_llm)
         # ── 轮事务边界（E2E-5a 空响应发散循环的根因修复）────────────────────
         # 不变量：**失败的转移不许提交状态**。一轮什么也没产出（无工具调用、
         # 无正文），messages 必须逐字节回到本轮开始前 —— 否则重试不是"相同的
@@ -953,24 +1066,21 @@ async def _run_loop_body(
                 contents=[m.content or "" for m in pre_msgs],   # #734 全文
                 messages=[msg_to_jsonable(m) for m in pre_msgs],
             )
-        # Snapshot hooks replace previous rendered values, including with an
-        # empty view. Measure the request that will actually be sent.
-        from .llm import normalize_request_messages
-        render_context_change(state, messages, normalize_request_messages(messages),
-                              turn=turn, source="provider_message_normalization")
-        # Context is measured and compacted after all hooks have rendered the
-        # request. No hook may silently re-inflate a previously checked view.
-        should_compress, est_tokens = _summarizer.should_compress(
-            harness, messages, turn, state=state, output_tokens=_output_budget)
-        if should_compress:
-            new_messages = await _summarizer.run_summarizer(
-                harness, state, messages, llm, turn, est_tokens, output_tokens=_output_budget)
-            render_context_change(state, messages, new_messages, turn=turn, source="context_compaction")
+        # A restored, acknowledged tool batch can already own a terminal result.
+        # Honor the owner's hook before starting a new provider request.
+        final_result = _hook_terminal_result(harness, state, messages, turn, all_tool_calls)
+        if final_result is not None:
+            break
+        from .context_lifecycle import prepare_request_client
+        request_llm, compacted = await prepare_request_client(
+            harness, state, messages, llm, turn=turn, output_tokens=_output_budget)
+        if compacted:
             _turn_rollback_messages = list(messages)
             _turn_rollback_len = len(messages)
-        render_context_change(state, messages, normalize_request_messages(messages),
-                              turn=turn, source="provider_message_normalization")
-        _local_prompt_est = _summarizer.estimate_tokens(messages)
+        model_binding = model_request_identity(request_llm)
+        if model_binding != state.hook_state.get("model_binding"):
+            state.append_transcript("model_binding_applied", turn=turn, model_binding=model_binding)
+            state.hook_state["model_binding"] = model_binding
 
         # ── (1.5) 发送前不变量：这份请求必须装得下 ──────────────────────
         # 渲染出的 context ≤ 窗口是本框架的可证性质，不是撞上 400 再救的火。
@@ -1023,25 +1133,49 @@ async def _run_loop_body(
                 )
                 break
 
+        # Keep full canonical state through compaction and the last LRU pass.
+        # Only now may an owner remove a proven duplicate from its own slot in
+        # a disposable request view. The checkpoint/rollback view stays full.
+        _request_messages = loop_hooks.place_background_snapshots(hooks, loop_hooks.project_final_request(hooks, ctx))
+        if _request_messages is not messages:
+            try:
+                state.append_transcript(
+                    "final_request_projection", turn=turn, request_only=True,
+                    canonical_digest=digest_messages(messages)[1],
+                    request_digest=digest_messages(_request_messages)[1],
+                    splices=[{"start": i, "delete": 1, "messages": [msg_to_jsonable(after)]}
+                             for i, (before, after) in reversed(list(enumerate(zip(messages, _request_messages))))
+                             if before != after],
+                )
+            except Exception:
+                # An optional request observation cannot veto the run or leave
+                # an unjournaled divergent request. Keep the full safe view.
+                _request_messages = messages
         from .context_lifecycle import RequestContext
-        _request_context = RequestContext.measure(harness, state, messages,
+        _request_context = RequestContext.measure(harness, state, _request_messages,
                                                   output_tokens=_send_output_budget)
         _local_prompt_est = _request_context.message_tokens
         # ── (2) LLM 调用 ────────────────────────────────────────────
-        _req_bytes, _req_digest = digest_messages(messages)
+        _req_bytes, _req_digest = digest_messages(_request_messages)
         state.append_transcript(
-            "llm_request", turn=turn, n_messages=len(messages),
+            "llm_request", turn=turn, n_messages=len(_request_messages),
             request_bytes=_req_bytes, request_digest=_req_digest,
-            n_tools=len(tool_schemas or []))
+            n_tools=len(tool_schemas or []), model_binding=model_binding)
         try:
-            response = await llm.chat(
-                messages,
+            response = await request_llm.chat(
+                _request_messages,
                 tools=tool_schemas if tool_schemas else None,
                 max_tokens=_send_output_budget,
                 temperature=harness.temperature,
                 timeout=harness.llm_timeout_s,        # v1.4: owner_config 可 override（None = 用 LLMClient default）
                 max_retries=harness.llm_max_retries,  # v2.x: owner_config 可 override transient 错重试次数
             )
+        except httpx.ReadTimeout as exc:
+            # Bind to this generation boundary. A timeout inside a tool may
+            # have an unknown side effect and carries no such observation.
+            exc.interrupted_model_request = {"run_id": state.run_id, "turn": turn,
+                                             "request_digest": _req_digest}
+            raise
         except LLMHTTPError as _http_exc:
             # context 超限 400 是**框架自己的估算错了**的权威证据，不是节点故障。
             # 服务端在报错正文里给了真实数字（窗口、实收 input tokens）——
@@ -1092,7 +1226,7 @@ async def _run_loop_body(
                                         tool_call_id=call["id"], turn=turn)
             occupied_ids.add(call.get("id"))
         state.append_transcript(
-            "llm_response", turn=turn,
+            "llm_response", turn=turn, model_binding=getattr(response, "model_binding", None),
             finish_reason=response.finish_reason,
             # 模型这一轮写的话要**完整**记下来。它是用户唯一能看懂"它现在在干嘛、
             # 为什么突然换方向"的东西 —— UI 上那一串工具名回答不了这个问题。
@@ -1139,9 +1273,9 @@ async def _run_loop_body(
                     run_id=getattr(state, "run_id", None),
                     node_type=harness.node_type,
                     provider=cost_ledger.provider_label(
-                        getattr(llm, "base_url", None)
+                        getattr(request_llm, "base_url", None)
                     ),
-                    model=getattr(llm, "model", None),
+                    model=getattr(request_llm, "model", None),
                     usage=response.usage,
                     turn=turn,
                 )
@@ -1172,14 +1306,14 @@ async def _run_loop_body(
         # ── 这一次请求把窗口占到了哪里（给人看的那份）──────────────────────
         # 界面上"当前上下文 xx / 窗口 · 到 70% 自动压缩"读的就是这条。放在
         # 校准更新**之后**：服务端刚报的 prompt_tokens 已经喂进观测比，报告里
-        # 的 effective 与下一轮 should_compress 用的是同一个系数。`messages`
-        # 此刻仍是发出去的那份请求（assistant 回复在下面才追加）。
+        # 的 effective 与下一轮 should_compress 用的是同一个系数。
+        # 量实际发送视图；canonical messages 保留完整来源槽供恢复与下轮压缩。
         # 旁路观测：报告算不出来只记 warning，不能让一轮因为一条展示事件死掉。
         try:
             state.append_transcript(
                 "context_window", turn=turn, request_digest=_req_digest,
                 **_summarizer.context_window_report(
-                    harness, state, messages,
+                    harness, state, _request_messages,
                     request=_request_context,
                     server_prompt_tokens=(
                         response.usage.get("prompt_tokens")
@@ -1527,10 +1661,10 @@ async def _run_loop_body(
                 turns=turn,
                 tool_calls=all_tool_calls,
                 messages=messages,
-                status="void" if state.hook_state.get("_void_turn_final") else "completed",
-                terminal_cause=("provider_void"
-                                if state.hook_state.get("_void_turn_final")
-                                else "model_finished"),
+                status=("void" if state.hook_state.get("_void_turn_final") else
+                        "incomplete" if getattr(response, "protocol_leak", False) else "completed"),
+                terminal_cause=("provider_void" if state.hook_state.get("_void_turn_final") else
+                                "provider_protocol" if getattr(response, "protocol_leak", False) else "model_finished"),
             )
             break
 
@@ -1550,6 +1684,7 @@ async def _run_loop_body(
 
             tool_name = canonical_tool_name(call["function"]["name"])
             raw_args = call["function"].get("arguments") or "{}"
+            reused_read_content = None
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
             except json.JSONDecodeError as e:
@@ -1592,9 +1727,14 @@ async def _run_loop_body(
                     _executed_for_real = _cached is None
                     if _cached is not None:
                         result = _cached
+                        if _cached.get("already_in_context") and _view is not None:
+                            reused_read_content = _view.live_read_content(tool_name, args, messages, call["id"])
+                            if reused_read_content is not None:
+                                result = json.loads(reused_read_content)
                         state.append_transcript(
                             "tool_call_cache_hit", turn=turn, name=tool_name,
                             repeat_count=_cached.get("repeat_count"),
+                            reused_exact_read=reused_read_content is not None,
                             escalated=(_cached.get("status") == "error"),
                         )
                         state.tool_calls_made += 1
@@ -1626,7 +1766,7 @@ async def _run_loop_body(
             # 合法；resume 时把这条的 content 替换成 user 的真实回答）。
             # 先算：事件和 messages 必须共用同一份序列化（#734 —— 记的就是
             # append 的那份，不是另一次近似）。
-            _tool_content = json.dumps(result, ensure_ascii=False, default=str)
+            _tool_content = reused_read_content if reused_read_content is not None else json.dumps(result, ensure_ascii=False, default=str)
             state.append_transcript(
                 "tool_result", turn=turn, name=tool_name, result_preview=_brief(result),
                 tool_call_id=call["id"], content=_tool_content,
@@ -1648,11 +1788,12 @@ async def _run_loop_body(
             # **立刻**变墓碑。所以"读一百次"和"读一次"占一样的 context ——
             # 控体积不再需要任何"惩罚重复"的机制。
             #
-            # ⚠️ 只登记**真执行过**的结果。缓存命中时回的是一句"结果已经在上文"
-            # 的指针，它不是内容 —— 把它当新副本登记，会立刻把它指向的那份真
-            # 副本挤成墓碑，指针于是指向一块墓碑（实测：连读 8 次之后 context
-            # 里一份完整结果都不剩）。
-            if _executed_for_real and (_view := _ctx_view.get(state)) is not None:
+            # Exact cached producer bytes become the new live copy. A cache
+            # directive or pointer has no power to evict the original result.
+            if reused_read_content is not None:
+                _view.move_live_read(tool_name, args, call["id"])
+                messages[:] = _view.apply(messages)
+            elif _executed_for_real and (_view := _ctx_view.get(state)) is not None:
                 _view.note_result(
                     tool_name=tool_name, args=args, tool_call_id=call["id"],
                     content=_tool_content, turn=turn,
@@ -1722,6 +1863,15 @@ async def _run_loop_body(
                            text=_decision.diagnosis)
 
         # ── (5) on_turn_end hooks 注入 ────────────────────────────────
+        from core.tool_consequences import take_workspace_consequences
+        consequences = take_workspace_consequences(state)
+        if consequences:
+            from shared.lib.external_content import frame_payload
+            _inject_notice(state, messages, turn=turn, source="workspace_consequences",
+                text=json.dumps(frame_payload({"observations": consequences}, via="resources",
+                    source="Actual workspace consequences; execution and scientific success are separate"),
+                    ensure_ascii=False))
+
         post_msgs = await loop_hooks.run_on_turn_end(hooks, ctx)
         if post_msgs:
             for m in post_msgs:
@@ -1770,6 +1920,9 @@ async def _run_loop_body(
                 terminal_cause="progress_circuit_break",
             )
             break
+        if _progress.stall_streak == 0:
+            from core.context_lifecycle import _slot
+            messages[:] = [m for m in messages if _slot(m) != "progress_warning"]
         if _progress.should_warn:
             _inject_notice(state, messages, turn=turn,
                            source="progress_breaker_warn",
@@ -1797,6 +1950,25 @@ async def _run_loop_body(
         state.append_transcript(
             "turn_transition", turn=turn, reason="tool_calls_executed",
             n_tool_calls=len(response.tool_calls or []))
+        if yield_after_tools and any(row["name"] in yield_after_tools
+                and isinstance(row.get("result"), dict) and row["result"].get("status") == "success"
+                and (not yield_result_flag or row["result"].get(yield_result_flag) is True)
+                for row in ctx.tool_call_records):
+            from core.conversation_store import unresolved_tool_calls, tool_result_is_unconfirmed
+            from core import cancellation
+            cancellation.check("agent_loop.node_work_yield")
+            if (not unresolved_tool_calls(messages)
+                    and not any(tool_result_is_unconfirmed(row.get("result")) for row in ctx.tool_call_records)):
+                # All actual effects/results in this provider batch are saved.
+                # This yields runtime ownership, not a final answer, approval,
+                # human pause or invented assistant/tool exchange.
+                _persist_messages_checkpoint(state, messages, turn=turn)
+                state.append_transcript("node_work_yield", turn=turn,
+                    tools=[row["name"] for row in ctx.tool_call_records if row["name"] in yield_after_tools],
+                    source="explicit_runtime_segment", provider_batch_acknowledged=True)
+                final_result = LoopResult(final_text="", turns=turn, max_turns=_max_turns,
+                    tool_calls=all_tool_calls, messages=messages, status="suspended", terminal_cause="node_work_yield")
+                break
 
     # 触碰到 max_turns（无限制模式不会触发；除非 LLM / API 真的卡死）
     if final_result is None:
@@ -2135,6 +2307,9 @@ async def resume_loop(ctx: PausedRunContext, response_text: str,
     tool_result 后，run_loop 内不会重新写这条（它检查 messages[-1].role != 'tool'
     才进下一轮 LLM），所以 LLM 下一轮会自然看到完整的工具结果序列。
     """
+    from core.node_continuation import continue_node, resume_parent_answer
+    if (ctx.pause_event.metadata or {}).get("runtime_phase_parent"):
+        return await resume_parent_answer(ctx, response_text)
     from core import approvals
     if (ctx.pause_event.metadata or {}).get("type") in approvals.PERMISSION_TYPES:
         result = await approvals.resume(ctx, response_text)
@@ -2165,7 +2340,7 @@ async def resume_loop(ctx: PausedRunContext, response_text: str,
                         if c.get("id") == ctx.pending_tool_call_id)
             return _pause_loop(ctx.harness, ctx.state, ctx.messages, ctx.llm, call, result,
                 turn=1, all_tool_calls=[], max_turns=ctx.harness.max_turns)
-        return await run_loop(ctx.harness, ctx.state, ctx.messages, ctx.llm)
+        return await continue_node(ctx.harness, ctx.state, ctx.messages, ctx.llm)
 
     # 1. 找到 pending tool_result 并替换 content
     target_id = ctx.pending_tool_call_id
@@ -2211,7 +2386,7 @@ async def resume_loop(ctx: PausedRunContext, response_text: str,
         # `_max_turns` 是 run_loop 里的局部名，这里从来没有它 —— 这条失败路径自 08-13 起
         # 一走就是 NameError，「resume 失败」被一个崩溃盖住（#1254 测试里撞出来的）。
         return LoopResult(
-            max_turns=int(getattr(ctx.harness, "max_turns", 0) or 0),
+            max_turns=ctx.harness.max_turns,
             final_text="(resume 失败：找不到 pending tool_call)",
             turns=0,
             messages=ctx.messages,
@@ -2222,4 +2397,4 @@ async def resume_loop(ctx: PausedRunContext, response_text: str,
     end_pause(ctx, response_preview=response_text, recorded_decision=recorded_decision)
 
     # 3. 继续 run_loop
-    return await run_loop(ctx.harness, ctx.state, ctx.messages, ctx.llm)
+    return await continue_node(ctx.harness, ctx.state, ctx.messages, ctx.llm)

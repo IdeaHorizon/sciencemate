@@ -161,7 +161,8 @@ class JobRecord:
 
 
 def _jobs_path(state: Any) -> Path | None:
-    root = getattr(state, "project_root", None)
+    from core.workspace_runtime import identity
+    root = identity(state).get("project_runtime_path") or getattr(state, "project_root", None)
     return Path(root) / _JOBS_FILE if root else None
 
 

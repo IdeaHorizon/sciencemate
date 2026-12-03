@@ -75,6 +75,20 @@ def dispatch_anchors(checkpoint: dict | None) -> dict[str, str]:
     return anchors
 
 
+def _place_tool_receipt(messages, actual):
+    call_id = actual.tool_call_id
+    index = next((i for i, m in enumerate(messages)
+                  if m.role == "tool" and m.tool_call_id == call_id), None)
+    if index is None:
+        index = next(i + 1 for i, m in enumerate(messages)
+                     if any(c.get("id") == call_id for c in (m.tool_calls or [])))
+        while index < len(messages) and messages[index].role == "tool":
+            index += 1
+        messages.insert(index, actual)
+    else:
+        messages[index] = actual
+
+
 def restore_recorded_tool_results(state, messages, *, turn: int,
                                   checkpoint: dict | None = None) -> None:
     """Recover confirmed results from the existing transcript, never rerun effects."""
@@ -109,16 +123,7 @@ def restore_recorded_tool_results(state, messages, *, turn: int,
     for call_id, record in results.items():
         actual = LLMMessage(role="tool", tool_call_id=call_id, name=record.get("name"),
                             content=record["content"])
-        index = next((i for i, m in enumerate(updated)
-                      if m.role == "tool" and m.tool_call_id == call_id), None)
-        if index is None:
-            index = next(i + 1 for i, m in enumerate(updated)
-                         if any(c.get("id") == call_id for c in (m.tool_calls or [])))
-            while index < len(updated) and updated[index].role == "tool":
-                index += 1
-            updated.insert(index, actual)
-        else:
-            updated[index] = actual
+        _place_tool_receipt(updated, actual)
     render_context_change(state, messages, updated, turn=turn, source="recorded_tool_result_restored")
 
 
@@ -151,18 +156,92 @@ def retire_undispatched_calls(state, messages, *, checkpoint: dict | None,
                             content=json.dumps({"status": "deferred", "executed": False,
                                 "note": "Planned call was not dispatched before interruption. "
                                         "Replan from the confirmed results."}))
-        index = next((i for i, m in enumerate(updated)
-                      if m.role == "tool" and m.tool_call_id == call_id), None)
-        if index is None:
-            index = next(i + 1 for i, m in enumerate(updated)
-                         if any(c.get("id") == call_id for c in (m.tool_calls or [])))
-            while index < len(updated) and updated[index].role == "tool":
-                index += 1
-            updated.insert(index, actual)
-        else:
-            updated[index] = actual
+        _place_tool_receipt(updated, actual)
     render_context_change(state, messages, updated, turn=turn, source="undispatched_calls_retired")
     return True
+
+
+def retire_cancelled_dispatches(state, messages, cancelled_run_ids):
+    """Settle the cancelled local continuation before any recovery owner can execute.
+
+    The App owns cancellation. The checkpoint owns the original tool and child
+    identities. Known tool results survive, as do external jobs and their files.
+    """
+    from core import child_dispatch, job_wait
+    from datetime import datetime
+
+    saved = child_dispatch.checkpoint(state)
+    if not saved or not cancelled_run_ids:
+        return
+    handles = saved.get("child_dispatches", {})
+    pending = unresolved_tool_calls(messages)
+    wait = job_wait.load(state)
+    if not (pending or handles or wait):
+        return
+    owner = saved.get("platform_run_id")
+    dispatch_owners = {}
+    if not owner or any(not record.get("platform_run_id") for record in handles.values()):
+        # Legacy checkpoints predate the durable App run ID. Reconstruct only
+        # from the session's actual request and dispatch events up to this write.
+        through = saved.get("written_at")
+        if through and state.transcript_path.is_file():
+            boundary = datetime.fromisoformat(through.replace("Z", "+00:00"))
+            current = None
+            with state.transcript_path.open() as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        if datetime.fromisoformat(row["at"].replace("Z", "+00:00")) > boundary:
+                            break
+                    except (KeyError, ValueError, TypeError):
+                        continue
+                    if row.get("event") == "platform_request_start":
+                        operation, _, run_id = str(row.get("request_id") or "").partition("-")
+                        current = run_id if operation in {"turn", "unattended"} else None
+                    if row.get("event") == "subagent_call_start":
+                        dispatch_owners[row.get("dispatch_id")] = current
+            owner = owner or current
+    retired = {}
+    for key, row in handles.items():
+        handle_owner = row.get("platform_run_id") or dispatch_owners.get(key)
+        # The dispatch was attached after written_at, without changing that
+        # timestamp. The in-flight foreground cursor identifies its owner.
+        if not handle_owner and row.get("call_id") == saved.get("tool_dispatch"):
+            handle_owner = owner
+        if handle_owner in cancelled_run_ids:
+            retired[key] = row
+    cancelled_owner = owner in cancelled_run_ids
+    if not (cancelled_owner or retired):
+        return
+    restore_recorded_tool_results(state, messages, turn=0, checkpoint=saved)
+    pending = unresolved_tool_calls(messages)
+    saved_pending = unresolved_tool_calls([jsonable_to_msg(m) for m in saved.get("messages", [])])
+    call_ids = {row.get("call_id") for row in retired.values()}
+    if cancelled_owner:
+        call_ids.update(saved_pending)
+    updated = list(messages)
+    for call_id in call_ids:
+        if call_id in pending:
+            result = {"status": "cancelled", "local_continuation_cancelled": True,
+                      "physical_outcome": "unconfirmed", "do_not_resubmit": True}
+            _place_tool_receipt(updated, LLMMessage(role="tool", tool_call_id=call_id,
+                                name=pending[call_id], content=json.dumps(result)))
+    render_context_change(state, messages, updated, turn=0, source="app_run_cancelled")
+    if wait and wait.get("tool_call_id") in call_ids:
+        job_wait.acknowledge(state)
+    if not retired and not (set(pending) & call_ids):
+        return
+    kept = {key: row for key, row in handles.items() if key not in retired}
+    anchors = {key: at for key, at in dispatch_anchors(saved).items() if key not in call_ids}
+    saved.update(messages=[msg_to_jsonable(m) for m in messages], child_dispatches=kept,
+                 tool_dispatches=anchors)
+    if saved.get("tool_dispatch") in call_ids:
+        saved["tool_dispatch"] = None
+    write_snapshot(checkpoint_path(state), saved)
+    state._child_dispatches = kept
+    state._tool_dispatches = anchors
+    state.append_transcript("cancelled_dispatches_retired", owner=owner,
+                            calls=sorted(key for key in call_ids if key), dispatches=sorted(retired))
 
 
 async def reconcile_reentrant_calls(state, messages, *, turn: int):
@@ -527,6 +606,7 @@ def state_snapshot(state: State) -> dict:
         "tenant_id": state.tenant_id,
         "project_id": state.project_id,
         "session_id": state.session_id,
+        "platform_run_id": getattr(state, "platform_run_id", None),
         "tokens_used": state.tokens_used,
         "tool_calls_made": state.tool_calls_made,
         "scratchpad": state.scratchpad,
@@ -586,6 +666,9 @@ def load_conversation(state: State, *, restore_state: bool = True) -> list[LLMMe
     counters, pending interjections or scratchpad. A damaged file can fall back
     to the other saved snapshot.
     """
+    if restore_state:
+        from core.cancellation import restore
+        restore(state)
     path = conversation_path(state)
     cp_path = checkpoint_path(state)
     conv_mtime = path.stat().st_mtime if path.exists() else -1.0
@@ -625,5 +708,7 @@ def load_conversation(state: State, *, restore_state: bool = True) -> list[LLMMe
                                 record_origins=restore_state)
 
     restore_snapshot(state, data)
+    from core.cancellation import restore
+    restore(state)
     return restore_messages(state, data.get("messages", []), through=data.get("written_at"),
                             record_origins=restore_state)

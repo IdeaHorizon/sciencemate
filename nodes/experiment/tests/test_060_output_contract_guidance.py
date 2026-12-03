@@ -15,8 +15,8 @@ def test_shared_save_and_freeze_describe_the_same_scoped_finish_contract():
         assert SAVE_GATE_CONTRACTS[kind] == FREEZE_GATE_CONTRACTS[kind] == contract
     for name in ("save_artifact", "freeze_artifact"):
         assert contract["experiment_v3_delivery"] in _REGISTRY.tools[name].description
-    assert "仅对 Experiment v3" in contract["experiment_v3_delivery"]
-    assert "其他节点" in contract["experiment_v3_delivery"]
+    assert "不是执行或结束许可" in contract["experiment_v3_delivery"]
+    assert "不要求每个任务都生成三件套" in contract["experiment_v3_delivery"]
 
 
 def test_initial_one_page_uses_the_same_delivery_contract(tmp_path):

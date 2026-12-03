@@ -114,15 +114,12 @@ def compare_execution_parameters(
             "blocking_reasons": ["execution_contract_invalid"],
         }
 
-    declared_contract = contract.get("execution_contract")
+    from core.prereg_parameters import declared_execution_contract, valid_execution_contract
+
+    declared_contract = declared_execution_contract(contract)
     structured_contract = declared_contract is not None
     if structured_contract:
-        if not (
-            isinstance(declared_contract, dict)
-            and declared_contract.get("version") == 1
-            and isinstance(declared_contract.get("scientific_params"), dict)
-            and isinstance(declared_contract.get("runtime_params", {}), dict)
-        ):
+        if not valid_execution_contract(declared_contract):
             return {
                 "passed": False,
                 "reason": _invalid_contract_reason,

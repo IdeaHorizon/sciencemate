@@ -30,7 +30,8 @@ async def test_specialist_findings_keep_their_scope_evidence_and_rubric_version(
         node_inputs={"source_node_type": "observation", "artifact_id": subject["id"]},
     )
     assert REVIEW_PRINCIPLES in messages[0].content
-    assert "sampling_and_counterevidence" in "\n".join(m.content or "" for m in messages)
+    actual_spec = Path("nodes/observation/review_spec.md").read_text(encoding="utf-8").strip()
+    assert actual_spec in "\n".join(m.content or "" for m in messages)
     await compose(
         state,
         "set_verdict",

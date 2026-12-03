@@ -65,13 +65,19 @@ def resolve_custom_loop(node_type: str,
             )
             return None
     path = _nodes_dir(base_dir) / node_type / "agent_loop.py"
-    mod_name = f"_custom_loop_{node_type}"
     try:
-        spec = importlib.util.spec_from_file_location(mod_name, path)
-        if spec is None or spec.loader is None:
-            return None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        if base_dir is None:
+            # The installed nodes are Python packages. A top-level file alias
+            # loses relative imports and creates a second set of module globals.
+            mod = importlib.import_module(f"nodes.{node_type}.agent_loop")
+            if Path(mod.__file__).resolve() != path.resolve():
+                raise ImportError(f"Custom loop resolved outside the active runtime: {mod.__file__}")
+        else:
+            spec = importlib.util.spec_from_file_location(f"_custom_loop_{node_type}", path)
+            if spec is None or spec.loader is None:
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
     except Exception as e:
         log.warning("Custom agent_loop for %s import 失败：%s", node_type, e)
         return None
@@ -97,7 +103,8 @@ def runs_the_framework_loop(node_type: str, base_dir: Path | None = None) -> boo
     （没有轮，跨轮笔记无处落地）。判据集中在这一处，三道闸各自复制一份就是
     三个会各自演化的答案。
     """
-    return resolve_custom_loop(node_type, base_dir) is None
+    loop = resolve_custom_loop(node_type, base_dir)
+    return loop is None or getattr(loop, "uses_framework_loop", False)
 
 
 def list_nodes_with_custom_loop(base_dir: Path | None = None) -> list[str]:

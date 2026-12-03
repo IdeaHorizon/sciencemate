@@ -70,13 +70,13 @@ def test_snapshot_preserves_case_and_excludes_symlink_descendants(tmp_path):
     root = tmp_path / "output"
     root.mkdir()
     (root / "Result").write_bytes(b"upper")
-    (root / "result").write_bytes(b"lower")
+    (root / "other-result").write_bytes(b"lower")
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "private").write_bytes(b"secret")
     (root / "linked").symlink_to(outside, target_is_directory=True)
     snap = json.loads(run("snapshot", {"roots": [str(root)]}).stdout)
-    assert str(root / "Result") in snap["entries"] and str(root / "result") in snap["entries"]
+    assert str(root / "Result") in snap["entries"] and str(root / "other-result") in snap["entries"]
     assert str(root / "linked" / "private") not in snap["entries"]
     assert snap["entries"][str(root / "linked")]["kind"] == "symlink"
 
@@ -113,3 +113,15 @@ def test_identity_is_checked_in_same_helper_before_remote_writes(tmp_path, monke
         assert result.returncode != 0 and not target.exists()
     assert run("prepare", {"bootstrap": str(target), "expected_identity": {
         "user": actual_user, "cluster": "actual-cluster"}}).returncode == 0
+
+
+def test_snapshot_preserves_distinct_case_when_the_filesystem_can_represent_it(tmp_path):
+    root = tmp_path / "case-output"
+    root.mkdir()
+    upper, lower = root / "Result", root / "result"
+    upper.write_bytes(b"upper")
+    if lower.exists():
+        pytest.skip("host filesystem cannot represent two names differing only by case")
+    lower.write_bytes(b"lower")
+    snapshot = json.loads(run("snapshot", {"roots": [str(root)]}).stdout)
+    assert str(upper) in snapshot["entries"] and str(lower) in snapshot["entries"]

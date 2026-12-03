@@ -338,6 +338,7 @@ async def _audit_hypothesis_vs_conclusions(
 register_tool(
     ToolDefinition(
         name="audit_hypothesis_vs_conclusions",
+        internal_only=True,
         description=(
             "审核候选 hypothesis 是否复述 survey 论文结论、参考论文原文或 KB validated claim。\n\n"
             "**Use when**（analysis 节点必调，在 score_hypothesis_innovation 之前或之后）：\n"

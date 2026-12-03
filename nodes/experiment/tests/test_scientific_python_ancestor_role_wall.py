@@ -1,4 +1,4 @@
-"""祖先可写角色（包住 run_root 的 approved_write_root）不能把写权限带回 run_root。"""
+"""A real owned ancestor capability remains bounded by the control root wall."""
 from __future__ import annotations
 
 import asyncio
@@ -23,19 +23,17 @@ def _approve_ancestor(state, run_root):
     return ancestor
 
 
-def test_ancestor_approved_root_is_not_replayed_writable(tmp_path) -> None:
+def test_owned_ancestor_is_writable_without_reopening_control(tmp_path) -> None:
     state, run_root = _scientific_primary_state(tmp_path)
     (run_root / ".python-scratch" / "tmp").mkdir(parents=True)
     ancestor = _approve_ancestor(state, run_root)
     writable, _readonly = python_sandbox_roots(state, str(ancestor))
-    assert ancestor not in writable, writable
-    assert all(
-        p == run_root / ".python-scratch" or not run_root.is_relative_to(p)
-        for p in writable
-    ), writable
+    assert ancestor in writable, writable
+    assert state.root not in writable
+    assert state.root in _readonly
 
 
-def test_ancestor_approved_root_cwd_cannot_write_run_root(tmp_path) -> None:
+def test_owned_ancestor_cwd_can_write_owned_result(tmp_path) -> None:
     available, reason = sandbox.availability()
     if not available:
         pytest.skip(f"native write-boundary backend unavailable: {reason}")
@@ -53,6 +51,7 @@ def test_ancestor_approved_root_cwd_cannot_write_run_root(tmp_path) -> None:
         result = asyncio.run(safe_bash._safe_execute_python(
             state, code, cwd=str(ancestor), timeout=30))
         assert "entered-ancestor" in str(result.get("stdout_tail") or ""), result
-        assert not target.exists(), result
+        assert result["status"] == "success", result
+        assert target.exists(), result
     finally:
         _evict_attempt(state)

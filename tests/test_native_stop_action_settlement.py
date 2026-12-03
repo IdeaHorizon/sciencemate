@@ -1,5 +1,7 @@
 """A stopped Experiment action must settle after its actual process tree exits."""
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import shlex
 import sys
@@ -26,7 +28,7 @@ async def test_stop_reaps_payload_and_descendant_before_action_is_settled(
     monkeypatch.setenv(isolation.EXECUTOR_ENV, native)
     isolation._reset_for_tests()
     state = State.new("experiment", tmp_path / "runs")
-    state.kill_event = asyncio.Event()
+    _test_cancellation.execution_for(state).event = asyncio.Event()
     ledger.open_ledger(state, write=True, bootstrap=True)
     ledger.mark_bootstrap_ready(state)
     work = tmp_path / "work"
@@ -65,7 +67,7 @@ async def test_stop_reaps_payload_and_descendant_before_action_is_settled(
         assert (work / "child.pid").exists(), await task
         pids = [int((work / name).read_text()) for name in ("parent.pid", "child.pid")]
         if how == "signal":
-            state.kill_event.set()
+            _test_cancellation.execution_for(state).interrupt({"reason": "test stop", "requested_by": "test"})
             result = await asyncio.wait_for(task, 10)
             assert result["status"] == "cancelled", result
         else:

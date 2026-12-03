@@ -136,6 +136,9 @@ def test_approved_unfrozen_manuscript_is_owed(worktree):
     assert o.owed_by == "writing"          # 作者签字，不是 orchestrator
     assert o.blocking is True
     assert "freeze_artifact" in o.discharge_hint
+    assert "submit_manuscript" in o.discharge_hint
+    assert "不要传旧 finalize_freeze_manuscript_id" in o.discharge_hint
+    assert "writing 调 freeze_artifact(" not in o.discharge_hint
     assert "manuscript__paper" in o.discharge_hint
     assert "orchestrator" in o.discharge_hint  # 明确不能代签
 

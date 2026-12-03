@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+from core import cancellation
+
 import asyncio
 import copy
 import json
@@ -74,10 +76,7 @@ async def test_kill_signal_cancels_loop_at_next_turn(state, harness):
     ])
 
     # 在 turn=1 之前就写 signal —— 立刻 cancel
-    state.hook_state["kill_signal"] = {
-        "reason": "test cancel",
-        "requested_by": "test",
-    }
+    cancellation.request(state, reason='test cancel', requested_by='test')
 
     result = await run_loop(harness, state, [], llm)
     assert result.status == "cancelled"
@@ -236,7 +235,7 @@ async def test_cancel_node_writes_kill_signal(tmp_path: Path):
         reasoning="user said stop",
     )
     assert result["status"] == "success"
-    sig = child.hook_state.get("kill_signal")
+    sig = cancellation.signal_for(child)
     assert sig is not None
     assert sig["reason"] == "user said stop"
     assert sig["requested_by"].endswith(parent.run_id)

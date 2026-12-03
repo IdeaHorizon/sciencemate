@@ -150,6 +150,7 @@ export interface ResearchSession {
   headCommitSha: string | null;
   aheadBy: number;
   behindBy: number;
+  researchWorkspace?: { id: string; title: string; shared: boolean; migrationConflicts: unknown[] } | null;
   gitBranch: string | null;
   gitBaseCommitSha: string | null;
   gitHeadCommitSha: string | null;

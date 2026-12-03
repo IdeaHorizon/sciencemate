@@ -38,7 +38,7 @@ import re
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urljoin, urlsplit
 
 import httpx
 
@@ -253,8 +253,11 @@ class _TextExtractor(HTMLParser):
     }
     _BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "br", "div", "tr"}
 
-    def __init__(self) -> None:
+    def __init__(self, document_url: str) -> None:
         super().__init__()
+        self.base_url = document_url
+        self._base_seen = False
+        self._anchor = ""
         self.chunks: list[str] = []
         self._skip_depth = 0
         self._title: str | None = None
@@ -264,6 +267,24 @@ class _TextExtractor(HTMLParser):
         if tag in self._SKIP_TAGS:
             self._skip_depth += 1
             return
+        if self._skip_depth:
+            return
+        if tag in {"a", "base"}:
+            href = dict(attrs).get("href")
+            target = ""
+            if href:
+                try:
+                    address = urljoin(self.base_url, href.strip())
+                    parts = urlsplit(address)
+                    if parts.scheme in {"https", "http"} and parts.hostname and not parts.username and not parts.password:
+                        target = address
+                except ValueError:
+                    pass
+            if tag == "a":
+                self._anchor = target
+            elif not self._base_seen and target:
+                self.base_url = target
+                self._base_seen = True
         if tag == "title" and self._title is None:
             self._in_title = True
         if tag in self._BLOCK_TAGS:
@@ -273,6 +294,11 @@ class _TextExtractor(HTMLParser):
         if tag in self._SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
+        if self._skip_depth:
+            return
+        if tag == "a" and self._anchor:
+            self.chunks.append(f"({self._anchor}) ")
+            self._anchor = ""
         if tag == "title":
             self._in_title = False
         if tag in self._BLOCK_TAGS:
@@ -322,7 +348,7 @@ async def _web_fetch(state: State, url: str, max_chars: int = 20000,
             ),
         }
 
-    extractor = _TextExtractor()
+    extractor = _TextExtractor(str(r.url))
     try:
         extractor.feed(r.text)
     except Exception as e:
@@ -359,7 +385,7 @@ register_tool(
     ToolDefinition(
         name="web_fetch",
         description=(
-            "抓 URL 内容，提正文 text 给 LLM 读（剥 script/nav/footer/iframe 等噪音）。"
+            "抓 URL 内容，保留正文里链接的实际地址（剥 script/nav/footer/iframe 等噪音）。"
             "适用：跟 web_search 配合（先 search 拿 url，再 fetch 看正文）；"
             "或 user 直接给了 url 想看内容。"
             "默认上限 20k 字符；超了截断（truncated=true）。"

@@ -57,24 +57,8 @@ def _blank(value: object) -> bool:
 
 
 def latest_prereg_content(state: State) -> str:
-    """最新一份 pre_registration 正文；冻结的优先（它才是生效的协议）。"""
-    frozen = ""
-    latest = ""
-    for entry in state.list_artifacts("pre_registration"):
-        record = state.read_artifact(str(entry["id"])) or {}
-        content = str(record.get("content") or "")
-        if not content:
-            continue
-        latest = content
-        meta = record.get("metadata")
-        if isinstance(meta, str):
-            try:
-                meta = json.loads(meta)
-            except json.JSONDecodeError:
-                meta = {}
-        if isinstance(meta, dict) and meta.get("frozen"):
-            frozen = content
-    return frozen or latest
+    from core.study_history import protocol_for_analysis
+    return (protocol_for_analysis(state) or {}).get("content") or ""
 
 
 def project_expects_hypotheses(content: str) -> bool:

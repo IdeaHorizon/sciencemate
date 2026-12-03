@@ -5,20 +5,47 @@
  * 下载 + 校验要十几秒（本机 0.5.6 → 0.5.7 实测 13.6 s），人看到的是「点了没反应」；
  * 「正在重启」只停 1 ms 窗口就被换掉，人看到的是「过一会自己刷新了」。
  *
- * 纯函数：喂阶段、版本、已过去几秒，看它说什么（`.tsx` 在 node 的测试里跑不起来）。
+ * 纯函数：按下载字节数和实际阶段生成文案。
  */
 import type { Phrase } from "@/shared/i18n";
 import type { UpdatePhase } from "./useUpdate";
+import type { UpdateDownloadProgress } from "@/lib/api";
 
 type Translate = (phrase: Phrase, fields?: Record<string, string | number>) => string;
 
+export function downloadPercent(progress: UpdateDownloadProgress | null | undefined): number | null {
+  if (!progress?.total_bytes || progress.total_bytes <= 0) return null;
+  return Math.max(0, Math.min(100, Math.floor(progress.downloaded_bytes / progress.total_bytes * 100)));
+}
+
+function size(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${Math.max(0, Math.floor(bytes))} B`;
+}
+
 export function sayWhatIsHappening(phase: UpdatePhase, version: string | null | undefined,
-                                   elapsedSeconds: number, t: Translate): string | null {
+                                   progress: UpdateDownloadProgress | null | undefined, t: Translate): string | null {
   const which = version ?? "";
   if (phase === "installing") {
-    const spent = elapsedSeconds >= 3
-      ? t({ zh: `（已 ${elapsedSeconds} 秒）`, en: ` (${elapsedSeconds}s so far)` }) : "";
-    return t({ zh: `正在下载并校验 ${which}…`, en: `Downloading and verifying ${which}…` }) + spent;
+    if (!progress || progress.stage === "checking") {
+      return t({ zh: `正在获取 ${which} 更新信息…`, en: `Fetching update information for ${which}…` });
+    }
+    if (progress.stage === "downloading") {
+      const percent = downloadPercent(progress);
+      const amount = progress.total_bytes ? `${size(progress.downloaded_bytes)} / ${size(progress.total_bytes)}`
+        : size(progress.downloaded_bytes);
+      const speed = progress.bytes_per_second > 0 ? ` · ${size(progress.bytes_per_second)}/s` : "";
+      return t({ zh: `正在下载 ${which}`, en: `Downloading ${which}` })
+        + ` · ${percent === null ? "" : `${percent}% · `}${amount}${speed}`;
+    }
+    if (progress.stage === "extracting") {
+      return t({ zh: `下载完成，正在解压 ${which}…`, en: `Download complete. Extracting ${which}…` });
+    }
+    if (progress.stage === "verifying") {
+      return t({ zh: `正在校验 ${which}…`, en: `Verifying ${which}…` });
+    }
+    return t({ zh: `正在准备安装 ${which}…`, en: `Preparing to install ${which}…` });
   }
   if (phase === "restarting") {
     // 没有版本号的重启是开发者模式那种（指了源码目录 / 撤了）：不是「完成更新」。

@@ -199,9 +199,9 @@ def _harness(required: list[str]) -> NodeHarness:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lr,expect_sub", [
-    (LoopResult(final_text=_DSML_FRAGMENT, turns=6, tool_calls=[]), "dsml_leak"),
-    (LoopResult(final_text="", turns=11, tool_calls=[]), "blank_stop"),
-    (LoopResult(final_text="", turns=13, tool_calls=[_malformed_record()]),
+    (LoopResult(final_text=_DSML_FRAGMENT, turns=6, tool_calls=[], status="incomplete"), "dsml_leak"),
+    (LoopResult(final_text="", turns=11, tool_calls=[], status="void"), "blank_stop"),
+    (LoopResult(final_text="", turns=13, tool_calls=[_malformed_record()], status="incomplete"),
      "malformed_tool_args"),
 ])
 async def test_finalize_run_writes_subcategory(tmp_path: Path, lr, expect_sub):

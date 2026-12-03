@@ -119,6 +119,7 @@ async def _audit_computational_workflow(
 register_tool(
     ToolDefinition(
         name="audit_computational_workflow",
+        internal_only=True,
         description=(
             "预审 research_plan 中 **computational_workflow** 的通用一致性（非学科硬编码）。\n\n"
             "**Use when**：写 task 表后、save_artifact(artifact_type='research_plan') 之前。\n\n"

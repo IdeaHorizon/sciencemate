@@ -222,7 +222,7 @@ register_tool(
             "**`nodes` / `tools`（适用面，至少给一个）**：这条教训在**谁开工时**、"
             "**调哪个工具前**该被弹出来。它同时是遗忘判据 —— 适用面失效即可机械"
             "退休。写不出适用面，说明这条还没想清楚在什么情况下成立。\n\n"
-            "**近似重复不会新增条目**，只给已有条目的复发计数 +1；复发到阈值会"
+            "**正文完全相同才合并**，保留适用面和出处，复发计数 +1；相似条目保留并提示，复发到阈值会"
             "标成系统性 defect 并劝你停止记录、去修根因 —— 同一个问题记第五遍"
             "不产生任何价值。"
         ),
@@ -303,35 +303,78 @@ register_tool(
 # ── 4. memory_recall：主动检索 ──────────────────────────────────────────────
 
 
-async def _memory_recall(state: Any, query: str = "", **_: Any) -> dict:
+async def _memory_recall(state: Any, query: str = "", offset: int = 0, limit: int = 4000,
+                         section: str | None = None, **_: Any) -> dict:
+    offset, limit = max(0, int(offset)), max(1, min(int(limit), 8000))
+    if section in {M.SECTION_GOAL, M.SECTION_LAW, M.SECTION_NARRATIVE}:
+        text = M.read_section(state, section)
+        page = text[offset:offset + limit]
+        end = offset + len(page)
+        return {"status": "success", "section": section, "text": page,
+                "offset": offset, "total_chars": len(text), "truncated": end < len(text),
+                "next_offset": end if end < len(text) else None}
     q = " ".join(str(query or "").lower().split())
     entries = M.manual_entries(state)
     if q:
-        toks = [t for t in q.split() if t]
-        entries = [e for e in entries
-                   if any(t in e.text.lower() for t in toks)] or entries
-    entries.sort(key=lambda e: (not e.defect, -e.seen))
+        from core.knowledge_retrieval import lexical_rank
+        ranked = lexical_rank([e.as_dict() for e in entries], q)
+        ids = [r["id"] for r, score in ranked]
+        by_id = {e.entry_id: e for e in entries}
+        entries = [by_id[k] for k in ids]
+    else:
+        entries.sort(key=lambda e: (not e.defect, -e.seen))
     hits = entries[:20]
     # KB 经验桶（死路 / 已验证方法 / 承重结论 / 上次挂在哪些 QC）委托
     # core.recall —— 那是 KB 的召回逻辑，不该在记忆层再实现一遍。
     kb: dict = {}
+    kb_entries: dict = {}
+    health = {}
     try:
         from core.recall import recall as _kb_recall
 
         if q:
-            kb = _kb_recall(state, str(query), k_per_category=5).summary_counts()
+            recalled = _kb_recall(state, str(query), k_per_category=5)
+            kb = recalled.summary_counts()
+            kb_entries = recalled.to_dict()
+            from shared.lib.kb_result_budget import budget_rows
+            for name, rows in kb_entries.items():
+                kb_entries[name], truncated = budget_rows(rows, max_tokens=2000)
+                if truncated:
+                    health.setdefault("truncated_categories", []).append(name)
+            health.update(recalled.retrieval_health)
             kb = {k: v for k, v in kb.items() if v}
     except Exception as e:
         log.debug("kb recall failed: %s", e)
+        health = {"mode": "unavailable", "reason": type(e).__name__}
 
+    manual = []
+    remaining = max(1, min(limit, 16000))
+    for entry in hits:
+        row = entry.as_dict()
+        for name in ("evidence_runs", "evidence_commits"):
+            if len(row.get(name) or []) > 8:
+                row[name + "_total"] = len(row[name])
+                row[name] = row[name][:8]
+        body = entry.text[offset:offset + remaining]
+        row.update(text=body, offset=offset, total_chars=len(entry.text),
+                   truncated=offset + len(body) < len(entry.text),
+                   next_offset=offset + len(body) if offset + len(body) < len(entry.text) else None)
+        manual.append(row)
+        remaining -= len(body)
+        if remaining <= 0:
+            break
     return {
         "status": "success",
-        "goal": M.read_section(state, M.SECTION_GOAL),
-        "law": M.read_section(state, M.SECTION_LAW),
-        "narrative": M.read_section(state, M.SECTION_NARRATIVE),
-        "manual": [e.as_dict() for e in hits],
+        "goal": M.read_section(state, M.SECTION_GOAL)[:1000],
+        "law": M.read_section(state, M.SECTION_LAW)[:1000],
+        "narrative": M.read_section(state, M.SECTION_NARRATIVE)[:1000],
+        "section_truncation": {s: len(M.read_section(state, s)) > 1000 for s in
+                               (M.SECTION_GOAL, M.SECTION_LAW, M.SECTION_NARRATIVE)},
+        "manual": manual,
         "manual_total": len(M.manual_entries(state)),
         "kb_experience_counts": kb,
+        "kb_experience": kb_entries,
+        "retrieval_health": health,
         "note": ("手册按正文匹配返回，上限 20 条。开工时框架已按适用面"
                  "自动送过一批 —— 这里是补充深查，不是主路径。"),
     }
@@ -355,6 +398,10 @@ register_tool(
             "properties": {
                 "query": {"type": "string",
                           "description": "关键词。留空 = 返回全部（按复发次数排序）"},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 8000, "default": 4000},
+                "section": {"type": "string", "enum": [M.SECTION_GOAL, M.SECTION_LAW, M.SECTION_NARRATIVE],
+                            "description": "读取完整目标、铁律或叙事；用 offset/limit 分页"},
             },
         },
         replayable_read=True,

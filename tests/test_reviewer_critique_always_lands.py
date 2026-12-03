@@ -140,13 +140,13 @@ def test_keeps_the_verdict_the_reviewer_actually_made():
     assert body["review_incomplete"]["verdict_is_reviewer_own"] is True
 
 
-# ── 3. 催 finalize：拦在还来得及的时候 ─────────────────────────────────────
+# ── 3. 提醒保存已有科学意见：拦在还来得及的时候 ────────────────────────────
 
 def test_nudges_while_turns_remain():
     st = _state()
     _partial_draft(st)
     msgs = HOOK.on_turn_end(_ctx(st, turn=37, max_turns=40))
-    assert msgs and "finalize" in msgs[0].content
+    assert msgs and "submit_scientific_review" in msgs[0].content
 
 
 def test_no_nudge_early_in_the_run():
@@ -163,20 +163,12 @@ def test_nudges_only_once():
     assert HOOK.on_turn_end(_ctx(st, turn=38, max_turns=40)) is None
 
 
-def test_finish_gate_blocks_a_voluntary_stop_without_critique():
+def test_a_voluntary_stop_does_not_need_another_model_turn():
     st = _state()
     _partial_draft(st)
-    msgs = HOOK.on_before_finish(_ctx(st, turn=12))
-    assert msgs and "没有落盘" in msgs[0].content
-
-
-def test_finish_gate_silent_when_already_landed():
-    st = _state()
-    _call(st, action="set_verdict", verdict="approve", summary="ok")
-    _call(st, action="set_recommended_action", recommended_action="proceed")
-    _call(st, action="finalize", name="c1", artifact_under_review="pre_registration__a1",
-          source_node_type="hypothesis")
     assert HOOK.on_before_finish(_ctx(st, turn=12)) is None
+    HOOK.on_end(_ctx(st, turn=12), None)
+    assert st.list_artifacts("review_critique", own_only=True)
 
 
 # ── 4. 决策层：残件绝不打开 PROCEED ────────────────────────────────────────

@@ -106,6 +106,9 @@ class ToolDefinition:
     # （见 `_render_content_contract`），校验器用 `contract_requirement()` 从同一
     # 个 dict 取措辞。想让两边分叉，得先把这个 dict 拆成两个 —— 结构上做不到。
     content_contract: dict[str, str] | None = None
+    # Workspace mutation ownership is independent of conversation ownership.
+    # Control/dispatch/wait tools declare "none"; replayable reads never lock.
+    workspace_access: str = "write"
 
 
 # ── ToolExecutor protocol ───────────────────────────────────────────────────
@@ -497,9 +500,19 @@ async def _await_owned(tool_name: str, executor, state, kwargs: dict):
     try:
         from core.job_wait import cancellable
 
-        return await cancellable(state, executor(state=state, **kwargs))
-    except RunCancelled:
+        async def invoke():
+            definition = get_tool(tool_name)
+            if definition and (definition.replayable_read or definition.workspace_access == "none"):
+                return await executor(state=state, **kwargs)
+            from core.workspace_runtime import mutation
+            async with mutation(state):
+                return await executor(state=state, **kwargs)
+        return await cancellable(state, invoke())
+    except (RunCancelled, asyncio.CancelledError):
         from core import job_wait
+        from core.cancellation import signal_for
+        if not signal_for(state):
+            raise
 
         selected = job_wait.load(state)
         if selected:
@@ -599,7 +612,8 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
     except Exception as exc:
         witness_failure = f"{type(exc).__name__}: {exc}"
         _record_witness_failure(state, tool_name, phase="before", error=witness_failure)
-    result = await _execute_dispatch(tool_name, state, **kwargs)
+    result = await _cancel.run(_execute_dispatch(tool_name, state, **kwargs),
+                               where=f"tool:{tool_name}", state=state)
     # 写边界的墙在 spawn 那一刻（core/sandbox.py 的进程沙箱）；这里是事后
     # **见证**：读文件系统的真实结果，发现越界写只报告（transcript 事件 +
     # 结果附注），不回退不删除 —— 守卫的销毁能力已整体下线（2026-08-13）。
@@ -632,7 +646,29 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
                     "workspace_scope_warning": report["note"],
                     "out_of_scope_paths": report["paths"][:50],
                 }
-        observe_after_tool(state, tool_name)
+        delta = observe_after_tool(state, tool_name)
+        # Deliver actual file consequences through a separate Core notice.
+        # Keep durable operation receipts unchanged across recovery. Exit zero
+        # alone cannot tell an author that its proposed edit did
+        # nothing. This is observation, never a scientific-progress verdict.
+        if isinstance(result, dict) and not is_read_only(tool_name, kwargs):
+            observation = state.hook_state.get("_workspace_observation_status", "unavailable")
+            if getattr(state, "project_worktree", None):
+                from core.project_workspace import BOOKKEEPING, classify_project_path
+                paths = (delta or {}).get("paths", [])
+                actual = [p for p in paths if classify_project_path(p) != BOOKKEEPING]
+                if actual and observation == "observed":
+                    # The conversational owner can work directly, without a
+                    # child/artifact. File changes are activity, not validity.
+                    state.hook_state["workspace_activity_fingerprint"] = delta.get("fingerprint")
+                state.hook_state.setdefault("_pending_workspace_consequences", []).append({
+                    "tool": tool_name,
+                    "observation": observation,
+                    "scope": "Managed project paths since the previous workspace observation; concurrent child work may be included, not causal attribution to this call.",
+                    "changed_paths": actual[:30],
+                    "changed_path_count": len(actual) if observation != "unavailable" else None,
+                    "bookkeeping_path_count": len(paths) - len(actual) if observation != "unavailable" else None,
+                    "scientific_progress_implied": False})
     except Exception as exc:
         # 工具已经跑完、副作用已经发生；见证器在事后崩了不能把真实结果换成
         # error（模型会重试已成功的副作用）。同一条规则：如实附注。
@@ -653,12 +689,19 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
     #
     # 每工具每 run 只附一次：教训念第二遍不产生价值，只挤占上下文。
     try:
-        _seen = state.hook_state.setdefault("_tool_brief_sent", set())
-        if tool_name not in _seen and isinstance(result, dict):
+        from core import memory as _memory
+        signature = [(e.entry_id, e.revision) for e in _memory.manual_entries(state) if tool_name in e.tools]
+        _seen = state.hook_state.get("_tool_brief_sent")
+        if not isinstance(_seen, dict):
+            _seen = {}
+            state.hook_state["_tool_brief_sent"] = _seen
+        # JSON-native watermark survives executor restart and detects revisions.
+        signature = [list(item) for item in signature]
+        if _seen.get(tool_name) != signature and isinstance(result, dict):
             from core.memory_delivery import tool_briefing
 
             brief = tool_briefing(state, tool_name)
-            _seen.add(tool_name)
+            _seen[tool_name] = signature
             if brief:
                 result = {**result, "memory_note_on_this_tool": brief}
     except Exception as exc:                     # 送达失败不该拖垮工具调用
@@ -997,6 +1040,9 @@ async def _execute_dispatch(tool_name: str, state, /, **kwargs: Any) -> dict[str
         # 故意用 raise 实现的驳回 —— 不是 bug，也别带 `TypeError:` 那种前缀。
         return {"status": "error", "error_code": _errs.REJECTED, "error": str(e)}
     except Exception as e:
+        from core.cancellation import signal_for
+        if signal_for(state):
+            raise
         from core.conversation_store import UnconfirmedToolOutcome
         if isinstance(e, UnconfirmedToolOutcome):
             raise

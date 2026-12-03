@@ -30,110 +30,65 @@ log = logging.getLogger(__name__)
 _MEMORY_DELTA_KEY = "memory_delta_last_check"
 
 
-def _v2_memory_records(state) -> list[dict]:
-    """memory v2 里"这一轮之后可能新增"的东西 —— 目前就是候选队列。
-
-    topic 文件（directives / pitfalls / …）是 curator 整理后的成品，按行 diff
-    没有稳定的 created_at 可比；候选是带时间戳的追加流，正好是这个 hook 要的
-    "自上次以来新写了什么"。
-    """
-    if not getattr(state, "project_worktree", None):
-        return []
-    try:
-        from core import memory as M
-
-        return [
-            {"text": e.text, "kind": ("method" if e.section == M.SECTION_METHOD
-                                       else "pitfall"),
-             "seen": e.seen, "defect": e.defect}
-            for e in M.manual_entries(state)
-        ]
-    except Exception:      # 记忆读不到不该拖垮一整轮
-        return []
-
-
 def _memory_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
-    """检查自上次调用以来 memory.jsonl 是否有新增 / 状态变更。新增就 inject。
-
-    v2.1 schema：4 kinds × lifecycle (active/promoted/archived/superseded)。
-    - 新写入（created_at > last_check）：按 kind 分组展示
-    - lifecycle 变更（status_changed_at > last_check）：单独提醒（promote/archive/supersede）
-    """
+    """Deliver bounded new/revised MEMORY.md records using durable per-entry watermarks."""
     last_check = ctx.state.hook_state.get(_MEMORY_DELTA_KEY)
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    if last_check is None:
-        # Turn 1：建立基线时间戳。这之前的 memory 已经在 user message 段 3 里了，
-        # 不重复 inject。
-        ctx.state.hook_state[_MEMORY_DELTA_KEY] = now_iso
-        return None
+    # Compare real manual records. Legacy manual entries have no created_at.
+    import hashlib
+    import json
+    from core import memory as M
+    from core.memory_delivery import ONBOARDING_BYTE_CAP, constitution_block
 
-    # v2 存储：候选队列（agent 写的观察）。此前这里读 `state.list_memory()`
-    # —— v1 的 memory.jsonl，自 2026-05 起没有任何写入方。这个 hook 是
-    # always-on（每个节点每一轮都跑），于是三个月来每轮都在读一个空文件、
-    # 每轮都静默返回 None：坏了跟"确实没有新记忆"看起来一模一样。
-    all_mem = ctx.state.list_memory() + _v2_memory_records(ctx.state)
-    new_mems = [
-        m for m in all_mem
-        if m.get("created_at", "") > last_check
-    ]
-    lifecycle_changed = [
-        m for m in all_mem
-        if (m.get("status_changed_at") or "") > last_check
-        and m.get("created_at", "") <= last_check  # 本轮新建的不算 lifecycle 变更
-    ]
+    current_constitution = constitution_block(ctx.state) or ""
+    prior_constitution = ctx.state.hook_state.get("_memory_constitution_text")
+    if prior_constitution is not None and prior_constitution != current_constitution:
+        if ctx.messages and ctx.messages[0].role == "system":
+            opening = ctx.messages[0].content or ""
+            if prior_constitution and prior_constitution in opening:
+                ctx.messages[0].content = opening.replace(prior_constitution, current_constitution, 1)
+            elif current_constitution:
+                ctx.messages[0].content = opening + "\n\n" + current_constitution
+            ctx.state.append_transcript("memory_constitution_refreshed", turn=ctx.turn)
+    ctx.state.hook_state["_memory_constitution_text"] = current_constitution
+
+    tools = {str(getattr(t, "name", t)) for t in ctx.harness.tools}
+    entries = [e for e in M.manual_entries(ctx.state)
+               if ctx.harness.node_type in e.nodes or tools.intersection(e.tools)]
+    versions = {e.entry_id: hashlib.sha256(json.dumps(e.as_dict(), sort_keys=True).encode()).hexdigest()
+                for e in entries}
+    key = "_memory_manual_versions"
+    previous = ctx.state.hook_state.get(key)
+    if previous is None and last_check is None:
+        ctx.state.hook_state[key] = {}
+    else:
+        previous = previous if isinstance(previous, dict) else {}
+        changed = [e for e in entries if previous.get(e.entry_id) != versions[e.entry_id]]
+        header = "📌 项目手册新增或修订（完整记录仍在 MEMORY.md）：\n"
+        sent, lines, size = [], [], len(header.encode())
+        for entry in changed:
+            text = entry.text
+            if len(text.encode()) > ONBOARDING_BYTE_CAP // 2:
+                text = text.encode()[:ONBOARDING_BYTE_CAP // 2].decode(errors="ignore")
+                text += f"…（摘录；完整条件用 memory_recall(query='{entry.entry_id}')）"
+            line = f"- [{entry.entry_id} rev={entry.revision}] {text}"
+            if size + len(line.encode()) + 1 > ONBOARDING_BYTE_CAP:
+                break
+            lines.append(line)
+            size += len(line.encode()) + 1
+            sent.append(entry.entry_id)
+        current = {k: v for k, v in previous.items() if k in versions}
+        current.update({k: versions[k] for k in sent})
+        ctx.state.hook_state[key] = current
+        if lines:
+            ctx.state.hook_state[_MEMORY_DELTA_KEY] = now_iso
+            ctx.state.append_transcript("memory_delta_injected", turn=ctx.turn,
+                                        entry_ids=sent, pending=len(changed) - len(sent))
+            return [framework_notice(header + "\n".join(lines))]
 
     ctx.state.hook_state[_MEMORY_DELTA_KEY] = now_iso
-
-    if not new_mems and not lifecycle_changed:
-        return None
-
-    lines: list[str] = []
-    if new_mems:
-        lines.append(
-            f"📌 Memory 新增（turn {ctx.turn}）：自上轮以来新写入 {len(new_mems)} 条："
-        )
-        for m in new_mems:
-            lines.append(_format_memory_brief(m))
-
-    if lifecycle_changed:
-        lines.append("")
-        lines.append(
-            f"🔄 Memory 状态变更（turn {ctx.turn}）：{len(lifecycle_changed)} 条 lifecycle 有更新："
-        )
-        for m in lifecycle_changed:
-            reason = m.get("status_change_reasoning") or ""
-            extra = ""
-            if m.get("status") == "promoted" and m.get("promoted_to"):
-                extra = f" → promoted_to={m['promoted_to']}"
-            elif m.get("status") == "superseded" and m.get("superseded_by"):
-                extra = f" → superseded_by={m['superseded_by']}"
-            lines.append(
-                f"- `{m['id']}` [{m.get('status', '?')}{extra}] "
-                f"{(m.get('text') or '')[:100]}"
-                + (f"  ({reason[:60]})" if reason else "")
-            )
-
-    lines.append("")
-    lines.append(
-        "（active directive 会自动 inject 进 system_prompt。其它经验沉淀在 "
-        "项目记忆（目标/铁律/手册），用 `memory_recall`；"
-        "agent 写候选用 `memory_note`，用户立的规矩用 `memory_write(section='law')`。）"
-    )
-
-    return [LLMMessage(role="system", content="\n".join(lines))]
-
-
-def _format_memory_brief(m: dict) -> str:
-    """单条 memory 的一行渲染（v2.1 schema）。"""
-    tags = ",".join(m.get("tags") or [])
-    kind = m.get("kind", "?")
-    applies = m.get("applies_to_node")
-    scope = f"→{applies}" if applies else ""
-    return (
-        f"- `{m.get('id', '?')}` [{kind}{scope}, tags=[{tags}]] "
-        f"{(m.get('text') or '')[:140]}"
-    )
+    return None
 
 
 def _memory_delta_on_turn_end(ctx: HookContext) -> list[LLMMessage] | None:
@@ -162,7 +117,7 @@ register_loop_hook(LoopHook(
 _SCRATCHPAD_FIRST_PRINCIPLES = """📝 你的白板 —— run 内跨轮工作状态（开场引导，只讲一次）
 
 这次任务可能跑几十上百轮。messages 历史会被压缩成摘要，但**白板不会** ——
-它每轮原样注入回来。它是你唯一能跨压缩保留、且完全由你掌握的东西。
+全文保留，较长时每轮提供有界预览；完整内容可从原write_scratchpad工具结果取回。
 
 **它是一块板子，不是一本日志。** `write_scratchpad(content=...)` 会用你传的
 全文**整块替换**白板。没有"第 N 条笔记"，只有"板子现在长什么样"。
@@ -182,8 +137,8 @@ _SCRATCHPAD_FIRST_PRINCIPLES = """📝 你的白板 —— run 内跨轮工作�
   - 用户立的规矩 → memory_write(section='law')
   - 已经做完的事的流水账 —— 做完了就从板上擦掉
 
-**容量有硬上限**，超了会被拒绝写入且原板不动。写满时删什么由你定：
-先删已完成的，再删已排除的，最后才动"我在哪 / 下一步"。
+写入不因1000-token显示预算被拒绝；较长内容自动预览，不要求为保存重新压缩或填表。
+按工作需要整块改写，避免重复追加流水账。
 
 （白板只对你可见，不进 memory，不影响下游节点。）
 """
@@ -234,7 +189,7 @@ register_loop_hook(LoopHook(
     context_slot="scratchpad",
     description=(
         "每轮 inject 白板（run 内跨轮工作状态，来自 write_scratchpad 工具）。"
-        "容量有硬上限，注入体积因此有界；附一行'上次改写在第几轮'的事实。"
+        "保存全文，自动预览体积有界；附一行'上次改写在第几轮'的事实。"
         "首次注入覆盖语义的引导；空白板每 10 轮提醒。"
         "opt-in：要在 harness.loop_hooks 里启用，并把 write_scratchpad 加进工具白名单。"
         "用途：让 LLM 跨压缩保持'我在哪 / 下一步 / 哪些路堵死'。"
@@ -249,20 +204,7 @@ _CALLEE_CONTRACTS_KEY = "_callee_contracts_shown"
 
 
 def _callee_contracts_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
-    """把可调子节点的**输入契约**注入调用方 —— 别让它靠背参数名。
-
-    实测事故（2026-08-07 UI 真机）：orchestrator 直调 postprocess 服务，先传
-    `figure_spec`、再传 `research_question`，都不对；该节点声明的是
-    `visual_requests`。它没处可查 —— 契约声明在被调节点的 harness 里，调用方
-    的 context 里没有。writing 能调对，是因为 owner 在 writing 的 prompt 里
-    硬写了一句 `visual_requests`；换个调用方就没有这份知识。
-
-    v2.1 把服务化推开之后，调用方从"少数几个 owner 写死"变成"任何拿到
-    callable_nodes 的节点"，靠 prompt 传递契约不再成立。这里改成机械注入：
-    契约本来就是声明数据（harness.expected_inputs），谁能调就给谁看。
-
-    每个 state 只注入一次（契约不随轮次变），避免每轮刷屏。
-    """
+    """Show actual callees once, without turning optional fields into forms."""
     if ctx.state.hook_state.get(_CALLEE_CONTRACTS_KEY):
         return None
     from core.loader import list_harnesses, load_harness
@@ -278,31 +220,24 @@ def _callee_contracts_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None
     if not callees:
         return None
     ctx.state.hook_state[_CALLEE_CONTRACTS_KEY] = True
-    lines = ["🔌 **你可以调起的子节点及其输入契约**（机械读自各节点 harness 声明）："]
+    lines = ["可委派的节点（运行时读取实际可调用集合）："]
     found = False
     for node_type in callees:
         try:
             child = load_harness(node_type)
         except Exception:
             continue
-        expected = dict(child.expected_inputs or {})
-        if not expected:
-            continue
         found = True
         kind = "service" if child.is_service else "producing"
         lines.append("")
         lines.append(f"### `{node_type}`（{kind}）")
-        if child.task_input_fields:
-            lines.append("本次任务必填其一：" + " / ".join(child.task_input_fields)
-                         + "；任务输入仅供执行，需要对用户解释目的时写在正常回复正文。")
-        for key, desc in expected.items():
-            lines.append(f"  - `{key}`：{str(desc).strip()}")
     if not found:
         return None
     lines.append("")
     lines.append(
-        "调用时 `node_inputs` 必须用上面声明的键。用别的键会被派发处直接拒绝 —— "
-        "拒绝信息里会再列一遍正确的键，别原样重试。"
+        "用 task 简述本次委派。原始用户请求与项目材料已可读取，无需复述全文。"
+        "已有 JSON/YAML 参数用 node_inputs_file 引用；node_inputs 仅补充必要字段。"
+        "续跑只传原 run ID 和新增要求，运行时保留原参数。已有结构化 node_inputs 继续兼容。"
     )
     return [LLMMessage(role="system", content="\n".join(lines))]
 
@@ -310,8 +245,7 @@ def _callee_contracts_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None
 register_loop_hook(LoopHook(
     name="callee_contracts",
     description=(
-        "每个 state 注入一次：可调子节点（callable_nodes）的 expected_inputs 契约。"
-        "用途：调用方不必靠 prompt 背参数名 —— 契约是声明数据，机械注入给能调的人。"
+        "每个 state 注入一次实际可调用节点清单和普通 task/file 委派能力，不铺开业务表单。"
     ),
     on_turn_start=_callee_contracts_on_turn_start,
 ))
@@ -361,6 +295,8 @@ def _kb_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
     # 区分两类变化：新建（created_at > last_check）vs. 状态变更（updated_at > last_check 但 created_at < last_check）
     all_new: list[tuple[str, list[dict]]] = []
     all_updated: list[tuple[str, list[dict]]] = []
+    withheld: list[dict] = []
+    from core.knowledge_retrieval import is_current
     for entity in _KB_ENTITIES:
         records = ctx.state.list_kb(entity)
         new: list[dict] = []
@@ -368,6 +304,9 @@ def _kb_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
         for r in records:
             created = r.get("created_at", "")
             updated_at = r.get("updated_at", "") or created
+            if (created > last_check or updated_at > last_check) and not is_current(r):
+                withheld.append(r)
+                continue
             if created > last_check:
                 new.append(r)
             elif updated_at > last_check:
@@ -379,13 +318,19 @@ def _kb_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
 
     ctx.state.hook_state[_KB_DELTA_KEY] = now_iso
 
-    if not all_new and not all_updated:
+    if not all_new and not all_updated and not withheld:
         return None
 
     # 条目正文可能来自外部（文献转述、晋升上来的 org 卡）—— 进 prompt 只许走数据框（#730）。
     from shared.lib.external_content import record_view, render_frame
 
     lines: list[str] = []
+    if withheld:
+        lines.append("⏸ 以下 KB 条目未生效、待复审或已退出使用，不作为当前知识。"
+                     "如果此前送达过，请以本次状态为准；完整历史仍可按 ID 核查：")
+        lines.append(render_frame("\n".join(
+            f"- {r.get('id', '?')}: status={r.get('status', '?')}, adoption={r.get('adoption', 'not_declared')}"
+            for r in withheld), via="kb"))
 
     if all_new:
         total = sum(len(n) for _, n in all_new)
@@ -415,10 +360,11 @@ def _kb_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
             witnesses=[(r.get("id"), record_view(r))
                        for _, updated_entries in all_updated for r in updated_entries]))
 
-    if lines:
+    if all_new or all_updated:
         lines.append("")
         lines.append(
-            "（用这些 id 做 cross-link：create_claim(..., concept_ids=[...]) /"
+            "（仅对仍生效的新/更新条目按适用条件做 cross-link；待复审条目先核对来源。"
+            "create_claim(..., concept_ids=[...]) /"
             " update_claim_status(claim_id=..., new_status=...) / "
             "create_claim(claim_type='synthesis', sources=[<claim_ids>], ...)）"
         )
@@ -580,205 +526,10 @@ register_loop_hook(LoopHook(
 ))
 
 
-# ── post_node_review_flow_reminder (v0.4 完整 3-step flow) ───────────────────
-#
-# 取代 producing_integration_reminder。当 hook_state["pending_post_node_flow"]
-# 非空时，按每条 entry 的 review_state / decision_state 两个
-# 字段判断下一步该做啥，并强提醒 orchestrator。
-
-def _post_node_review_flow_reminder_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
-    flow = ctx.state.hook_state.get("pending_post_node_flow") or []
-    if not flow:
-        return None
-
-    # 取最早一条未完成的 entry 提醒（按顺序处理）
-    target = None
-    for entry in flow:
-        # 只要任何一个 state 仍是 pending 就拿来处理
-        if (entry.get("review_state") == "pending"
-            or entry.get("decision_state") in (
-                "pending",
-                "awaiting_human",
-                "action_authorized",
-                "action_in_progress",
-                "awaiting_manual_edit",
-            )):
-            target = entry
-            break
-    if target is None:
-        return None
-
-    # ── 空转计数：记在**跳不过去的这一侧**（2026-09-17）────────────────────
-    #
-    # 原来的熔断计数在 run_node 里，只有 flow entry 真的绑上了才 +1；而绑定挂在
-    # `node_owes_post_node_flow(target)` 上。目标是服务节点时绑定被跳过，计数器
-    # 一次都不加 —— 熔断器恰好在最需要它的那一档缺席，于是这里每轮照喊"去起
-    # target"，模型每轮照做，账本一动不动，转了 40 轮（yuankk 2026-09-17）。
-    #
-    # 注入是跳不过去的：不管目标是什么类型、绑没绑上，这条 entry 被摆到调度器面前
-    # 这件事都发生了。所以计数搬到这里，对**任何**将来的关不掉形态都有效。
-    stall_rounds = _closure.note_flow_was_put_to_the_orchestrator(target)
-    if _closure.flow_is_stalled(target):
-        ctx.state.append_transcript(
-            "post_node_flow_stalled",
-            producing_node=target.get("producing_node"),
-            producing_run_id=target.get("producing_run_id"),
-            decision_state=target.get("decision_state"),
-            authorized_target_node=target.get("authorized_target_node"),
-            stall_rounds=stall_rounds,
-        )
-        return [LLMMessage(role="system", content="\n".join([
-            f"🛑 **这条 post-producing flow 已经 {stall_rounds} 轮没动过**"
-            f"（{target.get('producing_node')} run {target.get('producing_run_id')}，"
-            f"decision_state={target.get('decision_state')!r}"
-            + (f"，授权目标 {target.get('authorized_target_node')!r}"
-               if target.get("authorized_target_node") else "") + "）。",
-            "",
-            "反复做同一件事而账本一动不动，是空转不是进展 —— **别再起那个节点了**。",
-            "改为下面二选一：",
-            f"  • present_decision_package(producing_run_id="
-            f"{target.get('producing_run_id')!r}, ...) 重新裁决这一轮；",
-            "  • report_blocker(...) 把这个闭合失败交给人。",
-            "",
-            "如果你已经判断这一轮推不动了，现在可以如实申报 "
-            "`CONTINUOUS_STATUS: blocked` —— 这条卡住的 flow 不会再驳回它。",
-        ]))]
-
-    source_node = target.get("producing_node", "?")
-    producing_run_id = target.get("producing_run_id", "?")
-    artifact_ids = target.get("artifact_ids") or []
-    artifact_preview = (", ".join(artifact_ids[:5])
-                          + (f" ...(+{len(artifact_ids) - 5})" if len(artifact_ids) > 5 else ""))
-
-    r_state = target.get("review_state", "pending")
-    d_state = target.get("decision_state", "pending")
-    review_critique_id = target.get("review_critique_artifact_id")
-    review_failed = target.get("review_failed_reason")
-
-    lines = [
-        f"🚨 **POST-PRODUCING FLOW PENDING** ({source_node} 刚完，run_id={producing_run_id})",
-        f"产出 artifact: [{artifact_preview}]",
-        "",
-        "当前产出与审查状态：",
-    ]
-
-    # 审查自动执行，解释与呈递由调度器负责；无需模型重复派审查节点。
-    if r_state in ("failed", "failed_awaiting_human"):
-        lines.append(f"  ⚠️  reviewer FAILED: {(review_failed or '')[:160]}")
-    elif r_state == "done":
-        lines.append(f"  ✅ reviewer done, review_critique={review_critique_id}")
-    elif r_state == "skipped":
-        lines.append("  本轮独立审查已跳过，请如实说明。")
-
-    if d_state == "pending" and r_state != "pending":
-        lines.append(
-            "审查结果已返回。结合产出和审查意见，先在对话中向用户说明你的判断，"
-            "已有目标与授权内的日常决定，用 present_decision_package(action=...) 自行判断并推进；"
-            "确需用户判断才填写 human_decision_reason 提问。内容和详略按当前情况组织。"
-        )
-        return [LLMMessage(role="system", content="\n".join(lines))]
-
-    # 人选了 REVISE / REDIRECT 之后要起指定节点。这一步运行时替不了 ——
-    # 它是**人的决定的执行面**，目标节点由人的选择决定。The flow
-    # remains pending until the replacement producer actually completes.
-    if d_state == "action_authorized":
-        target_node = target.get("authorized_target_node")
-        # 存量 entry 里可能躺着一个**起了也关不掉**的授权（2026-09-17 之前授权侧
-        # 不校验这件事；yuankk 那两条就是）。同一个判据在这里再问一次 —— 催它去起
-        # 一个结构上关不掉的节点，就是在制造那 40 轮。判决归 decision_package
-        # 自己（重新呈递时会把它拦成 awaiting_human），这里只负责**别再催**。
-        from core.loader import node_owes_post_node_flow
-
-        if not node_owes_post_node_flow(str(target_node or "")):
-            ctx.state.append_transcript(
-                "post_node_flow_authorization_is_unexecutable",
-                producing_node=source_node, producing_run_id=producing_run_id,
-                authorized_target_node=target_node,
-            )
-            lines += [
-                "",
-                f"  ⛔ **这条授权执行不了**：目标 {target_node!r} 是服务节点/系统节点，",
-                "  跑完不进 post-node flow 账本 —— 起它多少次，这条义务都关不掉，",
-                "  而空转熔断在这一档看不见任何东西（实测空转 40 轮）。",
-                "  **不要起它。** 重新裁决这一轮：",
-                "  ```",
-                f"  present_decision_package(source_node_type='{source_node}',",
-                f"    producing_run_id='{producing_run_id}', ...)",
-                "  ```",
-                "  症结若确实在某个服务（检索/前处理/出图），选 REVISE 让产出节点",
-                "  自己重新调用它，并把要改什么写进反馈。",
-            ]
-            return [LLMMessage(role="system", content="\n".join(lines))]
-        lines.append("")
-        lines.append("  ⏳ **NEXT: execute the authorized review action**")
-        lines.append("  ```")
-        lines.append(f"  run_node(node_type={target_node!r}, node_inputs={{")
-        lines.append("    # original research inputs + reviewer feedback")
-        lines.append("  })")
-        lines.append("  ```")
-        lines.append(
-            f"  action={target.get('authorized_action')!r}; only {target_node!r} is authorized."
-        )
-        if target.get("recommended_feedback"):
-            lines.append(
-                "  reviewer feedback: "
-                + str(target.get("recommended_feedback"))[:500]
-            )
-        return [LLMMessage(role="system", content="\n".join(lines))]
-    if d_state == "action_in_progress":
-        lines.append("")
-        lines.append("  ⏳ Authorized revision is running; do not start a duplicate child.")
-        return [LLMMessage(role="system", content="\n".join(lines))]
-    if d_state == "awaiting_manual_edit":
-        lines.append("")
-        lines.append("  ⏸️ EDIT was selected; wait for the human edit and a new decision.")
-        return [LLMMessage(role="system", content="\n".join(lines))]
-
-    # 决策包的恢复路径。
-    # 但**进程重启会丢掉 in-memory pause**：账本上 decision_state 停在
-    # awaiting_human，而现场那个 pause 已经不在了。这时确实需要调度器用同一个
-    # producing_run_id 重新呈递一次。这条路运行时替不了 —— 它没有"上一轮呈递过
-    # 但现在没了"这个信息，只有账本有。
-    if d_state == "awaiting_human":
-        lines.append("")
-        lines.append("  先说明当前判断与需要重新确认的原因，再重新呈递选择。")
-        lines.append("  ⏳ **NEXT: 重新呈递决策包（进程重启丢了 in-memory pause）**")
-        lines.append("  用同一 producing_run_id 恢复决定。已有授权内自行判断；")
-        lines.append("  确需用户判断时保留 human_decision_reason，不把 reviewer 推荐当作授权。")
-        lines.append("  ```")
-        lines.append("  present_decision_package(")
-        lines.append(f"    source_node_type='{source_node}',")
-        lines.append(f"    producing_run_id='{producing_run_id}',")
-        lines.append(f"    artifact_ids_produced={artifact_ids},")
-        if review_critique_id:
-            lines.append(f"    review_critique_artifact_id='{review_critique_id}',")
-        if review_failed:
-            lines.append(f"    review_failed_reason={review_failed[:100]!r},")
-        lines.append("    producing_summary='<short summary of producing run>',")
-        lines.append("  )")
-        lines.append("  ```")
-        lines.append("  user 看包后选 1-4，或开 auto-approve 倒计时自动选 recommended。")
-        lines.append("  这是 user 唯一的决策点——做完才能跑下一 producing 节点。")
-        return [LLMMessage(role="system", content="\n".join(lines))]
-
-    # 全 done → 不该 reach 这里（present_decision_package 清了 entry），但 defensive
-    return None
-
-
-register_loop_hook(LoopHook(
-    name="post_node_review_flow_reminder",
-    context_slot="post_node_review_flow",
-    description=(
-        "producing 节点完后强制提醒 orchestrator 走完整 3-step post-producing flow："
-        "_reviewer → _curator → present_decision_package。"
-        "数据源 state.hook_state['pending_post_node_flow']（run_node 工具自动维护）。"
-        "每条 entry 的 3 个 state 都 done 后被 present_decision_package 清掉。"
-        "主要给 _orchestrator 用。"
-    ),
-    on_turn_start=_post_node_review_flow_reminder_on_turn_start,
-    emits=("post_node_flow_stalled",
-           "post_node_flow_authorization_is_unexecutable"),
-))
+# Old harness/checkpoint names remain loadable without installing a control
+# callback. Actual pending user pauses are restored by the pause driver.
+register_loop_hook(LoopHook(name="post_node_review_flow_reminder",
+    description="Legacy hook name; no automatic review/decision permit is created."))
 
 
 # ── dreaming_due_reminder（opt-in，主要给 _orchestrator 用） ─────────────────
@@ -1044,8 +795,8 @@ def _memory_onboarding_on_turn_start(ctx: HookContext) -> list[LLMMessage] | Non
     try:
         from core.memory_delivery import onboarding_slice
 
-        names = [getattr(t, "name", "") for t in (getattr(ctx.harness, "tools", None) or [])]
-        md = onboarding_slice(ctx.state, ctx.harness.node_type, names)
+        names = [str(getattr(t, "name", t)) for t in (getattr(ctx.harness, "tools", None) or [])]
+        md = onboarding_slice(ctx.state, ctx.harness.node_type, names, track_delivery=True)
     except Exception as e:
         log.debug("memory onboarding failed: %s", e)
         return None
@@ -1634,49 +1385,34 @@ def _detect_situation(state) -> tuple[str, list[str]]:
     """机械判定当前局面。返回 (situation_key, 注入正文行)。"""
     lines: list[str] = []
 
-    # 1) 收尾欠账优先 —— 判据与 post_node_review_flow_reminder 同源
-    flow = state.hook_state.get("pending_post_node_flow") or []
-    debt = None
-    for entry in flow:
-        if (entry.get("review_state") == "pending"
-                    or entry.get("decision_state") in (
-                    "pending", "awaiting_human", "action_authorized",
-                    "action_in_progress", "awaiting_manual_edit")):
-            debt = entry
-            break
-    if debt is not None:
-        node = debt.get("producing_node", "?")
-        rid = debt.get("producing_run_id", "?")
-        lines.append(f"上一个 producing 节点（{node}，run={rid}）的收尾三步还没走完。")
-        lines.append("- 本轮合法推进 = 按 🚨 POST-PRODUCING FLOW 提醒给的下一步调用（参数照抄提醒即可，机械参数框架自动补齐）。")
-        lines.append("- 收尾完成前起新 producing 节点会被框架硬拒。")
-        lines.append("- 用户新指令与收尾冲突时：先答复用户并说明欠账，再按用户意思办。")
-        return "flow_debt", lines
-
-    # 2) 有没有生效的研究计划
+    # Review/decision history is feedback, not a situation that can seize
+    # control of new work. Explicit user pauses have their own durable driver.
+    # Registered state is a fact; absent metadata cannot decide user intent.
     rs_path, verdict = _latest_research_state(state)
     if rs_path is None:
-        lines.append("本项目还没有研究计划（无 research_state）。")
+        lines.append("本项目尚无已登记的 research_state；用户原有研究、源码与材料可能已经存在。")
         lines.append(
-            "- 用户提出研究目标 → 起 `analysis` 开题：定研究问题、冻结预注册；"
-            "literature/data 它自己按需调，不要先替它铺一轮 landscape 综述。"
+            "- 按用户当前主交付和指定顺序派发：已有材料的完整论文/改稿→writing；"
+            "真正要求新开题或科学判断→analysis；literature/data 按具体需要调用。"
+            "不要因 fresh 或缺少 research_state 把写作重新开题、先冻结预注册或先铺 landscape 综述。"
         )
         lines.append("- 用户明确只要一次独立服务（调研/画图/备数据）→ 直接调对应 service 节点。")
-        lines.append("- 用户带来外部已完成的材料 → `import_artifact` 登记，别起节点重做一遍。")
+        lines.append("- 外部材料可直接读取；仅需登记来源时才用 `import_artifact`，不为补元数据重做研究。")
+        lines.append("- Writing 的科学争议可在原作者内咨询 Analysis，由它判断现有证据或必要补研究，复判后返回同一作者。")
         lines.append("- 闲聊 / 问答 / 状态查询 → 直接回答，不起节点。")
         lines.extend(_research_facts(state))
         return "fresh", lines
 
     lines.append("研究进行中（research_state 已存在"
                  + (f"，verdict={verdict}" if verdict else "") + "）。")
-    lines.append("- 下一步看 research_state 的 verdict / next_steps，不按固定管线顺序。")
+    lines.append("- research_state 的 verdict / next_steps 是既有研究上下文；按当前用户交付和指定顺序行动，不按固定管线。")
     lines.append("- 按本轮主交付选承办节点：文献全文取证/补检→literature，正式数据准备→data，"
                  "科学裁决→analysis，论文→writing；实际构建/执行/测量/机械核验→experiment。")
     lines.append("- 计划中的服务阶段可直接派服务；实验仅缺方法或数据时仍派 experiment，由它按需取。"
                  "续派不沿用错派的承办节点，转交已有产物与缺口；仅改元数据时复用证据，不重做旧动作。")
     hint = "" if rs_path.startswith("artifact:") else "（read_file 可读）"
     lines.append(f"- 最新 research_state：`{rs_path}`{hint}")
-    lines.append("- 每轮 experiment 之后回到 `analysis` 更新裁决，再决定下一步。")
+    lines.append("- 涉及科学结论的实验由原 Analysis 读取结果复判；Writing 内的咨询返回原作者，不重复另起已经完成的判断或替代作者。")
     lines.extend(_research_facts(state, rs_path=rs_path, verdict=verdict))
     return "in_research", lines
 
@@ -1826,77 +1562,12 @@ def _outgoing_text(ctx: HookContext) -> str:
     return ""
 
 
-def _closing_manifest_before_finish(ctx: HookContext) -> list[LLMMessage] | None:
-    from core import closing_manifest as _manifest
-
-    text = _outgoing_text(ctx)
-    if not _CLOSING_COMPLETE_RE.search(text):
-        return None
-    deliverables = _manifest.frozen_deliverables(getattr(ctx.state, "project_worktree", None))
-    if not deliverables:
-        # 宣称完成却一件冻结产物都没有，是另一个问题（v28 实测：两审 approve、
-        # run 报 completed、manuscript 根本没冻）。那归收尾闭环账管
-        # （`core/closure.py` + 冻结义务），不在这里补第二道判决 ——
-        # 同一件事两个地方判，迟早分叉。
-        return None
-    missing = _manifest.unpresented(deliverables, text)
-    if not missing:
-        return None
-    ctx.state.append_transcript(
-        "closing_manifest_delivered",
-        n_deliverables=len(deliverables),
-        n_missing=len(missing),
-        artifact_ids=[d.artifact_id for d in missing][:_manifest.MAX_LISTED],
-    )
-    return [LLMMessage(role="system", content=_manifest.render(missing, total=len(deliverables)))]
-
-
-def _presentation_gate_before_finish(ctx: HookContext) -> list[LLMMessage] | None:
-    """摆进对话的路径必须在研究记录里 —— 只对锚在 scratch 的节点（调度器）判。
-
-    2026-09-09 现场：论文 PDF 被编译在调度器的私人目录里，用户找不到。私人
-    目录已经取消（它写 notes/、草稿落 run 目录），这道闸守的是剩下那半句：
-    草稿区里的东西不许直接摆给用户。判据机械：正文里 `[..](path)` /
-    `![..](path)` 的 target 落在 `.research/` 下就递回去，直到它入档。
-    """
-    from core import closing_manifest as _manifest
-    from core.project_workspace import _SCRATCH_ANCHORED
-
-    if str(getattr(ctx.state, "node_type", "") or "") not in _SCRATCH_ANCHORED:
-        return None
-    if getattr(ctx.state, "project_worktree", None) is None:
-        return None
-    targets = _manifest.unpresentable_targets(_outgoing_text(ctx))
-    if not targets:
-        return None
-    ctx.state.append_transcript("presentation_gate_held", targets=targets[:20])
-    return [LLMMessage(role="system", content=_manifest.render_unpresentable(targets))]
-
-
-register_loop_hook(LoopHook(
-    name="presentation_gate",
-    description=(
-        "呈现即入档：调度器把 run 运行时目录（scratch）里的路径摆进正文时，"
-        "把话递回去让它先入档（notes/ 或 save_artifact）。用户点不开草稿区，"
-        "而且它随 run 消失。"
-    ),
-    on_before_finish=_presentation_gate_before_finish,
-    emits=("presentation_gate_held",),
-))
-
-
-register_loop_hook(LoopHook(
-    name="closing_manifest",
-    description=(
-        "宣称完成时，把**扫盘现算**的冻结交付物清单（含 PDF / 图这些伴随文件的"
-        "工作区相对路径）递到调度器手上，并指出哪几件它刚才没摆给用户。"
-        "只递不拦：摆哪几件、怎么写全归模型。触发条件是它自己写下的 "
-        "`CONTINUOUS_STATUS: complete` —— 判据放宽就会在研究中段把"
-        "「只放一次」的收尾闸烧掉。"
-    ),
-    on_before_finish=_closing_manifest_before_finish,
-    emits=("closing_manifest_delivered",),
-))
+# Delivery facts are projected at the user-facing reply boundary. Keeping
+# these names loadable does not let an observation veto a model's final turn.
+register_loop_hook(LoopHook(name="closing_manifest",
+    description="Delivery links are appended deterministically to the final reply."))
+register_loop_hook(LoopHook(name="presentation_gate",
+    description="Unpresentable links are disclosed in the final reply, without a rewrite veto."))
 
 
 # ── 做完了就交给组织（2026-09-24，RFC_ORGANISATION_PAGE C 批）─────────────────
@@ -1915,7 +1586,7 @@ register_loop_hook(LoopHook(
 # 让调度器为它再多跑一轮。出了错也只留痕 —— 收尾不能被组织知识卡住。
 
 
-def _offer_to_the_organisation_before_finish(ctx: HookContext) -> list[LLMMessage] | None:
+def _offer_to_the_organisation_on_end(ctx: HookContext, _result=None) -> None:
     if not _CLOSING_COMPLETE_RE.search(_outgoing_text(ctx)):
         return None
     project_id = str(getattr(ctx.state, "project_id", "") or "")
@@ -1952,7 +1623,7 @@ register_loop_hook(LoopHook(
         "书目与死路直落组织知识，验证结论与方法配方进组织的待审（管理员裁）。"
         "终态判据读冻结事实，说早了什么都不发生；重复宣称只交一次。只交不拦、不回话。"
     ),
-    on_before_finish=_offer_to_the_organisation_before_finish,
+    on_end=_offer_to_the_organisation_on_end,
     emits=("organisation_offered", "organisation_offer_failed"),
 ))
 
@@ -1960,52 +1631,14 @@ register_loop_hook(LoopHook(
 # ── 说了只读就得对得上（#973）──────────────────────────────────────────────
 
 
-def _read_only_promise_before_finish(ctx: HookContext) -> list[LLMMessage] | None:
-    """只读约束下真改了用户源文件 —— 在写最终陈述**之前**把事实递回去。
-
-    2026-09 现场：用户明说「不要修改文件」，实际写了 24 个 Project 文件，
-    而最终回复和独立审稿**双双称「全程只读」**，审稿还给了 0.92 通过。
-
-    口径见 `core.side_effect_contract`（wangd 2026-10-21 裁决）：文件分三类，
-    **只有用户源文件**构成矛盾；节点证据（各节点自己的目录）与 `.research` 记账
-    照数不报矛盾 —— 那 24 个文件就全是节点证据，按旧口径挂到调度器上，每个只读
-    任务都会误报（lujy 09-18）。改动按调度器自己的 transcript 算，子 run 的写入
-    已在收尾时汇总进来（`child_workspace_changed`），起点是承诺声明那一刻。
-
-    判据刻意收窄：收尾闸每个 run 只放一次（`_finish_gate_used`），对长会话的调度
-    器而言就是每个会话一次。用户源文件在只读约束下本来就写不进去（写入咽喉会拒），
-    所以这里只在真出事时开口；正常情况的三类计数由回复出口机械附上
-    （`side_effect_contract.append_statement`），不靠这道闸。
-    """
+def _read_only_promise_on_end(ctx: HookContext, result) -> None:
     from core.side_effect_contract import reconcile
-
-    result = reconcile(ctx.state)
-    if not result.contradiction:
-        return None
-    try:
-        ctx.state.append_transcript(
-            "read_only_promise_contradicted",
-            user_source_changed=len(result.user_source),
-            paths=result.user_source[:50],
-        )
-    except Exception:
-        pass
-    return [LLMMessage(role="user", content=(
-        "用户要求不修改文件，但用户源文件被改了。框架会在你的回复末尾附上这一行：\n"
-        f"> {result.statement()}\n\n"
-        "写最终陈述之前必须处理这一条：**不要说「未修改文件」**。"
-        "按三类如实说明（你的源文件 / 节点证据 / .research 记账），"
-        "说清改了哪些源文件、为什么改，以及要不要撤回。"
-        "如果这些改动是必要的，就说清楚必要在哪；如果是失误，就说是失误。"
-    ))]
+    observed = reconcile(ctx.state)
+    if observed.contradiction:
+        ctx.state.append_transcript("read_only_promise_contradicted",
+            user_source_changed=len(observed.user_source), paths=observed.user_source[:50])
 
 
-register_loop_hook(LoopHook(
-    name="read_only_promise",
-    description=(
-        "只读约束（run_node 派发时的 read_only）下真改了用户源文件时，在写最终陈述前把事实递回去。"
-        "节点证据与 .research 记账不算矛盾；只递事实不拦 —— 但模型不可能再声称自己没改。"
-    ),
-    on_before_finish=_read_only_promise_before_finish,
-    emits=("read_only_promise_contradicted",),
-))
+register_loop_hook(LoopHook(name="read_only_promise",
+    description="Observe actual read-only side effects; the reply projection appends facts.",
+    on_end=_read_only_promise_on_end, emits=("read_only_promise_contradicted",)))

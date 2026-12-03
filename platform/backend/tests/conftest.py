@@ -11,6 +11,22 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 
+
+@pytest.fixture(autouse=True)
+def independent_backend_diagnostics_ingress(monkeypatch):
+    """Independent tests represent fresh backends despite a cached ASGI app.
+
+    A test may legitimately close ingress for maintenance/shutdown. Isolate
+    that process-local flag for the next test, as we isolate its configuration.
+    Never reset a physical owner, cleanup task or capacity slot: leaked/live
+    diagnostics must remain observable and must still prevent a second export.
+    Closing-state assertions within one test keep the real production behavior.
+    """
+    from app.services import diagnostics_process
+
+    monkeypatch.setattr(diagnostics_process, "_RESTARTING", False)
+
+
 @pytest.fixture(scope="session")
 def worker_database_url(tmp_path_factory) -> str:
     """落盘的 SQLite（不是 in-memory），**每个 xdist worker 一份**，放在 pytest 的临时目录里。

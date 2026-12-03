@@ -160,13 +160,15 @@ def _make_or_load_orchestrator_state(
     root.mkdir(parents=True, exist_ok=True)
     (root / "artifacts").mkdir(exist_ok=True)
     project_root = _project_root(project_id)
+    from core.session_entry import session_node_type
     state = State(
         run_id=run_id,
-        node_type="_orchestrator",
+        node_type=session_node_type(root, project_workspace_present=project_worktree is not None),
         root=root,
         tenant_id=tenant_id,
         project_id=project_id,
         session_id=session_id,
+        is_conversational_owner=True,
         project_root=project_root,
     )
     # v3.2 fix：orchestrator 顶层 state 绕开了 State.new()，之前从未应用
@@ -197,9 +199,6 @@ class ChatState:
         # deferred_inputs: turn 跑中插话但当前无 active child 可打断 → 缓存到这里，
         # 本轮结束后当作新用户消息处理（P0-6：中途输入不丢）。
         self.deferred_inputs: list[str] = []
-        # panic: /stop 置位 → 流式 LLM 生成每个 chunk 检查一次，命中立即断流
-        # （R2-b：不用等一次完整生成跑完）。turn 结束时清。
-        self.panic = asyncio.Event()
 
 
 # ── Continuous mode（框架级持续运行，不靠模型“记得继续”）──────────────────────
@@ -499,6 +498,11 @@ def _continuous_progress_fingerprint(state: State, *,
             for x in pending if isinstance(x, dict)
         ],
     }
+    if state.is_conversational_owner:
+        fingerprint_data["owner_workspace_activity"] = state.hook_state.get("workspace_activity_fingerprint")
+        calculation = state.hook_state.get("last_local_calculation") or {}
+        if calculation.get("owner_run_id") == state.run_id:
+            fingerprint_data["local_calculation"] = calculation.get("execution_digest")
     if include_children:
         # 子节点正在写 transcript = 真进展（见 docstring 的 E2E-3 误杀）
         act = run_history.child_activity(
@@ -846,14 +850,24 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
                                 reason="no_research_yet", trigger=reason)
         return None, 0.0
 
+    from core import research_continuation
+    research_owner = research_continuation.is_direct_research_owner(state)
     status = _continuous_status(reply)
-    runnable_steps = _continuous_project_actions(state)
+    completion_feedback = (research_continuation.completion_feedback(state)
+                           if research_owner and status == "complete" else "")
+    if completion_feedback:
+        status = "continue"
+    runnable_steps = [] if research_owner else _continuous_project_actions(state)
     # 「编排出去的工作闭环了没」的唯一权威推导（core/closure.py）。run status 侧的
     # #221 判据（core/executor.compute_orchestration_closure）读的是同一个模块、
     # 同一份实现，只换口径参数 —— 两条路径的差异都写在 ClosureScope 上，不再各自
     # 实现一遍再各自漂移。义务账也在这一次里收齐（下面的终态门禁与 recovery 渲染
     # 共用，省掉同一轮里第二次全盘扫 run 历史）。
-    open_work = _closure.open_work(state, _closure.CONTINUOUS_TERMINAL)
+    # The legacy DAG describes departmental obligations, not a research owner's
+    # scientific authority. Native pauses, uncertain effects and child waits
+    # remain enforced in the shared session driver before reaching this policy.
+    open_work = (_closure.OpenWork(scope=_closure.CONTINUOUS_TERMINAL) if research_owner
+                 else _closure.open_work(state, _closure.CONTINUOUS_TERMINAL))
     unresolved_producers = _continuous_unresolved_terminal_producers(
         state, open_work)
     pending_flows = _continuous_pending_post_node_flows(state, open_work)
@@ -973,10 +987,10 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
     state.hook_state["continuous_last_reply_hash"] = _reply_hash
     # 只看正常轮：turn_error 的"重复"是端点故障的产物（同一个错误文案），
     # 归错误熔断管；这里管的是模型在正常轮里原地打转。
-    if (reason != "turn_error" and _reply_stripped
+    if (reason != "turn_error" and not completion_feedback and _reply_stripped
             and _prev_hash == _reply_hash and stalls >= 1
             and not _has_inflight_child(state)):
-        _delta = _latest_failed_producing_delta(state)
+        _delta = None if research_owner else _latest_failed_producing_delta(state)
         _delta_key = _delta["run_id"] if _delta else None
         if (_delta_key
                 and state.hook_state.get("continuous_delta_injected_for") != _delta_key):
@@ -1014,15 +1028,16 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
     # turn_error 累积（一次正常轮就清零），故阈值命中 = 真正卡死而非偶发抖动。
     abort_reason = None
     stop_key = None
-    _sys_streak = _system_node_streak(state)
-    _prod_fail = _repeated_producing_failure(state)
+    _sys_streak = 0 if research_owner else _system_node_streak(state)
+    _prod_fail = None if research_owner else _repeated_producing_failure(state)
     if _CONTINUOUS_MAX_CONSECUTIVE_ERRORS > 0 and errors >= _CONTINUOUS_MAX_CONSECUTIVE_ERRORS:
         stop_key = "repeated_turn_errors"
         abort_reason = (
             f"连续 {errors} 轮 turn_error（端点故障 / context 超窗 / 协议错误）自动续轮"
             f"已停机，避免空转烧算力。排查根因后用 /continuous on 恢复。"
         )
-    elif _CONTINUOUS_MAX_STALLS > 0 and stalls >= _CONTINUOUS_MAX_STALLS:
+    elif (_CONTINUOUS_MAX_STALLS > 0 and stalls >= _CONTINUOUS_MAX_STALLS
+          and not completion_feedback):
         stop_key = "stall_livelock"
         abort_reason = (
             f"连续 {stalls} 轮无 run/artifact/ledger 进展（livelock）自动续轮已停机。"
@@ -1059,11 +1074,13 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
 
     recovery = ""
     if stalls >= 6:
-        recovery = (
+        recovery = ("\n连续多轮没有可观测工作变化。诊断是否存在真正未完成且可推进的任务，"
+                    "更换有效行动或如实说明阻塞；不要重复声明、审读或无效编辑。"
+                    if research_owner else (
             "\n检测到连续多轮没有新的 run/artifact/ledger 进展。禁止原样重复。"
             "先诊断停滞根因，改用不同工具或恢复路径；检查 reviewer 的 "
             "actionable_next_steps、pending_post_node_flow、失败 summary 和实际工具注册。"
-        )
+        ))
     elif stalls >= 3:
         recovery = (
             "\n检测到多轮没有持久化进展。下一轮必须从说明转向可验证动作，或明确"
@@ -1156,6 +1173,11 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
    check_in 是"最长别叫我"，不是"必须睡够"。
 没有状态行或只在普通正文里询问用户，框架会默认继续。{resume_hint}{action_hint}{recovery}
 """
+    if research_owner:
+        prompt = (f"{_CONTINUOUS_INTERNAL_PREFIX}\n"
+                  f"原生自主续轮 reason={reason}, no_progress_turns={stalls}, errors={errors}。\n"
+                  + research_continuation.instructions(missing_status=(reason == "completed" and status is None and bool(reply.strip())))
+                  + resume_hint + recovery + completion_feedback)
     # 端点错误/持续空转时退避，避免故障期间高速烧请求；有进展时仅让事件循环喘息。
     delay = _followup_backoff_s(max(stalls, errors))
     state.append_transcript(
@@ -1604,45 +1626,24 @@ def _preprocess_user_input(state: State, messages: list[LLMMessage],
     return text
 
 
-# ── Panic button（2026-07-09，R0-b）─────────────────────────────────────────
-# 四条不变量之一：用户任何时刻都有一条体面的退出路径。此前 orchestrator 自己
-# 长空转时（几十轮工具连打），用户输入只会被 defer、/exit 被拒 —— 唯一手段是
-# Ctrl-C 杀进程。/stop 复用框架已有的 kill_signal 机制（agent_loop 每 turn 开头
-# 检查），对 orchestrator 本轮 + 所有 active child 一起生效。
-
 def _do_stop_signal(state: State, *, reason: str, requested_by: str) -> int:
-    """用户要求停止当前轮的**机械信号部分** —— CLI /stop 与平台停止按钮共用。
+    """Interrupt the owned execution tree; CLI and RPC share this entry point."""
+    from core import cancellation
+    from core.pause import interrupt_pauses
 
-    做三件事，全部不经过模型判断：关 continuous（否则本轮刚停 driver 立刻又排
-    下一轮，看起来像"停不下来"）、给顶层 state 写 kill_signal、给每个运行中的
-    子节点 state 写 kill_signal。返回被通知的子节点数。auto-approve / bypass
-    不随之关闭 —— 用户停的是这一轮，不是在改运行模式。
-    """
-    from core.pause import list_active_runs
-
-    if _continuous_loop(state):
-        _set_continuous_loop(state, False)
-    sig = {"reason": reason, "requested_by": requested_by}
-    state.hook_state["kill_signal"] = dict(sig)
-    n_children = 0
-    for info in list_active_runs():
-        info.state.hook_state["kill_signal"] = dict(sig)
-        n_children += 1
+    _set_continuous_loop(state, False)
+    execution = cancellation.execution_for(state)
+    n_children = len(execution.children)
+    cancellation.request(state, reason=reason, requested_by=requested_by)
+    interrupt_pauses(execution)
     return n_children
 
 
 def _do_panic_stop(state: State, chat_state: ChatState) -> None:
     n_children = _do_stop_signal(
-        state, reason="用户 /stop（panic）", requested_by="user_panic")
-    # 流式生成中也能断（R2-b）：abort check 每 chunk 看一次这个 event
-    chat_state.panic.set()
-    # child 正 pause 等答复 → 喂一个答复解锁，child 恢复后下一 turn 即被 kill
-    if chat_state.paused.is_set():
-        chat_state.pause_answer_queue.put_nowait(
-            "（用户请求停止本轮工作 —— 收到此答复后请立即收尾，不要继续执行）")
+        state, reason="用户 /stop", requested_by="user")
     _emit_above_prompt(_amber(
-        f"🛑 已发停止信号（orchestrator 本轮 + {n_children} 个运行中子节点）。"
-        "正在生成的 LLM 输出会立即掐断；正在跑的工具跑完即停。"))
+        f"🛑 已请求停止当前执行及 {n_children} 个子执行，正在收尾。"))
 
 
 class _CliFrontend(SessionFrontend):
@@ -1689,9 +1690,6 @@ async def _run_one_turn_raw(state: State, harness,
     # 取消是 run 级终态（#284），只有**新的用户输入**能解除 —— 否则 /stop 之后
     # 这个 orchestrator state 就永久废了。平台入口也直接调用本函数，因此取消
     # 清理必须位于 REPL 与平台共用的原始轮次边界，而不能只放在 REPL 包装层。
-    from core import cancellation as _cancel
-    if not framework_continuation:
-        _cancel.clear(state)
 
     # 如果 /btw 注入了 pending system message，先插进去
     pending_btw = state.hook_state.pop("pending_btw_injection", None)
@@ -1757,7 +1755,6 @@ async def _post_loop_reply(result, harness, state: State, messages, llm,
             ask_fn=ask_pause,
             finalize_fn=finalize_run,
         )
-        state.hook_state.pop("kill_signal", None)   # /stop 残留信号别误杀下一轮
         text = _sanitize_reply(text or "")
         if text.strip():
             return text
@@ -1783,18 +1780,15 @@ async def _post_loop_reply(result, harness, state: State, messages, llm,
     if result.status == "cancelled":
         # /stop（或 cancel_node）生效 —— 明确回执，不走 _finalize_reply（那会
         # 追加 nudge 重问、把刚停下的轮子又转起来）。
-        state.hook_state.pop("kill_signal", None)
         reason = (result.cancel_meta or {}).get("reason", "")
         return f"🛑 本轮已停止（{reason}）。你可以直接说下一步做什么。"
 
     if result.status == "void":
         # 空轮：messages 已被 run_loop 回滚 —— 不走 _finalize_reply（nudge 会
         # 追加消息，破坏驻定性）。驱动层按 _void_turn_final 标记安排驻定重放。
-        state.hook_state.pop("kill_signal", None)
         return result.final_text or "（模型持续空响应，本轮已回滚。）"
 
     # /stop 发出但 loop 恰好在信号检查点之前正常结束 → 清残留，防误杀下一轮
-    state.hook_state.pop("kill_signal", None)
     return await _finalize_reply(result, harness, state, messages, llm)
 
 

@@ -50,6 +50,7 @@ INTERNAL = (
     "deploy/imagegen-service/",
     "docs/",
     "docs-html/",
+    "reports/",
     "scripts/forgejo_merge_pr.sh",
     "dogfood_log.md",
     "DELIVERY.md",

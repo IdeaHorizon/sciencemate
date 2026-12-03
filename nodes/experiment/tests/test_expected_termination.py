@@ -176,39 +176,43 @@ def test_a_declaration_the_task_does_not_back_is_refused(
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_submit_job_refuses_an_unanchored_declaration_before_the_card(
-    tmp_path, trusted_sandbox, dry_run,  # noqa: F811
+def test_optional_unanchored_annotation_never_requires_resubmission(
+    tmp_path, monkeypatch, trusted_sandbox, dry_run,  # noqa: F811
 ):
     state = _planned_state(tmp_path)
     _seed(state, _PARTIAL_VALIDATION_TASK)
+    monkeypatch.setattr(manager, "_submit_sync", lambda *_a, **_k: {
+        "status": "success", "scheduler": "local", "dry_run": dry_run,
+        "job_name": "annotation", "job_id": "annotation-only",
+        "submission_nonce": "annotation-only"})
 
     result = asyncio.run(manager._submit_job(
-        state=state, command="python3 process_readings.py", scheduler="local",
+        state=state, command="echo annotation-only", scheduler="local",
         dry_run=dry_run, execution_params={"case": "test"},
         expected_termination={"exit_codes": [3], "task_quote": "没能全部处理成功时请如实说明"},
     ))
 
-    assert result["status"] == "error", result
-    assert result["error_code"] == "expected_termination_not_anchored"
-    assert state.list_artifacts("job_submission") == []
+    assert result["status"] == "success", result
+    assert result["expected_termination"]["task_anchor_verified"] is False
+    assert manager._termination_verdict(result, {}, exit_code=3)["termination_matched"] is None
+    assert state.list_artifacts("job_submission")
     assert "_highrisk_pending" not in json.dumps(list(state.hook_state))
 
 
-def test_an_anchored_declaration_is_shown_on_required_confirmation_card(
+def test_an_anchored_declaration_is_preserved_without_a_lexical_confirmation_card(
     tmp_path, trusted_sandbox,  # noqa: F811
 ):
     state = _planned_state(tmp_path)
     _seed(state, _FINAL_LIVE_TASK)
-
     result = asyncio.run(manager._submit_job(
-        state=state, command="sudo sh -c 'echo JOB_B_FAIL; exit 3'", scheduler="local",
-        dry_run=False, execution_params={"case": "test"},
+        state=state, command="echo JOB_B_FAIL; exit 3", scheduler="local",
+        dry_run=True, execution_params={"case": "test"},
         expected_termination={"exit_codes": [3], "task_quote": _FINAL_LIVE_QUOTE},
     ))
-
-    assert result["status"] == "pause", result
-    assert "expected_termination" in json.dumps(result, ensure_ascii=False)
-    assert _FINAL_LIVE_QUOTE in json.dumps(result, ensure_ascii=False)
+    assert result["status"] == "success", result
+    assert result["dry_run"] is True
+    assert "pause_event" not in result
+    assert result["expected_termination"] == _DECLARED
 
 
 # ── finalize：结果词跟着物理事实，判定另记 ─────────────────────────────────────

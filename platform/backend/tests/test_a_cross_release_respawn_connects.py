@@ -283,8 +283,7 @@ async def test_a_connection_that_dies_before_the_reply_is_reported_as_such(monke
 
     process = _ProcessThatKeepsRunning()
     session = _ProjectHarnessSession(
-        project_id="p", session_id="s", owner_user_id="u", backend_id="b",
-        backend_fingerprint="fp", platform_context_hash=None,
+        project_id="p", session_id="s", owner_user_id="u", platform_context_hash=None,
         process=process, stderr_task=asyncio.create_task(_no_stderr()),
         provider_secrets=(), spawn_token="tok", channel=_DeadChannel(),
         worker=_SpawnedWorker(process),

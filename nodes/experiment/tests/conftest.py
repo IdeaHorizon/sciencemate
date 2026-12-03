@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import sys
 import tempfile
 from pathlib import Path
@@ -28,3 +29,17 @@ def _isolate_harness_home(monkeypatch):
     with tempfile.TemporaryDirectory(prefix="hf-exp-test-home-") as tmp:
         monkeypatch.setenv("HARNESS_FRAMEWORK_HOME", tmp)
         yield
+
+
+@pytest.fixture
+def restore_legacy_freeze():
+    """Replay a historical second freeze row, which the current API no longer creates."""
+    def restore(state, artifact_id, **metadata):
+        store = state._run_store()
+        previous = next(row for row in reversed(store.rows())
+                        if row.get("event") == "freeze" and row["id"] == artifact_id)
+        stamp = (datetime.fromisoformat(previous["frozen_at"]) + timedelta(seconds=1)).isoformat()
+        assert store.carry([{**previous, "frozen_at": stamp, "metadata_patch": {
+            **previous["metadata_patch"], **metadata, "frozen_at": stamp,
+        }}])
+    return restore

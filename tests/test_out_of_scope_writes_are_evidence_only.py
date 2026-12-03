@@ -73,9 +73,8 @@ def test_an_escape_is_reported_with_owner_and_next_step(worktree: Path) -> None:
     assert escaped.read_text(encoding="utf-8") == "x\n"
     assert report is not None
     assert "experiments/escaped.txt" in report["paths"]
-    assert "experiment" in report["note"] and "run_node" in report["note"], (
-        "报告必须指名 owner 和正确做法，只说'越界了'等于逼模型猜"
-    )
+    assert "未归因" in report["note"]
+    assert "experiments/escaped.txt" in report["note"]
     events = dict((n, f) for n, f in state.transcript)
     assert "workspace_out_of_scope_writes" in events
     assert events["workspace_out_of_scope_writes"]["owners"].get(

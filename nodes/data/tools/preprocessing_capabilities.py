@@ -1,5 +1,7 @@
 """Approved-plan artifact writing and isolated Python execution."""
 from __future__ import annotations
+from nodes.data.workspace import work_root, require_writable_output
+
 
 import json
 import os
@@ -16,6 +18,7 @@ from typing import Any
 from core.llm import LLMHTTPError, LLMMessage
 from nodes.data.model_client import data_model_client, reasoning_options
 from core.state import State
+from core.project_workspace import ProjectWorkspaceError
 from .managed_commands import run_data_command
 from shared.lib.shell import bash_shell
 from core.tool_registry import ToolDefinition, execute, register_tool
@@ -378,7 +381,7 @@ def _runtime_environment_binding(state: State) -> tuple[dict, dict, dict]:
         binding.symlink_to(root, target_is_directory=True)
     state.hook_state["_data_runtime_environment_ref"] = reference
     return {**receipt, "dependency_root": str(root)}, reference, {
-        "_sandbox_writable_roots": writable, "_sandbox_readonly_roots": [*readonly, root],
+        "writable_roots": writable, "readonly_roots": [*readonly, root],
     }
 
 
@@ -419,19 +422,10 @@ async def execute_preprocessing_python(
             except Exception:
                 pass
     state.append_transcript("preprocessing_tool_dispatch", tool_name="execute_python", risk_level="high")
-    workspace_root = state.root / ".data_node_work" / "generated"
-    requested_cwd = Path(str(cwd or "."))
-    if requested_cwd.is_absolute() or ".." in requested_cwd.parts:
-        return {
-            "status": "error",
-            "error": "execute_preprocessing_python cwd must be relative to the generated-artifact workspace.",
-        }
-    effective_cwd = (workspace_root / requested_cwd).resolve()
-    if workspace_root.resolve() not in effective_cwd.parents and effective_cwd != workspace_root.resolve():
-        return {
-            "status": "error",
-            "error": "execute_preprocessing_python cwd escapes the generated-artifact workspace.",
-        }
+    try:
+        effective_cwd = _artifact_output_directory(state, cwd)
+    except (OSError, ValueError, ProjectWorkspaceError) as exc:
+        return {"status": "error", "error": str(exc)}
     source_file = ""
     if script_asset:
         if code.strip():
@@ -473,7 +467,14 @@ async def execute_preprocessing_python(
     execution_id = hashlib.sha256(json.dumps({"code": code, "runtime": runtime_reference,
         "inputs": input_files or {}, "metadata": input_metadata or {}, "outputs": output_paths or {}},
         sort_keys=True).encode()).hexdigest()
-    environment_path.unlink(missing_ok=True)  # Never reuse an earlier failure receipt.
+    try:
+        # A writable cwd does not authorize replacing a protected child file.
+        # Validate the resolved target, but unlink only this receipt entry: an
+        # existing symlink must not cause host deletion of its referent.
+        _artifact_output_path(state, effective_cwd, environment_path.name)
+        environment_path.unlink(missing_ok=True)  # Never reuse an earlier failure receipt.
+    except (OSError, ValueError, ProjectWorkspaceError) as exc:
+        return {"status": "error", "error": str(exc)}
     # Validate declared requirements before executing user code, in the same
     # sandbox process that consumes them. Inferred optional imports are not gates.
     declared_dependencies = _runtime_dependencies_for_artifact("", "", [*declarations,
@@ -539,14 +540,14 @@ async def execute_preprocessing_python(
         "    except Exception:\n        pass\n"
         "    raise\n"
     )
-    result = await execute(
-        "execute_python",
-        state,
-        code=execution_code,
-        timeout=timeout,
-        cwd=str(effective_cwd),
-        **runtime_options,
-    )
+    from contextlib import nullcontext
+    from shared.tools.library.python_exec import execution_scope
+
+    with execution_scope(state, **runtime_options) if runtime_options else nullcontext():
+        result = await execute(
+            "execute_python", state, code=execution_code,
+            timeout=timeout, cwd=str(effective_cwd),
+        )
     if isinstance(result, dict):
         result.update(approval_stamp)
         result.update(provenance_witness)
@@ -597,14 +598,10 @@ async def execute_preprocessing_python(
     generated: dict[str, str] = {}
     missing: list[str] = []
     for output_id, raw_path in output_paths.items():
-        relative = Path(str(raw_path or ""))
-        candidate = (effective_cwd / relative).resolve()
-        if relative.is_absolute() or ".." in relative.parts or effective_cwd not in candidate.parents:
-            return {
-                **result,
-                "status": "error",
-                "error": f"Output path for {output_id!r} escapes the generated-artifact workspace.",
-            }
+        try:
+            candidate = _artifact_output_path(state, effective_cwd, raw_path)
+        except (OSError, ValueError, ProjectWorkspaceError) as exc:
+            return {**result, "status": "error", "error": str(exc)}
         if not candidate.is_file() or candidate.stat().st_size == 0:
             missing.append(str(output_id))
             continue
@@ -697,16 +694,24 @@ async def _call_producer_model(state: State, messages: list[LLMMessage], **kwarg
         return await client.chat(messages, **kwargs)
 
 
-def _artifact_output_directory(state: State, cwd: str | None) -> Path | None:
-    workspace_root = (state.root / ".data_node_work" / "generated").resolve()
+def _artifact_output_directory(state: State, cwd: str | None) -> Path:
+    """Default to generated work; authorize the resolved directory, not its spelling."""
+    from core.project_workspace import prepare_execution_directory
+
     requested = Path(str(cwd or "."))
-    if requested.is_absolute() or ".." in requested.parts:
-        return None
-    effective = (workspace_root / requested).resolve()
-    if workspace_root not in effective.parents and effective != workspace_root:
-        return None
-    effective.mkdir(parents=True, exist_ok=True)
-    return effective
+    candidate = (work_root(state) / "generated" / requested).resolve()
+    return prepare_execution_directory(state, candidate)
+
+
+def _artifact_output_path(state: State, directory: Path, value: str) -> Path:
+    from core.project_workspace import ProjectWorkspaceError, resolve_tool_path
+    from nodes.experiment.tools.path_roles import matching_path_roles, IMMUTABLE_ROLES
+
+    candidate = resolve_tool_path(state, str((directory / str(value or "")).resolve()), write=True)
+    if any(not role.writable or role.container_only or role.role in IMMUTABLE_ROLES
+           for role in matching_path_roles(candidate, state)):
+        raise ProjectWorkspaceError("Data output is inside an explicitly protected path role")
+    return candidate
 
 
 def _apply_artifact_edits(original: str, response: str, *, allow_unchanged: bool = False) -> str:
@@ -820,9 +825,10 @@ async def generate_preprocessing_artifact(
                 ),
             },
         }
-    output_dir = _artifact_output_directory(state, cwd)
-    if output_dir is None:
-        return {"status": "error", "error": "cwd must remain relative to the generated-artifact workspace."}
+    try:
+        output_dir = _artifact_output_directory(state, cwd)
+    except (OSError, ValueError, ProjectWorkspaceError) as exc:
+        return {"status": "error", "error": str(exc)}
     feedback_values = repair_feedback if isinstance(repair_feedback, list) else [repair_feedback]
     feedback_items = [
         json.dumps(item, ensure_ascii=False, sort_keys=True)
@@ -1137,12 +1143,13 @@ async def generate_preprocessing_artifact(
     provenance: dict[str, dict[str, Any]] = {}
     framework_serialized = str(artifact_spec.get("artifact_kind") or "") == "external_dataset_acquisition"
     for output_id, raw_path in output_paths.items():
-        relative = Path(str(raw_path or ""))
-        candidate = (output_dir / relative).resolve()
-        if relative.is_absolute() or ".." in relative.parts or output_dir not in candidate.parents:
-            return {"status": "error", "error": f"Output path for {output_id!r} escapes the generated-artifact workspace."}
-        candidate.parent.mkdir(parents=True, exist_ok=True)
-        temporary = candidate.with_name(candidate.name + ".tmp")
+        try:
+            candidate = _artifact_output_path(state, output_dir, raw_path)
+            from core.project_workspace import prepare_execution_directory
+            prepare_execution_directory(state, candidate.parent)
+            temporary = _artifact_output_path(state, candidate.parent, candidate.name + ".tmp")
+        except (OSError, ValueError, ProjectWorkspaceError) as exc:
+            return {"status": "error", "error": str(exc)}
         temporary.write_text(content, encoding="utf-8")
         temporary.replace(candidate)
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
@@ -1354,7 +1361,7 @@ register_tool(
                 },
                 "output_paths": {
                     "type": "object",
-                    "description": "Map every step output id to its non-empty relative path in the generated-artifact workspace.",
+                    "description": "Map each output ID to its actual authorized path; relative paths use cwd, absolute paths retain the same Core write boundary.",
                     "additionalProperties": {"type": "string"},
                 },
             },

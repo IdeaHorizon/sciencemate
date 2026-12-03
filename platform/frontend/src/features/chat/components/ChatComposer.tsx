@@ -105,8 +105,8 @@ export function ChatComposer({
           className="composer-stop"
           disabled={stopping}
           onClick={onStop}
-          aria-label={t({ zh: "停止执行", en: "Stop the run" })}
-          title={t({ zh: "停止当前执行，通常 1–2 秒内生效", en: "Stop the current run; usually takes effect within 1–2 seconds" })}
+          aria-label={t({ zh: "停止当前执行", en: "Stop the current execution" })}
+          title={t({ zh: "停止当前执行并保留会话", en: "Stop the current execution and keep this session" })}
         >
           {stopping ? <Loader2 className="spin" size={16} /> : <Square size={14} />}
         </button>

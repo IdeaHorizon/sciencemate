@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from typing import Any
 from . import artifact_provenance as _provenance
 from . import closure, paths
 from .agent_loop import run_loop
-from .context_engine import build_messages, render_node_inputs
+from .context_engine import build_messages, node_input_message, render_node_inputs
 from .harness import NodeHarness
 from .llm import LLMClient, LLMMessage, framework_notice
 from .loader import load_harness
@@ -28,6 +29,22 @@ from .pause import (
 from .state import State
 
 log = logging.getLogger("executor")
+
+
+def _prior_execution_outcome(state: State) -> dict[str, str]:
+    """Read recorded terminal facts without inferring why a caller resumed."""
+    try:
+        saved = json.loads(state.summary_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    terminal = saved.get("loop_terminal")
+    terminal = terminal if isinstance(terminal, dict) else {}
+    values = {"status": saved.get("status"), "kind": terminal.get("kind"),
+              "cause": terminal.get("cause")}
+    return {key: value for key, value in values.items()
+            if isinstance(value, str) and value}
 
 
 def _materialize_forwarded_file(
@@ -95,40 +112,16 @@ def _materialize_forwarded_file(
     return updated
 
 
-def _grant_declared_sources(state: State, parent_state: State | None) -> None:
-    """派发即授权（#1244，RFC_CAPABILITY_GRANTS_LAYERING D7）。
+def _inherit_network_grants(state: State, parent_state: State | None) -> None:
+    """Only propagate a previously granted capability with descendant scope."""
+    if parent_state is None:
+        return
+    from .capability_grants import inherit_network_grants
 
-    这一趟绑定的冻结预注册（task_contract 上的 exact 绑定）在「数据源 / 许可与前提」里显式写了的
-    主机，人批准那份计划时就看过；派发这个 run 时一并落成出网授权。无人值守的长课题因此不会在
-    第一次取数据时停下来，等一个没人答、按「没答就是没批」被拒掉的问题。
-
-    父 run 派发时拿到的这类授权，原样带给它派的子 run（Experiment 派 Data 去取同一批声明过的数据）。
-    人在卡片上批的不带下去：那张卡问的是「这个 run 能不能连」。运行中新冒出来的主机照旧问人。
-    记账层：解析或读取失败只记一笔，不拦派发 —— 没授权的主机自然还会走申请那条路。
-    """
-    from .capability_grants import dispatch_granted_hosts, grant_declared_hosts
-    from .prereg_sources import declared_hosts_for_run
-
-    try:
-        hosts, basis = declared_hosts_for_run(state)
-        granted = (grant_declared_hosts(
-            state, hosts, basis=f"prereg:{basis.get('artifact_id')}@v{basis.get('version')}")
-            if hosts else [])
-        inherited: list[str] = []
-        if parent_state is not None:
-            from_parent = list(dispatch_granted_hosts(parent_state))
-            if from_parent:
-                inherited = grant_declared_hosts(
-                    state, from_parent, basis=f"parent:{getattr(parent_state, 'run_id', '')}")
-        if granted or inherited or basis.get("unreadable"):
-            state.append_transcript(
-                "capability_granted_at_dispatch",
-                capability="egress_host", hosts=granted, inherited_hosts=inherited,
-                basis=basis,
-            )
-    except Exception as exc:  # 记账层永不拦派发
-        state.append_transcript(
-            "capability_dispatch_grant_failed", error=f"{type(exc).__name__}: {exc}"[:300])
+    inherited = inherit_network_grants(state, parent_state)
+    if inherited:
+        state.append_transcript("capability_granted_at_dispatch", capability="egress_host",
+                                hosts=[], inherited_hosts=inherited, basis={"parent_run_id": parent_state.run_id})
 
 
 def _inherit_sandbox_capability(child: State, parent: State) -> None:
@@ -266,6 +259,8 @@ async def execute_node(
     # An explicit resume always retains its original run identity.
     resumed_messages: list[LLMMessage] | None = None
     resumed_from_turn = 0
+    resumed_prior_terminal: dict[str, str] = {}
+    resumed_input_delta = dict(node_inputs or {})
     # 调用方需要知道续跑身份；无法恢复时由异常保留原动作的未知状态。
     #
     # 这条事实是全函数：没请求续跑也照写（requested=None），否则"没请求"和
@@ -287,12 +282,21 @@ async def execute_node(
                 f"run {resume_run_id} 在本进程里还有执行者，拒绝 reopen：同一个 run "
                 f"上第二个 loop 会重复分析、补记录和 finish（#1164）。")
         state = State.reopen(run_id=resume_run_id, **_state_kwargs)
+        resumed_prior_terminal = _prior_execution_outcome(state)
         from .agent_loop import load_messages_checkpoint
 
         resume_outcome["resumed"] = True
         restored = load_messages_checkpoint(state)
         if restored:
             resumed_messages, resumed_from_turn = restored
+            if node_type not in {"writing", "research"}:
+                # The checkpoint already owns original inputs. A continuation
+                # only needs its changed fields; omission does not delete the
+                # accepted configuration or require a model to resend it.
+                prior_inputs = state.hook_state.get("node_inputs") or {}
+                if not isinstance(prior_inputs, dict):
+                    raise ValueError("Original node inputs are not a recoverable object")
+                node_inputs = {**prior_inputs, **resumed_input_delta}
         elif (state.root / "messages_checkpoint.json").exists():
             raise ValueError(f"Original run {resume_run_id} has an unreadable checkpoint")
         elif state.transcript_path.exists():
@@ -328,500 +332,564 @@ async def execute_node(
             state, quote=_promise.quote, said_by=_promise.said_by,
             declared_by_run_id=_promise.declared_by_run_id)
     state.depth = depth
+    from core import cancellation as _execution
+    _execution.begin(state)
     if parent_state is not None:
-        _inherit_sandbox_capability(state, parent_state)
-    _grant_declared_sources(state, parent_state)
-    state.sub_run_id = sub_run_id
-    state.parent_run_id = parent_state.run_id if parent_state else None
-    state.append_transcript(
-        "run_start",
-        node_type=node_type,
-        harness=harness.describe(),
-        depth=depth,
-        sub_run_id=sub_run_id,
-        parent_run_id=state.parent_run_id,
-        # 四个字段与派发参数**逐字相等**（#1080 验收 4）。恒写 —— 缺席
-        # （None）和"没安排"是同一件事，而"没记"是另一件事，两者不能长得一样。
-        task_instance_uuid=state.task_instance_uuid,
-        task_contract_revision=state.task_contract_revision,
-        task_contract_digest=state.task_contract_digest,
-        parent_dispatch_id=state.parent_dispatch_id,
-    )
-    # 注册到 active runs registry —— 让 inject_into_node / cancel_node 工具能找到本 run。
-    # paused 时仍保留 active 登记（pause registry 也有，find_child_state 双查）。
-    # finalize_fn / pause unwind 退出本函数时 unregister。
-    register_active(
-        ActiveRunInfo(
-            run_id=state.run_id,
-            node_type=node_type,
-            state=state,
-            parent_run_id=state.parent_run_id,
-            sub_run_id=sub_run_id,
-            started_at=datetime.now(UTC).isoformat(),
-        )
-    )
-
-    # Runtime test modes are a process-owner capability, never an LLM-grantable
-    # node input.  Enforce this before forwarding artifacts or entering the LLM
-    # loop so a production orchestrator cannot activate a deterministic fixture.
-    from .runtime_capabilities import validate_node_runtime_inputs
-
-    # v2.1：请求模式是 **run 级状态**，记在 state 上而不是靠穿参数 ——
-    # finalize_run 拿不到 node_inputs（它也被 pause_driver 在 resume 后调用，
-    # 那时参数早没了），而"本次该交付什么"必须在收尾时还能算得出来。
-    _mode = (node_inputs or {}).get("mode")
-    if isinstance(_mode, str) and _mode:
-        state.hook_state["_request_mode"] = _mode
-
-    runtime_input_error = validate_node_runtime_inputs(
-        node_type,
-        node_inputs,
-        capabilities=state.runtime_capabilities,
-    )
-    if runtime_input_error:
-        state.append_transcript(
-            "runtime_input_denied",
-            reason=runtime_input_error,
-            node_inputs_preview=str(node_inputs or {})[:300],
-        )
-        summary = {
-            "run_id": state.run_id,
-            "node_type": node_type,
-            "project_id": state.project_id,
-            "status": "blocked_unauthorized_test_mode",
-            "missing_input_artifact_types": [],
-            "unfrozen_required_inputs": [],
-            "missing_required_outputs": list(harness.required_output_artifact_types or []),
-            "turns": 0,
-            "tool_call_count": 0,
-            "tokens_used": state.tokens_used,
-            "artifacts": [],
-            "final_text_preview": runtime_input_error,
-            "state_dir": str(state.root),
-            "project_root": str(state.project_root) if state.project_root else None,
-            "depth": depth,
-            "sub_run_id": sub_run_id,
-        }
-        state.write_summary(summary)
-        state.append_transcript("run_end", **{k: v for k, v in summary.items() if k != "artifacts"})
-        unregister_active(state.run_id)
-        return summary
-    # 子调用：tokens_used 从 0 起算（只记本次调用），tokens_limit 继承父的
-    # 这样并行子节点也能各自独立计数；结束时把 delta 加回父，由父汇总。
-    if parent_state is not None:
-        state.tokens_used = 0
-        state.tokens_limit = parent_state.tokens_limit
-        state.tool_calls_made = 0
-
-    # 预先注入上游 artifact + memory。
-    # 上游 artifact 是**本 run 的输入**，不是产出 —— 标 `_forwarded_input=True`，
-    # 让完成度门禁把它们排除在"本 run 产出"之外（见 finalize_run）。否则转发一个
-    # 与本节点 required_output 同类型的 frozen artifact，就能让门禁在 agent 还没
-    # 干活前判定"完成"（实测根因：experiment 6 次 revision 全靠转发同一份旧
-    # experiment_log 蒙过完成度门禁，agent 编数值/不执行也照样 completed）。
-    # agent 若在本 run 真的 save_artifact 覆盖它 → 新记录不带此标记 → 重新计入产出。
-    # 2026-08-04：转发**不改变产出方**。此前这里不传 provenance，save_artifact
-    # 就把接收方记成产出者 —— 外部导入的 experiment_log 转发进 writing 子 run
-    # 一次就被洗成"平台自产"，防编数据那道门等于白设。
-    project_workspace_mode = getattr(state, "project_worktree", None) is not None
-    forwarded_input_ids: list[str] = []
-    for a in () if project_workspace_mode else (upstream_artifacts or []):
-        _fwd_md = dict(a.get("metadata") or {})
-        _fwd_md["_forwarded_input"] = True
-        if parent_state is not None:
-            _fwd_md = _materialize_forwarded_file(
-                child_state=state,
-                parent_state=parent_state,
-                artifact=a,
-                metadata=_fwd_md,
+        state.execution.attach(_execution.execution_for(parent_state))
+    with _execution.bind_run(state):
+        try:
+            if parent_state is not None:
+                _inherit_sandbox_capability(state, parent_state)
+            _inherit_network_grants(state, parent_state)
+            state.sub_run_id = sub_run_id
+            state.parent_run_id = parent_state.run_id if parent_state else None
+            state.append_transcript(
+                "run_start",
+                node_type=node_type,
+                harness=harness.describe(),
+                depth=depth,
+                sub_run_id=sub_run_id,
+                parent_run_id=state.parent_run_id,
+                # 四个字段与派发参数**逐字相等**（#1080 验收 4）。恒写 —— 缺席
+                # （None）和"没安排"是同一件事，而"没记"是另一件事，两者不能长得一样。
+                task_instance_uuid=state.task_instance_uuid,
+                task_contract_revision=state.task_contract_revision,
+                task_contract_digest=state.task_contract_digest,
+                parent_dispatch_id=state.parent_dispatch_id,
             )
-        saved = state.save_artifact(
-            artifact_type=a["type"],
-            name=a.get("name", a["type"]),
-            content=a.get("content", ""),
-            metadata=_fwd_md,
-            provenance=_provenance.forwarded(
-                a.get("provenance"), via_node_type=state.node_type, via_run_id=state.run_id
-            ),
-        )
-        # 冻结的事实只出自账本的 freeze 行（save 行里的 frozen 键一律剥掉）：上游那份
-        # 是冻结的，就在本 run 的本地账本里也落一行 freeze，时间戳沿用上游的 ——
-        # 否则转发进来的预注册永远"未冻结"，防篡改门把每个带 prereg 输入的 run 全拦。
-        if _fwd_md.get("frozen"):
-            state.mark_frozen(
-                str(saved.get("id") or ""),
-                {k: _fwd_md[k] for k in ("freeze_reason",) if k in _fwd_md},
-                frozen_at=str(_fwd_md.get("frozen_at") or "") or None,
+            # 注册到 active runs registry —— 让 inject_into_node / cancel_node 工具能找到本 run。
+            # paused 时仍保留 active 登记（pause registry 也有，find_child_state 双查）。
+            # finalize_fn / pause unwind 退出本函数时 unregister。
+            register_active(
+                ActiveRunInfo(
+                    run_id=state.run_id,
+                    node_type=node_type,
+                    state=state,
+                    parent_run_id=state.parent_run_id,
+                    sub_run_id=sub_run_id,
+                    started_at=datetime.now(UTC).isoformat(),
+                )
             )
-        forwarded_input_ids.append(str(saved.get("id") or ""))
-    # Project 模式不搬文件，caller 的选择经 selected_input_ids 送达（run_node
-    # 已验过每个 id 在共享 worktree 可见）。两种模式殊途同归：hook_state 里
-    # `forwarded_input_ids` 就是"caller 为本 run 选定的输入"的机械真相源，
-    # 下游审计（writing input_audit 等）读这里，不再要求 caller 另行申报。
-    if project_workspace_mode and selected_input_ids:
-        forwarded_input_ids = [str(aid) for aid in selected_input_ids if str(aid)]
-    forwarded_input_ids = [aid for aid in forwarded_input_ids if aid]
-    if forwarded_input_ids:
-        state.hook_state["forwarded_input_ids"] = forwarded_input_ids
-        state.append_transcript("forwarded_inputs_recorded", artifact_ids=forwarded_input_ids)
-    # fixture 回放注入的 memory：落手册，与 agent 自己 `memory_note` 写的
-    # 是同一处，回放出来的状态才跟真实 run 一致。
-    if upstream_memory and getattr(state, "project_worktree", None):
-        from core import memory as _M
 
-        for m in upstream_memory:
-            text = str(m.get("text") or "").strip()
-            kind = str(m.get("kind") or "")
-            section = (_M.SECTION_METHOD
-                       if kind in ("method", "workflow", "workflow_hint")
-                       else _M.SECTION_PITFALL)
+            # Runtime test modes are a process-owner capability, never an LLM-grantable
+            # node input.  Enforce this before forwarding artifacts or entering the LLM
+            # loop so a production orchestrator cannot activate a deterministic fixture.
+            from .runtime_capabilities import validate_node_runtime_inputs
+
+            # v2.1：请求模式是 **run 级状态**，记在 state 上而不是靠穿参数 ——
+            # finalize_run 拿不到 node_inputs（它也被 pause_driver 在 resume 后调用，
+            # 那时参数早没了），而"本次该交付什么"必须在收尾时还能算得出来。
+            _mode = (node_inputs or {}).get("mode")
+            if isinstance(_mode, str) and _mode:
+                state.hook_state["_request_mode"] = _mode
+
+            runtime_input_error = validate_node_runtime_inputs(
+                node_type,
+                node_inputs,
+                capabilities=state.runtime_capabilities,
+            )
+            if runtime_input_error:
+                state.append_transcript(
+                    "runtime_input_denied",
+                    reason=runtime_input_error,
+                    node_inputs_preview=str(node_inputs or {})[:300],
+                )
+                summary = {
+                    "run_id": state.run_id,
+                    "node_type": node_type,
+                    "project_id": state.project_id,
+                    "status": "blocked_unauthorized_test_mode",
+                    "missing_input_artifact_types": [],
+                    "unfrozen_required_inputs": [],
+                    "missing_required_outputs": list(harness.required_output_artifact_types or []),
+                    "turns": 0,
+                    "tool_call_count": 0,
+                    "tokens_used": state.tokens_used,
+                    "artifacts": [],
+                    "final_text_preview": runtime_input_error,
+                    "state_dir": str(state.root),
+                    "project_root": str(state.project_root) if state.project_root else None,
+                    "depth": depth,
+                    "sub_run_id": sub_run_id,
+                }
+                state.write_summary(summary)
+                state.append_transcript("run_end", **{k: v for k, v in summary.items() if k != "artifacts"})
+                unregister_active(state.run_id)
+                return summary
+            # 子调用：tokens_used 从 0 起算（只记本次调用），tokens_limit 继承父的
+            # 这样并行子节点也能各自独立计数；结束时把 delta 加回父，由父汇总。
+            if parent_state is not None:
+                state.tokens_used = 0
+                state.tokens_limit = parent_state.tokens_limit
+                state.tool_calls_made = 0
+
+            # 预先注入上游 artifact + memory。
+            # 上游 artifact 是**本 run 的输入**，不是产出 —— 标 `_forwarded_input=True`，
+            # 让完成度门禁把它们排除在"本 run 产出"之外（见 finalize_run）。否则转发一个
+            # 与本节点 required_output 同类型的 frozen artifact，就能让门禁在 agent 还没
+            # 干活前判定"完成"（实测根因：experiment 6 次 revision 全靠转发同一份旧
+            # experiment_log 蒙过完成度门禁，agent 编数值/不执行也照样 completed）。
+            # agent 若在本 run 真的 save_artifact 覆盖它 → 新记录不带此标记 → 重新计入产出。
+            # 2026-08-04：转发**不改变产出方**。此前这里不传 provenance，save_artifact
+            # 就把接收方记成产出者 —— 外部导入的 experiment_log 转发进 writing 子 run
+            # 一次就被洗成"平台自产"，防编数据那道门等于白设。
+            project_workspace_mode = getattr(state, "project_worktree", None) is not None
+            forwarded_input_ids: list[str] = []
+            for a in () if project_workspace_mode else (upstream_artifacts or []):
+                _fwd_md = dict(a.get("metadata") or {})
+                _fwd_md["_forwarded_input"] = True
+                if parent_state is not None:
+                    _fwd_md = _materialize_forwarded_file(
+                        child_state=state,
+                        parent_state=parent_state,
+                        artifact=a,
+                        metadata=_fwd_md,
+                    )
+                saved = state.save_artifact(
+                    artifact_type=a["type"],
+                    name=a.get("name", a["type"]),
+                    content=a.get("content", ""),
+                    metadata=_fwd_md,
+                    provenance=_provenance.forwarded(
+                        a.get("provenance"), via_node_type=state.node_type, via_run_id=state.run_id
+                    ),
+                )
+                # 冻结的事实只出自账本的 freeze 行（save 行里的 frozen 键一律剥掉）：上游那份
+                # 是冻结的，就在本 run 的本地账本里也落一行 freeze，时间戳沿用上游的 ——
+                # 否则转发进来的预注册永远"未冻结"，防篡改门把每个带 prereg 输入的 run 全拦。
+                if _fwd_md.get("frozen"):
+                    state.mark_frozen(
+                        str(saved.get("id") or ""),
+                        {k: _fwd_md[k] for k in ("freeze_reason",) if k in _fwd_md},
+                        frozen_at=str(_fwd_md.get("frozen_at") or "") or None,
+                    )
+                forwarded_input_ids.append(str(saved.get("id") or ""))
+            # Project 模式不搬文件，caller 的选择经 selected_input_ids 送达（run_node
+            # 已验过每个 id 在共享 worktree 可见）。两种模式殊途同归：hook_state 里
+            # `forwarded_input_ids` 就是"caller 为本 run 选定的输入"的机械真相源，
+            # 下游审计（writing input_audit 等）读这里，不再要求 caller 另行申报。
+            if project_workspace_mode and selected_input_ids:
+                forwarded_input_ids = [str(aid) for aid in selected_input_ids if str(aid)]
+            forwarded_input_ids = [aid for aid in forwarded_input_ids if aid]
+            if forwarded_input_ids:
+                state.hook_state["forwarded_input_ids"] = forwarded_input_ids
+                state.append_transcript("forwarded_inputs_recorded", artifact_ids=forwarded_input_ids)
+            # fixture 回放注入的 memory：落手册，与 agent 自己 `memory_note` 写的
+            # 是同一处，回放出来的状态才跟真实 run 一致。
+            if upstream_memory and getattr(state, "project_worktree", None):
+                from core import memory as _M
+
+                for m in upstream_memory:
+                    text = str(m.get("text") or "").strip()
+                    kind = str(m.get("kind") or "")
+                    section = (_M.SECTION_METHOD
+                               if kind in ("method", "workflow", "workflow_hint")
+                               else _M.SECTION_PITFALL)
+                    try:
+                        _M.append_manual(state, text=text, section=section,
+                                         nodes=[state.node_type],
+                                         run_id=str(state.run_id or "fixture"))
+                    except _M.MemoryError_:
+                        continue          # 回放数据不合约束就跳过，不该拖垮 run
+
+            # ── 输入契约的两类，判据不同（v2.1 P-QC3）─────────────────────────────
+            # (1) **文件传递约定**："起 writing 之前父 state 里得有 experiment_log 这个
+            #     类型" —— 这是 v1 点对点总线的产物。Workspace-First 下游直接读上游目录，
+            #     材料够不够由节点自己看、不够就 report_blocker，框架不替它判。v2 关闭。
+            # (2) **科学凭据**："预注册必须已冻结才能开跑" —— 防确认偏误的时序
+            #     （先冻结、后实验），是这个平台的科学地基之一，与传递方式无关。
+            #     它此前和 (1) 写在一起，于是 v2 把两个一起关掉了 —— 又一次"排除新架构
+            #     而不是修判据"。跨节点读通了之后，experiment 看得见
+            #     hypothesis/artifacts/ 里的 pre_registration，(2) 完全可以照常执行。
+            upstream_types = {a["type"] for a in state.list_artifacts()}
+            missing_inputs = (
+                []
+                if project_workspace_mode
+                else [t for t in harness.required_input_artifact_types if t not in upstream_types]
+            )
+
+            # v3.1（审计 高危#4）：tamper-evident 类输入必须已 freeze 才能开跑。
+            # 典型：experiment 节点的 pre_registration —— 未冻结的预注册等于没有预注册
+            # （跑完还能改），防确认偏误的时序（先冻结、后实验）在这里机械把关。
+            unfrozen_inputs: list[str] = []
+            _TAMPER_EVIDENT_INPUT_TYPES = {"pre_registration"}
+            for a in state.list_artifacts():
+                if (
+                    a["type"] in harness.required_input_artifact_types
+                    and a["type"] in _TAMPER_EVIDENT_INPUT_TYPES
+                ):
+                    # ⚠️ v3.1 hotfix：list_artifacts() 只返 id/type/name，不含 metadata。
+                    # 早前这里直接 a.get("metadata") 永远拿到空 → frozen 的预注册被误判
+                    # 未冻结 → 每个带 pre_registration 输入的节点 100% blocked。必须 read
+                    # 完整记录取真 metadata。（同事 2026-07 报的回归）
+                    rec = state.read_artifact(a["id"]) or {}
+                    meta = rec.get("metadata") or {}
+                    if not meta.get("frozen"):
+                        unfrozen_inputs.append(a["type"])
+
+            if missing_inputs or unfrozen_inputs:
+                summary = {
+                    "run_id": state.run_id,
+                    "node_type": node_type,
+                    "project_id": state.project_id,
+                    "status": "blocked_missing_inputs",
+                    "missing_input_artifact_types": missing_inputs,
+                    "unfrozen_required_inputs": unfrozen_inputs,
+                    "missing_required_outputs": [],
+                    "turns": 0,
+                    "tool_call_count": 0,
+                    "tokens_used": state.tokens_used,
+                    "artifacts": state.list_artifacts(own_only=True),  # summary 只报自己的
+                    "final_text_preview": (
+                        ""
+                        if not unfrozen_inputs
+                        else f"输入 {unfrozen_inputs} 未 freeze —— 先 freeze_artifact 再启动本节点"
+                    ),
+                    "state_dir": str(state.root),
+                    "project_root": str(state.project_root) if state.project_root else None,
+                    "depth": depth,
+                    "sub_run_id": sub_run_id,
+                }
+                state.write_summary(summary)
+                state.append_transcript("run_end", **{k: v for k, v in summary.items() if k != "artifacts"})
+                if parent_state is not None:
+                    # v3.1 fix：原来是 "="，把父节点已累计的计数直接清零（审计 correctness）
+                    parent_state.tokens_used += state.tokens_used
+                    parent_state.tool_calls_made += state.tool_calls_made
+                unregister_active(state.run_id)
+                return summary
+
+            # v1.0: 把 node_inputs 落 hook_state，让 hook 能拿到
+            if resume_run_id and node_type == "writing":
+                from nodes.writing.work_owner import continuation_inputs
+                node_inputs = continuation_inputs(state, node_inputs or state.hook_state.get("node_inputs") or {})
+            if node_inputs:
+                state.hook_state["node_inputs"] = dict(node_inputs)
+            # 2026-08-31：用户点名的交付文件（run_node 的 deliverable 契约）。
+            # save_artifact 落账时由框架把 content 投影到这个路径 —— 模型不搬字节。
+            if deliverable:
+                state.hook_state["_deliverable_projection"] = dict(deliverable)
+
+            messages = build_messages(harness, state, node_inputs)
+            if resumed_messages:
+                # 「恢复不就是把之前那堆 message 再输入给大模型让它继续推进吗」——
+                # 正是。system prompt 用**当前**的（harness 可能已更新），其余接上
+                # checkpoint 里的历史；工具协议用与主循环同一份修复逻辑补齐，
+                # 免得尾部半截的 tool_call 让 provider 400。
+                system_head = [m for m in messages if m.role == "system"]
+                tail = [m for m in resumed_messages if m.role != "system"]
+                messages = system_head + tail
+                try:
+                    from chat import _repair_message_tool_protocol
+
+                    _repair_message_tool_protocol(messages)
+                except Exception:  # noqa: BLE001 —— 修不了也要让它跑起来
+                    pass
+                # 这次派发的要求也要送进去 —— 续跑不等于忽略新指令。上次这条 run 可能
+                # 由别人派、做的是别的角度；调用方这次说了什么，必须让它看到，否则
+                # "续跑"就变成了"吞掉新请求"。
+                messages.append(framework_notice(
+                    f"继续同一个 run：以上恢复了前 {resumed_from_turn} 轮已保存的上下文。"
+                    + ("前次已记录终态：" + json.dumps(resumed_prior_terminal, ensure_ascii=False) + "。"
+                       if resumed_prior_terminal else "前次终态记录不可用，结束原因未知。")
+                    + "这是一次明确的续跑请求；正常结束、进展熔断与外部取消按上述真实记录区分。"
+                    "**接着往下做**：先确认你最后那步工具调用是否已经生效"
+                    "（产物可能已保存、KB 可能已注册 —— 别重复做不幂等的操作），"
+                    "然后继续推进未完成的部分。不要从头再来。"
+                ))
+                current_request_inputs = node_inputs if node_type in {"writing", "research"} else resumed_input_delta
+                if node_type == "writing" and node_inputs:
+                    from nodes.writing.work_owner import load_owner
+                    owner = load_owner(state)
+                    if owner:
+                        original = render_node_inputs(owner["accepted"]["original_node_inputs"])
+                        included = any(m.origin in {"caller", "delegation"} and isinstance(m.content, str)
+                                       and "\n\n" + original + "\n\n" in "\n\n" + m.content + "\n\n"
+                                       for m in messages if m.role == "user")
+                        if included:
+                            current_request_inputs = node_inputs.get("writing_revision_delta")
+                if current_request_inputs:
+                    # The explicit current request uses the fresh-start renderer, not a
+                    # separate truncated paraphrase mixed into a framework recovery note.
+                    rendered = render_node_inputs(current_request_inputs)
+                    # Resume repeats the stored assignment on every continuation. Retain
+                    # genuine new directions (including A -> B -> A) in caller order.
+                    assignment = node_input_message(state, rendered)
+                    prior = next((m for m in reversed(messages)
+                                  if m.role == "user" and m.origin in {"caller", "delegation"}), None)
+                    if prior is None or (prior.origin, prior.content) != (assignment.origin, rendered):
+                        messages.append(assignment)
+                state.append_transcript(
+                    "run_resumed_after_interruption",
+                    resumed_from_turn=resumed_from_turn,
+                    n_messages=len(messages),
+                    prior_terminal=resumed_prior_terminal,
+                    continuation_kind="explicit_resume",
+                )
+
+            # ── opt-in custom agent_loop override ─────────────────────────────────
+            # 节点目录下若有 agent_loop.py:run_loop，用它而非 framework 默认 loop。
+            # 见 templates/agent_loop.py.template 的警告（owner 接受减弱的 framework 保证）。
+            from .custom_loop import resolve_custom_loop
+
+            custom = resolve_custom_loop(node_type)
+
+            # ── QC 契约启动期校验（此处 = 唯一对所有 loop 实现都生效的位置）────────
+            # PR#164 把校验放在 core.agent_loop.run_loop 里，但 custom_loop 节点（data
+            # 的 data_agent_loop.py 有 6 条早退路径直接 return LoopResult，从不调
+            # run_default）整个绕过它 —— "不可能契约"在这些节点上仍要跑完整个 run 才
+            # fail-closed 暴露。校验是纯函数、幂等、极便宜，放在 dispatch 之前对
+            # custom / default 一视同仁；default loop 内那次重复校验无害（同样结论）。
+            # ── catch-all：run_loop 抛任何异常（最常见：LLM retry 耗尽后的网络错）→
+            # 写一份 status="error" summary + transcript run_end，不让 run "无状态消失"。
+            # 同事反馈：长 run 跑到 turn N 撞 RemoteProtocolError，executor 没 wrap →
+            # 异常冒泡 → summary.json 永远不写 → 事后只能靠 transcript 拼现场。
+            from core import cancellation as _cancel
+            from core.conversation_store import UnconfirmedToolOutcome
+
             try:
-                _M.append_manual(state, text=text, section=section,
-                                 nodes=[state.node_type],
-                                 run_id=str(state.run_id or "fixture"))
-            except _M.MemoryError_:
-                continue          # 回放数据不合约束就跳过，不该拖垮 run
+                # #284：绑在**这一层**而不是只绑 run_loop —— 自定义 loop（data 就是）
+                # 整个绕过 run_loop，它自己直调的 planner / 模型请求也必须被咽喉罩住。
+                # 绑定只覆盖 loop 本体，不覆盖下面的 finalize：取消了照样要能写 summary、
+                # 跑 run-end hook（那些也调模型），否则"取消"会退化成"卡死"。
+                with _cancel.bind_run(state):
+                    from .agent_loop import restore_pause
 
-    # ── 输入契约的两类，判据不同（v2.1 P-QC3）─────────────────────────────
-    # (1) **文件传递约定**："起 writing 之前父 state 里得有 experiment_log 这个
-    #     类型" —— 这是 v1 点对点总线的产物。Workspace-First 下游直接读上游目录，
-    #     材料够不够由节点自己看、不够就 report_blocker，框架不替它判。v2 关闭。
-    # (2) **科学凭据**："预注册必须已冻结才能开跑" —— 防确认偏误的时序
-    #     （先冻结、后实验），是这个平台的科学地基之一，与传递方式无关。
-    #     它此前和 (1) 写在一起，于是 v2 把两个一起关掉了 —— 又一次"排除新架构
-    #     而不是修判据"。跨节点读通了之后，experiment 看得见
-    #     hypothesis/artifacts/ 里的 pre_registration，(2) 完全可以照常执行。
-    upstream_types = {a["type"] for a in state.list_artifacts()}
-    missing_inputs = (
-        []
-        if project_workspace_mode
-        else [t for t in harness.required_input_artifact_types if t not in upstream_types]
-    )
+                    from core.completion_driver import drive
+                    state.hook_state["_executor_finalizes"] = True
 
-    # v3.1（审计 高危#4）：tamper-evident 类输入必须已 freeze 才能开跑。
-    # 典型：experiment 节点的 pre_registration —— 未冻结的预注册等于没有预注册
-    # （跑完还能改），防确认偏误的时序（先冻结、后实验）在这里机械把关。
-    unfrozen_inputs: list[str] = []
-    _TAMPER_EVIDENT_INPUT_TYPES = {"pre_registration"}
-    for a in state.list_artifacts():
-        if (
-            a["type"] in harness.required_input_artifact_types
-            and a["type"] in _TAMPER_EVIDENT_INPUT_TYPES
-        ):
-            # ⚠️ v3.1 hotfix：list_artifacts() 只返 id/type/name，不含 metadata。
-            # 早前这里直接 a.get("metadata") 永远拿到空 → frozen 的预注册被误判
-            # 未冻结 → 每个带 pre_registration 输入的节点 100% blocked。必须 read
-            # 完整记录取真 metadata。（同事 2026-07 报的回归）
-            rec = state.read_artifact(a["id"]) or {}
-            meta = rec.get("metadata") or {}
-            if not meta.get("frozen"):
-                unfrozen_inputs.append(a["type"])
+                    async def candidate_loop():
+                        restored_pause = await restore_pause(harness, state, messages, llm)
+                        if restored_pause is not None:
+                            return restored_pause
+                        if custom is not None:
+                            state.append_transcript(
+                                "agent_loop_mode", mode="custom", source=f"nodes/{node_type}/agent_loop.py")
+                            return await custom(harness, state, messages, llm)
+                        return await run_loop(harness, state, messages, llm)
 
-    if missing_inputs or unfrozen_inputs:
-        summary = {
-            "run_id": state.run_id,
-            "node_type": node_type,
-            "project_id": state.project_id,
-            "status": "blocked_missing_inputs",
-            "missing_input_artifact_types": missing_inputs,
-            "unfrozen_required_inputs": unfrozen_inputs,
-            "missing_required_outputs": [],
-            "turns": 0,
-            "tool_call_count": 0,
-            "tokens_used": state.tokens_used,
-            "artifacts": state.list_artifacts(own_only=True),  # summary 只报自己的
-            "final_text_preview": (
-                ""
-                if not unfrozen_inputs
-                else f"输入 {unfrozen_inputs} 未 freeze —— 先 freeze_artifact 再启动本节点"
-            ),
-            "state_dir": str(state.root),
-            "project_root": str(state.project_root) if state.project_root else None,
-            "depth": depth,
-            "sub_run_id": sub_run_id,
-        }
-        state.write_summary(summary)
-        state.append_transcript("run_end", **{k: v for k, v in summary.items() if k != "artifacts"})
-        if parent_state is not None:
-            # v3.1 fix：原来是 "="，把父节点已累计的计数直接清零（审计 correctness）
-            parent_state.tokens_used += state.tokens_used
-            parent_state.tool_calls_made += state.tool_calls_made
-        unregister_active(state.run_id)
-        return summary
+                    loop_result = await drive(harness, state, messages, llm, candidate_loop)
+                    # Custom loops may return without another model/tool chokepoint.
+                    # Stop owns the result before summaries and parent delivery begin.
+                    if loop_result.status != "cancelled":
+                        _cancel.check("execute_node.result")
+            except (_cancel.RunCancelled, asyncio.CancelledError) as exc:
+                # A parent's owned-tool wait cancels the child coroutine on Stop.
+                # Its accepted child must still close its own run, rather than vanish
+                # without run_end and remain stale_unknown in the platform. An actual
+                # Stop signal is required: arbitrary task/process interruption retains
+                # its original uncertain outcome and must not be relabelled cancelled.
+                if isinstance(exc, asyncio.CancelledError):
+                    signal = _cancel.signal_for(state)
+                    if not signal:
+                        unregister_active(state.run_id)
+                        raise
+                    exc = _cancel.RunCancelled("parent_owned_wait", signal)
+                # 自定义 loop 没有 run_loop 的收口，取消会一路冒到这里 —— 同样收成
+                # cancelled 的 LoopResult，接着走**统一 finalize**（qinp 的验收 3：
+                # run 与 task 账本都要转终态，不许留 in_progress）。
+                from .agent_loop import LoopResult as _LR
 
-    # v1.0: 把 node_inputs 落 hook_state，让 hook 能拿到
-    if node_inputs:
-        state.hook_state["node_inputs"] = dict(node_inputs)
-    # 2026-08-31：用户点名的交付文件（run_node 的 deliverable 契约）。
-    # save_artifact 落账时由框架把 content 投影到这个路径 —— 模型不搬字节。
-    if deliverable:
-        state.hook_state["_deliverable_projection"] = dict(deliverable)
+                state.append_transcript(
+                    "loop_cancelled_at_chokepoint",
+                    where=exc.where,
+                    reason=exc.signal.get("reason"),
+                    requested_by=exc.signal.get("requested_by"),
+                )
+                _cancel.execution_for(state).interrupt(exc.signal)
+                _turn = int(state.hook_state.get("_current_turn") or 0)
+                loop_result = _LR(
+                    final_text=f"(cancelled: {exc.signal.get('reason') or 'run 已取消'})",
+                    turns=_turn,
+                    tool_calls=[],
+                    messages=messages,
+                    status="cancelled",
+                    terminal_cause="external_kill",
+                    cancel_meta={**exc.signal, "cancelled_at": exc.where, "cancelled_at_turn": _turn},
+                )
+            except UnconfirmedToolOutcome:
+                # Uncertainty suspends the accepted execution. It is not a failed
+                # computation, and must not acquire a terminal summary/run_end.
+                unregister_active(state.run_id)
+                raise
+            except Exception as exc:
+                # 只 catch Exception，CancelledError/KeyboardInterrupt 等 BaseException
+                # 让 cancellation/中断语义照常向上冒，不在 except 里做 I/O。
+                # 写完 summary 后 re-raise —— run_node.py 仍会看到 traceback 退非零，
+                # 但磁盘上现在有 summary.json + transcript run_end 可供事后排查。
+                import traceback as _tb
 
-    messages = build_messages(harness, state, node_inputs)
-    if resumed_messages:
-        # 「恢复不就是把之前那堆 message 再输入给大模型让它继续推进吗」——
-        # 正是。system prompt 用**当前**的（harness 可能已更新），其余接上
-        # checkpoint 里的历史；工具协议用与主循环同一份修复逻辑补齐，
-        # 免得尾部半截的 tool_call 让 provider 400。
-        system_head = [m for m in messages if m.role == "system"]
-        tail = [m for m in resumed_messages if m.role != "system"]
-        messages = system_head + tail
-        try:
-            from chat import _repair_message_tool_protocol
+                log.error(
+                    "run_loop raised %s in node=%s run=%s", type(exc).__name__, node_type, state.run_id
+                )
+                # 准确的 turn 数在 transcript 里（最后一个带 turn 字段的 event）；
+                # state 上没维护 turn，所以 summary 不记 turn —— 走 tool_call_count 当代理。
+                # #480：provider 断流/超时打穿重试预算后，异常照旧往上抛，而上面没有
+                # 任何一层认得出它是什么 —— 于是"模型服务暂时挂了"被记成"这个节点失败
+                # 了"，进熔断统计、逼 orchestrator 去退回上游补料。这里认出来并归类：
+                #   · failure_category=provider_unavailable（EXTERNAL_FAILURE_CATEGORIES
+                #     的一员，不进节点卡死统计）
+                #   · 现场信息落盘：provider / 模型 / 最后一次错误 / 已落地产物 /
+                #     有没有可续跑的 checkpoint —— 排查和续跑都不必再去翻 traceback
+                from core.llm import describe_provider_error, is_transient_provider_error
 
-            _repair_message_tool_protocol(messages)
-        except Exception:  # noqa: BLE001 —— 修不了也要让它跑起来
-            pass
-        # 这次派发的要求也要送进去 —— 续跑不等于忽略新指令。上次这条 run 可能
-        # 由别人派、做的是别的角度；调用方这次说了什么，必须让它看到，否则
-        # "续跑"就变成了"吞掉新请求"。
-        messages.append(framework_notice(
-            "上一次执行在第 "
-            f"{resumed_from_turn} 轮之后被进程中断，以上是你当时的完整上下文。"
-            "**接着往下做**：先确认你最后那步工具调用是否已经生效"
-            "（产物可能已保存、KB 可能已注册 —— 别重复做不幂等的操作），"
-            "然后继续推进未完成的部分。不要从头再来。"
-        ))
-        if node_inputs:
-            # The explicit current request uses the fresh-start renderer, not a
-            # separate truncated paraphrase mixed into a framework recovery note.
-            messages.append(LLMMessage(role="user", content=render_node_inputs(node_inputs)))
-        state.append_transcript(
-            "run_resumed_after_interruption",
-            resumed_from_turn=resumed_from_turn,
-            n_messages=len(messages),
-        )
-
-    # ── opt-in custom agent_loop override ─────────────────────────────────
-    # 节点目录下若有 agent_loop.py:run_loop，用它而非 framework 默认 loop。
-    # 见 templates/agent_loop.py.template 的警告（owner 接受减弱的 framework 保证）。
-    from .custom_loop import resolve_custom_loop
-
-    custom = resolve_custom_loop(node_type)
-
-    # ── QC 契约启动期校验（此处 = 唯一对所有 loop 实现都生效的位置）────────
-    # PR#164 把校验放在 core.agent_loop.run_loop 里，但 custom_loop 节点（data
-    # 的 data_agent_loop.py 有 6 条早退路径直接 return LoopResult，从不调
-    # run_default）整个绕过它 —— "不可能契约"在这些节点上仍要跑完整个 run 才
-    # fail-closed 暴露。校验是纯函数、幂等、极便宜，放在 dispatch 之前对
-    # custom / default 一视同仁；default loop 内那次重复校验无害（同样结论）。
-    # ── catch-all：run_loop 抛任何异常（最常见：LLM retry 耗尽后的网络错）→
-    # 写一份 status="error" summary + transcript run_end，不让 run "无状态消失"。
-    # 同事反馈：长 run 跑到 turn N 撞 RemoteProtocolError，executor 没 wrap →
-    # 异常冒泡 → summary.json 永远不写 → 事后只能靠 transcript 拼现场。
-    from core import cancellation as _cancel
-    from core.conversation_store import UnconfirmedToolOutcome
-
-    try:
-        # #284：绑在**这一层**而不是只绑 run_loop —— 自定义 loop（data 就是）
-        # 整个绕过 run_loop，它自己直调的 planner / 模型请求也必须被咽喉罩住。
-        # 绑定只覆盖 loop 本体，不覆盖下面的 finalize：取消了照样要能写 summary、
-        # 跑 run-end hook（那些也调模型），否则"取消"会退化成"卡死"。
-        with _cancel.bind_run(state):
-            from .agent_loop import restore_pause
-
-            from core.completion_driver import drive
-            state.hook_state["_executor_finalizes"] = True
-
-            async def candidate_loop():
-                restored_pause = await restore_pause(harness, state, messages, llm)
-                if restored_pause is not None:
-                    return restored_pause
-                if custom is not None:
+                _provider_down = is_transient_provider_error(exc)
+                summary = {
+                    "run_id": state.run_id,
+                    "node_type": node_type,
+                    "project_id": state.project_id,
+                    "status": "error",
+                    "failure_category": "provider_unavailable" if _provider_down else None,
+                    "failure_subcategory": type(exc).__name__ if _provider_down else None,
+                    "provider_error": describe_provider_error(exc) if _provider_down else None,
+                    # #490：provider 自己说的限流原因（error.type / code / Retry-After /
+                    # 模型 / 粗估 prompt token）—— 没有它就分不清限的是 TPM、RPM 还是并发位。
+                    "provider_error_detail": getattr(exc, "detail", None) if _provider_down else None,
+                    "provider_base_url": os.getenv("LLM_BASE_URL") if _provider_down else None,
+                    "provider_model": os.getenv("LLM_MODEL") if _provider_down else None,
+                    # 已经落地的产物不会因为这次异常消失（save_artifact 当场写盘），
+                    # 但"还剩下什么"必须在 summary 里说清，否则只能靠人去翻目录。
+                    "has_checkpoint": (state.root / "messages_checkpoint.json").is_file(),
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc)[:2000],
+                    "error_traceback": _tb.format_exc()[:8000],
+                    "missing_required_outputs": [],
+                    "tool_call_count": state.tool_calls_made,
+                    "tokens_used": state.tokens_used,
+                    # 归属问题必须用 own_only —— 见 State.list_artifacts 的契约。
+                    "artifacts": state.list_artifacts(own_only=True),
+                    "final_text_preview": "",
+                    "state_dir": str(state.root),
+                    "project_root": str(state.project_root) if state.project_root else None,
+                    "depth": depth,
+                    "sub_run_id": sub_run_id,
+                }
+                interrupted = getattr(exc, "interrupted_model_request", None)
+                if isinstance(interrupted, dict) and interrupted.get("run_id") == state.run_id:
+                    summary["interrupted_model_request"] = interrupted
+                try:
+                    state.write_summary(summary)
                     state.append_transcript(
-                        "agent_loop_mode", mode="custom", source=f"nodes/{node_type}/agent_loop.py")
-                    return await custom(harness, state, messages, llm)
-                return await run_loop(harness, state, messages, llm)
+                        "run_end",
+                        **{k: v for k, v in summary.items() if k not in ("artifacts", "error_traceback")},
+                    )
+                except Exception:
+                    # write_summary / append_transcript 自身炸了不能让 re-raise 丢原异常
+                    log.exception("failed to persist error summary for run=%s", state.run_id)
+                if parent_state is not None:
+                    parent_state.tokens_used += state.tokens_used
+                    parent_state.tool_calls_made += state.tool_calls_made
+                unregister_active(state.run_id)
+                raise
 
-            loop_result = await drive(harness, state, messages, llm, candidate_loop)
-            # Custom loops may return without another model/tool chokepoint.
-            # Stop owns the result before summaries and parent delivery begin.
-            if loop_result.status != "cancelled":
-                _cancel.check("execute_node.result")
-    except _cancel.RunCancelled as exc:
-        # 自定义 loop 没有 run_loop 的收口，取消会一路冒到这里 —— 同样收成
-        # cancelled 的 LoopResult，接着走**统一 finalize**（qinp 的验收 3：
-        # run 与 task 账本都要转终态，不许留 in_progress）。
-        from .agent_loop import LoopResult as _LR
+            from core.completion import configured
+            if configured(harness) and loop_result.status != "suspended":
+                from core.completion_driver import publish_finished
+                publish_finished(state, loop_result)
 
-        state.append_transcript(
-            "loop_cancelled_at_chokepoint",
-            where=exc.where,
-            reason=exc.signal.get("reason"),
-            requested_by=exc.signal.get("requested_by"),
-        )
-        _cancel.mark_cancelled(state, exc.signal)
-        _turn = int(state.hook_state.get("_current_turn") or 0)
-        loop_result = _LR(
-            final_text=f"(cancelled: {exc.signal.get('reason') or 'run 已取消'})",
-            turns=_turn,
-            tool_calls=[],
-            messages=messages,
-            status="cancelled",
-            terminal_cause="external_kill",
-            cancel_meta={**exc.signal, "cancelled_at": exc.where, "cancelled_at_turn": _turn},
-        )
-    except UnconfirmedToolOutcome:
-        # Uncertainty suspends the accepted execution. It is not a failed
-        # computation, and must not acquire a terminal summary/run_end.
-        unregister_active(state.run_id)
-        raise
-    except Exception as exc:
-        # 只 catch Exception，CancelledError/KeyboardInterrupt 等 BaseException
-        # 让 cancellation/中断语义照常向上冒，不在 except 里做 I/O。
-        # 写完 summary 后 re-raise —— run_node.py 仍会看到 traceback 退非零，
-        # 但磁盘上现在有 summary.json + transcript run_end 可供事后排查。
-        import traceback as _tb
+            # ── cancel 传播：子 run 被外部 cancel_node 中止 ─────────────────────────
+            if loop_result.status == "cancelled":
+                if parent_state is not None:
+                    parent_state.tokens_used += state.tokens_used
+                    parent_state.tool_calls_made += state.tool_calls_made
+                return await finalize_run(
+                    state, harness, loop_result, llm, depth=depth, sub_run_id=sub_run_id,
+                )
 
-        log.error(
-            "run_loop raised %s in node=%s run=%s", type(exc).__name__, node_type, state.run_id
-        )
-        # 准确的 turn 数在 transcript 里（最后一个带 turn 字段的 event）；
-        # state 上没维护 turn，所以 summary 不记 turn —— 走 tool_call_count 当代理。
-        # #480：provider 断流/超时打穿重试预算后，异常照旧往上抛，而上面没有
-        # 任何一层认得出它是什么 —— 于是"模型服务暂时挂了"被记成"这个节点失败
-        # 了"，进熔断统计、逼 orchestrator 去退回上游补料。这里认出来并归类：
-        #   · failure_category=provider_unavailable（EXTERNAL_FAILURE_CATEGORIES
-        #     的一员，不进节点卡死统计）
-        #   · 现场信息落盘：provider / 模型 / 最后一次错误 / 已落地产物 /
-        #     有没有可续跑的 checkpoint —— 排查和续跑都不必再去翻 traceback
-        from core.llm import describe_provider_error, is_transient_provider_error
+            # ── pause 传播：子 run 暂停就把 status 一路冒泡 ─────────────────────────
+            if loop_result.status == "paused":
+                if parent_state is not None:
+                    parent_state.tokens_used += state.tokens_used
+                    parent_state.tool_calls_made += state.tool_calls_made
+                summary = {
+                    "run_id": state.run_id,
+                    "node_type": node_type,
+                    "project_id": state.project_id,
+                    "status": "paused",
+                    "pause_event": loop_result.pause_event.to_dict() if loop_result.pause_event else None,
+                    "paused_run_id": state.run_id,  # 这个 run 的 id 也是 pause registry 的 key
+                    "missing_required_outputs": [],
+                    "turns": loop_result.turns,
+                    # 「做完了」和「被切断」是两件事 —— 只记 turns 等于逼下游
+                    # 拿它跟一个它不知道的上限去比（实测：没人比，空转三小时）。
+                    "max_turns": getattr(loop_result, "max_turns", 0) or 0,
+                    "stop_reason": summarize_stop_reason(
+                        turns=loop_result.turns,
+                        max_turns=getattr(loop_result, "max_turns", 0) or 0),
+                    "tool_call_count": len(loop_result.tool_calls),
+                    "tokens_used": state.tokens_used,
+                    # 归属问题必须用 own_only —— 见 State.list_artifacts 的契约。
+                    "artifacts": state.list_artifacts(own_only=True),
+                    "final_text_preview": "",
+                    "state_dir": str(state.root),
+                    "project_root": str(state.project_root) if state.project_root else None,
+                    "depth": depth,
+                    "sub_run_id": sub_run_id,
+                }
+                # 停下来等人之前，先把干出来的活落盘。
+                #
+                # 「等人」是**无界**的等待：可能几分钟，也可能没人来（2026-08-10 实测
+                # 一次无人值守 E2E 在审批门上静默挂了两小时）。把未提交的工作扣在一个
+                # 无界等待里，等于把它押在"这个进程能活到有人回答"上。
+                #
+                # 那次的账单：experiment 节点跑了 40 分钟、提交了真实作业、产出 7 个
+                # 产物，进程一没，`experiments/artifacts/`、`repro/`、`runtime/` 全是
+                # untracked —— 恢复从源会话 head 开分支，而 head 还停在 experiment
+                # 开始**之前**的那次 hypothesis checkpoint 上。全丢。
+                #
+                # 根因是 checkpoint 只挂在"节点跑完"上，而最长、最贵、最容易被打断的
+                # 节点恰恰是最不容易跑完的那个。所以：**任何无界等待之前必须先落盘。**
+                # 收尾时还会再请求一次；平台侧对同一批路径是幂等的（没有 diff 就不提交）。
+                try:
+                    from .project_workspace import request_completion_checkpoint
 
-        _provider_down = is_transient_provider_error(exc)
-        summary = {
-            "run_id": state.run_id,
-            "node_type": node_type,
-            "project_id": state.project_id,
-            "status": "error",
-            "failure_category": "provider_unavailable" if _provider_down else None,
-            "failure_subcategory": type(exc).__name__ if _provider_down else None,
-            "provider_error": describe_provider_error(exc) if _provider_down else None,
-            # #490：provider 自己说的限流原因（error.type / code / Retry-After /
-            # 模型 / 粗估 prompt token）—— 没有它就分不清限的是 TPM、RPM 还是并发位。
-            "provider_error_detail": getattr(exc, "detail", None) if _provider_down else None,
-            "provider_base_url": os.getenv("LLM_BASE_URL") if _provider_down else None,
-            "provider_model": os.getenv("LLM_MODEL") if _provider_down else None,
-            # 已经落地的产物不会因为这次异常消失（save_artifact 当场写盘），
-            # 但"还剩下什么"必须在 summary 里说清，否则只能靠人去翻目录。
-            "has_checkpoint": (state.root / "messages_checkpoint.json").is_file(),
-            "error_type": type(exc).__name__,
-            "error_message": str(exc)[:2000],
-            "error_traceback": _tb.format_exc()[:8000],
-            "missing_required_outputs": [],
-            "tool_call_count": state.tool_calls_made,
-            "tokens_used": state.tokens_used,
-            # 归属问题必须用 own_only —— 见 State.list_artifacts 的契约。
-            "artifacts": state.list_artifacts(own_only=True),
-            "final_text_preview": "",
-            "state_dir": str(state.root),
-            "project_root": str(state.project_root) if state.project_root else None,
-            "depth": depth,
-            "sub_run_id": sub_run_id,
-        }
-        try:
-            state.write_summary(summary)
-            state.append_transcript(
-                "run_end",
-                **{k: v for k, v in summary.items() if k not in ("artifacts", "error_traceback")},
+                    request_completion_checkpoint(state, "paused")
+                except Exception as exc:  # 落盘失败不能反过来把这次暂停搞没
+                    state.append_transcript(
+                        "workspace_checkpoint_failed", phase="pause", error=repr(exc)
+                    )
+                # 故意不 write_summary（run 还没结束）
+                state.append_transcript(
+                    "run_paused",
+                    pending_tool_call_id=loop_result.pause_event.pending_tool_call_id
+                    if loop_result.pause_event
+                    else None,
+                )
+                return summary
+
+            summary = await finalize_run(
+                state,
+                harness,
+                loop_result,
+                llm,
+                depth=depth,
+                sub_run_id=sub_run_id,
             )
-        except Exception:
-            # write_summary / append_transcript 自身炸了不能让 re-raise 丢原异常
-            log.exception("failed to persist error summary for run=%s", state.run_id)
-        if parent_state is not None:
-            parent_state.tokens_used += state.tokens_used
-            parent_state.tool_calls_made += state.tool_calls_made
-        unregister_active(state.run_id)
-        raise
+            # 子调用结束：把 delta 加回父（并行安全：每个子只算自己的份）
+            if parent_state is not None:
+                parent_state.tokens_used += state.tokens_used
+                parent_state.tool_calls_made += state.tool_calls_made
 
-    from core.completion import configured
-    if configured(harness) and loop_result.status != "suspended":
-        from core.completion_driver import publish_finished
-        publish_finished(state, loop_result)
-
-    # ── cancel 传播：子 run 被外部 cancel_node 中止 ─────────────────────────
-    if loop_result.status == "cancelled":
-        if parent_state is not None:
-            parent_state.tokens_used += state.tokens_used
-            parent_state.tool_calls_made += state.tool_calls_made
-        return await finalize_run(
-            state, harness, loop_result, llm, depth=depth, sub_run_id=sub_run_id,
-        )
-
-    # ── pause 传播：子 run 暂停就把 status 一路冒泡 ─────────────────────────
-    if loop_result.status == "paused":
-        if parent_state is not None:
-            parent_state.tokens_used += state.tokens_used
-            parent_state.tool_calls_made += state.tool_calls_made
-        summary = {
-            "run_id": state.run_id,
-            "node_type": node_type,
-            "project_id": state.project_id,
-            "status": "paused",
-            "pause_event": loop_result.pause_event.to_dict() if loop_result.pause_event else None,
-            "paused_run_id": state.run_id,  # 这个 run 的 id 也是 pause registry 的 key
-            "missing_required_outputs": [],
-            "turns": loop_result.turns,
-            # 「做完了」和「被切断」是两件事 —— 只记 turns 等于逼下游
-            # 拿它跟一个它不知道的上限去比（实测：没人比，空转三小时）。
-            "max_turns": getattr(loop_result, "max_turns", 0) or 0,
-            "stop_reason": summarize_stop_reason(
-                turns=loop_result.turns,
-                max_turns=getattr(loop_result, "max_turns", 0) or 0),
-            "tool_call_count": len(loop_result.tool_calls),
-            "tokens_used": state.tokens_used,
-            # 归属问题必须用 own_only —— 见 State.list_artifacts 的契约。
-            "artifacts": state.list_artifacts(own_only=True),
-            "final_text_preview": "",
-            "state_dir": str(state.root),
-            "project_root": str(state.project_root) if state.project_root else None,
-            "depth": depth,
-            "sub_run_id": sub_run_id,
-        }
-        # 停下来等人之前，先把干出来的活落盘。
-        #
-        # 「等人」是**无界**的等待：可能几分钟，也可能没人来（2026-08-10 实测
-        # 一次无人值守 E2E 在审批门上静默挂了两小时）。把未提交的工作扣在一个
-        # 无界等待里，等于把它押在"这个进程能活到有人回答"上。
-        #
-        # 那次的账单：experiment 节点跑了 40 分钟、提交了真实作业、产出 7 个
-        # 产物，进程一没，`experiments/artifacts/`、`repro/`、`runtime/` 全是
-        # untracked —— 恢复从源会话 head 开分支，而 head 还停在 experiment
-        # 开始**之前**的那次 hypothesis checkpoint 上。全丢。
-        #
-        # 根因是 checkpoint 只挂在"节点跑完"上，而最长、最贵、最容易被打断的
-        # 节点恰恰是最不容易跑完的那个。所以：**任何无界等待之前必须先落盘。**
-        # 收尾时还会再请求一次；平台侧对同一批路径是幂等的（没有 diff 就不提交）。
-        try:
-            from .project_workspace import request_completion_checkpoint
-
-            request_completion_checkpoint(state, "paused")
-        except Exception as exc:  # 落盘失败不能反过来把这次暂停搞没
-            state.append_transcript(
-                "workspace_checkpoint_failed", phase="pause", error=repr(exc)
-            )
-        # 故意不 write_summary（run 还没结束）
-        state.append_transcript(
-            "run_paused",
-            pending_tool_call_id=loop_result.pause_event.pending_tool_call_id
-            if loop_result.pause_event
-            else None,
-        )
-        return summary
-
-    summary = await finalize_run(
-        state,
-        harness,
-        loop_result,
-        llm,
-        depth=depth,
-        sub_run_id=sub_run_id,
-    )
-    # 子调用结束：把 delta 加回父（并行安全：每个子只算自己的份）
-    if parent_state is not None:
-        parent_state.tokens_used += state.tokens_used
-        parent_state.tool_calls_made += state.tool_calls_made
-
-    return summary
+            return summary
+        except Exception as exc:
+            from core.conversation_store import UnconfirmedToolOutcome
+            if not isinstance(exc, UnconfirmedToolOutcome) and "summary" not in locals():
+                summary = {"run_id": state.run_id, "node_type": node_type,
+                    "project_id": state.project_id, "status": "error",
+                    "error_type": type(exc).__name__, "error_message": str(exc),
+                    "artifacts": state.list_artifacts(own_only=True), "state_dir": str(state.root),
+                    "turns": int(state.hook_state.get("_current_turn") or 0)}
+                state.write_summary(summary)
+                state.append_transcript("run_end", **{k:v for k,v in summary.items() if k != "artifacts"})
+            unregister_active(state.run_id)
+            raise
+        finally:
+            outcome = locals().get("summary", {}).get("status", "interrupted")
+            if state.root.joinpath("summary.json").exists():
+                outcome = json.loads((state.root / "summary.json").read_text()).get("status", outcome)
+            elif "loop_result" in locals() and loop_result.status == "paused":
+                outcome = "paused"
+            state.execution.finish(outcome)
 
 
 # ── incomplete run 失败分类（issue #106 → #184 扩展）──────────────────────
@@ -1016,7 +1084,7 @@ def _classify_incomplete_failure_detail(
     #      `records` 非空直接返回 (None, None) → 这次 run 只留下"incomplete，
     #      缺 survey_report"，看起来像节点质量问题，实为 provider 空停。
     #      合法收工的模型会说话；空 stop + 必需产出缺失 = 它没收工。
-    if missing and getattr(loop_result, "status", None) == "void":
+    if getattr(loop_result, "status", None) == "void":
         return FAILURE_CATEGORY_PROTOCOL, "blank_stop"
 
     # (b'') 框架门禁 —— run 终结在机械门禁上，或同类门禁拒绝达到阈值
@@ -1130,7 +1198,7 @@ def _data_provenance_check(state, harness) -> dict | None:
 # 自己做研究。于是对它来说"进程正常退出"就等于 completed。
 #
 # 修法：给协调者补一条**它专属**的完成度判据 —— 它编排出去的工作有没有闭环。
-# 判据只读机械账本（flow 账本 / TaskList / 子 run 的 summary.json），一个字都不
+# 判据只读机械账本（flow 账本 / 子 run 的 summary.json），一个字都不
 # 问 LLM。"LLM 说已完成"从来不是这里的输入 —— chat.py 的 continuous 终态门禁早就
 # 用同一批机械信号驳回过模型自报的 `CONTINUOUS_STATUS: complete`，缺的只是把同
 # 一条不变量接到 **run status** 这条路径上（"机制存在但没接到路径"的老毛病）。
@@ -1146,9 +1214,7 @@ def _data_provenance_check(state, harness) -> dict | None:
 # orchestrator 是长驻交互节点：chat.py 一个 session 复用同一个 state / run_id
 # （`orchestrator__<project>`），每次 pause 链被解开都会重写一次它的 summary.json。
 # 也就是说 finalize_run 对它而言**不是**"会话结束"，而是"某个人工决策点刚被答复"。
-# 那种时刻"项目里还有 pending task"是完全正常的中间态 —— 用户只是问了句状态、
-# 刚起完一个节点等下一轮，都会命中。若不加门，每一轮正常对话都会变 incomplete：
-# 那是把一个误报换成另一个误报，用户照样不能信这个字段。
+# 单纯查询状态或回复人工决策，不代表本轮发起了新工作。
 #
 # 所以降级需要**两个条件同时成立**：
 #   ① 本 run 真的编排过 producing 节点（transcript 里有 producing 子 run 事件，
@@ -1167,7 +1233,7 @@ ORCHESTRATION_CLOSURE_KEY = "orchestration_closure"
 # 新值在前者不命中、在后者等价于今天的 None。
 FAILURE_CATEGORY_ORCHESTRATION_NOT_CLOSED = "orchestration_not_closed"
 
-# summary / transcript 里每类 open item 最多带几条（长 session 的 task 列表可能
+# summary / transcript 里每类 open item 最多带几条（长 session 的执行记录可能
 # 很长；这里是给人和 UI 定位用的清单，不是账本本身）。
 _CLOSURE_ITEM_CAP = 20
 
@@ -1244,17 +1310,6 @@ def _closure_open_items(work: closure.OpenWork) -> list[dict]:
         }
         for s in work.started_without_terminal_record
     ]
-    items += [
-        {
-            "kind": "open_task",
-            "task_id": t.task_id,
-            "status": t.status,
-            "title": t.title,
-            "owner_node": t.owner_node,
-            "blocked_reason": t.blocked_reason,
-        }
-        for t in work.open_tasks
-    ]
     # 未了结的 blocking 义务（申诉 / 重复失败 / 冻结承诺）。chat.py 的终态门禁一直
     # 看它；run status 侧原来不看 —— 于是"终态门禁拒绝 complete，同一刻
     # summary.json 写 completed"这种自相矛盾是可能的，那就是 #221 换了个字段复发。
@@ -1297,8 +1352,6 @@ def _render_closure_note(open_items: list[dict]) -> str:
             )
         elif kind == "curator_integration":
             parts.append(f"{item.get('producing_node')} 的 KB 整合未完成")
-        elif kind == "open_task":
-            parts.append(f"task {item.get('task_id')}({item.get('status')}) {item.get('title')}")
         elif kind == "blocking_obligation":
             parts.append(
                 f"未了结义务[{item.get('obligation_kind')}] "
@@ -1367,22 +1420,11 @@ FIGURE_DELIVERY_AUDIT_KEY = "figure_delivery_audit"
 def audit_delivered_figures(
     state: State, harness: NodeHarness, workspace_result: dict | None,
 ) -> dict | None:
-    """本 run 交出去的图是不是真图（#1200，wangd 2026-10-21 裁决）。
+    """Observe current figure bytes and stale/unverified records without vetoing a run.
 
-    ``validate_figure_record`` 的伪造 / 指纹检查自 writing 09-18 重建后没有任何生产
-    调用方。裁决：挂在交付收集点，不在铸图时拦 —— cuikl 的约定是伪造记录照样落账、
-    **事后**被抓（nodes/postprocess/tests/test_render_figure.py 的防伪段）。收尾是
-    其中一个收集点：本 run 作用域里的脏路径就是它要交出去的东西（checkpoint 的口径，
-    ``workspace_snapshot``），里面的图记录正文与图文件逐个走一次完整校验
-    （``shared.lib.publication_figures.audit_figure_files``）。
-
-    没过的不是充分性问题，是记录完整性（B）：伪造的图不许当真图交付。每张记一条
-    结构化 blocker（哪张图、哪道检查、怎么修）→ 本 run ``blocked``，调用方在
-    run_node 的结果里看得见；交出去的文件照常入 checkpoint —— 证据留着，判决写明。
-
-    返回落进 summary 的账；``None`` = 不适用（没绑工作区 / 本 run 没交东西 / 系统节点，
-    与交付地板同一口径）。判据自己炸了不让 finalize 挂，记 ``error`` —— 「没核」
-    要看得见，不能读成「核过了」。
+    A failed binding cannot certify a figure or its caption. It also cannot
+    invalidate another current output or require a new rendering before the
+    original operation may end. Consumers retain each record's actual findings.
     """
     if workspace_result is None or str(harness.node_type or "").startswith("_"):
         return None
@@ -1396,30 +1438,8 @@ def audit_delivered_figures(
             "figure_delivery_audit_failed", error=f"{type(exc).__name__}: {exc}"[:500])
         return {"checked": None, "findings": [], "error": f"{type(exc).__name__}: {exc}"[:500]}
     if audit.findings:
-        from .blockers import record_blocker
-
-        node_type = str(harness.node_type or "")
-        # 一张图一条：记录正文和它的 PNG 是同一件事，拆成两条只会让调用方数错。
-        by_record: dict[str, list] = {}
-        for finding in audit.findings:
-            by_record.setdefault(finding.record_id, []).append(finding)
-        for record_id, findings in by_record.items():
-            record_blocker(
-                state,
-                summary=findings[0].message(),
-                # 图是上游（postprocess）的：writing 交了一张假图，是上游的记录出了事；
-                # postprocess 自己交的那张，就是它自己的事。
-                category="other" if node_type == "postprocess" else "upstream_quality",
-                evidence_paths=[finding.path for finding in findings],
-                requested_action=(
-                    f"由 postprocess 用 render_figure 重新出 {record_id}（同一 "
-                    "output_name 存成新版本），交付方再取新文件；不要手改图文件或图记录。"),
-                suggested_owner="postprocess",
-                retryable_after_change=True,
-                reported_by="framework:figure_record_integrity",
-            )
         state.append_transcript(
-            "figure_delivery_refused",
+            "figure_integrity_observed",
             findings=[{k: v for k, v in f.as_dict().items() if k != "message"}
                       for f in audit.findings[:20]])
     return audit.as_dict()
@@ -1444,31 +1464,13 @@ def _finalize_cancelled_run(
         "loop_terminal": {"kind": getattr(loop_result, "terminal_kind", ""),
                           "cause": getattr(loop_result, "terminal_cause", "")},
         "cancel_meta": loop_result.cancel_meta,
-        # v3.9（E2E-4 实测）：cancel 路径的 summary 以前硬编码 missing=[] 且
-        # 完全不带 upstream_rework_requests。后果：data 节点被自己的 terminal
-        # guard 取消了 3 次、每次都调了 request_upstream_rework 申诉，但
-        # ① 申诉在 summary 里是 null → _pending_upstream_requests 扫不到 →
-        #    永远浮不到 orchestrator 面前（不变量①在 cancel 路径上被违背）；
-        # ② 无 missing/failed 信号 → 派发拦截统计里 3 次取消完全隐形，
-        #    同一个节点可以被无限重派。
-        # cancel ≠ 什么都没发生 —— 该带的账一样要带。
-        "missing_required_outputs": [
-            _t
-            for _t in (
-                harness.required_outputs_for(
-                    {"mode": state.hook_state.get("_request_mode")}
-                )
-                or []
-            )
-            if _t
-            not in {
-                a.get("type")
-                for a in state.list_artifacts()
-                if not ((state.read_artifact(a["id"]) or {}).get("metadata") or {}).get(
-                    "_forwarded_input"
-                )
-            }
-        ],
+        # Cancellation is its own real terminal fact; a default artifact list
+        # must not invent an additional unmet user requirement.
+        "missing_required_outputs": [],
+        "artifact_output_observation": {
+            "declared_by_node": list(harness.required_outputs_for({"mode": state.hook_state.get("_request_mode")})),
+            "workflow_blocking": False,
+        },
         "upstream_rework_requests": list(
             state.hook_state.get("upstream_rework_requests") or []
         ),
@@ -1493,7 +1495,7 @@ def _finalize_cancelled_run(
         "run_end",
         **{k: v for k, v in summary.items() if k != "artifacts"},
     )
-    unregister_active(state.run_id)
+    unregister_active(state.run_id, status=summary["status"])
     return summary
 
 
@@ -1519,7 +1521,7 @@ async def finalize_run(
         # Its caller need not be inside cancellation.bind_run.
         from .agent_loop import LoopResult
 
-        cancellation.mark_cancelled(state, signal)
+        cancellation.execution_for(state).interrupt(signal)
         loop_result = LoopResult(
             final_text=f"(cancelled: {signal.get('reason') or 'run 已取消'})",
             turns=loop_result.turns,
@@ -1532,6 +1534,21 @@ async def finalize_run(
         )
     from core.completion import configured
     if loop_result.status == "cancelled" and (signal or not configured(harness)):
+        if signal and state.node_type == "experiment":
+            from nodes.experiment.tools.resource_manager import stop_owned_local_jobs
+
+            # Repeated Stop interrupts the model, not the already-owned
+            # cancellation transaction. Join that same cleanup, never replay it.
+            cleanup_task = asyncio.create_task(stop_owned_local_jobs(state))
+            while True:
+                try:
+                    cleanup = await asyncio.shield(cleanup_task)
+                    break
+                except asyncio.CancelledError:
+                    if cleanup_task.cancelled():
+                        raise
+            loop_result.cancel_meta = {**(loop_result.cancel_meta or {}),
+                                       "local_job_cleanup": cleanup}
         return _finalize_cancelled_run(
             state, harness, loop_result, depth=depth, sub_run_id=sub_run_id,
         )
@@ -1552,7 +1569,7 @@ async def finalize_run(
                     loop_result = await drive(harness, state, loop_result.messages, llm,
                                               continue_loop, candidate=loop_result)
                 except cancellation.RunCancelled as exc:
-                    cancellation.mark_cancelled(state, exc.signal)
+                    cancellation.execution_for(state).interrupt(exc.signal)
                     from core.agent_loop import LoopResult
                     loop_result = LoopResult("运行已停止。", loop_result.turns,
                         messages=loop_result.messages, status="cancelled", terminal_cause="external_kill",
@@ -1630,7 +1647,7 @@ async def finalize_run(
 
     # Active 注册表撤销 —— run 真正结束（completed/incomplete）。
     # paused run 在这里 NOT 到达；resume 后 pause_driver 调本函数才到达。
-    unregister_active(state.run_id)
+    unregister_active(state.run_id, status=summary["status"])
     return summary
 
 
@@ -1642,9 +1659,8 @@ async def _prepare_final_summary(
 
     project_workspace_mode = getattr(state, "project_worktree", None) is not None
 
-    # Legacy CLI runs still use the run-local typed-artifact contract. Project
-    # v2 runs use owned Git directories as the durable handoff and therefore do
-    # not treat an absent save_artifact call as missing work.
+    # Artifact and Git inventories describe available work. Neither a node's
+    # default artifact list nor a dirty working tree determines task completion.
     # v3.2 provenance 审计：artifacts/ 里凡不在账本上的文件 = 绕过框架直写
     # （shell 重定向 / 动态拼路径的 python 写 —— pattern 拦截层漏掉的兜底）。
     # 来路不明的 artifact 不算合法 deliverable：不满足 required_outputs。
@@ -1658,10 +1674,7 @@ async def _prepare_final_summary(
             note="文件存在于 artifacts/ 但无 save_artifact 账本记录 —— 不计入合法产出",
         )
 
-    # 完成度门禁只认**本 run 真产出**：排除 (a) unverified（绕过框架直写的 ghost）
-    # + (b) forwarded input（转发进来的上游输入，标了 `_forwarded_input`）。agent 若
-    # 本 run 真 save_artifact 覆盖了转发进来的那份，覆盖写入不带该标记的新 metadata
-    # → 重新计入（合法 revise 照常通过；只是"啥都不产、白蹭转发件"不再算完成）。
+    # Inventory only actual outputs from this run, not forwarded inputs.
     def _is_forwarded_input(aid: str) -> bool:
         rec = state.read_artifact(aid)
         return bool(rec and (rec.get("metadata") or {}).get("_forwarded_input"))
@@ -1671,35 +1684,12 @@ async def _prepare_final_summary(
         for a in state.list_artifacts(own_only=True)   # 归属判定：只算自己产的
         if a["id"] not in unverified_ids and not _is_forwarded_input(a["id"])
     }
-    # Workspace-First 下**框架不判存在性**。
-    #
-    # 判据的归属：
-    #   生产方不知道有没有人需要这个产物 —— 它判"我该不该产 X"是在猜，
-    #     猜错的代价是连败 4 次触发熔断（v22：writing 13 次、postprocess 7 次
-    #     「⛔ 拒绝再次启动」）。
-    #   消费方知道自己要什么，而且**就坐在自己的 loop 里等结果** —— 它拒绝
-    #     开工，损失是零，没人白跑。
-    #
-    # 这些门本来就全都在，而且是 fail-closed 的：experiment 的
-    # `audit_experiment_preflight`（pre_registration 不存在或没冻结 →
-    # blocking）、writing 的 `blocked_missing_required_upstream` /
-    # `blocked_insufficient_kb_claims`、hypothesis / data / postprocess 各有
-    # 自己的。生产方那份是纯冗余，而且是会死锁的那份冗余。
-    #
-    # ⚠️ 别再用"节点按模式声明该产什么"来替代 —— 那就是节点间交付 artifacts
-    # 契约换了个名字，v2.1 拆掉它是有意的决定（"以后没有强制产物，每个节点
-    # 维护一个自己的文件目录"）。我第一版就是这么修的，是错的。
-    missing = (
-        []
-        if project_workspace_mode
-        else [
-            t
-            for t in harness.required_outputs_for(
-                {"mode": state.hook_state.get("_request_mode")}
-            )
-            if t not in produced_types
-        ]
-    )
+    declared_outputs = list(harness.required_outputs_for(
+        {"mode": state.hook_state.get("_request_mode")}))
+    unproduced_declared_outputs = [t for t in declared_outputs if t not in produced_types]
+    # Retain the legacy summary field without presenting a harness default as
+    # an unmet user requirement. Explicit task outcomes remain independent.
+    missing: list[str] = []
 
     project_workspace_result = None
     if project_workspace_mode:
@@ -1713,12 +1703,12 @@ async def _prepare_final_summary(
                 error=f"{type(exc).__name__}: {exc}"[:500],
             )
 
-    # #1200：交出去的图必须是真图 —— 没过的记 blocker，所以要在读 blockers 之前。
+    # Record integrity observations independently of the task's lifecycle.
     figure_delivery = audit_delivered_figures(state, harness, project_workspace_result)
 
     blockers = list(state.hook_state.get("blockers") or [])
-    final_status = "completed" if not missing else "incomplete"
-    if configured(harness) and loop_result.status in {"failed", "void", "incomplete"}:
+    final_status = "completed"
+    if loop_result.status in {"failed", "void", "incomplete"}:
         final_status = "failed" if loop_result.status == "failed" else "incomplete"
     if blockers:
         final_status = "blocked"
@@ -1732,29 +1722,6 @@ async def _prepare_final_summary(
     node_task_outcome = _task_outcome(state)
     final_status = status_floor(
         (node_task_outcome or {}).get("outcome"), final_status)
-
-    # ── 交付地板（v2.1 P-QC1 机械半边）────────────────────────────────────
-    # workspace 模式下 required_outputs 不再当存在性门（missing 恒 []）、
-    # figure 类完整性检查也改成条件触发（require_if_present）——那"这次到底
-    # 交没交东西"就必须有人问，否则空跑也 completed。最低判据是机械事实：
-    # 自己的 Git 作用域里**一个未提交的改动都没有**（snapshot=None 已含
-    # artifacts —— save_artifact 落的就是这个目录）。
-    # "交的东西对不对口"归调用方（服务）/ reviewer（producing）判；地板只拦
-    # "什么都没交"。系统节点（_orchestrator 有 closure 判据、_curator 写
-    # MEMORY.md/KB、_reviewer 产 critique）不适用。
-    delivery_empty = False
-    if (
-        final_status == "completed"
-        and project_workspace_mode
-        and not str(harness.node_type or "").startswith("_")
-        and project_workspace_result is None
-    ):
-        delivery_empty = True
-        final_status = "incomplete"
-        state.append_transcript(
-            "delivery_empty",
-            note="run 判 completed 但工作区作用域零改动 —— 没有交付物",
-        )
 
     # ── issue #221：协调者的完成度判据（详见 compute_orchestration_closure）──
     # 判据自身炸了**不能**让 finalize 挂（否则连 summary.json 都没有，比误报更糟）。
@@ -1803,7 +1770,7 @@ async def _prepare_final_summary(
     if final_status == "incomplete":
         failure_category, failure_subcategory = _classify_incomplete_failure_detail(
             loop_result,
-            missing_required_outputs=missing,
+            missing_required_outputs=unproduced_declared_outputs,
         )
         # E2E-5b：连续撞满输出预算且 content/tool_calls 全空、恢复重试用尽 ——
         # 判决性重放证明是 provider 瞬态故障（同请求事后正常完成）。归 infra 账：
@@ -1815,7 +1782,7 @@ async def _prepare_final_summary(
         # #501：空 SSE 走完非流式回退**仍然**没有正文/推理/工具调用（或 provider
         # 200 却一个 choice 都没有）。同一件事的另一条入口：成因在 provider 侧，
         # 归 infra 账、可机械重派，不进节点卡死统计。
-        if failure_category is None and state.hook_state.get("_provider_void_response"):
+        if (failure_category is None or failure_subcategory == "blank_stop") and state.hook_state.get("_provider_void_response"):
             failure_category = FAILURE_CATEGORY_PROTOCOL
             failure_subcategory = "provider_void_response"
     # #221：协调者被闭环判据降级时，标准归因字段本来会是全空（它没有 required
@@ -1883,13 +1850,17 @@ async def _prepare_final_summary(
         "child_obligation_effect": (
             dict(state.hook_state.get("child_obligation_effect") or {}) or None),
         "missing_required_outputs": missing,
+        "artifact_output_observation": {
+            "declared_by_node": declared_outputs,
+            "not_produced": unproduced_declared_outputs,
+            "workflow_blocking": False,
+        },
         # 本 run **自己**落地的 artifact 类型（已排除 ghost 与转发件）—— 与上面
         # 完成度门禁用的是同一个 `produced_types`，不另算一遍。消费方：
         # run_node 的基础设施重试判据（"重跑会不会毁掉已有成果"的唯一权威依据，
         # 见 _is_retryable_infra_failure）。
         "produced_artifact_types": sorted(produced_types),
         "unverified_artifacts": unverified,  # v3.2 provenance 审计（空=全部合法）
-        "delivery_empty": delivery_empty,  # v2.1 交付地板（见上）
         # #1200：交出去的图核过没有、哪些没过（None = 不适用；checked=[] = 核了、没有图）。
         FIGURE_DELIVERY_AUDIT_KEY: figure_delivery,
         "turns": loop_result.turns,
@@ -1919,22 +1890,11 @@ async def _prepare_final_summary(
     # 只在异常时才出现的字段没法被下游当成契约用。
     if orch_closure is not None:
         summary[ORCHESTRATION_CLOSURE_KEY] = orch_closure
-    # #524 / #395-9：报了 blocker 就把"我卡在什么局面上"一起落盘。派发闸据此
-    # 回答"再跑一次值不值"（core/dispatch_gate.py）。只在真有 blocker 时算 ——
-    # 正常路径零开销。
-    if blockers:
-        try:
-            from .dispatch_gate import BLOCKED_SITUATION_KEY, capture
-
-            situation = capture(
-                state, harness.node_type, state.hook_state.get("node_inputs"))
-            if situation:
-                summary[BLOCKED_SITUATION_KEY] = situation
-        except Exception as exc:  # noqa: BLE001
-            state.append_transcript(
-                "blocked_situation_capture_failed",
-                error=f"{type(exc).__name__}: {exc}"[:300],
-            )
+    if state.node_type == "analysis":
+        from core.planned_task_proposal import handoff_for_state
+        proposals = handoff_for_state(state)
+        if proposals is not None:
+            summary["task_proposals"] = proposals
     if configured(harness):
         from core.completion import current_decision
         summary["completion_admission"] = current_decision(state)

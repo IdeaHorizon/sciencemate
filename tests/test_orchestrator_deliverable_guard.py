@@ -182,7 +182,6 @@ def _dispatch_writing(state: State, monkeypatch) -> tuple[dict, dict]:
 
     import core.executor
     monkeypatch.setattr(core.executor, "execute_node", fake_execute_node)
-    monkeypatch.setattr("shared.tools.run_node._run_post_producing_flow", no_flow)
     monkeypatch.setattr("core.llm.LLMClient", lambda: MagicMock())
     res = asyncio.run(execute(
         "run_node", state, node_type="writing",

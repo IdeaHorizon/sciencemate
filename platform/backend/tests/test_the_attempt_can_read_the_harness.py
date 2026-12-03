@@ -35,7 +35,7 @@ from app.services.project_repository import get_project_repository
 from app.services.project_repository import run_in_repository_thread
 
 
-async def _a_frozen_attempt(db, harness_root: Path) -> dict:
+async def _a_frozen_attempt(db, harness_root: Path) -> tuple[dict, IngestContext]:
     project_id = str(uuid.uuid4())
     session_id = str(uuid.uuid4())
     repository = get_project_repository()
@@ -57,7 +57,7 @@ async def _a_frozen_attempt(db, harness_root: Path) -> dict:
     _, attempt = await _freeze_attempt_sandbox_manifest(
         db, context=context, operation_id=str(uuid.uuid4())
     )
-    return attempt.sandbox_manifest
+    return attempt.sandbox_manifest, context
 
 
 @pytest.mark.asyncio
@@ -67,7 +67,7 @@ async def test_the_harness_root_is_frozen_as_readable(db_session, monkeypatch, t
     (harness_root / "core").mkdir(parents=True)
     monkeypatch.setattr(settings, "harness_root", str(harness_root))
 
-    manifest = await _a_frozen_attempt(db_session, harness_root)
+    manifest, _ = await _a_frozen_attempt(db_session, harness_root)
 
     modes = {mount["path"]: mount["mode"] for mount in manifest["mounts"]}
     assert str(harness_root.resolve()) in modes, (
@@ -78,22 +78,25 @@ async def test_the_harness_root_is_frozen_as_readable(db_session, monkeypatch, t
 
 
 @pytest.mark.asyncio
-async def test_the_workspace_stays_the_only_writable_root(db_session, monkeypatch, tmp_path) -> None:
+async def test_only_the_attached_workspace_and_own_runtime_are_writable(db_session, monkeypatch, tmp_path) -> None:
     """给读权限不等于放宽写边界。
 
-    这条是上一条的对称面：加一个 `ro` 挂载**不能**顺手把可写面变大。写边界是
-    这套东西最硬的一条不变量（`project_write_boundary`），它不因为"要让代码读得
-    到"而让步。
+    研究目录和当前会话的私有运行目录是两份明确授权。harness 源码、其它会话
+    的运行目录和整个 project-worktrees 父目录都不能借由读代码的授权变得可写。
     """
     harness_root = tmp_path / "harness"
     (harness_root / "core").mkdir(parents=True)
     monkeypatch.setattr(settings, "harness_root", str(harness_root))
 
-    manifest = await _a_frozen_attempt(db_session, harness_root)
+    manifest, context = await _a_frozen_attempt(db_session, harness_root)
 
     writable = [mount["path"] for mount in manifest["mounts"] if mount["mode"] == "rw"]
-    assert len(writable) == 1, f"可写根不止一个：{writable}"
-    assert "project-worktrees" in writable[0] or "sessions" in writable[0] or writable[0]
+    repository = get_project_repository()
+    assert set(writable) == {
+        str(repository.session_path(context.project_id, context.session_id).resolve()),
+        str(repository.session_runtime_path(context.project_id, context.session_id).resolve()),
+    }
+    assert str(harness_root.resolve()) not in writable
 
 
 @pytest.mark.asyncio
@@ -107,6 +110,6 @@ async def test_a_harness_root_that_does_not_exist_is_not_granted(
     """
     monkeypatch.setattr(settings, "harness_root", str(tmp_path / "nowhere"))
 
-    manifest = await _a_frozen_attempt(db_session, tmp_path / "nowhere")
+    manifest, _ = await _a_frozen_attempt(db_session, tmp_path / "nowhere")
 
     assert all("nowhere" not in mount["path"] for mount in manifest["mounts"])

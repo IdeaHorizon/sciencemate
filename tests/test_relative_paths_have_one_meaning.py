@@ -115,9 +115,9 @@ def test_project_prefix_still_reaches_the_root_for_writes(tmp_path):
     `<node>/project/LITERATURE_REVIEW.md` —— 而且不报错，交付文件从此写在
     一个没人读的地方。
     """
-    state = _bound_state(tmp_path)
-    state.hook_state["_deliverable_writes"] = True   # harness.deliverable_writes
-    got = resolve_tool_path(state, "project/LITERATURE_REVIEW.md", write=True)
+    state = _bound_state(tmp_path, "_orchestrator")
+    state.hook_state["_deliverable_writes"] = True
+    got = resolve_tool_path(state, "project/LITERATURE_REVIEW.md", write=True, root_file=True)
     assert got == (state.project_worktree / "LITERATURE_REVIEW.md").resolve()
 
 

@@ -146,8 +146,7 @@ async def test_the_worker_is_told_in_its_init_request(tmp_path: Path) -> None:
     from app.services.harness_sessions import SANDBOX_PROTOCOL_VERSION, _ProjectHarnessSession
 
     session = _ProjectHarnessSession(
-        project_id="p", session_id="c", owner_user_id="u", backend_id="b",
-        backend_fingerprint="fp", platform_context_hash=None, process=None,
+        project_id="p", session_id="c", owner_user_id="u", platform_context_hash=None, process=None,
         stderr_task=None, provider_secrets=(), channel=object(), worker=object(),  # type: ignore[arg-type]
     )
     sent: list[dict] = []

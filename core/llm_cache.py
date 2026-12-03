@@ -54,9 +54,11 @@ def _normalize_messages(messages: list) -> list[dict]:
 
 
 def cache_key(*, model: str, temperature: float, messages: list,
-              tools: list | None = None) -> str:
+              tools: list | None = None, base_url: str = "", backend_id: str = "") -> str:
     payload = {
         "model": model,
+        "base_url": base_url,
+        "backend_id": backend_id,
         "temperature": float(temperature),
         "messages": _normalize_messages(messages),
         "tools": tools or None,

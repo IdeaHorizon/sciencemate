@@ -1,4 +1,4 @@
-"""简报与提纲：两份小的声明文件，各自有机械闸。"""
+"""Optional author working memory and editable argument/section order."""
 from __future__ import annotations
 
 import re
@@ -20,30 +20,24 @@ from .w_common import (
 )
 from .w_dossier import build_dossier
 
-RULE_GRAMMAR = (
-    "机械规则只认三种子句，用 ; 连接多条：refs>=N（被引用的参考文献数）；forbid=<正则>（作者正文里不许出现）；"
-    "require=<片段1>,<片段2>（每个片段都必须出现在正文或成品里）。例：'refs>=40'、"
-    "'forbid=case[1-6];require=拓扑1,拓扑2,拓扑3,拓扑4,拓扑5,拓扑6'。语言政策、图内文字、格式这类交给审读官：check='referee'，不写 rule。"
-)
-
-
-def _rule_problems(rule: str) -> str:
-    import re as _re
-    if not rule.strip():
-        return "check=mechanical 必须带 rule"
-    for clause in [c.strip() for c in rule.split(";") if c.strip()]:
-        if _re.fullmatch(r"refs>=\d+", clause):
+def mechanical_clauses(rule: Any) -> list[str]:
+    """Only complete supported conditions can produce a mechanical result."""
+    if not isinstance(rule, str):
+        return []
+    clauses = [part.strip() for part in rule.split(";") if part.strip()]
+    for clause in clauses:
+        if re.fullmatch(r"refs>=\d+", clause):
             continue
-        if clause.startswith("forbid="):
+        if clause.startswith("forbid=") and clause[len("forbid="):].strip():
             try:
-                _re.compile(clause[len("forbid="):])
-            except _re.error as exc:
-                return f"forbid 正则无效：{exc}"
+                re.compile(clause[len("forbid="):])
+            except re.error:
+                return []
             continue
-        if clause.startswith("require=") and clause[len("require="):].strip():
+        if clause.startswith("require=") and any(v.strip() for v in clause[len("require="):].split(",")):
             continue
-        return f"不认识的子句 {clause!r}"
-    return ""
+        return []
+    return clauses
 
 
 def _lang_code(value: str | None, default: str) -> str:
@@ -65,56 +59,54 @@ def load_outline(state: Any) -> dict | None:
     return read_yaml(paper_dir(state) / "outline.yaml")
 
 
-async def _write_brief(state: Any, genre: str, title: str, must_haves: list | None = None,
-                       language_body: str = "zh", language_figures: str = "en",
+async def _write_brief(state: Any, title: str, genre: str = "", must_haves: list | None = None,
+                       language_body: str | None = None, language_figures: str | None = None,
                        authors: list | None = None, venue: str | None = None,
                        structure_variant: str | None = None, keywords: list | None = None,
                        notes: str = "", required_questions: list | None = None, **_: Any) -> dict:
+    inputs = (getattr(state, "hook_state", {}) or {}).get("node_inputs", {})
+    genre = genre or ("sci_article_zh" if _lang_code(language_body or inputs.get("language_body"), "en") == "zh" else "sci_article_en")
     try:
         g = load_genre(genre)
     except ValueError as exc:
         return {"status": "error", "error": str(exc), "genres": list_genres()}
     variants = g["structure"].get("variants") or {}
     if structure_variant and structure_variant not in variants:
-        return {"status": "error", "error": f"骨架变体 {structure_variant!r} 不在体裁里；可选：{list(variants)}"}
-    if not structure_variant:
-        structure_variant = next(iter(variants), None)
+        return {"status": "error", "error": f"骨架变体 {structure_variant!r} 不在体裁里；可选：{list(variants)}",
+                "genre": genre, "available_structure_variants": list(variants),
+                "hint": "genre 与 structure_variant 是不同字段；可省略 structure_variant，按实际论证确定结构。原工程保留自己的结构，不因此重新生成。"}
+    # An absent structure is undecided, not the first item in a YAML file.
+    # The argument and an explicit outline determine chapter order.
     if not (title or "").strip():
         return {"status": "error", "error": "title 不能为空：简报阶段就要有一个具体的工作标题"}
     mh: list[dict] = []
-    bad_rules: list[str] = []
+    invalid_requirements: list[dict] = []
+    if must_haves is not None and not isinstance(must_haves, list):
+        return {"status": "error", "error": "must_haves 必须是原要求字符串或含 text 对象的列表；未写入简报。",
+                "submitted_requirements": must_haves}
     for i, item in enumerate(must_haves or [], start=1):
-        if isinstance(item, str):
+        if isinstance(item, str) and item.strip():
             mh.append({"id": f"R{i}", "text": item, "check": "referee"})
-        elif isinstance(item, dict) and item.get("text"):
-            check = str(item.get("check") or "referee")
-            rule = item.get("rule")
-            if check == "mechanical":
-                problems = _rule_problems(str(rule or ""))
-                if problems:
-                    bad_rules.append(f"{item.get('id') or f'R{i}'}: {problems}")
-            # 按「这件事」判，不按写法判：重命名/替换类要求不管标成什么 check，都必须 mechanical + forbid=旧名
-            # （iter7 实测：模型把它标成 check=referee 绕过了只查 mechanical 的闸）
-            if re.search(r"(→|->|替换|改名|重命名|rename|改叫|改为|改成)", str(item["text"])) and "forbid=" not in str(rule or ""):
-                check = "mechanical"
-                bad_rules.append(f"{item.get('id') or f'R{i}'}: 这是重命名/替换类要求，必须 check='mechanical' 且 rule 带 forbid=<旧名正则>"
-                                 "（例 'forbid=case[1-6];require=拓扑1,拓扑2,拓扑3,拓扑4,拓扑5,拓扑6'）；"
-                                 "交给审读官它看不见图里的旧名字")
-            mh.append({"id": str(item.get("id") or f"R{i}"), "text": str(item["text"]),
-                       "check": check, "rule": rule})
-    if bad_rules:
-        return {"status": "error", "error": "must_haves 里的机械规则写法不对：" + "；".join(bad_rules),
-                "grammar": RULE_GRAMMAR}
-    # 用户原话里的编号要求必须逐条登记（iter10 实测：模型第一次调用就把 must_haves 交了空，H6 整轮无牙）
-    task = str((getattr(state, "hook_state", {}) or {}).get("node_inputs", {}).get("research_question") or "")
+        elif isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+            requirement = {"id": str(item.get("id") or f"R{i}"), "text": item["text"],
+                           "check": item.get("check") or "referee"}
+            if "rule" in item:
+                requirement["rule"] = item["rule"]
+            mh.append(requirement)
+        else:
+            invalid_requirements.append({"index": i, "item": item,
+                                         "error": "每条要求须为非空原文字符串或含非空字符串 text 的对象"})
+    if invalid_requirements:
+        return {"status": "error", "error": "部分要求缺少原文，保留已有简报。",
+                "invalid_requirements": invalid_requirements, "submitted_requirements": must_haves}
+    # Keep the original request authoritative. Numbering is not evidence that a
+    # sentence is a mechanically testable requirement or needs a made-up regex.
+    inputs = (getattr(state, "hook_state", {}) or {}).get("node_inputs", {})
+    task = str(inputs.get("research_question") or "")
     numbered = [l.strip() for l in task.splitlines() if re.match(r"^\s*\d{1,2}[\.、．)]\s*\S", l)]
-    if numbered and not mh:
-        return {"status": "error",
-                "error": f"用户提示里有 {len(numbered)} 条编号要求，must_haves 不能为空：每条要么登记为一条 must_have"
-                         "（能机械验的写 rule），要么在 notes 里写明为什么它不是硬性要求",
-                "candidates": numbered[:12], "grammar": RULE_GRAMMAR}
-    language_body = _lang_code(language_body, "zh")
-    language_figures = _lang_code(language_figures, "en")
+    genre_language = g["structure"].get("language") or {}
+    language_body = _lang_code(language_body or inputs.get("language_body"), genre_language.get("body", "en"))
+    language_figures = _lang_code(language_figures, genre_language.get("figures", "en"))
     questions = []
     for index, question in enumerate(required_questions or [], 1):
         item = {"id": f"Q{index}", "text": question} if isinstance(question, str) else question
@@ -130,37 +122,46 @@ async def _write_brief(state: Any, genre: str, title: str, must_haves: list | No
         "genre": genre, "structure_variant": structure_variant, "title": title.strip(),
         "language": {"body": language_body, "figures": language_figures},
         "authors": [a for a in (authors or []) if a] or None,
-        "venue": venue or None, "keywords": [k for k in (keywords or []) if k] or None,
+        "venue": venue or inputs.get("target_venue") or None, "keywords": [k for k in (keywords or []) if k] or None,
         "must_haves": mh, "notes": notes or "",
-        "source_request": task, "required_questions": questions, "document_kind": document_kind,
+        "source_request": task, "requested_revisions": inputs.get("rewrite_spec") or "",
+        "required_questions": questions, "document_kind": document_kind,
     }
-    write_yaml(paper_dir(state) / "brief.yaml", brief)
+    write_yaml(state, paper_dir(state) / "brief.yaml", brief)
     state.append_transcript("writing_brief_written", genre=genre, variant=structure_variant,
                             must_haves=len(mh), authors=bool(brief["authors"]))
     dossier = build_dossier(state)
-    # 这台机器能不能出 PDF，在**开工这一刻**就知道（shared/lib/pdf_toolchain：已知能编过的
-    # 样本走稿子要走的同一条路真编一次；工具没换、上次编过就直接用记录）。2026-09-23 那台
-    # Windows 上 writing 写了 45 分钟才在 render_manuscript 发现出不了 PDF。
-    from shared.lib import pdf_toolchain
+    # Saving author working memory does not execute a compiler, acquire packages
+    # or diagnose the entire PDF environment. Render the actual project when a
+    # PDF is useful; the original runtime owns that operation and its outcome.
+    from .w_project import project_spec
 
-    pdf = await pdf_toolchain.ensure_measured(state)
+    project = project_spec(state)
+    entry_path = str(project["working_root"]).rstrip("/") + "/" + project["main_tex"]
+    if project["mode"] == "native":
+        next_step = (f"检查原始项目材料，在已选工程 {project['working_root']} 中直接修改，实际入口为 {entry_path}。"
+                     "保留原工程目录、宏、图与书目；体裁与骨架变体用于论证/审读指导，不迁移到新脚手架或重新生成入口。"
+                     "render_manuscript 将编译该实际入口。保留明确问题的覆盖，尽早完成全稿修订。")
+    else:
+        next_step = ("检查原始项目材料；read_dossier 只是导航。新稿可用 prepare_manuscript_format 选择真实格式与入口，然后编辑它返回的实际路径。"
+                     f"若有意保留旧通用脚手架，可编辑 {project['working_root']}/sections/<part>.tex；"
+                     "保留明确问题的 question_coverage，尽早形成完整初稿再做全稿修订。"
+                     "如输入包含现有 TeX 工程或源 ZIP，先 configure_manuscript_project，再编辑其返回的实际路径。")
     result = {
         "status": "success",
         "brief": brief,
         "genre_summary": genre_brief_summary(g, structure_variant),
+        "available_structure_variants": list(variants),
+        "manuscript_project": project,
+        "entry_path": entry_path,
         "reader": g["reader"],
         "editorial_guidance": argument_guidance(document_kind),
         "dossier_docs": [d for d in dossier.get("docs", []) if d.get("doc_id")],
-        "pdf_toolchain": pdf_toolchain.describe(pdf),
-        "next": ("读 read_dossier(part='index')，然后 write_outline："
-                 "记录本文主张、必要子问和证据取舍；明确多问写 question_coverage。"),
+        "requirement_candidates": numbered[:12],
+        "requirement_note": "原始请求始终有效；编号项须理解后核查，不以是否填写机械规则推断已满足。",
+        "pdf_toolchain": "Not checked by write_brief. Render the actual selected manuscript when a PDF is useful; writing and source delivery remain available.",
+        "next": next_step,
     }
-    if not pdf.get("works"):
-        result["next"] = (
-            "这台机器现在出不了 PDF（见 pdf_toolchain）——这不是稿件能解决的，也别自己排查平台。"
-            "任务要的是 PDF 而调度器没交代过这种情形：先 report_blocker(category='environment')"
-            "，让调度器去问用户；调度器已经说明照写源码的：照常 read_dossier → write_outline，"
-            "最后交付 LaTeX 源码。")
     return result
 
 
@@ -168,9 +169,9 @@ register_tool(
     ToolDefinition(
         name="write_brief",
         description=(
-            "登记这次写作的简报（只记一次，验收逐条对）：体裁、工作标题、语言政策、用户的硬性要求"
-            "（must_haves，每条 {id,text,check:'mechanical'|'referee',rule}；机械可验的写 rule，语法只有三种子句、"
-            "用 ; 连接：'refs>=40'、'forbid=case[1-6]'、'require=拓扑1,拓扑2'；语言政策与格式交审读官，check='referee'）、"
+            "可选写作工作记忆，不是开工、导出或结束许可：体裁、工作标题、语言政策、用户实际明确的要求"
+            "（must_haves，优先按原文字符串保存；也可用{id,text,check:'mechanical'|'referee',rule}。"
+            "原要求原文即可保存。可选的机械条件支持 refs>=N、forbid=<正则> 和 require=<片段>；其余要求保留原文供审读）、"
             "作者（没有就不填，不写占位）、语言用代码：zh / en、"
             "刊物、骨架变体。required_questions 只逐条保留用户明确要求的多问（id/text），"
             "不由模板生成问题。"
@@ -179,14 +180,19 @@ register_tool(
         parameters_schema={
             "type": "object",
             "properties": {
-                "genre": {"type": "string", "description": "体裁包 id，如 sci_article_zh"},
+                "genre": {"type": "string", "enum": list_genres(),
+                          "description": "体裁包 id；与 structure_variant 不同。原工程不因选择体裁而重新生成。"},
                 "title": {"type": "string"},
-                "must_haves": {"type": "array", "items": {"type": ["object", "string"]}},
+                "must_haves": {"type": "array", "items": {"type": ["object", "string"]},
+                               "description": "保留用户明确原要求，原文字符串默认交独立审读。对象须有非空text；不适合机械DSL的要求用check=referee，不删除或虚构。"},
                 "language_body": {"type": "string"},
                 "language_figures": {"type": "string"},
                 "authors": {"type": "array", "items": {"type": "string"}},
                 "venue": {"type": "string"},
-                "structure_variant": {"type": "string"},
+                "structure_variant": {"type": "string", "description": (
+                    "可省略，随后按实际论证确定结构；不要填写genre id。按genre的可选值："
+                    + "; ".join(f"{name}: {', '.join((load_genre(name)['structure'].get('variants') or {}).keys())}"
+                                for name in list_genres()))},
                 "keywords": {"type": "array", "items": {"type": "string"}},
                 "notes": {"type": "string"},
                 "required_questions": {
@@ -194,9 +200,9 @@ register_tool(
                     "description": "仅用户明确要求逐项回答的问题；对象含id/text，保留原要求，不重规划研究",
                 },
             },
-            "required": ["genre", "title"],
+            "required": ["title"],
         },
-        allowed_node_types=["writing"],
+        allowed_node_types=["writing", "research"],
     ),
     _write_brief,
 )
@@ -204,14 +210,37 @@ register_tool(
 
 # ── 提纲 ────────────────────────────────────────────────────────────────────
 
+def _project_evidence_refs(state: Any, value: Any) -> set[str]:
+    """Recognize existing project locations, without treating existence as proof."""
+    root = worktree_root(state)
+    if not root:
+        return set()
+    root = root.resolve()
+    found: set[str] = set()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "evidence" and isinstance(item, list):
+                for ref in item:
+                    if not isinstance(ref, str):
+                        continue
+                    raw = ref.split("#", 1)[0]
+                    path = (root / raw).resolve()
+                    if path.is_relative_to(root) and path.is_file():
+                        from core.secrets import is_sensitive_path
+                        if not is_sensitive_path(path):
+                            found.add(ref)
+            else:
+                found.update(_project_evidence_refs(state, item))
+    elif isinstance(value, list):
+        for item in value:
+            found.update(_project_evidence_refs(state, item))
+    return found
+
 async def _write_outline(state: Any, outline: dict, **_: Any) -> dict:
-    brief = load_brief(state)
-    if not brief:
-        return {"status": "error", "error": "先 write_brief"}
-    g = load_genre(brief["genre"])
-    s = g["structure"]
-    variants = s.get("variants") or {}
-    parts_expected = variants.get(brief.get("structure_variant") or "", {}).get("parts") or s.get("required_parts") or []
+    # The author's plan is useful without a separate briefing artifact. Apply
+    # genre/request guidance only when actually supplied; do not invent a brief
+    # or a default genre merely to authorize saving the outline.
+    brief = load_brief(state) or {}
     dossier = build_dossier(state)
     known_ids = set(dossier.get("entries", {}).keys())
     known_figs = ({f["id"] for f in dossier.get("figures", [])} | {f["name"] for f in dossier.get("figures", [])}
@@ -220,6 +249,11 @@ async def _write_outline(state: Any, outline: dict, **_: Any) -> dict:
     issues: list[str] = []
     if not isinstance(outline, dict):
         return {"status": "error", "error": "outline 必须是对象"}
+    if not isinstance(outline.get("parts"), list) or not outline["parts"] or any(
+        not isinstance(part, dict) for part in outline["parts"]
+    ):
+        return {"status": "error", "error": "outline.parts 必须是非空对象列表"}
+    known_ids |= _project_evidence_refs(state, outline)
     issues.extend(focus_problems(brief, outline, known_ids))
     parts = outline.get("parts")
     if not isinstance(parts, list) or not parts:
@@ -227,10 +261,14 @@ async def _write_outline(state: Any, outline: dict, **_: Any) -> dict:
     seen = []
     n_claims = 0
     for p in parts:
+        if not isinstance(p, dict):
+            issues.append("outline.parts 每项必须是对象")
+            continue
         pid = str(p.get("id") or "")
         seen.append(pid)
-        if pid not in (s.get("parts") or {}):
-            issues.append(f"部件 {pid!r} 不在体裁里：{list((s.get('parts') or {}).keys())}")
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", pid):
+            issues.append(f"部件 {pid!r} 必须是安全的小写文件名标识")
+        # Safe custom parts are legitimate for any research type/language.
         for sub in p.get("subsections") or [p]:
             for c in sub.get("claims") or []:
                 n_claims += 1
@@ -239,18 +277,18 @@ async def _write_outline(state: Any, outline: dict, **_: Any) -> dict:
                     issues.append(f"{pid}: 主张「{str(c.get('text'))[:40]}」没有 evidence")
                 for e in ev:
                     if e not in known_ids and e != "user_prompt":
-                        issues.append(f"{pid}: evidence id {e!r} 不在卷宗里")
-    for pid in parts_expected:
-        if pid not in seen:
-            issues.append(f"缺部件 {pid}（体裁要求：{parts_expected}）")
+                        issues.append(f"{pid}: evidence {e!r} 既不是卷宗 id，也不是现存项目路径#定位")
+    if len(seen) != len(set(seen)):
+        issues.append("outline.parts 的 id 不能重复")
+    # Assess whether the paper explains its question, basis and reasoning;
+    # exact Methods/Results headings are not universal completeness tests.
     id_to_name = {f["id"]: f["name"] for f in dossier.get("figures", [])}
     stem_to_name = {f["name"].rsplit(".", 1)[0]: f["name"] for f in dossier.get("figures", [])}
     path_to_name = {f["path"]: f["name"] for f in dossier.get("figures", [])}
     forbid_pats: list[str] = []
     for m in brief.get("must_haves") or []:
         if str(m.get("check")) == "mechanical":
-            for clause in str(m.get("rule") or "").split(";"):
-                clause = clause.strip()
+            for clause in mechanical_clauses(m.get("rule")):
                 if clause.startswith("forbid="):
                     forbid_pats.append(clause[len("forbid="):])
     for f in outline.get("figures") or []:
@@ -277,19 +315,42 @@ async def _write_outline(state: Any, outline: dict, **_: Any) -> dict:
                 if hit:
                     issues.append(f"图 {f.get('key')}（{f['file']}）图内文字命中简报禁用项 {pat!r}：这张图不能用，"
                                   "带 rename 约束让图表服务重画（示意图给 spec，别让它复制用户原图）")
-    write_yaml(paper_dir(state) / "outline.yaml", outline)
+    write_yaml(state, paper_dir(state) / "outline.yaml", outline)
     state.append_transcript("writing_outline_written", parts=seen, claims=n_claims, issues=len(issues))
+    from core.project_workspace import tool_relpath
+    from .w_project import project_spec, _project_files
+    project = project_spec(state)
+    native = project["mode"] == "native"
+    section_paths = {} if native else {
+        pid: tool_relpath(state, manuscript_dir(state) / "sections" / f"{pid}.tex")
+        for pid in seen if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", pid)}
+    if native:
+        for part in parts:
+            actual = part.get("path")
+            if not actual:
+                continue
+            candidate = (manuscript_dir(state) / str(actual)).resolve()
+            if candidate.is_relative_to(manuscript_dir(state)) and candidate.is_file() and candidate.suffix == ".tex":
+                section_paths[part["id"]] = tool_relpath(state, candidate)
+            else:
+                issues.append(f"{part['id']}: path is not an existing TeX file in the selected project: {actual}")
     return {"status": "success" if not issues else "success_with_issues", "parts": seen,
             "claims": n_claims, "figures": len(outline.get("figures") or []), "issues": issues,
             "editorial_focus": outline.get("editorial_focus"),
-            "next": "issues 清零后逐节 draft_section；abstract 最后写。"}
+            "section_paths": section_paths,
+            "manuscript_project": project,
+            "source_files": ([tool_relpath(state, path) for path in _project_files(state) if path.suffix == ".tex"] if native else []),
+            "next": ("Edit the selected native entry and its actual included files. section_paths contains only explicitly supplied existing paths; an outline never creates or includes native chapters. Update the real entry when reorganizing. render_manuscript compiles that entry without assembly."
+                     if native else "用通用文件工具直接编辑 section_paths，尽早形成完整初稿。首次渲染装配 main.tex，之后保留作者修改；新增部件须更新实际 input，或显式 rebuild_main。")}
 
 
 register_tool(
     ToolDefinition(
         name="write_outline",
         description=(
-            "写论证提纲（机械闸：主张的 evidence 必须是卷宗 id；部件必须是体裁部件；图必须有 message）。"
+            "写可修改的全稿论证提纲：evidence 是导航位置，可用卷宗 id 或真实项目路径#定位；存在不等于支持。"
+            "不要求先写brief；已有brief时使用其中的体裁和请求指导，缺少时直接保存实际提纲。"
+            "英文体裁支持自定义部件和顺序，id须安全小写slug；图需要message。"
             "结构：{title, parts:[{id, subsections:[{title, "
             "claims:[{text, evidence:[dossier ids]}], "
             "figures:[fig keys], tables:[tab keys]}]}], figures:[{key:'fig:xxx', source:'IMG3'|'planned', "
@@ -307,7 +368,7 @@ register_tool(
             "properties": {"outline": {"type": "object"}},
             "required": ["outline"],
         },
-        allowed_node_types=["writing"],
+        allowed_node_types=["writing", "research"],
     ),
     _write_outline,
 )

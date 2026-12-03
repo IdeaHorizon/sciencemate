@@ -26,8 +26,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import UTC, datetime
 from pathlib import Path
+
+from shared.lib.filelock import exclusive
 
 log = logging.getLogger("research_intake")
 
@@ -66,35 +69,34 @@ def record_intake(project_root: Path | None, text: str, *,
     p = _path(project_root)
     if p is None or not (text or "").strip():
         return None
-    now = datetime.now(UTC).isoformat()
-    existing = load_intake(project_root)
-    if existing is None:
-        rec = {
-            "original_text": text.strip(),
-            "recorded_at": now,
-            "source": source,
-            "session_id": str(session_id or ""),
-            "amendments": [],
-        }
-    else:
-        rec = existing
-        # 与原文或最近一次修订完全相同 → 不是新指令（重启/重放），忽略
-        prior = [rec.get("original_text", "")] + [
-            a.get("text", "") for a in (rec.get("amendments") or [])
-        ]
-        if text.strip() in prior:
-            return rec
-        rec.setdefault("amendments", []).append({
-            "text": text.strip(), "at": now, "source": source,
-            "session_id": str(session_id or ""),
-        })
+    text = text.strip()
+    session_id = str(session_id or "")
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(rec, ensure_ascii=False, indent=2),
-                      encoding="utf-8")
-    except OSError as e:
-        log.debug("record_intake write failed: %s", e)
-    return rec
+        with exclusive(p.with_suffix(".lock")):
+            now = datetime.now(UTC).isoformat()
+            if p.exists():
+                rec = json.loads(p.read_text(encoding="utf-8"))
+                identity = (session_id, source, text)
+                prior = [(rec.get("session_id", ""), rec.get("source", "user"), rec["original_text"])]
+                prior.extend((row.get("session_id", ""), row.get("source", "user"), row["text"])
+                             for row in rec.get("amendments", []))
+                if identity in prior:
+                    return rec
+                rec.setdefault("amendments", []).append({
+                    "text": text, "at": now, "source": source, "session_id": session_id})
+            else:
+                rec = {"original_text": text, "recorded_at": now, "source": source,
+                       "session_id": session_id, "amendments": []}
+            temporary = p.with_suffix(".json.tmp")
+            with temporary.open("w", encoding="utf-8") as stream:
+                json.dump(rec, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(p)
+            return rec
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        log.warning("Could not record human intake: %s", exc)
+        return None
 
 
 def _origin_label(entry_session: str, current_session: str) -> str:

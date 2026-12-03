@@ -136,13 +136,16 @@ class TestKeysAreValidatedAtFreeze:
         }))
         assert audit_observation_log(state, "log1")["passed"] is True
 
-    def test_freeze_is_blocked_by_a_bad_key(self):
-        """闸放在冻结这一步：冻完就不可改了，那时才发现只能追回。"""
+    def test_freeze_preserves_a_bad_key_without_granting_fulfillment(self):
+        """An immutable record can retain an error; freezing is not approval."""
         state = _FakeState(_log({"Q1_TIMELINE": {"status": "discharged",
                                                  "evidence": ["doi:10.1/x"]}}))
-        result = asyncio.run(_freeze_observation_log(state, "log1"))
-        assert result["status"] == "error"
-        assert "unknown_closure_keys" in result["reasons"]
+        result = _observation_log_freeze_gate(state, "log1", state.read_artifact("log1"))
+        assert not result.get("failures")
+        observed = result["derived"]["quality_observations"]
+        assert observed["passed"] is False and observed["workflow_blocking"] is False
+        assert "unknown_closure_keys" in observed["reasons"]
+        assert state.read_artifact("log1")["metadata"]["closure_discharges"]["Q1_TIMELINE"]["status"] == "discharged"
 
 
 class TestTheGateNeverBlocksWhatItCannotJudge:

@@ -1,5 +1,7 @@
 """Build-system probes cannot escape cancellation or write outside their run."""
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import inspect
 import shlex
@@ -14,8 +16,8 @@ from nodes.experiment.tools import build_graph
 @pytest.mark.asyncio
 async def test_a_stopped_run_never_starts_another_build_probe(tmp_path, monkeypatch):
     state = State.new("experiment", tmp_path / "runs")
-    state.kill_event = asyncio.Event()
-    state.kill_event.set()
+    _test_cancellation.execution_for(state).event = asyncio.Event()
+    _test_cancellation.execution_for(state).interrupt({"reason": "test stop", "requested_by": "test"})
     monkeypatch.setattr(build_graph, "sandbox_mount_roots", lambda _: ([tmp_path], []))
     marker = tmp_path / "must-not-exist"
     with pytest.raises(asyncio.CancelledError):
@@ -33,7 +35,7 @@ async def test_inflight_probe_reaps_its_real_payload_before_cancel_returns(
     tmp_path, monkeypatch, how
 ):
     state = State.new("experiment", tmp_path / "runs")
-    state.kill_event = asyncio.Event()
+    _test_cancellation.execution_for(state).event = asyncio.Event()
     monkeypatch.setattr(build_graph, "sandbox_mount_roots", lambda _: ([tmp_path], []))
     marker = tmp_path / "payload.pid"
     program = "import os,time;from pathlib import Path;Path('payload.pid').write_text(str(os.getpid()));time.sleep(60)"
@@ -48,7 +50,7 @@ async def test_inflight_probe_reaps_its_real_payload_before_cancel_returns(
         assert marker.exists(), await task
         pid = int(marker.read_text())
         if how == "signal":
-            state.kill_event.set()
+            _test_cancellation.execution_for(state).interrupt({"reason": "test stop", "requested_by": "test"})
         else:
             task.cancel()
         with pytest.raises(asyncio.CancelledError):

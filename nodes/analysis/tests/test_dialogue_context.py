@@ -64,8 +64,8 @@ def test_build_dialogue_context_extracts_must_cover() -> None:
     assert "多模型执行" in themes
     assert "成本分析" in themes
     assert any("退化" in c for c in ctx["grounding_checklist"])
-    assert any("完成闸优先" in c for c in ctx["grounding_checklist"])
-    assert any("validate_analysis_outputs" in c for c in ctx["grounding_checklist"])
+    assert any("本轮工作" in c for c in ctx["grounding_checklist"])
+    assert all("passed=true" not in c for c in ctx["grounding_checklist"])
 
 
 def test_format_dialogue_brief_leads_with_completion_gate() -> None:
@@ -74,10 +74,10 @@ def test_format_dialogue_brief_leads_with_completion_gate() -> None:
     state = State.new(node_type="hypothesis", base_dir=Path(tempfile.mkdtemp()))
     ctx = build_dialogue_context(state, {"user_prompt": "只做一件事"})
     brief = format_dialogue_brief(ctx)
-    assert "completion_gate" in brief
-    assert "validate_analysis_outputs" in brief
+    assert "task_context" in brief
+    assert "no validation prerequisite" in brief
     # user_prompt comes first; completion_gate section follows immediately after
     up_idx = brief.index("user_prompt")
-    gate_idx = brief.index("completion_gate")
+    gate_idx = brief.index("task_context")
     assert gate_idx > up_idx
-    assert "完成闸" in brief or "validate_analysis_outputs" in brief
+    assert "完成闸" not in brief and "passed=true" not in brief

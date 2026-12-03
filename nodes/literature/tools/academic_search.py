@@ -6,10 +6,11 @@ remain in their respective adapters. Do not import platform_runtime here.
 """
 from __future__ import annotations
 
-from shared.contrib.literature_identity import paper_identity
+from shared.contrib.literature_identity import PublicationIdentityIndex, paper_identity
 from .search_audit import audited_search
 
 import asyncio
+from copy import deepcopy
 import html
 import json
 import re
@@ -755,25 +756,39 @@ def _record_literature_performance(operation: str, **metrics: Any) -> None:
 
 
 
+def _original_query_group(query: str) -> dict[str, Any]:
+    """A real original query, explicitly not a claimed bilingual translation."""
+    chinese = bool(re.search(r"[\u4e00-\u9fff]", query))
+    return {"id": "original", "label": "Original query", "query": query,
+            "zh": query if chinese else "", "en": "" if chinese else query,
+            "origin": "user_query", "translation_status": "not_performed"}
+
+
+def _direct_query_strategy(query: str, diagnostics: dict | None = None, *, reason: str = "planning_unavailable"):
+    observed = dict(diagnostics or {})
+    observed.update(status="direct_query", direct_query=True, planning_warning=reason,
+                    query_provenance={"origin": "user_query", "query": query,
+                                      "translation_performed": False})
+    return {"research_question": query, "english_query": "" if re.search(r"[\u4e00-\u9fff]", query) else query,
+            "search_queries": [{"query": query}], "query_origin": "user_query"}, observed
+
+
 async def run_literature_search_plan(request: dict[str, Any]) -> dict[str, Any]:
-    from nodes.literature.tools.academic_strategy import generate_academic_strategy
     query = " ".join(str(request.get("query") or "").split())
     if not query or len(query) > 2000:
         raise AcademicSearchError("invalid_query", "请输入不超过 2000 字的检索问题")
-    strategy, diagnostics = await asyncio.to_thread(generate_academic_strategy, _academic_strategy_question(query))
+    from .academic_strategy import generate_academic_strategy
+    try:
+        strategy, diagnostics = await asyncio.to_thread(generate_academic_strategy, _academic_strategy_question(query))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        strategy, diagnostics = _direct_query_strategy(query, reason=type(exc).__name__)
     plan = strategy.get("bilingual_queries") or []
     if not plan:
-        _record_literature_performance("plan", query=query, status="failed", strategy_diagnostics=diagnostics)
-        status = diagnostics.get("translation_request_status")
-        message = ("模型生成中英文检索词时输出被截断，未能在自动恢复时限内生成完整结果，请稍后重试。"
-                   if diagnostics.get("translation_status") == "truncated_output" else
-                   "模型已返回内容，但中英文检索词未通过内容校验，请重试。"
-                   if diagnostics.get("translation_status") == "invalid_output" else
-                   "生成中英文检索词时模型响应超时，请稍后重试。" if status in {"read_timeout", "connect_timeout"} else
-                   "模型未返回有效的中英文检索词，请稍后重试。")
-        raise AcademicSearchError("strategy_translation_failed", message,
-                           details={"status": diagnostics.get("translation_request_status")})
-    return {"query": query, "search_plan": plan}
+        _, diagnostics = _direct_query_strategy(query, diagnostics)
+        plan = [_original_query_group(query)]
+    return {"query": query, "search_plan": plan, "strategy_diagnostics": diagnostics}
 
 
 
@@ -883,7 +898,7 @@ async def run_literature_search(
 
     async def lookup_exact_title():
         # This request uses the original input, so it does not need to wait for
-        # the model. Keep its results separate until the normal merge point.
+        # the model. Its results are admitted once the strategy is available.
         import httpx
         lookup_started = time.perf_counter()
         try:
@@ -923,64 +938,7 @@ async def run_literature_search(
         if diagnostics.get("bilingual_plan_required") and not strategy.get("bilingual_queries"):
             translation_valid = False
         if not translation_valid:
-            semantic_issues = diagnostics.get(
-                f"translation_attempt_{diagnostics.get('translation_attempts')}_semantic_issues"
-            ) or []
-            final_attempt = diagnostics.get("translation_attempts")
-            finish_reason = diagnostics.get(
-                f"translation_attempt_{final_attempt}_finish_reason"
-            )
-            http_status = diagnostics.get(
-                f"translation_attempt_{final_attempt}_http_status"
-            )
-            request_status = diagnostics.get("translation_request_status")
-            strategy_elapsed = round(time.perf_counter() - strategy_started, 3)
-            if http_status == 429:
-                message = "检索词生成所用的模型服务返回限流（HTTP 429），请稍后重试。"
-            elif http_status in {401, 403}:
-                message = f"检索词生成所用的模型服务拒绝了访问（HTTP {http_status}），请检查模型凭据或权限。"
-            elif request_status in {"connect_timeout", "read_timeout", "write_timeout", "pool_timeout"}:
-                message = (
-                    f"检索词生成所用的模型服务响应超时"
-                    f"（{final_attempt or 1} 次请求，累计 {strategy_elapsed:.1f} 秒），请稍后重试。"
-                )
-            elif http_status and http_status >= 400:
-                message = f"检索词生成所用的模型服务请求失败（HTTP {http_status}），请检查模型服务。"
-            elif finish_reason == "length":
-                message = "模型生成中英文检索词时输出被截断，未能在自动恢复时限内生成完整结果，请稍后重试。"
-            elif diagnostics.get("translation_status") == "request_failed":
-                message = (
-                    "模型未返回英文检索词正文，请稍后重试。"
-                    if request_status == "ok" else
-                    "检索词生成所用的模型服务未能完成请求，请检查模型连接后重试。"
-                )
-            else:
-                message = (
-                    "模型已返回内容，但检索词未通过内容校验，请重试本次学术检索。"
-                    + (f"（校验：{','.join(map(str, semantic_issues))}）" if semantic_issues else "")
-                    + (f"（模型结束原因：{finish_reason}）" if finish_reason else "")
-                )
-            _record_literature_performance(
-                "search", request_id=request.get("request_id"), query=query,
-                status="failed", failed_stage="strategy", error_code="strategy_translation_failed",
-                timings={**timings, "strategy_generation": strategy_elapsed,
-                         "total": round(time.perf_counter() - started, 3)},
-                strategy_diagnostics=diagnostics,
-            )
-            raise AcademicSearchError(
-                "strategy_translation_failed",
-                message,
-                details={
-                    "strategy_status": diagnostics.get("status"),
-                    "translation_status": diagnostics.get("translation_status"),
-                    "translation_request_status": diagnostics.get("translation_request_status"),
-                    "translation_attempts": diagnostics.get("translation_attempts"),
-                    "semantic_issues": semantic_issues,
-                    "finish_reason": finish_reason,
-                    "http_status": http_status,
-                    "elapsed_seconds": strategy_elapsed,
-                },
-            )
+            strategy, diagnostics = _direct_query_strategy(query, diagnostics)
         queries = _academic_strategy_queries(strategy, query)
         paging_entries = ({query_key(category+"\n"+item):(item,category)
                            for item in queries for category in CATEGORIES} if category_paging else
@@ -994,13 +952,18 @@ async def run_literature_search(
         await asyncio.gather(exact_title_task, return_exceptions=True)
         raise
     except Exception as exc:
-        exact_title_task.cancel()
-        await asyncio.gather(exact_title_task, return_exceptions=True)
-        raise AcademicSearchError("strategy_generation_failed", "检索计划生成失败，请重试。") from exc
+        # Planning is optional. Preserve an already-running title lookup and
+        # retrieve the actual request rather than turning model JSON into a gate.
+        strategy, diagnostics = _direct_query_strategy(query, reason=type(exc).__name__)
+        queries = [query]
+        paging_entries = ({query_key(category+"\n"+query):(query,category) for category in CATEGORIES}
+                          if category_paging else {query_key(query):(query,None)})
     search_plan = strategy.get("bilingual_queries") or []
-    if search_plan:
-        report("search_plan", f"已按研究问题生成 {len(search_plan)} 组中英文检索词",
-               search_plan=search_plan)
+    public_plan = search_plan or ([_original_query_group(query)] if diagnostics.get("direct_query") else [])
+    if public_plan:
+        report("search_plan", ("检索词规划不可用，按原始问题继续检索" if diagnostics.get("direct_query")
+                               else f"已按研究问题生成 {len(public_plan)} 组中英文检索词"),
+               search_plan=public_plan)
     diagnostics["indexed_exact_title_matches"] = len(known_title_papers)
     timings["strategy_generation"] = round(time.perf_counter() - strategy_started, 3)
     _record_literature_performance(
@@ -1049,35 +1012,56 @@ async def run_literature_search(
     reviewer = EvidenceReview(strategy)
     reviewer.extra_tasks.append(exact_title_task)
     preview_raw = []
+    source_records = []
+    source_rows = []
+    title_records = []
+    title_rows = []
+    title_identities = PublicationIdentityIndex()
+    preview_candidates = []
+    exact_title_keys: set[str] = set()
+    preview_visible = False
 
-    def source_results(batch):
-        if not search_plan or not batch:
-            return
-        preview_raw.extend(batch)
-        records = manager._merge_results([], preview_raw)
+    def mark_exact_titles(records):
+        normalized = _normalized_academic_title(query)
+        exact_title_keys.update(paper_identity(paper) for paper in records
+                                if known_title_papers or _normalized_academic_title(paper.title) == normalized)
+
+    def preview_rows(records):
         if year_from is not None:
             records = [p for p in records if not str(p.year or "")[:4].isdigit()
                        or int(str(p.year)[:4]) >= int(year_from)]
-        # Reuse metadata only for identities actually returned by a source.
-        if manager.local_index:
-            cached = manager.local_index.get_papers_by_identity(records)
-            for p in records:
-                old = cached.get(paper_identity(p))
-                if (old and not p.abstract and old.abstract
-                        and _cached_abstract_matches_title(p.title, old.abstract)):
-                    p.abstract = old.abstract
+        # Read cached metadata only for identities already returned by this search.
+        cached = manager.local_index.get_papers_by_identity(records) if manager.local_index else {}
         indexed = []
-        for p in records:
-            assessment = assess_concepts(p, strategy, _ACADEMIC_SEARCH_MIN_RELEVANCE)
-            row = _index_paper(p, queries[0], relevance=assessment["relevance"] if assessment else None)
+        for paper in records:
+            old = cached.get(paper_identity(paper))
+            if (old and not paper.abstract and old.abstract
+                    and _cached_abstract_matches_title(paper.title, old.abstract)):
+                paper.abstract = old.abstract
+            assessment = assess_concepts(paper, strategy, _ACADEMIC_SEARCH_MIN_RELEVANCE)
+            row = _index_paper(paper, queries[0], relevance=assessment["relevance"] if assessment else None)
             row["relevance_assessment"] = assessment
             if not _academic_nonresearch_record(row):
                 indexed.append(row)
-        reviewer.submit(indexed)
-        for row in indexed:
-            reviewer.apply(row)
-        selected, excluded = _select_academic_search_results(indexed, limit=min(limit, 50), strict_core=True)
-        if selected:
+        return indexed
+
+    def publish_preview():
+        nonlocal preview_visible
+        if progress is None or reviewer.closed:
+            return
+        indexed = []
+        for row in preview_candidates:
+            # A later evidence verdict can withdraw a previously visible match.
+            current = dict(row, relevance_assessment=dict(row["relevance_assessment"] or {}),
+                           exact_title_match=paper_identity(row) in exact_title_keys)
+            reviewer.apply(current)
+            indexed.append(current)
+        selected, excluded = _select_academic_search_results(indexed, limit=None, strict_core=True)
+        if category_limit:
+            selected, _ = apply_budget(selected, deepcopy(accepted), category_limit)
+        selected = selected[:min(limit, 50)]
+        if selected or preview_visible:
+            preview_visible = bool(selected)
             report("partial_results", f"已取得 {len(selected)} 篇候选，继续检索与核实",
                    partial_result={"query": query, "papers": selected, "total": len(selected),
                                    "search_plan": search_plan, "decomposed_queries": queries,
@@ -1085,6 +1069,49 @@ async def run_literature_search(
                                    "source_counts": {}, "warnings": [], "search_mode": "remote",
                                    "requested_sources": sorted(sources), "attempted_sources": [],
                                    "unavailable_sources": [], "from_cache": False})
+
+    def update_preview():
+        nonlocal preview_candidates
+        # Only repeat scoring for intersections with the small title channel.
+        # Preserve the same field precedence as the ordinary final source merge.
+        shared = [p for p in source_records if title_identities.find(p) is not None] if title_records else []
+        if shared:
+            keys = {paper_identity(p) for p in shared}
+            separate = [row for row in source_rows if paper_identity(row) not in keys]
+            merged = manager._merge_results(deepcopy(shared), deepcopy(title_records))
+            preview_candidates = separate + preview_rows(merged)
+        else:
+            preview_candidates = source_rows + title_rows
+        publish_preview()
+
+    def source_results(batch):
+        nonlocal source_records, source_rows
+        if not search_plan or not batch:
+            return
+        # Preview enrichment and identity merging must not mutate final provider records.
+        preview_raw.extend(deepcopy(batch))
+        source_records = manager._merge_results([], preview_raw)
+        source_rows = preview_rows(source_records)
+        reviewer.submit(source_rows)
+        update_preview()
+
+    def publish_title_results(task):
+        if task.cancelled() or reviewer.closed:
+            return
+        try:
+            records, _ = task.result()
+            # The international stream has its own source policy. A cached
+            # exact title may also exist in the separately managed CNKI index.
+            allowed, _ = filter_papers_by_sources(records, sources)
+            if allowed:
+                mark_exact_titles(allowed)
+                title_records.extend(manager._merge_results([], deepcopy(allowed)))
+                for paper in title_records:
+                    title_identities.remember(paper)
+                title_rows.extend(preview_rows(title_records))
+                update_preview()
+        except Exception:
+            pass  # Optional previews must not break the ordinary final merge.
 
     async with reviewer:
         manager = SearchManager(
@@ -1099,12 +1126,14 @@ async def run_literature_search(
             for item in queries:
                 manager.local_index.register_harvest_query(item)
         # 完整标题命中补充确定的候选，同时照常检索相关文献。
-        if search_plan:
+        if public_plan:
             # CNKI uses the separate managed-browser job queue, initiated by the
             # search-plan event; do not also invoke the legacy cookie search here.
             sources.discard("cnki")
         all_papers, audits = [], []
-        exact_title_keys: set[str] = set()
+        if progress is not None and search_plan:
+            reviewer.on_reviewed = publish_preview
+            exact_title_task.add_done_callback(publish_title_results)
         journal_recall_keys: set[str] = set()
         candidate_metadata_sources = {"openalex", "openaire"}
         final_metadata_sources = {"pubmed"}
@@ -1266,15 +1295,7 @@ async def run_literature_search(
         report("exact_title", "正在按原始输入执行精确标题检索")
         try:
             title_results, title_error = await exact_title_task
-            normalized_input = _normalized_academic_title(query)
-            for paper in title_results:
-                if known_title_papers or _normalized_academic_title(str(getattr(paper, "title", "") or "")) == normalized_input:
-                    key = (getattr(paper, "doi", "") or "").strip().lower()
-                    if not key:
-                        key = "title:" + " ".join(
-                            (getattr(paper, "title", "") or "").lower().split()
-                        )
-                    exact_title_keys.add(key)
+            mark_exact_titles(title_results)
             all_papers.extend(title_results)
             report(
                 "exact_title",
@@ -1767,4 +1788,7 @@ async def run_literature_search(
                 for audit in audits
             ],
         )
-        return {"query": query, "search_plan": search_plan, "decomposed_queries": queries, "papers": papers, "total": len(papers), "candidate_count": len(scored_papers), "excluded_low_relevance": low_relevance_count, "minimum_relevance": _ACADEMIC_SEARCH_MIN_RELEVANCE, "required_core_terms": _academic_core_terms(queries[0]), "source_counts": source_counts, "requested_sources": sorted(sources), "attempted_sources": sorted({s for a in audits for s in a.get("attempted_sources", [])}), "unavailable_sources": sorted({s for a in audits for s in a.get("unavailable_sources", [])}), "warnings": warnings, "from_cache": all(bool(a.get("from_cache")) for a in audits) if audits else False, "search_mode": "remote", "timings": timings, "strategy_diagnostics": {k:v for k,v in diagnostics.items() if k != "started_at"}, "continuation": {"version":1,"query":query_key(query),"pagination_scope":pagination_scope,"groups":next_groups, **({"per_category_limit":category_limit,"accepted":accepted} if category_limit else {})} if next_groups else None}
+        if diagnostics.get("direct_query"):
+            warnings.append({"code": "query_plan_unavailable", "detail": "Used the original query without claiming a bilingual translation.",
+                             "query_provenance": diagnostics["query_provenance"]})
+        return {"query": query, "search_plan": public_plan, "decomposed_queries": queries, "papers": papers, "total": len(papers), "candidate_count": len(scored_papers), "excluded_low_relevance": low_relevance_count, "minimum_relevance": _ACADEMIC_SEARCH_MIN_RELEVANCE, "required_core_terms": _academic_core_terms(queries[0]), "source_counts": source_counts, "requested_sources": sorted(sources), "attempted_sources": sorted({s for a in audits for s in a.get("attempted_sources", [])}), "unavailable_sources": sorted({s for a in audits for s in a.get("unavailable_sources", [])}), "warnings": warnings, "from_cache": all(bool(a.get("from_cache")) for a in audits) if audits else False, "search_mode": "remote", "timings": timings, "strategy_diagnostics": {k:v for k,v in diagnostics.items() if k != "started_at"}, "continuation": {"version":1,"query":query_key(query),"pagination_scope":pagination_scope,"groups":next_groups, **({"per_category_limit":category_limit,"accepted":accepted} if category_limit else {})} if next_groups else None}

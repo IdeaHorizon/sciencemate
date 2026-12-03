@@ -98,18 +98,18 @@ def test_submit_on_a_v3_run_never_touches_route_or_census(tmp_path, monkeypatch)
     assert out.get("status") == "success" and out.get("dry_run") is True, out
 
 
-def test_a_pre_v3_run_still_walks_the_old_control_plane(tmp_path, monkeypatch):
-    """反证：不是 v3 就绪的 run，旧 authority 照旧被调用——短路只对 v3 生效。"""
+def test_a_pre_v3_run_cannot_use_legacy_routing_to_write_the_control_root(tmp_path, monkeypatch):
+    """Legacy compatibility cannot grant model writes to runtime control state."""
     state = State.new(node_type="experiment", base_dir=tmp_path / "runs", project_id="p", session_id="s")
     state.hook_state["node_inputs"] = {"requested_work": "old"}
     touched = _arm_probes(monkeypatch)
-    # Exercise the old node authority after satisfying the independent Core
-    # file ownership boundary; do not use an out-of-run target as a proxy.
     target = Path(state.root) / "x.txt"
-    # 旧路径里 resolver 的异常会被它自己的 except 吞成 resolver_error，所以看探针有没有被碰，
-    # 不看有没有抛出来。
-    asyncio.run(safe_bash._safe_write_file(state, path=str(target), content="x"))
-    assert touched, "非 v3 run 竟然也没走旧 authority——短路范围过宽"
+    result = asyncio.run(safe_bash._safe_write_file(state, path=str(target), content="x"))
+    assert result["status"] == "error", result
+    assert not target.exists()
+    assert touched == [], "the legacy route must not override Core's physical write boundary"
+    assert not (ledger.ledger_dir(state) / "ledger.meta.json").exists()
+
 
 
 

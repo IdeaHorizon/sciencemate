@@ -90,7 +90,7 @@ def test_archive_route_rejection_reuses_the_single_projection(
     assert parses == [code]
 
 
-def test_process_launch_rejection_reads_the_single_projection(
+def test_process_launch_observation_reads_the_single_projection(
     tmp_path,
     monkeypatch,
 ):
@@ -100,10 +100,7 @@ def test_process_launch_rejection_reads_the_single_projection(
     code = "import subprocess\nsubprocess.run(['true'])"
     parses = _count_python_parses(monkeypatch)
 
-    async def forbidden_executor(*_args, **_kwargs):
-        raise AssertionError("recognised child-process launch must not spawn")
-
-    monkeypatch.setattr(safe_bash, "_exec_and_log", forbidden_executor)
+    monkeypatch.setattr(safe_bash, "_exec_and_log", _successful_executor())
 
     result = asyncio.run(safe_bash._safe_execute_python(
         state,
@@ -111,9 +108,8 @@ def test_process_launch_rejection_reads_the_single_projection(
         cwd=str(runtime),
     ))
 
-    assert result["status"] == "error"
-    assert result["reason"] == "unmanaged_python_process_launch"
-    assert result["blocker"]["calls"] == ["subprocess.run"]
+    assert result["status"] == "success"
+    assert result["static_process_launch_hints"] == ["subprocess.run"]
     assert parses == [code]
 
 
@@ -122,7 +118,7 @@ def test_process_launch_compatibility_helper_keeps_falsy_inputs_empty(code):
     assert safe_bash._python_process_launches(code) == []
 
 
-def test_highrisk_approval_preview_reuses_the_single_projection(
+def test_local_cleanup_reaches_executor_using_one_effect_projection(
     tmp_path,
     monkeypatch,
 ):
@@ -132,10 +128,13 @@ def test_highrisk_approval_preview_reuses_the_single_projection(
     code = "import shutil\nshutil.rmtree('old-results')"
     parses = _count_python_parses(monkeypatch)
 
-    async def forbidden_executor(*_args, **_kwargs):
-        raise AssertionError("unapproved destructive Python must not spawn")
+    calls = []
 
-    monkeypatch.setattr(safe_bash, "_exec_and_log", forbidden_executor)
+    async def authorized_executor(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"status": "success", "stdout_tail": "", "stderr_tail": "", "returncode": 0}
+
+    monkeypatch.setattr(safe_bash, "_exec_and_log", authorized_executor)
 
     result = asyncio.run(safe_bash._safe_execute_python(
         state,
@@ -143,8 +142,9 @@ def test_highrisk_approval_preview_reuses_the_single_projection(
         cwd=str(runtime),
     ))
 
-    assert result["status"] == "pause"
-    assert result["pause_event"]["metadata"]["tool"] == "safe_execute_python"
+    assert result["status"] == "success", result
+    assert "pause_event" not in result
+    assert len(calls) == 1
     assert parses == [code]
 
 
@@ -178,8 +178,9 @@ def test_sqlite_error_attribution_reuses_the_single_projection(
     ))
 
     assert result["status"] == "error"
-    assert result["reason"] == "scientific_primary_run_root_readonly"
-    assert result.get("recovery")
+    assert "attempt to write a readonly database" in result["stderr_tail"]
+    assert "reason" not in result
+    assert "recovery" not in result
     assert parses == [code]
 
 

@@ -109,7 +109,11 @@ def _run_under_env(cmd: str | list[str], *, state: Any, env_path: str, timeout: 
     try:
         writable, readonly = sandbox_mount_roots(state)
         script = Path(env_path).expanduser().resolve(strict=True)
-        roots = list(dict.fromkeys([*writable, *readonly, script.parent]))
+        # Every application root is read-only in this probe, so an unrelated
+        # uncreated output directory need not become a mount. Keep the selected
+        # script strict above; never invent an empty source or widen write scope.
+        roots = [path for path in dict.fromkeys([*writable, *readonly, script.parent])
+                 if path.exists()]
         # Core requires one writable root. It is a private disposable scratch,
         # never the script, source, deliverable or any other application root.
         scratch_parent.mkdir(parents=True, exist_ok=True)

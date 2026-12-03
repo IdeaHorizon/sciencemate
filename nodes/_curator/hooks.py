@@ -38,7 +38,7 @@ INTEGRATION_MODES = (None, "integration", "mode_1")
 # 算作"真整合动作"的写入类工具（KB 写入 / proposal / chunk 登记）
 _KB_WRITE_TOOLS = frozenset({
     "create_concept", "create_claim", "create_experiment",
-    "update_claim_status", "draft_knowledge_card",
+    "update_claim_status", "mark_concept_for_review", "draft_knowledge_card",
 })
 _PROPOSAL_TOOLS = frozenset({
     "propose", "propose_skill_from_memory", "memory_note",

@@ -49,9 +49,11 @@ def _live_workspace(project_id: str = "proj-reach", session_id: str = "sess-reac
         project_id=project_id, name="Reach", description=None,
         research_domain=None, owner_id="owner",
     )
+    workspace = repo.workspace_catalogue(project_id).ensure()
+    isolated = repo.workspace_catalogue(project_id).create(source_id=workspace["active"], title="Pointer recovery fixture")
     repo.ensure_session_workspace(
         project_id=project_id, session_id=session_id, base_commit=None,
-        title="Reach", created_by="owner",
+        title="Reach", created_by="owner", workspace_id=isolated["id"],
     )
     return repo, project_id, session_id
 

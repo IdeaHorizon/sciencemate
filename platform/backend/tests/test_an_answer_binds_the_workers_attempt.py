@@ -83,9 +83,7 @@ async def _noop(_event: dict) -> None:
 @pytest.mark.asyncio
 async def test_pause_ownership_is_identity_not_sandbox_bookkeeping() -> None:
     session = _ProjectHarnessSession(
-        project_id="p", session_id="c", owner_user_id="u", backend_id="b",
-        backend_fingerprint="fp",
-        platform_context_hash=None, process=None, stderr_task=None, provider_secrets=(),
+        project_id="p", session_id="c", owner_user_id="u", platform_context_hash=None, process=None, stderr_task=None, provider_secrets=(),
         channel=object(), worker=object(),  # type: ignore[arg-type]
     )
     sent: list[dict] = []

@@ -205,11 +205,12 @@ def test_validate_fails_threshold_grounding() -> None:
     # 判决拆除批 3w（threshold_grounding.py:324 降格→H-OB1，经 _ADVISORY_CHECKS）：
     # 阈值依据检查照跑、结果如实进报告交 reviewer，但不再把 run 判死——
     # 它落在 advisory_failures，不落 failed_checks。
-    assert "threshold_grounding" not in result["failed_checks"]
+    assert "threshold_grounding" in result["failed_checks"]
+    assert result["workflow_blocking"] is False
     assert "threshold_grounding" in result["advisory_failures"]
     row = next(r for r in result["results"] if r["name"] == "threshold_grounding")
     assert row["passed"] is False
-    assert row["tier"] == "advisory"
+    assert row["tier"] == "observation"
 
 
 def test_audit_threshold_grounding_tool() -> None:

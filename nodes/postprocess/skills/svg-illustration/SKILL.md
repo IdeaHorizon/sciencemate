@@ -5,36 +5,20 @@ description: 纯文字描述的示意图/插画出图路径（AutoFigure 管线�
 
 # SVG 插画轨（AutoFigure 管线移植）
 
-你在这条轨上，当且仅当请求是**纯文字描述的插画/示意图**（briefing 里 track=SVG 轨）。
-数据图走 matplotlib 轨（render_figure），spec 驱动的结构图走编译轨——轨道在
-declare 时锁定，你改不掉；觉得轨错了就如实告诉调用方，不要换家族绕。
+SVG 适合需要自由构图的确定性示意图。可根据内容选 SVG、Python 或结构编译器；
+请求里的 track 是建议，不是作品能否保存的资格。
 
-## 工作流（ declare 先行，试渲染免费）
+1. 阅读研究材料，选择图的科学内容和版面。可选 declare_figure_contract 记录计划。
+2. 编写 SVG；DOM 标记有助于机械核对结构，缺标记意味着核对未验证。
+3. 可用 render_illustration(..., trial=true) 预览；直接 trial=false 也能保存。
+4. 工具记录真实 SVG、栅格预览、来源与质量 findings。字体、颜色、断言、语言等
+   质量发现不阻止保存。运行资源由 runtime 管理，暂停审批由 Core 恢复原调用。
+5. 环境导致栅格化不可用时，交付已保存矢量稿并披露限制。不要把未运行写成通过。
+   enhance_figure 是可选的非证据插图美化；缺席不影响原稿交付。
 
-1. `declare_figure_contract(request_id=..., asset_kind=<调用方绑定的>, contract=...)`：
-   合同 = 宣言。nodes/edges/groups/assertions 声明这张图必须成立的结构；
-   返回里带 `render_guidance.role_colors`（框架发色）与家族清单。
-2. **手写 SVG**：按下述 DOM 标记约定与风格规格创作。
-3. `render_illustration(..., svg_text=..., trial=true)`：试渲染。返回审计摘要
-   （文字出界/碰撞估计、缺字形、标记完整性、**断言预览**）。试渲染不占渲染预算，
-   迭代到干净为止。
-4. `render_illustration(..., trial=false, caption=..., alt_text=...)`：铸造。
-   断言对 DOM 求值、文字政策、字号下限都过了才铸记录；铸造计入渲染预算
-   （同一 request_id 与 render_figure 合计最多 3 次）。
-5. 可选：`enhance_figure(figure_id=...)` AI 美化（未配置图像模型时它会说
-   not_configured —— 那就交付未美化版，它本来就是完整的）。
+## 可选 DOM 核对标记
 
-**环境错误不是你的任务**：工具报 ImportError / bwrap / 只读文件系统这类
-**部署环境**错误时，不要自己修环境（不许 pip install、不许删改 site-packages、
-不许 rmtree 任何库目录）——如实把错误写进交付说明，拿手上已有的最好结果
-继续走铸造/交付流程，或如实告诉调用方"环境缺了什么"。修环境是部署方的事。
-铸造时栅格化失败属环境错误：**不扣渲染预算**（返回里 `budget_charged=false`），
-但同一请求连续 3 次环境失败会被熔断——那是确定性故障，停止重试、把
-`svg_path` 与错误如实交给调用方。
-
-## DOM 标记约定（机械核查，不是建议）
-
-图里每一个有合同身份的元素必须带标记，缺标记即 finding：
+有合同身份的元素可带以下标记；缺标记会记录核对限制：
 
 - 节点主形状：`data-role="<role>"` + `data-node="<id>"`
 - 连线：`data-edge-from="<id>"` + `data-edge-to="<id>"`
@@ -42,7 +26,7 @@ declare 时锁定，你改不掉；觉得轨错了就如实告诉调用方，不
 - 组容器：`data-group="<group id>"`
 - 占位框（图标/插画槽位）：`data-placeholder="<槽位 id>"`
 
-**铁律：合同里声明的每个 id，必须在 SVG DOM 里出现且恰好出现一次。**
+为便于核对，合同 id 宜在 SVG DOM 中唯一。它是诊断信息，不是保存门。
 declare 时已经枚举过全部 id —— 打标记只是把它们抄进 SVG，不是新增发明。
 
 颜色：节点主形状的角色色用 declare 返回的 role_colors，fill 或 stroke 其一承载。
@@ -52,7 +36,7 @@ declare 时已经枚举过全部 id —— 打标记只是把它们抄进 SVG，
 
 以下来自 AutoFigure `references/paper/` 五张论文参考图的转译（路径 1：转译→
 人工审订→冻结；原图存本 skill `references/` 备用）。用户已审订通过，默认
-风格 = paper。改这份规格 = 改出图长相，走人工审订流程，别随手调。
+风格 = paper。这是可调整的设计参考，不是审批或固定格式。
 
 - **总体气质**：白底、大留白、低饱和粉彩色块 + 深色细线；学术海报式的克制，
   无渐变、无阴影、无 3D。
@@ -67,7 +51,7 @@ declare 时已经枚举过全部 id —— 打标记只是把它们抄进 SVG，
   引用用虚线；语义不同的边用不同颜色并在图例声明；连线就近入场不穿过组件
   正文；拐弯用直角。
 - **字号层级**（三级）：分区标题（粗体最大）> 组件标签（粗体中）> 边注/标注
-  （常规小）。组件内文字 = 短名词短语，禁止整句。字号下限按版心机械核。
+  （常规小）。组件内文字 = 短名词短语，禁止整句。字号按最终尺寸检查，问题随图记录。
 - **图标槽**：照片/插画/代码块等位图内容走 data-placeholder 占位框，框内短描述。
 - **标注习惯**：关键术语可红色强调；数学条件用花括号；步骤用编号圈 ①②。
 

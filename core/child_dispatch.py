@@ -35,22 +35,26 @@ def _save(state, value: dict) -> None:
 
 def prepare(state, dispatch: dict) -> None:
     """Save the selected execution arguments before any child is launched."""
+    from core import runtime_phase
+    if runtime_phase.prepare_dispatch(state, dispatch):
+        return
     value = checkpoint(state)
     call_id = state.hook_state.get("_current_tool_call_id_being_executed")
     if not value or not call_id or value.get("tool_dispatch") != call_id:
         return  # direct CLI/internal calls have no suspended parent exchange
     records = value.setdefault("child_dispatches", {})
-    records[dispatch["dispatch_id"]] = {**dispatch, "call_id": call_id}
+    records[dispatch["dispatch_id"]] = {**dispatch, "call_id": call_id,
+                                        "platform_run_id": getattr(state, "platform_run_id", None)}
     _save(state, value)
 
 
 def bind(state, dispatch_id: str, child) -> None:
     """Must succeed before the child executes its first side effect."""
-    value = checkpoint(state)
-    if not value:
-        return
+    value = checkpoint(state) or {}
     record = value.get("child_dispatches", {}).get(dispatch_id)
     if record is None:
+        from core import runtime_phase
+        runtime_phase.bind_dispatch(state, dispatch_id, child)
         return
     if not same_node(record["node_type"], child.node_type):
         raise ValueError("Child handle belongs to a different node")
@@ -65,7 +69,9 @@ def finished(state, dispatch_id: str, result: dict | None = None):
     value = checkpoint(state)
     record = (value or {}).get("child_dispatches", {}).get(dispatch_id)
     if record is None:
-        return None
+        from core import runtime_phase
+        _, saved = runtime_phase.finish_dispatch(state, dispatch_id, result)
+        return saved
     if result is not None:
         record["finished"] = result
         _save(state, value)
@@ -99,12 +105,88 @@ async def restore_paused_child(state, call_id: str, run_id: str) -> dict | None:
     if len(matches) != 1:
         raise ValueError("Paused child has no exact saved execution handle")
     if imported is not None:
-        return imported
-    record = matches[0]
-    owner = tool_registry.get_tool(record.get("owner_tool", "run_node"))
-    return await owner.interrupted_recovery(
-        {"_resume_dispatch_id": record["dispatch_id"]}, state=state, tool_call_id=call_id
-    )
+        recovered = imported
+    else:
+        record = matches[0]
+        owner = tool_registry.get_tool(record.get("owner_tool", "run_node"))
+        recovered = await owner.interrupted_recovery(
+            {"_resume_dispatch_id": record["dispatch_id"]}, state=state, tool_call_id=call_id
+        )
+    if isinstance(recovered, dict) and isinstance(recovered.get("result"), dict):
+        recovered = {**recovered, "result": await finish_paused_tool(
+            state, call_id, run_id, recovered["result"])}
+    return recovered
+
+
+async def finish_paused_tool(state, call_id: str, run_id: str, child_result: dict, *, messages=None) -> dict:
+    """Finish the original tool owner after its exact nested child is terminal.
+
+    A typed tool may use run_node internally. Its coroutine ended at the pause;
+    the child's receipt alone is not the typed tool's completion. Both live
+    cascade and process-loss restoration use the owner's existing recovery
+    contract before making the original receipt visible to the parent model.
+    """
+    import inspect
+
+    from core import cancellation, tool_registry
+    from core.conversation_store import UnconfirmedToolOutcome, tool_result_is_unconfirmed
+
+    # An unresolved physical owner is not a terminal child to collect. In
+    # particular, a typed wrapper may not turn it into an ordinary retry error.
+    if child_result.get("status") == "pause" or tool_result_is_unconfirmed(child_result):
+        return child_result
+    saved = checkpoint(state) or {}
+    original_messages = (saved.get("messages") or []) if messages is None else messages
+    call = next((call for message in reversed(original_messages)
+                 for call in ((message.get("tool_calls") if isinstance(message, dict) else message.tool_calls) or [])
+                 if call.get("id") == call_id), None)
+    name = ((call or {}).get("function") or {}).get("name")
+    # Ordinary run_node already completed through _finish_child. It has no
+    # additional outer owner, including legacy checkpoints without handles.
+    if name == "run_node":
+        return child_result
+
+    def incomplete(reason):
+        return {"status": "error", "error_code": "outer_tool_recovery_incomplete",
+                "error": reason, "outer_tool": name, "child_run_id": run_id,
+                "outer_tool_incomplete": True}
+
+    matches = [record for record in saved.get("child_dispatches", {}).values()
+               if record.get("call_id") == call_id and record.get("child_run_id") == run_id]
+    if call is None or len(matches) != 1:
+        return incomplete("Completed child has no exact original outer tool call")
+    if name == matches[0].get("owner_tool", "run_node"):
+        return child_result
+    if child_result.get("child_run_id") != run_id or child_result.get("child_summary_unavailable"):
+        return incomplete("Nested child completion has not been verified")
+    owner = tool_registry.get_tool(name)
+    if owner is None or not callable(owner.interrupted_recovery):
+        return incomplete("Original outer tool has no completion recovery owner")
+    try:
+        raw = call["function"].get("arguments") or "{}"
+        arguments = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        # Native recovery belongs to this original parent run too; direct
+        # calls must not bypass cancellation checks in tool/model throats.
+        with cancellation.bind_run(state):
+            cancellation.check("child_dispatch.finish_paused_tool")
+            recovery = owner.interrupted_recovery(arguments, state=state, tool_call_id=call_id)
+            if inspect.isawaitable(recovery):
+                recovery = await recovery
+        if isinstance(recovery, dict) and isinstance(recovery.get("result"), dict):
+            return recovery["result"]
+    except UnconfirmedToolOutcome:
+        raise
+    except cancellation.RunCancelled as exc:
+        # The nested child has a known terminal receipt; only its remaining
+        # typed-owner work is cancelled. Preserve that child's actual facts.
+        return {**child_result, "status": "cancelled", "outer_tool": name,
+                "outer_tool_incomplete": True, "cancel_meta": exc.signal}
+    except Exception as exc:
+        state.append_transcript("outer_tool_recovery_failed", tool_call_id=call_id,
+                                name=name, child_run_id=run_id,
+                                error=f"{type(exc).__name__}: {exc}")
+        return incomplete(f"Original outer tool did not finish: {type(exc).__name__}: {exc}")
+    return incomplete("Original outer tool could not confirm its existing result")
 
 
 def load(state, call_id: str) -> list[dict]:
@@ -116,7 +198,16 @@ def load(state, call_id: str) -> list[dict]:
     pending = unresolved_tool_calls(
         [jsonable_to_msg(message) for message in value.get("messages") or []]
     )
-    if value.get("tool_dispatch") != call_id and call_id not in pending:
+    last_result = next((message for message in reversed(value.get("messages") or [])
+                        if message.get("role") == "tool" and message.get("tool_call_id") == call_id), {})
+    try:
+        receipt = json.loads(last_result.get("content") or "{}")
+    except (TypeError, ValueError):
+        receipt = {}
+    paused = isinstance(receipt, dict) and receipt.get("status") == "pause" and receipt.get("child_run_id") and any(
+        record.get("call_id") == call_id and record.get("child_run_id") == receipt.get("child_run_id")
+        for record in value.get("child_dispatches", {}).values())
+    if value.get("tool_dispatch") != call_id and call_id not in pending and not paused:
         return []
     return [
         record

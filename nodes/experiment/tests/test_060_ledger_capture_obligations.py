@@ -327,7 +327,7 @@ def test_the_capture_record_dir_is_idempotent_and_does_not_claim_to_isolate_outp
 
 # ── obligations ──────────────────────────────────────────────────────────────
 
-def test_obligations_derive_from_structured_inputs_and_always_include_the_three_artifacts(tmp_path):
+def test_obligations_preserve_user_requirements_without_inventing_a_three_artifact_bundle(tmp_path):
     state = _fresh(tmp_path)
     state.hook_state["node_inputs"] = {"required_outputs": [
         {"id": "exe", "kind": "file", "path": "build/bin/hello"},
@@ -338,10 +338,18 @@ def test_obligations_derive_from_structured_inputs_and_always_include_the_three_
     out = obligations.freeze(state)
     assert out["status"] == "frozen"
     ids = [o["id"] for o in out["obligations"]]
-    assert ids[:2] == ["exe", "smoke"] and ids[-3:] == ["raw_results", "clean_results", "experiment_log"]
+    assert ids == ["exe", "smoke"]
     assert all(o["required"] for o in out["obligations"])
     assert obligations.freeze(state)["status"] == "already_frozen"
     assert [r["kind"] for r in ledger.open_ledger(state).records()] == ["obligations_frozen"]
+
+
+def test_explicit_required_artifact_types_are_still_preserved(tmp_path):
+    state = _fresh(tmp_path)
+    state.hook_state["node_inputs"] = {"experiment_spec": "提供原始计算结果"}
+    out = obligations.derive_from_inputs(state, harness_required_types=["raw_results"])
+    assert any(o["kind"] == "artifact" and o["artifact_type"] == "raw_results"
+               and o["required"] for o in out["obligations"])
 
 
 def test_free_text_task_freezes_its_source_and_cannot_be_replaced_by_supplied_checks(tmp_path):

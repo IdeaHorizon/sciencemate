@@ -205,7 +205,8 @@ def test_a_parallel_dispatch_carries_the_flag_the_same_way(tmp_path):
 async def test_the_orchestrators_own_deliverable_write_is_refused_under_read_only(tmp_path):
     orch, project = _orchestrator(tmp_path)
     before = await execute("write_file", orch, path="project/BEFORE.md", content="x\n")
-    assert before["status"] == "success", "前提：没有约束时交付写权照常"
+    assert before["status"] == "success", before
+    assert (project / "BEFORE.md").read_text() == "x\n"
 
     from core.side_effect_contract import declare_read_only
 
@@ -217,14 +218,17 @@ async def test_the_orchestrators_own_deliverable_write_is_refused_under_read_onl
 
     assert refused["status"] == "error" and "只读约束" in refused["error"]
     assert not (project / "REPORT.md").exists()
+    update = await execute("edit_file", orch, path="project/BEFORE.md", old_string="x", new_string="y")
+    assert update["status"] == "error" and "只读约束" in update["error"]
+    assert (project / "BEFORE.md").read_text() == "x\n"
     assert edited["status"] == "error"
     assert (project / "src/model.py").read_text() == "print('user code')\n"
     assert notes["status"] == "success", "自己作用域里的记录是节点证据，不该被拦"
     r = reconcile(orch)
     assert r.node_evidence == ["notes/check.md"], "BEFORE.md 在承诺之前，不该算进来"
     assert r.user_source == []
-    # 交付写权写的项目根文件不在调度器自己的 workspace_changed 里（它只观测 notes/），
-    # 但作用域外见证记下了它 —— 改动清单看得见调度器写的用户源文件（lujy 09-18 第 2 条）。
+    # 用户声明只读之前的根目录交付写已进入完整改动记录。
+    # 改动清单看得见调度器写的用户源文件（lujy 09-18 第 2 条）。
     from core.side_effect_contract import changed_paths
 
     every_event = [json.loads(line) for line in

@@ -1,6 +1,7 @@
 """OS 启动的第一个 shell 可执行文件 —— 一处回答。
 
-框架把模型命令包进一层 shell 再交给隔离后端启动：`/bin/sh -c <命令>`（框架包裹）
+框架把模型命令包进一层 POSIX shell 再交给隔离后端启动（macOS 用系统 zsh 的 sh 兼容模式；
+其他 POSIX 系统用 /bin/sh）
 或 `/bin/bash -o pipefail -c <命令>`（模型命令，要 pipefail）。**Windows 上没有
 `/bin/bash`**：模型的 shell 是随包 Git for Windows 的 MSYS2 `bash.exe` —— `bash_semantics`
 那道语义闸、`env -i /bin/bash -o pipefail` 那份契约、模型沉淀的 run_bash 经验，全都据此
@@ -17,7 +18,7 @@ import shutil
 import sys
 from pathlib import Path
 
-__all__ = ["posix_shell", "bash_shell", "msys_runtime_bin"]
+__all__ = ["posix_shell", "posix_shell_argv", "bash_shell", "msys_runtime_bin"]
 
 _WINDOWS = sys.platform == "win32"
 
@@ -29,9 +30,21 @@ def bash_shell() -> str:
 
 
 def posix_shell() -> str:
-    """框架包裹用的最小 shell。POSIX：`/bin/sh`；Windows：同一个 MSYS `bash.exe`
-    （bash 是 sh 的超集，框架包裹的那点 `cd`/`exec`/`-c` 在 bash 下语义一致）。"""
-    return _windows_bash() if _WINDOWS else "/bin/sh"
+    """POSIX shell；显式 Bash 调用仍由 :func:`bash_shell` 选择。
+
+    macOS 的 /bin/sh 可选择 Apple Bash 3.2，其 heredoc 忽略 TMPDIR、直接写共享
+    /tmp。系统 zsh 的 sh 模式使用私有 TMPPREFIX，且保留 pipefail 等既有行为。
+    启动时须使用 posix_shell_argv 带上兼容选项。不回退或安装软件；缺失照实报失败。
+    """
+    if _WINDOWS:
+        return _windows_bash()
+    return "/bin/zsh" if sys.platform == "darwin" else "/bin/sh"
+
+
+def posix_shell_argv(command: str, *arguments: str) -> list[str]:
+    """shell 与选项分开传 argv；不把含空格的启动选项伪装成 executable。"""
+    options = ["--emulate", "sh", "-f"] if not _WINDOWS and sys.platform == "darwin" else []
+    return [posix_shell(), *options, "-c", command, *arguments]
 
 
 def _windows_bash() -> str:  # pragma: no cover - 由 Windows 真机与 tests 的注入覆盖

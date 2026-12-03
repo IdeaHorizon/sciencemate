@@ -281,24 +281,19 @@ def test_freeze_accepts_a_protocol_with_no_numbers_at_all(tmp_path):
     assert _freeze(tmp_path, EXPLANATORY).get("status") == "success"
 
 
-def test_freeze_records_a_protocol_with_no_research_questions(tmp_path):
-    """公理一：至少一个研究问题。探测是真的，但它预测的是未来的协议偏离——
-    判决拆除·第三波：冻结照做，缺口如实写进冻结件 metadata.freeze_warnings
-    （终审与 experiment 都看得见）。墙若加回来（拒冻）这条转红。"""
-    out = _freeze(tmp_path, "# Pre-registration\n\n随便写点什么。\n")
-    assert out.get("status") == "success", out
-    assert any("没有任何研究问题" in w for w in out["freeze_warnings"])
-    assert "没有任何研究问题" in out["note"]
+def test_freezing_prose_reports_the_frozen_identity_without_format_diagnoses(tmp_path):
+    from core.ledger import sha256_text
+    text = "# 预注册\n## 1. 问题\n能量与精确值是否相差超过三个标准误？"
+    out = _freeze(tmp_path, text)
+    assert out["status"] == "success"
+    assert out["content_hash"] == sha256_text(text)
+    assert not out.get("freeze_warnings")
 
 
-def test_freeze_records_a_question_that_never_says_when_it_is_done(tmp_path):
-    out = _freeze(tmp_path, "## Research Questions\n\n### Q1: 问点什么？\n"
-                            "- output_kind: 一个解释\n")
-    assert out.get("status") == "success", out
-    assert any("没有任何闭合条件" in w for w in out["freeze_warnings"])
-
-
-# ── v0.5.1：两层楼 + 拔掉数量锚（2026-08-16 英国饮食 A/B 实测后补） ──────
+def test_freezing_a_question_does_not_require_a_structured_closure(tmp_path):
+    out = _freeze(tmp_path, "## Research Questions\n### Q1: 问点什么？\n- output_kind: 一个解释\n")
+    assert out["status"] == "success"
+    assert not out.get("freeze_warnings")
 
 
 def _goal_brief(tmp_path, inputs: dict) -> tuple[dict, str]:

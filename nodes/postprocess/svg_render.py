@@ -135,6 +135,7 @@ async def render_svg_png(
     *,
     medium: str | None = None,
     timeout: int = 300,
+    effective_code: str | None = None,
 ) -> dict[str, Any]:
     """把 SVG 栅格化成 PNG（沙箱执行）。返回执行信封 + 文件事实。"""
 
@@ -142,12 +143,20 @@ async def render_svg_png(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     width_px = render_width_px(medium)
+    from .tools.figure import _output_fingerprint
+    before = _output_fingerprint(out_path) if out_path.is_file() else None
     execution = await python_exec._execute_python(
         state,
-        code=_render_script(svg_text.encode("utf-8"), out_path, width_px),
+        code=effective_code or _render_script(svg_text.encode("utf-8"), out_path, width_px),
         timeout=timeout,
         requirements=list(RENDER_REQUIREMENTS),
     )
+    from core.conversation_store import tool_result_is_unconfirmed
+    if execution.get("status") == "pause" or tool_result_is_unconfirmed(execution):
+        return execution
+    if execution.get("executed") is False or (execution.get("status") == "success" and execution.get("returncode") != 0):
+        return {"status": "error", "error": "Rasterization was not executed",
+                "executed": False, "execution": execution, "width_px": width_px}
     if execution.get("status") != "success":
         return {
             "status": "error",
@@ -162,6 +171,16 @@ async def render_svg_png(
             "execution": execution,
             "width_px": width_px,
         }
+    if before is not None and before == _output_fingerprint(out_path):
+        return {"status": "error", "error": "Rasterization did not write the existing PNG",
+                "execution": execution, "width_px": width_px}
+    try:
+        from PIL import Image
+        with Image.open(out_path) as image:
+            image.verify()
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "error": f"Raster output is unreadable: {exc}",
+                "execution": execution, "width_px": width_px}
     result: dict[str, Any] = {
         "status": "success",
         "png_path": str(out_path),
@@ -207,6 +226,9 @@ async def trial_render(
         return {"status": "error", "error": str(exc), "error_code": "audit_rejected"}
 
     render = await render_svg_png(state, svg_text, out_path, medium=medium, timeout=timeout)
+    from core.conversation_store import tool_result_is_unconfirmed
+    if render.get("status") == "pause" or tool_result_is_unconfirmed(render):
+        return render
     if render.get("status") != "success":
         return {**render, "audit": audit}
 

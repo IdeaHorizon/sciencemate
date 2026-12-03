@@ -132,15 +132,16 @@ async def test_omitted_inputs_are_still_omitted_not_rejected(tmp_path, calls):
 @pytest.mark.parametrize("nested", [
     None, {"experiment_spec": "different"}, {"experiment_spec": "original"},
 ])
-async def test_top_level_business_input_is_rejected_before_dispatch(tmp_path, calls, nested):
+async def test_top_level_business_input_is_normalized_unless_values_conflict(tmp_path, calls, nested):
     parent = _parent(tmp_path)
     out = await rn._run_node_tool(parent, node_type="experiment",
                                   node_inputs=nested, experiment_spec="original")
-    assert out["status"] == "error"
-    assert out["error_code"] in {"node_inputs_misplaced", "node_inputs_conflict"}
-    assert "node_inputs.experiment_spec" in out["error"]
-    assert calls == []
-    assert "subagent_call_start" not in _transcript_kinds(parent)
+    if nested == {"experiment_spec": "different"}:
+        assert out["error_code"] == "node_inputs_conflict"
+        assert calls == []
+    else:
+        assert out["status"] == "success", out
+        assert calls[0]["node_inputs"]["experiment_spec"] == "original"
 
 
 @pytest.mark.asyncio

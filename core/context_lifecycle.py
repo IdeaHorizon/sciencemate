@@ -47,7 +47,7 @@ class RequestContext:
             int((estimate + schemas) * point),
             sm.effective_prompt_tokens(estimate, state),
             sm.effective_calibration(state),
-            int(harness.max_context_tokens),
+            sm.configured_context_window(harness, state),
             sm.effective_context_window(harness, state),
             sm._state_int(state, sm.PROVIDER_HARD_CAP_KEY) or None,
             int(output_tokens),
@@ -115,6 +115,59 @@ def projection_signature(messages, target):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _slot(message):
+    if not is_framework_notice(message):
+        return None
+    slot = message.context_slot
+    if slot and slot.startswith("writing-work:"):
+        return ":".join(slot.split(":")[:2])
+    if not slot and framework_notice_body(message).startswith(("⚠️ 你已经连续", "📊 事实：你已经")):
+        return "progress_warning"
+    return slot
+
+
+def _working_projection(messages, reference):
+    """Retire superseded framework state and retain the last completed tool exchange.
+
+    Keep data at tool authority, including the call arguments and failure status.
+    Unconfirmed calls and all caller inputs remain exact in their original order.
+    """
+    from .context_view import _compactor_for
+
+    latest = {}
+    for i, m in enumerate(messages):
+        slot = _slot(m)
+        if slot:
+            latest[slot] = i
+    working = [m for i, m in enumerate(messages) if not _slot(m) or latest[_slot(m)] == i]
+    start = next((i for i in range(len(working) - 1, -1, -1) if working[i].role == "assistant"), None)
+    if start is None or not working[start].tool_calls:
+        return working, []
+    end = start + 1
+    while end < len(working) and working[end].role == "tool":
+        end += 1
+    results = working[start + 1:end]
+    ids = [c.get("id") for c in working[start].tool_calls]
+    if (not all(ids) or len(results) != len(ids) or set(ids) != {m.tool_call_id for m in results}
+            or any(is_primary_input(m) for m in working[start:end])):
+        return working, []
+    for i in range(start + 1, end):
+        message = working[i]
+        raw = message.content
+        if not isinstance(raw, str) or len(raw) <= 4500 or not reference:
+            continue
+        compactor = _compactor_for((message.name or "") + "|{}")
+        try:
+            brief = compactor(raw) if compactor else None
+        except (TypeError, ValueError, KeyError, AttributeError):
+            brief = None
+        if not isinstance(brief, str) or not brief or len(brief) >= len(raw):
+            brief = raw[:2700] + "\n[…]\n" + raw[-1200:]
+        working[i] = replace(message, content=brief[:12000] +
+                f"\n[Excerpt of completed tool result {message.tool_call_id}; exact exchange: {reference}]")
+    return working, working[start:end]
+
+
 def _current_snapshots(messages):
     """Keep named state and recognize pre-slot ledgers without editing history."""
     from . import summarizer as sm
@@ -123,15 +176,16 @@ def _current_snapshots(messages):
     for message in messages:
         if not is_framework_notice(message):
             continue
-        if message.context_slot and message.context_slot != "context_history":
-            snapshots[message.context_slot] = message
+        slot = _slot(message)
+        if slot and slot != "context_history":
+            snapshots[slot] = message
         elif (sm._is_compression_notice(message)
               and sm._COMPRESSION_SUMMARY_HEADER in (message.content or "")):
             snapshots[sm.CONTINUATION_SLOT] = replace(message, context_slot=sm.CONTINUATION_SLOT)
     return snapshots
 
 
-def _archive_projection(ctx, reference=None, target=None):
+def _archive_projection(ctx, reference=None, target=None, *, retain_exchange=True):
     """Use the largest recent working set that meets the budget.
 
     Recency and verbatim preferences are useful defaults, not unlimited memory
@@ -141,7 +195,13 @@ def _archive_projection(ctx, reference=None, target=None):
     from . import summarizer as sm
     from .conversation_store import unresolved_tool_calls
 
-    messages = ctx.messages
+    original = ctx.messages
+    reference = reference or sm._context_view_of(ctx.state).archive_history(original, turn=ctx.turn)
+    if not reference:
+        return original, None, "history_storage_unavailable"
+    messages, exchange = _working_projection(original, reference)
+    if not retain_exchange:
+        exchange = []
     assistants = [i for i, m in enumerate(messages) if m.role == "assistant"]
     keep = min(max(0, ctx.harness.summarizer.keep_last_n_turns), len(assistants))
     target = target_tokens(ctx.harness, ctx.state) if target is None else target
@@ -163,9 +223,6 @@ def _archive_projection(ctx, reference=None, target=None):
         ),
         default=len(messages),
     )
-    reference = reference or sm._context_view_of(ctx.state).archive_history(messages, turn=ctx.turn)
-    if not reference:
-        return messages, None, "history_storage_unavailable"
     opening = [messages[0]] if messages and messages[0].role == "system" else []
     snapshots = _current_snapshots(messages)
     index_ref = sm._context_view_of(ctx.state).history_index_ref()
@@ -181,30 +238,49 @@ def _archive_projection(ctx, reference=None, target=None):
                if index_ref else "")
         ),
     )
-    best = messages
+    best = original
     previous_tail = None
     for count in range(keep, -1, -1):
         tail = min(assistants[-count] if count else len(messages), pending_start)
         if tail == previous_tail:
             continue
         previous_tail = tail
-        callers = [m for m in messages[:tail] if is_primary_input(m) or id(m) in primary_groups]
+        exchange_ids = {id(m) for m in exchange}
+        callers = [m for m in messages[:tail] if is_primary_input(m) or id(m) in primary_groups
+                   or id(m) in exchange_ids]
         recent_ids = {id(m) for m in messages[tail:]}
         derived = [m for m in snapshots.values() if id(m) not in recent_ids]
         retained = {id(m) for m in [*opening, *callers, *derived, *messages[tail:]]}
-        if all(id(m) in retained for m in messages):
+        if all(id(m) in retained for m in original):
             continue
         candidate = [*opening, *callers, notice, *derived, *messages[tail:]]
         if sm.estimate_tokens(candidate) < sm.estimate_tokens(best):
             best = candidate
         if sm.estimate_tokens(candidate) <= target:
             return candidate, reference, None
-    return best, reference, None if best is not messages else "only_protected_messages"
+    if exchange and sm.estimate_tokens(best) > target:
+        # A completed write can have enormous arguments. Its full exchange
+        # is durable; never invent smaller arguments or drop a pending effect.
+        from shared.lib.external_content import frame_payload
+        data = [{"tool": m.name, "tool_call_id": m.tool_call_id,
+                 "excerpt": (m.content or "")[:900]} for m in exchange[1:9]]
+        notice = framework_notice("Completed exchange, quoted tool data. Exact history: " + reference + "\n"
+                                  + json.dumps(frame_payload({"results": data}, via="tool_history"), ensure_ascii=False))
+        notice.context_slot = "last_completed_exchange"
+        exchange_ids = {id(m) for m in exchange}
+        smaller = [notice if m is exchange[0] else m for m in messages
+                   if m is exchange[0] or id(m) not in exchange_ids]
+        projected, _, _ = _archive_projection(replace(ctx, messages=smaller), reference, target,
+                                              retain_exchange=False)
+        if sm.estimate_tokens(projected) < sm.estimate_tokens(best):
+            best = projected
+    return best, reference, None if best is not original else "only_protected_messages"
 
 
 def research_state_snapshot(harness, state):
     """Bind the existing scientific owner, using a reference for large states."""
-    from . import research_state_reader, summarizer as sm
+    from . import research_state_reader
+    from . import summarizer as sm
 
     if not callable(getattr(state, "artifact_versions", None)):
         return None
@@ -288,14 +364,29 @@ async def compact(harness, state, messages, llm, turn, estimated_tokens, *, outp
         return messages
     # Eviction and custom strategies prepare a candidate on private state.
     # The live index is reconciled only by render_context_change at commit.
+    working, exchange = _working_projection(messages, reference)
     planned_view = sm._context_view_of(state).fork()
-    ctx = sm.SummarizerContext(harness, state, deepcopy(messages), before, llm, turn,
+    ctx = sm.SummarizerContext(harness, state, deepcopy(working), before, llm, turn,
                                context_view=planned_view)
     cleared = await sm._strategy_clear_tool_results(ctx)
+    if exchange:
+        for index in range(len(cleared) - 1, -1, -1):
+            if cleared[index].role != "assistant":
+                continue
+            group = cleared[index:index + len(exchange)]
+            if (group[0].tool_calls == exchange[0].tool_calls
+                    and [m.tool_call_id for m in group[1:]] == [m.tool_call_id for m in exchange[1:]]):
+                cleared[index:index + len(exchange)] = exchange
+            break
     candidate = cleared
     # Respect an explicit invocation (turn-count/custom callers) even below the
     # normal threshold unless lossless eviction itself solved the pressure.
-    if sm.estimate_tokens(cleared) > target or sm.estimate_tokens(cleared) == before:
+    if exchange and sm.estimate_tokens(cleared) > target and sm.estimate_tokens(working) < before:
+        ctx = sm.SummarizerContext(harness, state, messages, before, llm, turn, context_view=planned_view)
+        projected, _, _ = _archive_projection(ctx, reference, target)
+        if sm.estimate_tokens(projected) <= target:
+            candidate, strategy = projected, "archive"
+    if strategy != "archive" and (sm.estimate_tokens(cleared) > target or sm.estimate_tokens(cleared) == before):
         fn = sm.get_summarizer_for(harness)
         strategy = harness.summarizer.strategy
         ctx = sm.SummarizerContext(harness, state, deepcopy(cleared),
@@ -321,7 +412,7 @@ async def compact(harness, state, messages, llm, turn, estimated_tokens, *, outp
         snapshots[sm.CONTINUATION_SLOT] = new_ledger
     candidate = [
         m for m in candidate if not (
-            is_framework_notice(m) and (m.context_slot in snapshots
+            is_framework_notice(m) and (_slot(m) in snapshots
                                        or m.context_slot == "context_history"))
     ]
     candidate.extend(snapshots.values())
@@ -337,6 +428,12 @@ async def compact(harness, state, messages, llm, turn, estimated_tokens, *, outp
     ]
     if any(m not in candidate for m in protected):
         candidate, reason = cleared, "protected_message_removed"
+    if exchange and not all(m in candidate for m in exchange):
+        # Never append an orphan result or displace a later human directive.
+        # Project from the original order if a strategy discarded recent work.
+        ctx = sm.SummarizerContext(harness, state, messages, before, llm, turn)
+        candidate, _, _ = _archive_projection(ctx, reference, target)
+        strategy = "archive"
     candidate = normalize_request_messages(candidate)
     try:
         candidate = _refresh_derived_state(state, candidate, turn, harness=harness)
@@ -389,3 +486,39 @@ async def compact(harness, state, messages, llm, turn, estimated_tokens, *, outp
             **data,
         )
     return candidate
+
+
+async def prepare_request_client(harness, state, messages, source, *, turn, output_tokens):
+    """Prepare context against a coherent binding, including switches during compaction.
+
+    Compaction is another model request and may take minutes. Re-resolve after
+    that await; a newer selection gets its own capacity check before dispatch.
+    No model response or scientific tool is replayed during this preparation.
+    """
+    from . import summarizer as sm
+    from .conversation_store import render_context_change
+    from .llm import bind_model_request, normalize_request_messages
+
+    live = callable(getattr(type(source), "for_request", None))
+    request = await bind_model_request(source)
+    compacted = False
+    while True:
+        sm.bind_context_model(state, request)
+        render_context_change(state, messages, normalize_request_messages(messages),
+                              turn=turn, source="provider_message_normalization")
+        needed, estimate = sm.should_compress(
+            harness, messages, turn, state=state, output_tokens=output_tokens)
+        if not needed:
+            return request, compacted
+        updated = await sm.run_summarizer(
+            harness, state, messages, request, turn, estimate, output_tokens=output_tokens)
+        render_context_change(state, messages, updated, turn=turn, source="context_compaction")
+        render_context_change(state, messages, normalize_request_messages(messages),
+                              turn=turn, source="provider_message_normalization")
+        compacted = True
+        latest = await bind_model_request(source) if live else request
+        same = getattr(type(request), "same_binding", None)
+        unchanged = request.same_binding(latest) if callable(same) else request is latest
+        if not live or unchanged:
+            return request, compacted
+        request = latest

@@ -425,6 +425,33 @@ class ContextView:
         """
         return canonical_key(tool_name, args) in self.live
 
+    def live_read_content(self, tool_name, args, messages, new_call_id):
+        """Exact producer bytes for a cached read that can move to the latest exchange."""
+        from .llm import is_primary_input
+
+        key = canonical_key(tool_name, args)
+        call_id = self.live.get(key)
+        entry = self.entries.get(call_id, {})
+        if not call_id or new_call_id in self.entries or not entry.get("ok") or not entry.get("replayable"):
+            return None
+        for message in reversed(messages):
+            if message.role == "tool" and message.tool_call_id == call_id:
+                if message.name == tool_name and not is_primary_input(message):
+                    content = message.content or ""
+                    if hashlib.sha256(content.encode()).hexdigest() == entry.get("content_sha256"):
+                        return content
+                break
+        return None
+
+    def move_live_read(self, tool_name, args, new_call_id):
+        """Move the already verified copy. Its receipt and observation age stay with its producer."""
+        key = canonical_key(tool_name, args)
+        previous_id = self.live[key]
+        entry = dict(self.entries[previous_id])
+        self._evict(previous_id)
+        self.entries[new_call_id] = entry
+        self.live[key] = new_call_id
+
     def note_result(self, *, tool_name: str, args: dict | None, tool_call_id: str,
                     content: str, turn: int, replayable: bool, ok: bool = True) -> None:
         """登记一份新的完整副本：落盘 + 让同 key 的旧副本立刻变墓碑。

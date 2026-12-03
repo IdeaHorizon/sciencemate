@@ -24,6 +24,8 @@ from .w_common import (
     manuscript_dir,
     normalize_math_letters,
     worktree_root,
+    write_text,
+    checked_write_path,
 )
 from .w_dossier import build_dossier
 
@@ -155,6 +157,7 @@ async def _compose(state: Any, part: str, notes: str, *, existing: str | None,
                 chunks.append(f"### {i} · {e.get('path_titles') or e.get('heading') or e['kind']}\n{e.get('text') or ''}")
         ev_text = clip("\n\n".join(chunks), _MAX_EVIDENCE_CHARS)
     mdir = manuscript_dir(state)
+    output_path = checked_write_path(state, mdir / "sections" / f"{part}.tex")
     bib_text = (mdir / "refs.bib").read_text(encoding="utf-8") if (mdir / "refs.bib").is_file() else ""
     keys = bib_keys(bib_text)
     key_lines = "\n".join(f"- {k}: {t[:80]}" for k, t in keys.items()) or "（参考文献尚未写入，本节暂不引用；先 write_bibliography）"
@@ -222,8 +225,8 @@ async def _compose(state: Any, part: str, notes: str, *, existing: str | None,
     gfx = graphics_files(tex)
     available_names = {f["name"] for f in dossier.get("figures", [])} | {p.name for p in (mdir / "figures").glob("*")}
     unknown_gfx = sorted({g for g in gfx if g.split("/")[-1] not in available_names})
-    path = mdir / "sections" / f"{part}.tex"
-    path.write_text(tex.strip() + "\n", encoding="utf-8")
+    path = output_path
+    write_text(state, path, tex.strip() + "\n")
     state.append_transcript("writing_section_drafted", part=part, chars=len(tex),
                             cites=len(used), unknown_keys=unknown_keys, unknown_graphics=unknown_gfx,
                             problems=problems, revised=existing is not None)
@@ -262,7 +265,7 @@ register_tool(
             "properties": {"part": {"type": "string"}, "notes": {"type": "string", "description": "给这一节的作者附注（可选）"}},
             "required": ["part"],
         },
-        allowed_node_types=["writing"],
+        allowed_node_types=["writing", "research"],
     ),
     _draft_section,
 )
@@ -276,7 +279,7 @@ register_tool(
             "properties": {"part": {"type": "string"}, "instructions": {"type": "string"}},
             "required": ["part", "instructions"],
         },
-        allowed_node_types=["writing"],
+        allowed_node_types=["writing", "research"],
     ),
     _revise_section,
 )

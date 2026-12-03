@@ -747,6 +747,20 @@ def _unwrap(
             if token == "--":
                 index += 1
                 break
+            # -S/--split-string can supply the executable itself, even with no
+            # separate command operand. Keep that payload unknown rather than
+            # mistaking an exhausted argv for environment inspection. GNU long
+            # option abbreviations and clustered short options have this effect
+            # too; characters after -u/-C/-a belong to that option's value.
+            option = token.partition("=")[0]
+            if option.startswith("--") and "--split-string".startswith(option):
+                return None, [], False, None
+            if token.startswith("-") and not token.startswith("--"):
+                for flag in token[1:]:
+                    if flag == "S":
+                        return None, [], False, None
+                    if flag in {"u", "C", "a"}:
+                        break
             if "=" in token and token.split("=", 1)[0].isidentifier():
                 index += 1
                 continue
@@ -757,7 +771,7 @@ def _unwrap(
         return (
             (_normal_head(args[index]), args[index + 1:], False,
              _head_path_token(args[index]))
-            if index < len(args) else (None, [], False, None)
+            if index < len(args) else ("__hf_noexec__", [], False, None)
         )
     if head == "exec":
         while index < len(args) and args[index].startswith("-"):

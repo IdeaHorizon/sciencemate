@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { FeedItem } from "@/lib/api";
 import {
-  attribution,
+  attributionLines,
   authorLine,
   deadlineCountdown,
   hasExternalLink,
@@ -34,14 +34,14 @@ function item(overrides: Partial<FeedItem> = {}): FeedItem {
   };
 }
 
-test("出处先说发在哪儿，再说我们从哪捞到的", () => {
-  // 读者关心的是刊物，不是采集管道。两者都有时，刊物赢。
-  assert.equal(
-    attribution(item({ venue: "Nature Materials", source_name: "Nature Materials RSS" }), "zh"),
-    "Nature Materials",
-  );
-  // 没有刊物才退回源名 —— 总比什么都不说好。
-  assert.equal(attribution(item({ source_name: "arXiv cs.LG" }), "zh"), "arXiv cs.LG");
+test("期刊和作者分行，缺少期刊时沿用来源名称", () => {
+  const paper = item({ venue: "Nature Materials", source_name: "RSS", authors: ["A", "B"] });
+  assert.deepEqual(attributionLines(paper, "zh"), { source: "Nature Materials", authors: "A, B" });
+  assert.deepEqual(attributionLines(item({ source_name: "arXiv cs.LG" }), "en"), {
+    source: "arXiv cs.LG", authors: "",
+  });
+  assert.deepEqual(attributionLines(item({ authors: ["Li"] }), "zh"), { source: "", authors: "Li" });
+  assert.deepEqual(attributionLines(item({}), "zh"), { source: "", authors: "" });
 });
 
 test("用户分享的条目署分享人", () => {
@@ -50,10 +50,9 @@ test("用户分享的条目署分享人", () => {
     author_display_name: "Mia Zhang",
     venue: "arxiv.org",
   });
-  assert.match(attribution(shared, "zh"), /由 Mia Zhang 分享/);
-  assert.match(attribution(shared, "zh"), /arxiv\.org/);
+  assert.deepEqual(attributionLines(shared, "zh"), { source: "由 Mia Zhang 分享 · arxiv.org", authors: "" });
   // 换语言时署名句也跟着换 —— 名字本身当然不翻。
-  assert.match(attribution(shared, "en"), /Shared by Mia Zhang/);
+  assert.match(attributionLines(shared, "en").source, /Shared by Mia Zhang/);
 });
 
 test("作者超过三个折成 et al.", () => {
@@ -194,6 +193,19 @@ test("资讯卡保留通往研究的三个出口", () => {
   // 判据落在**代码**上，不落在注释上：那段注释正是在讲当年那个坏 URL 长什么
   // 样，而讲它不等于又写了它。（这条断言第一版就被自己的注释绊倒了。）
   assert.ok(!stripComments(handoff).includes("feed_item="), "又拼回那个没人读的参数了");
+});
+
+test("卡片和详情弹窗都能将论文带到完整清单中的任一项目", () => {
+  for (const component of ["FeedItemCard", "FeedItemDialog"]) {
+    const source = readFileSync(new URL(`../components/${component}.tsx`, import.meta.url), "utf8");
+    assert.match(source, /<HandoffAction\b/);
+  }
+  const picker = stripComments(readFileSync(
+    new URL("../components/HandoffAction.tsx", import.meta.url), "utf8",
+  ));
+  assert.match(picker, /options = projects\.data \?\? \[\]/);
+  assert.match(picker, /options\.map\(\(project\)/);
+  assert.match(picker, /onClick=\{\(\) => void handoff\(project\.id\)\}/);
 });
 
 /** 去掉块注释与行注释 —— 判"代码里有没有"时，注释不算数。 */

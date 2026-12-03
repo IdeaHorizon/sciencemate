@@ -87,13 +87,10 @@ async def wait_for_background(frontend: SessionFrontend, state) -> None:
     """等所有后台子节点落地（机械等，不轮询超时）。"""
     import asyncio
 
-    from shared.tools import run_node as run_node_module
+    from core.cancellation import execution_for, run
 
     while True:
-        background = [
-            task for task in list(run_node_module._BACKGROUND_TASKS)
-            if not task.done()
-        ]
+        background = list(execution_for(state).pending_tasks)
         if not background:
             return
         frontend.emit(
@@ -101,7 +98,9 @@ async def wait_for_background(frontend: SessionFrontend, state) -> None:
             run_id=state.run_id,
             task_count=len(background),
         )
-        await asyncio.gather(*background, return_exceptions=True)
+        await run(asyncio.gather(*background, return_exceptions=True),
+                  where="background_children", state=state)
+
 
 
 async def auto_resume_pauses() -> tuple[str, str] | None:
@@ -221,98 +220,102 @@ def apply_autonomy(state) -> bool:
 
 
 async def run_turn(
-    state,
-    harness,
-    messages,
-    llm,
-    user_text: str,
-    *,
-    frontend: SessionFrontend,
+    state, harness, messages, llm, user_text: str, *, frontend: SessionFrontend,
     framework_continuation: bool = False,
 ) -> TurnOutcome:
-    """一轮会话的完整编排 —— CLI 与平台都调这一份。
-
-    脊柱：守卫 → run_loop → 回复整形 → （按前端）等后台 → pause 归宿 →
-    错误路径（checkpoint + 存盘）。前端只经 `SessionFrontend` 参与，
-    不在这里写 `if 平台:` —— 那种分支正是本模块要消灭的东西。
-
-    错误路径对齐平台原实现（异常也要 checkpoint + 存对话再抛）——CLI 此前
-    没有这一层，跑挂就只剩终端一行报错，工作区停在半路没有提交点。
-    """
-    import chat as _chat        # 编排暂借 chat 的既有实现，逐步搬空
+    """One execution boundary for CLI and RPC, including all waits and cleanup."""
+    import asyncio
+    import chat
+    from core import cancellation
     from core.pause import get_deepest_paused
 
-    # 守卫：pause 挂着时，只有进程内有人能驱动才允许开新轮（见异常文档）。
-    # 平台在 RPC 入口用同一判据先翻译成协议错误（pause_pending），这里是
-    # 面向未来前端的 fail-loud 兜底，不是第二次决策。
-    # 连续模式的运行时开关在这里统一施加 —— **每一轮都施加一次**。
-    #
-    # 这是 2026-08-19 那个 bug 的结构解：开关原本散在各前端自己的启动路径里
-    # （`chat._set_continuous_mode` 调 `set_auto_approve` / `set_bypass_mode`），
-    # 平台一次都没调，于是 UI 上白纸黑字的「连续」在平台上只兑现了一半 ——
-    # 高危类别预授权生效了，而「要不要停下来问人」那个开关根本没人打开。
-    #
-    # 名单式的修法（"平台侧也补上这两行"）挡不住下一个开关。所以收进脊柱：
-    # 状态里怎么写的，每一轮开跑前照着施加，两个前端都不需要记得调。
     apply_autonomy(state)
-
     if get_deepest_paused() is not None and frontend.ask_pause is None:
-        raise PausePendingError(
-            "answer the pending pause before starting another turn")
-
-    # 「不要修改文件」属于一次请求（#973）。下一条**真实**用户消息就是一次新请求：
-    # 上一次的承诺到此为止；新请求若仍要只读，调度器在派发时再声明。框架自动续轮
-    # 与空轮重放不是新请求 —— 承诺照旧在场。
+        raise PausePendingError("answer the pending pause before starting another turn")
     from core.side_effect_contract import append_statement, end_read_only
-
-    if not framework_continuation and not _chat._is_continuous_turn(user_text):
+    if not framework_continuation and not chat._is_continuous_turn(user_text):
         end_read_only(state, reason="new_user_message")
+        from core.research_continuation import begin_user_request
+        begin_user_request(state, user_text)
 
+    execution = cancellation.execution_for(state)
+    owns_execution = not execution.started or execution.ended is not None
+    if owns_execution:
+        execution = cancellation.begin(state)
     try:
-        loop_result = await _chat._run_one_turn_raw(
-            state, harness, messages, llm, user_text,
-            **({"framework_continuation": True} if framework_continuation else {}))
-        status = str(loop_result.status or "completed")
-        reply = ""
-        if status == "paused" and frontend.ask_pause is None:
-            # pause 逃逸出 turn：前端把它序列化给人，resume 路径续跑。它的归宿
-            # （给人，还是按档位在进程内消化）只在前端的操作出口判一次
-            # （platform_runtime._operation_end），这里不判。
-            pass
-        else:
-            reply = await _chat._post_loop_reply(
-                loop_result, harness, state, messages, llm,
-                ask_pause=frontend.ask_pause,
-            )
-            if status == "paused":
-                status = "completed"    # 进程内驱动完了，turn 不以 paused 结束
-
-        if frontend.waits_for_background:
-            await wait_for_background(frontend, state)
-            if get_deepest_paused() is not None:
-                # 等待期间子节点停下来问人了：以 paused 交给操作出口，归宿在那里判。
-                status, reply = "paused", ""
-        # 只读约束在场：回复末尾机械附上三类改动（你的源文件 / 节点证据 /
-        # .research 记账）。那次事故里模型自己写的是「未修改文件」—— 事实
-        # 不能只靠模型复述，这几行它写什么都改不掉。放在等完后台之后：
-        # 后台子节点的改动也要算进去。停在问题上时 reply 为空，原样返回。
-        reply = append_statement(state, reply)
-        return TurnOutcome(status=status, reply=reply)
-    except BaseException:
-        # 异常不是"这轮没发生"：工作区可能已被改了一半。先要一个 failed
-        # checkpoint（有 worktree 才有意义，函数自己判断），再把对话存盘 ——
-        # 崩溃后重开会话能接着聊，而不是丢掉整段。
         try:
-            from core.project_workspace import request_completion_checkpoint
-
-            request_completion_checkpoint(state, "failed")
-        except Exception as checkpoint_exc:
-            state.append_transcript(
-                "workspace_checkpoint_request_failed",
-                error=f"{type(checkpoint_exc).__name__}: {checkpoint_exc}"[:500],
-            )
-        _chat._save_conversation(state, messages)
+            with cancellation.bind_run(state):
+                cancellation.check("session.start")
+                result = await chat._run_one_turn_raw(state, harness, messages, llm, user_text,
+                    **({"framework_continuation": True} if framework_continuation else {}))
+                status = str(result.status or "completed")
+                reply = ""
+                if status != "paused" or frontend.ask_pause is not None:
+                    reply = await chat._post_loop_reply(
+                        result, harness, state, messages, llm, ask_pause=frontend.ask_pause,
+                    )
+                    if status == "paused":
+                        status = "completed"
+                if frontend.waits_for_background:
+                    await wait_for_background(frontend, state)
+                    if get_deepest_paused() is not None:
+                        status, reply = "paused", ""
+                cancellation.check("session.settle")
+        except (cancellation.RunCancelled, asyncio.CancelledError):
+            if not execution.signal:
+                raise
+            from contextlib import suppress
+            with suppress(cancellation.RunCancelled):
+                await wait_for_background(frontend, state)
+            await execution.join_children()
+            from core.agent_loop import interrupted_result
+            result = interrupted_result(state, messages, where="session.await")
+            status = "cancelled"
+            reply = await chat._post_loop_reply(result, harness, state, messages, llm)
+        if owns_execution:
+            checkpoint_session(state, messages, status)
+            execution.finish(status)
+    except BaseException as exc:
+        if owns_execution:
+            await fail_execution(state, messages, exc)
         raise
+    reply = append_statement(state, reply)
+    from core.closing_manifest import append_to_reply
+    reply = append_to_reply(state, reply)
+    return TurnOutcome(status=status, reply=reply)
+
+
+async def fail_execution(state, messages, error: BaseException) -> None:
+    """The execution owner joins children and checkpoints before exposing failure."""
+    from contextlib import suppress
+    from core import cancellation
+    from core.pause import interrupt_pauses
+
+    execution = cancellation.execution_for(state)
+    execution.interrupt({"reason": f"execution failed: {type(error).__name__}",
+                         "requested_by": "runtime_failure"})
+    interrupt_pauses(execution)
+    with suppress(cancellation.RunCancelled):
+        await wait_for_background(SessionFrontend(), state)
+    try:
+        await execution.join_children()
+    except cancellation.ExecutionCleanupError as cleanup_error:
+        state.append_transcript("execution_cleanup_failed", error=str(cleanup_error))
+    status = "failed" if isinstance(error, Exception) else "interrupted"
+    checkpoint_session(state, messages, status)
+    execution.finish(status)
+
+
+def checkpoint_session(state, messages, status: str) -> None:
+    """The sole session checkpoint path for normal, interrupted and failed work."""
+    from core.conversation_store import save_conversation
+    from core.project_workspace import request_completion_checkpoint
+    try:
+        request_completion_checkpoint(state, status)
+    except Exception as exc:
+        state.append_transcript("workspace_checkpoint_request_failed", error=str(exc)[:500])
+    save_conversation(state, messages)
+
 
 
 @dataclass(frozen=True)
@@ -363,6 +366,12 @@ async def next_action(
     #    续轮去等后台的 dreaming。判据与 `_continuous_followup` 里的是同一个函数。
     nothing = _chat._nothing_to_continue(state)
     if nothing:
+        from core.pause import list_paused
+        from core.research_continuation import pending_intake_retry
+        if reason == "completed" and not _chat._continuous_status(reply) and not list_paused():
+            retry = pending_intake_retry(state)
+            if retry:
+                return SessionAction(kind="prompt", prompt=_chat._CONTINUOUS_INTERNAL_PREFIX + "\n" + retry)
         return SessionAction(kind="stop", reason="no_research_yet",
                              extra={"phase": "running", "detail": nothing})
 

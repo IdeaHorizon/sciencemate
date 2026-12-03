@@ -72,6 +72,7 @@ _NODE_WORKSPACES = {
     "derivation": "derivation",
     "postprocess": "figures",
     "writing": "paper",
+    "research": "paper",
     "_reviewer": "reviews",
     "reviewer": "reviews",
     "_orchestrator": "notes",
@@ -257,14 +258,28 @@ def bind_project_workspace(state: Any, project_worktree: Path | str | None) -> N
     # 判据用"最后一段带扩展名"而不是硬编码 MEMORY.md：以后再有文件作用域的
     # 节点，名单式判断会默认漏过。
     file_scoped = bool(relative.suffix)
+    # Binding allocates an identity; an existing symlink cannot move that
+    # allocation to a different file, node directory or external/control tree.
+    if working.resolve(strict=False) != root / relative:
+        raise ProjectWorkspaceError("Project workspace allocation was redirected by a symlink")
     if file_scoped:
         working.parent.mkdir(parents=True, exist_ok=True)
-        working.touch(exist_ok=True)
+        if not working.exists():
+            working.touch(exist_ok=False)
         working = working.parent
     else:
         working.mkdir(parents=True, exist_ok=True)
     state.project_worktree = root
     state.workspace_root = working
+    if canonical_node_type(str(state.node_type)) in {"writing", "research"} and not file_scoped:
+        # Mount the publisher's directory read-only even for a process launched
+        # before the first export. No empty delivery receipt is fabricated.
+        archive, _ = manuscript_publication_paths(state)
+        if not archive.exists() and not archive.is_symlink():
+            try:
+                archive.mkdir(exist_ok=True)
+            except PermissionError:
+                pass  # A read-only checkout still supports reading an existing paper.
     state.workspace_relative_path = owned
     # 记录落在节点**自己的目录**里（正文就是文件，没有 artifacts/ 这一层）；
     # 文件作用域的节点没有可写目录 —— 它的交付物就是那个文件本身，记录留在
@@ -297,7 +312,7 @@ def private_run_roots(state: Any) -> tuple[Path, ...]:
     return (root,)
 
 
-def working_directory(state: Any) -> Path:
+def working_directory(state: Any, *, create: bool = True) -> Path:
     """Return the default cwd for model-controlled file and process tools.
 
     这个目录同时是**模型键入的相对路径**的锚点，和 `core.paths.node_output_dir`
@@ -317,7 +332,13 @@ def working_directory(state: Any) -> Path:
         from core.paths import node_outputs_root
 
         path = node_outputs_root(state)
-    path.mkdir(parents=True, exist_ok=True)
+    control = Path(state.root).resolve(strict=False)
+    resolved = path.resolve(strict=False)
+    if resolved == control or control.is_relative_to(resolved):
+        # A cwd may not turn the whole control tree into a model work area.
+        path = control / "work"
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -339,11 +360,35 @@ def tool_relpath(state: Any, path: Path | str) -> str:
     接口必须给得出。
     """
     p = Path(str(path)).resolve()
+    work_dir = working_directory(state, create=False).resolve()
     try:
-        return p.relative_to(working_directory(state).resolve()).as_posix()
+        relative = p.relative_to(work_dir)
     except ValueError:
         # 工作目录之外但仍在边界内的，用绝对路径 —— `resolve_tool_path` 收。
         return str(p)
+    project = getattr(state, "project_worktree", None)
+    if project is not None:
+        prefix = _own_directory_prefix(state, Path(project).resolve(), work_dir)
+        if prefix and relative.parts[:len(prefix)] == prefix:
+            # paper/paper/x 是有意的嵌套时，不能返回 paper/x：那是同节点的
+            # Project 坐标。显式 workspace/ 保证工具收据可以无歧义地读写回来。
+            return (Path("workspace") / relative).as_posix()
+    return relative.as_posix()
+
+
+def _own_directory_prefix(
+    state: Any, project_root: Path, work_dir: Path
+) -> tuple[str, ...]:
+    """仅真正锚在本节点目录的工具，才接受该目录的 Project 相对坐标。"""
+    raw = str(getattr(state, "workspace_relative_path", "") or "")
+    owned = Path(raw)
+    if (not owned.parts or owned.is_absolute() or ".." in owned.parts
+            or str(getattr(state, "node_type", "")) in _SCRATCH_ANCHORED):
+        return ()
+    target = (project_root / owned).resolve(strict=False)
+    if not target.is_dir() or work_dir.resolve(strict=False) != target:
+        return ()
+    return owned.parts
 
 
 def _own_node_package(state: Any) -> Path | None:
@@ -389,42 +434,31 @@ def _first_existing(candidates: _Candidates) -> Path:
 def _relative_candidates(
     state: Any, project_root: Path, path: Path, *, write: bool
 ) -> _Candidates:
-    """一个相对路径**可能**指向哪里，按优先级排。
+    """Resolve the two coordinates used by tools and Project receipts.
 
-    ## 病根：模型手里同时有两套坐标系，而工具只认其中一套
+    Ordinary relative paths start at the node's CWD. ``workspace/`` names that
+    CWD explicitly. ``project/`` and the actual owning directory prefix (for
+    example ``paper/``) name one Project path for both reads and writes.
+    Scratch-anchored or custom CWDs retain their own coordinates. Historical
+    inputs remain readable; every write still passes the same positive scope.
 
-    文件工具的相对路径锚在**节点自己的目录**；而模型读到的每一份跨节点坐标
-    （开局地图、上游产物清单、别处报错里抄来的路径）都是**工作区根**坐标。
-    于是它忠实地把地图上的 `figures/figures` 递进来，被解析成
-    `paper/postprocess/figures` —— 不存在。E2E v22 实测 `list_files` 89 次
-    "找不到目录"，**89 次全是这个形状**（节点名被贴重一遍）。
-
-    此前修过两轮，都是在**说服模型**这一侧：地图改发绝对路径、报错附上
-    "工作区里叫 X 的在这里"。89 次里 89 次都收到了提示，一次都没纠正过来；
-    2026-09-09 那次现场里，模型甚至拿到了绝对路径提示，还是把它拧回相对路径
-    又贴了一遍节点名。**框架机械答得出的问题，不该反复交给模型去猜**。
-
-    所以改在解析这一侧：读的时候两套坐标都试一遍，取真实存在的那个。歧义只在
-    "两处都存在"时才发生，那时以自己的目录为准（严格保持既有行为）。
-
-    ## 写侧不参与
-
-    写只能落在自己的作用域里，多一个锚点就是多一个越界口子。唯一的例外是
-    显式 `project/` 前缀 —— 那是调用方明确点名"我要写 Project 根下的交付文件"
-    （2026-08-31 加的），显式前缀给的是显式答案，读写同一条。
     """
     parts = path.parts
-    work_dir = working_directory(state)
+    work_dir = working_directory(state, create=False)
 
     if parts and parts[0] == "workspace":
         # 显式前缀 = 显式答案：调用方说了"我的工作区"，不再另找。
         inner = Path(*parts[1:]) if len(parts) > 1 else Path(".")
         return _only((work_dir / inner).resolve(strict=False))
-    if str(path) in {"transcript.jsonl", "summary.json", "pause_pending.json"}:
+    if not write and str(path) in {"transcript.jsonl", "summary.json", "pause_pending.json"}:
         return _only((Path(state.root) / path).resolve(strict=False))
 
+    own_prefix = _own_directory_prefix(state, project_root, work_dir)
+    if own_prefix and parts[:len(own_prefix)] == own_prefix:
+        return _only((project_root / path).resolve(strict=False))
+
     out: list[Path] = []
-    if parts and parts[0] == "artifacts":
+    if not write and parts and parts[0] == "artifacts":
         # run 本地的产物优先于工作目录下的同名目录（既有优先级，逐字保留）。
         # `.history/` 早已不存在，不再为它留位。
         out.append((Path(state.root) / path).resolve(strict=False))
@@ -461,7 +495,42 @@ def _relative_candidates(
     return _Candidates(out, out[0])
 
 
-def resolve_tool_path(state: Any, value: str, *, write: bool = False) -> Path:
+def ordinary_project_root_file(root: Path, target: Path) -> bool:
+    """Shared file boundary for an orchestrator delivery and its Git checkpoint."""
+    import stat
+    import ntpath
+    from pathlib import PureWindowsPath
+    from core.secrets import is_sensitive_path
+    from shared.lib.dangerous_commands import match_protected_file_path
+
+    if target.parent != root or target.is_symlink():
+        return False
+    name = target.name
+    reserved = ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else PureWindowsPath(name).is_reserved()
+    if (name.startswith(".") or ":" in name
+            or name.rstrip(". ") != name or reserved or is_sensitive_path(target)
+            or match_protected_file_path(name + "/", ignore_case=True)
+            or any(name.casefold() == owned.casefold() for owned in _NODE_WORKSPACES.values())):
+        return False
+    try:
+        entry = target.lstat()
+    except FileNotFoundError:
+        return True
+    return stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1
+
+
+def manuscript_publication_paths(state: Any) -> tuple[Path, ...]:
+    """Reader-facing exports and the framework receipt, separate from authoring files."""
+    if getattr(state, "node_type", None) in {"writing", "research"}:
+        paper = working_directory(state, create=False).resolve()
+    elif getattr(state, "project_worktree", None) is not None:
+        paper = Path(state.project_worktree).resolve() / _NODE_WORKSPACES["writing"]
+    else:
+        return ()
+    return paper / "deliveries", paper / "delivery_report.json"
+
+
+def resolve_tool_path(state: Any, value: str, *, write: bool = False, publish_manuscript: bool = False, root_file: bool = False) -> Path:
     """Resolve a tool path and enforce the Project read/write boundary.
 
     Historical callers commonly prefix paths with ``workspace/``.  Strip that
@@ -480,34 +549,61 @@ def resolve_tool_path(state: Any, value: str, *, write: bool = False) -> Path:
                 )
             value = mapped
     path = Path(value).expanduser()
+    if write:
+        from core.sandbox import model_path_is_writable
+        project = getattr(state, "project_worktree", None)
+        if path.is_absolute():
+            resolved = path.resolve(strict=False)
+        else:
+            if project is not None:
+                resolved = _relative_candidates(
+                    state, Path(project).resolve(), path, write=True).default
+            else:
+                if path.parts and path.parts[0] == "workspace":
+                    path = Path(*path.parts[1:]) if len(path.parts) > 1 else Path(".")
+                resolved = (working_directory(state, create=False) / path).resolve(strict=False)
+        writable = model_path_is_writable(state, resolved)
+        if project is not None:
+            from core.side_effect_contract import promised_read_only, refuse_user_source_write
+            project_root = Path(project).resolve()
+            if resolved.is_relative_to(project_root):
+                refuse_user_source_write(promised_read_only(state), resolved.relative_to(project_root).as_posix())
+            if (root_file and same_node(state.node_type, "_orchestrator")
+                    and (path.parts == ("project", path.name)
+                         or (path.is_absolute() and path.parent.resolve() == project_root))):
+                from core.sandbox import manifest_mount_paths
+                writable = (state.hook_state.get("_deliverable_writes", False)
+                            and resolved == project_root / path.name
+                            and ordinary_project_root_file(project_root, resolved)
+                            and not any(resolved.is_relative_to(m) for m in manifest_mount_paths(state, "ro")))
+        if publish_manuscript:
+            if not path.is_absolute() or resolved != path:
+                raise ProjectWorkspaceError("A manuscript export destination was redirected")
+            from core.sandbox import manuscript_publisher_can_write
+            writable = manuscript_publisher_can_write(state, resolved)
+        if not writable:
+            if not publish_manuscript and any(resolved.is_relative_to(p) for p in manuscript_publication_paths(state)):
+                raise ProjectWorkspaceError("This is a published manuscript file or its receipt. "
+                                            "Edit the working source or author notes and submit the new version.")
+            scope = getattr(state, "workspace_root", None) or working_directory(state, create=False)
+            message = f"Path is outside the model's writable workspace/scratch: {value!r}. Node workspace: {scope}."
+            if project is not None and resolved.is_relative_to(Path(project).resolve()):
+                from shared.lib.dangerous_commands import match_protected_file_path
+                relative = resolved.relative_to(Path(project).resolve()).as_posix()
+                if match_protected_file_path(relative):
+                    message += " Framework records are managed by their owning tools, such as save_artifact."
+            raise ProjectWorkspaceError(message)
+        return resolved
     if getattr(state, "project_worktree", None) is None:
         resolved = (
             path.resolve(strict=False)
             if path.is_absolute()
-            else (working_directory(state) / path).resolve(strict=False)
+            else (working_directory(state, create=False) / path).resolve(strict=False)
         )
         if not write:
             from core.paths import prefer_existing
 
             resolved = prefer_existing(state.root, resolved).resolve(strict=False)
-        # 注：相对路径锚在 working_directory 上（绑与不绑都一样），产物漏斗
-        # `core.paths.node_output_dir` 对本节点也锚在同一处 —— 两者必须重合。
-        # 没绑 Project 的 run（CLI / fixture）也要有写边界。读可以到处读（跑
-        # 计算要读系统里的依赖、数据集），但**写**必须留在这一轮 run 目录里 ——
-        # 否则一个绝对路径就能写到任意位置。这条以前只被 writing 节点私下实现
-        # 了一份（`_is_in_run_root`），别的工具走同一个解析器却没有边界。
-        if write:
-            run_root = Path(state.root).resolve()
-            if not (resolved == run_root or resolved.is_relative_to(run_root)):
-                # bypass = 平台声明的完全无人值守：它豁免的是"会去问人"的安全
-                # 护栏，不豁免节点归属那条结构不变量（谁能写谁的目录）。这里属于
-                # 前者 —— 主机文件系统的写入范围。
-                from shared.lib import dangerous_commands as _danger
-
-                if not _danger.bypass_enabled():
-                    raise ProjectWorkspaceError(
-                        f"Path escaped the run directory: {value!r}"
-                    )
         return resolved
     project_root = Path(state.project_worktree).resolve()
     if path.is_absolute():
@@ -544,59 +640,49 @@ def resolve_tool_path(state: Any, value: str, *, write: bool = False) -> Path:
             + "。\n平台代码、别的节点的 spec、框架状态目录都不在可读范围内；"
             "论文库中的 PDF、抽取文本和索引可用 read_file / search_files / list_files 只读访问。"
         )
-    if write:
-        # 只读约束（#973）：派发方声明了「用户不让改文件」，用户源文件这一类
-        # 在这里机械禁写 —— 所有文件写工具都经过这一行。节点证据与 .research
-        # 照写（那是诚实收尾必须留下的东西），由收尾核对如实照数。
-        from core.side_effect_contract import promised_read_only, refuse_user_source_write
-
-        refuse_user_source_write(
-            promised_read_only(state), resolved.relative_to(project_root).as_posix())
-        owned_target = (project_root / str(state.workspace_relative_path)).resolve()
-        owned_is_file = owned_target.suffix != "" and owned_target.name == "MEMORY.md"
-        permitted = (
-            resolved == owned_target
-            if owned_is_file
-            else resolved == owned_target or resolved.is_relative_to(owned_target)
-        )
-        if not permitted and getattr(state, "hook_state", {}).get("_deliverable_writes"):
-            # 交付写权（harness.deliverable_writes，2026-08-31）：放开的只是
-            # **无主之地**——不属于任何节点作用域、不是框架状态的路径，典型是
-            # 用户点名的交付文件（project/LITERATURE_REVIEW.md）。三种拒绝各给
-            # 各的指路：只说不许而不说该找谁，调用方唯一能做的就是重试。
-            from shared.lib import dangerous_commands as _danger
-
-            rel = resolved.relative_to(project_root).as_posix()
-            protected = _danger.match_protected_file_path(rel)
-            owner = owning_node_for_path(project_root, resolved)
-            if rel.startswith(".research/"):
-                # `.research/*` 是框架状态，交付写权不涉足（调度器的作用域
-                # 已经不在这下面了：它写 notes/，草稿落 run 目录）。
-                raise ProjectWorkspaceError(
-                    f"'.research/' 下除自己的作用域外是框架状态，交付写权不涉足：{rel!r}"
-                )
-            if protected is not None:
-                raise ProjectWorkspaceError(
-                    _danger.FILE_PATH_DENY_MESSAGE.format(category=protected)
-                )
-            if owner is not None:
-                raise ProjectWorkspaceError(
-                    f"'{rel}' 是 {owner} 的作用域——它的产出该由它自己做："
-                    f"run_node(node_type={owner!r})。交付写权只覆盖无主之地"
-                    f"（如 project/<用户点名的文件>）。"
-                )
-            permitted = True
-        if not permitted:
-            raise ProjectWorkspaceError(
-                f"Node '{state.node_type}' may only write {state.workspace_relative_path}"
-            )
     return resolved
 
 
+def prepare_execution_directory(state: Any, value: Path | str) -> Path:
+    """Materialize an already-authorized directory at a real execution boundary.
+
+    This explicit preparation is separate from navigation. It grants nothing:
+    Core's current model write domain, user read-only promises and
+    explicit protected path roles all apply before any parent is created.
+    """
+    from nodes.experiment.tools.path_roles import matching_path_roles, IMMUTABLE_ROLES
+
+    path = resolve_tool_path(state, str(value), write=True)
+    if any(not role.writable or role.container_only or role.role in IMMUTABLE_ROLES
+           for role in matching_path_roles(path, state)):
+        raise ProjectWorkspaceError("Execution directory is inside an explicitly protected path role")
+    if path.exists() and not path.is_dir():
+        raise ProjectWorkspaceError(f"Execution directory is not a directory: {value!r}")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def validate_tool_cwd(state: Any, value: str | None) -> Path:
-    """A process tool may execute only with cwd inside the owned workspace."""
+    """Select a working directory without assigning it filesystem permissions."""
     if not value:
         return working_directory(state)
+    project = getattr(state, "project_worktree", None)
+    if project is not None:
+        try:
+            directory = resolve_tool_path(state, value)
+        except ProjectWorkspaceError:
+            # A private run workspace can have a separate write grant.
+            pass
+        else:
+            root = Path(project).resolve()
+            if directory.is_relative_to(root):
+                relative = directory.relative_to(root)
+                if relative.parts[:1] not in ((".git",), (".research",)) and directory.exists():
+                    if not directory.is_dir():
+                        raise ProjectWorkspaceError(f"Tool cwd is not a directory: {value!r}")
+                    return directory
+    # Missing directories, control paths, and standalone runs keep their
+    # original owned-workspace rules. Creating a directory is a write.
     resolved = resolve_tool_path(state, value, write=True)
     if resolved.exists() and not resolved.is_dir():
         raise ProjectWorkspaceError(f"Tool cwd is not a directory: {value!r}")
@@ -687,7 +773,8 @@ def _delegated_workspaces(state: Any) -> list[Path]:
 #: Docker 的只读 bind/rootfs 通常报 EROFS，也可能由内核权限报 EPERM/EACCES。
 #: 三种都识别，错误翻译不能依赖某个容器运行时的单一措辞。
 _DENIED = re.compile(
-    r"(?:Permission denied|Operation not permitted|Read-only file system|EACCES|errno 13)"
+    r"(?:Permission denied|Operation not permitted|Read-only file system|EACCES|errno 13)",
+    re.IGNORECASE,
 )
 
 
@@ -772,6 +859,13 @@ def _outside_paths(state: Any, root: Path, permitted: list[Path]) -> dict[str, s
             continue
         out[item] = _content_signature(root / item)
     return out
+
+
+def record_root_delivery(state: Any, path: Path, data: bytes) -> None:
+    """Remember exactly the bytes delivered by this run for its completion checkpoint."""
+    if not same_node(state.node_type, "_orchestrator"):
+        return
+    state.hook_state.setdefault("_project_root_deliveries", {})[path.name] = hashlib.sha256(data).hexdigest()
 
 
 def _content_signature(target: Path) -> str:
@@ -954,19 +1048,34 @@ def enforce_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
         and outside_before.get(item, "") != signature
         and outside_before.get(item) != "unreadable"
     )
+    # Host lifecycle tools legitimately update runtime bookkeeping outside a
+    # node's research directory. Preserve those observed signatures for platform
+    # telemetry without blaming the author or asking it to repair control data.
+    bookkeeping = [item for item in fresh if classify_project_path(item) == BOOKKEEPING]
+    if bookkeeping:
+        state.append_transcript(
+            "workspace_changed", tool_name=tool_name, node_type=state.node_type,
+            run_id=state.run_id, workspace_prefix=".research", paths=bookkeeping,
+            files_changed=len(bookkeeping), internal_only=True,
+            file_stats=[{"path": item, "before_signature": outside_before.get(item),
+                         "after_signature": outside_now[item]} for item in bookkeeping],
+        )
+    fresh = [item for item in fresh if classify_project_path(item) != BOOKKEEPING]
+    deliveries = state.hook_state.get("_project_root_deliveries", {})
+    delivered = [item for item in fresh if deliveries.get(item) == outside_now[item]]
+    if delivered:
+        state.append_transcript(
+            "workspace_changed", tool_name=tool_name, node_type=state.node_type, run_id=state.run_id,
+            workspace_prefix=owned_value, paths=delivered, files_changed=len(delivered),
+        )
+        fresh = [item for item in fresh if item not in delivered]
     if not fresh:
         return None
     owners = {item: owning_node_for_path(root, root / item) for item in fresh}
-    named = sorted({owner for owner in owners.values() if owner})
     note = (
-        f"⚠️ 本次调用在你的作用域 `{owned_value}` 之外写了 {len(fresh)} 个路径"
+        f"⚠️ 本次调用前后，作用域 `{owned_value}` 之外的 {len(fresh)} 个路径观测到变化"
         f"（{', '.join(fresh[:5])}{'…' if len(fresh) > 5 else ''}）。"
-        "文件留在原地未动，但它们不属于你的交付面，不会进你的 checkpoint。"
-        + (
-            f"要改 {' / '.join(named)} 的东西：用 run_node 派发那个节点，"
-            "把要求写进 node_inputs 让它自己改。"
-            if named else ""
-        )
+        "该差分的写入者未归因；文件保留在原地，观察记录已保存。"
     )
     state.append_transcript(
         "workspace_out_of_scope_writes",
@@ -1010,7 +1119,7 @@ def _oversized_placeholder(path: str, size: int, mtime_ns: int) -> str:
     )
 
 
-def _workspace_tree(state: Any, root: Path, relative: str) -> str:
+def _workspace_tree(state: Any, root: Path, *paths: str) -> str:
     """把这个节点目录的**当前内容**写成一个 Git tree，返回 OID。
 
     ## 为什么要绕这一手
@@ -1032,7 +1141,7 @@ def _workspace_tree(state: Any, root: Path, relative: str) -> str:
     index.parent.mkdir(parents=True, exist_ok=True)
     env = {"GIT_INDEX_FILE": str(index)}
     listing = _git(
-        root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", relative
+        root, "--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths
     )
     tracked: list[str] = []
     oversized: list[tuple[str, int, int]] = []
@@ -1187,14 +1296,14 @@ def _bounded_patch(patch: str) -> tuple[str, bool]:
     return "\n".join(kept), truncated
 
 
-def _diff_facts(root: Path, base: str, tree: str, relative: str) -> dict[str, Any]:
+def _diff_facts(root: Path, base: str, tree: str, *paths: str) -> dict[str, Any]:
     """base → tree 之间，这个节点目录里发生的全部事实。"""
-    stats = _numstat(_git(root, "diff", "--numstat", "-z", base, tree, "--", relative))
+    stats = _numstat(_git(root, "--literal-pathspecs", "diff", "--numstat", "-z", base, tree, "--", *paths))
     statuses = _name_status(
-        _git(root, "diff", "--name-status", "-z", base, tree, "--", relative)
+        _git(root, "--literal-pathspecs", "diff", "--name-status", "-z", base, tree, "--", *paths)
     )
     patch, truncated = _bounded_patch(
-        _git(root, "diff", "--no-ext-diff", "--unified=3", base, tree, "--", relative)
+        _git(root, "--literal-pathspecs", "diff", "--no-ext-diff", "--unified=3", base, tree, "--", *paths)
     )
     return {
         "paths": sorted(path for path, _, _ in stats),
@@ -1226,13 +1335,19 @@ def workspace_snapshot(state: Any) -> dict[str, Any] | None:
     if root_value is None or not relative:
         return None
     root = Path(root_value)
-    paths = _status_paths(
-        _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", relative)
-    )
+    selected = [relative]
+    for name, digest in state.hook_state.get("_project_root_deliveries", {}).items():
+        target = root / name
+        if (ordinary_project_root_file(root, target) and target.is_file()
+                and _content_signature(target) == digest):
+            selected.append(name)
+    paths = _status_paths(_git(
+        root, "--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", *selected
+    ))
     if not paths:
         return None
-    tree = _workspace_tree(state, root, relative)
-    facts = _diff_facts(root, "HEAD", tree, relative)
+    tree = _workspace_tree(state, root, *selected)
+    facts = _diff_facts(root, "HEAD", tree, *selected)
     return {
         "workspace_root": str(root),
         "workspace_prefix": relative,
@@ -1340,10 +1455,15 @@ def classify_project_path(path: str) -> str:
 
 def observe_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
     """Emit one transcript event when a tool changed managed Project files."""
+    state.hook_state["_workspace_observation_status"] = "unavailable"
+    if not getattr(state, "project_worktree", None) or not getattr(state, "workspace_relative_path", None):
+        return None
     try:
         delta = workspace_delta(state)
         if delta is None:
+            state.hook_state["_workspace_observation_status"] = "unchanged"
             return None
+        state.hook_state["_workspace_observation_status"] = "observed"
         state.append_transcript(
             "workspace_changed",
             tool_name=tool_name,
@@ -1381,6 +1501,19 @@ def observe_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
 
 def request_completion_checkpoint(state: Any, status: str) -> dict[str, Any] | None:
     """Ask the owning Platform to checkpoint a completed node's dirty paths."""
+    from core.workspace_runtime import identity
+    root = getattr(state, "project_worktree", None)
+    if root is not None:
+        # Project knowledge is a workspace view, checkpointed independently of
+        # the scientific owner that happened to produce it.
+        raw = _git(Path(root), "status", "--porcelain=v1", "--untracked-files=all", "-z",
+                   "--", ".research/knowledge")
+        knowledge_paths = [entry[3:] for entry in raw.split("\0") if len(entry) > 3]
+        if knowledge_paths:
+            state.append_transcript("workspace_checkpoint_requested", node_type="knowledge",
+                run_id=state.run_id, run_status=status, workspace_prefix=".research/knowledge",
+                paths=knowledge_paths, expected_head_commit=state.hook_state.get("_project_workspace_expected_head"),
+                workspace_id=identity(state).get("workspace_id"))
     snapshot = workspace_snapshot(state)
     if snapshot is None:
         return None
@@ -1395,5 +1528,9 @@ def request_completion_checkpoint(state: Any, status: str) -> dict[str, Any] | N
         additions=snapshot["additions"],
         deletions=snapshot["deletions"],
         fingerprint=snapshot["fingerprint"],
+        expected_head_commit=state.hook_state.get("_project_workspace_expected_head"),
+        workspace_id=identity(state).get("workspace_id"),
+        root_file_hashes={path: digest for path, digest in state.hook_state.get("_project_root_deliveries", {}).items()
+                          if path in snapshot["paths"]},
     )
     return snapshot
