@@ -182,6 +182,8 @@ Both platforms need a working model API key.
 
 ## Security & signatures
 
+The Windows Personal installer has no Authenticode publisher signature. The update manifest is signed with Ed25519, and each release includes SHA-256 checksums.
+
 - The install scripts verify every download against the release's `SHA256SUMS`; a mismatch aborts the install.
 - Update payloads carry an ed25519 signature (`manifest.json.sig`); anything that doesn't verify is rejected.
 - Installers are **not code-signed**: installers downloaded through a browser get stopped once by SmartScreen / Gatekeeper (see the install section above for the one-time unblock); installs via the scripts raise no prompt.

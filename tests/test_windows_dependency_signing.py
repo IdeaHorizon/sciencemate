@@ -185,6 +185,33 @@ def test_release_refuses_missing_certificate_before_building(monkeypatch):
         builder.main(["--installer", "--skip-check"])
 
 
+@pytest.mark.parametrize(("flags", "certificate_present", "accepted"), [
+    (["--edition", "personal", "--unsigned-personal-release"], False, True),
+    (["--edition", "pro", "--unsigned-personal-release"], False, False),
+    (["--unsigned-personal-release", "--skip-check"], False, False),
+    (["--unsigned-personal-release", "--allow-unsigned"], False, False),
+    (["--unsigned-personal-release"], True, False),
+])
+def test_personal_unsigned_release_is_explicit_and_scoped(monkeypatch, flags, certificate_present, accepted):
+    builder = load("build_windows_app")
+    monkeypatch.setattr(builder.sys, "platform", "win32")
+    monkeypatch.setattr(builder.payload_release, "the_personal_edition_is_built_from_the_public_tree",
+                        lambda *args: None)
+    monkeypatch.setattr(builder, "the_signing_certificate",
+                        lambda *args: builder.SigningCertificate(thumbprint="test") if certificate_present else None)
+
+    def begin_build():
+        raise RuntimeError("toolchain started")
+
+    monkeypatch.setattr(builder, "find_uv", begin_build)
+    if accepted:
+        with pytest.raises(RuntimeError, match="toolchain started"):
+            builder.main(flags)
+    else:
+        with pytest.raises(SystemExit):
+            builder.main(flags)
+
+
 def test_skip_check_does_not_skip_signed_installer_verification(tmp_path, monkeypatch):
     builder = load("build_windows_app")
     monkeypatch.setattr(builder.sys, "platform", "win32")

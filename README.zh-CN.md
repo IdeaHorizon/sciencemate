@@ -181,6 +181,8 @@ $env:AFS_INSTALL_DIR="D:\Tools\ScienceMate"   # 装到哪
 
 ## 安全与签名
 
+Windows 个人版安装器未附 Authenticode 发布者签名。更新清单使用 Ed25519 签名，下载文件的 SHA-256 随版本发布。
+
 - 安装脚本下载后会用发布目录里的 `SHA256SUMS` 核对，对不上就不装。
 - 更新载荷带 ed25519 签名（`manifest.json.sig`），签名对不上一律拒收。
 - 安装包**未做代码签名**：从浏览器直接下载的安装包，第一次运行会被 SmartScreen / Gatekeeper 拦一道（放行步骤见上面安装一节）；走脚本安装不会弹。
