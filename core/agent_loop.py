@@ -956,7 +956,7 @@ async def _run_loop_body(
             if unresolved:
                 state.append_transcript("tool_outcome_unconfirmed", calls=unresolved,
                                         do_not_resubmit=True)
-                if harness.node_type != "_orchestrator" and not state.is_conversational_owner:
+                if harness.node_type != "_orchestrator":
                     raise UnconfirmedToolOutcome("Original child action still needs reconciliation")
                 _inject_notice(state, messages, turn=turn, source="tool_outcome_unconfirmed",
                     text="以下原动作的结果尚未确认：" + json.dumps(unresolved, ensure_ascii=False)
@@ -1008,7 +1008,7 @@ async def _run_loop_body(
         #   该**软提醒**"花得多了、若接近完成请收尾"，不该杀合法重活。
         # 所以：token 预算改为 warn-only（一次），移除累计硬停；硬边界交给 max_turns。
         _tl = int(getattr(state, "tokens_limit", 0) or 0)
-        if state.node_type == "_orchestrator" or state.is_conversational_owner:
+        if state.node_type == "_orchestrator":
             _tl = 0    # 协调者计数是全项目 rollup，不适用 per-node 预算
         if _tl > 0 and state.tokens_used >= _tl and not state.hook_state.get("_budget_warned"):
             state.hook_state["_budget_warned"] = True
@@ -1863,15 +1863,6 @@ async def _run_loop_body(
                            text=_decision.diagnosis)
 
         # ── (5) on_turn_end hooks 注入 ────────────────────────────────
-        from core.tool_consequences import take_workspace_consequences
-        consequences = take_workspace_consequences(state)
-        if consequences:
-            from shared.lib.external_content import frame_payload
-            _inject_notice(state, messages, turn=turn, source="workspace_consequences",
-                text=json.dumps(frame_payload({"observations": consequences}, via="resources",
-                    source="Actual workspace consequences; execution and scientific success are separate"),
-                    ensure_ascii=False))
-
         post_msgs = await loop_hooks.run_on_turn_end(hooks, ctx)
         if post_msgs:
             for m in post_msgs:

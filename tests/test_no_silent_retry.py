@@ -301,31 +301,6 @@ async def test_a_persistent_outage_still_surfaces_the_original_exception(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_interrupted_busy_child_continues_its_bound_checkpoint(tmp_path):
-    import json
-    import shared.tools.run_node as rn
-    parent = _state(tmp_path)
-    run_id = "original-reviewer"
-    child = parent.root.parent / run_id
-    child.mkdir()
-    (child / "messages_checkpoint.json").write_text(json.dumps({"turn": 24, "messages": []}))
-    (child / "summary.json").write_text(json.dumps({
-        "run_id": run_id, "status": "error", "failure_category": "provider_unavailable",
-        "failure_subcategory": "ReadTimeout", "has_checkpoint": True,
-        "tool_call_count": 23, "produced_artifact_types": ["review_notes"],
-    }))
-    calls = []
-    async def resumed(**args):
-        calls.append(args["resume_run_id"])
-        if len(calls) == 1:
-            raise httpx.ReadTimeout("provider disconnected during the review")
-        return {"run_id": run_id, "status": "completed"}
-    result = await rn._execute_with_infra_retry_inner(parent, "_reviewer", {"resume_run_id": run_id}, resumed)
-    assert calls == [run_id, run_id]
-    assert result["status"] == "completed"
-
-
-@pytest.mark.asyncio
 async def test_a_child_that_already_produced_something_is_not_rerun(tmp_path, monkeypatch):
     """已经产出了东西的 run 不重跑：重跑既浪费又可能覆盖成果。
 

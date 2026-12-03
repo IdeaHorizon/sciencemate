@@ -6,9 +6,6 @@ import errno
 import shlex
 import shutil
 import sys
-import json
-import hashlib
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -44,30 +41,6 @@ def test_exported_pair_survives_later_working_source_pdf_zip_and_note_edits(tmp_
     assert submission_status(record, state.project_worktree)["registered"]
     assert all(_saved(state, meta, key).read_bytes() == raw for key, raw in preserved.items())
     assert submission_status(record, state.project_worktree)["working_copy_matches"] is False
-
-
-def test_analysis_bytes_accompany_export_without_becoming_compilation_inputs(tmp_path):
-    state = _state(tmp_path)
-    _rendered(state)
-    analysis = paper_dir(state)/"analysis"
-    analysis.mkdir()
-    raw = b"print('actual retained computation')\n"
-    (analysis/"reproduce.py").write_bytes(raw)
-    record = _export(state)
-    metadata = record["metadata"]
-    source_revision = metadata["source_revision"]
-    archive_path = _saved(state, metadata, "source_bundle_path")
-    with zipfile.ZipFile(archive_path) as archive:
-        assert archive.read("research/paper/analysis/reproduce.py") == raw
-        supplement = json.loads(archive.read("research/manifest.json"))
-    assert supplement["compilation_revision"] == source_revision
-    assert supplement["files"][0]["sha256"] == "sha256:"+hashlib.sha256(raw).hexdigest()
-    assert supplement["complete_original_materials_package"] is False
-    assert supplement["scientific_validation_implied"] is False
-    (analysis/"reproduce.py").write_text("A later working analysis")
-    with zipfile.ZipFile(archive_path) as archive:
-        assert archive.read("research/paper/analysis/reproduce.py") == raw
-    assert submission_status(record, state.project_worktree)["registered"]
 
 
 def test_new_same_title_export_preserves_both_versioned_pairs(tmp_path):

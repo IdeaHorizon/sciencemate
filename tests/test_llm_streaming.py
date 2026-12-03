@@ -263,38 +263,6 @@ async def test_one_token_eos_stream_falls_back_to_non_stream(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_tool_turn_with_only_private_reasoning_retries_transport_without_executing_it(monkeypatch):
-    _FakeClient.lines = [
-        _delta_chunk({"role": "assistant", "reasoning_content": "A private plan to inspect the material."}),
-        _delta_chunk({}, finish="stop", usage={"completion_tokens": 37}),
-        "data: [DONE]",
-    ]
-    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _FakeClient)
-    requests = []
-    async def recover(self, payload, *, timeout, max_retries, deadline=None):
-        requests.append(payload)
-        return {"choices": [{"message": {"content": None, "tool_calls": [{
-            "id":"actual","type":"function","function":{"name":"read_file","arguments":'{"path":"sources/raw.csv"}'}
-        }]}, "finish_reason": "tool_calls"}]}
-    monkeypatch.setattr(LLMClient, "_post_with_retry", recover)
-    response = await _client().chat([LLMMessage(role="user", content="Use the original data.")], max_retries=1,
-        tools=[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}])
-    assert len(requests) == 1 and "A private plan" not in str(requests[0]["messages"])
-    assert response.tool_calls[0]["id"] == "actual" and response.provider_recovery["reason"] == "reasoning_only_sse"
-    assert not response.provider_recovery["still_empty"]
-
-
-@pytest.mark.parametrize("finish,extra,aborted", [
-    ("stop", {"content": "An answer"}, False), ("stop", {"refusal": "declined"}, False),
-    ("length", {}, False), ("content_filter", {}, False), ("stop", {}, True),
-    ("stop", {"tool_calls": [{"id": "actual"}]}, False)])
-def test_reasoning_only_fallback_preserves_answer_refusal_length_and_user_stop(finish,extra,aborted):
-    data={"choices":[{"finish_reason":finish,"message":{"reasoning_content":"private",**extra}}],
-          "_stream_aborted":aborted}
-    assert llm_mod._empty_stream_reason(data,require_public_action=True) is None
-
-
-@pytest.mark.asyncio
 async def test_non_stream_fallback_can_remain_void_for_agent_loop(monkeypatch):
     """Two empty transports stay empty so agent_loop can record provider failure."""
     _FakeClient.lines = ["data: [DONE]"]

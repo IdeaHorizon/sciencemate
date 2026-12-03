@@ -72,7 +72,6 @@ _NODE_WORKSPACES = {
     "derivation": "derivation",
     "postprocess": "figures",
     "writing": "paper",
-    "research": "paper",
     "_reviewer": "reviews",
     "reviewer": "reviews",
     "_orchestrator": "notes",
@@ -271,7 +270,7 @@ def bind_project_workspace(state: Any, project_worktree: Path | str | None) -> N
         working.mkdir(parents=True, exist_ok=True)
     state.project_worktree = root
     state.workspace_root = working
-    if canonical_node_type(str(state.node_type)) in {"writing", "research"} and not file_scoped:
+    if canonical_node_type(str(state.node_type)) == "writing" and not file_scoped:
         # Mount the publisher's directory read-only even for a process launched
         # before the first export. No empty delivery receipt is fabricated.
         archive, _ = manuscript_publication_paths(state)
@@ -521,7 +520,7 @@ def ordinary_project_root_file(root: Path, target: Path) -> bool:
 
 def manuscript_publication_paths(state: Any) -> tuple[Path, ...]:
     """Reader-facing exports and the framework receipt, separate from authoring files."""
-    if getattr(state, "node_type", None) in {"writing", "research"}:
+    if getattr(state, "node_type", None) == "writing":
         paper = working_directory(state, create=False).resolve()
     elif getattr(state, "project_worktree", None) is not None:
         paper = Path(state.project_worktree).resolve() / _NODE_WORKSPACES["writing"]
@@ -1455,15 +1454,10 @@ def classify_project_path(path: str) -> str:
 
 def observe_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
     """Emit one transcript event when a tool changed managed Project files."""
-    state.hook_state["_workspace_observation_status"] = "unavailable"
-    if not getattr(state, "project_worktree", None) or not getattr(state, "workspace_relative_path", None):
-        return None
     try:
         delta = workspace_delta(state)
         if delta is None:
-            state.hook_state["_workspace_observation_status"] = "unchanged"
             return None
-        state.hook_state["_workspace_observation_status"] = "observed"
         state.append_transcript(
             "workspace_changed",
             tool_name=tool_name,

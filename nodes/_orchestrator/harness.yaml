@@ -524,8 +524,6 @@ skills:
   - persistent_directive_promotion       # user 说"以后/始终/每次"时的完整识别+提议流程
 
 tools:
-  - run_research
-  - research_workspace
   - resource
   - remote_exec
   - remote_file

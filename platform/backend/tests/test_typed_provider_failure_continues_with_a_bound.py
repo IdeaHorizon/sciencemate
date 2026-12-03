@@ -143,7 +143,6 @@ async def test_retry_budget_is_finite_for_the_original_command_lineage(
         async_sessionmaker(db_engine, expire_on_commit=False)
     )
     await drain()
-    assert await restart_resume.find_resumable_continuous_runs(db_session) == []
     assert (
         len((await db_session.scalars(select(Command).where(Command.kind == "run.continue"))).all())
         == restart_resume.MAX_RECOVERY_ATTEMPTS
@@ -172,62 +171,3 @@ async def test_retryable_provider_does_not_take_busy_or_human_paused_worker(
     monkeypatch.setattr(harness_session_manager, "is_occupied", lambda *_: False)
     monkeypatch.setattr(harness_session_manager, "paused_binding", lambda *_: object())
     assert await restart_resume.find_resumable_continuous_runs(db_session) == []
-
-
-@pytest.mark.parametrize("mode,eligible", [("autonomous", True), ("assisted", False)])
-async def test_transport_recovery_preserves_the_projects_actual_permissions(db_session, mode, eligible):
-    from app.models.project import ProjectConfig, OperationMode
-
-    rid = await _seed(db_session, status="failed")
-    run = await db_session.get(Run, rid)
-    config = await db_session.scalar(select(ProjectConfig).where(ProjectConfig.project_id == run.project_id))
-    config.operation_mode = OperationMode(mode)
-    config.autonomous_authorized_risk_classes = []
-    run.summary = {"failure": classified(503)}
-    await db_session.commit()
-    targets = await restart_resume.find_resumable_continuous_runs(db_session)
-    assert [t.run_id for t in targets] == ([rid] if eligible else [])
-    assert config.autonomous_authorized_risk_classes == []
-
-
-async def test_new_native_results_reset_consecutive_failures_only_once(db_session):
-    from app.services.app_events import record_app_event
-    from app.services.execution_ingest import IngestContext, TranscriptAdapter
-
-    first_id = await _seed(db_session, status="failed")
-    first = await db_session.get(Run, first_id)
-    session = await db_session.get(SessionProjection, first.session_id)
-    scope = dict(tenant_id=first.tenant_id, workspace_id=first.workspace_id,
-                 project_id=first.project_id, session_id=first.session_id)
-    ids = [first_id]
-    for n in range(4):
-        run = Run(id=f"recovery-progress-{n}", status="failed", **scope)
-        db_session.add(run)
-        db_session.add(Command(actor_user_id=session.created_by_user_id, kind="run.continue",
-                               idempotency_key=f"continuation:{ids[-1]}", run_id=run.id,
-                               payload={"predecessorRunId": ids[-1]}, **scope))
-        ids.append(run.id)
-    child = Run(id="analysis-computation", parent_run_id=ids[2], status="completed", **scope)
-    db_session.add(child)
-    await db_session.commit()
-    adapter = TranscriptAdapter()
-    def project(run_id, row):
-        return adapter.adapt({"at": datetime.now(UTC).isoformat(), **row}, context=IngestContext(run_id=run_id, **scope),
-                             adapter_state={}, event_id="event")
-    digest = "3" * 64
-    native = {"event": "research_measurements_built", "group": "g",
-              "files": {"paper/analysis/measurements/g/results.json": digest}}
-    assert project(child.id, {**native, "files": {}}) is None
-    for run_id in [child.id, ids[3]]:
-        checkpoint = project(run_id, native)
-        assert checkpoint.payload == {"product": "measurements", "sha256": digest}
-        await record_app_event(db_session, session_id=first.session_id, run_id=run_id,
-                               kind=checkpoint.kind, payload=checkpoint.payload)
-    await db_session.commit()
-    assert await restart_resume._recovery_depth(db_session, ids[4]) == 2
-    submission = project(ids[4], {"event": "writing_submitted", "source_revision": "sha256:" + digest})
-    assert submission.payload == {"product": "manuscript", "sha256": digest}
-    await record_app_event(db_session, session_id=first.session_id, run_id=ids[4],
-                           kind=submission.kind, payload=submission.payload)
-    await db_session.commit()
-    assert await restart_resume._recovery_depth(db_session, ids[4]) == 0

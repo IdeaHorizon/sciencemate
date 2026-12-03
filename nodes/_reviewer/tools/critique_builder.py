@@ -202,7 +202,6 @@ def _apply_bound_findings(d: dict, checked: list[dict], context: dict, *, is_rev
                 concern = {key: value for key, value in old.items()
                            if key not in {"concern_id", "concern_hash", "prior_index"}}
                 concern.update(concern_id=_concern_id(d), description=finding["rationale"],
-                               references=finding["references"],
                                revision_disposition=finding["disposition"],
                                revision_origin={"prior_critique": context["prior_critique"],
                                                 "prior_concern_id": identifier,
@@ -405,20 +404,7 @@ async def _compose_review_critique(
         if references is not None:
             from core.review_revision import capture_references
             try:
-                if d.get("_composition_mode") == "single_submission" and isinstance(references, list):
-                    concern["references"] = []
-                    for index, reference in enumerate(references):
-                        try:
-                            concern["references"].extend(capture_references(state, [reference]))
-                        except ValueError as exc:
-                            # Retain the objection and its other sources. Only a
-                            # successfully captured reference may enter its evidence.
-                            d["_unbound_observations"].append({
-                                "field": "concern_references", "concern_id": concern["concern_id"],
-                                "path": f"concerns.{concern['concern_id']}.references[{index}]",
-                                "status": "unverified", "reason": str(exc), "requested_observation": reference})
-                else:
-                    concern["references"] = capture_references(state, references)
+                concern["references"] = capture_references(state, references)
             except (OSError, ValueError, TypeError) as exc:
                 return {"status": "error", "error": str(exc)}
         d["concerns"].append(concern)

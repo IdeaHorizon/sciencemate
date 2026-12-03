@@ -338,23 +338,6 @@ def project_tex_sources(state: Any, render: dict | None = None) -> list[Path]:
     return project_source_paths(state, render, {".tex"})
 
 
-def project_argument_sources(state: Any, render: dict | None = None) -> list[Path]:
-    """Read authored TeX, retaining the compiler's complete manifest for reproduction."""
-    root = _boundary(state)
-    spec = project_spec(state)
-    source = Path(spec["root"]).resolve()
-    entry = source / spec["main_tex"]
-    generated = {}
-    from core.measurement_records import observed_builds
-    for group, build in observed_builds(state).items():
-        path = source / "measured" / group / "values.tex"
-        if path.is_relative_to(root):
-            generated[path] = build["files"].get(path.relative_to(root).as_posix())
-    paths = [path for path in project_tex_sources(state, render)
-             if not generated.get(path) or _sha(path) != "sha256:" + generated[path]]
-    return sorted(paths, key=lambda path: (path != entry, str(path)))
-
-
 def project_bibliography_sources(state: Any, render: dict | None = None) -> list[Path]:
     return project_source_paths(state, render, {".bib"})
 
@@ -549,4 +532,4 @@ register_tool(ToolDefinition(
         "source_dir": {"type": "string", "description": "Alias of source_path; valid without source_path, including for a source ZIP."},
         "main_tex": {"type": "string"}, "engine": {"type": "string", "enum": sorted(_ENGINES)},
         "destination": {"type": "string", "description": "Import subdirectory relative to paper, or its absolute path strictly inside paper. Existing edits are never overwritten."}, "project_cwd": {"type": "string", "enum": ["root", "main"]}}},
-    allowed_node_types=["writing", "research"], risk_level="low"), _configure_manuscript_project)
+    allowed_node_types=["writing"], risk_level="low"), _configure_manuscript_project)

@@ -34,17 +34,6 @@ def file_sha(path: str | Path | None) -> str | None:
     return "sha256:" + digest.hexdigest()
 
 
-def physical_page_count(path):
-    if path:
-        try:
-            import pypdfium2 as pdfium
-            with pdfium.PdfDocument(str(path)) as document:
-                return len(document)
-        except (ImportError, OSError, ValueError, RuntimeError):
-            pass
-    return None
-
-
 def read_report_observation(path: Path) -> dict:
     """An unavailable quality report is an observation, not an export licence."""
     try:
@@ -216,17 +205,17 @@ def manuscript_content(state: Any, binding: dict | None = None) -> str:
     Byte-verified official style implementations stay in the native source
     snapshot/bundle and metadata. Custom/modified macro sources remain inline.
     """
-    from .w_project import project_argument_sources
+    from .w_project import project_tex_sources
 
     mdir = manuscript_dir(state)
-    paths = project_argument_sources(state, render=binding)
+    paths = set(project_tex_sources(state, render=binding))
     manifest = binding.get("source_manifest") if binding else manuscript_revision(state)
     for entry in manifest.get("files", []):
         path = Path(entry["path"])
         root = worktree_root(state) or paper_dir(state).parent
         path = (root / path).resolve() if not path.is_absolute() else path.resolve()
-        if path.is_file() and path.is_relative_to(mdir.resolve()) and path.suffix.lower() in _TEX_SOURCE - {".tex"}:
-            paths.append(path)
+        if path.is_file() and path.is_relative_to(mdir.resolve()) and path.suffix.lower() in _TEX_SOURCE:
+            paths.add(path)
     from .w_format import is_verified_format_asset
     paths = sorted(path for path in paths if not is_verified_format_asset(state, path))
     return "\n\n".join(f"% === source: {p.relative_to(mdir)} ===\n" + p.read_text(encoding="utf-8") for p in paths)
@@ -240,7 +229,7 @@ def review_consistency(report: dict) -> list[str]:
         problems.append(f"独立审读结论是 {verdict or '缺失'}")
     concerns = report.get("concerns") or report.get("comments") or []
     if any(c.get("severity") in {"critical", "major"} for c in concerns if isinstance(c, dict)):
-        problems.append("审稿人在受审版本提出过 critical/major 科学意见")
+        problems.append("审读仍有未解决的 critical/major 科学意见")
     scores = report.get("scores") or {}
     if not isinstance(scores, dict):
         scores = {}
@@ -259,16 +248,15 @@ def review_consistency(report: dict) -> list[str]:
         problems.append("本轮范围外段落保留未核查；无需为结束补齐全篇记录" if focused else
                         "自动定位段落尚有未记录核查；具体科学影响须依据证据判断")
     if any(row.get("status") == "contradicted" for row in report.get("final_claim_checks") or [] if isinstance(row, dict)):
-        problems.append("审稿人在受审版本记录了与证据矛盾的论断")
+        problems.append("最终论断核查仍明确记录了未解决的矛盾")
     # Missing visual access and optional unperformed checks remain disclosed.
     # Unverified load-bearing science must be explained as a major/critical
     # concern by the native reviewer, not inferred from keywords or a low score.
     action = report.get("recommended_action") or {}
     if not isinstance(action, dict):
         action = {}
-    if action.get("action") and action["action"] not in {"proceed", "revise"}:
-        problems.append("审读明确建议进一步介入：" + str(action["action"])
-                        + "；研究负责人仍需依据原始证据判断下一步")
+    if action.get("action") in {"redirect_upstream", "abort", "escalate_to_human"}:
+        problems.append("审读明确建议进一步介入：" + str(action["action"]))
     return problems
 
 
@@ -379,7 +367,7 @@ async def read_native_critique(state: Any, run_id: str, artifact_id: str, subjec
     metadata = record.get("metadata") or {}
     if (not subject_id or subject.get("artifact_id") != subject_id
             or metadata.get("artifact_under_review") != subject_id
-            or metadata.get("source_node_type") not in {"writing", "research"}
+            or metadata.get("source_node_type") != "writing"
             or metadata.get("review_subject") != subject):
         return {"status": "error", "error": "审读凭证没有绑定实际 Writing 审读对象"}
     return {"status": "success", "artifact": record, "native": native}
@@ -389,15 +377,10 @@ async def review_binding_errors(state: Any, report: dict, render: dict) -> list[
     """Read the native credential again; editable report JSON is never approval."""
     errors = []
     source_only = report.get("review_subject_mode") == "source_only"
-    if not source_only and report:
-        if not report.get("source_revision"):
-            errors.append("审读未记录可核对的源码或证据版本")
-        elif report["source_revision"] != render.get("source_revision"):
-            errors.append("审读针对另一版源码或证据")
-        if not report.get("pdf_sha256"):
-            errors.append("审读未记录可核对的 PDF 版本")
-        elif report["pdf_sha256"] != render.get("pdf_sha256"):
-            errors.append("审读结论针对另一版 PDF；旧结论只覆盖旧稿。可聚焦核查本次改动，或保留未复审状态导出。")
+    if not source_only and report.get("source_revision") != render.get("source_revision"):
+        errors.append("审读针对另一版源码或证据")
+    if not source_only and report.get("pdf_sha256") != render.get("pdf_sha256"):
+        errors.append("审读结论针对另一版 PDF；旧结论只覆盖旧稿。可聚焦核查本次改动，或保留未复审状态导出。")
     run_id, critique_id = report.get("reviewer_run_id"), report.get("critique_artifact_id")
     if not run_id or not critique_id:
         return errors + ["未记录可核对的原生审读凭据；当前审读状态未核验，已有稿件仍可导出。"]
@@ -434,11 +417,8 @@ async def review_binding_errors(state: Any, report: dict, render: dict) -> list[
                 or subject.get("evidence_revision") != evidence.get("revision")
                 or report.get("evidence_manifest") != evidence):
             errors.append("审读的科学来源版本与原生快照不一致")
-        current = review_evidence_manifest(state, baseline=evidence)
-        if current["revision"] != evidence.get("revision"):
-            previous = {entry["path"]: entry.get("sha256") for entry in evidence.get("files", [])}
-            changed = [entry["path"] for entry in current["files"] if entry["sha256"] != previous.get(entry["path"])]
-            errors.append("审读所依据的文件已改变或缺失，需复核受影响的论断：" + "、".join(changed))
+        if review_evidence_manifest(state, baseline=evidence).get("revision") != evidence.get("revision"):
+            errors.append("审读所依据的原件或计算结果已改变；重新核查受影响论断，不必为未改的编译输入重编 PDF")
     if bool(report.get("review_incomplete")) != bool((record.get("metadata") or {}).get("review_incomplete")):
         errors.append("审读完整性与原生凭证不一致")
     # These are the native facts used below. Prevent an edited local report from
@@ -455,15 +435,9 @@ async def review_binding_errors(state: Any, report: dict, render: dict) -> list[
     from core.review_revision import validate_review_references
     errors += validate_review_references(state, native)
     if "visual_inspections" in native:
-        # Authenticate the reviewer's page report against the document assigned
-        # to them. Final author coverage is collected separately at export.
-        reviewed_pdf = (subject.get("pdf_variant_sha256") or {}).get("primary")
-        reviewed_render = {"pdf_sha256": reviewed_pdf, "pages": snapshot_metadata.get("pages")}
-        if reviewed_pdf and not reviewed_render["pages"] and reviewed_pdf == str(render.get("pdf_sha256") or "").removeprefix("sha256:"):
-            reviewed_render["pages"] = render.get("pages")
-        status, pages = visual_coverage(native, {} if source_only else reviewed_render)
+        status, pages = visual_coverage(native, {} if source_only else render)
         if report.get("visual_review") != status or report.get("visual_pages_seen") != pages:
-            errors.append("审稿人报告的页码或覆盖范围与受审 PDF 的实际页图记录不一致")
+            errors.append("视觉状态与实际看过的当前 PDF 页图不一致")
     return errors
 
 
@@ -503,7 +477,6 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
         return {"status": "error", "error": "PDF/source identity mismatch: " + "; ".join(structural),
                 "source_path": str(manuscript_dir(state)),
                 "hint": "Existing source remains readable/exportable with source_only=true; rerender only to claim a current PDF."}
-    render = {**render, "pages": physical_page_count(render["pdf_path"]) or render.get("pages")}
     hl = render.get("hard_lines") or {}
     structural_checks = render.get("structural_checks")
     try:
@@ -634,14 +607,6 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
     }
     if native_proof is not None:
         metadata["native_review"] = native_proof
-    if worktree_root(state) is not None:
-        from .w_measurements import manuscript_measurement_trace
-        metadata["measurement_trace"] = manuscript_measurement_trace(state, render)
-        if metadata["measurement_trace"].get("observation_error"):
-            gaps.append("The final manuscript evidence trace could not be read.")
-        for group, build in metadata["measurement_trace"]["groups"].items():
-            if build["changed_or_missing"]:
-                gaps.append(f"Measured build {group} has changed dependencies: {build['changed_or_missing']}")
     return _register_delivery(state, metadata, reason=reason)
 
 
@@ -713,9 +678,8 @@ async def _submit_source_only(state: Any, brief: dict, render: dict, notes: Path
     return _register_delivery(state, metadata, reason=reason)
 
 
-def _source_bundle(state: Any, manifest: dict, measurement_trace=None) -> Path:
+def _source_bundle(state: Any, manifest: dict) -> Path:
     """Preserve the editable project; compilation inputs are checked separately."""
-    from .w_claims import _resolve_source
     from .w_project import project_source_paths
 
     root = (worktree_root(state) or paper_dir(state).parent).resolve()
@@ -740,96 +704,6 @@ def _source_bundle(state: Any, manifest: dict, measurement_trace=None) -> Path:
         path = Path(path).resolve()
         if path.is_file() and path.is_relative_to(source):
             entries.setdefault(path.relative_to(source).as_posix(), path.read_bytes())
-    # Research computations normally live beside the editable TeX project.
-    # Preserve them with their own byte identity, without pretending they
-    # were compiler inputs or that supplying a script validates its science.
-    analysis = paper_dir(state) / "analysis"
-    supplement = {}
-    if analysis.is_dir() and analysis.resolve().is_relative_to(root):
-        for path in sorted(analysis.rglob("*")):
-            if (not path.is_file() or not path.resolve().is_relative_to(analysis.resolve())
-                    or {"__pycache__", ".venv", ".git"}.intersection(path.relative_to(analysis).parts)):
-                continue
-            raw = path.read_bytes()
-            relative = path.relative_to(root).as_posix()
-            name = "research/" + relative
-            entries[name] = raw
-            supplement[relative] = {"project_path": relative, "archive_path": name,
-                                    "sha256": "sha256:" + hashlib.sha256(raw).hexdigest()}
-    # Keep the exact producer chosen for each current result, even when its owner
-    # saved it in another research workspace. Only declared Python helpers travel
-    # with it. Original data remain separate inputs to the documented replay.
-    for group in (measurement_trace or {}).get("groups", {}).values():
-        if group.get("changed_or_missing") or not group.get("receipt") or not group.get("build_sha256"):
-            continue
-        recipe = entries.get("research/" + group["receipt"])
-        if recipe is None or hashlib.sha256(recipe).hexdigest() != group.get("build_sha256"):
-            raise ValueError("The measurement recipe changed before source export")
-        build = json.loads(recipe)
-        programs = [build["program"], *(p for p in build.get("dependencies", []) if Path(p).suffix == ".py")]
-        for relative in programs:
-            name = "research/" + relative
-            raw = entries.get(name)
-            if raw is None:
-                program = _resolve_source(state, str(root / relative))
-                if program != root / relative or not program.is_relative_to(root):
-                    raise ValueError("Measured program is outside the project")
-                raw = program.read_bytes()
-            if hashlib.sha256(raw).hexdigest() != build["files"][relative]:
-                raise ValueError(f"Measured program changed before source export: {relative}")
-            entries[name] = raw
-            supplement[relative] = {"project_path": relative, "archive_path": name,
-                                    "sha256": "sha256:" + build["files"][relative]}
-    # An independent Analysis child owns its own workspace. Only include the
-    # content-addressed crosscheck program/report formally cited by the trace.
-    unavailable = set()
-    for record in (measurement_trace or {}).get("recalculations", {}).values():
-        for evidence in record["evidence"]:
-            relative = Path(evidence["path"])
-            if (relative.parts[-4:-2] != ("analysis", "crosschecks")
-                    or relative.suffix not in {".py", ".json"} or relative.stem != evidence["sha256"]):
-                continue
-            path = (root / relative).resolve()
-            if relative.is_absolute() or not path.is_relative_to(root) or path != root / relative:
-                continue
-            key = relative.as_posix()
-            name = "research/" + key
-            raw = entries.get(name)
-            if key not in supplement:
-                raw = path.read_bytes() if path.is_file() else None
-            if raw is None or hashlib.sha256(raw).hexdigest() != evidence["sha256"]:
-                unavailable.add(key)
-                continue
-            entries[name] = raw
-            supplement[key] = {"project_path": key, "archive_path": name, "sha256": "sha256:" + evidence["sha256"]}
-    if supplement or unavailable:
-        builds = {group: row["receipt"] for group, row in (measurement_trace or {}).get("groups", {}).items()
-                  if row.get("receipt") and not row.get("changed_or_missing")}
-        replay = {}
-        if builds:
-            name = "research/replay_measurement.py"
-            while name in entries:
-                name = name.removesuffix(".py") + "_export.py"
-            entries[name] = Path(__file__).resolve().parents[1].joinpath("replay_measurement.py").read_bytes()
-            replay = {"replay_groups": builds, "replay_program": name,
-                      "usage": f"python {name} GROUP [MISSING_ORIGINAL_INPUT ...] --output NEW_DIRECTORY"}
-        entries["research/manifest.json"] = (json.dumps({
-            "purpose": "Actual local analysis files accompanying the editable manuscript",
-            "compilation_revision": manifest.get("revision"), "files": list(supplement.values()), **replay,
-            "unavailable_crosscheck_files": sorted(unavailable),
-            "complete_original_materials_package": False, "scientific_validation_implied": False,
-            "note": "The replay uses matching bundled inputs and requests remaining external inputs in recorded order. The accompanying analysis can include derived data; its provenance and scientific interpretation require independent review."
-        }, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
-    if measurement_trace and any(measurement_trace.get(field) for field in (
-        "groups", "cited_estimates", "reviewed_quantities", "observation_error",
-        "changes_since_review", "literal_interval_differences", "recalculations",
-        "saved_recipes_without_execution_witness",
-    )):
-        trace_bytes = (json.dumps(measurement_trace, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
-        name = "research/claim-trace.json"
-        while name in entries and entries[name] != trace_bytes:
-            name = "research/" + name
-        entries[name] = trace_bytes
     if not entries or not any(name.endswith(".tex") for name in entries):
         raise ValueError("No actual editable manuscript sources to package")
     target = checked_write_path(state, paper_dir(state) / "manuscript-source.zip")
@@ -875,7 +749,6 @@ def _previous_author_stage(state, title):
 
 
 def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
-    from core.approvals import current_operation
     from .w_project import manuscript_main, project_spec
     from shared.lib.scientific_assessments import for_caller
     from .w_format import format_context
@@ -905,7 +778,7 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
     metadata["source_path"] = str(editable) if editable else None
     metadata["source_sha256"] = file_sha(editable)
     try:
-        bundle = _source_bundle(state, metadata["source_manifest"], metadata.get("measurement_trace"))
+        bundle = _source_bundle(state, metadata["source_manifest"])
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
         return {"status": "error", "error": f"不能登记源码包：{exc}"}
     metadata["source_bundle_path"] = str(bundle)
@@ -1007,9 +880,6 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
         metadata["handoff_fields"] += ["pdf_path", "pdf_sha256", "pages", "visual_review",
                                        "visual_pages_seen", "author_inspect_visual_source_pages"]
     from core.artifact_capabilities import save_submitted_artifact
-    operation = current_operation(state)
-    if operation and operation["tool"] == "submit_manuscript":
-        metadata["submission_dispatch"] = _submission_identity(operation["tool_call_id"], operation["dispatch_anchor"], operation["arguments"])
     rec = save_submitted_artifact(state, artifact_type="manuscript",
         name=metadata.get("title") or "manuscript", content=content, metadata=metadata,
         amendment_reason=reason or f"Writing resubmission of current source revision {metadata['source_revision']}")
@@ -1063,56 +933,14 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
 register_tool(ToolDefinition(
     name="write_author_notes", description="写随稿作者备注：来源、作者补充、研究缺口、图表事项、未采纳意见与 AI 参与说明；不进入论文正文。",
     parameters_schema={"type": "object", "properties": {"markdown": {"type": "string"}}, "required": ["markdown"]},
-    allowed_node_types=["writing", "research"]), _write_author_notes)
-
-async def _inspect_and_submit(state, **kwargs):
-    # The explicit author submission owns the paid visual action. Capturing a
-    # draft inside render does not secretly schedule a model call.
-    if kwargs.get("source_only") or (state.hook_state.get("_node_work_owner") or {}).get("request_identity"):
-        return await _submit_manuscript(state, **kwargs)
-    from .w_visual import inspect_remaining_pages
-    visual = await inspect_remaining_pages(state)
-    if visual.get("status") in {"unknown", "cancelled", "pause"} or visual.get("do_not_resubmit"):
-        return visual
-    state.append_transcript("writing_submission_registration_started")
-    delivered = await _submit_manuscript(state, **kwargs)
-    return {**delivered, "final_page_observations": visual}
-
-def _submission_identity(call_id, anchor, arguments):
-    args = json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    return {"tool_call_id": call_id, "dispatch_anchor": anchor, "arguments_sha256": hashlib.sha256(args).hexdigest()}
-
-
-def _recover_submission(arguments, *, state, tool_call_id):
-    from core.artifact_delivery import submission_status
-    from .w_visual import recover_interrupted_submission
-    anchor = getattr(state, "_tool_dispatches", {}).get(tool_call_id)
-    if not anchor:
-        return None
-    sought = _submission_identity(tool_call_id, anchor, arguments)
-    root = worktree_root(state) or paper_dir(state).parent
-    for item in state.list_artifacts(artifact_type="manuscript", own_only=True):
-        record = state.read_artifact(item["id"]) or {}
-        metadata = record.get("metadata") or {}
-        if (metadata.get("submission_dispatch") == sought
-                and (metadata.get("delivery_registration") or {}).get("submitted_by_run_id") == state.run_id
-                and submission_status(record, root)["registered"]):
-            return {"result": {"status": "success", "registration_status": "recovered_original_submission",
-                               "artifact": {"id": item["id"], "version": record["version"]},
-                               "pdf_path": str(root / metadata["pdf_path"]) if metadata.get("pdf_path") else None,
-                               "pdf_sha256": metadata.get("pdf_sha256"),
-                               "source_bundle_path": str(root / metadata["source_bundle_path"]),
-                               "known_gaps": metadata["known_gaps"], "visual_pages_seen": metadata.get("visual_pages_seen", [])}}
-    return recover_interrupted_submission(arguments, state=state, tool_call_id=tool_call_id)
-
+    allowed_node_types=["writing"]), _write_author_notes)
 
 register_tool(ToolDefinition(
-    name="submit_manuscript", description="研究作者显式提交时，先用视觉模型核对当前 PDF 尚未看过的页，返回观察与缺口。导出实际稿件与可编辑源码包。无需先补简报、备注或评分；缺少PDF时交源稿，source_only=true可明确选择源码。质量阶段仅为作者标记，真实审读/视觉/结构观察分开保存，不认证科研通过或任务成功。已有PDF须与实际源码同版。",
+    name="submit_manuscript", description="导出实际稿件与可编辑源码包。无需先补简报、备注或评分；缺少PDF时交源稿，source_only=true可明确选择源码。质量阶段仅为作者标记，真实审读/视觉/结构观察分开保存，不认证科研通过或任务成功。已有PDF须与实际源码同版。",
     parameters_schema={"type": "object", "properties": {
         "quality_status": {"type": "string", "description": "Optional author stage label, commonly draft/needs_research/ready; not scientific approval."},
         "reason": {"type": "string"}, "force": {"type": "boolean"}, "source_only": {"type": "boolean"},
-        "finish_author_segment": {"type": "boolean", "description": "Optional handoff after actually completing the current requested revision: saves the real files, then returns to the complete owner's next work phase. Ordinary exports remain checkpoints. This is not a paper-quality claim or a requirement for obtaining files."}}}, allowed_node_types=["writing", "research"],
-    interrupted_recovery=_recover_submission), _inspect_and_submit)
+        "finish_author_segment": {"type": "boolean", "description": "Optional handoff after actually completing the current requested revision: saves the real files, then returns to the complete owner's next work phase. Ordinary exports remain checkpoints. This is not a paper-quality claim or a requirement for obtaining files."}}}, allowed_node_types=["writing"]), _submit_manuscript)
 
 # Register the observation hook when Writing tools are loaded.
 from nodes.writing import completion as _completion  # noqa: E402,F401

@@ -125,7 +125,6 @@ class State:
     project_root: Path | None = None           # 项目持久化目录（derived 自 project_id）
     tenant_id: str | None = None             # 平台运行身份；CLI/local 默认 None
     session_id: str | None = None            # 平台 Session；run-local 状态隔离键
-    is_conversational_owner: bool = False   # Session authority is independent of scientific role.
     # App Server freezes these before dispatch. Containers are disposable
     # materializations; child states inherit this capability unchanged.
     platform_attempt_id: str | None = None

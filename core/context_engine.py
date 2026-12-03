@@ -641,9 +641,6 @@ def _owner_review_spec_section(
     try:
         spec_path = (Path(node_dir("_reviewer")) / "specs/project_synthesis.md"
                      if source == "_project" else Path(node_dir(source)) / "review_spec.md")
-        if source == "research" and not spec_path.is_file():
-            # The continuous owner and legacy Writing use the same manuscript reviewer.
-            spec_path = Path(node_dir("writing")) / "review_spec.md"
     except Exception:
         return None
     if state is not None:

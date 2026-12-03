@@ -202,7 +202,7 @@ register_tool(
             },
             "required": ["title"],
         },
-        allowed_node_types=["writing", "research"],
+        allowed_node_types=["writing"],
     ),
     _write_brief,
 )
@@ -368,7 +368,7 @@ register_tool(
             "properties": {"outline": {"type": "object"}},
             "required": ["outline"],
         },
-        allowed_node_types=["writing", "research"],
+        allowed_node_types=["writing"],
     ),
     _write_outline,
 )

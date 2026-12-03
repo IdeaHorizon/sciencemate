@@ -436,9 +436,17 @@ def gpu_grant(state: Any) -> GpuGrant | None:
 
 
 def gpu_lease(state: Any):
-    """本 run 手里的卡（``core.gpu.GpuLease``）；没批 / 批了没分到 → None。"""
+    """Return this run's approved lease for the currently selected target."""
+    from core import execution_target
+
     grant = gpu_grant(state)
-    return grant.lease if grant is not None else None
+    lease = grant.lease if grant is not None else None
+    if lease is None:
+        return None
+    try:
+        return lease if lease.target == execution_target.current().spec else None
+    except execution_target.ExecutionTargetError:
+        return None
 
 
 def require(state: Any, kind: str, subject: Any, *, reason: str = "") -> dict[str, Any] | None:
@@ -469,11 +477,14 @@ def require(state: Any, kind: str, subject: Any, *, reason: str = "") -> dict[st
 
 def request_gpu_grant(state: Any, gpus: int, reason: str) -> dict[str, Any]:
     """把「这个 run 要用 N 张 GPU」呈到人面前。返回一个 pause 结果（同出网那张卡的形状）。"""
+    from core import execution_target
     from core.sandbox import gpu_capability
 
+    target = execution_target.current().spec
     gpus = max(1, int(gpus or 1))
     cap = gpu_capability()
-    question = f"允许这个 run 使用 {gpus} 张本机 GPU 吗？"
+    location = "本机" if target == "local" else target
+    question = f"允许这个 run 使用 {gpus} 张 GPU（{location}）吗？"
     context = "\n".join([
         f"申请：{gpus} 张",
         f"用途：{reason.strip() or '（调用方没说，这本身是个问题）'}",
@@ -498,6 +509,7 @@ def request_gpu_grant(state: Any, gpus: int, reason: str) -> dict[str, Any]:
                 "header": "GPU 授权",
                 "capability": GPU_CAPABILITY,
                 "gpus": gpus,
+                "execution_target": target,
                 "reason": reason,
             },
         },
@@ -506,16 +518,21 @@ def request_gpu_grant(state: Any, gpus: int, reason: str) -> dict[str, Any]:
 
 
 def grant_gpu_from_answer(state: Any, gpus: int, answer: str | None, *,
-                          reason: str = "") -> bool:
+                          reason: str = "", target: str | None = None) -> bool:
     """人批了就分卡。返回是否批准（批了但卡被占满也算批准，``busy`` 记下来）。"""
+    from core import execution_target
     from core import gpu as _gpu
 
     if read_answer(answer) is not True:
         return False
+    active = execution_target.current().spec
+    if target is not None and target != active:
+        return False
     gpus = max(1, int(gpus or 1))
     run_id = str(getattr(state, "run_id", "") or "run")
-    previous = gpu_lease(state)
-    if previous is not None and len(previous.indices) >= gpus:
+    previous_grant = gpu_grant(state)
+    previous = previous_grant.lease if previous_grant is not None else None
+    if previous is not None and previous.target == active and len(previous.indices) >= gpus:
         return True                  # 已经够用：同一个 run 不重复占卡
     if previous is not None:
         _gpu.release_run(previous)

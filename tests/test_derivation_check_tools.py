@@ -164,29 +164,6 @@ async def test_unknown_unit_lists_how_to_write_it():
     assert "meter" in r["error"]          # 报错要给合法写法，不只说"不认识"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("expression, units, expected, outcome", [
-    ("x**(1/2)", {"x": "meter"}, "meter**(1/3)", False),
-    ("x1-x0", {"x1": "meter", "x0": "meter"}, "meter", True),
-    ("power*velocity*time", {"power": "watt", "velocity": "meter/second", "time": "second"}, "joule", False),
-    ("power*time", {"power": "watt", "time": "second"}, "joule", True),
-    ("x", {}, "1", None),
-    ("x", {"x": "meter"}, "unrecognized_unit", None),
-])
-async def test_physical_dimensions_preserve_differences_powers_and_unknowns(expression, units, expected, outcome):
-    answer = await D._dimensional_check(None, expression, units=units, expected=expected)
-    if outcome is None:
-        assert answer["status"] == "error" and "verification" not in answer
-    else:
-        assert answer["matches_expected"] is outcome
-
-
-def test_authors_and_peer_can_check_the_same_dimensional_claim():
-    from core.loader import load_harness
-    for role in ("analysis", "writing", "research", "_reviewer"):
-        assert "dimensional_check" in load_harness(role).tools
-
-
 # ── limit_check ─────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio

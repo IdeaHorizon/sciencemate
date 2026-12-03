@@ -78,8 +78,6 @@ guidelines:
 skills: []     # reviewer 自己没 skill；owner spec 写在各 producing 节点 folder
 
 tools:
-  - remember_research
-  - write_scratchpad
   - consult_other_model       # v1.5：向其它注册 LLM 拿第二意见（带 reason 强制审计）
   - curator_scan              # v1.5 refine：4 种 scan_type 合一（替代 find_* / kb_mode3_candidates）
   # 读 artifact / 文件

@@ -646,29 +646,7 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
                     "workspace_scope_warning": report["note"],
                     "out_of_scope_paths": report["paths"][:50],
                 }
-        delta = observe_after_tool(state, tool_name)
-        # Deliver actual file consequences through a separate Core notice.
-        # Keep durable operation receipts unchanged across recovery. Exit zero
-        # alone cannot tell an author that its proposed edit did
-        # nothing. This is observation, never a scientific-progress verdict.
-        if isinstance(result, dict) and not is_read_only(tool_name, kwargs):
-            observation = state.hook_state.get("_workspace_observation_status", "unavailable")
-            if getattr(state, "project_worktree", None):
-                from core.project_workspace import BOOKKEEPING, classify_project_path
-                paths = (delta or {}).get("paths", [])
-                actual = [p for p in paths if classify_project_path(p) != BOOKKEEPING]
-                if actual and observation == "observed":
-                    # The conversational owner can work directly, without a
-                    # child/artifact. File changes are activity, not validity.
-                    state.hook_state["workspace_activity_fingerprint"] = delta.get("fingerprint")
-                state.hook_state.setdefault("_pending_workspace_consequences", []).append({
-                    "tool": tool_name,
-                    "observation": observation,
-                    "scope": "Managed project paths since the previous workspace observation; concurrent child work may be included, not causal attribution to this call.",
-                    "changed_paths": actual[:30],
-                    "changed_path_count": len(actual) if observation != "unavailable" else None,
-                    "bookkeeping_path_count": len(paths) - len(actual) if observation != "unavailable" else None,
-                    "scientific_progress_implied": False})
+        observe_after_tool(state, tool_name)
     except Exception as exc:
         # 工具已经跑完、副作用已经发生；见证器在事后崩了不能把真实结果换成
         # error（模型会重试已成功的副作用）。同一条规则：如实附注。

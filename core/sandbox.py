@@ -552,7 +552,7 @@ def model_tool_roots(state: Any) -> tuple[list[Path], list[Path]]:
 def manuscript_publisher_can_write(state: Any, path: Path) -> bool:
     """Only the native publisher writes exports, within its original workspace grants."""
     from core.project_workspace import manuscript_publication_paths
-    if getattr(state, "node_type", None) not in {"writing", "research"}:
+    if getattr(state, "node_type", None) != "writing":
         return False
     archive, receipt = manuscript_publication_paths(state)
     if not (path.is_relative_to(archive) or path == receipt):
@@ -976,13 +976,19 @@ def gpu_capability() -> GpuCapability:
     说 True 则提交时才撞墙（#893 的现场），说 False 则人看着 4 张空卡
     被告知"没有 GPU"。
     """
+    from core import execution_target
     from core import gpu as _gpu
 
     indices = _gpu.visible_indices()
     visible = None if indices is None else len(indices)
     if not indices:
+        try:
+            target = execution_target.current().spec
+        except execution_target.ExecutionTargetError as exc:
+            return GpuCapability(visible=None, schedulable=False, isolated=False, reason=str(exc))
+        location = "这台机器" if target == "local" else target
         return GpuCapability(visible=visible, schedulable=False, isolated=False, reason=(
-            "这台机器上没有看得见的 NVIDIA GPU（或 nvidia-smi 跑不通）。"
+            f"{location}上没有看得见的 NVIDIA GPU（或 nvidia-smi 跑不通）。"
             "这个答案在提交之前就能确定，不必等到审批之后。"))
     backend, why = _gpu_backend()
     if backend is None:
@@ -995,9 +1001,9 @@ def gpu_capability() -> GpuCapability:
         return GpuCapability(visible=visible, schedulable=False, isolated=False, reason=(
             f"GPU 分配账本读写不了（{exc.__class__.__name__}: {exc}）；修好之前不分卡。"))
     if not free:
-        holders = ", ".join(sorted({str(row.get("run_id")) for row in _gpu.ledger(indices)}))
+        holders = ", ".join(sorted({str(row.get("run_id")) for row in _gpu.ledger()}))
         return GpuCapability(visible=visible, schedulable=False, isolated=False, reason=(
-            f"{visible} 张卡都被本平台别的 run 占着（{holders}）；它们结束后自动空出来。"))
+            f"本平台其他运行（{holders}）占用 GPU，暂时无法安全分配；它们结束后可再申请。"))
     return GpuCapability(visible=visible, schedulable=True, isolated=False, reason=(
         f"空闲 {len(free)} 张（{backend}）。submit_job(scheduler=local, gpus=N) 时框架替你"
         "问人：批了这个 run 才看得见卡、独占它们到 run 结束。"
@@ -1094,8 +1100,11 @@ def prepare_launch(
     import secrets
     import sys
 
+    from core import execution_target
+
     lease_indices = tuple(getattr(gpu_lease, "indices", ()) or ())
-    if gpus and len(lease_indices) < int(gpus):
+    if gpus and (len(lease_indices) < int(gpus)
+                 or getattr(gpu_lease, "target", "local") != execution_target.current().spec):
         # 拒绝要带上事实，而且是**和资源画像同一份事实**（#893）。
         # 旧文案只说"原生后端不提供"，于是读到"可见 4×A100"的模型无从对账，
         # 只能一路规划到提交才撞墙 —— 而那时人已经批过一次不可逆的审批。

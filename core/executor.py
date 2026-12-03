@@ -289,7 +289,7 @@ async def execute_node(
         restored = load_messages_checkpoint(state)
         if restored:
             resumed_messages, resumed_from_turn = restored
-            if node_type not in {"writing", "research"}:
+            if node_type != "writing":
                 # The checkpoint already owns original inputs. A continuation
                 # only needs its changed fields; omission does not delete the
                 # accepted configuration or require a model to resend it.
@@ -349,6 +349,7 @@ async def execute_node(
                 harness=harness.describe(),
                 depth=depth,
                 sub_run_id=sub_run_id,
+                runtime_run_id=state.run_id,
                 parent_run_id=state.parent_run_id,
                 # 四个字段与派发参数**逐字相等**（#1080 验收 4）。恒写 —— 缺席
                 # （None）和"没安排"是同一件事，而"没记"是另一件事，两者不能长得一样。
@@ -597,7 +598,7 @@ async def execute_node(
                     "（产物可能已保存、KB 可能已注册 —— 别重复做不幂等的操作），"
                     "然后继续推进未完成的部分。不要从头再来。"
                 ))
-                current_request_inputs = node_inputs if node_type in {"writing", "research"} else resumed_input_delta
+                current_request_inputs = node_inputs if node_type == "writing" else resumed_input_delta
                 if node_type == "writing" and node_inputs:
                     from nodes.writing.work_owner import load_owner
                     owner = load_owner(state)

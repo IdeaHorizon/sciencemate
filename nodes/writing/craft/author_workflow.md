@@ -34,12 +34,10 @@ optimize the number of tools, roles, references or reviewer scores.
 Save the full rough text before optional figure reconstruction or visual polish. A draft
 can state an unresolved scientific boundary without guessing its resolution. If plotting
 or a service stalls, preserve and improve that whole text rather than leaving only plans.
-Saving or rendering a draft preserves actual files; it does not dispatch a reviewer,
-change stages or return scientific approval. Request independent review explicitly with
-referee_review when a coherent argument is available, before spending the remaining
-budget on presentation. Read the returned opinion as the same continuing author.
-A current PDF is not needed for a source review; source_only=true can preserve usable
-source when a current PDF is unavailable.
+For a complete-manuscript owner, the first successful submit_manuscript save hands this
+rough draft to the native scientific reader and then returns the opinion to the same
+author. Save that complete draft before polishing the final document. A current PDF is
+not needed for that source review; source_only=true is available when appropriate.
 
 For an existing draft, reverse-outline its paragraphs: what each actually establishes,
 which claim it serves, and what the reader must know first. Reorder the argument before
@@ -82,12 +80,11 @@ any stage, preserving the actual review scope and precise remaining work. Review
 not permission to obtain files or finish; unperformed checks never become successful
 checks.
 
-Keep responsibility for a consequential dispute with the continuing research owner.
-Decide whether existing evidence suffices and whether a useful permitted calculation,
-derivation or experiment could change the inference. Neither an objection nor a missing
-field automatically requires new research or a departmental handoff. Do simple work
-directly; obtain a bounded Analysis opinion or specialist execution when independent
-expertise or substantial work makes that useful. Read and interpret actual returned
-results, assess the objection and its proposed remedy, and revise the whole argument.
-No Analysis label replaces this judgment. Retain unresolved limits honestly; do not
-manufacture supporting data or replace the owner merely to produce a fresh opinion.
+For a dispute that changes the research interpretation or needs new evidence, call
+Analysis with the concrete issue and real manuscript/source locations. Let it judge
+whether existing evidence is enough; neither an objection nor a missing field automatically
+requires an experiment. Analysis can obtain permitted supplemental work through the normal
+dispatcher, interpret its actual outputs and return a reasoned answer. Continue as the same
+author, read the actual evidence and revise the full argument. Do not substitute a new
+Writing run or an unexamined approval label for this return. A failure or evidence gap remains
+an honest unresolved result, not a reason to manufacture supporting data.

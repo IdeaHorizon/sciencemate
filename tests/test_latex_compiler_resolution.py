@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from shared.tools.library import latex
@@ -102,3 +104,37 @@ async def test_neither_on_path_still_builds_latexmk_command(monkeypatch, tmp_pat
     cap = _capture_run_process(monkeypatch)
     await latex.run_tex(None, tmp_path, "paper.tex", "pdflatex", 60)
     assert cap["command"][0] == "latexmk"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_latexmk", ["/usr/bin/latexmk", None])
+async def test_wsl_discovers_tex_in_its_own_managed_path(
+    monkeypatch, tmp_path, target_latexmk,
+):
+    monkeypatch.setattr(latex.execution_target, "_declared",
+                        latex.execution_target.parse("wsl:Ubuntu"))
+    monkeypatch.setattr(latex.shutil, "which", lambda n: r"C:\MiKTeX\latexmk.exe")
+    commands = []
+
+    async def managed(state, command, cwd, timeout, **options):
+        commands.append((command, options))
+        assert cwd == tmp_path and not options.get("network")
+        if len(commands) == 1:
+            assert command[:3] == ["python3", "-I", "-c"]
+            programs = {"latexmk": target_latexmk, "tectonic": "/mnt/c/bin/tectonic.exe"}
+            return "done", 0, json.dumps(["/usr/bin:/bin", programs]).encode(), b""
+        assert options["target_path"] == "/usr/bin:/bin"
+        return "done", 0, b"", b""
+
+    monkeypatch.setattr(latex, "_run_process", managed)
+    result = await latex.run_tex(None, tmp_path, "paper.tex", "xelatex", 20)
+    assert result.execution_target == "wsl:Ubuntu"
+    if target_latexmk:
+        assert result.status == "done"
+        assert result.commands[0][0] == target_latexmk
+        assert "-no-shell-escape" in result.commands[0]
+    else:
+        assert len(commands) == 1 and result.status == "spawn_failed"
+        error = latex._launch_failure(result, "", {})
+        assert error["error_code"] == latex._errs.TOOLCHAIN_MISSING
+        assert error["execution_target"] == "wsl:Ubuntu"

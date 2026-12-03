@@ -1738,7 +1738,7 @@ async def execute_local_turn(
         if continuation is not None:
             from app.models.execution import ASSERTS_ACTIVE_WORK
             from app.models.project import ProjectStatus
-            from app.services.restart_resume import _latest_runs, can_resume
+            from app.services.restart_resume import _latest_runs
 
             latest = next((r for r in await _latest_runs(db)
                            if r.session_id == session_id and r.project_id == project_id), None)
@@ -1747,13 +1747,13 @@ async def execute_local_turn(
             await db.refresh(conversation)
             await db.refresh(project)
             current_policy = await project_autonomy_policy(db, project, lang=language)
-            predecessor = await db.get(Run, continuation.payload["predecessorRunId"])
             if (latest is None or latest.id != run_id
                     or latest.status not in {s.value for s in ASSERTS_ACTIVE_WORK}
                     or conversation.archived_at is not None
                     or conversation.lifecycle_status != "active"
                     or project.status == ProjectStatus.ARCHIVED
-                    or not can_resume(current_policy, predecessor)):
+                    or not current_policy.unattended
+                    or "*" not in current_policy.authorized_risk_classes):
                 await ingest({"event": "run_end", "status": "cancelled"})
                 await service.complete_command(
                     db, tenant_id=settings.runtime_tenant_id, command_id=continuation.id,

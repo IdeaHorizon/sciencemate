@@ -70,22 +70,13 @@ def _retryable_provider_failure(run: Run) -> bool:
     return failure.get("code") == "upstream_unavailable" and failure.get("retryable") is True
 
 
-def can_resume(policy, predecessor: Run | None) -> bool:
-    """A retry of an authorized model turn keeps the project's original risk policy."""
-    return policy.unattended and (
-        "*" in policy.authorized_risk_classes
-        or (predecessor is not None and predecessor.status == RunStatus.FAILED.value
-            and _retryable_provider_failure(predecessor))
-    )
-
-
 async def find_resumable_continuous_runs(
     db,
     *,
     now: datetime | None = None,
     own_reservation: str | None = None,
 ) -> list[ResumeTarget]:
-    from app.models.execution import ExecutionEvent, RunAttempt, SessionProjection
+    from app.models.execution import RunAttempt, SessionProjection
     from app.models.project import Project, ProjectStatus
     from app.services import run_liveness
     from app.services.harness_sessions import harness_session_manager
@@ -120,6 +111,8 @@ async def find_resumable_continuous_runs(
         ):
             continue
         policy = await project_autonomy_policy(db, project)
+        if not (policy.unattended and "*" in policy.authorized_risk_classes):
+            continue
         live = harness_session_manager.has_live_runtime(run.project_id, run.session_id)
         idle_provider = False
         if provider_retryable and live:
@@ -178,20 +171,9 @@ async def find_resumable_continuous_runs(
             # it, including Run-created/attempt-not-created. No worker could have
             # received an execution without the frozen attempt manifest.
             target_id = command.payload["predecessorRunId"]
-        predecessor = run if target_id == run.id else await db.get(Run, target_id)
-        if not can_resume(policy, predecessor):
-            continue
         if target_id in _resuming and target_id != own_reservation:
             continue
-        # The final wake-up already recorded why this predecessor needs attention.
-        # A later user request creates a new root and retains its own retry allowance.
-        attention = await db.scalar(select(ExecutionEvent.id).where(
-            ExecutionEvent.tenant_id == run.tenant_id,
-            ExecutionEvent.run_id == target_id,
-            ExecutionEvent.kind == "run.recovery_attention",
-        ).limit(1))
-        if attention is None:
-            targets.append(ResumeTarget(target_id, run.project_id, run.session_id))
+        targets.append(ResumeTarget(target_id, run.project_id, run.session_id))
     return targets
 
 
@@ -217,40 +199,9 @@ async def _claim_open_command(db, command, *, now: datetime) -> bool:
     return claimed.rowcount == 1
 
 
-async def _runs_with_new_output(db, run_id: str) -> set[str]:
-    """Only the first native production of each distinct result in this session counts."""
-    from app.models.execution import ExecutionEvent
-
-    current = await db.get(Run, run_id)
-    if current is None:
-        return set()
-    locations = (ExecutionEvent.tenant_id == current.tenant_id,
-                 ExecutionEvent.session_id == current.session_id)
-    rows = (await db.execute(select(ExecutionEvent.run_id, ExecutionEvent.payload)
-            .where(*locations, ExecutionEvent.kind == "research.checkpoint")
-            .order_by(ExecutionEvent.sequence))).all()
-    if not rows:
-        return set()
-    parents = dict((await db.execute(select(Run.id, Run.parent_run_id).where(
-        Run.tenant_id == current.tenant_id, Run.session_id == current.session_id))).all())
-    first_outputs, progress = set(), set()
-    for owner, payload in rows:
-        identity = (payload["product"], payload["sha256"])
-        if identity in first_outputs or owner not in parents:
-            continue
-        first_outputs.add(identity)
-        seen = set()
-        while owner in parents and owner not in seen:
-            seen.add(owner)
-            progress.add(owner)
-            owner = parents[owner]
-    return progress
-
-
 async def _recovery_depth(db, run_id: str) -> int:
-    progress = await _runs_with_new_output(db, run_id)
     depth, seen = 0, set()
-    while run_id not in progress and run_id not in seen and depth < MAX_RECOVERY_ATTEMPTS:
+    while run_id not in seen and depth < MAX_RECOVERY_ATTEMPTS:
         seen.add(run_id)
         command = await db.scalar(
             select(Command)

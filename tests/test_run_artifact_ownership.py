@@ -120,7 +120,6 @@ def test_prior_review_does_not_suppress_a_new_reviewers_actual_partial_opinion(t
     from core.loop_hooks import HookContext
     from core.loader import load_harness
     from nodes._reviewer.hooks import _critique_landed, _land_partial_critique, _missing_actual_opinion
-    from nodes._reviewer.hooks import _critique_landed, _land_partial_critique
     from nodes._reviewer.tools.critique_builder import _DRAFT_KEY
     author = _bound_author(tmp_path)
     first = State.new("_reviewer", author.root.parent, project_id=author.project_id,
@@ -149,43 +148,6 @@ def test_prior_review_does_not_suppress_a_new_reviewers_actual_partial_opinion(t
     # The same notes cannot be attributed to a different actual reviewer.
     wrong_run = asyncio.run(read_native_critique(author, first.run_id, current[0]["id"], subject["id"]))
     assert wrong_run["status"] == "error" and "partial_opinion" not in wrong_run
-
-
-def test_real_child_notes_survive_early_stop_without_a_complete_review_or_new_dispatch(tmp_path, monkeypatch):
-    import asyncio
-    import json
-    from core.llm import LLMResponse
-    from nodes.writing.tests.test_author_delivery import _rendered
-    from nodes.writing.tools import w_referee
-    author = _bound_author(tmp_path, "research")
-    _rendered(author)
-    notes = "Observed counterexample in the actual data; comparison still needs interpretation."
-
-    class NotesOnlyReviewer:
-        model = "scripted-lifecycle-only"
-        calls = 0
-        async def chat(self, messages, **kwargs):
-            self.calls += 1
-            if self.calls == 1:
-                return LLMResponse(content="", tool_calls=[{"id": "actual-notes", "type": "function",
-                    "function": {"name": "write_scratchpad", "arguments": json.dumps({"content": notes})}}],
-                    finish_reason="tool_calls", usage={"total_tokens": 1})
-            return LLMResponse(content="I have everything needed. Submitting the review.", tool_calls=[],
-                               finish_reason="stop", usage={"total_tokens": 1})
-    provider = NotesOnlyReviewer()
-    monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: provider)
-    result = asyncio.run(w_referee._referee_review(author))
-    assert provider.calls == 3  # One opportunity to return the opinion, then the same child preserves its notes.
-    assert result["status"] == "partial" and result["review_incomplete"]
-    assert "critique_artifact_id" not in result
-    partial = result["partial_opinions"][0]
-    assert partial["content"]["working_notes"] == notes
-    assert partial["content"]["verdict"] is None
-    assert not partial["complete_review_credential"]
-    child = author.root.parent / result["reviewer_run_id"]
-    events = [json.loads(line) for line in (child / "transcript.jsonl").read_text().splitlines()]
-    assert sum(e.get("event") == "review_critique_landed_partial" for e in events) == 1
-    assert sum(e.get("event") == "run_end" for e in events) == 1
 
 
 def test_direct_referee_return_carries_the_subject_and_limits_of_approval(tmp_path):

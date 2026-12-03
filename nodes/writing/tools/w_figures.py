@@ -253,7 +253,7 @@ register_tool(
             },
             "required": ["requests"],
         },
-        allowed_node_types=["writing", "research"],
+        allowed_node_types=["writing"],
         interrupted_recovery=_recover_figure_receipt,
     ),
     _request_figures,

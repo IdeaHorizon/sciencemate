@@ -897,18 +897,15 @@ def _empty_stream_reason(data: dict, *, require_public_action: bool) -> str | No
         return "empty_sse"
     choice = choices[0] or {}
     message = choice.get("message") or {}
-    content = message.get("content")
-    reasoning = message.get("reasoning_content") or message.get("reasoning")
-    if isinstance(content, str):
-        content, reasoning = _split_inline_think(content, reasoning)
-    if ((content.strip() if isinstance(content, str) else content) or message.get("refusal") not in (None, "")
-            or message.get("function_call") or message.get("audio")):
+    if message.get("refusal") not in (None, "") or message.get("tool_calls"):
         return None
-    if message.get("tool_calls"):
+    content = message.get("content")
+    if (content.strip() if isinstance(content, str) else content):
         return None
     if choice.get("finish_reason", "stop") != "stop":
         return None
-    if reasoning:
+    if message.get("reasoning_content") or message.get("reasoning"):
+        # A tool-capable turn needs an answer or action the caller can consume.
         return "reasoning_only_sse" if require_public_action else None
     usage = data.get("usage") or {}
     completion_tokens = usage.get("completion_tokens")
@@ -1484,8 +1481,6 @@ class LLMClient:
                         "reason": reason,
                         "transport": "nonstream_fallback",
                         "still_empty": still_empty,
-                        "stream_finish_observed": data.get("_stream_finish_observed"),
-                        "stream_done_observed": data.get("_stream_done_observed"),
                         "elapsed_s": round(time.monotonic() - _started, 2),
                     }
                     if still_empty:
@@ -1548,8 +1543,7 @@ class LLMClient:
         reasoning_parts: list[str] = []
         tool_slots: dict[int, dict] = {}
         finish_reason = "stop"
-        finish_observed = False
-        done_observed = False
+        saw_terminal = False
         usage: dict = {}
         response_model: str | None = None
         refusal_parts: list[Any] = []
@@ -1626,7 +1620,7 @@ class LLMClient:
                         last_data_at = time.monotonic()
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
-                            done_observed = True
+                            saw_terminal = True
                             break
                         try:
                             chunk = json.loads(data_str)
@@ -1641,7 +1635,7 @@ class LLMClient:
                             continue
                         ch = choices[0]
                         if ch.get("finish_reason"):
-                            finish_observed = True
+                            saw_terminal = True
                             finish_reason = ch["finish_reason"]
                         delta = ch.get("delta") or {}
                         if delta.get("refusal") is not None:
@@ -1706,9 +1700,7 @@ class LLMClient:
             "usage": usage,
             "model": response_model,
             "_stream_aborted": aborted,
-            "_stream_incomplete": not (aborted or finish_observed or done_observed or refusal_parts),
-            "_stream_finish_observed": finish_observed,
-            "_stream_done_observed": done_observed,
+            "_stream_incomplete": not (aborted or saw_terminal or refusal_parts),
         }
 
     @cancellable

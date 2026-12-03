@@ -235,9 +235,6 @@ async def run_turn(
     from core.side_effect_contract import append_statement, end_read_only
     if not framework_continuation and not chat._is_continuous_turn(user_text):
         end_read_only(state, reason="new_user_message")
-        from core.research_continuation import begin_user_request
-        begin_user_request(state, user_text)
-
     execution = cancellation.execution_for(state)
     owns_execution = not execution.started or execution.ended is not None
     if owns_execution:
@@ -366,12 +363,6 @@ async def next_action(
     #    续轮去等后台的 dreaming。判据与 `_continuous_followup` 里的是同一个函数。
     nothing = _chat._nothing_to_continue(state)
     if nothing:
-        from core.pause import list_paused
-        from core.research_continuation import pending_intake_retry
-        if reason == "completed" and not _chat._continuous_status(reply) and not list_paused():
-            retry = pending_intake_retry(state)
-            if retry:
-                return SessionAction(kind="prompt", prompt=_chat._CONTINUOUS_INTERNAL_PREFIX + "\n" + retry)
         return SessionAction(kind="stop", reason="no_research_yet",
                              extra={"phase": "running", "detail": nothing})
 

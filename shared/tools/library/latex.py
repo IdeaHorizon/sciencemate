@@ -36,9 +36,10 @@ import os
 import re
 import shutil
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
+from core import execution_target
 from core import tool_errors as _errs
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
@@ -393,7 +394,7 @@ _COMPILERS = ("latexmk", "tectonic")
 _TEX_ENGINES = ("xelatex", "pdflatex", "lualatex")
 
 
-def _resolve_compiler(engine: str = "xelatex") -> tuple[str, str]:
+def _resolve_compiler(engine: str = "xelatex", *, which=None) -> tuple[str, str]:
     """挑编译器 ``(kind, argv0)``：优先 ``latexmk``（全套 TeX，逐字不变）；缺则 ``tectonic``
     （单文件、自带按需取包 + 多轮 + BibTeX，Windows 无 LaTeX 时随包的那一个）。
 
@@ -403,13 +404,14 @@ def _resolve_compiler(engine: str = "xelatex") -> tuple[str, str]:
     命令交给 spawn：让**权威的那一层**去说 not-found，而不是在这里替它下结论。
 
     ``argv0`` 用**解析到的路径**（在时）或裸名。"""
+    which = shutil.which if which is None else which
     for name in _COMPILERS:
-        found = shutil.which(name)
+        found = which(name)
         if found:
             return name, found
-    if engine in _TEX_ENGINES and (found := shutil.which(engine)):
+    if engine in _TEX_ENGINES and (found := which(engine)):
         return engine, found
-    if engine in _TEX_ENGINES and any(shutil.which(name) for name in _TEX_ENGINES):
+    if engine in _TEX_ENGINES and any(which(name) for name in _TEX_ENGINES):
         # A different engine cannot stand in for the manuscript's selection.
         # Launch the selected name so the missing-program report is precise.
         return engine, engine
@@ -426,6 +428,8 @@ def absent_compilers() -> list[str]:
 def no_tex_engine() -> bool:
     """这台机器上一个我们认得的编译器都没有。「有没有 TeX」只有这一个问法 —— 出图、
     量字宽、测试的 skip 条件都问它，不各自 ``which("xelatex")``。"""
+    if execution_target.current().kind == "wsl":
+        return False  # Absence has to be established inside the selected distro.
     return (len(absent_compilers()) == len(_COMPILERS)
             and not any(shutil.which(name) for name in _TEX_ENGINES))
 
@@ -445,6 +449,17 @@ def _launch_failure(
     判据是**现算**的（每次失败重新 `which` 一遍），不是开局采样的快照：装好
     texlive 之后下一次调用就该自己好起来，不该被上一次的记录关在门外。
     """
+    if run.execution_target:
+        missing = run.toolchain_missing
+        program = run.commands[-1][0] if run.commands else run.argv0
+        return _error(
+            f"{run.execution_target} 未找到所选 TeX 工具链（需要 {program}）。" if missing
+            else f"{run.execution_target} 无法启动 {program}，请查看受管执行回执。",
+            error_code=_errs.TOOLCHAIN_MISSING if missing else _errs.COMMAND_FAILED,
+            stderr_tail=stderr_text[-1500:],
+            execution_target=run.execution_target,
+            **common,
+        )
     absent = absent_compilers()
     engines = [name for name in _TEX_ENGINES if shutil.which(name)]
     tail = stderr_text[-1500:]
@@ -492,6 +507,7 @@ async def _run_process(
     *,
     home: str = "host",
     network: bool = False,
+    target_path: str | None = None,
 ) -> tuple[str, int | None, bytes, bytes]:
     """起编译进程，**原样交回 spawn 的 status**（done / cancelled / timeout / spawn_failed）。
 
@@ -524,9 +540,14 @@ async def _run_process(
     # TeX and its bibliography helpers belong to the selected distribution.
     # Resolving biber again from the app's PATH mixed a bundled old biber with
     # the system's newer biblatex, even though latexmk itself was correct.
-    executable = Path(command[0])
-    environment = ({"PATH": str(executable.parent) + os.pathsep + os.environ.get("PATH", "")}
-                   if executable.is_absolute() else None)
+    if target_path is not None:
+        environment = {"PATH": target_path}
+    else:
+        executable = Path(command[0])
+        environment = (
+            {"PATH": str(executable.parent) + os.pathsep + os.environ.get("PATH", "")}
+            if executable.is_absolute() else None
+        )
     status, returncode, stdout, stderr = await spawn_and_wait(
         *command,
         state=state,
@@ -573,6 +594,8 @@ class CompileRun(NamedTuple):
     dependency_acquisitions: tuple[dict[str, Any], ...] = ()
     missing_dependencies: tuple[dict[str, str], ...] = ()
     final_diagnostics: str | None = None
+    execution_target: str | None = None
+    toolchain_missing: bool = False
 
 
 def unconfirmed_compile_result(run: CompileRun, **facts: Any) -> dict[str, Any]:
@@ -632,10 +655,15 @@ async def run_tex(
     acquisitions: list[dict[str, Any]] = []
     missing: list[dict[str, str]] = []
     current: str | None = None
+    target = execution_target.current()
+    target_path = None
 
     async def run(command: list[str], *, home: str = "host") -> tuple[str, int | None]:
         if asyncio.get_running_loop().time() >= deadline:
             return "timeout", None
+        if target.kind == "wsl" and execution_target.current() != target:
+            stderr_parts.append(b"The execution target changed after TeX discovery.")
+            return "spawn_failed", None
         # network 只从 run_tex 的参数来，不在分支里另给。
         commands.append(command)
         status, returncode, stdout, stderr = await _run_process(
@@ -645,12 +673,51 @@ async def run_tex(
             _remaining_timeout(deadline),
             home=home,
             network=network,
+            **({"target_path": target_path} if target_path is not None else {}),
         )
         stdout_parts.append(stdout)
         stderr_parts.append(stderr)
         return status, returncode
 
-    kind, binary = _resolve_compiler(engine)
+    if target.kind == "wsl":
+        names = (*_COMPILERS, *_TEX_ENGINES)
+        probe = [
+            "python3", "-I", "-c",
+            "import json, os, shutil, sys; "
+            "print(json.dumps([os.environ.get('PATH', ''), "
+            "{name: shutil.which(name) for name in sys.argv[1:]}]))",
+            *names,
+        ]
+        status, returncode, stdout, stderr = await _run_process(
+            state, probe, compile_dir, _remaining_timeout(deadline), network=False,
+        )
+        if status != "done" or returncode != 0:
+            return CompileRun(status if status != "done" else "spawn_failed", returncode,
+                              [probe], stdout, stderr, "TeX discovery", "python3",
+                              workdir=str(compile_dir), execution_target=target.spec)
+        try:
+            target_path, observed = json.loads(stdout)
+            if not isinstance(target_path, str) or not isinstance(observed, dict):
+                raise ValueError("Invalid TeX discovery result")
+        except (ValueError, TypeError):
+            return CompileRun("spawn_failed", returncode, [probe], stdout,
+                              b"Invalid TeX discovery result", "TeX discovery", "python3",
+                              workdir=str(compile_dir), execution_target=target.spec)
+        programs = {
+            name: path for name in names
+            if isinstance((path := observed.get(name)), str)
+            and path.startswith("/") and not path.lower().endswith(".exe")
+        }
+        kind, binary = _resolve_compiler(engine, which=programs.get)
+        if kind not in programs:
+            return CompileRun("spawn_failed", None, [], b"", b"", kind, binary,
+                              workdir=str(compile_dir), execution_target=target.spec,
+                              toolchain_missing=True)
+        compiler_dir = str(PurePosixPath(binary).parent)
+        if target_path.split(":", 1)[0] != compiler_dir:
+            target_path = f"{compiler_dir}:{target_path}"
+    else:
+        kind, binary = _resolve_compiler(engine)
     if kind == "latexmk":
         command = [
             binary,
@@ -683,8 +750,11 @@ async def run_tex(
             if helper:
                 # Ask the selected distribution first, preserving its engine /
                 # biblatex compatibility. Never silently rewrite the manuscript.
-                search_path = str(Path(binary).parent) + os.pathsep + os.environ.get("PATH", "")
-                helper_binary = shutil.which(helper, path=search_path) or helper
+                if target_path is not None:
+                    helper_binary = helper
+                else:
+                    search_path = str(Path(binary).parent) + os.pathsep + os.environ.get("PATH", "")
+                    helper_binary = shutil.which(helper, path=search_path) or helper
                 status, returncode = await run([helper_binary, Path(tex_name).stem])
             # Cross-references and bibliography need repeated TeX passes. Bound
             # convergence by the same deadline and record every actual command.
@@ -775,6 +845,7 @@ async def run_tex(
         dependency_acquisitions=tuple(acquisitions),
         missing_dependencies=tuple(missing),
         final_diagnostics=current,
+        execution_target=target.spec if target.kind == "wsl" else None,
     )
 
 

@@ -174,8 +174,7 @@ def _land_partial_critique(ctx, _result) -> None:
     """
     state = ctx.state
     d = _draft(state)
-    working_notes = (getattr(state, "scratchpad", "") or "").strip()
-    if not _draft_has_material(d) and not working_notes:
+    if not _draft_has_material(d):
         return          # 真的什么都没做，没有可抢救的东西 —— 不造产物
     manuscript = (state.hook_state.get("node_inputs") or {}).get("source_node_type") == "writing"
     if _critique_landed(state) and not d.get("question_findings"):
@@ -204,11 +203,6 @@ def _land_partial_critique(ctx, _result) -> None:
         "review_incomplete": incomplete,
         "_composed_by": "reviewer_critique_lands_hook",
     }
-    if working_notes:
-        content_obj["working_notes"] = working_notes
-        content_obj["working_notes_status"] = (
-            "Verbatim unfinished reviewer work. May include plans, quotations and unverified "
-            "hypotheses. Not a finalized opinion or a complete subject-bound review credential.")
     for key in ("final_claim_checks", "revision_assessments"):
         if d.get(key):
             content_obj[key] = d[key]

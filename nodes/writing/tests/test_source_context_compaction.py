@@ -37,30 +37,6 @@ async def test_preserved_author_export_is_not_promoted_to_independent_source_evi
     assert snapshot["source_excerpts"][0]["role"] == "manuscript_read"
 
 
-@pytest.mark.asyncio
-async def test_scientific_calculation_role_survives_an_ordinary_read_and_an_old_checkpoint(tmp_path):
-    state, _, _, harness = _fixture(tmp_path)
-    harness.max_context_tokens = 150000
-    root = state.project_worktree
-    paths = ["paper/analysis/estimate.py", "paper/analysis/measurements/x/results.json",
-             "paper/analysis/observations.csv", "sources/acquisition.py"]
-    messages = []
-    for n, name in enumerate(paths):
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"record {n}")
-        _append_read(state, messages, await w_author._read_writing_source(state, str(path)), call_id=f"read-{n}")
-    first, _ = await _refresh(state, harness, messages)
-    expected = ["derived_calculation", "derived_calculation", "consulted_source", "consulted_source"]
-    def roles(snapshot):
-        return {row["path"]: row["role"] for row in snapshot["source_excerpts"]}
-    assert [roles(first)[str(root / name)] for name in paths] == expected
-    for row in state.hook_state["writing_source_read_observations"]:
-        row["role"] = "consulted_source"
-    restored, _ = await _refresh(state, harness, [])
-    assert roles(restored) == roles(first)
-
-
 def _fixture(tmp_path):
     project = tmp_path / "project"
     (project / "sources").mkdir(parents=True)
@@ -134,29 +110,6 @@ async def _refresh(state, harness, messages, turn=2):
     hook = get_loop_hook("writing_source_context")
     messages.extend(await run_on_turn_start([hook], HookContext(harness, state, messages, turn)))
     return _snapshot(messages)
-
-
-@pytest.mark.asyncio
-async def test_correction_carries_an_actual_cited_read_and_drops_it_after_the_file_changes(tmp_path):
-    from core.research_workspace import remember
-    from nodes.writing.tools.w_visual import _revision_reading
-    from shared.tools.research import _address_issue
-    state, source, original, harness = _fixture(tmp_path)
-    messages = []
-    ref = _append_read(state, messages, await w_author._read_writing_source(state, str(source)))
-    await _refresh(state, harness, messages)
-    remember(state, key="calibration", kind="issue", text="Which angle was set?")
-    answer = dict(issue_key="calibration", reasoning="The specified angle applies to the specimen.",
-                  disposition="corrected", evidence_paths=["sources/original.txt"])
-    result = await _address_issue(state, **answer)
-    attached, = result["response"]["cited_readings"]
-    assert attached["result_ref"] == ref and attached["excerpt"] == original
-    assert attached["role"] == "consulted_source"
-    assert "tilted 37 degrees" in _revision_reading(state)["prompt"]
-    source.write_text("Calibration was revised after the recorded read.")
-    revised = await _address_issue(state, **answer)
-    assert revised["response"]["cited_readings"] == []
-    assert "tilted 37 degrees" not in _revision_reading(state)["prompt"]
 
 
 @pytest.mark.asyncio
@@ -439,40 +392,3 @@ async def test_same_pdf_through_both_actual_readers_keeps_character_and_line_coo
         assert row["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
         if row["position_unit"] == "numbered_lines":
             assert row["read_end_offset"] is None and row["read_lines"] > 0
-
-
-@pytest.mark.asyncio
-async def test_archived_originals_remain_distinguishable_through_author_response(tmp_path):
-    import zipfile
-    from core.research_workspace import remember
-    from nodes.writing.tools.w_claims import read_claim_context
-    from shared.tools.research import _address_issue
-
-    state, _, _, harness = _fixture(tmp_path)
-    archive = state.project_worktree / "sources/records.zip"
-    members = {"input/one": "record A", "input/two": "record B"}
-    with zipfile.ZipFile(archive, "w") as stream:
-        for name, body in members.items():
-            stream.writestr(name, body)
-    index = await w_author._read_writing_source(state, str(archive))
-    assert index["extraction"] == "zip_index"
-    assert [json.loads(line) for line in index["content"].splitlines()] == list(members)
-    selectors = [{"path": str(archive), "member": name} for name in members]
-    result = read_claim_context(state, evidence=selectors)
-    assert not result["reading_errors"]
-    messages = []
-    _append_read(state, messages, result, tool="read_claim_context", args={"evidence": selectors})
-    snapshot, _ = await _refresh(state, harness, messages)
-    seen = {row["member"]: row for row in snapshot["source_excerpts"] if row.get("member")}
-    assert {name: row["content"] for name, row in seen.items()} == members
-    for name, row in seen.items():
-        assert row["member_sha256"] == hashlib.sha256(members[name].encode()).hexdigest()
-        assert row["source_sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
-    remember(state, key="comparison", kind="issue", text="Were the groups recorded separately?")
-    answer = dict(issue_key="comparison", reasoning="The records identify two distinct groups.",
-                  disposition="corrected", evidence_paths=["sources/records.zip"])
-    response = (await _address_issue(state, **answer))["response"]
-    assert {ref["member"] for ref in response["cited_readings"]} == set(members)
-    with zipfile.ZipFile(archive, "a") as stream:
-        stream.writestr("another", "later data")
-    assert not (await _address_issue(state, **answer))["response"]["cited_readings"]

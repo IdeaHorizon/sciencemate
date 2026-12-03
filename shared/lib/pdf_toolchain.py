@@ -207,8 +207,12 @@ def _backend_name() -> str:
 
 def identity() -> dict[str, Any]:
     """这一次会用哪套工具 —— 记录是不是当前答案，就看它和这个对不对得上。"""
+    from core import execution_target
     from shared.tools.library import latex
 
+    target = execution_target.current()
+    if target.kind == "wsl":
+        return {"execution_target": target.spec, "backend": _backend_name()}
     kind, binary = latex._resolve_compiler()
     biber = shutil.which("biber")
     return {
@@ -376,6 +380,8 @@ async def measure(state: Any | None = None, *, timeout: int = 900,
                              "network": False, "status": run.status, "returncode": run.returncode,
                              "works": None if run.status in {"unknown", "cancelled"} else works,
                              "missing_dependencies": list(run.missing_dependencies),
+                             "execution_target": run.execution_target,
+                             "compiler": run.argv0,
                              "commands": run.commands})
             if run.status == "unknown":
                 unsettled = not run.workdir or Path(run.workdir).resolve().is_relative_to(work)
@@ -389,7 +395,10 @@ async def measure(state: Any | None = None, *, timeout: int = 900,
                 break
         if works:
             status, reason = "works", ""
-        elif latex.no_tex_engine():
+        elif run.toolchain_missing:
+            status = "absent"
+            reason = f"{run.execution_target} 未找到所选 TeX 工具链（需要 {run.argv0}）。"
+        elif not run.execution_target and latex.no_tex_engine():
             status = "absent"
             reason = "这台机器上没有 LaTeX：" + "、".join(latex._COMPILERS) + " 都不在"
         else:
@@ -415,7 +424,11 @@ async def measure(state: Any | None = None, *, timeout: int = 900,
 async def ensure_measured(state: Any | None = None, *, timeout: int = 900) -> dict[str, Any]:
     """记录编过、且工具身份没变，就用它；否则重新实测（编不过的也重测：也许已经修好了）。"""
     record = read_record()
-    if record and record.get("works") and record.get("identity") == identity():
+    current = identity()
+    # WSL tool paths are measured inside the managed target; host file stats
+    # cannot prove that a previously measured compiler is still the same.
+    if (record and record.get("works") and not current.get("execution_target")
+            and record.get("identity") == current):
         return record
     return await measure(state, timeout=timeout)
 

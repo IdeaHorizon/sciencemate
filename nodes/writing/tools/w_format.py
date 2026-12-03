@@ -413,19 +413,19 @@ async def _prepare_manuscript_format(state, format_id="", title="", language="en
 
 register_tool(ToolDefinition(name="list_manuscript_formats", replayable_read=True,
     description="List actual versioned format resource families and the real selected project. A template is not journal certification; research guidance/outline are independent.",
-    parameters_schema={"type": "object", "properties": {}}, allowed_node_types=["writing", "research"], risk_level="low"), _list_manuscript_formats)
+    parameters_schema={"type": "object", "properties": {}}, allowed_node_types=["writing"], risk_level="low"), _list_manuscript_formats)
 
 register_tool(ToolDefinition(name="record_manuscript_target",
     description="Save actual venue/type/stage and sourced rules separately from the unchanged native project. Optional working memory, not a form or compliance certificate. Use after reading the official instructions; distinguish requirements, recommendations, unknowns and inapplicable items.",
     parameters_schema={"type": "object", "properties": {"venue": {"type": "string"}, "article_type": {"type": "string"},
         "stage": {"type": "string", "enum": ["working", "initial", "revision", "accepted"]}, "anonymous": {"type": "boolean"},
-        "requirements": {"type": "array", "items": {"type": "object"}}}}, allowed_node_types=["writing", "research"], risk_level="low"), _record_manuscript_target)
+        "requirements": {"type": "array", "items": {"type": "object"}}}}, allowed_node_types=["writing"], risk_level="low"), _record_manuscript_target)
 
 register_tool(ToolDefinition(name="fetch_manuscript_resource",
     description="Download a real public HTTPS template ZIP, class/style/bibliography file or Word/PDF resource into a new paper-local path, up to32MiB. Preserves source URL/hash, never executes downloaded code and never overwrites author files. Read HTML instructions with web_fetch first; importing a downloaded source ZIP uses configure_manuscript_project.",
     parameters_schema={"type": "object", "properties": {"url": {"type": "string", "pattern": "^https://"},
         "destination": {"type": "string"}, "expected_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}, "required": ["url", "destination"]},
-    allowed_node_types=["writing", "research"], risk_level="low"), _fetch_manuscript_resource)
+    allowed_node_types=["writing"], risk_level="low"), _fetch_manuscript_resource)
 
 register_tool(ToolDefinition(name="prepare_manuscript_format",
     description="Create and select a fresh native LaTeX working project with complete bundled official class/style/bibliography resources, or preserve existing source. No sample scientific text. Use only for new papers or explicitly requested venue conversion; never for routine polish. Read the exact venue/type/stage requirements with web_fetch. Generic is neutral; Nature-level alone does not select a journal. Existing files are never overwritten.",
@@ -439,4 +439,4 @@ register_tool(ToolDefinition(name="prepare_manuscript_format",
         "reference_style": {"type": "string"}, "section_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional actual source-fragment order, independent of format. Omit for abstract plus one freely organized body; no mandatory IMRAD chapters."},
         "destination": {"type": "string"}, "conversion": {"type": "boolean"},
         "requirements": {"type": "array", "items": {"type": "object"}, "description": "Optional actual sourced rules: text, kind, source_url, applies_to. Unknowns remain unknown; no mandatory form."}}},
-    allowed_node_types=["writing", "research"], risk_level="low"), _prepare_manuscript_format)
+    allowed_node_types=["writing"], risk_level="low"), _prepare_manuscript_format)
