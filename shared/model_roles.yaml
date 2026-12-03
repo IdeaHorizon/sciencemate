@@ -61,10 +61,12 @@ roles:
     title: 图像审查模型（VLM）
     title_en: Image review model (VLM)
     description: >-
-      检查生成的图表上有没有看得出的问题，指出问题在哪里；图表是否通过由固定的规则判断。
+      检查实际图像和文档页面中的可见内容、版面和科学图表趋势，报告位置与不确定性；
+      视觉观察不等于科学结论通过。
     description_en: >-
-      Checks generated figures for visible problems and points out where they
-      are; whether a figure passes is decided by fixed rules.
+      Inspects actual images and PDF pages for visible content, layout and
+      scientific figure trends, with locations and uncertainty. Visual
+      observations do not establish scientific validity.
     modality: vision
     required: false
     absence_note: >-
@@ -73,10 +75,11 @@ roles:
       =absent、不携带任何"已审图"断言。你什么都不用做，也不要为这件事重跑 ——
       平台配没配审图模型不是你能改的事。
     absence_impact: >-
-      未设置时不检查图表，成果按草稿交付，也不会标注为「图表已检查」。
+      未设置时无法视觉检查图表或文档页面，需要视觉审查的成果保留草稿状态，
+      不会标注为「图表已检查」。
     absence_impact_en: >-
-      Without it, figures are not checked; outputs are delivered as drafts and
-      are not marked as checked.
+      Without it, figures and PDF pages cannot be visually inspected; outputs
+      requiring visual review remain drafts and are not marked as checked.
 
   - id: feed_curation
     title: 资讯挖掘模型

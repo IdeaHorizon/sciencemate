@@ -49,6 +49,48 @@ async def test_startup_accepts_the_registered_root_and_refuses_a_lost_location_i
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chosen", [False, True], ids=["managed", "custom"])
+async def test_restart_uses_the_sessions_registered_research_workspace(
+    runtime_client, tmp_path, monkeypatch, chosen,
+):
+    from sqlalchemy import update
+
+    from app.main import _refuse_to_serve_where_the_data_is_not
+    from app.models.execution import SessionProjection
+
+    monkeypatch.setattr(settings, "profile", "personal")
+    client, factory = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    project = {"name": "Study"}
+    if chosen:
+        project["root_folder"] = str(tmp_path / "chosen")
+    response = await client.post("/api/v1/projects/", headers=headers, json=project)
+    assert response.status_code == 201, response.text
+    base = f"/api/v1/projects/{response.json()['id']}"
+    workspaces = []
+    for title in ("Study branch", "Other branch"):
+        response = await client.post(f"{base}/workspaces", headers=headers, json={"title": title})
+        assert response.status_code == 201, response.text
+        workspaces.append(response.json())
+    response = await client.post(
+        f"{base}/sessions", headers=headers,
+        json={"title": "Author", "research_workspace_id": workspaces[0]["id"]},
+    )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["id"]
+    await _refuse_to_serve_where_the_data_is_not()
+
+    async with factory() as db:
+        await db.execute(
+            update(SessionProjection).where(SessionProjection.session_id == session_id)
+            .values(git_worktree_path=workspaces[1]["path"])
+        )
+        await db.commit()
+    with pytest.raises(RuntimeError, match="worktree"):
+        await _refuse_to_serve_where_the_data_is_not()
+
+
+@pytest.mark.asyncio
 async def test_startup_does_not_accept_another_projects_registered_root(
     runtime_client,  # noqa: F811
     tmp_path,
@@ -112,7 +154,7 @@ def test_default_and_existing_projects_keep_their_addresses(tmp_path):
     assert Path(project.path) == tmp_path / "repositories/project-1"
     assert (
         repository.session_path("project-1", "session-1")
-        == tmp_path / "worktrees/project-1/session-1"
+        == Path(project.path)
     )
 
 
@@ -150,7 +192,7 @@ def test_sessions_lanes_and_published_files_use_the_chosen_root(tmp_path):
         node_type="experiment",
     )
     assert Path(lane.path).is_relative_to(root)
-    assert not Path(lane.path).is_relative_to(Path(workspace.path))
+    assert Path(lane.path) != Path(workspace.path)
     output = Path(workspace.path) / "experiments/result.txt"
     output.write_text("a measured result", encoding="utf-8")
     repository.checkpoint_session_workspace(
@@ -166,7 +208,7 @@ def test_sessions_lanes_and_published_files_use_the_chosen_root(tmp_path):
     repository.publish_linear(
         project_id="project-1",
         session_id="session-1",
-        expected_main_commit=project.head_commit,
+        expected_main_commit=repository.status("project-1").head_commit,
         paths=["experiments/result.txt"],
         message="Publish measurement",
         change_set_id="change-1",

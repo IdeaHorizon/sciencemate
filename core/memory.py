@@ -35,8 +35,11 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import os
 import re
+import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -189,7 +192,20 @@ def _write_document(state: Any, text: str) -> None:
     if p is None:
         raise MemoryError_("本 run 没有绑定 Project worktree —— 没有项目记忆可写")
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    # Readers must see either complete revision, including after interruption.
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=p.parent,
+                                         prefix=".memory-", suffix=".tmp", delete=False) as stream:
+            pending = Path(stream.name)
+            stream.write(text if text.endswith("\n") else text + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(pending, p.stat().st_mode & 0o777 if p.exists() else 0o644)
+        os.replace(pending, p)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 class _Lock:
@@ -402,6 +418,12 @@ class ManualEntry:
     last_seen: str = ""
     defect: bool = False
     section: str = SECTION_PITFALL
+    entry_id: str = ""
+    revision: int = 1
+    created_at: str = ""
+    updated_at: str = ""
+    evidence_runs: tuple[str, ...] = ()
+    evidence_commits: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         from core.naming import canonical_node_type, canonical_tool_name
@@ -410,9 +432,14 @@ class ManualEntry:
         # bytes and the lesson text unchanged, including during forgetting.
         self.nodes = tuple(dict.fromkeys(canonical_node_type(node) for node in self.nodes))
         self.tools = tuple(dict.fromkeys(canonical_tool_name(tool) for tool in self.tools))
+        if not self.entry_id:
+            signature = f"{self.section}|{_exact_norm(self.text)}"
+            self.entry_id = "mem_" + hashlib.sha256(signature.encode()).hexdigest()[:16]
+        self.evidence_runs = tuple(dict.fromkeys((*self.evidence_runs, *((self.run_id,) if self.run_id else ()))))
+        self.evidence_commits = tuple(dict.fromkeys((*self.evidence_commits, *((self.commit,) if self.commit else ()))))
 
     def meta_line(self) -> str:
-        bits = []
+        bits = [f"id={self.entry_id}", f"revision={self.revision}"]
         if self.tools:
             bits.append("tools=" + ",".join(self.tools))
         if self.nodes:
@@ -421,6 +448,14 @@ class ManualEntry:
             bits.append("run=" + self.run_id)
         if self.commit:
             bits.append("commit=" + self.commit)
+        if self.evidence_runs:
+            bits.append("runs=" + ",".join(self.evidence_runs))
+        if self.evidence_commits:
+            bits.append("commits=" + ",".join(self.evidence_commits))
+        if self.created_at:
+            bits.append("created=" + self.created_at)
+        if self.updated_at:
+            bits.append("updated=" + self.updated_at)
         bits.append(f"seen={self.seen}")
         if self.last_seen:
             bits.append("last=" + self.last_seen)
@@ -437,7 +472,9 @@ class ManualEntry:
                 "nodes": list(self.nodes), "run_id": self.run_id,
                 "commit": self.commit, "seen": self.seen,
                 "last_seen": self.last_seen, "defect": self.defect,
-                "section": self.section}
+                "section": self.section, "id": self.entry_id, "revision": self.revision,
+                "created_at": self.created_at, "updated_at": self.updated_at,
+                "evidence_runs": list(self.evidence_runs), "evidence_commits": list(self.evidence_commits)}
 
 
 def _parse_meta(raw: str) -> dict:
@@ -468,8 +505,12 @@ def parse_entries(body: str, section: str) -> list[ManualEntry]:
             tools=tuple(t for t in (m.get("tools") or "").split(",") if t),
             nodes=tuple(t for t in (m.get("nodes") or "").split(",") if t),
             run_id=m.get("run", ""), commit=m.get("commit", ""),
-            seen=int(m.get("seen") or 1), last_seen=m.get("last", ""),
+            seen=_positive_int(m.get("seen")), last_seen=m.get("last", ""),
             defect=bool(m.get("defect")), section=section,
+            entry_id=m.get("id", ""), revision=_positive_int(m.get("revision")),
+            created_at=m.get("created", ""), updated_at=m.get("updated", ""),
+            evidence_runs=tuple(x for x in (m.get("runs") or "").split(",") if x),
+            evidence_commits=tuple(x for x in (m.get("commits") or "").split(",") if x),
         ))
 
     for line in (body or "").splitlines():
@@ -501,6 +542,18 @@ def _norm(text: str) -> str:
     return " ".join((text or "").strip().lower().split())
 
 
+def _exact_norm(text: str) -> str:
+    # Case, negation, numbers and operators can all carry scientific meaning.
+    return " ".join(unicodedata.normalize("NFC", text or "").split())
+
+
+def _positive_int(value) -> int:
+    try:
+        return max(1, int(value or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _shingles(norm: str) -> set[str]:
     """分词用的指纹集：拉丁按词，中文按**整条字符流**的 bigram。
 
@@ -519,10 +572,6 @@ def _shingles(norm: str) -> set[str]:
     return set(latin + grams)
 
 
-def _prefix(norm: str) -> tuple[str, ...]:
-    return tuple(norm.split()[:8])
-
-
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -532,7 +581,7 @@ def append_manual(state: Any, *, text: str, section: str,
                   run_id: str = "", commit: str = "") -> dict:
     """零门禁入册 —— 但过机械约束。
 
-    近似重复不新增条目，而是给已有条目的 `seen` 计数 +1；到
+    正文相同（仅归一空白/NFC）才合并并累计适用面与出处；相似条目保留。到
     `DEFECT_RECURRENCE` 次标 `defect` —— 复发不是知识，是待修的系统性缺陷，
     应该停止记录、推动修根因。
     """
@@ -559,30 +608,40 @@ def append_manual(state: Any, *, text: str, section: str,
 
         norm = _norm(text)
         toks = _shingles(norm)
-        pre = _prefix(norm)
+        similar = []
         for e in existing:
             en = _norm(e.text)
-            if en == norm:
-                return _bump(state, section, existing, e, doc)
+            if _exact_norm(e.text) == _exact_norm(text):
+                return _bump(state, section, existing, e, doc, tools=tools, nodes=nodes,
+                             run_id=run_id, commit=commit)
             et = _shingles(en)
             if not et or not toks:
                 continue
             jac = len(toks & et) / max(1, len(toks | et))
-            if jac >= NEAR_DUP_JACCARD or _prefix(en) == pre:
-                return _bump(state, section, existing, e, doc)
+            if jac >= NEAR_DUP_JACCARD:
+                similar.append(e.entry_id)
 
+        now = _now()
         entry = ManualEntry(text=text, tools=tools, nodes=nodes,
                             run_id=run_id, commit=commit, seen=1,
-                            last_seen=_now()[:10], section=section)
+                            last_seen=now[:10], section=section, created_at=now, updated_at=now)
         existing.append(entry)
         _write_document(state, _render(
             doc, section, "\n".join(x.render() for x in existing)))
     return {"status": "success", "section": section, "created": True,
-            "entry": entry.as_dict()}
+            "entry": entry.as_dict(), "similar_entries": similar[:5]}
 
 
 def _bump(state: Any, section: str, entries: list[ManualEntry],
-          hit: ManualEntry, doc: str) -> dict:
+          hit: ManualEntry, doc: str, *, tools=(), nodes=(), run_id="", commit="") -> dict:
+    from core.naming import canonical_node_type, canonical_tool_name
+
+    hit.tools = tuple(dict.fromkeys((*hit.tools, *(canonical_tool_name(t) for t in tools))))
+    hit.nodes = tuple(dict.fromkeys((*hit.nodes, *(canonical_node_type(n) for n in nodes))))
+    hit.evidence_runs = tuple(dict.fromkeys((*hit.evidence_runs, *((run_id,) if run_id else ()))))
+    hit.evidence_commits = tuple(dict.fromkeys((*hit.evidence_commits, *((commit,) if commit else ()))))
+    hit.revision += 1
+    hit.updated_at = _now()
     hit.seen += 1
     hit.last_seen = _now()[:10]
     note = f"同一问题第 {hit.seen} 次出现（近似匹配已聚合，未新增条目）。"
@@ -595,18 +654,22 @@ def _bump(state: Any, section: str, entries: list[ManualEntry],
     _write_document(state, _render(
         doc, section, "\n".join(x.render() for x in entries)))
     return {"status": "success", "section": section, "created": False,
-            "merged_into": hit.text[:80], "seen": hit.seen,
+            "merged_into": hit.text[:80], "id": hit.entry_id, "revision": hit.revision, "seen": hit.seen,
             "defect": hit.defect, "note": note}
 
 
-def replace_manual(state: Any, section: str, entries: list[ManualEntry]) -> None:
-    """维护作业专用：整节按给定条目重写（合并 / 退休的落地）。"""
-    if section not in MANUAL_SECTIONS:
-        raise MemoryError_(f"section 必须 ∈ {list(MANUAL_SECTIONS)}")
+def update_manual(state: Any, transform):
+    """Maintenance transaction: resolve, transform and commit under one file lock."""
     with _locked(state):
-        _write_document(state, _render(
-            read_document(state), section,
-            "\n".join(e.render() for e in entries)))
+        updates, receipt = transform(manual_entries(state))
+        document = read_document(state)
+        for section, entries in updates.items():
+            if section not in MANUAL_SECTIONS:
+                raise MemoryError_(f"section 必须 ∈ {list(MANUAL_SECTIONS)}")
+            document = _render(document, section, "\n".join(e.render() for e in entries))
+        if updates:
+            _write_document(state, document)
+        return receipt
 
 
 # ── 骨架 ────────────────────────────────────────────────────────────────────

@@ -72,15 +72,18 @@ def windows(monkeypatch, tmp_path):
 
 def _windows_length(path, repo) -> int:
     """这条路径在真实 Windows 机器上有多少个字符。"""
-    relative = str(path.relative_to(repo.worktree_root)).replace("/", "\\")
-    return len(WINDOWS_WORKTREE_ROOT) + 1 + len(relative)
+    if path.is_relative_to(repo.worktree_root):
+        relative = str(path.relative_to(repo.worktree_root)).replace("/", "\\")
+        return len(WINDOWS_WORKTREE_ROOT) + 1 + len(relative)
+    relative = str(path.relative_to(repo.repository_root)).replace("/", "\\")
+    return len(WINDOWS_DATA_ROOT + "\\project-repositories") + 1 + len(relative)
 
 
 def test_the_deepest_session_runtime_path_fits(windows):
     """会话的运行时记录 —— 那天真正炸掉的那一条。"""
     project_id, session_id = str(uuid.uuid4()), str(uuid.uuid4())
-    worktree = windows.session_path(project_id, session_id)
-    run_dir = session_runs_root(worktree) / _RUNTIME_DIR_TEMPLATE.format(
+    windows.session_path(project_id, session_id)
+    run_dir = windows.session_runtime_path(project_id, session_id) / _RUNTIME_DIR_TEMPLATE.format(
         project_id=project_id, session_id=session_id
     )
     artifacts = run_dir / "artifacts"
@@ -156,7 +159,7 @@ def test_a_short_name_collision_is_refused_not_shared(tmp_path, monkeypatch):
         title="First",
         created_by="owner",
     )
-    with pytest.raises(pr.ProjectRepositoryError, match="already belongs to branch"):
+    with pytest.raises(pr.ProjectRepositoryError, match="already belongs"):
         repo.ensure_session_workspace(
             project_id="project-collision",
             session_id="session-second",
@@ -178,7 +181,7 @@ def test_both_worktree_paths_use_the_same_naming_rule(monkeypatch):
     project_id, session_id, lane_id = (str(uuid.uuid4()) for _ in range(3))
     session = repo.session_path(project_id, session_id)
     lane = repo.lane_path(project_id, session_id, lane_id)
-    assert lane.parent == session.parent
+    assert session == repo.project_path(project_id)
+    assert lane.parent.name == pr._worktree_dir_name(project_id)
     assert lane.name.startswith(pr._worktree_dir_name(session_id) + "__lane__")
-    assert session.name == pr._worktree_dir_name(session_id)
-    assert session.parent.name == pr._worktree_dir_name(project_id)
+    assert repo.session_runtime_path(project_id, session_id).is_relative_to(lane.parent)

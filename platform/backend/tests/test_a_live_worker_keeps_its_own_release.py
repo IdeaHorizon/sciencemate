@@ -50,6 +50,9 @@ def deploy_layout(tmp_path, monkeypatch):
         def session_path(self, _project_id, _session_id):
             return worktree
 
+        def session_runtime_path(self, _project_id, _session_id):
+            return worktree / ".research/runtime/runs"
+
     import app.services.project_repository as project_repository
 
     monkeypatch.setattr(project_repository, "get_project_repository", lambda: _Repo())

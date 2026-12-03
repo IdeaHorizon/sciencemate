@@ -128,7 +128,7 @@ CLAIM_STATUSES: tuple[str, ...] = (
 
 
 # Concept lifecycle status
-CONCEPT_STATUSES: tuple[str, ...] = ("active", "merged_into", "deprecated")
+CONCEPT_STATUSES: tuple[str, ...] = ("active", "needs_review", "merged_into", "deprecated")
 
 
 # Experiment outcome
@@ -170,46 +170,22 @@ def _sig_claim(r: dict) -> str:
       - "X fails on Y" + dataset=RMD17  (= 不同 scope 但 id 一样)
     现在签名含 claim_type + dataset + regime + task + split，让真不同 claim 真分开。
     """
-    text = normalize(r.get("claim_text", ""))
+    import unicodedata
+    text = " ".join(unicodedata.normalize("NFC", r.get("claim_text", "")).split())
     ct = (r.get("claim_type") or "empirical").lower()
     dims = r.get("scope_dimensions") or {}
-    # 只取影响 claim identity 的关键字段（dataset/regime/task/split）
-    # sample_size / hardware 等不影响 identity 不算
-    key_dims = []
-    for k in ("dataset", "regime", "task", "split"):
-        v = dims.get(k)
-        if v:
-            key_dims.append(f"{k}={str(v).strip().lower()}")
-    dims_str = "|".join(key_dims) if key_dims else ""
+    # Any supplied condition can distinguish scientific observations. Missing
+    # values are not wildcards. Existing stored IDs are never rewritten.
+    dims_str = json.dumps(dims, sort_keys=True, ensure_ascii=False, separators=(",", ":")) if dims else ""
     sig = f"{text}|ct:{ct}|{dims_str}"
-    # v3.3（#395-Issue2）：hypothesis 的身份锚点还包括**它绑的那份冻结预注册**。
-    # 上面那段历史 bug 少列了一维：措辞与 scope 全同、但受不同 prereg 约束的两条
-    # hypothesis 是**修订**，不是同一条 claim，却被 collapse 到同一个 id。
-    #
-    # 实测（jicq E2E 流体力学 Study3）：冻了 prereg v5 带新 falsification 判据重建
-    # claim → 算出同一个 id → 走 upsert 合进旧记录（新判据丢失）→
-    # validate_analysis_outputs 照样失败，改措辞也没用。语义去重那层的守卫
-    # 若不配上这一层，会在 id 层被原样抵消。
-    #
-    # 只对**带 prereg 绑定**的 claim 生效：其余 claim（含历史记录）签名一字不变，
-    # 不动存量 id。
-    # RFC 2026-08-18（artifact 身份+版本）：hypothesis claim 的身份挂在**研究
-    # 对象**上 —— (预注册身份, 问题 id)，不挂在措辞或某一版的 chunk 上。
-    #
-    # 为什么：v3.3 把 prereg_chunk_id 掺进签名，修订确实不再被 collapse 了 ——
-    # 但每冻一版 prereg 就有一个新 chunk，于是修订产生**新 claim id**，旧
-    # claim 没有任何机制标 superseded，新旧并存把 validation 卡死（#395-2 的
-    # 后半段）。结构化身份让"H1 的修订"命中同一个 id，走 upsert 原地更新 +
-    # revision_history —— 重复 claim 按构造不再产生，也就无需 supersede。
-    #
-    # 只对**同时带 hypothesis_id + prereg_artifact_id**的 claim 生效（新路径
-    # 由 create_claim 机械补齐这两个字段）；存量 claim 缺字段 → 走旧签名，
-    # 已有 id 一个都不动。
     if ct == "hypothesis":
-        hyp = (r.get("hypothesis_id") or "").strip()
-        lineage = (r.get("prereg_artifact_id") or "").strip()
-        if hyp and lineage:
-            return f"hyp|{lineage}|{hyp}|ct:{ct}"
+        hypothesis = str(r.get("hypothesis_id") or "").strip()
+        protocol = str(r.get("prereg_artifact_id") or "").strip()
+        working_scope = str(r.get("working_study_scope") or "").strip()
+        if hypothesis and protocol:
+            return f"hyp|{protocol}|{hypothesis}|ct:{ct}"  # Keep existing IDs.
+        if hypothesis and working_scope:
+            return f"working-hyp|{working_scope}|{hypothesis}|ct:{ct}"
     prereg = (r.get("prereg_chunk_id") or "").strip()
     if prereg:
         sig = f"{sig}|prereg:{prereg}"
@@ -499,7 +475,7 @@ _FIELDS: dict[str, dict[str, set[str]]] = {
             "falsification_criteria_text",
             "prereg_chunk_id",
             # RFC 2026-08-18：hypothesis claim 的结构化身份锚（见 _sig_claim）
-            "hypothesis_id", "prereg_artifact_id",
+            "hypothesis_id", "prereg_artifact_id", "working_study_scope",
             "predicted_outcome",
             # synthesis-only
             "synthesis_pattern",
@@ -705,13 +681,11 @@ _CONDITIONAL_RULES: dict[str, list[dict]] = {
         {"unless": {"claim_type": "dead_end"}, "any_of": ("sources", "orphan_reason"),
          "msg": "claim_type={claim_type!r} 必须有 sources ≥ 1 或 orphan_reason 解释为啥没。"},
         {"when": {"claim_type": "hypothesis"},
-         "any_of": ("falsification_criteria_structured", "falsification_criteria_text"),
+         "any_of": ("falsification_criteria_structured", "falsification_criteria_text", "working_study_scope"),
          "msg": "claim_type='hypothesis' 必须有 falsification_criteria_structured "
                 "或 falsification_criteria_text 至少其一。"},
-        # KB 只收采纳后的假设，prereg_chunk_id 是它的身份锚（_sig_claim），判 C 保留
-        {"when": {"claim_type": "hypothesis"}, "any_of": ("prereg_chunk_id",),
-         "msg": "claim_type='hypothesis' 必须有 prereg_chunk_id"
-                "（= freeze_artifact 冻结 pre_registration 时返回值里的 `chunk_id`）。"},
+        {"when": {"claim_type": "hypothesis"}, "any_of": ("working_study_scope", "prereg_chunk_id"),
+         "msg": "工作假设需要 working_study_scope；关联协议的假设使用 prereg_chunk_id。"},
         {"when": {"claim_type": "hypothesis"}, "any_of": ("predicted_outcome",),
          "msg": "claim_type='hypothesis' 必须有 predicted_outcome 字段（明示预测）。"},
         {"when": {"claim_type": "synthesis"}, "min_matching": ("sources", "claim_", 2),
@@ -1061,11 +1035,11 @@ def merge_kb_record(entity: str, old: dict, new: dict, *, now: str) -> dict:
         structural = (
             (old.get("claim_type") == "hypothesis")
             and (old.get("hypothesis_id") or "").strip()
-            and (old.get("prereg_artifact_id") or "").strip()
+            and (old.get("prereg_artifact_id") or old.get("working_study_scope") or "").strip()
         )
         revisable = ("claim_text", "falsification_criteria_structured",
                      "falsification_criteria_text", "prereg_chunk_id",
-                     "predicted_outcome")
+                     "predicted_outcome", "scope_dimensions")
         content_changed = structural and any(
             key in new and new.get(key) != old.get(key) for key in revisable
         )
@@ -1073,7 +1047,7 @@ def merge_kb_record(entity: str, old: dict, new: dict, *, now: str) -> dict:
             criteria_changed = any(
                 key in new and new.get(key) != old.get(key)
                 for key in ("falsification_criteria_structured",
-                            "falsification_criteria_text")
+                            "falsification_criteria_text", "scope_dimensions")
             )
             entry = {
                 "at": now,
@@ -1109,6 +1083,8 @@ def merge_kb_record(entity: str, old: dict, new: dict, *, now: str) -> dict:
                 merged["review_history"] = (old.get("review_history") or []) +                                             (new.get("review_history") or [])
                 merged["status"] = derive_status(merged)
             return merged
+        if not structural and (old.get("scope_dimensions") or {}) != (new.get("scope_dimensions") or {}):
+            raise SchemaValidationError("Conflicting scientific conditions require distinct records; they cannot overwrite a claim.")
         merged["claim_text"] = old["claim_text"]            # canonical
         merged["claim_type"] = old["claim_type"]
         merged["concept_ids"] = _merge_list_unique(
@@ -1121,35 +1097,18 @@ def merge_kb_record(entity: str, old: dict, new: dict, *, now: str) -> dict:
         old_conf = old.get("confidence", 0.5)
         new_conf = new.get("confidence", 0.5)
         merged["confidence"] = max(float(old_conf), float(new_conf))
-        # replication_count —— 判据按**出处**分，不是一律取大
-        #
-        # 取大对"同一个项目把同一条结论重写一遍"是对的（那不是复现）。
-        # 但 org 层的合并常常是**两个项目独立得出同一条结论** —— 那正是
-        # 跨项目复现，是 org 卡置信度的唯一支撑。一律 max 会把它静默吞掉：
-        # 实测两个项目晋升同一条结论后 replication_count 仍是 1，
-        # 而第二个项目的出处也丢了。
-        #
-        # 这也是本平台相对真实实验室的独有能力（RFC §12.1/§13.1）：
-        # 系统性的跨项目复现记账。吞掉它等于把最值钱的信号扔了。
-        _old_proj = (old.get("promoted_from") or {}).get("project_id")
-        _new_proj = (new.get("promoted_from") or {}).get("project_id")
-        _cross_project = bool(_old_proj and _new_proj and _old_proj != _new_proj)
-        if _cross_project:
-            merged["replication_count"] = (
-                int(old.get("replication_count", 1) or 1)
-                + int(new.get("replication_count", 1) or 1)
-            )
-            # 出处也要留全 —— "哪些项目独立得出过它"是可审计的事实
-            history = list(old.get("promotion_history") or [])
-            for prov in (old.get("promoted_from"), new.get("promoted_from")):
-                if prov and prov not in history:
-                    history.append(prov)
+        # A project/URI is provenance, not proof of an independent replication.
+        # Keep explicitly supplied replication judgments; union project origins
+        # separately and idempotently (re-promotion must not inflate trust).
+        history = list(old.get("promotion_history") or [])
+        for prov in (old.get("promoted_from"), new.get("promoted_from")):
+            if prov and prov not in history:
+                history.append(prov)
+        if history:
             merged["promotion_history"] = history
-        else:
-            merged["replication_count"] = max(
-                int(old.get("replication_count", 0)),
-                int(new.get("replication_count", 0)),
-            )
+            merged["supporting_project_count"] = len({p.get("project_id") for p in history if p.get("project_id")})
+        merged["replication_count"] = max(int(old.get("replication_count", 0)),
+                                           int(new.get("replication_count", 0)))
         merged["scope_dimensions"] = _merge_dict_deep(
             old.get("scope_dimensions"), new.get("scope_dimensions"),
         )

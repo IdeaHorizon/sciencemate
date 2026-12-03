@@ -114,15 +114,14 @@ def test_refute_propagates_needs_review(tmp_path):
 
 # ── 高危#4：prereg 冻结加固 ──────────────────────────────────────────────────
 
-def test_freeze_error_message_does_not_teach_bypass(tmp_path):
+def test_editing_a_frozen_record_preserves_the_previous_revision(tmp_path):
     state = State.new(node_type="_curator", base_dir=tmp_path)
     saved = state.save_artifact("pre_registration", "h1", "content")
-    state.mark_frozen(saved["id"])     # 冻结 = 账本 freeze 行，不是 metadata 手写
-    with pytest.raises(ValueError) as ei:
-        state.save_artifact("pre_registration", "h1", "changed!")
-    msg = str(ei.value)
-    assert "用一个新的 name 或 artifact_type 保存" not in msg
-    assert "不要" in msg   # 明确禁止换名重存
+    state.mark_frozen(saved["id"])
+    state.save_artifact("pre_registration", "h1", "changed!")
+    head = state.read_artifact(saved["id"])
+    assert head["version"] == 2 and head["content"] == "changed!"
+    assert state.latest_frozen_artifact(saved["id"])["content"] == "content"
 
 
 @pytest.mark.asyncio
@@ -337,8 +336,8 @@ def test_identical_claims_still_dedup():
     from shared.lib.kb_schema import compute_kb_id
     a = {"claim_text": "accuracy > 90% on QM9  (n=3)", "claim_type": "empirical",
          "scope_dimensions": {"dataset": "QM9"}}
-    b = {"claim_text": "Accuracy  >  90%  on QM9 (n=3)", "claim_type": "empirical",
-         "scope_dimensions": {"dataset": "qm9"}}   # 大小写/空格差异应被归一
+    b = {"claim_text": "accuracy  >  90%  on QM9 (n=3)", "claim_type": "empirical",
+         "scope_dimensions": {"dataset": "QM9"}}   # 相同实验条件与空白差异归一
     assert compute_kb_id("claims", a) == compute_kb_id("claims", b)
 
 
@@ -436,7 +435,7 @@ async def test_create_claim_hypothesis_rejects_unfrozen_or_missing_prereg(tmp_pa
                             sources=[ch["id"]], prereg_chunk_id=ch["id"], **common)
     assert r2.get("status") == "success", r2
     assert r2["prereg_frozen"] is False
-    assert "冻结" in r2["note"]
+    assert "可修订的设计稿" in r2["note"]
     assert state.get_kb_record("claims", r2["id"])["prereg_frozen"] is False
 
 

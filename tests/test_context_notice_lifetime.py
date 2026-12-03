@@ -178,3 +178,61 @@ def test_situation_noop_uses_the_present_view_after_rollback(tmp_path, monkeypat
     update = asyncio.run(run_on_turn_start(hooks, HookContext(harness, state, messages, 1)))
     assert update, "A parallel last-text cache mistook the restored old view for the current one"
     assert "flow_debt" in update[0].content
+
+
+def test_repeat_read_returns_the_exact_producer_bytes_after_background_material(tmp_path, monkeypatch):
+    import json
+    from core import agent_loop
+    from core.bootstrap import bootstrap
+    from core.loop_hooks import LoopHook, register_loop_hook
+    from core.state import State
+
+    bootstrap(force=True)
+    hook = LoopHook(name="current_reference_material", context_slot="source_facts", background_snapshot=True,
+                    on_turn_start=lambda ctx: framework_notice("Previous observations " * 30))
+    register_loop_hook(hook)
+    monkeypatch.setattr(agent_loop, "resolve_enabled_hook_names", lambda harness: [hook.name])
+    state = State.new("postprocess", tmp_path / "runs")
+    excerpt = "109  The threshold is symbolic."
+    item = state.save_artifact("clean_results", "source", excerpt)
+    source_bytes = []
+
+    class Reader:
+        async def chat(self, messages, **_):
+            seen = [m for m in messages if m.role == "tool"]
+            if seen:
+                assert messages.index(next(m for m in messages if m.context_slot == hook.context_slot)) < messages.index(seen[-1])
+                data = json.loads(seen[-1].content)
+                assert data["artifact"]["content"] == excerpt
+                source_bytes.append(seen[-1].content)
+            if len(seen) == 2:
+                assert seen[0].content != seen[1].content
+                return LLMResponse(content="Corrected threshold description.", tool_calls=[], usage={}, finish_reason="stop")
+            call = {"id": f"read-{len(seen)}", "type": "function", "function": {
+                "name": "read_artifact", "arguments": json.dumps({"artifact_id": item["id"]})}}
+            return LLMResponse(content="", tool_calls=[call], usage={}, finish_reason="tool_calls")
+
+    messages = [opening_system_prompt("Read the record."), LLMMessage(role="user", content="Check this sentence.")]
+    asyncio.run(agent_loop.run_loop(NodeHarness(node_type="postprocess", tools=["read_artifact"], max_turns=4),
+                                    state, messages, Reader()))
+    assert len(source_bytes) == 2 and source_bytes[0] == source_bytes[1]
+    records = [json.loads(line) for line in (state.root/"transcript.jsonl").read_text().splitlines()]
+    assert [row["reused_exact_read"] for row in records if row["event"] == "tool_call_cache_hit"] == [True]
+
+
+def test_background_projection_does_not_cross_a_caller_or_incomplete_parallel_call():
+    from dataclasses import replace
+    from core.loop_hooks import LoopHook, place_background_snapshots
+
+    hook = LoopHook(name="read_material", context_slot="source", background_snapshot=True)
+    background = replace(framework_notice("source excerpts"), context_slot="source")
+    calls = [{"id": i, "function": {"name": "read_file", "arguments": "{}"}} for i in ("a", "b")]
+    assistant = LLMMessage(role="assistant", tool_calls=calls)
+    results = [LLMMessage(role="tool", tool_call_id=i, name="read_file", content=i) for i in ("a", "b")]
+    caller = LLMMessage(role="user", content="Use the revised units.")
+    urgent = replace(framework_notice("stop requested"), context_slot="progress_warning")
+    for before in [[assistant, results[0], background], [assistant, *results, caller, background]]:
+        assert place_background_snapshots([hook], before) == before
+    before = [caller, assistant, *results, urgent, background]
+    assert place_background_snapshots([hook], before) == [caller, background, assistant, *results, urgent]
+    assert before == [caller, assistant, *results, urgent, background]

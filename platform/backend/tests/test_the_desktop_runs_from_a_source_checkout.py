@@ -292,6 +292,7 @@ def test_describe_says_whether_the_running_app_is_the_declared_one(tmp_path) -> 
 @pytest.mark.asyncio
 async def test_the_about_page_can_set_check_and_withdraw_it(runtime_client, monkeypatch, tmp_path) -> None:
     from app.config import settings
+    monkeypatch.setattr("app.services.diagnostics_process._RESTARTING", False)
 
     src = _checkout(tmp_path)
     data_root = tmp_path / "data"
@@ -327,15 +328,20 @@ async def test_the_about_page_can_set_check_and_withdraw_it(runtime_client, monk
 
 
 @pytest.mark.asyncio
-async def test_restart_without_anything_to_restart_for_is_still_refused(runtime_client, monkeypatch, tmp_path) -> None:
+async def test_unchanged_source_can_still_be_restarted_for_maintenance(runtime_client, monkeypatch, tmp_path) -> None:
     from app.config import settings
+    monkeypatch.setattr("app.services.diagnostics_process._RESTARTING", False)
 
     monkeypatch.setattr(settings, "profile", "personal")
     monkeypatch.setattr(settings, "platform_data_root", str(tmp_path / "data"))
     client, _ = runtime_client
     token = await _token(client, "researcher@atrium.local")
-    refused = await client.post("/api/v1/update/restart", headers=_headers(token))
-    assert refused.status_code == 409
+    from app.services import self_update as su
+    called = []
+    monkeypatch.setattr(su, "schedule_restart", lambda: called.append(True))
+    restarted = await client.post("/api/v1/update/restart", headers=_headers(token))
+    assert restarted.status_code == 200
+    assert called == [True]
 
 
 @pytest.mark.asyncio

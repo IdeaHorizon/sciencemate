@@ -18,7 +18,6 @@ from core.state import State
 from core.task_contract import TaskContractLog
 from core.tasks import TaskList
 from shared.tools.run_node import (
-    TASK_IDENTITY_REQUIRED_NODES,
     _resolve_task_identity,
     task_identity_mismatch,
 )
@@ -43,21 +42,15 @@ def _a_task_with_contract(st: State):
 # ── 验收 3：生产 Experiment 派发缺身份 → 明确错误 ──────────────────────────
 
 
-def test_dispatching_experiment_without_a_task_is_refused(tmp_path: Path) -> None:
-    st = _state(tmp_path)
-    identity, err = _resolve_task_identity(st, "experiment", None, None)
-    assert identity is None
-    assert err and err["error_code"] == "task_identity_required"
-    # 报错要给出**正确答案**，否则调用方只能猜（而它猜的方向就是别派了）
-    assert "task(action='create'" in err["error"]
-    assert "task_instance_uuid" in err["error"]
+@pytest.mark.parametrize("node_type", ["experiment", "observation", "derivation"])
+def test_ordinary_dispatch_does_not_require_a_model_authored_contract(node_type, tmp_path):
+    identity, err = _resolve_task_identity(_state(tmp_path), node_type, None, None)
+    assert identity is None and err is None
 
 
-@pytest.mark.parametrize("node_type", sorted(TASK_IDENTITY_REQUIRED_NODES))
-def test_the_three_self_claiming_nodes_all_require_it(node_type, tmp_path: Path) -> None:
-    """这三个节点今天都会从全项目冻结 prereg 里自行认领（#1097 §3）。"""
-    _identity, err = _resolve_task_identity(_state(tmp_path), node_type, None, None)
-    assert err and err["error_code"] == "task_identity_required"
+def test_an_explicit_digest_without_its_task_is_a_located_reference_error(tmp_path):
+    identity, err = _resolve_task_identity(_state(tmp_path), "experiment", None, "explicit-digest")
+    assert identity is None and err["error_code"] == "task_identity_incomplete"
 
 
 def test_other_nodes_are_not_blocked(tmp_path: Path) -> None:

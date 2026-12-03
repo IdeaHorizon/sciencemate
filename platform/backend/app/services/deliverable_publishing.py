@@ -1,30 +1,11 @@
-"""自主完成后：把 referee-approved 的冻结 deliverable 接进 changeset/publish 交付链。
+"""Expose canonical node outputs without a scientific publication license.
 
-## 为什么存在
-
-harness 侧 `freeze` 只把产物写进会话分支 Git worktree；后端 Artifact 表（=Artifacts
-面读的东西）只在 `stage_artifact_candidate`→`publish_change_set` 时才有行。两层之间
-**没有任何自动接线** —— 于是 E2E v27/v28/v30 都是「run completed、manuscript 真冻结、
-referee 真批」但 Artifacts 面永远空（[[project_e2e_v30_autonomy_stall]] §5）。
-
-wangd 2026-08-23 定方向：**referee approve 即自动 publish**。本模块在 autonomous +
-completed 的完成流程里，把每个冻结 deliverable：stage 成 changeset 资源 → 按 policy
-issue 必需的 receipt（用 worktree 里的真实证据）→ 交给 publish 转成 durable Artifact 行。
-
-## 哪些是 deliverable：读 harness 的目录模块，不在后端重算
-
-「一个冻结产物算不算 permanent deliverable」的策略在 harness 侧
-（`shared.lib.artifact_policy.is_permanent` + 账本上的冻结事实）。**后端进程
-import 不到 shared**，也不该把那张策略表抄一份到后端（会各自演化、分叉不报错）。
-本模块经契约桥调 `core.catalog.build(worktree)` 取 `is_deliverable` 的条目，正文
-从工作区里那个原生文件读 —— 消费 harness 的分类决定（call it, don't reimplement
-it）。曾经的 `<state>/…/deliverables/` 抄件已删：一份产物一处真身。
-
-## 铁律：证据不足**不发**，绝不伪造 approval
-
-`review_approval` 只在 worktree 里**确实**有一份 verdict=approve 的 referee critique
-审这份 manuscript 时才发；找不到就跳过并如实登记（visible witness），**绝不**凭
-“run 完成了”就造一张批准。负面/缺席的证据是证据，不是批准。
+The catalog and artifact ledger own each file identity. Normal Session delivery
+uses those existing records and the existing checkpoint/publish path; it does
+not mint a parallel legacy ArtifactVersion or require an approving critique.
+Receipts describe observed producer bytes and real review facts. They never
+turn a frozen record, a label or an existing report into scientific validation.
+Explicit user/API Artifact releases retain their separate configured policy.
 """
 from __future__ import annotations
 
@@ -40,9 +21,9 @@ _MANUSCRIPT_TYPES = {"manuscript", "paper_pdf"}
 
 
 def read_frozen_deliverables(worktree_root: Path) -> list[dict[str, Any]]:
-    """工作区里**冻结且永久**的记录 —— 交付物就是它们，没有第二份拷贝。
+    """Compatibility entry point: submitted outputs and legacy frozen records.
 
-    「冻没冻 / 是不是永久 / 伴随文件在哪」全由 harness 的目录模块现算
+    「实际交付阶段 / 是不是永久 / 伴随文件在哪」全由 harness 的目录模块现算
     （`core.catalog`，经契约桥加载），后端只端出去。每项：
     {type, name, content(str), path, produced_by_node_type, created_at, version}。
     """
@@ -59,6 +40,8 @@ def read_frozen_deliverables(worktree_root: Path) -> list[dict[str, Any]]:
             continue
         out.append({
             "type": entry.kind, "name": entry.name, "content": content,
+            "artifact_id": entry.artifact_id, "delivery_basis": entry.delivery_basis,
+            "quality_status": entry.quality_status,
             "path": root / entry.record_path,
             "produced_by_node_type": entry.owner_node,
             "created_at": entry.created_at, "version": entry.version,
@@ -67,155 +50,169 @@ def read_frozen_deliverables(worktree_root: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _verdict_of_critique(rec: dict) -> str:
-    meta = rec.get("metadata") or {}
-    v = meta.get("verdict") or meta.get("recommended_action")
-    if isinstance(v, str) and v:
-        return v.strip().lower()
-    content = rec.get("content")
-    if isinstance(content, str):
-        try:
-            cj = json.loads(content)
-            if isinstance(cj, dict):
-                vv = cj.get("verdict") or cj.get("decision")
-                if isinstance(vv, str):
-                    return vv.strip().lower()
-        except Exception:
-            pass
-    return ""
-
-
 def _workspace_records(worktree_root: Path):
-    """工作区账本（core/ledger，经契约桥）—— 读记录只有这一条路。"""
+    """Read the canonical workspace ledger through its existing bridge."""
     from app.services.harness_contract import ledger_module
-
     return ledger_module().workspace_store(Path(worktree_root))
 
 
-def find_writing_approval(worktree_root: Path) -> dict | None:
-    """找一份 verdict=approve、审 writing 产物的 referee critique。找不到返回 None。"""
-    store = _workspace_records(worktree_root)
-    for head in store.heads().values():
-        if head.artifact_type != "review_critique" or head.produced_by_node_type != "_reviewer":
-            continue
-        rec = store.record(head.artifact_id)
-        if not isinstance(rec, dict):
-            continue
-        content = rec.get("content")
-        source_is_writing = False
-        if isinstance(content, str):
-            try:
-                cj = json.loads(content)
-                source_is_writing = isinstance(cj, dict) and cj.get("source_node_type") == "writing"
-            except Exception:
-                source_is_writing = "writing" in (rec.get("name") or "")
-        if not source_is_writing and "writing" not in (rec.get("name") or ""):
-            continue
-        if _verdict_of_critique(rec) in {"approve", "approved", "accept", "accepted"}:
-            return rec
-    return None
+def plan_receipts(deliverable: dict, worktree_root: Path) -> tuple[list[tuple[str, dict]], list[str]]:
+    """Authenticate a local output; review quality does not grant availability."""
+    if deliverable.get("delivery_basis") == "registered":
+        return _submission_receipts(deliverable, worktree_root)
+    from app.services.harness_imports import harness_module
+    ledger = harness_module("core.ledger")
+    artifact_id = deliverable.get("artifact_id")
+    if not artifact_id:
+        return [], ["canonical artifact identity is unavailable"]
+    try:
+        store = _workspace_records(worktree_root)
+        head = store.heads().get(artifact_id)
+        record = store.record(artifact_id)
+    except (OSError, ValueError) as exc:
+        return [], [f"canonical artifact record is unavailable: {type(exc).__name__}"]
+    if (head is None or head.artifact_id != artifact_id or not isinstance(record, dict)
+            or record.get("type") != deliverable.get("type")
+            or record.get("version") != deliverable.get("version")
+            or record.get("content") != deliverable.get("content")
+            or record.get("content_hash") != ledger.sha256_text(record.get("content") or "")):
+        return [], ["canonical artifact bytes or version no longer match"]
+    return [("producer_version", {
+        "artifact_id": artifact_id, "version": record["version"],
+        "content_hash": record["content_hash"],
+        "produced_by_node_type": record.get("produced_by_node_type"),
+        "delivery_basis": deliverable.get("delivery_basis") or "frozen",
+        "scientific_validation": "not_assessed",
+    })], []
 
 
-def find_writing_validation(worktree_root: Path) -> dict | None:
-    """找一份 writing_validation_report（存在即视为 writing 侧验证通过，freeze 前置）。"""
-    store = _workspace_records(worktree_root)
-    for head in store.heads().values():
-        if head.artifact_type == "writing_validation_report":
-            rec = store.record(head.artifact_id)
-            if isinstance(rec, dict):
-                return rec
-    return None
+def _submission_receipts(deliverable: dict, worktree: Path) -> tuple[list[tuple[str, dict]], list[str]]:
+    """Use the actual producer submission; never invent a legacy validation report.
 
-
-def plan_receipts(
-    deliverable: dict, worktree_root: Path
-) -> tuple[list[tuple[str, dict]], list[str]]:
-    """规划一个 deliverable 要发的 receipt。
-
-    返回 (receipts, missing)。missing 非空 ⇒ 证据不足，**不该** publish（不伪造）。
+    Files can be delivered without a scientific approval. An authentic native
+    review is attached as an observation; unavailable/mismatched review data
+    does not invalidate authenticated producer bytes or fabricate an approval.
     """
-    atype = deliverable["type"]
-    name = deliverable["name"]
-    receipts: list[tuple[str, dict]] = []
-    missing: list[str] = []
-
-    if atype in _MANUSCRIPT_TYPES:
-        wv = find_writing_validation(worktree_root)
-        if wv is not None:
-            receipts.append(("writing_validation", {
-                "passed": True,
-                "basis": f"writing_validation_report present ({wv.get('name')})",
-                "artifact": name,
-            }))
-        else:
-            missing.append("writing_validation: no writing_validation_report found")
-        approval = find_writing_approval(worktree_root)
-        if approval is not None:
-            receipts.append(("review_approval", {
-                "decision": "approve",
-                "verdict": "approve",
-                "basis": f"referee critique verdict=approve ({approval.get('name')})",
-                "reviewer_run": approval.get("produced_by_run_id"),
-                "artifact": name,
-            }))
-        else:
-            missing.append("review_approval: no approving referee critique found")
-    else:
-        receipts.append(("producer_validation", {
-            "passed": True,
-            "basis": "frozen by producing node (promoted to deliverables)",
-            "artifact": name,
+    from app.services.harness_imports import harness_module
+    delivery = harness_module("core.artifact_delivery")
+    ledger = harness_module("core.ledger")
+    store = _workspace_records(worktree)
+    artifact_id = deliverable.get("artifact_id") or ""
+    record = store.record(artifact_id)
+    if (not isinstance(record, dict) or record.get("version") != deliverable.get("version")
+            or record.get("type") != deliverable.get("type")
+            or record.get("content") != deliverable.get("content")):
+        return [], ["selected submission version or bytes no longer match"]
+    status = delivery.submission_status(record, worktree)
+    if not status["registered"]:
+        return [], status["errors"] or ["producer submission is unavailable"]
+    meta = record.get("metadata") or {}
+    receipts = [("producer_submission", {"artifact_id": artifact_id,
+        "version": record["version"], "content_hash": record["content_hash"],
+        "quality_status": status["stage"], "delivery_format": meta.get("delivery_format"),
+        "source_revision": meta.get("source_revision"), "pdf_sha256": meta.get("pdf_sha256"),
+        "producer_run_id": status["submitted_by_run_id"],
+        "known_gaps": meta.get("known_gaps") or []})]
+    if record.get("type") not in _MANUSCRIPT_TYPES:
+        return receipts, []
+    review = meta.get("native_review") or {}
+    if not review:
+        return receipts, []
+    def unverified_review(reason):
+        receipts.append(("review_observation", {
+            "status": "unverified", "reason": reason,
+            "artifact_id": review.get("artifact_id") if isinstance(review, dict) else None,
         }))
-    return receipts, missing
+        return receipts, []
+
+    if not isinstance(review, dict):
+        return unverified_review("native review metadata is not an object")
+    review_id = review.get("artifact_id")
+    if not isinstance(review_id, str) or not review_id:
+        return unverified_review("native review identity is unavailable")
+    try:
+        critique = store.record(review_id) or {}
+    except (OSError, TypeError, ValueError):
+        return unverified_review("native review record is unavailable")
+    if not isinstance(critique, dict):
+        return unverified_review("native review record is unavailable")
+    # Authenticate optional review bytes before interpreting their nested
+    # lookup keys. A damaged critique must not block genuine producer files.
+    if (critique.get("type") != "review_critique" or critique.get("produced_by_node_type") != "_reviewer"
+            or critique.get("produced_by_run_id") != review.get("reviewer_run_id")
+            or critique.get("version") != review.get("version")
+            or critique.get("content_hash") != review.get("content_hash")
+            or not isinstance(critique.get("content"), str)
+            or critique.get("content_hash") != ledger.sha256_text(critique["content"])):
+        return unverified_review("native review bytes or version no longer match")
+    try:
+        native = json.loads(critique.get("content") or "{}")
+    except (TypeError, ValueError):
+        native = {}
+    if not isinstance(native, dict):
+        native = {}
+    subject = native.get("review_subject") or {}
+    if not isinstance(subject, dict):
+        return unverified_review("native review subject is unavailable")
+    subject_id = subject.get("artifact_id")
+    variants = subject.get("pdf_variant_sha256") or {}
+    if not isinstance(subject_id, str) or not subject_id or not isinstance(variants, dict):
+        return unverified_review("native review source identity is unavailable")
+    try:
+        snapshot = store.record(subject_id) or {}
+    except (OSError, TypeError, ValueError):
+        return unverified_review("native review source record is unavailable")
+    critique_meta = critique.get("metadata") or {}
+    snapshot_meta = snapshot.get("metadata") or {} if isinstance(snapshot, dict) else {}
+    if (not isinstance(snapshot, dict) or not isinstance(critique_meta, dict)
+            or not isinstance(snapshot_meta, dict)):
+        return unverified_review("native review source identity is unavailable")
+    if (native.get("_composed_by") != "compose_review_critique"
+            or critique_meta.get("source_node_type") != "writing"
+            or critique_meta.get("artifact_under_review") != subject.get("artifact_id")
+            or subject != review.get("review_subject") or subject != critique_meta.get("review_subject")
+            or snapshot.get("version") != subject.get("version")
+            or snapshot.get("content_hash") != subject.get("content_hash")
+            or snapshot.get("content_hash") != ledger.sha256_text(snapshot.get("content") or "")
+            or snapshot_meta.get("source_revision") != meta.get("source_revision")
+            or variants.get("primary") != str(meta.get("pdf_sha256") or "").removeprefix("sha256:")
+            or native.get("verdict") != review.get("verdict")):
+        return unverified_review("native review is unavailable or no longer matches this submitted version")
+    incomplete = bool(review.get("review_incomplete") or critique_meta.get("review_incomplete"))
+    receipts.append(("native_review", {"artifact_id": review["artifact_id"],
+        "version": review["version"], "content_hash": review["content_hash"],
+        "review_subject": subject, "verdict": review["verdict"],
+        "reviewer_run_id": review["reviewer_run_id"],
+        "review_incomplete": incomplete}))
+    if (not incomplete
+            and str(review["verdict"]).lower() in {"approve", "approved", "accept", "accepted"}):
+        receipts.append(("review_approval", {"decision": "approve", "verdict": review["verdict"],
+            "basis": "exact native critique bound to submitted source and PDF", "artifact_id": artifact_id,
+            "reviewer_run": review["reviewer_run_id"]}))
+    return receipts, []
 
 
 async def stage_and_publish_deliverables(
-    db,
-    *,
-    project,
-    session,
-    user,
-    state_root: Path,
-    worktree_root: Path,
+    db, *, project, session, user, state_root: Path, worktree_root: Path,
 ) -> dict[str, Any]:
-    """scan（读 harness 已 promote 的集）→ 逐个 (stage + issue receipts)。
+    """Collect existing canonical outputs for the caller's normal publish path.
 
-    **不在这里 publish**（publish 由调用方既有 auto-publish 段负责，避免双发）。
-    证据不足的 deliverable 跳过并回报 skipped，调用方据此发 visible witness。
+    Node files already have a producer identity and a Session checkpoint. A
+    second ArtifactVersion would duplicate that authority. Changed/unavailable
+    identities are disclosed; missing or negative review is not a file license.
     """
-    from app.services.session_changes import stage_artifact_candidate
-
     delivered: list[str] = []
     skipped: list[dict] = []
-    errors: list[dict] = []
     evidence: dict[str, list[str]] = {}
-
-    for d in read_frozen_deliverables(worktree_root):
-        receipts, missing = plan_receipts(d, worktree_root)
+    for item in read_frozen_deliverables(worktree_root):
+        receipts, missing = plan_receipts(item, worktree_root)
         if missing:
-            skipped.append({"name": d["name"], "type": d["type"], "reason": "; ".join(missing)})
+            skipped.append({"name": item["name"], "type": item["type"], "reason": "; ".join(missing)})
             continue
-        try:
-            version = await stage_artifact_candidate(
-                db, project=project, session=session, user=user,
-                artifact_id=None, name=d["name"], artifact_type=d["type"],
-                resource_key=f"artifact:{d['type']}:{d['name']}",
-                content=d["content"], mime_type="text/plain",
-                description=(
-                    f"auto-staged frozen deliverable ({d['type']}) on autonomous completion"
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors.append({"name": d["name"], "stage_error": f"{type(exc).__name__}: {exc}"})
-            continue
-        # 收据随发布那次提交写成 commit trailer（见 `_evidence_trailers`）。
-        # 从前它们是 `artifact_receipts` 表里的行 —— 而 `write_receipt` 早就
-        # 同时写进 git 了，表是投影。证据跟着它证明的那次提交走，比跟着一张
-        # 表走更难失散：仓库在，证据就在。
-        evidence[f"{d['type']}:{d['name']}"] = [rtype for rtype, _ in receipts]
-        delivered.append(f"{d['type']}:{d['name']}")
-
-    return {"delivered": delivered, "skipped": skipped, "errors": errors, "evidence": evidence}
+        key = f"{item['type']}:{item['name']}"
+        evidence[key] = [kind for kind, _ in receipts]
+        delivered.append(key)
+    return {"delivered": delivered, "skipped": skipped, "errors": [], "evidence": evidence}
 
 
 # ── ③ 触发对账：按 DB 完成状态补发，不靠 execute_local_turn 尾部 ──────────────
@@ -308,9 +305,8 @@ def _delivery_marker(run_id: str) -> str:
 def _publish_message(marker: str, evidence: dict[str, list[str]]) -> str:
     """发布提交的 message：给人的第一行 + 给机器的几条 trailer。
 
-    证据（producer_validation / writing_validation / review_approval）从前是
-    `artifact_receipts` 表里的行。它们跟着**它们证明的那次提交**走，比跟着一张
-    表走更难失散：仓库还在，证据就在；换一个库、清一次数据，证据不跟着没。
+    记录实际 producer 版本、submission 和已核验身份的审读种类。
+    这些 trailer 说明该次提交附带了什么记录，不宣称科学结论已经通过验证。
     """
     lines = [marker]
     for name, kinds in sorted(evidence.items()):
@@ -474,10 +470,11 @@ async def deliver_completed_run(
     user,
     state_root: Path,
 ) -> dict[str, Any] | None:
-    """幂等交付**一个**已完成 root run 的冻结 deliverable。
+    """幂等保存一个已完成 root run 的实际工作与输出。
 
     已交付（存在 _delivery_marker 的 revision）→ 返回 None，不重复发。
-    否则：④ flush 脏 MEMORY.md → stage（复用 #657，证据不足不发）→ publish。
+    否则：flush 脏 MEMORY.md → 读取实际文件身份与观察 → 走既有 Session publish。
+    publish 的真实权限、HEAD 与冲突规则保持不变，不以科学审批决定文件可用性。
     """
     from fastapi import HTTPException
     from sqlalchemy import select

@@ -19,11 +19,13 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from functools import lru_cache
 from typing import Iterable
 
 import numpy as np
@@ -74,7 +76,8 @@ def _ids_path(entity: str, scope: str, project_id: str | None = None) -> Path:
 
 @contextlib.contextmanager
 def _file_lock(path: Path):
-    with filelock.exclusive(path.with_suffix(path.suffix + ".lock")):
+    # Both entities and their manifest form one index generation.
+    with filelock.exclusive(path.parent / ".index.lock"):
         yield
 
 
@@ -85,7 +88,8 @@ def read_manifest(scope: str, project_id: str | None = None) -> dict | None:
     if not p.exists():
         return None
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        value = json.loads(p.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
     except (json.JSONDecodeError, OSError) as e:
         log.warning("manifest %s read failed: %s", p, e)
         return None
@@ -112,7 +116,12 @@ def expected_signature(client: EmbeddingClient | None = None) -> str:
 
 
 def should_rebuild(scope: str, project_id: str | None = None,
-                    client: EmbeddingClient | None = None) -> bool:
+                    client: EmbeddingClient | None = None, *, check_source: bool = True) -> bool:
+    with _file_lock(_vectors_path("claims", scope, project_id)):
+        return _should_rebuild_unlocked(scope, project_id, client, check_source=check_source)
+
+
+def _should_rebuild_unlocked(scope, project_id=None, client=None, *, check_source=True):
     """启动时调：manifest 缺失或 signature 不匹配。
 
     True → 调 rebuild_all_for_scope。
@@ -121,13 +130,75 @@ def should_rebuild(scope: str, project_id: str | None = None,
     if m is None:
         return True
     sig = m.get("signature")
-    return sig != expected_signature(client)
+    if sig != expected_signature(client):
+        return True
+    if check_source and m.get("source_fingerprints") != _source_fingerprints(scope, project_id):
+        return True
+    for entity in SUPPORTED_ENTITIES:
+        try:
+            expected = (m.get("index_integrity") or {}).get(entity)
+            if not expected or expected != _index_fingerprint(entity, scope, project_id):
+                return True
+            vectors, ids = _load_index_unlocked(entity, scope, project_id)
+            if len(ids) != m.get("entities", {}).get(entity, {}).get("count"):
+                return True
+            if vectors.ndim != 2 or vectors.shape[1] != m.get("dim"):
+                return True
+        except (OSError, ValueError, TypeError, KeyError):
+            return True
+    return False
+
+
+def _source_fingerprints(scope, project_id=None):
+    base = _paths_org_root() if scope == "org" else _paths_project_dir(project_id)
+    result = {}
+    for entity in SUPPORTED_ENTITIES:
+        path = base / f"kb_{entity}.jsonl"
+        result[entity] = _embedding_source_digest(str(path), entity, _file_digest(path)) if path.exists() else None
+    if scope == "project":
+        dependency = _paths_org_root() / "kb_concepts.jsonl"
+        result["org_concepts"] = _embedding_source_digest(str(dependency), "concepts", _file_digest(dependency)) if dependency.exists() else None
+    return result
+
+
+@lru_cache(maxsize=128)
+def _embedding_source_digest(path, entity, generation):
+    # Usage counters, provenance annotations and revision timestamps are not
+    # embedding inputs. Updating them must not re-embed the entire library.
+    fields = ("id", "canonical_name", "concept_type", "aliases", "description") if entity == "concepts" else (
+        "id", "claim_type", "claim_text", "concept_ids", "scope_dimensions", "predicted_outcome",
+        "falsification_criteria_structured", "falsification_criteria_text", "source_claim_ids", "sources",
+        "dont_repeat_reason", "reason")
+    records = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    projection = [{k: record[k] for k in fields if k in record} for record in records]
+    return hashlib.sha256(json.dumps(projection, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _file_digest(path):
+    stat = path.stat()
+    return _digest_at_stat(str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+@lru_cache(maxsize=256)
+def _digest_at_stat(path, device, inode, size, modified, changed):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _index_fingerprint(entity, scope, project_id=None):
+    return {"vectors": _file_digest(_vectors_path(entity, scope, project_id)),
+            "ids": _file_digest(_ids_path(entity, scope, project_id))}
 
 
 # ── Vectors + ids 读写 ────────────────────────────────────────────────────
 
 def load_index(entity: str, scope: str,
                 project_id: str | None = None) -> tuple[np.ndarray, list[str]]:
+    with _file_lock(_vectors_path(entity, scope, project_id)):
+        return _load_index_unlocked(entity, scope, project_id)
+
+
+def _load_index_unlocked(entity: str, scope: str,
+                         project_id: str | None = None) -> tuple[np.ndarray, list[str]]:
     """读 (vectors, ids)。空索引返 ((0, dim) ndarray, [])。
 
     dim 来自 manifest（若 vectors.npy 也存在则 prefer 它）。
@@ -151,15 +222,16 @@ def load_index(entity: str, scope: str,
         m = read_manifest(scope, project_id)
         dim = (m or {}).get("dim", 384)
         return np.zeros((0, dim), dtype=np.float32), []
-    if not isinstance(ids, list):
+    if not isinstance(ids, list) or any(not isinstance(k, str) for k in ids):
         log.warning("%s ids 不是列表 —— 当空处理，触发 rebuild", entity)
         m = read_manifest(scope, project_id)
         dim = (m or {}).get("dim", 384)
         return np.zeros((0, dim), dtype=np.float32), []
-    if vectors.shape[0] != len(ids):
+    if (vectors.ndim != 2 or len(set(ids)) != len(ids)
+            or vectors.shape[0] != len(ids) or not np.isfinite(vectors).all()):
         log.warning(
             "%s vectors/ids 长度不一致 (%d vs %d) —— 触发 rebuild",
-            entity, vectors.shape[0], len(ids),
+            entity, vectors.shape[0] if vectors.ndim else 0, len(ids),
         )
         # 返空让 caller 决定 rebuild
         m = read_manifest(scope, project_id)
@@ -200,7 +272,9 @@ def save_index(entity: str, vectors: np.ndarray, ids: list[str],
 
 
 def append_one(entity: str, kb_id: str, vector: np.ndarray,
-                scope: str, project_id: str | None = None) -> None:
+                scope: str, project_id: str | None = None, *,
+                embedding_text: str | None = None, expected_record: dict | None = None,
+                expected_source: dict | None = None) -> None:
     """追加一个 entity 到索引。已存在 id → 替换那行。
 
     向量假定已 L2-normalized（caller 保证）。
@@ -208,7 +282,15 @@ def append_one(entity: str, kb_id: str, vector: np.ndarray,
     if vector.ndim != 1:
         raise ValueError(f"vector should be 1D, got shape {vector.shape}")
     with _file_lock(_vectors_path(entity, scope, project_id)):
-        vectors, ids = load_index(entity, scope, project_id)
+        if expected_source is not None and expected_source != _source_fingerprints(scope, project_id):
+            return  # A newer source committed while this embedding was computed.
+        if expected_record is not None:
+            base = _paths_org_root() if scope == "org" else _paths_project_dir(project_id)
+            records = _read_source(base / f"kb_{entity}.jsonl")
+            current = next((r for r in records if r.get("id") == kb_id), None)
+            if current != expected_record:
+                return
+        vectors, ids = _load_index_unlocked(entity, scope, project_id)
         if kb_id in ids:
             idx = ids.index(kb_id)
             vectors[idx] = vector
@@ -219,6 +301,7 @@ def append_one(entity: str, kb_id: str, vector: np.ndarray,
             else:
                 vectors = np.vstack([vectors, vector.reshape(1, -1)])
         _save_index_unlocked(entity, vectors, ids, scope, project_id)
+        _refresh_manifest(entity, scope, project_id, len(ids), kb_id=kb_id, embedding_text=embedding_text)
 
 
 def append_many(entity: str, items: list[tuple[str, np.ndarray]],
@@ -227,7 +310,7 @@ def append_many(entity: str, items: list[tuple[str, np.ndarray]],
     if not items:
         return
     with _file_lock(_vectors_path(entity, scope, project_id)):
-        vectors, ids = load_index(entity, scope, project_id)
+        vectors, ids = _load_index_unlocked(entity, scope, project_id)
         id_to_idx = {kid: i for i, kid in enumerate(ids)}
         new_vecs: list[np.ndarray] = []
         new_ids: list[str] = []
@@ -247,6 +330,56 @@ def append_many(entity: str, items: list[tuple[str, np.ndarray]],
                 vectors = np.vstack([vectors, new_block])
             ids = ids + new_ids
         _save_index_unlocked(entity, vectors, ids, scope, project_id)
+        _refresh_manifest(entity, scope, project_id, len(ids))
+
+
+def _read_source(path):
+    records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+    if any(not isinstance(r, dict) for r in records):
+        raise ValueError(f"Invalid KB object: {path.name}")
+    return records
+
+
+def _expected_record_fingerprints(scope, project_id=None):
+    from core.kb_embedding_text import claim_to_embed_text, concept_to_embed_text
+    base = _paths_org_root() if scope == "org" else _paths_project_dir(project_id)
+    concepts = _read_source(base / "kb_concepts.jsonl")
+    claims = _read_source(base / "kb_claims.jsonl")
+    all_concepts = {r["id"]: r for r in _read_source(_paths_org_root() / "kb_concepts.jsonl") + concepts}
+    all_claims = {r["id"]: r for r in _read_source(_paths_org_root() / "kb_claims.jsonl") + claims}
+    return {"concepts": {r["id"]: hashlib.sha256(concept_to_embed_text(r).encode()).hexdigest() for r in concepts},
+            "claims": {r["id"]: hashlib.sha256(claim_to_embed_text(r, concept_lookup=all_concepts.get,
+                       claim_lookup=all_claims.get).encode()).hexdigest() for r in claims}}
+
+
+def _refresh_manifest(entity, scope, project_id, count, *, kb_id=None, embedding_text=None):
+    manifest = read_manifest(scope, project_id)
+    if not manifest:
+        return
+    manifest.setdefault("entities", {}).setdefault(entity, {})["count"] = count
+    manifest.setdefault("index_integrity", {})[entity] = _index_fingerprint(entity, scope, project_id)
+    if kb_id is not None and embedding_text is not None:
+        manifest.setdefault("record_fingerprints", {}).setdefault(entity, {})[kb_id] = hashlib.sha256(embedding_text.encode()).hexdigest()
+    elif kb_id is not None:
+        manifest.setdefault("record_fingerprints", {}).setdefault(entity, {}).pop(kb_id, None)
+    else:
+        manifest.setdefault("record_fingerprints", {})[entity] = {}
+    base = _paths_org_root() if scope == "org" else _paths_project_dir(project_id)
+    before = _source_fingerprints(scope, project_id)
+    complete = True
+    for ent in SUPPORTED_ENTITIES:
+        source = base / f"kb_{ent}.jsonl"
+        records = [json.loads(line) for line in source.read_text().splitlines() if line.strip()] if source.exists() else []
+        _, indexed = _load_index_unlocked(ent, scope, project_id)
+        if {r.get("id") for r in records} != set(indexed):
+            complete = False
+    after = _source_fingerprints(scope, project_id)
+    expected = _expected_record_fingerprints(scope, project_id)
+    if complete and before == after and manifest.get("record_fingerprints") == expected:
+        manifest["source_fingerprints"] = before
+    else:
+        manifest.pop("source_fingerprints", None)
+    write_manifest(manifest, scope, project_id)
 
 
 # ── Query ──────────────────────────────────────────────────────────────────
@@ -305,13 +438,14 @@ def query_across_scopes(
     project_id: str | None = None,
     exclude_ids: Iterable[str] = (),
     min_cosine: float = 0.0,
+    scopes: tuple[str, ...] = ("project", "org"),
 ) -> list[tuple[str, float, str]]:
     """跨 org + project 查。返 [(kb_id, cosine, scope), ...]。
 
     用法：write_kb 时 dedup 想跨 scope 查（因为 jsonl list_kb 也跨 scope 取）。
     """
     out: list[tuple[str, float, str]] = []
-    for sc in ("project", "org"):
+    for sc in scopes:
         if sc == "project" and project_id is None:
             continue
         try:
@@ -337,6 +471,11 @@ def rebuild_scope(
     *,
     client: EmbeddingClient | None = None,
 ) -> dict:
+    with _file_lock(_vectors_path("claims", scope, project_id)):
+        return _rebuild_scope_unlocked(scope, project_id, client=client)
+
+
+def _rebuild_scope_unlocked(scope, project_id=None, *, client=None):
     """从 jsonl 全量重 embed。manifest 自动刷。
 
     返：stats dict {entities: {claims: count, concepts: count}}
@@ -368,10 +507,13 @@ def rebuild_scope(
                 continue
             try:
                 out.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Corrupt KB source: {path.name}") from exc
+            if not isinstance(out[-1], dict):
+                raise ValueError(f"Invalid KB object: {path.name}")
         return out
 
+    source_fingerprints = _source_fingerprints(scope, project_id)
     concepts = _read_jsonl_file(base / "kb_concepts.jsonl")
     claims = _read_jsonl_file(base / "kb_claims.jsonl")
 
@@ -388,22 +530,24 @@ def rebuild_scope(
     def concept_lookup(cid: str):
         return all_concepts.get(cid)
 
-    claim_by_id = {cl.get("id"): cl for cl in claims}
+    claim_by_id = {cl.get("id"): cl for cl in _read_source(_paths_org_root() / "kb_claims.jsonl") + claims}
 
     def claim_lookup(cid: str):
         return claim_by_id.get(cid)
 
     stats: dict[str, int] = {}
+    record_fingerprints = {"concepts": {}, "claims": {}}
 
     # Concepts
     if concepts:
         texts = [concept_to_embed_text(rec) for rec in concepts]
         vecs = emb_client.embed(texts)
         ids = [rec["id"] for rec in concepts]
-        save_index("concepts", vecs, ids, scope, project_id)
+        record_fingerprints["concepts"] = {key: hashlib.sha256(text.encode()).hexdigest() for key, text in zip(ids, texts)}
+        _save_index_unlocked("concepts", vecs, ids, scope, project_id)
         stats["concepts"] = len(ids)
     else:
-        save_index("concepts", np.zeros((0, emb_client.dim), dtype=np.float32), [],
+        _save_index_unlocked("concepts", np.zeros((0, emb_client.dim), dtype=np.float32), [],
                     scope, project_id)
         stats["concepts"] = 0
 
@@ -419,10 +563,11 @@ def rebuild_scope(
         ]
         vecs = emb_client.embed(texts)
         ids = [cl["id"] for cl in claims]
-        save_index("claims", vecs, ids, scope, project_id)
+        record_fingerprints["claims"] = {key: hashlib.sha256(text.encode()).hexdigest() for key, text in zip(ids, texts)}
+        _save_index_unlocked("claims", vecs, ids, scope, project_id)
         stats["claims"] = len(ids)
     else:
-        save_index("claims", np.zeros((0, emb_client.dim), dtype=np.float32), [],
+        _save_index_unlocked("claims", np.zeros((0, emb_client.dim), dtype=np.float32), [],
                     scope, project_id)
         stats["claims"] = 0
 
@@ -438,6 +583,9 @@ def rebuild_scope(
             for ent in SUPPORTED_ENTITIES
         },
     }
+    manifest["source_fingerprints"] = source_fingerprints
+    manifest["record_fingerprints"] = record_fingerprints
+    manifest["index_integrity"] = {ent: _index_fingerprint(ent, scope, project_id) for ent in SUPPORTED_ENTITIES}
     write_manifest(manifest, scope, project_id)
     log.info("Rebuild done for scope=%s: %s", scope, stats)
     return stats

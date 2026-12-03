@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from nodes.experiment.tools.resource_manager import (  # noqa: E402
-    _identity_preflight_lines, _script_preview,
+    _identity_preflight_lines, _script_preview, _script_for,
 )
 
 
@@ -71,6 +71,19 @@ def test_directory_service_that_denies_the_user_still_fails_closed(tmp_path):
     assert result.returncode == 86
     assert "reason=nss_lookup" in result.stderr
     assert "PAYLOAD_RAN" not in result.stdout
+
+
+def test_local_owned_payload_uses_actual_backend_identity_without_an_nss_gate(tmp_path):
+    workdir = tmp_path / "owned_workspace"
+    workdir.mkdir()
+    script = _script_for(
+        "local", "printf actual > result.txt; echo PAYLOAD_RAN", "local", 1, 1, 0,
+        1.0, 1, None, None, None, str(workdir))
+    result = _run(script, fake_getent="#!/bin/sh\nexit 2\n", tmp=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (workdir / "result.txt").read_text() == "actual"
+    assert "PAYLOAD_RAN" in result.stdout
+    assert "HARNESS_IDENTITY_PREFLIGHT" not in script
 
 
 def test_uid_mismatch_still_fails_closed(tmp_path):

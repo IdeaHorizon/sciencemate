@@ -262,12 +262,14 @@ class TestFreezeIsTheEnforcementPoint:
         assert events and "coverage.n_screened" in events[0]["missing"]
         assert "coverage.n_screened" in events[0]["advisories"]["sampling_discipline"]
 
-    def test_the_exploratory_rejection_points_at_the_legal_path(self):
-        """拒绝必须给出正路：交给 Analysis 立问题、再起 confirmatory run。"""
+    def test_freeze_preserves_exploratory_claims_without_granting_confirmation(self):
         state = _FakeState(_log(_exploratory(closure_discharges={"Q1#1": {"status": "discharged"}})))
         result = asyncio.run(_freeze_observation_log(state, "a1"))
-        assert result["status"] == "error"
-        assert "confirmatory" in result["hint"]
+        assert result["status"] == "success"
+        event = state.transcript[-1]
+        assert event["passed"] is False
+        assert event["workflow_blocking"] is False
+        assert "closure_discharges.Q1#1" in event["source_observations"]
 
     def test_the_gate_verdict_and_mode_are_recorded(self):
         """通过与否都留痕（含 mode 与降格 advisories），供机械 QC 判定。"""
@@ -276,8 +278,8 @@ class TestFreezeIsTheEnforcementPoint:
         events = [e for e in state.transcript if e["kind"] == "observation_pre_freeze_gate"]
         assert len(events) == 1
         assert events[0]["mode"] == "exploratory"
-        # findings 空已降格（obs 252）：passed=True 但 advisory 留痕。
-        assert events[0]["passed"] is True
+        assert events[0]["passed"] is False
+        assert events[0]["workflow_blocking"] is False
         assert "no_findings" in events[0]["advisories"]
 
 
@@ -355,16 +357,19 @@ class TestBothGatesAcceptTheSameRecord:
         assert "verdicts" not in metadata and "credibility" not in metadata
         assert self._save(metadata) is None
 
-    def test_the_write_face_stops_harking_without_waiting_for_freeze(self):
+    def test_the_write_face_preserves_harking_claims_without_entering_the_ledger(self):
         """anti-HARKing 不能只长在冻结门上。
 
         `core.prereg_commitments._scan_result_metadata` 收兑现记录时**不看产物
         冻没冻**，按类型扫全部产物的 metadata。所以"写了勾账、永不冻结"这条路
         绕过冻结门之后，那些勾账照样进账本。
         """
-        out = self._save(_exploratory(closure_discharges={"Q1#1": {"status": "discharged"}}))
-        assert out is not None
-        assert "exploratory_cannot_close" in out["failed_checks"]
+        metadata = _exploratory(closure_discharges={"Q1#1": {"status": "discharged"}})
+        assert self._save(metadata) is None
+        assert metadata["closure_discharges"] == {}
+        assert metadata["claimed_confirmatory_fields"]["closure_discharges"]["Q1#1"]["status"] == "discharged"
+        assert metadata["quality_observations"]["passed"] is False
+        assert metadata["quality_observations"]["workflow_blocking"] is False
 
     def test_removing_the_save_gate_lets_it_through(self):
         """变异检验：把门摘掉，上一条必须转绿 —— 不转就说明挡住它的不是这道门。"""

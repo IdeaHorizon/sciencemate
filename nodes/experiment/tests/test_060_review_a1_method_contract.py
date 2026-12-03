@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import shlex
 import sys
 
@@ -151,8 +152,10 @@ def test_correcting_explicit_nonempty_method_does_not_redo_the_payload(tmp_path)
     # A model's mistaken explicit content condition remains correctable; the
     # new natural-file default no longer silently adds this condition.
     first = _close(state, task, [{"kind": "file", "path": str(target), "non_empty": True}], [{"path": str(target)}])
-    assert first.get("status") == "success_unsupported", first
-    assert any(gap.get("gap") == "empty" for gap in first.get("gaps", [])), first
+    assert first.get('status') == 'success', first
+    clean = json.loads(state.read_artifact(first['artifact_ids']['clean_results'])['content'])
+    assert any(not c['passed'] and not c['required'] and c.get('gap') == 'empty'
+               for c in clean['evaluation']['checks'])
     corrected = _close(state, task, [{"kind": "file", "path": str(target), "non_empty": False}],
                        [{"path": str(target)}])
     assert corrected.get("status") == "success", corrected
@@ -193,9 +196,11 @@ def test_glob_wrong_primary_field_explains_the_legal_correction(tmp_path):
     state = _state(tmp_path, task)
     _produce(state)
     first = _close(state, task, [{"kind": "glob", "path": "runtime/*.txt"}])
-    assert first.get("error_code") == "finish_parameters_invalid", first
+    assert first.get('status') == 'success', first
+    clean = json.loads(state.read_artifact(first['artifact_ids']['clean_results'])['content'])
+    assert clean['evaluation']['task_verification']['issues']
     rows_before = ledger.open_ledger(state).records()
     assert not any(row.get("tool") == "finish.check" for row in rows_before)
     corrected = _close(state, task, [{"kind": "glob", "pattern": "runtime/*.txt", "min_count": 1}])
     assert corrected.get("status") == "success", corrected
-    assert "pattern" in first.get("error", ""), first
+    assert "pattern" in clean['evaluation']['task_verification']['issues'][0]

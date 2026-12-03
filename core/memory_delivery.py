@@ -50,7 +50,8 @@ def _truncate(text: str, cap: int) -> str:
     raw = text.encode("utf-8")
     if len(raw) <= cap:
         return text
-    return raw[:cap].decode("utf-8", errors="ignore") + f"\n…（已截断到 {cap} 字节）"
+    suffix = f"\n…（摘录；全文用 memory_recall，预算 {cap} 字节）"
+    return raw[:max(0, cap - len(suffix.encode()))].decode("utf-8", errors="ignore") + suffix
 
 
 # ── 通道 1：宪法 ────────────────────────────────────────────────────────────
@@ -132,7 +133,7 @@ def situation_block(state: Any, node_type: str) -> str | None:
 
 
 def onboarding_slice(state: Any, node_type: str,
-                     tool_names: Iterable[str] = ()) -> str | None:
+                     tool_names: Iterable[str] = (), *, track_delivery: bool = False) -> str | None:
     """本节点开工时该知道的既往教训。
 
     匹配判据是机械的：`applies_to.nodes` 命中本节点，或 `applies_to.tools`
@@ -147,12 +148,24 @@ def onboarding_slice(state: Any, node_type: str,
     hits.sort(key=lambda e: (not e.defect, -e.seen))
 
     out = [ONBOARDING_HEADING, ""]
+    delivered = []
     for e in hits:
         mark = "⚠️ " if e.defect else ""
         tail = f"（已复发 {e.seen} 次）" if e.seen > 1 else ""
-        out.append(f"- {mark}{e.text}{tail}")
+        text = _truncate(e.text, ONBOARDING_BYTE_CAP // 2)
+        line = f"- [{e.entry_id} rev={e.revision}] {mark}{text}{tail}"
+        if len(("\n".join(out) + "\n" + line).encode()) > ONBOARDING_BYTE_CAP - 450:
+            break
+        out.append(line)
+        delivered.append(e)
     out += ["", "这些是本项目**付过学费**买来的。与你这次的观察冲突时，"
                 "冲突本身值得记下来 —— 用 memory_note。"]
+    import hashlib
+    import json
+    versions = state.hook_state.setdefault("_memory_manual_versions", {}) if track_delivery else {}
+    for entry in delivered:
+        versions[entry.entry_id] = hashlib.sha256(json.dumps(entry.as_dict(), sort_keys=True).encode()).hexdigest()
+    out.append("其余适用条目会在后续轮次送达；完整条件用 memory_recall 按条目 id 读取。")
     return _truncate("\n".join(out), ONBOARDING_BYTE_CAP)
 
 

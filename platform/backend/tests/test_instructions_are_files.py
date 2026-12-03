@@ -170,9 +170,12 @@ async def test_a_session_reads_its_own_branch_not_the_moving_main(runtime_client
         headers=_headers(token), json={"content": "# 第一版"},
     )).status_code == 200
 
+    branch = await client.post(f"/api/v1/projects/{project_id}/workspaces",
+        headers=_headers(token), json={"title": "Explicit instruction branch"})
+    assert branch.status_code == 201, branch.text
     created = await client.post(
         f"/api/v1/projects/{project_id}/sessions", headers=_headers(token),
-        json={"title": "分支即冻结"},
+        json={"title": "分支即冻结", "researchWorkspaceId": branch.json()["id"]},
     )
     assert created.status_code == 201, created.text
     session_id = created.json()["id"]

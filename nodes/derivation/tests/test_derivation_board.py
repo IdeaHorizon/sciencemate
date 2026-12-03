@@ -120,37 +120,10 @@ def test_numeric_only_steps_are_flagged(tmp_path):
 
 # ── 收尾闸 ──────────────────────────────────────────────────────────────────
 
-def test_finish_gate_is_silent_when_nothing_is_red(tmp_path):
-    hook, state = _hooks(), _State(tmp_path)
-    asyncio.run(D._check_step(state, "(a+b)**2", "a**2+2*a*b+b**2"))
-    assert hook.on_before_finish(_Ctx(state)) is None
 
 
-def test_finish_gate_asks_for_an_account_and_names_the_exits(tmp_path):
-    """有红的就在收工前要一次交代，并且**把合法出口列全**。
-
-    这道闸框架侧只放一次，所以它必须一次说清可以怎么做 —— 只说"不许走"
-    而不说"怎么才能走"，调用方唯一能做的就是重试（契约必须送到调用方）。
-    """
-    hook, state = _hooks(), _State(tmp_path)
-    asyncio.run(D._check_step(state, "exp(x+y)", "exp(x)+exp(y)"))
-    msgs = hook.on_before_finish(_Ctx(state))
-    assert msgs, "有验不过的式子却放行了"
-    text = msgs[0].content
-    assert "重验" in text          # 出口 1：修
-    assert "撤掉" in text          # 出口 2：撤
-    assert "findings" in text      # 出口 3：它本身是个发现
-    assert "证否是结果，不是失败" in text
 
 
-def test_finish_gate_clears_after_repair(tmp_path):
-    """修好了就该放行 —— 闸不认"曾经红过"。"""
-    hook, state = _hooks(), _State(tmp_path)
-    asyncio.run(D._check_step(state, "sqrt(x**2)", "x"))
-    assert hook.on_before_finish(_Ctx(state)), "先得真的拦一次"
-    asyncio.run(D._check_step(state, "sqrt(x**2)", "x",
-                              assumptions={"x": "positive"}))
-    assert hook.on_before_finish(_Ctx(state)) is None
 
 
 def test_the_hook_is_wired_into_the_harness():
@@ -232,56 +205,10 @@ class _StateWithPrereg(_State):
         return None
 
 
-def test_finish_gate_asks_about_alignment_even_with_zero_failures(tmp_path):
-    """★ 关键：账本零 failed 时**仍然**要问切题。
-
-    那道真实错题正是 0 次 failed —— 只在有 failed 时才问的话，
-    这道闸对它根本不会触发。
-    """
-    hook = _hooks()
-    state = _StateWithPrereg(
-        tmp_path,
-        proposition="受迫阻尼谐振子**振幅**共振曲线的半高全宽为 sqrt(3)*gamma",
-        main_statement="半高全宽 Δω ≈ γ = ω₀/Q",
-        main_expression="gamma")
-    # 账本干净：没有任何 failed
-    asyncio.run(D._check_step(state, "(a+b)**2", "a**2+2*a*b+b**2"))
-    msgs = hook.on_before_finish(_Ctx(state))
-    assert msgs, "零 failed 时也必须问切题 —— 真实错题正是这个形态"
-    text = msgs[0].content
-    assert "你答的是题目问的那个问题吗" in text
-    assert "振幅" in text, "题目原文要摆出来"
-    assert "Δω ≈ γ" in text or "gamma" in text, "模型的答案也要摆出来"
-    assert "验不出" in text, "要说清工具帮不了这件事"
 
 
-def test_alignment_check_lists_the_discriminating_qualifiers(tmp_path):
-    """提示要点名**限定词**，不能只说一句「请检查是否切题」。
-
-    "是振幅还是功率、是首阶修正还是完整表达式" 这类才是可操作的；
-    泛泛一句"确认切题"等于没说。
-    """
-    hook = _hooks()
-    state = _StateWithPrereg(tmp_path, proposition="某命题",
-                             main_statement="某结果", main_expression="x")
-    asyncio.run(D._check_step(state, "x", "x"))
-    text = hook.on_before_finish(_Ctx(state))[0].content
-    for qualifier in ("振幅还是功率", "首阶修正", "精确闭式"):
-        assert qualifier in text, f"缺少限定词提示：{qualifier}"
 
 
-def test_both_finish_checks_appear_together(tmp_path):
-    """有 failed 时，切题自查与欠账交代**都要出现** —— 闸只放一次，
-    漏掉任何一条就没有第二次机会。
-    """
-    hook = _hooks()
-    state = _StateWithPrereg(tmp_path, proposition="某命题",
-                             main_statement="某结果", main_expression="x")
-    asyncio.run(D._check_step(state, "exp(x+y)", "exp(x)+exp(y)"))   # failed
-    text = hook.on_before_finish(_Ctx(state))[0].content
-    assert "你答的是题目问的那个问题吗" in text
-    assert "验下来**不成立**" in text
-    assert "证否是结果，不是失败" in text
 
 
 def _unfinished_log(tmp_path, *, frozen: bool) -> _StateWithPrereg:
@@ -290,62 +217,12 @@ def _unfinished_log(tmp_path, *, frozen: bool) -> _StateWithPrereg:
                             main_statement="", main_expression="", frozen=frozen)
 
 
-def test_a_log_without_main_result_is_never_silent(tmp_path):
-    """★ 有日志却读不到 main_result 时**必须说话**。
-
-    2026-08-23：这道切题自查上线后第一次真跑完全没出现 —— 那趟的产物根本没写
-    main_result，而当时的代码在这里直接 `return None` 走人。
-    「静默跳过」让一道防线的缺席长得和"检查通过了"一模一样：日志里没有它、
-    报告里也没有它，我差点据此得出"这道提示对模型无效"的结论。
-    """
-    hook = _hooks()
-    state = _unfinished_log(tmp_path, frozen=True)
-    asyncio.run(D._check_step(state, "(a+b)**2", "a**2+2*a*b+b**2"))
-    msgs = hook.on_before_finish(_Ctx(state))
-    assert msgs, "有 derivation_log 却没 main_result —— 这时候静默等于防线不在场"
-    text = msgs[0].content
-    assert "没有 main_result" in text
-    assert "振幅共振曲线" in text, "题目原文仍要摆出来 —— 那是对照的另一半"
-    assert "末步" in text, "要说清为什么不能让下游从末步 claim 里猜"
 
 
-def test_an_unfrozen_log_is_named_at_finish(tmp_path):
-    """未冻结要点名：冻结门查的是承诺兑现，不冻结等于那些检查一次没跑。
-
-    真事故里模型 save 了两次、从没调 freeze_artifact，于是冻结门（连同它查的
-    闭合项对账、主结果验证水平）全程缺席。
-    """
-    hook = _hooks()
-    state = _unfinished_log(tmp_path, frozen=False)
-    asyncio.run(D._check_step(state, "(a+b)**2", "a**2+2*a*b+b**2"))
-    text = hook.on_before_finish(_Ctx(state))[0].content
-    assert "冻结" in text
-    assert "derivation_log__T" in text, "要点名是哪一份没冻"
 
 
-def test_a_frozen_complete_log_gets_no_freeze_nag(tmp_path):
-    """已冻结 + 有 main_result → 只问切题，不再唠叨冻结。
-
-    闸每多说一句不适用的话，真正要读的那句就被稀释一分。
-    """
-    hook = _hooks()
-    state = _StateWithPrereg(tmp_path, proposition="某命题",
-                             main_statement="某结果", main_expression="x",
-                             frozen=True)
-    asyncio.run(D._check_step(state, "x", "x"))
-    text = hook.on_before_finish(_Ctx(state))[0].content
-    assert "你答的是题目问的那个问题吗" in text
-    assert "还没冻结" not in text
 
 
-def test_no_prereg_means_no_alignment_check(tmp_path):
-    """读不到冻结 prereg 就不问 —— 没有"题目"可对照时，
-    强行问一句是噪音（同 fixture 回放 / 独立运行的场景）。
-    """
-    hook = _hooks()
-    state = _State(tmp_path)          # 没有 prereg
-    asyncio.run(D._check_step(state, "(a+b)**2", "a**2+2*a*b+b**2"))
-    assert hook.on_before_finish(_Ctx(state)) is None
 
 
 # ── 替身与真货的契约 ────────────────────────────────────────────────────────
@@ -381,23 +258,11 @@ def test_the_stub_matches_the_real_state_contract(tmp_path):
         "read_artifact 也读不到 metadata —— 那 hook 无论怎么写都拿不到主结果")
 
 
-def test_the_finish_gate_leaves_a_trace_of_what_it_checked(tmp_path):
-    """★ 收尾闸执行过要留痕 —— 「缺席」和「跑了且通过」不能长得一样。
 
-    框架的 finish_gate_blocked 只记 n_messages，而本闸把多条检查合并成一条
-    消息，n_messages 恒为 1。2026-08-23 诊断真事故时，我因此完全无法从
-    transcript 判断切题自查跑没跑，只好去翻 messages_checkpoint。
-    """
-    hook = _hooks()
-    state = _StateWithPrereg(tmp_path, proposition="某命题",
-                             main_statement="某结果", main_expression="x",
-                             frozen=True)
-    asyncio.run(D._check_step(state, "exp(x+y)", "exp(x)+exp(y)"))   # failed
-    hook.on_before_finish(_Ctx(state))
 
-    events = [json.loads(l) for l in state.transcript_path.read_text().splitlines()
-              if l.strip()]
-    traces = [e for e in events if e.get("event") == "derivation_finish_checks"]
-    assert traces, "收尾闸跑了却没留下任何痕迹"
-    assert set(traces[-1]["fired"]) == {"alignment", "open_failures"}, (
-        "留痕要说清**哪几条**检查触发了，只记一个总数等于没记")
+def test_quality_board_has_no_completion_authority(tmp_path):
+    hook, state = _hooks(), _State(tmp_path)
+    asyncio.run(D._check_step(state, "exp(x+y)", "exp(x)+exp(y)"))
+    assert hook.on_before_finish is None
+    message = hook.on_turn_start(_Ctx(state))
+    assert message and "failed=1" in message[0].content

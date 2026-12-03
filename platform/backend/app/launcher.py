@@ -410,6 +410,7 @@ def describe_environment() -> list[tuple[str, str]]:
     """`doctor` 打印的那几行：数据在哪、界面在哪、这台机器守得住什么。"""
     from app import assembly
     from app.config import settings
+    from app.data_root_default import default_data_root
 
     facts = [
         # 名字只用来显示；经装配层取，别处不许自己读档位（那道扫盘闸拦得对，

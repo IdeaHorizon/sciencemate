@@ -32,8 +32,6 @@ def _session(*, rpc_result: dict) -> tuple[_ProjectHarnessSession, list[dict]]:
         project_id="p",
         session_id="c",
         owner_user_id="u",
-        backend_id="b",
-        backend_fingerprint="fp",
         platform_context_hash=None,
         process=None,
         stderr_task=None,

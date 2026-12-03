@@ -8,7 +8,6 @@ import { useLanguage, useT } from "@/shared/i18n";
 import { pushError, pushSuccess } from "@/stores/notification";
 import {
   archiveProjectSession,
-  cancelRun,
   createProjectSession,
   getProjectSession,
   getSessionChangeSet,
@@ -134,11 +133,6 @@ export function useSessionMutations(projectId: string) {
     },
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "归档失败", en: "Could not archive session" })),
   });
-  const cancelActiveRun = useMutation({
-    mutationFn: ({ runId, reason }: { runId: string; reason: string }) => cancelRun(runId, reason),
-    onSuccess: () => { void invalidate(); },
-    onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "停止失败", en: "Could not stop the run" })),
-  });
   const publish = useMutation({
     mutationFn: ({ sessionId, message }: { sessionId: string; message?: string }) =>
       publishSessionChanges(projectId, sessionId, message),
@@ -164,5 +158,5 @@ export function useSessionMutations(projectId: string) {
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "解决冲突失败", en: "Could not resolve the conflict" })),
     onSettled: () => invalidateRevisionState(),
   });
-  return { create, rename, archive, publish, resolveConflict, cancelActiveRun };
+  return { create, rename, archive, publish, resolveConflict };
 }

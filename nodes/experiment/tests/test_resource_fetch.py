@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import hashlib
 import json
@@ -45,12 +47,14 @@ def _run(state: State, **kwargs) -> dict:
     return asyncio.run(fetch._fetch_resource(state=state, **kwargs))
 
 
+@pytest.mark.parametrize("query", ["", "?subset=analysis"])
 def test_networked_file_fetch_sees_only_empty_staging(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str,
 ) -> None:
     """联网只给一次性的取物进程，它唯一可写的是空 staging；curl 自己不跟重定向（#770）。"""
     state = _state(tmp_path)
     payload = b"MOM6 source archive fixture\n"
+    source = "https://codeload.github.com/mom-ocean/MOM6/tar.gz/main"
     seen: dict = {}
 
     async def fake_spawn(*args, **kwargs):
@@ -62,21 +66,23 @@ def test_networked_file_fetch_sees_only_empty_staging(
         return (
             "done",
             0,
-            b'{"url_effective":"https://codeload.github.com/mom-ocean/MOM6/tar.gz/main",'
-            b'"content_type":"application/x-gzip"}',
+            json.dumps({"url_effective": source + query,
+                        "content_type": "application/x-gzip"}).encode(),
             b"",
         )
 
     monkeypatch.setattr(fetch, "spawn_and_wait", fake_spawn)
     result = _run(
         state,
-        url="https://codeload.github.com/mom-ocean/MOM6/tar.gz/main",
+        url=source + query,
         kind="file",
     )
 
     assert result["status"] == "success"
     assert Path(result["destination"]).read_bytes() == payload
     assert result["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert result["url"] == result["final_url"] == source
+    assert result["public_urls_exact"] is (not query)
     assert result["content_type"] == "application/x-gzip"
     assert seen["kwargs"]["network_access"] is True
     assert seen["kwargs"]["readonly_roots"] == []
@@ -812,7 +818,7 @@ def test_retry_backoff_observes_sticky_run_cancellation(
 
     async def cancel_during_sleep(delay_seconds):
         clock[0] += delay_seconds
-        state.hook_state["kill_signal"] = {"reason": "audit stop"}
+        _test_cancellation.execution_for(state).interrupt({"reason": "audit stop"})
 
     monkeypatch.setattr(fetch, "monotonic", lambda: clock[0])
     monkeypatch.setattr(fetch, "spawn_and_wait", transient_failure)

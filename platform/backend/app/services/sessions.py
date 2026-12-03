@@ -1,7 +1,6 @@
 """Transactional Research Session, driver lease, and membership services."""
 
 import logging
-from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 from decimal import Decimal
@@ -15,11 +14,9 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.config import settings
 from app.services import execution_view as _view
 from app.services import run_liveness as _liveness
-from app.models.execution import RunAttempt
 from app.models.execution import REQUIRES_LIVE_RUNTIME_STATUSES
 from app.models.execution import (
     AWAITING_HUMAN_RUN_STATUSES,
-    UNFINISHED_RUN_STATUSES,
     ExecutionEvent,
     RunStatus,
     Run,
@@ -31,7 +28,7 @@ from app.models.project import Project
 from app.models.user import User
 from app.services.user_interface import language_for as _language_for
 from app.services import refusals as _refusals
-from app.services.say import say as _say
+from app.services.say import say as _say, said_of
 from app.policies import PROJECT_ROLE_CAPABILITIES, has_project_capability
 from app.services.model_backends import effective_backend, get_visible_backend
 from app.services.research_settings import (
@@ -69,22 +66,28 @@ def _aware(value: datetime) -> datetime:
 
 
 def build_platform_context_snapshot(
-    *, project: Project, session: SessionProjection | None, backend: ModelBackendConfig
+    *, project: Project, session: SessionProjection | None
 ) -> dict:
     """Build the small authoritative context frozen for one Session."""
     # 基线是**一个 git 提交**。从前这里是 project_revisions 的一行 id ——
     # 而那行自己也只是 git head 的一份拷贝（RFC X1）。
-    base_commit = session.git_base_commit_sha if session is not None else None
+    workspace_context = None
+    base_commit = session.git_head_commit_sha if session is not None else None
+    if session is not None:
+        from app.services.project_repository import get_project_repository
+        repository = get_project_repository()
+        if (repository.project_path(str(project.id)) / ".git").is_dir():
+            data = repository.workspace_catalogue(str(project.id)).read()
+            binding = data.get("sessions", {}).get(session.session_id, {})
+            workspace_id = binding.get("workspace_id", data.get("active", "primary"))
+            workspace_context = {"id": workspace_id, "branch": session.git_branch,
+                "currentCommitSha": base_commit, "publishedCommitSha": session.git_base_commit_sha,
+                "migrationConflicts": [c["path"] for c in data.get("migration", {}).get("conflicts", [])]}
     return {
-        "version": 1,
+        "version": 2,
         "project": {"id": str(project.id), "name": project.name},
         "baseCommitSha": base_commit or None,
-        "modelBackend": {
-            "id": str(backend.id),
-            "displayName": backend.display_name,
-            "provider": backend.provider,
-            "model": backend.model,
-        },
+        "researchWorkspace": workspace_context,
     }
 
 
@@ -108,28 +111,16 @@ async def set_session_model_backend(
     db: AsyncSession,
     *,
     user: User,
-    project: Project,
     session: SessionProjection,
     backend_id: str,
 ) -> ModelBackendConfig:
-    """换掉这个会话**往后**用的模型。
+    """Select the model resolved at each subsequent provider request.
 
-    换模型不是没有代价：同一份研究的不同轮次会由不同模型产出。原来的做法是
-    干脆不提供接口（前端还写了一句"会话中途不允许换模型"），代价却落在别处
-    —— 2026-08-13 实测：机构默认后端配错（地址空 + 别家的 key）只会 401，
-    一个会话两次 run 全废、零产出，却被钉死在那个后端上，连自救的路都没有。
-    锁定挡不住错误配置，只挡住了修正。
-
-    所以这里让它可换，归因由**记录**承担：每条 run 的 summary 里记着它实际
-    用的 `modelBackendId`，要追"这个结论谁产出的"看 run，不看 session。
+    Immutable project context carries no model copy. Request transcripts carry
+    the actual binding; a long run may legitimately use several models.
     """
     backend = await get_visible_backend(db, user, backend_id)
     session.model_backend_id = backend.id
-    # 快照跟着改。`platform_context_snapshot` 里也有一份 modelBackend，是送给
-    # harness 的那一份；只改一处就会出现"UI 显示 A、harness 收到 B"。
-    session.platform_context_snapshot = build_platform_context_snapshot(
-        project=project, session=session, backend=backend
-    )
     await db.flush()
     return backend
 
@@ -252,15 +243,45 @@ async def create_session(
     title: str,
     summary: str | None,
     model_backend_id: str | None,
+    research_workspace_id: str | None = None,
 ) -> SessionProjection:
     if not await has_project_capability(db, user, project, "drive_session"):
-        raise HTTPException(status_code=403, detail=_say(_refusals.missing_capability("drive_session"),
-                                                         _language_for(user)))
-    backend = (
-        await get_visible_backend(db, user, model_backend_id)
-        if model_backend_id
-        else await effective_backend(db, user)
-    )
+        raise HTTPException(status_code=403, detail=_say(_refusals.missing_capability("drive_session"), _language_for(user)))
+    from app.services.project_repository import get_project_repository, ProjectRepositoryError, run_in_repository_thread
+    repository = get_project_repository()
+    previous = list((await db.scalars(select(SessionProjection).where(
+        SessionProjection.project_id == str(project.id)
+    ))).all())
+    previous_paths = [session.git_worktree_path for session in previous if session.git_worktree_path]
+    try:
+        repository_status = await run_in_repository_thread(repository.initialize_project,
+            project_id=str(project.id), name=project.name, description=project.description,
+            research_domain=project.research_domain, owner_id=project.owner_id, recorded_paths=previous_paths,
+        )
+    except ProjectRepositoryError as exc:
+        raise HTTPException(status_code=409, detail=said_of(exc, _language_for(user), otherwise={"zh": "无法接续研究，请检查项目位置和保留的研究版本。", "en": "Could not continue research. Check the project location and preserved versions."})) from exc
+    catalogue = repository.workspace_catalogue(str(project.id))
+    if not catalogue.read():
+        from app.services.harness_sessions import harness_session_manager
+        for existing in previous:
+            await harness_session_manager.retire_idle_for_workspace_migration(
+                str(project.id), existing.session_id, existing.created_by_user_id or user.id)
+    try:
+        profile = await run_in_repository_thread(catalogue.profile)
+    except (ValueError, ProjectRepositoryError) as exc:
+        raise HTTPException(status_code=409, detail=said_of(exc, _language_for(user), otherwise={"zh": "无法接续研究，请检查项目位置和保留的研究版本。", "en": "Could not continue research. Check the project location and preserved versions."})) from exc
+    if not profile.get("model_backend_id"):
+        previous_models = {s.model_backend_id for s in previous if s.model_backend_id}
+        default_id = next(iter(previous_models)) if len(previous_models) == 1 else None
+        initial_id = model_backend_id or default_id
+        initial_backend = (await get_visible_backend(db, user, initial_id)
+                           if initial_id else await effective_backend(db, user))
+        profile = await run_in_repository_thread(catalogue.profile, {"model_backend_id": initial_backend.id})
+    selected_model_id = model_backend_id or profile.get("model_backend_id")
+    backend = (await get_visible_backend(db, user, selected_model_id)
+               if selected_model_id else await effective_backend(db, user))
+    # Personal instructions are actor-owned. Scientific continuation comes from
+    # the project workspace, not another member's private preference snapshot.
     personal_settings = research_settings_snapshot(await effective_research_settings(db, user=user))
     now = _now()
     session = SessionProjection(
@@ -275,7 +296,7 @@ async def create_session(
         lifecycle_status="active",
         model_backend_id=backend.id,
         platform_context_snapshot=build_platform_context_snapshot(
-            project=project, session=None, backend=backend
+            project=project, session=None
         ),
         policy_snapshot_id="local-runtime-v1",
         research_settings_snapshot_id=personal_settings["snapshot_id"],
@@ -284,28 +305,21 @@ async def create_session(
     )
     db.add(session)
     await db.flush()
-    from app.services.project_repository import get_project_repository, run_in_repository_thread
-
-    repository = get_project_repository()
-    repository_status = await run_in_repository_thread(
-        repository.initialize_project,
-        project_id=str(project.id),
-        name=project.name,
-        description=project.description,
-        research_domain=project.research_domain,
-        owner_id=project.owner_id,
-    )
-    # 会话从 main 的当前 head 分出去。从前这里要先看库里那行 revision 有没有
-    # git_commit_sha、没有就补写回去 —— 那一行本来就是 git head 的拷贝。
+    # Conversation creation only attaches a stable project workspace. Its
+    # original Git columns remain historical projections, never write authority.
     base_commit = repository_status.head_commit
-    workspace = await run_in_repository_thread(
-        repository.ensure_session_workspace,
-        project_id=str(project.id),
-        session_id=session.session_id,
-        base_commit=base_commit,
-        title=session.title,
-        created_by=user.id,
-    )
+    try:
+        workspace = await run_in_repository_thread(repository.ensure_session_workspace,
+            project_id=str(project.id),
+            session_id=session.session_id,
+            base_commit=base_commit,
+            title=session.title,
+            created_by=user.id,
+            workspace_id=research_workspace_id,
+        )
+    except (ValueError, ProjectRepositoryError) as exc:
+        raise HTTPException(status_code=409, detail=said_of(exc, _language_for(user), otherwise={"zh": "无法接续研究，请检查项目位置和保留的研究版本。", "en": "Could not continue research. Check the project location and preserved versions."})) from exc
+
     session.git_branch = workspace.branch
     session.git_base_commit_sha = workspace.base_commit
     session.git_head_commit_sha = workspace.head_commit
@@ -313,7 +327,7 @@ async def create_session(
     # 基线要等工作区真的建出来才知道 —— 快照在那之前拼好，里面的 baseCommitSha
     # 还是空的。重拼一次，别让送给 harness 的那份说"没有基线"。
     session.platform_context_snapshot = build_platform_context_snapshot(
-        project=project, session=session, backend=backend
+        project=project, session=session
     )
     await db.flush()
     # The final flush updates ``updated_at`` through the database-side
@@ -321,6 +335,7 @@ async def create_session(
     # never attempts an implicit (and therefore invalid) lazy load.
     await db.refresh(session)
     return session
+
 
 
 #: 「这个挂起的询问已经作废，人知道了」。带上它的 run 不再阻塞本会话。
@@ -446,351 +461,6 @@ async def resume_stale_session(
     return session, abandoned
 
 
-async def recover_stale_session(
-    db: AsyncSession,
-    *,
-    user: User,
-    project: Project,
-    source_session_id: str,
-) -> tuple[SessionProjection, Run, bool]:
-    """Create one explicit continuation Session for a lost Harness runtime.
-
-    This deliberately does not claim to resume a Python process or an in-flight
-    tool call.  It preserves the source Session's frozen execution context and
-    starts a fresh worktree branch where the source Session stopped: its branch
-    head, once that head is verified against the source's record ledger (every
-    frozen artifact present with the pinned sha256).  When there is no head, or
-    the head disagrees with the ledger (a worker killed half-way), the branch
-    starts from the source Session's *base* commit instead and every frozen
-    artifact is carried over explicitly, ledger rows included; anything that can
-    no longer be found is recorded as unrecoverable, never dropped silently.  See
-    ``GitProjectRepository.recover_session_workspace`` (#1186).  The unique
-    lineage constraint makes retries idempotent.
-    """
-    if not await has_project_capability(db, user, project, "drive_session"):
-        raise HTTPException(status_code=403, detail=_say(_refusals.missing_capability("drive_session"),
-                                                         _language_for(user)))
-
-    source = await db.scalar(
-        select(SessionProjection)
-        .where(
-            SessionProjection.session_id == source_session_id,
-            SessionProjection.project_id == str(project.id),
-        )
-        .with_for_update()
-    )
-    if not source:
-        raise HTTPException(status_code=404, detail=_say(_refusals.SESSION_NOT_FOUND, _language_for(user)))
-
-    # ── 两个问题，两个答案（2026-08-21）──────────────────────────────────
-    #
-    # 这里原来只有一个 `source_run = 最近更新的那一行`，同时回答两件事：
-    #
-    #   Q1「这个会话现在还能不能被驱动？」→ 该看**当前**状态，最新那条是对的。
-    #   Q2「我们在接续哪个丢掉的 run？」  → 该看**平台记下运行时丢了**的那条。
-    #
-    # 一个 pause 作废之后用户接着发消息，同一 session 下就会多出更新的 run；
-    # 于是 Q2 拿到的是那条续跑的 run，而不是真正丢掉的那条。两条 run 的
-    # `updated_at` 落在同一刻度时才靠 `Run.id` 字典序兜底 —— 所以它平时是绿的、
-    # 偶尔翻车：CI 上同一棵树 PR run 绿、push run 红（`6537bfb1` vs `33b79516`，
-    # `git diff` 为空），红在 test_lost_kept_alive_pause_becomes_stale_unknown 的
-    # `sourceRunId` 上。用「最近更新的那一行」回答「哪个 run 的运行时丢了」，
-    # 本来就是拿"像不像"代替"是不是"。
-    runs = list((await db.scalars(
-        select(Run)
-        .where(Run.session_id == source_session_id)
-        .order_by(Run.updated_at.desc(), Run.id.desc())
-    )).all())
-    latest_run = runs[0] if runs else None
-
-    #: 血缘锚点：「运行时丢了」不靠排序猜，读平台自己写下的事实 —— `staleReason`。
-    #:
-    #: 写入方都只在运行时真的丢了时才落它：`mark_orphaned_harness_runs`
-    #: （app_server_restart）、`local_execution` 答复失败路径按
-    #: `terminal_state_for` 落的 staleReason（harness_process_lost 等）、以及
-    #: 作废 pause 时的 `runtime_lost`。普通失败走 `terminal_state_for` 的
-    #: 最后一支，返回 `(failed, None)` —— **不写** staleReason。
-    #:
-    #: 所以没有任何一条带它时，最新那条就是丢掉的那条（run 直接 failed 的情形），
-    #: 回退到 latest 是对的，不是兜底。
-    lost_run = next(
-        (run for run in runs
-         if isinstance(run.summary, dict) and run.summary.get("staleReason")),
-        None,
-    ) or latest_run
-
-    # 下面的**资格**判据一律只问"现在"，所以都读 latest。
-    source_run = latest_run
-    summary = latest_run.summary if latest_run and isinstance(latest_run.summary, dict) else {}
-
-    # ── 恢复资格按"现在还能不能接着跑"判，不按"当初怎么死的"判 ──────────────
-    # 原判据要求 staleReason == 'app_server_restart' —— 只认一种死法。
-    # harness 子进程被 kill / OOM / 机器重启时标签对不上，于是**明明恢复不了
-    # 的 session 被拒绝恢复**：聊天端点已经 409 并把 recover 链接指给用户，
-    # 用户点了却得到 session_not_recoverable（E2E v13 实测：9 个 MD 全跑完、
-    # 数据在磁盘上，卡在这里进不去汇总）。
-    #
-    # 平台本来就有权威的活性判据 —— assert_conversation_runtime_available
-    # （聊天端点用的就是它）。同一个事实两处各判各的，必然对不上。这里复用
-    # 它：能接着跑 → 不给恢复（避免误开分叉）；接不上 → 允许恢复。
-    from app.services.harness_sessions import (
-        HarnessSessionStaleError,
-        assert_conversation_runtime_available,
-        harness_session_manager,
-    )
-
-    runtime_lost = False
-    runtime_lost_reason = ""
-    #: 探针只认它名单里的状态（WAITING_HUMAN / STALE_UNKNOWN），对 failed /
-    #: incomplete 一言不发 —— 那种"没结论"不能当成"还活着"。区分开。
-    probe_was_inconclusive = bool(
-        source_run
-        and source_run.status
-        not in {RunStatus.WAITING_HUMAN.value, RunStatus.STALE_UNKNOWN.value}
-    )
-    try:
-        await assert_conversation_runtime_available(
-            db,
-            project_id=str(project.id),
-            conversation_id=source_session_id,
-            user_id=user.id,
-        )
-    except HarnessSessionStaleError as exc:
-        runtime_lost = True
-        runtime_lost_reason = str(exc)
-    except Exception:
-        # 判据自身出错时保守：不放行恢复（fail-closed），但别吞掉
-        runtime_lost = False
-
-    # 老路径（app server 重启导致的 stale）继续单独认，无需依赖上面的活性探测。
-    #
-    # D11：判据从「status 被盖成 stale_unknown」换成**现算**。平台不再把判决
-    # 写进事实字段，所以这里也不能再从字段上读回那个判决 —— 它读的是注册表
-    # 里此刻还有没有活 binding，配上平台当时留下的见证（staleReason）。
-    #
-    # 老库里已经被盖成 stale_unknown 的行仍然认（迁移前的数据不会自己变），
-    # 但新数据走现算这条路。
-    _binding = harness_session_manager.live_binding(str(project.id), source_session_id)
-    _has_live = bool(_binding and source_run and _binding.run_id == source_run.id)
-    # D10：注册表是**进程内缓存**，后端一重启就是空的 —— 只问它，会把一条刚
-    # 重启后仍在推进的 run 判成"运行时丢了"，然后给用户一个不该出现的恢复入口
-    # （2026-08-21 实测过这个形状的反面：正在跑的 run 被判死）。
-    # 活动租约跨进程存活：worker 最近产出过真实进展，就还算它在动。
-    _attempt = await db.scalar(
-        select(RunAttempt)
-        .where(RunAttempt.run_id == source_run.id)
-        .order_by(RunAttempt.attempt_no.desc())
-        .limit(1)
-    ) if source_run else None
-    # ⚠️ executionKernel 只能用来**排除**别的内核，不能用来要求它被写过。
-    #
-    # 这道门原来写的是 `== "formal_harness"`，而这个字段在很多 run 上根本没
-    # 写过 —— 于是它们永远通不过，恢复入口对它们等于不存在。
-    #
-    # `mark_orphaned_harness_runs` 早就修过**同一个** bug（它的注释原话：
-    # "executionKernel 在旧 run 上根本没写……于是它们永远通不过这道门"），改
-    # 成了 `not in (None, "", "formal_harness") → 跳过`。但那份修复没走到这里
-    # 来：同一个问题两份判据，只修了一份，另一份继续按老规矩拒人。
-    #
-    # 2026-08-22 实测代价：一条 writing run 的 worker 死在 `running` 上，平台
-    # **连续见证了 6 次**（summary.runtimeWitness 6 条，条条写着
-    # app_server_restart / observedStatus=running），6 次都没能按自己的见证放行
-    # 恢复 —— 只因为 executionKernel 是 None。而 cancel 那一侧又正确地拒绝伪造
-    # 一个它够不到的运行时的状态。两道闸各自都对，合起来把这条 run 永久焊死：
-    # 论文早就编译好了，流程却再也走不动。
-    kernel = summary.get("executionKernel")
-    # `resumable is False` 曾是这里的一个合取项 —— 那是别处写下的**存储判决**，
-    # 2026-08-24 起不再有人写它（它误伤过活 pause）。资格只看见证 + 现算。
-    is_lost_formal_runtime = runtime_lost or bool(
-        source_run
-        and kernel in (None, "", "formal_harness")
-        and summary.get("staleReason") == "app_server_restart"
-        and (
-            source_run.status == "stale_unknown"          # 迁移前的旧数据
-            or _liveness.runtime_lost(
-                source_run, has_live_binding=_has_live, attempt=_attempt)
-        )
-    )
-    # ── 第三条判据：**没干完 + 没人在跑 = 可以接着跑** ─────────────────────
-    #
-    # 上面两条合起来仍然只覆盖"平台**没**发现它死了"的情形：
-    #   · App Server 自己崩 → run 停在 stale_unknown → 认（第二条）
-    #   · pause 活着但 attempt 关了 → 探针抛 stale → 认（第一条）
-    #   · 子进程死掉、而 App Server **发现了** → run 记成 failed → **两条都不认**
-    #
-    # 于是出现一个反过来的结论：**平台越是及时发现故障，用户越是恢复不了。**
-    # 实测（2026-08-10）：一个跑了 1 小时 15 分、已经 checkpoint 出 19 个产物的
-    # 会话，子进程被杀之后点恢复得到 409 —— 那 19 个产物就搁浅在一条没人认领的
-    # 分支上。
-    #
-    # 这个文件上面那段注释写着"恢复资格按'现在还能不能接着跑'判，不按'当初怎么
-    # 死的'判"，方向是对的，但落地时又落回了状态名单（活性探针自己只扫
-    # WAITING_HUMAN / STALE_UNKNOWN）。同一个"硬编码枚举"的毛病，深了一层。
-    #
-    # 真正的判据只有两问，都与死法无关：
-    #   1) 现在有没有活着的运行时？（没有 → 不会有人跟它抢）
-    #   2) 这个会话是不是**没走到干净的终点**？（是 → 还有活要接着干）
-    # 资格判据只看 `latest_run` —— 这个会话**最新**的一个 run。这三个状态按定义
-    # 就没人在跑，所以"有没有活运行时"不必再问一遍。（血缘锚点用的是另一条：
-    # `lost_run`，见函数开头。两个问题两个答案。）
-    #
-    # 刻意**不**用进程内注册表（harness_session_manager）来判活：那份注册表是
-    # per-process 的，uvicorn 一旦开成多 worker，另一个 worker 里活着的会话在这里
-    # 会被看成"已死"，于是开出一条并行的接续会话 —— 两个驱动者写同一个 Git
-    # 工作区。判据宁可保守。
-    # ⚠️ `failed` **不等于**没有活运行时：harness 会话进程跨轮保活，上一轮失败
-    # 之后它照样活着等下一条消息。只看 run 状态就放行，会在进程还在时多开一条
-    # 接续会话（test_live_runtime_is_not_recoverable 当场抓到）。
-    #
-    # 所以这里必须问注册表。它是 per-process 的 —— 多 worker 下另一个 worker 里
-    # 活着的会话在这里会被看成"已死"。两害相权：
-    #   用它   → 多 worker 下**可能**多开一个分叉（每个 session 有自己的
-    #            worktree，不会两个驱动者写同一处，代价是浪费与困惑）
-    #   不用它 → 单 worker 下**必然**多开分叉（上一轮 failed 就触发）
-    # 后者是现在就发生的错，所以用它。多 worker 时应改为共享事实（例如给
-    # session 加一个带心跳的 runtime 租约），那是另一件事。
-    from app.services.harness_sessions import harness_session_manager
-
-    # 只在**探针没能给出结论**时才用这条兜底。探针回答的其实是"那个 pause 还
-    # 接得上吗"（见它的 docstring），不是通用的"还活着吗" —— 所以它对 failed /
-    # incomplete 这类 run 一言不发。这条补的正是那段空白。
-    #
-    # 但探针**明确说了话**时以它为准：
-    #   · 它抛 stale  → 上面第一条已经放行
-    #   · 它正常返回  → 说明它认得这个状态且判定还接得上 → 不许再被这条覆盖
-    #   · 它自己炸了  → fail-closed，同样不许被这条覆盖
-    if probe_was_inconclusive and (
-        source_run
-        and source_run.status in {s.value for s in UNFINISHED_RUN_STATUSES}
-        and not harness_session_manager.has_live_runtime(
-            str(project.id), source_session_id
-        )
-    ):
-        is_lost_formal_runtime = True
-    if not is_lost_formal_runtime:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "session_not_recoverable",
-                "message": "Only a stale Session whose Harness runtime was lost can be recovered",
-            },
-        )
-    if not source.git_base_commit_sha:
-        # 分支头对不上账本时，恢复要退回源会话的**基线**分出去。源会话连 git
-        # 基线都没有，说明它从没真正建起工作区 —— 接着它跑没有意义。
-        # （从前这一条问的是 base_revision_id：同一件事的第二份记法。）
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "recovery_context_incomplete",
-                "message": "The source Session has no frozen Git baseline",
-            },
-        )
-    if source.model_backend_id:
-        # A different Project member must not inherit a user-private credential
-        # merely because they can view the stale Session.
-        await get_visible_backend(db, user, source.model_backend_id)
-
-    existing = await db.scalar(
-        select(SessionProjection).where(
-            SessionProjection.tenant_id == source.tenant_id,
-            SessionProjection.recovered_from_session_id == source.session_id,
-        )
-    )
-    if existing:
-        return existing, lost_run, False
-
-    now = _now()
-    recovered = SessionProjection(
-        tenant_id=source.tenant_id,
-        workspace_id=source.workspace_id,
-        project_id=source.project_id,
-        session_id=str(uuid4()),
-        initiating_user_id=user.id,
-        title=f"{source.title} · recovered"[:300],
-        summary="Safe continuation after the previous Harness runtime was lost.",
-        created_by_user_id=user.id,
-        lifecycle_status="active",
-        recovered_from_session_id=source.session_id,
-        recovery_source_run_id=lost_run.id,
-        model_backend_id=source.model_backend_id,
-        policy_snapshot_id=source.policy_snapshot_id,
-        research_settings_snapshot_id=source.research_settings_snapshot_id,
-        research_settings_snapshot=deepcopy(source.research_settings_snapshot),
-        platform_context_snapshot=deepcopy(source.platform_context_snapshot),
-        knowledge_read_watermark=deepcopy(source.knowledge_read_watermark),
-    )
-    db.add(recovered)
-    await db.flush()
-    from app.services.project_repository import (
-        RecoveryBaselineMissing,
-        get_project_repository,
-        run_in_repository_thread,
-    )
-
-    repository = get_project_repository()
-    await run_in_repository_thread(
-        repository.initialize_project,
-        project_id=str(project.id),
-        name=project.name,
-        description=project.description,
-        research_domain=project.research_domain,
-        owner_id=project.owner_id,
-    )
-    # ── 从**死会话停下的地方**开分支，不是从项目基线 ───────────────────────
-    #
-    # 更早这里用的是源会话当初的起点。后果：一个跑了几小时、已经 checkpoint 出
-    # 十几个产物的会话，运行时一死，接续会话从**零**开始（2026-08-10）。08-10 改成
-    # 从源会话的 head 开 —— 但只带过来了正文：冻结的事实记在工作区账本里，而账本
-    # 从不进分支，于是接续会话看得到文件、看不到"它已冻结"（#1186，现场 Q1）。
-    #
-    # 现在按 wangd 2026-10-21 的裁决：先核分支头与账本，一致才从分支头接；没有
-    # 分支头或对不上（worker 被杀在半截）就从源会话的 **base** 开，把冻结件连账
-    # 一件件带过来。源会话连 head 都没有时退回的是**它自己的 base**，不是项目
-    # 当前的 main —— main 上是别人后来的工作，不是这份工作停下的地方。
-    # 源分支保持原样不动（证据留痕），新分支从它长出去。
-    try:
-        recovery = await run_in_repository_thread(
-            repository.recover_session_workspace,
-            project_id=str(project.id),
-            source_session_id=source.session_id,
-            source_base_commit=source.git_base_commit_sha,
-            source_head_commit=source.git_head_commit_sha,
-            session_id=recovered.session_id,
-            title=recovered.title,
-            created_by=user.id,
-        )
-    except RecoveryBaselineMissing as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "recovery_context_incomplete",
-                "message": _say({"zh": "原会话的起点已不在项目历史里，无法从它接着做。",
-                                 "en": "The original Session's starting point is no longer "
-                                       "in the Project history, so it cannot be continued."},
-                                _language_for(user)),
-            },
-        ) from exc
-    workspace = recovery.workspace
-    recovered.git_branch = workspace.branch
-    recovered.git_base_commit_sha = workspace.base_commit
-    recovered.git_head_commit_sha = workspace.head_commit
-    recovered.git_worktree_path = workspace.path
-    await db.flush()
-    # 这次恢复做了什么，要在新会话的事实流里留一笔：从哪儿接的、为什么、原会话
-    # 冻结的每一件落到了哪里 —— 找不回的那几件尤其要说出来。同一份记录也写在
-    # 新分支的 manifest（`recovery:`）和恢复提交的 trailer 里。
-    from app.services.app_events import record_app_event
-
-    await record_app_event(
-        db,
-        session_id=recovered.session_id,
-        kind="session.recovered",
-        payload=recovery.record,
-        dedupe_key=f"recovered-from:{source.session_id}",
-    )
-    await db.refresh(recovered)
-    return recovered, lost_run, True
 
 
 async def current_driver_id(db: AsyncSession, session: SessionProjection) -> str | None:
@@ -983,8 +653,8 @@ async def interject_active_session(
 
     收件箱是**补偿机制**，补的是"协议不能多路复用"这件事（原模块的文档里
     写得很清楚）。多路复用做完了（P1-1），话经 socket 直达 worker 进程，
-    收件箱因此退休 —— 语义一个字不变：stop 仍机械直写 kill_signal 不过模型，
-    message 仍进 `injected_messages` 由 agent_loop 开轮机械 drain。
+    收件箱因此退休。停止由执行控制面直达所属执行树；
+    message 进 `injected_messages` 由 agent_loop 开轮机械 drain。
 
     换来的两件事：投递**当场有回执**（worker 说它收下了、当下忙不忙），
     以及话不再要等最长 1 秒的轮询周期。
@@ -1333,7 +1003,8 @@ async def session_execution_view(
         failure=(current_run.summary or {}).get("failure")
         if current_run and isinstance(current_run.summary, dict)
         else None,
-        live_runtime=_view.has_live_runtime(session.project_id, session.session_id),
+        live_runtime=(_view.has_live_runtime(session.project_id, session.session_id, current_run.id)
+                      if current_run else False),
         may_drive=drive_access.may_drive,
         readonly_reason=drive_access.reason,
         readonly_until=_iso_or_none(drive_access.until),
@@ -1466,7 +1137,15 @@ async def session_response(
 
     changes = await read_session_changes(str(project.id), session)
     unpublished = changes.files_changed
-    conflicts = len(changes.conflicting_paths)
+    from app.services.project_repository import get_project_repository
+    repository = get_project_repository()
+    workspace_data = (repository.workspace_catalogue(str(project.id)).read()
+                      if (repository.project_path(str(project.id)) / ".git").exists() else {})
+    binding = workspace_data.get("sessions", {}).get(session.session_id, {})
+    workspace_id = binding.get("workspace_id", workspace_data.get("active", "primary"))
+    workspace_info = workspace_data.get("workspaces", {}).get(workspace_id, {})
+    migration_conflicts = workspace_data.get("migration", {}).get("conflicts", [])
+    conflicts = len(changes.conflicting_paths) + len(migration_conflicts)
     run_count = int(run_stats[0] or 0)
     # 有任何一条**真跑过**的 run 成本未知，整个会话的成本就是未知 ——
     # 报一个把未知当零加出来的数，比不报更糟：它看起来像事实。
@@ -1504,9 +1183,11 @@ async def session_response(
         "projectAdvanced": changes.behind_by > 0,
         "behindBy": changes.behind_by,
         "aheadBy": changes.ahead_by,
-        "gitBranch": session.git_branch,
-        "gitBaseCommitSha": session.git_base_commit_sha,
-        "gitHeadCommitSha": session.git_head_commit_sha,
+        "gitBranch": changes.branch,
+        "gitBaseCommitSha": changes.base_commit,
+        "gitHeadCommitSha": changes.head_commit,
+        "researchWorkspace": {"id": workspace_id, "title": workspace_info.get("title", "Current research"),
+                              "shared": workspace_id == "primary", "migrationConflicts": migration_conflicts},
         "modelBackend": (
             {
                 "id": backend.id,

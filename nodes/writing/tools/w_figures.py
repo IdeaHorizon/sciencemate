@@ -16,7 +16,7 @@ from typing import Any
 from core.artifact_provenance import hash_file
 from core.tool_registry import ToolDefinition, register_tool
 
-from .w_brief import load_brief, load_outline
+from .w_brief import load_brief, load_outline, mechanical_clauses
 from .w_common import clip, worktree_root
 from .w_dossier import build_dossier
 
@@ -72,9 +72,7 @@ def _policy_from_brief(brief: dict) -> dict[str, Any]:
     forbid: list[str] = []
     rename: dict[str, str] = {}
     for m in brief.get("must_haves") or []:
-        rule = str(m.get("rule") or "")
-        for clause in rule.split(";"):
-            clause = clause.strip()
+        for clause in mechanical_clauses(m.get("rule")):
             if clause.startswith("forbid="):
                 forbid.append(clause[len("forbid="):])
         for old, new in _RENAME_PAIR.findall(str(m.get("text") or "")):
@@ -178,11 +176,43 @@ async def _request_figures(state: Any, requests: list[Any], **_: Any) -> dict:
                                 text_language=_policy_from_brief(brief)["text_language"])
     except Exception:  # noqa: BLE001
         pass
-    if isinstance(result, dict):
-        result = dict(result)
-        result["policy_applied"] = _policy_from_brief(brief)
-        result["next"] = "read_dossier(part='figures', rebuild=true) 看新文件；再 write_outline 把每张图的 source 指到新文件。"
-    return result
+    return _figure_receipt(result, _policy_from_brief(brief))
+
+
+def _figure_receipt(result: dict, policy: dict) -> dict:
+    if not isinstance(result, dict):
+        return result
+    return {**result, "policy_applied": policy,
+            "next": "read_dossier(part='figures', rebuild=true) 看新文件；再 write_outline 把每张图的 source 指到新文件。"}
+
+
+async def _recover_figure_receipt(arguments: dict, *, state: Any, tool_call_id: str) -> dict | None:
+    """Complete the existing figure child using the policy in its original pause receipt."""
+    from core import child_dispatch
+    from core.tool_registry import get_tool
+
+    saved = child_dispatch.checkpoint(state) or {}
+    message = next((message for message in reversed(saved.get("messages") or [])
+                    if message.get("role") == "tool" and message.get("tool_call_id") == tool_call_id), {})
+    try:
+        paused = json.loads(message.get("content") or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(paused, dict) or not isinstance(paused.get("policy_applied"), dict):
+        return None
+    records = [record for record in child_dispatch.load(state, tool_call_id)
+               if record.get("node_type") == "postprocess"
+               and record.get("child_run_id") == paused.get("child_run_id")]
+    if len(records) != 1:
+        return None
+    _, summary = child_dispatch.child_facts(state, records[0])
+    if summary is None:
+        return None
+    recovery = await get_tool("run_node").interrupted_recovery(
+        {"_resume_dispatch_id": records[0]["dispatch_id"]}, state=state, tool_call_id=tool_call_id)
+    if isinstance(recovery, dict) and isinstance(recovery.get("result"), dict):
+        return {"result": _figure_receipt(recovery["result"], paused["policy_applied"])}
+    return None
 
 
 register_tool(
@@ -223,7 +253,8 @@ register_tool(
             },
             "required": ["requests"],
         },
-        allowed_node_types=["writing"],
+        allowed_node_types=["writing", "research"],
+        interrupted_recovery=_recover_figure_receipt,
     ),
     _request_figures,
 )

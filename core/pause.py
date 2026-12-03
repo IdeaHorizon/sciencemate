@@ -297,8 +297,10 @@ def register_active(info: ActiveRunInfo) -> None:
     _ACTIVE_RUNS[info.run_id] = info
 
 
-def unregister_active(run_id: str) -> None:
-    _ACTIVE_RUNS.pop(run_id, None)
+def unregister_active(run_id: str, *, status: str | None = None) -> None:
+    info = _ACTIVE_RUNS.pop(run_id, None)
+    if info is not None and status is not None:
+        info.state.execution.finish(status)
 
 
 def get_active_run(run_id: str) -> ActiveRunInfo | None:
@@ -322,3 +324,34 @@ def find_child_state(run_id: str):
     if paused is not None:
         return paused.state
     return None
+
+
+def interrupt_pauses(execution) -> list[str]:
+    """Revoke unanswered offers in this execution tree without inventing answers."""
+    import json
+
+    from core.agent_loop import interrupted_result
+    from core.executor import _finalize_cancelled_run
+    from core.llm import LLMMessage
+    interrupted = []
+    for ctx in list(_PAUSED_RUNS.values()):
+        if not execution.contains(ctx.state.execution):
+            continue
+        for index, message in enumerate(ctx.messages):
+            if message.role == "tool" and message.tool_call_id == ctx.pending_tool_call_id:
+                ctx.messages[index] = LLMMessage(
+                    role="tool",
+                    name=message.name,
+                    tool_call_id=message.tool_call_id,
+                    content=json.dumps(
+                        {"status": "cancelled", "reason": "offer revoked by interruption"}
+                    ),
+                )
+        result = interrupted_result(ctx.state, ctx.messages, where="human_input")
+        clear_pause(ctx.run_id)
+        if ctx.state.depth > 0:
+            summary = _finalize_cancelled_run(ctx.state, ctx.harness, result, depth=ctx.state.depth, sub_run_id=ctx.state.sub_run_id)
+            from shared.tools.run_node import finish_background_continuation
+            finish_background_continuation(ctx.run_id, summary)
+        interrupted.append(ctx.run_id)
+    return interrupted

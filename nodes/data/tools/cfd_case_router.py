@@ -5,6 +5,8 @@ the shared preprocessing contract. This module validates that selection and
 delegates generation without loading a library of case-specific profiles.
 """
 from __future__ import annotations
+from nodes.data.workspace import work_root
+
 
 import json
 import re
@@ -47,7 +49,7 @@ _PREPROCESSING_WORKSPACE_DIR = "mesh"
 
 def _default_preprocessing_workspace(state: State) -> str:
     """Return the run-local, discipline-neutral preprocessing workspace."""
-    return str(Path(str(state.root)) / ".data_node_work" / _PREPROCESSING_WORKSPACE_DIR)
+    return str(work_root(state) / _PREPROCESSING_WORKSPACE_DIR)
 
 
 def _json_dumps(data: Any) -> str:

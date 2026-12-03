@@ -134,3 +134,33 @@ def test_concise_title_can_anchor_distinct_topics_whose_shared_material_is_in_ab
     assert assess_concepts({**paper,'title':'Mechanical properties of metals'},strategy)['tier']=='excluded'
     # Every core must still be established in the title+abstract evidence.
     assert assess_concepts({**paper,'abstract':'Fatigue and healing of polymer cracks'},strategy)['tier']=='excluded'
+
+
+def test_full_title_variant_needs_an_independently_spelled_abstract_alias():
+    strategy = {"concept_groups": [["mobile phone charger", "phone charger"], ["electrical outlet"]]}
+    case = {"title": "Circumferential Partial-Thickness Burn Caused by Mobile Telephone Charger: A Case Report.",
+            "abstract": "The iPhone charger was plugged into an electrical outlet."}
+    assessment = assess_concepts(case, strategy)
+    assert assessment["tier"] == "background" and assessment["coverage"] == 1
+    exact = {"title": "Mobile phone charger and electrical outlet compatibility"}
+    rows = [dict(p, relevance_assessment=assess_concepts(p, strategy)) for p in (case, exact)]
+    selected, excluded = _select_academic_search_results(rows, limit=10, strict_core=True)
+    assert excluded == 0 and selected == rows[::-1]
+    for unrelated in ("microphone", "headphone", "headPhone"):
+        repeated = {"title": f"Testing a mobile {unrelated} charger",
+                    "abstract": f"A mobile {unrelated} charger was plugged into an electrical outlet."}
+        assert assess_concepts(repeated, strategy)["tier"] == "excluded"
+    # Both the independent concept and the specific title context still matter.
+    assert assess_concepts({**case, "abstract": "The iPhone charger overheated."}, strategy)["tier"] == "excluded"
+    assert assess_concepts({**case, "title": "Circumferential burns from an electronic charger"}, strategy)["tier"] == "excluded"
+
+
+def test_cross_field_alias_keeps_topic_guards_in_other_disciplines():
+    strategy = {"concept_groups": [["portable sensor array", "sensor array"], ["optical readout"]]}
+    case = {"title": "Calibration of a portable photosensor array",
+            "abstract": "We calibrated the sensor array with an optical readout."}
+    assert assess_concepts(case, strategy)["tier"] == "background"
+    assert assess_concepts(case, {**strategy, "exclude_concepts": [{"en": ["calibration"]}]})["tier"] == "excluded"
+    negative = {"concept_groups": [["strictly linear model", "linear model"], ["prediction"]]}
+    assert assess_concepts({"title": "A strictly nonlinear model",
+                            "abstract": "Prediction compared with a linear model."}, negative)["tier"] == "excluded"

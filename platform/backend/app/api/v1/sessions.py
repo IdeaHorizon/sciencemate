@@ -1,7 +1,8 @@
 """Canonical Research Session, driver, and membership endpoints."""
 
 import asyncio
-import threading
+import shutil
+from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
 from fastapi import (
@@ -11,13 +12,13 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
 )
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from starlette.background import BackgroundTask
 
 from app.services import refusals
 from app.services.user_interface import Language, language_on_screen, readable_size, said_of, say
@@ -32,17 +33,20 @@ from app.schemas.session import (
     SessionInterruptRequest,
     SessionMessagesOut,
     SessionOut,
-    SessionRecoveryOut,
     SessionUpdate,
+    ResearchWorkspaceCreate,
+    ResearchMigrationResolve,
+    ResearchProjectDefaults,
 )
 from app.services.app_events import record_app_event
+from app.services.project_repository import ProjectRepositoryError
 from app.services.harness_contract import materials_module
-from app.services.session_diagnostics import build_for_session, known_secret_values
+from app.services.session_diagnostics import arguments_for_session, known_secret_values
+from app.services import diagnostics_process
 from app.services.session_environment import current_environment
 from app.services.sessions import (
     create_session,
     get_session,
-    recover_stale_session,
     require_drive_access,
     require_capability,
     session_is_empty,
@@ -51,6 +55,97 @@ from app.services.sessions import (
 )
 
 router = APIRouter()
+
+
+async def _initialize_research_catalogue(db: AsyncSession, project):
+    from app.services.project_repository import get_project_repository
+    repository = get_project_repository()
+    paths = list((await db.scalars(select(SessionProjection.git_worktree_path).where(
+        SessionProjection.project_id == str(project.id), SessionProjection.git_worktree_path.is_not(None)
+    ))).all())
+    await asyncio.to_thread(repository.initialize_project, project_id=str(project.id), name=project.name,
+        description=project.description, research_domain=project.research_domain,
+        owner_id=project.owner_id, recorded_paths=paths)
+    return repository.workspace_catalogue(str(project.id))
+
+
+@router.get("/{project_id}/workspaces")
+async def list_research_workspaces(
+    project_id: str, user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    await require_capability(db, user, project_id, "view_session")
+    from app.services.project_repository import get_project_repository
+    repository = get_project_repository()
+    root = repository.project_path(project_id)
+    if not (root / ".git").exists():
+        return {"activeWorkspaceId": "primary", "initialized": False,
+                "workspaces": [{"id": "primary", "title": "Current research", "branch": "main"}],
+                "migration": {}}
+    catalogue = repository.workspace_catalogue(project_id)
+    data = catalogue.read()
+    return {"activeWorkspaceId": data.get("active", "primary"),
+            "workspaces": list(data.get("workspaces", {}).values()),
+            "profile": {"modelBackendId": data.get("profile", {}).get("model_backend_id")},
+            "migration": data.get("migration", {})}
+
+
+@router.put("/{project_id}/workspaces/profile")
+async def update_research_defaults(
+    project_id: str, payload: ResearchProjectDefaults, user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    project = await require_capability(db, user, project_id, "manage_settings")
+    from app.services.model_backends import get_visible_backend
+    backend = await get_visible_backend(db, user, payload.model_backend_id)
+    catalogue = await _initialize_research_catalogue(db, project)
+    await asyncio.to_thread(catalogue.update_profile, {"model_backend_id": backend.id})
+    return {"modelBackendId": backend.id}
+
+
+@router.post("/{project_id}/workspaces", status_code=201)
+async def create_research_workspace(
+    project_id: str, payload: ResearchWorkspaceCreate, user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    lang: Language = Depends(language_on_screen),
+) -> dict:
+    project = await require_capability(db, user, project_id, "drive_session")
+    try:
+        catalogue = await _initialize_research_catalogue(db, project)
+        data = await asyncio.to_thread(catalogue.ensure)
+        return await asyncio.to_thread(catalogue.create, source_id=payload.source_workspace_id or data["active"],
+                                title=payload.title)
+    except (KeyError, ValueError, ProjectRepositoryError) as exc:
+        raise HTTPException(status_code=409, detail=said_of(exc, lang, otherwise={"zh": "无法更新研究工作区，请先完成当前写入，或核对保留的研究版本。", "en": "Could not update the workspace. Finish its current write or review the preserved versions."})) from exc
+
+
+@router.post("/{project_id}/workspaces/{workspace_id}/activate")
+async def activate_research_workspace(
+    project_id: str, workspace_id: str, user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    lang: Language = Depends(language_on_screen),
+) -> dict:
+    await require_capability(db, user, project_id, "drive_session")
+    from app.services.project_repository import get_project_repository
+    try:
+        return await asyncio.to_thread(get_project_repository().workspace_catalogue(project_id).activate, workspace_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=said_of(exc, lang, otherwise={"zh": "无法更新研究工作区，请先完成当前写入，或核对保留的研究版本。", "en": "Could not update the workspace. Finish its current write or review the preserved versions."})) from exc
+
+
+@router.post("/{project_id}/workspaces/migration/resolve")
+async def resolve_workspace_migration(
+    project_id: str, payload: ResearchMigrationResolve, user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    lang: Language = Depends(language_on_screen),
+) -> dict:
+    await require_capability(db, user, project_id, "drive_session")
+    from app.services.project_repository import get_project_repository
+    try:
+        return await asyncio.to_thread(get_project_repository().workspace_catalogue(project_id).resolve_conflict,
+            payload.path, payload.source_workspace_id)
+    except (ValueError, StopIteration, ProjectRepositoryError) as exc:
+        raise HTTPException(status_code=409, detail=said_of(exc, lang, otherwise={"zh": "无法更新研究工作区，请先完成当前写入，或核对保留的研究版本。", "en": "Could not update the workspace. Finish its current write or review the preserved versions."})) from exc
 
 #: note 是给人看的一句话，不是正文。它进 `.ref` 指针，别让它变成隐藏正文通道。
 _MAX_NOTE_CHARS = 500
@@ -110,6 +205,7 @@ async def post_session(
         title=data.title,
         summary=data.summary,
         model_backend_id=data.model_backend_id,
+        research_workspace_id=data.research_workspace_id,
     )
     return await session_response(db, user=user, project=project, session=session)
 
@@ -125,42 +221,6 @@ async def session_detail(
     return await session_response(db, user=user, project=project, session=session)
 
 
-@router.post(
-    "/{project_id}/sessions/{session_id}/recover",
-    response_model=SessionRecoveryOut,
-    status_code=201,
-)
-async def recover_session(
-    project_id: str,
-    session_id: str,
-    response: Response,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-) -> dict:
-    """Start one safe continuation; never claim to resume lost process state."""
-    project = await require_capability(db, user, project_id, "drive_session")
-    recovered, source_run, created = await recover_stale_session(
-        db,
-        user=user,
-        project=project,
-        source_session_id=session_id,
-    )
-    if not created:
-        response.status_code = 200
-    return {
-        "status": "created" if created else "existing",
-        "action": "start_new_session",
-        "reason": "lost_runtime_state",
-        "sourceSessionId": session_id,
-        "sourceRunId": source_run.id,
-        "suggestedMessage": (
-            "Continue safely from the linked Session. Re-check any external side effects "
-            "before repeating interrupted tools."
-        ),
-        "session": await session_response(
-            db, user=user, project=project, session=recovered
-        ),
-    }
 
 
 
@@ -183,7 +243,7 @@ async def patch_session(
         setattr(session, field, value)
     if backend_id is not None:
         await set_session_model_backend(
-            db, user=user, project=project, session=session, backend_id=backend_id
+            db, user=user, session=session, backend_id=backend_id
         )
     await db.flush()
     return await session_response(db, user=user, project=project, session=session)
@@ -296,6 +356,7 @@ async def session_messages(
 async def session_diagnostics(
     project_id: str,
     session_id: str,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db), lang: Language = Depends(language_on_screen),
 ) -> FileResponse:
@@ -306,13 +367,12 @@ async def session_diagnostics(
     审稿人能在界面上看会话，但不该整份拿走别人的运行记录。组织服务器上日志只收
     点名了这个会话或项目的记录（见 `app.services.session_diagnostics`）。
 
-    打包要读很多文件，放到线程里跑，别让整台后端等它；**同一时间只打一个** ——
-    几个慢的打包各占一个线程，会把仓库读写共用的那个线程池占满。第二个请求直接
-    429，不排队（排队也是占着一条连接干等）。
+    生成和脱敏在独立可终止进程，超时/取消后收敛原进程；同一时间只生成一个。
+    未完成脱敏不交付，原进程未确认退出不释放容量。科研执行不依赖诊断导出。
     """
     project, session = await get_session(db, user, project_id, session_id)
     await require_drive_access(db, user=user, project=project, session_id=session_id)
-    if not _DIAGNOSTICS_SLOT.acquire(blocking=False):
+    if not diagnostics_process.acquire_slot():
         raise HTTPException(
             status_code=429,
             detail=say({"zh": "正在生成另一个诊断包，请稍后再试。",
@@ -320,52 +380,95 @@ async def session_diagnostics(
                        lang),
             headers={"Retry-After": "30"},
         )
-    try:
-        return await _build_diagnostics_response(db, project_id, session_id, session)
-    finally:
-        _DIAGNOSTICS_SLOT.release()
+    return await _build_diagnostics_response(db, project_id, session_id, session, request, lang)
 
 
-#: 诊断包同一时间只打一个。用线程信号量而不是 asyncio 的：打包本来就在线程里，
-#: 而且它不绑事件循环（测试里每条用例一个循环，asyncio 原语会跨循环报错）。
-_DIAGNOSTICS_SLOT = threading.BoundedSemaphore(1)
+# The same existing one-slot API capacity follows the actual physical owner.
+_DIAGNOSTICS_SLOT = diagnostics_process.SLOT
+
+
+class _DiagnosticsFileResponse(FileResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Generation has already ended. Also clean on a disconnected
+            # download, where a success-only BackgroundTask would not run.
+            shutil.rmtree(Path(self.path).parent, ignore_errors=True)
 
 
 async def _build_diagnostics_response(
-    db: AsyncSession, project_id: str, session_id: str, session
+    db: AsyncSession, project_id: str, session_id: str, session, request: Request, lang: Language
 ) -> FileResponse:
-    secrets = await known_secret_values(db)
-    facts = {
-        "title": session.title,
-        "lifecycle_status": session.lifecycle_status,
-        "created_at": session.created_at,
-        "updated_at": session.updated_at,
-        "model_backend_id": session.model_backend_id,
-        "recovered_from_session_id": session.recovered_from_session_id,
-        "git_branch": session.git_branch,
-        "git_head_commit_sha": session.git_head_commit_sha,
-        "git_worktree_path": session.git_worktree_path,
-    }
-    # 条幅读的那一份环境报告，原样进诊断包（窄单 B #1217）。读不出来也要给得出包 —— 写明为什么没有。
+    handed_to_owner = False
+    bundle = None
+    ready_to_deliver = False
+
+    async def listen_for_disconnect():
+        # A continuously awaited receive also works through BaseHTTPMiddleware;
+        # Request.is_disconnected's immediately-cancelled peek may not.
+        while (await request.receive()).get("type") != "http.disconnect":
+            pass
+
+    disconnected = asyncio.create_task(listen_for_disconnect())
+
+    async def client_disconnected():
+        return disconnected.done()
+
     try:
-        environment = await current_environment(db, project_id=project_id, session_id=session_id)
-    except Exception as exc:  # noqa: BLE001 —— 环境报告读不出不该让人拿不到诊断包
-        environment = {"unavailable": f"{type(exc).__name__}: {exc}"}
-    bundle = await asyncio.to_thread(
-        build_for_session,
-        project_id=project_id,
-        session_id=session_id,
-        session_facts=facts,
-        session_created_at=session.created_at,
-        secrets=secrets,
-        environment=environment,
-    )
-    return FileResponse(
-        bundle.path,
-        media_type="application/zip",
-        filename=bundle.filename,
-        background=BackgroundTask(bundle.path.unlink, missing_ok=True),
-    )
+        async with asyncio.timeout(diagnostics_process.WORKER_DEADLINE_SECONDS):
+            secrets = await known_secret_values(db)
+            facts = {
+                "title": session.title,
+                "lifecycle_status": session.lifecycle_status,
+                "created_at": session.created_at,
+                "updated_at": session.updated_at,
+                "model_backend_id": session.model_backend_id,
+                "recovered_from_session_id": session.recovered_from_session_id,
+                "git_branch": session.git_branch,
+                "git_head_commit_sha": session.git_head_commit_sha,
+                "git_worktree_path": session.git_worktree_path,
+            }
+            # 条幅读的那一份环境报告，原样进诊断包（窄单 B #1217）。读不出来也要给得出包 —— 写明为什么没有。
+            try:
+                environment = await current_environment(db, project_id=project_id, session_id=session_id)
+            except Exception as exc:  # noqa: BLE001 —— 环境报告读不出不该让人拿不到诊断包
+                environment = {"unavailable": f"{type(exc).__name__}: {exc}"}
+            arguments = arguments_for_session(
+                project_id=project_id,
+                session_id=session_id,
+                session_facts=facts,
+                session_created_at=session.created_at,
+                secrets=secrets,
+                environment=environment,
+            )
+            if disconnected.done():
+                raise diagnostics_process.DiagnosticsUnavailable("diagnostics_client_disconnected")
+            handed_to_owner = True
+            bundle = await diagnostics_process.build_isolated(arguments, is_disconnected=client_disconnected)
+            response = _DiagnosticsFileResponse(bundle.path, media_type="application/zip", filename=bundle.filename)
+        ready_to_deliver = True
+    except TimeoutError:
+        raise HTTPException(status_code=503, detail={"code": "diagnostics_deadline", "message": say({
+            "zh": "诊断包生成超时，请稍后重试。", "en": "The diagnostics bundle timed out. Try again later."}, lang)},
+            headers={"Retry-After": "30"}) from None
+    except diagnostics_process.DiagnosticsUnavailable as exc:
+        raise HTTPException(status_code=503, detail={"code": exc.code, "message": say({
+            "zh": "诊断包未生成完成，请稍后重试。", "en": "The diagnostics bundle was not completed. Try again later."}, lang)},
+            headers={"Retry-After": "30"}) from None
+    finally:
+        if not handed_to_owner:
+            _DIAGNOSTICS_SLOT.release()
+        if bundle is not None and not ready_to_deliver:
+            shutil.rmtree(bundle.path.parent, ignore_errors=True)
+        disconnected.cancel()
+        try:
+            await asyncio.gather(disconnected, return_exceptions=True)
+        except BaseException:
+            if bundle is not None:
+                shutil.rmtree(bundle.path.parent, ignore_errors=True)
+            raise
+    return response
 
 
 @router.post("/{project_id}/sessions/{session_id}/interrupt", response_model=dict)
@@ -456,61 +559,6 @@ async def interrupt_session(
     return {"status": "delivered", "deliveredAt": delivered}
 
 
-@router.post("/{project_id}/sessions/{session_id}/stop", response_model=dict)
-async def stop_session_turn(
-    project_id: str,
-    session_id: str,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    lang: Language = Depends(language_on_screen),
-) -> dict:
-    """停止当前轮：投递一个**机械**停止信号给正在干活的 harness 进程。
-
-    与 `/interrupt` 走同一条投递通道（收件箱），但语义完全不同：插话是开放的
-    话，交给 mini 决策轮理解；停止是一个布尔，harness 侧直接写 kill_signal
-    （与 CLI /stop 同一份逻辑），**不经过模型**。取消在模型调用与工具派发两个
-    咽喉处生效 —— 正在跑的那一步会跑完，之后不再发起新的调用，本轮以
-    cancelled 收尾。下一条用户消息照常开新轮（取消在轮边界自动解除）。
-
-    没有活体进程 = 没有"当前轮"可停 → 409 如实说，而不是把一条停止扔进一个
-    没人听的地方（下一轮开始时会作废存量 stop，但不该依赖那道保险）。
-
-    权限同 /interrupt：只有 Session 驱动者能停 —— 这是改变执行进程的动作，
-    不能让旁观者按。
-    """
-    from app.services.execution_view import has_live_runtime
-    from app.services.harness_sessions import HarnessSessionError, harness_session_manager
-
-    project = await require_capability(db, user, project_id, "drive_session")
-    _, session = await get_session(db, user, project_id, session_id)
-    await require_drive_access(db, user=user, project=project, session_id=session_id)
-
-    # 与 view 的 `canStop` **同一个谓词**（不是同样的写法，是同一个函数）：
-    # 按钮的可见性与这道准入若各写一份，就会重演「按钮亮着、按下去 409」。
-    if not has_live_runtime(project_id, session_id):
-        raise HTTPException(
-            status_code=409,
-            detail=say({"zh": "当前没有正在运行的执行",
-                        "en": "Nothing is running in this Session."},
-                       lang),
-        )
-    try:
-        receipt = await harness_session_manager.deliver(
-            project_id=project_id,
-            session_id=session_id,
-            kind="stop",
-            text="停止当前轮",
-            author=user.id,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=said_of(exc, lang, otherwise={
-            "zh": "停止失败，请稍后重试。", "en": "Could not stop. Try again later."})) from exc
-    except HarnessSessionError as exc:
-        raise HTTPException(status_code=409, detail=said_of(exc, lang, otherwise={
-            "zh": "停止失败，请稍后重试。", "en": "Could not stop. Try again later."})) from exc
-    # 如实回执：**已送达 worker**（不再是"已写进一个它待会儿会来看的文件"）。
-    # 正在进行的生成被立即切断（≤0.5s），正在跑的那一步会跑完，之后停。
-    return {"status": "delivered", "itemId": receipt.get("item_id", "")}
 
 
 @router.post("/{project_id}/sessions/{session_id}/completions/{run_id}/resume", response_model=dict)

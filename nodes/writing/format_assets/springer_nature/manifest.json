@@ -1,0 +1,56 @@
+{
+  "source_url": "https://cms-resources.apps.public.k8s.springernature.io/springer-cms/rest/v1/content/18782940/data/v12",
+  "retrieved_on": "2026-11-30",
+  "archive_sha256": "812e76dcaa9c28dc1bff1fb6065d51729b67d4ea140552a05088317414a3ecae",
+  "files": [
+    {
+      "path": "upstream/sn-article-template/bst/sn-apacite.bst",
+      "sha256": "be9346857b116ec0359319ff26ace70da573475e4c92c6fb9418f841ff7a7c75"
+    },
+    {
+      "path": "upstream/sn-article-template/bst/sn-aps.bst",
+      "sha256": "51464202b6682152fcd80583e0898c18b6abc5e8486ec98a9cbabea2004de15d"
+    },
+    {
+      "path": "upstream/sn-article-template/bst/sn-basic.bst",
+      "sha256": "4b368414cc5593169907933b417aacfdb0ce905866a39bdf55d21aad65e9d46c"
+    },
+    {
+      "path": "upstream/sn-article-template/bst/sn-chicago.bst",
+      "sha256": "079647ab15887274acccfc3bd15b3e9928dd16adde8cfc95cf5f1bc5c98b7ba3"
+    },
+    {
+      "path": "upstream/sn-article-template/bst/sn-mathphys-ay.bst",
+      "sha256": "6a2306683997db76b5e58190acea4dac360c742044114f6a923a4380fbab9008"
+    },
+    {
+      "path": "upstream/sn-article-template/bst/sn-mathphys-num.bst",
+      "sha256": "b3a7c7fbcc1e7f9619de634fcea2f5bb7a245818a5942bc576e40ea001633332"
+    },
+    {
+      "path": "upstream/sn-article-template/bst/sn-nature.bst",
+      "sha256": "638d68f5b0e92ffb25d64d29c7334e1bac6bbf54574b602bc633af8d96e1fd9b"
+    },
+    {
+      "path": "upstream/sn-article-template/bst/sn-vancouver-ay.bst",
+      "sha256": "8f4603d045e2e24c304acc9aa9f4389dc0877811c24ff74d62de1a7dad3ebb63"
+    },
+    {
+      "path": "upstream/sn-article-template/bst/sn-vancouver-num.bst",
+      "sha256": "7fa6df12ec8e8945c86958a50fb703d181522745adcf72bf95a86f3633540e8a"
+    },
+    {
+      "path": "upstream/sn-article-template/sn-article.tex",
+      "sha256": "71777936dca4952ac34aef4b98f5ce543fe50597efb2c1798cbb7a97767b70a9"
+    },
+    {
+      "path": "upstream/sn-article-template/sn-bibliography.bib",
+      "sha256": "007a3f0da8a727b721cf43d4b5bc399831c13f5c8bb3a0728a729c67ab1c0c54"
+    },
+    {
+      "path": "upstream/sn-article-template/sn-jnl.cls",
+      "sha256": "36d0c3273a59d48dc6a9c7b080dfa1ec50dc10229d8751568d1f2e490ffa5ecc"
+    }
+  ],
+  "note": "Unmodified upstream source assets. Documentation PDFs and sample images omitted; no sample scientific content is installed into manuscripts."
+}

@@ -13,10 +13,10 @@ experiment → …，其中关键下游节点 `experiment`（run `1785307479-d15
 本文件测的是补上的那条协调者专属判据（core/executor.py
 `compute_orchestration_closure`）：
 
-  ① 未闭环时不许 completed（3 类机械信号：flow 账本 / TaskList / 子 run 状态）
+  ① 未闭环时不许 completed（3 类机械信号：等待人工决定的 flow / blocking obligation / 子 run 状态）
   ② **不能误杀**：纯对话轮（没编排过 producing 节点）永远不降级 —— 这是最容易
      做错的地方，orchestrator 是长驻节点，chat.py 每解开一次 pause 链就会重写
-     一次它的 summary.json，"还有 pending task"在那种时刻是正常中间态
+     一次它的 summary.json
   ③ summary 里能看到**具体**什么没闭环，不是一个布尔
   ④ 判据自身失败时不吞不炸
 
@@ -178,13 +178,9 @@ async def test_error_child_run_blocks_completed(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_open_post_node_flow_blocks_completed(tmp_path: Path):
-    """flow 账本条目还在 = 3 步没走完（条目只在 decision 被机械记账后出列）。
-
-    flow 条目本身就是"本 run 编排过 producing 工作"的证据：它只可能由某个
-    producing 子 run 成功后登记。所以不需要另有子 run 事件也该降级。
-    """
+    """An issued decision awaiting the user is still open."""
     state = _orch_state(tmp_path)
-    state.hook_state["pending_post_node_flow"] = [_flow_entry()]
+    state.hook_state["pending_post_node_flow"] = [_flow_entry(decision_state="awaiting_human")]
     summary = await _finalize(state)
 
     assert summary["status"] == "incomplete"
@@ -206,11 +202,11 @@ async def test_flow_open_step_locates_review_and_decision(tmp_path: Path):
     closure = compute_orchestration_closure(state, _orch_harness())
     steps = {i["producing_node"]: i["open_step"]
              for i in closure["open_items"] if i["kind"] == "post_node_flow"}
-    assert steps == {"literature": "review", "data": "decision"}
+    assert steps == {"data": "decision"}
 
 
 @pytest.mark.asyncio
-async def test_open_tasks_block_completed_when_producing_was_orchestrated(
+async def test_planning_tasks_remain_open_after_completed_producer(
         tmp_path: Path):
     """本 run 真派过 producing 节点（且它跑成了），但 TaskList 还有未完成 task。"""
     state = _orch_state(tmp_path)
@@ -223,13 +219,9 @@ async def test_open_tasks_block_completed_when_producing_was_orchestrated(
 
     summary = await _finalize(state)
 
-    assert summary["status"] == "incomplete"
-    tasks = {i["task_id"]: i["status"]
-             for i in summary[ORCHESTRATION_CLOSURE_KEY]["open_items"]
-             if i["kind"] == "open_task"}
-    assert tasks == {"T01": "pending", "T02": "blocked"}
-    note = summary[ORCHESTRATION_CLOSURE_KEY]["user_facing_note"]
-    assert "T01" in note and "T02" in note
+    assert summary["status"] == "completed"
+    assert summary[ORCHESTRATION_CLOSURE_KEY]["closed"]
+    assert [t.status for t in tl.list_all()] == ["pending", "blocked"]
 
 
 @pytest.mark.asyncio
@@ -268,13 +260,7 @@ async def test_in_flight_child_without_summary_is_not_completed(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_plain_conversation_turn_with_open_tasks_stays_completed(
         tmp_path: Path):
-    """**最容易做错的地方**：纯对话轮（用户只是问了个问题）不许被判 incomplete。
-
-    orchestrator 是长驻节点：chat.py 一个 session 复用同一个 run_id，每解开一次
-    pause 链就重写一次 summary.json。此时"项目里还有 pending task"是完全正常的
-    中间态。若不加"本 run 编排过 producing 节点"这道前置门，每一轮正常对话都会
-    变 incomplete —— 那只是把一个误报换成另一个误报。
-    """
+    """项目待办继续留在 TaskList，纯对话轮独立完成。"""
     state = _orch_state(tmp_path)
     tl = _tasks(state)
     tl.create("跑 H1 实验", "", "_orchestrator", state.run_id)
@@ -285,12 +271,9 @@ async def test_plain_conversation_turn_with_open_tasks_stays_completed(
     assert summary["status"] == "completed"
     assert summary["failure_category"] is None
     closure = summary[ORCHESTRATION_CLOSURE_KEY]
-    # 不降级 ≠ 不告诉你：未闭环项照样如实列出来
-    assert closure["downgrades_status"] is False
-    assert closure["closed"] is False
-    assert closure["orchestrated_producing_work"] is False
-    assert {i["task_id"] for i in closure["open_items"]
-            if i["kind"] == "open_task"} == {"T01", "T02"}
+    assert closure["closed"] and not closure["downgrades_status"]
+    assert not closure["orchestrated_producing_work"]
+    assert len(tl.filter(status="pending")) == 2
 
 
 @pytest.mark.asyncio
@@ -446,5 +429,4 @@ def test_orchestrator_harness_forbids_claiming_completion():
     h = load_harness("_orchestrator")
     blob = (h.system_prompt or "") + "\n".join(h.rules or [])
     assert "#221" in blob
-    assert "pending_post_node_flow" in blob
-    assert "orchestration_closure" in blob
+    assert "本轮真实运行的子节点或外部作业还未完成" in blob

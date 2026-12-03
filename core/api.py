@@ -213,13 +213,13 @@ def find_last_error(project_id: str | None = None) -> dict | None:
 # KB query
 # ─────────────────────────────────────────────────────────────────────────────
 
-def kb_stats(project_id: str | None = None) -> dict:
+def kb_stats(project_id: str | None = None, *, workspace: Path | None = None) -> dict:
     """KB 统计。project_id=None → org 层。"""
     if project_id is None:
         root = org_root()
         scope = "org"
     else:
-        root = projects_root() / project_id
+        root = workspace / ".research/knowledge" if workspace else projects_root() / project_id
         scope = f"project:{project_id}"
     return {
         "scope": scope,
@@ -249,7 +249,7 @@ def kb_show(entity: str, kb_id: str) -> dict | None:
 
 
 def kb_list(entity: str = "claims", project_id: str | None = None,
-            limit: int = 50, offset: int = 0) -> list[dict]:
+            limit: int = 50, offset: int = 0, *, workspace: Path | None = None) -> list[dict]:
     """列一个 entity 的全部 record（project 层 shadow org 层，同 id 只出一次）。
 
     `kb_search` 只能按关键词找，`kb_stats` 只给计数 —— 前端的列表页要的是
@@ -258,7 +258,7 @@ def kb_list(entity: str = "claims", project_id: str | None = None,
     """
     roots = []
     if project_id:
-        roots.append(projects_root() / project_id)
+        roots.append(workspace / ".research/knowledge" if workspace else projects_root() / project_id)
     roots.append(org_root())
     seen: set[str] = set()
     out: list[dict] = []
@@ -272,7 +272,7 @@ def kb_list(entity: str = "claims", project_id: str | None = None,
     return out[offset:offset + limit]
 
 
-def memory_entries(project_id: str, limit: int = 50) -> list[dict]:
+def memory_entries(project_id: str, limit: int = 50, *, workspace: Path | None = None) -> list[dict]:
     """项目记忆 —— MEMORY.md 的五个节。
 
     记忆现在**只有一个落盘物**：Project worktree 根下的 `MEMORY.md`
@@ -286,7 +286,7 @@ def memory_entries(project_id: str, limit: int = 50) -> list[dict]:
     class _S:            # api 层没有 State，记忆只需要 worktree 路径
         project_worktree = None
 
-    root = projects_root() / project_id
+    root = workspace or projects_root() / project_id
     if not root.is_dir():
         return []
     st = _S()
@@ -307,11 +307,12 @@ def memory_entries(project_id: str, limit: int = 50) -> list[dict]:
 
 
 def kb_search(query: str, entity: str = "claims",
-              project_id: str | None = None, limit: int = 20) -> list[dict]:
+              project_id: str | None = None, limit: int = 20, *, workspace: Path | None = None) -> list[dict]:
     q = query.lower()
     paths = []
     if project_id:
-        paths.append(projects_root() / project_id / f"kb_{entity}.jsonl")
+        root = workspace / ".research/knowledge" if workspace else projects_root() / project_id
+        paths.append(root / f"kb_{entity}.jsonl")
         paths.append(org_root() / f"kb_{entity}.jsonl")
     else:
         # 跨项目搜
@@ -336,9 +337,9 @@ def kb_search(query: str, entity: str = "claims",
 # Pending proposals
 # ─────────────────────────────────────────────────────────────────────────────
 
-def pending_proposals(project_id: str | None = None) -> list[dict]:
+def pending_proposals(project_id: str | None = None, *, workspace: Path | None = None) -> list[dict]:
     if project_id:
-        roots = [projects_root() / project_id]
+        roots = [workspace / ".research/knowledge" if workspace else projects_root() / project_id]
     elif projects_root().exists():
         roots = [p for p in projects_root().iterdir() if p.is_dir()]
     else:
@@ -447,22 +448,21 @@ def _n_run_records(run_dir: Path) -> int:
 
 
 def list_deliverables(project_id: str) -> dict:
-    """项目工作区账本里**冻结且永久**的记录 —— 这就是交付物，没有第二份拷贝。"""
-    from core.ledger import workspace_store
+    """Current producer submissions and compatible legacy frozen deliveries."""
+    from core.catalog import build
     from core.project_bootstrap import project_worktree_path
-    from shared.lib.artifact_policy import is_permanent
 
     root = project_worktree_path(project_id)
     if root is None or not root.is_dir():
         return {"project_id": project_id, "deliverables": {}}
-    store = workspace_store(root)
     out: dict[str, list[dict]] = {}
-    for head in store.heads().values():
-        if not head.frozen_version or not is_permanent(head.artifact_type):
+    for entry in build(root):
+        if not entry.is_deliverable:
             continue
-        out.setdefault(head.artifact_type, []).append({
-            "id": head.artifact_id, "path": str(store.abs_path(head)),
-            "version": head.frozen_version, "frozen_at": head.frozen_at,
+        out.setdefault(entry.kind, []).append({
+            "id": entry.artifact_id, "path": str(root / entry.record_path),
+            "version": entry.version, "frozen_at": entry.frozen_at,
+            "delivery_basis": entry.delivery_basis, "quality_status": entry.quality_status,
         })
     return {"project_id": project_id, "deliverables": out}
 

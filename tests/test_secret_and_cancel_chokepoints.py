@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 
 import pytest
@@ -124,8 +126,7 @@ def test_contains_secret_reports_names_never_values(monkeypatch):
 
 def _cancelled_state(tmp_path):
     state = State.new(node_type="data", base_dir=tmp_path)
-    state.hook_state["kill_signal"] = {
-        "reason": "用户 /stop（panic）", "requested_by": "user_panic"}
+    cancellation.request(state, reason='用户 /stop（panic）', requested_by='user_panic')
     return state
 
 
@@ -152,25 +153,21 @@ async def test_llm_call_refused_after_cancel(tmp_path):
             await client.chat([LLMMessage(role="user", content="hi")])
 
 
-def test_cancel_is_sticky_across_reentry(tmp_path):
-    """#284 的核心：run_loop 弹掉 kill_signal 之后，取消状态必须还在。
-
-    否则自定义 loop 再调一次 run_default 就看不见任何取消痕迹 —— 现场
-    `loop_cancelled` 之后 0.7ms 又起 recovery 就是这么发生的。
-    """
+def test_cancel_is_monotonic_across_reentry(tmp_path):
     state = _cancelled_state(tmp_path)
-    sig = state.hook_state.pop("kill_signal")      # ← run_loop 轮初就是这么干的
-    assert cancellation.signal_for(state) is None, "测试前提：弹掉就没了"
-    cancellation.mark_cancelled(state, sig)
+    old = state.execution
+    assert not cancellation.request(state, reason="second", requested_by="other")
+    assert state.execution is old
     assert cancellation.signal_for(state)["requested_by"] == "user_panic"
 
 
-def test_only_new_user_input_clears_cancel(tmp_path):
-    """粘性不能粘死：新的用户输入要能解除，否则这个 state 永久废掉。"""
+def test_new_execution_does_not_clear_the_old_execution(tmp_path):
     state = _cancelled_state(tmp_path)
-    cancellation.mark_cancelled(state, state.hook_state["kill_signal"])
-    cancellation.clear(state)
+    old = state.execution
+    old.finish("cancelled")
+    cancellation.begin(state)
     assert cancellation.signal_for(state) is None
+    assert old.event.is_set() and old.signal
 
 
 def test_unbound_context_never_blocks(tmp_path):
@@ -223,8 +220,7 @@ async def test_cancelled_run_still_finalizes(tmp_path, monkeypatch):
 
     async def _greedy_custom_loop(harness, state, messages, llm):
         """模拟 data 的自定义 loop：取消之后还想接着调工具。"""
-        state.hook_state["kill_signal"] = {
-            "reason": "用户 /stop（panic）", "requested_by": "user_panic"}
+        cancellation.request(state, reason='用户 /stop（panic）', requested_by='user_panic')
         from core.tool_registry import execute
         await execute("list_artifacts", state)      # ← 必须在这里被拦
         raise AssertionError("取消之后不该还能派发工具")
@@ -249,7 +245,7 @@ async def test_custom_loop_returning_after_stop_cannot_finalize_as_completed(tmp
     monkeypatch.setattr(executor, 'load_harness', lambda *a, **k: NodeHarness(node_type='data'))
 
     async def stopped_custom(harness, state, messages, llm):
-        state.hook_state['kill_signal'] = {'reason': 'stop', 'requested_by': 'user'}
+        _test_cancellation.execution_for(state).interrupt({'reason': 'stop', 'requested_by': 'user'})
         return LoopResult(final_text='done', turns=1, messages=messages)
 
     monkeypatch.setattr(custom_loop, 'resolve_custom_loop', lambda _: stopped_custom)

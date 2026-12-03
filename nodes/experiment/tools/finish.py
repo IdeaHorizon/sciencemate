@@ -1,6 +1,6 @@
-"""finish：v3 协议唯一的收尾入口（governing document §6）。
+"""finish：可选的专业核验与结构化交付工具。
 
-模型说 outcome、摘要与实际交付；自然任务还说明验收方法及其对应要求。
+模型说明 outcome、摘要与实际交付，可附针对具体结果的核验方法。
 方法是模型的专业解释，不能改写原任务；框架做的是：
 
 1. 读冻结的 required obligations（A）与账本（B），为每一项找**正面证据**：
@@ -35,6 +35,7 @@ try:
     from . import ledger as _ledger
     from . import obligations as _obligations
     from . import run_bootstrap as _run_bootstrap
+    from .run_contract import run_manifest_reference
     from . import task_verification as _task_verification
 except ImportError:  # pragma: no cover - standalone node bootstrap
     from tools import capture as _capture  # type: ignore
@@ -42,6 +43,7 @@ except ImportError:  # pragma: no cover - standalone node bootstrap
     from tools import ledger as _ledger  # type: ignore
     from tools import obligations as _obligations  # type: ignore
     from tools import run_bootstrap as _run_bootstrap  # type: ignore
+    from tools.run_contract import run_manifest_reference  # type: ignore
     from tools import task_verification as _task_verification  # type: ignore
 
 OUTCOMES = ("success", "partial", "failed", "blocked", "cancelled")
@@ -242,15 +244,20 @@ def _file_evidence(state: Any, records: list[dict[str, Any]], ob: dict[str, Any]
         return {"passed": False, "gap": "path_unavailable" if now.get("kind") == "error" else "missing", "evidence": evidence}
     if ob.get("non_empty", True) and size == 0:
         return {"passed": False, "gap": "empty", "evidence": evidence}
+    record = run_manifest_reference(state, path, now.get("sha256")) if allow_input_reference else None
     reference = _obligations.input_reference(state, path) if allow_input_reference else None
-    if reference is not None:
+    if reference is not None or record is not None:
         same, basis = _identity_matches(before_check, now) if before_check is not None else (True, "current")
         stable = now.get("kind") == "file" and same
         incomplete = (now.get("kind") == "error" or (before_check or {}).get("kind") == "error"
                       or basis == "hash_unavailable")
-        evidence.update(input_reference=reference, identity_now=now, before_check=before_check,
-                        object_kind="existing_input_reference",
-                        limitation="identity observed during verification, not a run-start immutability proof")
+        evidence.update(identity_now=now, before_check=before_check)
+        if record:
+            evidence.update(object_kind="runtime_record_reference", record_reference=record,
+                            limitation="Versioned lifecycle record; it supplies no sampling or output-production evidence.")
+        else:
+            evidence.update(object_kind="existing_input_reference", input_reference=reference,
+                            limitation="identity observed during verification, not a run-start immutability proof")
         return {"passed": stable, "gap": None if stable else (
             "input_observation_incomplete_during_check" if incomplete else "input_changed_during_check"),
                 "evidence": evidence}
@@ -482,7 +489,9 @@ def _glob_evidence(state: Any, records: list[dict[str, Any]], ob: dict[str, Any]
             allow_input_reference=ob.get("source") == "model_interpretation", view=view)
     attributed = [p for p, row in candidates.items() if row["passed"] and row["evidence"].get("producers")]
     reference_paths = {p for p, row in candidates.items() if row["passed"] and row["evidence"].get("input_reference")}
-    unattributed = [str(p) for p in matches if str(p) not in attributed and str(p) not in reference_paths]
+    record_paths = {p for p, row in candidates.items() if row["passed"] and row["evidence"].get("record_reference")}
+    selected_references = reference_paths | record_paths
+    unattributed = [str(p) for p in matches if str(p) not in attributed and str(p) not in selected_references]
     eligible = [p for p, row in candidates.items() if row["passed"] and not fatal_actions.intersection(
         [*row["evidence"].get("producers", []), *row["evidence"].get("identity_adjustments", [])])]
     # Prefer a settled zero-exit witness when several candidates satisfy the
@@ -506,6 +515,7 @@ def _glob_evidence(state: Any, records: list[dict[str, Any]], ob: dict[str, Any]
                 "producers": sorted({aid for row in witnesses for aid in row.get("producers", [])}),
                 "identity_adjustments": sorted({aid for row in witnesses for aid in row.get("identity_adjustments", [])}),
                 "input_references": [candidates[p]["evidence"] for p in selected if p in reference_paths],
+                "record_references": [candidates[p]["evidence"]["record_reference"] for p in selected if p in record_paths],
                 "selected_objects": [{"path": p, "before_check": _capture.identity(Path(p))} for p in selected],
                 "identity_discontinuities": [fact for row in candidates.values()
                                              for fact in row["evidence"].get("identity_discontinuities", [])]}
@@ -517,15 +527,23 @@ def read_only_roots(state: Any, cwd: str | None) -> tuple[list[Path], list[Path]
 
     ``sandbox_write_targets=[]`` 并不等于只读：``bash_sandbox_roots`` 仍会按 cwd 的
     可写角色加进 writable roots，而 ``_exec_and_log`` 又要求至少有一个可写根。所以
-    这里把该 run 的**所有**角色根压成只读，另给一个空的、用完即弃的 scratch 作为唯一
-    可写根：命令跑得起来，往交付物或源码写就是 EACCES，写进 scratch 的东西不影响任何
-    交付判定，并在证据里如实披露。
+    这里把该 run 的**所有**角色根压成只读，另给一个工作域 scratch 作为唯一
+    可写根：命令跑得起来，往交付物或源码写就是 EACCES。scratch 可复用、保留在盘，
+    不声称为空或独立证据；实际目录在核验结果中披露。
     """
     try:
         from .safe_bash import _sandbox_roots_for_payload
     except ImportError:  # pragma: no cover
         from tools.safe_bash import _sandbox_roots_for_payload  # type: ignore
-    scratch = Path(state.root) / "ledger" / "check_scratch"
+    from core.project_workspace import working_directory
+    from core.sandbox import model_path_is_writable
+    from .path_roles import matching_path_roles, IMMUTABLE_ROLES
+    scratch = (working_directory(state) / ".experiment_check_work" / str(state.run_id) / "check_scratch").resolve()
+    if not model_path_is_writable(state, scratch):
+        raise ValueError("check scratch is outside the current writable scope")
+    if any(not role.writable or role.container_only or role.role in IMMUTABLE_ROLES
+           for role in matching_path_roles(scratch, state)):
+        raise PermissionError("check scratch is inside an explicitly protected path role")
     scratch.mkdir(parents=True, exist_ok=True)
     try:
         writable, readonly = _sandbox_roots_for_payload(
@@ -609,7 +627,7 @@ async def _default_check_runner(state: Any, ob: dict[str, Any]) -> dict[str, Any
             "error": error,
             "execution_profile": {"writable_roots": [str(p) for p in roots[0]],
                                   "read_only_roots": [str(p) for p in roots[1]][:12],
-                                  "note": "检查命令只有一个用完即弃的 scratch 可写；其余全部只读"}}
+                                  "note": "检查命令只有列出的临时工作区可写；其余全部只读。工作区可能复用，其内容不是独立证据"}}
 
 
 _check_runner: CheckRunner = _default_check_runner
@@ -674,6 +692,32 @@ def _job_contradictions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _could_change_required_files(start, evaluation):
+    """Exclude an unfinished writer only from positively verified, physically disjoint files."""
+    roots = start.get("enforced_write_roots")
+    if start.get("tool") == "safe_write_file":
+        # The node records its exact resolved target as the first candidate.
+        roots = (start.get("candidates") or [])[:1]
+    if not isinstance(roots, list) or not roots or not all(isinstance(r, str) and Path(r).is_absolute() for r in roots):
+        return True
+    required = [c for c in evaluation.get("checks", []) if c.get("required")
+                and (c.get("evidence") or {}).get("frozen_by") != "finish"]
+    if not required:
+        return True
+    try:
+        roots = [Path(r).resolve() for r in roots]
+        for check in required:
+            name = (check.get("evidence") or {}).get("path")
+            if not name or not check.get("passed"):
+                return True
+            path = Path(name).resolve(strict=True)
+            if not path.is_file() or path.stat().st_nlink != 1 or any(path.is_relative_to(r) for r in roots):
+                return True
+    except (OSError, RuntimeError):
+        return True
+    return False
+
+
 def _action_contradictions(
     records: list[dict[str, Any]], evaluation: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -686,12 +730,12 @@ def _action_contradictions(
     a passing check nor a later command rewrites the original producer/exit.
     """
     actions = _ledger.project_actions(records)
-    classes = {}
+    starts = {}
     fatal = {}
     for row in records:
         action_id = str(row.get("action_id") or "")
         if row.get("kind") == "action_started":
-            classes[action_id] = str(row.get("effect_class") or "experiment")
+            starts[action_id] = row
         if row.get("kind") == "action_settled" and row.get("fatal_signals"):
             fatal[action_id] = list(row.get("fatal_signals") or [])
     evaluation = evaluation or {}
@@ -708,14 +752,20 @@ def _action_contradictions(
     out: list[dict[str, Any]] = []
     for action in actions:
         aid = action["action_id"]
-        if classes.get(aid, "experiment") != "experiment" or action.get("tool") == "finish.check":
+        start = starts.get(aid, {})
+        file_write = action.get("tool") == "safe_write_file"
+        if (start.get("effect_class", "experiment") != "experiment" and not file_write
+                or action.get("tool") == "finish.check"):
             continue
         if action.get("state") == "started":
-            out.append({"name": "action_open", "action": aid, "reason": "action 没有结束记录"})
+            if not _could_change_required_files(start, evaluation):
+                continue
+            out.append({"name": "action_open", "action": aid,
+                        "reason": "该动作的写入结果尚未确认，无法排除对交付物的影响"})
             continue
         # Actual required execution/quality checks are evaluated separately.
         # Do not invent an extra "every producer exited zero" requirement.
-        if aid in current_lineage and fatal.get(aid):
+        if not file_write and aid in current_lineage and fatal.get(aid):
             out.append({"name": "fatal_signal",
                         "action": aid, "exit_code": action.get("exit_code"),
                         "fatal_signals": fatal.get(aid) or [],
@@ -729,7 +779,16 @@ async def evaluate(state: Any, led: _ledger.Ledger, verification: Any = None,
                    deliverables: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     records = led.records()
     obligations = _obligations.frozen(state)
-    interpreted = _task_verification.prepare(state, verification)
+    try:
+        interpreted = _task_verification.prepare(state, verification)
+    except _task_verification.VerificationError as exc:
+        # Optional model-authored methods are not a protocol admission gate.
+        # Invalid methods execute nothing; keep the issue as an observation
+        # while evaluating the actual frozen conditions and delivered objects.
+        interpreted = {"source_task": _obligations.task_source(state),
+                       "semantic_coverage": "not_assessed", "requirements": [],
+                       "checks": [], "issues": [str(exc)]}
+        led.append("task_verification_unavailable", issues=interpreted["issues"])
     if interpreted["checks"]:
         led.append("task_verification_proposed", **interpreted)
     checks: list[dict[str, Any]] = []
@@ -791,13 +850,9 @@ async def evaluate(state: Any, led: _ledger.Ledger, verification: Any = None,
     for ob in applicable:
         kind = ob["kind"]
         if kind == "task":
-            # The task text is A, not an executable command. Methods supplied
-            # in C must have actual evidence; they do not replace the text or
-            # certify arbitrary natural-language semantic completeness.
-            if not interpreted["checks"]:
-                gaps.append({"obligation": ob["id"], "kind": kind, "gap": "task_verification_missing",
-                             "evidence": {"source": ob["source"], "task": ob["text"]},
-                             "next_action": "在 finish.verification 引用任务要求并给出可核产物或只读检查；无需重跑已完成载荷、补 artifact 或修改任务。"})
+            # Natural task text stays authoritative. Requiring the model to
+            # translate it into another checklist adds no semantic guarantee
+            # and makes optional checking methods a completion ceremony.
             continue
         if kind == "artifact":
             checks.append({"name": ob["id"], "passed": True, "required": ob["required"],
@@ -810,6 +865,8 @@ async def evaluate(state: Any, led: _ledger.Ledger, verification: Any = None,
         else:
             row = await _check_evidence(state, led, ob)
         checks.append({"name": ob["id"], "passed": row["passed"], "required": ob["required"],
+                       "source": ob.get("source"),
+                       "gap": row.get("gap"),
                        "evidence": row["evidence"]})
         if not row["passed"] and ob["required"]:
             gaps.append({"obligation": ob["id"], "kind": kind, "gap": row.get("gap"), "evidence": row["evidence"]})
@@ -1018,58 +1075,6 @@ def _external_job_refs(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return refs
 
 
-def _open_effects(
-    records: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    live_jobs = [
-        {"nonce": nonce, "state": job.get("state"),
-         "scheduler": job.get("scheduler"), "external_id": job.get("external_id"),
-         **({"reason": job.get("unknown_reason")} if job.get("state") == "unknown" else {})}
-        for nonce, job in sorted(_ledger.project_jobs(records).items())
-        if job.get("state") in {"intent", "submitted", "unknown"}
-    ]
-    effect_classes = {
-        str(row.get("action_id") or ""): str(row.get("effect_class") or "experiment")
-        for row in records if row.get("kind") == "action_started"
-    }
-    open_actions = [
-        {"action_id": action.get("action_id"), "tool": action.get("tool"),
-         "work_root": action.get("work_root")}
-        for action in _ledger.project_actions(records)
-        if action.get("state") == "started"
-        and action.get("tool") != "finish.check"
-        and effect_classes.get(str(action.get("action_id") or ""), "experiment") == "experiment"
-    ]
-    return live_jobs, open_actions
-
-
-def _live_effect_refusal(
-    outcome: str, records: list[dict[str, Any]],
-) -> dict[str, Any] | None:
-    live_jobs, open_actions = _open_effects(records)
-    if not live_jobs and not open_actions:
-        return None
-    return {
-        "status": "live_external_effect",
-        "error_code": "terminal_closure_with_live_or_unknown_effect",
-        "error": "the run still owns an open or unknown effect; settle, cancel, or formally hand it off before finish",
-        "requested_outcome": outcome,
-        "exits": [
-            *([{"action": "wait_for_external_job",
-                "when": "作业应继续运行：等到调度器终态入账后，再调用 finish"},
-               {"action": "cancel_job",
-                "when": "作业应停止：受管取消确认生效后，再调用 finish"}]
-              if live_jobs else []),
-            {"action": "report_blocker",
-             "when": "当前无法确认或结束开放动作：保存作业身份与恢复条件，不能声称已取消或已交接"},
-        ],
-        "live_jobs": live_jobs,
-        "open_actions": open_actions,
-        "retryable": True,
-        "owner": "experiment_runtime",
-    }
-
-
 def _parameter_value_conflict(authority: dict[str, Any], context: dict[str, Any]) -> bool:
     """Only an explicit different value can contradict this exact commitment.
 
@@ -1204,7 +1209,8 @@ def _execution_status(records: list[dict[str, Any]], evaluation: dict[str, Any] 
     evaluation = evaluation or {}
     methods = [ob for ob in [*evaluation.get("obligations", []),
                             *(evaluation.get("task_verification") or {}).get("checks", [])]
-               if ob.get("required") and ob.get("kind") not in {"artifact", "task"}]
+               if ob.get("kind") not in {"artifact", "task"}
+               and (ob.get("required") or ob.get("source") == "model_interpretation")]
     evidence_by_name = {c["name"]: c.get("evidence") or {} for c in evaluation.get("checks", [])}
     check_only_task = bool(methods) and all(
         ob["kind"] == "check"
@@ -1261,7 +1267,10 @@ def _result_status(
 ) -> str:
     if outcome == "success":
         return "delivered"
-    if execution_status == "attempted" and int(evaluation.get("required_satisfied") or 0) > 0:
+    has_result = int(evaluation.get("required_satisfied") or 0) > 0 or any(
+        c.get("assessment_kind") == "delivery_object" and c.get("passed")
+        for c in evaluation.get("checks", []))
+    if execution_status == "attempted" and has_result:
         return "partial"
     return "unavailable"
 
@@ -1304,6 +1313,16 @@ def _delivery_and_evaluation(
     blocked_ids = {row.get("action") for row in merged["contradictions"]}
     unbound_failures = sorted(failed_ids - blocked_ids)
     relevance_limitations = []
+    advisory_failures = [c for c in evaluation.get("checks", [])
+                         if c.get("source") == "model_interpretation" and not c.get("passed")]
+    method_issues = (evaluation.get("task_verification") or {}).get("issues") or []
+    if advisory_failures or method_issues:
+        relevance_limitations.append(
+            f"Optional model-proposed verification observations include "
+            f"{len(advisory_failures)} failed checks and {len(method_issues)} invalid declarations. "
+            "Their actual results are retained in clean_results/raw_results; they do not add "
+            "frozen task conditions or certify scientific correctness. Do not rewrite correct "
+            "research outputs merely to satisfy a checking method.")
     if unbound_failures:
         relevance_limitations.append(
             f"Historical failed actions remain in raw_results ({len(unbound_failures)}; "
@@ -1359,6 +1378,15 @@ def _json_payload(value: Any) -> str:
                       allow_nan=False, default=str) + "\n"
 
 
+def _finish_dispatch(state):
+    from core import approvals
+    operation = approvals.current_operation(state) or {}
+    if operation.get("tool") != "finish" or not operation.get("tool_call_id") or not operation.get("dispatch_anchor"):
+        return None
+    return {"call": operation["tool_call_id"], "anchor": operation["dispatch_anchor"],
+            "arguments_sha256": approvals.invocation_arguments_digest(operation["arguments"])}
+
+
 def _triplet_contents(
     state: Any,
     *,
@@ -1401,6 +1429,7 @@ def _triplet_contents(
         "task_verification": evaluation.get("task_verification"),
         "declared_deliverables": declared_deliverables,
         "finish_request": finish_request,
+        "finish_dispatch": _finish_dispatch(state),
     }
     clean = {
         "schema": "ExperimentDeliveryCleanV1",
@@ -1511,7 +1540,7 @@ def _accepted_source_objects(clean: dict[str, Any]) -> list[dict[str, Any]]:
                 accepted(member)
 
     for check in clean.get("evaluation", {}).get("checks", []):
-        if check.get("passed"):
+        if check.get("passed") and check.get("required"):
             accepted(check.get("evidence") or {})
     return list(objects.values())
 
@@ -1579,6 +1608,9 @@ def _delivery_changed(
     """
     raw = json.loads(persisted["artifacts"]["raw_results"]["content"])
     clean = json.loads(persisted["artifacts"]["clean_results"]["content"])
+    dispatch = _finish_dispatch(state)
+    if dispatch and raw.get("finish_dispatch") == dispatch:
+        return False
     if delivery_source_findings(state, persisted, records):
         return True
     if _delivery_transaction.canonical_digest(raw.get("finish_request")) != _delivery_transaction.canonical_digest(request):
@@ -1589,6 +1621,8 @@ def _delivery_changed(
         return True
     seen: set[str] = set()
     for check in (clean.get("evaluation") or {}).get("checks", []):
+        if not check.get("required"):
+            continue
         evidence = check.get("evidence") or {}
         value = evidence.get("path")
         if not value or value in seen:
@@ -1740,11 +1774,6 @@ async def _seal_finish(
         assert led is not None
         try:
             _delivery_transaction.validate_manifest(state, persisted)
-            # Preserve the first delivery, but never discard a lifecycle
-            # that became open after an interrupted finish.
-            live_error = _live_effect_refusal(persisted["delivery"]["outcome"], led.records())
-            if live_error is not None:
-                return live_error
             if persisted.get("commit") is None:
                 settled = _delivery_transaction.settle_delivery(state, led, None)
                 return _adapt_settled_result(settled)
@@ -1808,31 +1837,17 @@ async def _seal_finish(
     assert led is not None
 
     try:
-        initial_records = led.records()
-        authority = _project_authority(initial_records)
-        live_error = _live_effect_refusal(outcome, initial_records)
-        if live_error is not None:
-            return live_error
-        effective_blocker = _effective_blocker(outcome, blocker, authority)
-        try:
-            evaluation = await evaluate(state, led, verification, deliverables)
-        except _task_verification.VerificationError as exc:
-            return {"status": "error", "error_code": "finish_parameters_invalid", "error": str(exc)}
+        evaluation = await evaluate(state, led, verification, deliverables)
         records = led.records()
         authority = _project_authority(records)
-        # A/B and the reported contradictions share the delivery snapshot.
-        evaluation = {
-            **evaluation,
-            "contradictions": _job_contradictions(records) + _action_contradictions(records, evaluation),
-        }
-        evaluation["success_supported"] = not evaluation["gaps"] and not evaluation["contradictions"]
-        live_error = _live_effect_refusal(outcome, records)
-        if live_error is not None:
-            live_error.update({"gaps": evaluation.get("gaps") or [],
-                               "contradictions": evaluation.get("contradictions") or []})
-            return live_error
-        # The check runner can await while new authority facts are recorded.
-        # Assemble A and B from the same final snapshot, including blockers.
+        # A submitted report is a snapshot. An outstanding writer can limit
+        # its claim, while the runtime keeps custody of the original work.
+        pending = [item for item in evaluation["contradictions"]
+                   if item["name"] in {"jobs_open", "jobs_unknown", "action_open"}]
+        if pending and outcome in {"success", "cancelled"}:
+            outcome = "partial"
+            limitations = [*(limitations or []),
+                           "交付时仍有执行状态未确认，已有材料按部分结果保存。原操作由运行时继续持有。"]
         effective_blocker = _effective_blocker(outcome, blocker, authority)
         delivery, evaluation = _delivery_and_evaluation(
             state, outcome=outcome, summary=summary.strip(),
@@ -1853,6 +1868,7 @@ async def _seal_finish(
                 or delivery.get("execution_status") != "attempted"):
             return {
                 "status": "success_unsupported",
+                "execution_status": delivery.get("execution_status"),
                 "gaps": evaluation["gaps"],
                 "contradictions": evaluation["contradictions"],
                 "required_satisfied": (
@@ -1884,7 +1900,7 @@ async def _seal_finish(
         return exc.as_result()
 
 
-def _model_finish_receipt(result: dict[str, Any]) -> dict[str, Any]:
+def _model_finish_receipt(result: dict[str, Any], *, state: Any | None = None) -> dict[str, Any]:
     """Return a bounded receipt for the actual sealed C, not the latest request."""
     delivery = result.get("delivery")
     if result.get("status") != "success" or not isinstance(delivery, dict):
@@ -1917,14 +1933,32 @@ def _model_finish_receipt(result: dict[str, Any]) -> dict[str, Any]:
         "sealed_blocker_summary": blocker_summary[:250],
         "details_truncated": details_truncated,
         "next_action": (
-            "交付已冻结；按回执中实际封存的主张向调用方报告并结束。"
-            "本次实参与封存内容不同时，以封存内容为准。只有正式任务或输入、"
-            "执行事实、交付对象变化，或需纠正交付主张时才再次调用 finish；"
-            "如 details_truncated 或需完整证据，按 artifact_ids 读取冻结交付。"
+            "交付已冻结，本次调用结束，框架向调用方返回实际封存的结果。"
+            "完整证据保存在 artifact_ids 所列记录中。"
         ),
     }
     if result.get("required_satisfied") is not None:
         receipt["required_satisfied"] = result["required_satisfied"]
+    clean_id = (result.get('artifact_ids') or {}).get('clean_results')
+    if state is not None and clean_id:
+        try:
+            clean = json.loads(state.read_artifact(clean_id)['content'])
+            evaluation = clean.get('evaluation') or {}
+            methods = evaluation.get('task_verification') or {}
+            names = {c['id'] for c in methods.get('checks', [])}
+            receipt['verification_observations'] = {
+                'not_passed': sum(c.get('name') in names and not c.get('passed')
+                                  for c in evaluation.get('checks', [])),
+                'invalid_methods': len(methods.get('issues') or []),
+                'semantic_coverage': methods.get('semantic_coverage', 'not_assessed'),
+                'blocking': False,
+                'details_artifact': clean_id,
+            }
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            # This optional projection cannot undo an already sealed delivery.
+            receipt['verification_observations'] = {
+                'status': 'unavailable', 'blocking': False, 'details_artifact': clean_id,
+            }
     return receipt
 
 
@@ -1944,18 +1978,51 @@ async def _finish_for_model(
         limitations=limitations, next_step=next_step, blocker=blocker,
         verification=verification, **kwargs,
     )
-    return _model_finish_receipt(result)
+    return _model_finish_receipt(result, state=state)
+
+def _recover_finish(arguments, *, state=None, tool_call_id=None):
+    """A worker may have sealed this dispatch before its tool response reached Core."""
+    from core.approvals import invocation_arguments_digest
+    anchor = getattr(state, "_tool_dispatches", {}).get(tool_call_id)
+    if not anchor:
+        return None
+    expected = {"call": tool_call_id, "anchor": anchor,
+                "arguments_sha256": invocation_arguments_digest(arguments)}
+    manifest = _delivery_transaction.read_manifest(state)
+    current = manifest
+    while manifest:
+        _delivery_transaction.validate_manifest(state, manifest)
+        raw = json.loads(manifest["artifacts"]["raw_results"]["content"])
+        if raw.get("finish_dispatch") == expected:
+            led, error = _owner_ledger(state)
+            if error:
+                return None
+            if manifest is not current:
+                frozen = {k: spec["frozen"] for k, spec in manifest["artifacts"].items()}
+                settled = _delivery_transaction.committed_receipt(led, manifest, frozen)
+            elif manifest.get("commit"):
+                settled = _delivery_transaction._sealed(state, led, manifest)
+            else:
+                settled = _delivery_transaction.settle_delivery(state, led, None)
+            result = _adapt_settled_result(settled)
+            if manifest is current:
+                _record_core_delivery(state, result)
+            return {"result": _model_finish_receipt(result, state=state if manifest is current else None)}
+        manifest = _delivery_transaction._previous_manifest(state, manifest)
+    return None
+
 
 register_tool(
     ToolDefinition(
         name="finish",
+        interrupted_recovery=_recover_finish,
         description=(
-            "结束本 run：说 outcome（success / partial / failed / blocked / cancelled）、一段如实的摘要、"
+            "交回本次实验报告。运行时继续持有尚未结束的作业，无须重发。给出 outcome（success / partial / failed / blocked / cancelled）、一段如实的摘要、"
             "实际交付了什么（可选）、限制（可选）。三件套自动生成并冻结，不逐个 save_artifact / freeze_artifact。"
             "框架核对交付对象身份、来源（本次产物或已知输入参考）、"
-            "检查命令是否通过、作业是否都已终态；success 站不住时一次告诉你缺口和可达的诚实 outcome。"
-            "自然任务用 verification 说明原文要求与实际核验方法；不必先声明或重做已完成工作。"
-            "模型负责解释覆盖，框架验证具体检查，不能把文件存在当作全部语义已满足。"
+            "明确的任务条件、作业是否都已终态；success 站不住时一次告诉你缺口和可达的诚实 outcome。"
+            "verification 是可选观察，省略、方法出错或未通过均不成为新增完成门槛；结果仍如实保存。"
+            "已有证据足够时直接交付。存在性检查只支持文件存在的主张。"
             "核验命令只能读取任务文件；临时报告可写入 $TMPDIR（唯一可写 scratch），"
             "不要在核验时覆写输入、源码或交付物。"
             "失败命令与任务失败分别判断：保留原退出码，核对适用的计算状态与结果；报告格式通过不能替代计算验收。"

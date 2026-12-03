@@ -10,6 +10,10 @@
 """
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
+from core import cancellation
+
 import json
 
 import pytest
@@ -139,7 +143,7 @@ async def test_turn_cap_is_cancelled_not_stop(tmp_path):
 @pytest.mark.asyncio
 async def test_external_kill_is_cancelled(tmp_path):
     state = State.new("literature", tmp_path / "r3", project_id="p")
-    state.hook_state["kill_signal"] = {"reason": "test", "requested_by": "t"}
+    cancellation.request(state, reason='test', requested_by='t')
     result = await run_loop(_harness(max_turns=5), state,
                             [LLMMessage(role="user", content="go")],
                             _FinishesAfter(99))
@@ -203,7 +207,7 @@ async def test_stop_during_the_final_generation_cannot_be_stamped_completed(tmp_
 
     class StoppedFinalGeneration:
         async def chat(self, *_args, **_kwargs):
-            state.hook_state['kill_signal'] = {'reason': 'user stop', 'requested_by': 'user'}
+            _test_cancellation.execution_for(state).interrupt({'reason': 'user stop', 'requested_by': 'user'})
             return LLMResponse(content='done', tool_calls=[], finish_reason='stop', usage={})
 
     result = await run_loop(_harness(), state, [LLMMessage(role='user', content='work')],

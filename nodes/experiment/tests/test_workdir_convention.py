@@ -100,7 +100,7 @@ def test_second_turn_idempotent_but_roles_persist():
 def test_explicit_workdir_from_node_inputs_wins():
     """legacy workdir 只覆盖 experiment_root，不隐藏框架隔离分配。"""
     ctx = _ctx(project_id="proj-wd-explicit")
-    explicit = tempfile.mkdtemp(prefix="hf-wdconv-explicit-")
+    explicit = str(Path(tempfile.mkdtemp(prefix="hf-wdconv-explicit-")).resolve())
     ctx.state.hook_state["node_inputs"] = {"workdir": explicit}
     msgs = _hooks._workdir_convention_on_turn_start(ctx)
     assert msgs and explicit in msgs[0].content
@@ -173,7 +173,7 @@ def test_multiple_build_roots_are_all_shown_for_the_task_to_choose():
 def test_path_briefing_accepts_authorized_user_locations_without_fixed_prefix():
     """已批准的用户安装位置不能被默认 build/install 提示覆盖。"""
     ctx = _ctx()
-    requested = tempfile.mkdtemp(prefix="hf-user-install-")
+    requested = str(Path(tempfile.mkdtemp(prefix="hf-user-install-")).resolve())
     ctx.state.hook_state["path_roles"] = {
         "approved_write_root": {"path": requested},
     }
@@ -196,7 +196,7 @@ def test_path_briefing_accepts_authorized_user_locations_without_fixed_prefix():
 def test_path_briefing_does_not_present_readonly_build_root_as_install_target():
     """提示必须反映 collector 的读写属性，不能把只读位置展示成安装权限。"""
     ctx = _ctx()
-    readonly_build = tempfile.mkdtemp(prefix="hf-readonly-build-")
+    readonly_build = str(Path(tempfile.mkdtemp(prefix="hf-readonly-build-")).resolve())
     ctx.state.hook_state["node_inputs"] = {
         "path_roles": {
             "build_root": {"path": readonly_build, "writable": False},

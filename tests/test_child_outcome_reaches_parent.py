@@ -1,5 +1,7 @@
 """Child corrective feedback survives finalize, first return and compaction (#1382)."""
 
+from core import cancellation as _test_cancellation
+
 import json
 
 import pytest
@@ -42,7 +44,7 @@ async def test_resumed_cancelled_child_is_persisted_and_returned_as_cancelled(tm
     parent = State.new('_orchestrator', tmp_path)
     child = State.new('literature', tmp_path)
     harness = NodeHarness(node_type='literature')
-    child.hook_state['kill_signal'] = {'reason': 'user stop', 'requested_by': 'user'}
+    _test_cancellation.execution_for(child).interrupt({'reason': 'user stop', 'requested_by': 'user'})
     result = LoopResult(final_text='stopped', turns=2, messages=[], status=returned_status,
                         terminal_cause='external_kill' if returned_status == 'cancelled' else 'model_finished',
                         cancel_meta={'reason': 'user stop', 'requested_by': 'user'})

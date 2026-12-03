@@ -1,16 +1,4 @@
-"""冻结预注册里**显式声明**的数据源主机 —— 一个出处（#1244，RFC_CAPABILITY_GRANTS_LAYERING D7）。
-
-两个读者，同一份答案：
-
-* 派发时（`core.executor.execute_node`）：这一趟绑定了哪一份冻结预注册（`task_contract` 上的
-  exact 绑定：id + 版本 + 内容哈希），它的「数据源 / 许可与前提」小节里写了哪些主机 —— 批准派发
-  就把这些主机一并作为出网授权落下，无人值守的长课题不必等到撞墙再问一次「没人答 = 没批」。
-* experiment 第一轮的可达性预检（`nodes/experiment/hooks.py`）：还有哪些声明了的主机够不着。
-
-解析规则原样搬自 experiment 的预检（lujy，#1037 起），只是换了住处：两处各写一份，就是两个会
-悄悄分叉的答案。**宁可漏报不可误报**：认不准的不算主机 —— 漏掉的照旧走 `request_network_access`
-问人，误认的会变成一条没人批过的授权。
-"""
+"""Source discovery for experiment feasibility checks. Source text conveys no network authority."""
 from __future__ import annotations
 
 import re

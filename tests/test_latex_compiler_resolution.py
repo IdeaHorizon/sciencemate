@@ -59,7 +59,7 @@ def _capture_run_process(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_latexmk_command_unchanged_when_present(monkeypatch, tmp_path):
+async def test_latexmk_keeps_caller_cwd_without_imported_rc_or_shell_escape(monkeypatch, tmp_path):
     monkeypatch.setattr(latex.shutil, "which",
                         lambda n: "/usr/bin/latexmk" if n == "latexmk" else None)
     cap = _capture_run_process(monkeypatch)
@@ -67,7 +67,7 @@ async def test_latexmk_command_unchanged_when_present(monkeypatch, tmp_path):
         None, tmp_path, "paper.tex", "xelatex", 60)
     assert run.returncode == 0 and run.compiler == "latexmk"
     assert cap["command"] == [
-        "/usr/bin/latexmk", "-xelatex", "-interaction=nonstopmode",
+        "/usr/bin/latexmk", "-xelatex", "-norc", "-no-shell-escape", "-cd-", "-interaction=nonstopmode",
         "-halt-on-error", "-file-line-error", "paper.tex",
     ]
     assert cap["home"] == "host", "系统 TeX Live 是用户的程序：要看见用户的家（TEXMFHOME 里的个人宏包）"
@@ -86,7 +86,7 @@ async def test_tectonic_command_keeps_logs_and_writes_into_compile_dir(monkeypat
         None, compile_dir, "paper.tex", "xelatex", 60)
     assert run.returncode == 0 and run.compiler == "tectonic"
     assert cap["command"] == [
-        "tectonic", "--keep-logs", "--outdir", str(compile_dir), "paper.tex",
+        "tectonic", "--untrusted", "--keep-logs", "--only-cached", "--outdir", str(compile_dir), "paper.tex",
     ]
     assert not (compile_dir / ".tectonic-cache").exists()
     assert cap["home"] == "own", (

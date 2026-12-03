@@ -244,24 +244,19 @@ def test_illustration_contract_draws_no_coverage_libel(tmp_path):
 # ── 铸造门 ────────────────────────────────────────────────────────────────
 
 
-def test_mint_happy_path_and_consumer_validation(tmp_path):
+def test_svg_draft_and_available_raster_are_deliverable_with_consumer_validation(tmp_path):
     svg, contract = _topology()
     state = _state(tmp_path)
     declared = _declare(state, contract)
     minted = _render(state, svg, contract_id=declared["contract_id"])
-    assert minted["status"] == "success", minted.get("error")
-    assert minted["files"][0]["format"] == "png"
-    assert minted["vlm_review"]["ran"] is False  # 角色缺席：如实记，不装
+    assert minted["status"] == "success", minted
     record = state.read_artifact(minted["figure_id"])
     meta = record["metadata"]
+    assert "svg" in {f["format"] for f in meta["files"]}
     assert meta["track"] == "svg" and meta["genre"] == "paper"
     assert meta["render_code"]["generator"] == "frozen-svg"
-    assert {f["format"] for f in meta["files"]} == {"png"}  # SVG 不作交付格式
-    # 补丁 4 纪律：没声明 annotated_values → 缺席落账，不拦
     assert meta["annotated_values_check"]["ran"] is False
-    # 消费端重算通过（writing/_reviewer 路径零改动）
     from shared.lib.publication_figures import validate_figure_record
-
     validate_figure_record(record)
 
 
@@ -276,21 +271,20 @@ def test_trial_render_costs_no_budget(tmp_path):
         assert trial.get("assertion_failures") is None
         # 试渲染稿同样先落盘（栅格化成败都不丢创作成果）
         assert Path(trial["svg_path"]).read_text(encoding="utf-8") == svg
-    assert declared["renders_left"] == 3  # 两次试渲染后仍一次没少
+    assert declared["renders_left"] is None
     minted = _render(state, svg, contract_id=declared["contract_id"])
-    assert minted["renders_left"] == 2
+    assert minted["renders_left"] is None
 
 
-def test_declared_but_unmarked_node_rejects_mint(tmp_path):
-    """合同声明了、DOM 没标记 → 断言对 DOM 求值失败 → 拒铸（不是 finding）。"""
+def test_declared_but_unmarked_node_preserves_discrepancy_and_saves(tmp_path):
     svg, contract = _topology()
-    svg = svg.replace(' data-node="srv0-g0"', "")  # 摘掉一个标记
+    svg = svg.replace(' data-node="srv0-g0"', "")
     state = _state(tmp_path)
     declared = _declare(state, contract)
     minted = _render(state, svg, contract_id=declared["contract_id"])
-    assert minted["status"] == "error"
-    assert "contradicts its own contract" in minted["error"]
-    assert "n-gpu" in minted["error"]
+    assert minted["status"] == "success", minted
+    assert any(item.get("collector") == "OB-CONTRACT-DISCREPANCY" for item in minted["findings"])
+    assert any(item["id"] == "n-gpu" and item["holds"] is False for item in minted["contract_checks"])
 
 
 def test_marker_problems_are_findings_not_rejection(tmp_path):
@@ -305,55 +299,44 @@ def test_marker_problems_are_findings_not_rejection(tmp_path):
     assert markers and "data-role" in markers[0]["message"]
 
 
-def test_cjk_rejected_when_caller_binds_english(tmp_path):
+def test_language_mismatch_is_a_finding_without_blocking_the_draft(tmp_path):
     svg, contract = _topology()
     svg = svg.replace("RoCE Switch", "RoCE 交换机")
-    state = _state(tmp_path, requests=[{
-        "request_id": "topo", "intent": "network topology",
-        "constraints": {"text_language": "en"},
-    }])
+    state = _state(tmp_path, requests=[{"request_id": "topo", "intent": "network topology",
+                                      "constraints": {"text_language": "en"}}])
     declared = _declare(state, contract)
     minted = _render(state, svg, contract_id=declared["contract_id"])
-    assert minted["status"] == "error"
-    assert "English" in minted["error"]
+    assert minted["status"] == "success", minted
+    assert any(item.get("collector") == "SVG-TEXT-POLICY" and "English" in item["message"] for item in minted["findings"])
 
 
-def test_font_floor_enforced_when_caller_binds_medium(tmp_path):
+def test_small_font_is_recorded_without_blocking_saving(tmp_path):
     svg, contract = _topology()
-    svg = svg.replace('font-size="8"', 'font-size="2"')  # GPU 标签缩到看不见
-    state = _state(tmp_path, requests=[{
-        "request_id": "topo", "intent": "network topology",
-        "constraints": {"width": "single_column"},
-    }])
+    svg = svg.replace('font-size="8"', 'font-size="2"')
+    state = _state(tmp_path, requests=[{"request_id": "topo", "intent": "network topology",
+                                      "constraints": {"width": "single_column"}}])
     declared = _declare(state, contract)
     minted = _render(state, svg, contract_id=declared["contract_id"])
-    assert minted["status"] == "error"
-    assert "floor" in minted["error"]
+    assert minted["status"] == "success", minted
+    assert any(item.get("collector") == "SVG-FONT-FLOOR" for item in minted["findings"])
 
 
-def test_rasterize_failure_still_leaves_the_svg_on_disk(tmp_path, monkeypatch):
-    """栅格化失败（环境性）≠ 创作成果消失：SVG 必须先落盘，错误里带路径。
-
-    2026-10-16 e2e 前两轮的教训：bwrap/PIL 事故后工作区一张图都没有，
-    已通过审计与断言的 SVG 只存在于 transcript 的工具参数里。
-    """
+def test_rasterization_failure_delivers_real_vector_draft_with_unknown_execution(tmp_path, monkeypatch):
     from shared.tools.library import python_exec
-
-    async def broken_execute_python(state, code, timeout=300, cwd=None, requirements=None, **_):
-        return {"status": "error", "returncode": 1,
-                "error": "bwrap: execvp python: No such file or directory",
-                "stdout_tail": "", "stderr_tail": "bwrap: execvp ..."}
-
-    monkeypatch.setattr(python_exec, "_execute_python", broken_execute_python)
-
+    async def unavailable(*args, **kwargs):
+        return {"status": "error", "executed": False, "error": "renderer unavailable"}
+    monkeypatch.setattr(python_exec, "_execute_python", unavailable)
     svg, contract = _topology()
     state = _state(tmp_path)
     declared = _declare(state, contract)
     minted = _render(state, svg, contract_id=declared["contract_id"])
-    assert minted["status"] == "error"
-    # SVG 在盘上、逐字节等于作者稿；像素没铸成就没有记录
-    assert Path(minted["svg_path"]).read_text(encoding="utf-8") == svg
-    assert "figure_id" not in minted
+    assert minted["status"] == "success" and minted["rasterization_status"] == "unavailable"
+    assert {file["format"] for file in minted["files"]} == {"svg"}
+    assert Path(minted["files"][0]["absolute_path"]).read_text() == svg
+    meta = state.read_artifact(minted["figure_id"])["metadata"]
+    assert meta["execution_receipt"]["executed"] is False
+    assert meta["vlm_review"]["ran"] is False
+    assert any(item.get("collector") == "SVG-RASTERIZATION" for item in meta["findings"])
 
 
 def test_witness_questions_expand_group_edge_endpoints():
@@ -399,10 +382,10 @@ def test_tofu_glyph_is_rejected_by_renderer_truth(tmp_path):
     state = _state(tmp_path)
     declared = _declare(state, contract)
     minted = _render(state, svg, contract_id=declared["contract_id"])
-    assert minted["status"] == "error"
-    assert "tofu" in minted["error"] and "ᵀ" in minted["error"]
+    assert minted["status"] == "success"
+    assert any(item.get("collector") == "SVG-GLYPH" for item in minted["findings"])
     # 内容失败照扣预算（与环境失败相反）
-    assert minted["renders_left"] == 2
+    assert minted["renders_left"] is None
     from nodes.postprocess.vlm_extraction import build_questions
 
     contract = {
@@ -420,59 +403,35 @@ def test_tofu_glyph_is_rejected_by_renderer_truth(tmp_path):
     assert degrees["P0"] == 1 and degrees["P1"] == 1
 
 
-def test_environment_failure_costs_no_budget_and_breaks_after_three(tmp_path, monkeypatch):
-    """环境性栅格化失败不扣铸造预算（2026-10-16 用户拍板：图不替机器背锅），
-    返回里机械标注 error_class/budget_charged 供如实上报；同一请求连续
-    3 次环境失败熔断 —— 确定性故障不许无限重试。"""
+def test_repeated_environment_failures_preserve_drafts_without_a_local_circuit_gate(tmp_path, monkeypatch):
     from shared.tools.library import python_exec
-
-    async def broken_execute_python(state, code, timeout=300, cwd=None, requirements=None, **_):
-        return {"status": "error", "returncode": 1,
-                "error": "bwrap: execvp python: No such file or directory",
-                "stdout_tail": "", "stderr_tail": "bwrap: execvp ..."}
-
-    monkeypatch.setattr(python_exec, "_execute_python", broken_execute_python)
-
+    async def unavailable(*args, **kwargs):
+        return {"status": "error", "executed": False, "error": "renderer unavailable"}
+    monkeypatch.setattr(python_exec, "_execute_python", unavailable)
     svg, contract = _topology()
     state = _state(tmp_path)
     declared = _declare(state, contract)
-    assert declared["renders_left"] == 3
-    for _ in range(2):
-        failed = _render(state, svg, contract_id=declared["contract_id"])
-        assert failed["status"] == "error"
-        assert failed["error_class"] == "environment"
-        assert failed["budget_charged"] is False
-        assert failed["renders_left"] == 3  # 一次都没扣
-    third = _render(state, svg, contract_id=declared["contract_id"])
-    assert third["status"] == "error"
-    assert third["circuit_breaker"] == "env_fail_streak"
-    assert "STOP" in third["error"]
-    assert third["renders_left"] == 3  # 熔断也不扣
+    for _ in range(4):
+        result = _render(state, svg, contract_id=declared["contract_id"])
+        assert result["status"] == "success" and result["renders_left"] is None
+        assert result["rasterization_status"] == "unavailable"
+    assert not any(state.hook_state.get("figure_render_attempts", {}).values())
 
 
-def test_framework_bug_in_mint_costs_no_budget(tmp_path):
-    """铸造中途的框架 bug（非 VisualContractError 的意外异常）不扣预算：
-    账本登记撤回、异常原样上抛给 registry 的 tool_exception 通道。
-    （2026-10-16 e2e：证人问题生成撞组端点 KeyError 炸 mint，预算照扣。）"""
-    from nodes.postprocess.tools import illustration
-
-    async def buggy_witness(**_kwargs):
-        raise KeyError("simulated framework bug")
-
-    original = illustration._witness_review
-    illustration._witness_review = buggy_witness
-    try:
-        svg, contract = _topology()
-        state = _state(tmp_path)
-        declared = _declare(state, contract)
-        crashed = _render(state, svg, contract_id=declared["contract_id"])
-        assert crashed["status"] == "error"
-    finally:
-        illustration._witness_review = original
-    # bug 没扣预算：修复后的成功铸造剩 2 次（不是 1 次）
-    minted = _render(state, svg, contract_id=declared["contract_id"])
-    assert minted["status"] == "success", minted.get("error")
-    assert minted["renders_left"] == 2
+def test_missing_raster_does_not_claim_a_visual_review(tmp_path, monkeypatch):
+    from shared.tools.library import visual_source
+    from shared.tools.library import python_exec
+    async def unavailable(*args, **kwargs):
+        return {"status": "error", "executed": False, "error": "renderer unavailable"}
+    async def forbidden_review(**kwargs):
+        raise AssertionError("No raster exists to review")
+    monkeypatch.setattr(python_exec, "_execute_python", unavailable)
+    monkeypatch.setattr(visual_source, "_observe_visual_source", forbidden_review)
+    svg, contract = _topology()
+    state = _state(tmp_path)
+    declared = _declare(state, contract)
+    result = _render(state, svg, contract_id=declared["contract_id"])
+    assert result["status"] == "success" and result["vlm_review"]["ran"] is False
 
 
 def test_aspect_mismatch_is_a_finding(tmp_path):
@@ -494,16 +453,14 @@ def test_aspect_mismatch_is_a_finding(tmp_path):
 # ── 预算与撞车（改进 #2 / C10）────────────────────────────────────────────
 
 
-def test_mint_budget_shared_with_render_figure(tmp_path):
+def test_fourth_svg_render_is_not_denied_by_a_node_local_counter(tmp_path):
     svg, contract = _topology()
     state = _state(tmp_path)
     declared = _declare(state, contract)
-    for i in range(3):
+    for _ in range(4):
         result = _render(state, svg, contract_id=declared["contract_id"])
-        assert result["status"] == "success", result.get("error")
-    fourth = _render(state, svg, contract_id=declared["contract_id"])
-    assert fourth["status"] == "error"
-    assert fourth.get("error_code") == "render_budget_exhausted"
+        assert result["status"] == "success", result
+        assert result["renders_left"] is None
 
 
 def test_duplicate_request_id_rejected_with_legible_error(tmp_path):
@@ -557,7 +514,7 @@ def test_skill_text_carries_the_marker_vocabulary():
     ).read_text(encoding="utf-8")
     for attr in svg_vocab.ALL_ATTRIBUTES:
         assert attr in skill, f"SKILL.md 缺 {attr} —— 词表漂移了"
-    assert "恰好出现一次" in skill  # 铁律
+    assert "保存门" in skill and "唯一" in skill
 
 
 # ── letterbox 边带（E-11，2026-10-20 e2e 实测）─────────────────────────────
@@ -638,26 +595,19 @@ def test_data_family_pins_to_matplotlib_track():
     assert set(_contracts._DATA_TRACK_KINDS) == set(ASSERTED_FAMILIES)
 
 
-def test_render_figure_rejects_illustration_family(tmp_path):
-    """家族闸（H1）：illustration 合同的断言对 SVG DOM 求值，render_figure
-    没有 DOM 可读 —— 从这道门铸出来等于断言从未看过图。"""
-
+def test_authored_python_can_render_an_illustration_plan(tmp_path):
     svg, contract = _topology()
     state = _state(tmp_path)
     declared = _declare(state, contract)
-    assert declared["status"] == "success"
-    result = asyncio.run(execute(
-        "render_figure", state,
-        request_id="topo", contract_id=declared["contract_id"],
-        code="import matplotlib.pyplot as plt\nfig, ax = plt.subplots()\nax.plot([1], [1])\nfig.savefig('x.png')",
-        output_files=["x.png"], output_name="x", source_artifact_ids=[],
-        caption="c", alt_text="a",
-    ))
-    assert result["status"] == "error"
-    assert "render_illustration" in result["error"]
+    result = asyncio.run(execute("render_figure", state, request_id="topo", asset_kind="schematic",
+        output_name="topo", caption="Topology", alt_text="Topology", source_artifact_ids=[],
+        contract_id=declared["contract_id"], output_files=["topo.png"],
+        code="import matplotlib.pyplot as plt; plt.plot([1,2]); plt.savefig('topo.png')"))
+    assert result["status"] == "success", result
 
 
 def test_enhance_finds_frozen_svg_and_redacts_api_key(tmp_path, monkeypatch):
+    pytest.importorskip("cairosvg")
     """H5+H6：enhance 必须读得到冻结 SVG（{name}.{tag}.svg 而不是从不存在的
     {name}_render.svg）；落账身份走 _public_identity，api_key 不进账本。"""
 
@@ -797,3 +747,49 @@ def test_dom_group_nesting_captures_parent_and_two_moment_consistency():
         dom_groups=structure["groups"],
     )[0]
     assert dom_side["actual"] == contract_side["actual"] == 3
+
+
+def test_optional_enhancement_budget_returns_the_available_original(tmp_path):
+    from nodes.postprocess.tools.illustration import _ENHANCE_ATTEMPTS_KEY, ENHANCE_ATTEMPTS_PER_REQUEST
+    svg, contract = _topology()
+    state = _state(tmp_path)
+    declared = _declare(state, contract)
+    figure = _render(state, svg, contract_id=declared["contract_id"])
+    state.hook_state[_ENHANCE_ATTEMPTS_KEY] = {"topo": ENHANCE_ATTEMPTS_PER_REQUEST}
+    result = asyncio.run(execute("enhance_figure", state, figure_id=figure["figure_id"]))
+    assert result["status"] == "budget_exhausted"
+    assert result["available_figure_id"] == figure["figure_id"]
+    assert result["available_files"] == figure["files"]
+    assert result["enhancement_budget"]["remaining"] == 0
+    assert all(Path(item["absolute_path"]).is_file() for item in result["available_files"])
+
+
+def test_svg_render_does_not_call_a_configured_visual_model(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from core import model_roles
+    from shared.tools.library import visual_source
+    from nodes.postprocess.tools import illustration
+    import shutil
+    rsvg = shutil.which("rsvg-convert")
+    if not rsvg:
+        pytest.skip("rsvg-convert is needed for the real raster fixture")
+    async def rasterize(_state, svg_text, out_path, **kwargs):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        rendered = subprocess.run([rsvg, "--format", "png", "--output", str(out_path)],
+            input=svg_text.encode(), capture_output=True, check=True)
+        return {"status": "success", "execution": {"status": "success", "executed": True,
+            "returncode": rendered.returncode}}
+    monkeypatch.setattr(illustration, "render_svg_png", rasterize)
+    monkeypatch.setattr(model_roles, "resolve", lambda role: SimpleNamespace(
+        provider="openai", model="fixture-reviewer", api_key="unused", base_url="http://invalid")
+        if role == "visual_review" else None)
+    async def forbidden_review(**kwargs):
+        raise AssertionError("An ordinary SVG render must not call a model")
+    monkeypatch.setattr(visual_source, "_observe_visual_source", forbidden_review)
+    svg, contract = _topology()
+    state = _state(tmp_path)
+    declared = _declare(state, contract)
+    result = _render(state, svg, contract_id=declared["contract_id"])
+    assert result["status"] == "success", result
+    assert result["rasterization_status"] == "success"
+    assert result["vlm_review"] == {"ran": False, "reason": "not_requested", "role": "visual_review"}

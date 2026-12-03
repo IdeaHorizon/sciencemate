@@ -104,7 +104,7 @@ def _verification(state, requirement=TASK, *, path=RESULT, expected="49\n", meth
 
 def _close(state, verification, **extra):
     return _run(finish._finish(
-        state, outcome="success", summary="The requested output and its checks passed.",
+        state, outcome="success", summary="Delivered the current result and recorded checking facts.",
         verification=verification, **extra,
     ))
 
@@ -173,15 +173,17 @@ def test_a_missing_requested_file_fails_the_same_real_verification(tmp_path):
         state, SECOND_REQUIREMENT, path=SECOND, expected="verified\n",
     )
 
-    result = _close(state, verification)
+    result = _close(state, verification, deliverables=[{'path': str(state.root / SECOND)}])
 
     assert result.get("status") == "success_unsupported", result
     assert any(row.get("gap") == "missing" for row in result.get("gaps", [])), result
     assert delivery_transaction.read_manifest(state) is None
 
 
-def test_wrong_contents_do_not_pass_merely_because_the_file_exists(tmp_path):
-    state = _state(tmp_path)
+def test_wrong_contents_do_not_pass_an_explicit_frozen_content_condition(tmp_path):
+    state = _state(tmp_path, formal_required=lambda s: [
+        {'id': 'formal_content', **_content_check(s)},
+    ])
     _payload(state, "48\n")
 
     result = _close(state, _verification(state))
@@ -193,7 +195,9 @@ def test_wrong_contents_do_not_pass_merely_because_the_file_exists(tmp_path):
 
 
 def test_summary_cannot_replace_a_failing_execution_check(tmp_path):
-    state = _state(tmp_path)
+    state = _state(tmp_path, formal_required=lambda s: [
+        {'id': 'formal_content', **_content_check(s)},
+    ])
     _payload(state, "48\n")
 
     result = _run(finish._finish(
@@ -212,8 +216,9 @@ def test_an_equivalent_corrected_check_needs_no_payload_rerun_or_task_rewrite(tm
     original_inputs = copy.deepcopy(state.hook_state["node_inputs"])
     bad_method = _verification(state, path="outputs/experiment/runtime/wrong-check-path.txt")
     first = _close(state, bad_method)
-    assert first.get("status") == "success_unsupported", first
-    assert delivery_transaction.read_manifest(state) is None
+    _assert_success(state, first)
+    _, observed = _raw_and_clean(state, first)
+    assert any(not c['passed'] for c in observed['evaluation']['checks'])
     before_a = [row for row in ledger.open_ledger(state).records() if row.get("kind") == "run_bootstrap"]
 
     result = _close(state, _verification(state, method="bytes"))
@@ -254,22 +259,22 @@ def test_preexisting_correct_file_without_this_runs_producer_is_not_a_new_result
     ))
     assert run.get("returncode") == 0, run
 
-    result = _close(state, _verification(state))
+    result = _close(state, _verification(state), deliverables=[{'path': str(state.root / RESULT)}])
 
     assert result.get("status") == "success_unsupported", result
     assert any(row.get("gap") == "unattributed" for row in result.get("gaps", [])), result
     assert delivery_transaction.read_manifest(state) is None
 
 
-def test_no_verification_explains_missing_task_evidence_not_hidden_array(tmp_path):
+def test_no_verification_is_recorded_without_requesting_a_second_checklist(tmp_path):
     state = _state(tmp_path)
     _payload(state)
 
     result = _run(finish._finish(state, outcome="success", summary="The output is ready."))
 
-    assert result.get("status") == "success_unsupported", result
-    assert any(row.get("gap") == "task_verification_missing" for row in result.get("gaps", [])), result
-    assert delivery_transaction.read_manifest(state) is None
+    _assert_success(state, result)
+    _, clean = _raw_and_clean(state, result)
+    assert clean['evaluation']['task_verification']['semantic_coverage'] == 'not_assessed'
 
 
 @pytest.mark.parametrize("outcome", ["partial", "failed", "blocked", "cancelled"])
@@ -297,9 +302,10 @@ def test_model_cannot_supply_a_precomputed_passed_verdict(tmp_path, location):
 
     result = _close(state, verification)
 
-    assert result.get("status") == "error", result
-    assert result.get("error_code") == "finish_parameters_invalid", result
-    assert delivery_transaction.read_manifest(state) is None
+    _assert_success(state, result)
+    _, clean = _raw_and_clean(state, result)
+    assert clean['evaluation']['task_verification']['issues']
+    assert clean['evaluation']['task_verification']['checks'] == []
     assert not [row for row in ledger.open_ledger(state).records()
                 if row.get("kind") == "action_started" and row.get("tool") == "finish.check"]
 
@@ -346,7 +352,10 @@ def test_passing_weak_method_is_labelled_model_interpretation_not_semantic_proof
 @pytest.mark.parametrize("provide_second", [False, True])
 def test_glob_verification_uses_actual_producer_count(tmp_path, provide_second):
     task = "Produce two text result files in the run workspace."
-    state = _state(tmp_path, task=task)
+    state = _state(tmp_path, task=task, formal_required=lambda s: [
+        {'id': 'formal_result_count', 'kind': 'glob',
+         'pattern': str(s.root / 'outputs/experiment/runtime/*.txt'), 'min_count': 2},
+    ])
     _payload(state, second="verified\n" if provide_second else None)
     verification = [{
         "requirement": task,
@@ -375,14 +384,16 @@ def test_new_verification_entry_cannot_write_over_the_output_it_is_checking(tmp_
 
     result = _close(state, verification)
 
-    assert result.get("status") == "success_unsupported", result
-    assert any(row.get("gap") == "check_failed" for row in result.get("gaps", [])), result
+    _assert_success(state, result)
+    _, clean = _raw_and_clean(state, result)
+    assert any(not c['passed'] and not c['required'] for c in clean['evaluation']['checks'])
     assert (state.root / RESULT).read_text() == "49\n"
-    assert delivery_transaction.read_manifest(state) is None
 
 
 def test_verification_cannot_bless_wrong_result_after_unrelated_success(tmp_path):
-    state = _state(tmp_path)
+    state = _state(tmp_path, formal_required=lambda s: [
+        {'id': 'formal_content', **_content_check(s)},
+    ])
     failed = _run(safe_bash._safe_run_bash(
         state, cmd=_python_command("from pathlib import Path; Path('result.txt').write_text('17\\n'); raise SystemExit(7)"),
         cwd=str(state.root / "outputs/experiment/runtime"), timeout=20,

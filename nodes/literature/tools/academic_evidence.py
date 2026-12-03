@@ -105,6 +105,7 @@ class EvidenceReview:
                      "cancelled_batches": 0, "final_wait_seconds": 0}
         self.closed = False
         self.extra_tasks = []
+        self.on_reviewed = None
 
     async def __aenter__(self):
         return self
@@ -242,6 +243,7 @@ class EvidenceReview:
                 ids = [r.get("id") for r in rows if isinstance(r, dict)]
                 if len(ids) != len(batch) or any(type(i) is not int for i in ids) or sorted(ids) != list(range(len(batch))):
                     raise ValueError("invalid_paper_ids")
+                reviewed_before = self.diag["reviewed"]
                 for row in rows:
                     key, paper = batch[row["id"]]
                     try:
@@ -263,6 +265,12 @@ class EvidenceReview:
             raise
         except Exception:
             self.diag["failed_batches"] += 1
+        else:
+            if self.on_reviewed and self.diag["reviewed"] > reviewed_before:
+                try:
+                    self.on_reviewed()
+                except Exception:
+                    pass  # A failed preview does not invalidate a completed review.
 
     def apply(self, paper):
         assessment = paper.get("relevance_assessment")
@@ -313,6 +321,7 @@ class EvidenceReview:
 
     async def close(self):
         self.closed = True
+        self.on_reviewed = None
         for task in self.tasks:
             if not task.done():
                 task.cancel()

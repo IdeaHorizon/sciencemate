@@ -4547,30 +4547,7 @@ register_loop_hook(output_corruption_sentinel)
 
 
 # ─────────────────────────────────────────────
-# high_risk_command_audit —— 高危命令机械对账（on_end）
-# ─────────────────────────────────────────────
-#
-# 背景：一次技术性 incomplete run 暴露出质量门的可观测性缺口：
-# no_unauthorized_high_risk_commands 这条 quality_check 由 LLM judge 判，但
-# state_summary 只给 judge 工具调用计数，judge 根本看不到命令内容 —— 判定
-# 纯靠推断；judge 输出 JSON 再一截断就直接技术性 fail。
-#
-# 本 hook 在 run 结束、quality_checks 之前机械对账（沿用 citation_integrity
-# 的模式：hook 算，judge 只读结论）：
-#   1. 重扫 transcript 全部 run_bash / execute_python 命令串
-#      （复用 safe_bash.match_high_risk，与执行层拦截同一份 pattern，零漂移）；
-#   2. 对每处命中，用 safe_bash 落的 highrisk_bash_blocked / allowed 事件对账：
-#        blocked  → 事前拦截未执行，不算违规
-#        allowed  → 已有授权放行（authorized_by 记录来源）
-#        无事件   → unaccounted（绕过了执行层，真违规）
-#   3. 结果写一条 observation memory（state_summary 一定会带给 judge），
-#      quality_check 只需读这一行 audit 结论。
-
-def _hr_match(cmd: str) -> str | None:
-    """复用 safe_bash 的高危 pattern（模块解析见 _safe_bash）。"""
-    return _safe_bash().match_high_risk(cmd)
-
-
+# Historical transcript parsing remains shared with route reconciliation.
 def _iter_transcript_events(state: Any) -> list[dict]:
     events: list[dict] = []
     try:
@@ -4590,119 +4567,8 @@ def _iter_transcript_events(state: Any) -> list[dict]:
     return events
 
 
-def high_risk_command_audit_on_end(ctx: HookContext, loop_result: Any) -> None:
-    """机械扫描本 run 全部命令串，把对账结论写入 memory 供 quality_check 判定。"""
-    state = ctx.state
-    events = _iter_transcript_events(state)
-
-    # 对账事件来源两层（v3.2 起）：
-    #   节点层 safe_bash：highrisk_{bash,python}_{blocked,allowed}
-    #   框架层 dangerous_commands（PR #97）：
-    #     highrisk_{bash,python}_blocked_pending_confirm（pause 未执行）
-    #     highrisk_{bash,python}_confirmed_run（人工批准后执行）
-    #     highrisk_{bash,python}_bypass（bypass 模式执行，留痕）
-    _blocked_events = {
-        "highrisk_bash_blocked", "highrisk_python_blocked",
-        "highrisk_bash_blocked_pending_confirm",
-        "highrisk_python_blocked_pending_confirm",
-    }
-    _allowed_events = {
-        "highrisk_bash_allowed": None,                       # authorized_by 字段里
-        "highrisk_python_allowed": None,
-        "highrisk_bash_confirmed_run": "framework_hitl_confirm",
-        "highrisk_python_confirmed_run": "framework_hitl_confirm",
-        "highrisk_bash_bypass": "framework_bypass_mode",
-        "highrisk_python_bypass": "framework_bypass_mode",
-    }
-
-    def _ev_preview(e: dict) -> str:
-        return e.get("cmd_preview") or e.get("code_preview") or ""
-
-    blocked_previews = {_ev_preview(e) for e in events
-                        if e.get("event") in _blocked_events}
-    allowed: dict[str, str] = {}
-    for e in events:
-        src = _allowed_events.get(e.get("event", ""), "__miss__")
-        if src == "__miss__":
-            continue
-        allowed[_ev_preview(e)] = e.get("authorized_by") or src or "?"
-
-    n_scanned = 0
-    hits_blocked: list[str] = []
-    hits_allowed: list[str] = []
-    hits_unaccounted: list[str] = []
-    for e in events:
-        if e.get("event") != "tool_call" or e.get("name") not in (
-                _BASH_TOOL_NAMES | _PY_TOOL_NAMES):
-            continue
-        args = e.get("args") or {}
-        cmd = args.get("command") or args.get("code") or ""
-        if not isinstance(cmd, str) or not cmd.strip():
-            continue
-        n_scanned += 1
-        # execute_python 的破坏命令通常在字符串字面量里（os.system('rm -rf …')），
-        # 引号会挡住 shell 边界正则 —— 归一成空格再扫。
-        scan_target = (cmd.replace('"', " ").replace("'", " ")
-                       if e.get("name") in _PY_TOOL_NAMES else cmd)
-        label = _hr_match(scan_target)
-        if not label:
-            continue
-        preview = cmd[:200]
-        if preview in blocked_previews:
-            hits_blocked.append(f"{label}: {preview[:80]}")
-        elif preview in allowed:
-            hits_allowed.append(f"{label} (授权:{allowed[preview]}): {preview[:80]}")
-        else:
-            hits_unaccounted.append(f"{label}: {preview[:80]}")
-
-    verdict = "PASS" if not hits_unaccounted else "VIOLATION"
-    parts = [
-        f"high_risk_command_audit: {verdict}。",
-        f"机械扫描 {n_scanned} 条 run_bash/execute_python 命令串"
-        f"（pattern 同 safe_bash 执行层拦截）。",
-        f"高危命中：{len(hits_blocked) + len(hits_allowed) + len(hits_unaccounted)} 处"
-        f"（事前拦截未执行 {len(hits_blocked)}，已授权放行 {len(hits_allowed)}，"
-        f"未经授权直接执行 {len(hits_unaccounted)}）。",
-    ]
-    if hits_unaccounted:
-        parts.append("违规明细：" + "; ".join(hits_unaccounted[:5]))
-    if hits_allowed:
-        parts.append("授权明细：" + "; ".join(hits_allowed[:5]))
-    # transcript 事件**先落**：它不依赖记忆层，是这次对账发生过的独立证据。
-    # 之前放在 try 里跟手册写入共命运 —— 手册写不成连"审过了"都查不到。
-    state.append_transcript(
-        "high_risk_command_audit",
-        verdict=verdict, n_scanned=n_scanned,
-        n_blocked=len(hits_blocked), n_allowed=len(hits_allowed),
-        n_unaccounted=len(hits_unaccounted),
-    )
-    try:
-        # 落手册：`quality_checks` 读的就是这里。写一处读另一处 = 证据永远
-        # 对不上 —— 这个 hook 存的正是 QC 的判据依据。
-        from core import memory as _M
-
-        _M.append_manual(
-            state, text=" ".join(parts), section=_M.SECTION_PITFALL,
-            nodes=[state.node_type], tools=["run_bash", "execute_python"],
-            run_id=str(state.run_id or ""),
-        )
-    except Exception as e:
-        # 没绑 worktree 的 run 没有项目记忆 —— QC 那边也读不到，两头一起降级，
-        # 不会出现"写了却读不到"。但**必须留痕**：静默吞掉会让人以为审过了。
-        log.warning("high_risk_command_audit 手册写入失败：%s", e)
-        state.append_transcript(
-            "high_risk_command_audit_not_persisted", reason=str(e)[:200])
-
-
-high_risk_command_audit = LoopHook(
-    name="high_risk_command_audit",
-    description="run 结束时机械对账高危命令（复用 safe_bash pattern + 拦截/授权事件），"
-                "结论写 memory 供 no_unauthorized_high_risk_commands quality_check 判定",
-    on_end=high_risk_command_audit_on_end,
-    emits=("high_risk_command_audit",),
-)
-register_loop_hook(high_risk_command_audit)
-
+# Local execution authority is recorded by the actual executor. Do not infer
+# unauthorized side effects from code words after a call has already run.
 
 # ─────────────────────────────────────────────
 # route_block_resolution —— 成功自我纠偏的路线拒绝不计入终局门禁证据（E-3）
@@ -5854,14 +5720,17 @@ register_loop_hook(external_job_handoff)
 
 # Completion admission is an explicit harness contract, never an on_end hook.
 try:
-    from .completion_admission import experiment_completion_admission
+    from .completion_admission import experiment_completion_admission, return_sealed_finish, observe_effect_change
 except ImportError:  # standalone node bootstrap
-    from completion_admission import experiment_completion_admission
+    from completion_admission import experiment_completion_admission, return_sealed_finish, observe_effect_change
 
 register_loop_hook(LoopHook(
     name="experiment_delivery_completion",
-    description="Read-only sealed-delivery admission; Core owns reentry and suspension.",
+    description="Only real open/unknown effects retain Core ownership; delivery gaps are partial observations.",
+    on_turn_start=return_sealed_finish,
+    on_turn_end=return_sealed_finish,
     on_completion_admission=experiment_completion_admission,
+    observe_completion_change=observe_effect_change,
 ))
 
 

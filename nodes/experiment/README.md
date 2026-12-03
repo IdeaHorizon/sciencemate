@@ -1,163 +1,79 @@
-# experiment 节点
+# Experiment 节点
 
-**Owner**: TBD —— 需要 **HPC 实验执行 + 统计推断 + 实验方法学** 背景
-（v2.1 起科学裁决归 Analysis/hypothesis，experiment 仅作执行层评估）。
+Experiment 在框架提供的身份、权限和执行能力内完成既定计算任务，保留真实输入、
+动作、输出、错误、偏离和限制。节点负责执行与证据，下游 Analysis 解释科学意义；
+一次成功执行、格式正确或审读通过都不等于科学结论已获验证。
 
-按 run contract 执行计算实验、收集原始 log；primary simulation 严格按 **frozen pre_registration** 执行，产出可回放的
-`clean_results`，并负责执行层 provisional/inconclusive 评估、credibility 守门和
-methodological / dead_end sediment。**严格按 prereg，不许偏离**。
+当前开发规则见 [AGENTS.md](AGENTS.md)，执行与交付协议见
+[governing document](docs/experiment_governing_v3.md)，本轮架构和生产验收边界见
+[工作流简化方案](../../docs/WORKFLOW_SIMPLIFICATION_20261128.md)。工具和实际字段以
+[harness.yaml](harness.yaml) 与注册 schema 为准。本页不另维护一套前置流程或资源阈值。
 
-职责：执行 → 监控 → 诊断 → 解析运行输出 → 结果清洗/聚合/异常标记 → 冻结
-`clean_results` 与 `experiment_log` → 执行层评估/credibility → Analysis 交接 → sediment。
-不做实验设计、正式输入数据预处理、科学图片或项目级综合结论。
+## 输入与交付
 
-## I/O 契约
+| 对象 | 当前语义 |
+|---|---|
+| 实际任务正文与正式条件 | 原任务不能因内部清单缺失而消失；核验方法可随诊断形成，不得改写原要求 |
+| 指定的预注册 | 消费时核对精确身份与冻结版本；缺失或无效只约束相关消费，不全局阻止准备、探索、诊断或诚实交付 |
+| 数据及已有文件 | 按来源与实际字节消费；保留失败、未知检查和适用性限制 |
+| 实际结果、日志、脚本与报告 | 已有材料直接可交；部分完成和失败材料不因节点整体状态而隐藏 |
+| `raw_results` / `clean_results` / `experiment_log` | 按需使用的专业报告类型；任务明确要求时才是交付要求，不是每个 run 必交的套餐 |
+| `finish` | 可选的结构化核验与版本化报告工具；不是普通保存、交付或结束许可 |
 
-| 方向 | artifact_type | 备注 |
-|---|---|---|
-| Input | `pre_registration`（仅 primary simulation，frozen）| diagnostic、toolchain_build 与 secondary run 无需 prereg |
-| Input | `dataset`（可选）| 输入数据文件 |
-| Output | `raw_results`（必需，已 freeze）| 真实输出或 operation 验证收据的文件清单；记录 path、SHA256、bytes、role 与 retention |
-| Output | `experiment_log`（必需，已 freeze）| 固有输出物；primary 完整记录，secondary/pilot/failed 可短格式，缺失时仅自动补一份明确不可分析的状态记录 |
-| Output | `clean_results`（必需，已 freeze）| 真实运行输出经可回放解析、清洗、聚合与异常标记后的结构化结果；无可分析结果时也必须显式记录状态与原因 |
-| Output | Analysis handoff + KB claim | frozen experiment artifacts 交给 Analysis 更新 research_state；`create_claim(methodological/dead_end)` 可沉淀方法学或失败教训，或在 log 中明确说明本次没有 |
-| Output | `run_manifest`（自动）| 每个已初始化 run 的角色、状态、协议/数据集引用、transcript/log 路径和 SHA256 |
-| Output | `environment_snapshot`（自动）| `repro_snapshot` hook 在 run 结束采集工具链、源码版本、环境变量、硬件和结构化 credibility/verdict metadata |
-| Output | `repro_bundle`（条件自动）| 仅欠正式裁决（`requires_hypothesis_verdict`）的 run 生成完整复现包 |
+运行结束、原任务结果和科学核验分别记录。缺报告不能推断任务失败，有报告不能
+授予成功。没有结果时说明未发生或未取得的内容，不制造占位测量或假验证回执。
 
+## 行动与恢复
 
-所有 run 的**必产出**均为冻结的 `raw_results`、`clean_results` 和 `experiment_log` 三件套；
-operation 的 `clean_results` 是 `record_kind: operation` 的验证回执，
-scientific 的 `clean_results` 则是可回放的测量结果。
+模型读取任务和原材料，选择有用的准备、计算、检查和调整步骤。计划、专业 skill、
+审读和质量检查用于完成任务，不要求先登记分类、路线、环境清单或报告格式。
 
-三件套的“必须产出”与“调用方收到哪些摘要或 artifact”是不同概念：Experiment 负责生成、冻结并
-记录它们，不在节点内决定调用方回传策略或后处理路由。
+普通同步、有界的 Python/Bash 计算及 subprocess、Pool 共用实际 OS scope、资源
+边界、取消和进程树收尾。只有需要跨调用存活、远程提交或持续占用资源的工作，
+才需要相应的持久作业 owner。不能因它属于构建、安装或科研计算就强迫换成提交作业。
 
-## 5 阶段工作流
+每次真实副作用由已有运行时入口记录。外部提交绑定原意图与幂等身份；丢失响应
+时核对原操作，不能盲目重提。开放或结果未知的动作仍由原 owner 持有，继续等待、
+核对、受管取消或正式交接；写下“取消了”或换成失败标签不能代替物理收尾。
 
-1. **读取运行契约** — primary simulation 解读 prereg 并提取参数；其他运行确认任务、stage 和工具安装
-2. **准备输入** — primary simulation 按 prereg 写输入并确认数据就位；其他运行准备所需工具链或诊断环境
-3. **执行与监控** — 正式构建/运行统一由 submit_job(local/SLURM/PBS) 持久化生命周期；safe_run_bash 仅作有界诊断，hooks 检查健康与错误证据
-4. **结果整理** — 用可回放脚本解析真实输出；primary simulation 按 prereg 清洗/聚合，所有运行保留 status、anomaly flags 与 exclusions
-5. **归档与交接** — 保存并 freeze raw_results、clean_results 与 experiment_log → 执行层评估/credibility → 可选 KB 登记 → Analysis → sediment
+Core completion 只为实际开放或未知效果保留拥有权。缺三件套、分类、封套或审读
+记录不阻止普通结束；观察失败如实记录，不能冒充无作业或核验通过。框架的恢复、
+取消与 checkpoint 保持同一操作身份，不另建节点结束状态机。
 
-## 本地资源决策链
+## 路径、环境与资源
 
-```text
-资源请求
-  ├─ 请求确定超过宿主安全总容量 → 启动前拒绝，给出结构化缺口
-  └─ 请求可行且有最低启动余量 → 进入 cgroup 硬边界
-       └─ 运行时统一采集 PID / 内存 / Swap / PSI / 磁盘 / 宿主余量
-            ├─ healthy                         → 继续，1 Hz
-            ├─ pressure（≥80% 或压力信号）     → 继续，4 Hz
-            ├─ critical（≥95%、Swap 拒绝或强压力信号）
-            │                                  → 继续，4 Hz
-            ├─ unknown（连续遥测缺失）          → 继续并诚实标记，4 Hz
-            └─ exhausted（OOM/PID 拒绝，
-               或宿主/磁盘紧急余量耗尽）        → 整树终止并分类失败
-```
+模型进程只写 Core 当前允许的工作、产物、scratch 和实际外部资源；运行控制父目录
+只读，审批、账本、准备和回执由运行时写入。路径角色描述用途，不增加权限；
+检查命令使用更窄的实际 scope，不能修改所核验的业务证据。
 
-`probe_external_job_health` 不再重复推导资源阈值，而是只读监督器状态，将
-`health_state`（作业进展）与 `resource_health`（资源事实）联合解释。
-CPU 满载本身不是异常；没有可信进展证据也不等于 stalled。探针只返回继续、
-加密采样、诊断或受管取消建议，不直接执行取消。
+尊重用户指定的执行位置、软件环境和安装目录。探测与执行使用同一目标环境；
+未登记不等于未安装，宿主 PATH 未找到不等于目标环境没有软件。优先复用已有工具，
+必要安装走现有执行和权限边界。源码、构建与安装目录可以按任务组织，不硬性要求
+所有构建使用固定 `<build_root>/install`。共享可写工作区须有实际并发隔离与归属，
+受保护的输入和源码基线不能靠路径命名或静态命令预测代替 OS 边界。
 
-## 文件结构
+资源限额、遥测与清理能力以当前后端实际支持为准，缺失则披露。不能把 macOS 的
+观察式进程回收写成 cgroup 保证，也不能用静态阈值或健康报告充当真实执行回执。
+`probe_external_job_health` 提供原作业的健康事实与建议，不以建议代替取消。
 
-```
-nodes/experiment/
-├── harness.yaml          # 节点配置（system_prompt、rules、tools、hooks 与机械门禁）
-├── hooks.py              # hook 注册与运行期编排
-├── owner_config.yaml     # 默认模板
-├── review_spec.md        # 8 维评审 rubrics
-├── README.md             # 本文件
-├── tools/                # HPC 诊断、构建图、环境、资源、安全包装和契约审计工具
-├── skills/               # GPU/HPC 与证据链 skill
-└── fixtures/
-    └── minimal.yaml      # WRF 12km 24h CONUS baseline（E2E 验证用）
-```
+## 文件与方法
 
-Experiment benchmark（案例、driver、判卷、答案夹具和实测记录）不在本分支和 main 里，单独保存在 benchmark 分支 `experiment-benchmark-suite`；要用最新节点代码跑 benchmark，把节点分支或 main 合进该分支（见 `AGENTS.md`《兼容、分支、交接与交付》）。
+- `harness.yaml`：角色、可用工具和运行时配置。
+- `tools/`：执行、输入检查、资源、诊断、恢复和专业交付适配。
+- `hooks.py`：事实观察与已有生命周期接线。
+- `skills/`：按需使用的 HPC/GPU 等领域方法，不形成另一套许可。
+- `review_spec.md`：与任务及用途相称的专业审读依据。
 
-## 关键设计原则
+LAMMPS、VASP、GROMACS、WRF 等具体工具的方法来自官方文档、实际环境和领域 skill，
+不在通用内核硬编码调用配方。科学结果解析应可回放，保留来源、参数、单位、异常
+规则及样本身份；不静默删除失败 run、缺失值或异常点。预注册的实质变化须有明确
+授权与可审计记录，不因执行不便静默改动承诺。
 
-- **不在本项目中实现具体科学工具的业务逻辑**。LAMMPS/VASP/GROMACS/WRF 等工具的
-  编译、参数配置、运行方式，agent 应查询对应官方文档或按条件加载领域 skill；本目录的
-  工具只提供通用 HPC 构建、诊断、资源和审计能力。
-- **本项目只定义**：实验执行的约束（rules）、归档与机械审计（freeze gates 与 contract_audit）、
-  错误监控机制（hooks）、以及实验与框架的 I/O 契约。
-- **工具环境检测**：`which` / `module avail` / `conda list` 等 shell 命令
-  即可完成，不需要手写 Python 扫描脚本。
-- **运行错误检测**：由 diagnose 工具和 failure hooks 负责；科学结果解析由可回放脚本完成，
-  并把 source/hash、参数和异常规则写入 `clean_results` lineage。
-- **启动前 gate**：`experiment_preflight` 只校验本次 Experiment 消费的冻结
-  `pre_registration`、run contract、path roles 和已有资源计划；失败时禁止真实 HPC 提交，
-  不审查调用方或上游前处理方法。
-- **终态审计**：contract_audit.py 只核对成功的 tool_result、artifact content
-  和 run metadata；verdict 是否真实更新、sediment 是否真实产生，不交给 LLM judge 猜测。
+## 验证
 
-## 路径角色契约
+代码与实际 OS 回归验证受影响的身份、权限、恢复、取消和交接路径；正式 App
+验收还须确认真实加载候选代码、使用用户材料并产生实际交付。测试数量、编译成功
+或模型评分都不能代替生产流程完成率和科研质量证据。
 
-目录名不等于权限。结构化路径角色会投影到 Experiment 子进程 sandbox；
-最具体角色优先；workspace_root 可写但不是 job workdir 或清理根，
-其下 immutable baseline 保持只读：
-
-| 角色 | 何时需要 | 写权限 |
-|---|---|---|
-| `source_baseline_root` | 源码实验通常需要；已有 binary 可省略 | 永久只读 |
-| `managed_source_root` | 每个 run 的源码下载/解压区 | 可写；默认 `runtime/source`，不得在此编译 |
-| `source_worktree_root` | 只有需要修改源码或源码内构建时 | 可写；源码变更必须留 patch/diff |
-| `source_patch_root` | 可选的 patch/overlay 独立目录 | 可写；目录可省，但变更记录不可省 |
-| `experiment_root` | 可推导的逻辑容器 | 不直接写 |
-| `build_root` | 编译缓存、产物和安装前缀 | 可写；默认 `build`，安装在 `build/install` |
-| `run_root` | 实际运行时基本需要 | 可写 |
-| `dependency_root` | 本 run 管理/staging 依赖时 | 默认只读 |
-
-旧字段 `source_root`、`build_src`、`workdir`、`case_dir`、`deps_root`
-只在输入边界兼容；新 artifact、scratchpad 和 `experiment_log` 使用规范角色名。
-baseline 不为每个 run 复制；可复用受版本控制的 worktree，并用 baseline revision、
-worktree revision 和 diff/patch 保证回退与复现。scope_guard 事前阻断对 baseline 的
-显式写入；每次 run 结束还会做 baseline 完整性审计：Git 源码比较 HEAD diff 和未跟踪
-文件内容，非 Git 源码计算文件树 SHA256。没有容器或 user namespace 依赖；若审计发现
-变化，质量门会失败并在 transcript 留下变化路径。远程任务同样适用，但其源码目录必须对
-提交节点可见；否则应由集群存储 ACL 管理只读发布区。
-
-未显式声明路径时，Experiment 从 Core 的节点输出根派生 run-local 的
-源码、构建和运行目录；项目绑定时该根由 Core 指向该项目的 Experiment 工作区：
-
-```text
-runs/<run_id>/outputs/experiment/
-├── runtime/          # 默认 run_root；应用输入、输出、checkpoint 和命令日志
-│   └── source/       # 默认 managed_source_root；下载/解压源码，禁止 in-source build
-├── build/            # 默认 build_root；编译缓存和产物
-│   └── install/      # 约定 install_prefix（由构建工具的原生安装前缀/输出选项指定）
-└── repro/            # run_manifest、环境快照、patch 记录和条件生成的 repro bundle
-```
-
-默认 `build_root` 已为每个 run 分配；需要跨 run 复用 baseline/worktree/cache 时，
-仍必须由编排输入显式声明对应规范角色和版本/锁契约。安装不得使用系统默认前缀。
-凡构建工具提供安装前缀、安装根或产物输出目录选项，均必须优先显式指向
-`<build_root>/install`（例如 CMake `-DCMAKE_INSTALL_PREFIX=...`、Autotools
-`--prefix=...`、Meson `--prefix=...`、Cargo `--root ...`）；`DESTDIR` 仅在其语义
-与最终安装根组合后仍落在该目录时使用。工具不提供这类选项时，执行配方必须将其
-产物复制或生成在受管的 build/run 路径，并记录实际产物位置。没有跨进程独占锁时，不允许多个
-run 并发共享同一可写 worktree。项目级 `deliverables/` 由 Core artifact policy
-管理，Experiment 不直接创建其子目录或复制 `experiment_log`。
-
-## 跑通
-
-```bash
-python run_node.py --harness experiment --sandbox \
-  --fixture nodes/experiment/fixtures/minimal.yaml
-```
-
-## 不该做
-
-- **改 prereg**（科研诚信）
-- 静默删除异常点、缺失值或失败 run；必须保留 flag、规则和样本/run 身份
-- 做**项目级宏观综合**判断（"这堆 verdict 加起来够写论文了吗"是
-  `_reviewer(source_node_type='_project')` 的活）
-- 制作科学图片、图表、示意图或多面板 composition（Scientific Visualization / postprocess 的活）
-- 做项目级结构化结论生成（reviewer/project_synthesis 的活）；本节点只做执行层 provisional/inconclusive 评估、credibility 和 sediment；最终科学 verdict 属于 Analysis/hypothesis
-- 实验设计 / 参数规划（hypothesis 节点）
-- 在项目中硬编码具体科学计算工具的调用方式
+独立 benchmark 的分支与交接规则见 [AGENTS.md](AGENTS.md)；benchmark 不是运行时
+资格门，也不能成为改写任务、绑定内部工具或伪造通过状态的理由。

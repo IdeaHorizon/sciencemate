@@ -20,6 +20,8 @@ filtering is this tool's own pre-request check; the real egress wall is Core's.
 
 from __future__ import annotations
 
+from core.cancellation import execution_for
+
 import ipaddress
 import json
 import math
@@ -230,7 +232,7 @@ def _raise_if_fetch_cancelled(state: State) -> None:
 
     signal = signal_for(state)
     if not signal:
-        event = getattr(state, "kill_event", None)
+        event = execution_for(state).event
         try:
             if event is not None and event.is_set():
                 signal = {"reason": "fetch_resource retry cancelled"}
@@ -1045,12 +1047,15 @@ async def _fetch_resource(
                     )
                 metadata = _curl_metadata(stdout)
                 _copy_into_destination(payload, target, is_tree=False)
+                effective_url = str(metadata.get("url_effective") or hop_url)
+                public_effective_url = _url_for_human(effective_url)
                 result = {
                     "status": "success",
                     "kind": kind,
                     "url": public_source_url,
-                    "final_url": _url_for_human(
-                        str(metadata.get("url_effective") or hop_url)
+                    "final_url": public_effective_url,
+                    "public_urls_exact": (
+                        source_url == public_source_url and effective_url == public_effective_url
                     ),
                     "redirects": redirects,
                     "destination": str(target),

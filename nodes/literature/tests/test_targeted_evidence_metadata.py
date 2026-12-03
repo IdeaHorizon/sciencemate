@@ -88,13 +88,15 @@ async def test_finalizer_saves_corrected_year_and_audit(monkeypatch):
 
 def test_targeted_prompt_requires_gap_driven_coverage_without_domain_dictionary():
     from pathlib import Path
-    text = (Path(__file__).resolve().parents[1] / "harness.yaml").read_text()
-    assert "先从**用户原问题**提取必须覆盖的证据类型" in text
-    assert "针对**缺失类型**最多补查 2 条" in text
-    assert "不得凭模型记忆添加工具未返回的 DOI" in text
-    assert "crossref_query_mode=\"title\"" in text
-    assert "不能把同一事件或同一数据集的多篇再分析" in text
-    assert "多事件汇总、合作组数据发布或后续综合研究" in text
+    import yaml
+    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "harness.yaml").read_text())
+    text = config['system_prompt']
+    assert "identified evidence gap" in text
+    assert "Read the relevant original passages" in text
+    assert "independent studies from multiple papers using one dataset" in text
+    assert "Do not invent papers" in text
+    assert "a planning/model/translation failure does not forbid searching the original query" in text
+    assert "author_wiring_check" not in config['loop_hooks']
 
 
 @pytest.mark.asyncio
@@ -122,3 +124,19 @@ def test_arxiv_id_provides_stable_original_link():
     paper = {"title": "A preprint", "arxiv_id": "1307.2638"}
     assert package._has_stable_identifier(paper)
     assert paper["url"] == "https://arxiv.org/abs/1307.2638"
+
+
+@pytest.mark.asyncio
+async def test_evidence_package_accepts_native_arrays_without_json_copying():
+    saved = []
+    class State:
+        hook_state = {}
+        def save_artifact(self, **kwargs):
+            saved.append(kwargs)
+            return {"id": "literature_evidence_package__native-arrays"}
+    result = await package._finalize_evidence_package(State(), name="native-arrays", queries_json=[{"query":"a real question"}],
+        included_papers_json=[], excluded_papers_json=[], evidence_summary="No papers available", unknowns_json=["Search coverage incomplete"])
+    assert result["status"] == "success"
+    content = json.loads(saved[0]["content"])
+    assert content["queries"] == [{"query":"a real question"}]
+    assert content["unknowns"] == ["Search coverage incomplete"]

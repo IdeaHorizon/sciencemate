@@ -1,5 +1,7 @@
 """Configuration observations derived from official, versioned Registries."""
 from __future__ import annotations
+from nodes.data.workspace import work_root, readable_work_roots
+
 
 import hashlib
 import math
@@ -67,12 +69,14 @@ async def mpas_atmosphere_schema(state, software: dict, filenames) -> dict:
         raise ValueError(f"MPAS version must identify a release, observed {version!r}")
     version = ".".join((release[1].split(".") + ["0", "0"])[:3])
     base = f"https://raw.githubusercontent.com/MPAS-Dev/MPAS-Model/v{version}/src/"
-    cache = state.root / ".data_node_work" / "review_sources"
+    cache = work_root(state) / "review_sources"
     async def reference(relative):
         url = base + relative
         path = cache / f"MPAS-Atmosphere-{version}-{Path(relative).name}"
-        if path.is_file():
-            return path.read_bytes()
+        for source_root in readable_work_roots(state):
+            candidate = source_root / "review_sources" / path.name
+            if candidate.is_file():
+                return candidate.read_bytes()
         try:
             async with asyncio.timeout(30):
                 response = await _http_get(url)
@@ -397,7 +401,9 @@ async def inspect_wrf_files(state, files: dict[str, str], software: dict) -> dic
     if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version):
         raise ValueError(f"Cannot select a versioned WRF Registry for {version!r}")
     url = f"https://raw.githubusercontent.com/wrf-model/WRF/v{version}/Registry/Registry.EM_COMMON"
-    path = state.root / ".data_node_work" / "review_sources" / f"WRF-{version}-Registry.EM_COMMON"
+    path = work_root(state) / "review_sources" / f"WRF-{version}-Registry.EM_COMMON"
+    path = next((root / "review_sources" / path.name for root in readable_work_roots(state)
+                 if (root / "review_sources" / path.name).is_file()), path)
     if not path.is_file():
         try:
             async with asyncio.timeout(30):

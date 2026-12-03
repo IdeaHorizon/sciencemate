@@ -31,7 +31,6 @@ from core.state import State
 from core.tool_registry import execute
 from shared.lib.publication_figures import (
     VALUE_CHECK_NOT_RUN,
-    FigureContradictsItsSource,
 )
 
 bootstrap()
@@ -146,17 +145,16 @@ def test_render_figure_records_that_the_value_check_did_not_run():
         f"铸图那一步没有把「图文对账未运行」落进记录：{check!r}")
 
 
-def test_the_v26_contradiction_is_refused_at_minting():
+def test_numerical_disagreement_is_saved_as_an_unconfirmed_observation():
     state = _postprocess_with_frozen_v26_source()
     metadata = _declaring(state, _PRINTED_ON_THE_FIGURE)
-    with pytest.raises(FigureContradictsItsSource) as caught:
-        _mint(state, metadata)
-    message = str(caught.value)
+    saved = _mint(state, metadata)
+    check = state.read_artifact(saved["id"])["metadata"]["annotated_values_check"]
+    assert check["ran"] is False
+    message = check["note"]
     assert "2.268776" in message and "2.2692871655836173" in message, (
         f"报错没把两个数一起说出来，人还得自己去翻：{message}")
     assert f"{_CLEAN_RESULTS}/fss_extrapolation/T_c_est" in message
-    assert state.read_artifact("figure__fss_extrapolation") is None, (
-        "自相矛盾的图记录照样落了账")
 
 
 def test_a_figure_that_agrees_with_its_source_is_minted_and_says_so():
@@ -172,17 +170,20 @@ def test_an_unreachable_source_says_which_one():
     state = _postprocess_with_frozen_v26_source()
     metadata = _declaring(state, _PRINTED_ON_THE_FIGURE,
                           source_artifact_id="clean_results__never_produced")
-    with pytest.raises(FigureContradictsItsSource, match="够不到出处 clean_results__never_produced"):
-        _mint(state, metadata)
+    saved = _mint(state, metadata)
+    check = state.read_artifact(saved["id"])["metadata"]["annotated_values_check"]
+    assert check["ran"] is False
+    assert "够不到出处 clean_results__never_produced" in check["note"]
 
 
 def test_a_missing_field_path_says_which_path():
     state = _postprocess_with_frozen_v26_source()
     metadata = _declaring(state, _PRINTED_ON_THE_FIGURE,
                           source_field="fss_extrapolation/T_c_weighted")
-    with pytest.raises(FigureContradictsItsSource,
-                       match=f"出处 {_CLEAN_RESULTS} 里没有字段 fss_extrapolation/T_c_weighted"):
-        _mint(state, metadata)
+    saved = _mint(state, metadata)
+    check = state.read_artifact(saved["id"])["metadata"]["annotated_values_check"]
+    assert check["ran"] is False
+    assert f"出处 {_CLEAN_RESULTS} 里没有字段 fss_extrapolation/T_c_weighted" in check["note"]
 
 
 def test_a_forwarded_copy_is_not_reminted():

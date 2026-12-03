@@ -210,28 +210,17 @@ def test_the_lock_reason_speaks_the_language_of_the_screen() -> None:
 # ── 结构判据：停止按钮与 /stop 端点必须是同一个谓词 ─────────────────────────
 
 
-def test_the_stop_endpoint_asks_the_same_predicate_the_button_does() -> None:
-    """不是「两边写法一样」，是**同一个函数**。
-
-    结构判据而不是行为判据：行为判据要起一个真进程才能分辨，而这条缺陷的形状
-    正是「两边各自演化」——它在任何单一时刻的行为都可能一致。
-    """
-    import ast
+def test_only_one_interrupt_endpoint_and_no_force_kill_escape_path() -> None:
     import inspect
 
-    from app.api.v1 import sessions as sessions_api
-
-    source = inspect.getsource(sessions_api.stop_session_turn)
-    tree = ast.parse(source.lstrip())
-    called = {
-        node.func.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    }
-    assert "has_live_runtime" in called, (
-        "/stop 必须调用 execution_view.has_live_runtime —— 抄一份 live_binding "
-        "判断就是又一个会各自演化的真相源"
-    )
+    from app.api.v1 import execution, sessions
+    from app.services import harness_sessions, local_execution
+    assert hasattr(execution, "interrupt_run")
+    assert not hasattr(execution, "cancel_run")
+    assert not hasattr(sessions, "stop_session_turn")
+    assert not hasattr(local_execution, "cancel_local_run")
+    assert not hasattr(harness_sessions.HarnessSessionManager, "cancel_run")
+    assert "interrupt_run" in inspect.getsource(execution.interrupt_run)
 
 
 # ── 防复发：判决不许再回到 run.summary ────────────────────────────────────────

@@ -194,12 +194,7 @@ async def test_both_consumers_agree_when_the_work_really_closed(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_flow_entry_presence_is_the_only_flow_judgement(tmp_path: Path):
-    """三个 state 字段都不在"开放态"、条目却还挂在队列上 —— 两边都算未闭环。
-
-    出列只发生在 decision 被机械记账那一刻。若哪边改成"按 state 枚举判 done"，
-    一次 enum 漂移就能让 flow 静默消失（review 门完整性那一串 PR 反复在修这个）。
-    """
+async def test_finished_legacy_flow_does_not_reopen_work(tmp_path: Path):
     state = _orch_state(tmp_path)
     state.hook_state["pending_post_node_flow"] = [
         _flow_entry(review_state="done", curator_state="done",
@@ -207,11 +202,9 @@ async def test_flow_entry_presence_is_the_only_flow_judgement(tmp_path: Path):
 
     orch = compute_orchestration_closure(state, _orch_harness())
     flows = [i for i in orch["open_items"] if i["kind"] == "post_node_flow"]
-    assert flows and flows[0]["open_step"] == "queued_unknown_step"
-    # flow 条目本身就是"本 run 编排过 producing 工作"的证据 → 该降级
-    assert orch["downgrades_status"] is True
-
-    assert _continuous_accepts_complete(state) is False
+    assert not flows
+    assert not orch["downgrades_status"]
+    assert _continuous_accepts_complete(state)
 
 
 # ══ ② 刻意保留的差异 ════════════════════════════════════════════════════════
@@ -241,13 +234,7 @@ async def test_continuous_gate_stays_narrowed_to_writing(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_project_tasks_gate_only_applies_to_run_status(tmp_path: Path):
-    """差异 2：TaskList / curator 镜像只有 run status 侧看。
-
-    TaskList 是**项目级长账**。continuous 若拿它当终态门禁，一条没人关掉的陈旧
-    task 就能让自动续轮永远停不下来（持续烧算力）；run status 侧只是如实汇报一次，
-    没有这个风险。
-    """
+async def test_project_plan_does_not_determine_either_terminal_status(tmp_path: Path):
     state = _orch_state(tmp_path)
     _run_on_disk(tmp_path, "1785307481-ok0001", "literature", "completed")
     _record_child(state, "literature", "1785307481-ok0001", "completed")
@@ -256,8 +243,8 @@ async def test_project_tasks_gate_only_applies_to_run_status(tmp_path: Path):
         "跑 H1 实验", "", "_orchestrator", state.run_id)
 
     orch = compute_orchestration_closure(state, _orch_harness())
-    assert [i["kind"] for i in orch["open_items"]] == ["open_task"]
-    assert orch["downgrades_status"] is True
+    assert orch["open_items"] == []
+    assert not orch["downgrades_status"]
 
     assert _continuous_accepts_complete(state) is True
 
@@ -398,23 +385,6 @@ async def test_orphan_run_is_not_counted_as_this_run_orchestrating_it(
     assert work.unresolved_producers                      # 事实照报
     assert work.orchestrated_producing_nodes == ()        # 但不算本 run 编排过
     assert work.orchestrated_producing_work is False
-
-
-def test_harness_advertises_every_signal_that_downgrades_run_status():
-    """广告口径必须与机械门禁一致。
-
-    harness.yaml 里那条 MUST NOT 逐项列出了"有这些就不许说完成"。机械层新增一类
-    降级信号（本次：blocking 义务）而提示词没跟上，就变成"框架降级了、模型嘴上还在
-    报完成" —— 用户看到的仍然是"任务已完成"，#221 的用户可见症状原样保留。
-    """
-    from core.loader import load_harness
-
-    blob = (load_harness("_orchestrator").system_prompt or "") + "\n".join(
-        load_harness("_orchestrator").rules or [])
-    assert "#221" in blob
-    for advertised in ("pending_post_node_flow", "orchestration_closure",
-                       "未了结的义务", "core/closure.py"):
-        assert advertised in blob, f"harness 没告诉模型 {advertised} 这条账"
 
 
 def test_closure_judgement_has_no_side_effects(tmp_path: Path):

@@ -24,6 +24,7 @@ from typing import Any
 
 from .agent_loop import end_pause, reinstate_pause, resume_loop, run_loop, write_pause_pending
 from .llm import LLMMessage
+from .conversation_store import UnconfirmedToolOutcome
 from .pause import (
     PausedRunContext,
     PauseEvent,
@@ -281,6 +282,10 @@ async def resolve_orphan_pauses(state, orphans: list) -> bool:
         # 链条中途冒出一问只能由人答：停在那里，注册表照旧（它就是在等人）。
         _t(state, "orphan_pause_left_for_a_person", paused_runs=[left.run_id])
         return False
+    except UnconfirmedToolOutcome as exc:
+        _t(state, "orphan_pause_outcome_unconfirmed", paused_runs=ids,
+           error=str(exc)[:300], do_not_resubmit=True)
+        return False  # Original physical/dispatch owner remains unresolved.
     except Exception as e:
         # 兜底：无论如何把注册表清干净，否则下一轮又被同一批孤儿卡住
         for rid in ids:
@@ -518,7 +523,7 @@ async def execute_authorized_action(state, entry: dict | None) -> dict | None:
     target = str(entry.get("authorized_target_node") or "").strip()
     if not target:
         return None
-    from shared.tools.run_node import _run_node_tool
+    from shared.tools.run_node import _run_node_tool, legacy_decision_action
 
     feedback = entry.get("recommended_feedback") or ""
     # 人的直接指示必须跟着这次重跑走。选项标签写的是 "re-run source_node with
@@ -578,12 +583,12 @@ async def execute_authorized_action(state, entry: dict | None) -> dict | None:
                          ("task_instance_uuid", "task_contract_digest", "deliverable")
                          if contract.get(key) is not None}
     try:
-        result = await _run_node_tool(
-            state,
-            target,
-            node_inputs=dispatch_inputs,
-            **inherited,
-        )
+        with legacy_decision_action(entry):
+            result = await _run_node_tool(
+                state, target, node_inputs=dispatch_inputs, **inherited)
+
+    except UnconfirmedToolOutcome:
+        raise  # Keep the original owner; do not ask for another decision.
     except Exception as exc:                      # noqa: BLE001
         return _note_dispatch_failure(f"{type(exc).__name__}: {exc}")
     # `_run_node_tool` 被**拒绝**时不抛异常，它 return 一个
@@ -611,7 +616,7 @@ def _cascade_tool_result(ctx, parent_ctx, result, child_summary: dict | None) ->
 
     有子 run 定稿后的 summary 就走 `_finish_child`（非暂停路径用的同一个函数），
     让 status/child_status/blockers、`subagent_call_end`、task 置 blocked、
-    post-producing flow 登记全部按同一份规则发生。
+    原决策的精确恢复全部按同一份规则发生；不新建自动审读/人工许可链。
 
     拿不到 summary（caller 没给 finalize_fn，或它自己抛了）才退回旧形状，并**说明
     这一份是降级的** —— 否则"按 loop 状态编出来的 success"和"子 run 真的成功了"
@@ -645,6 +650,8 @@ def _cascade_tool_result(ctx, parent_ctx, result, child_summary: dict | None) ->
             # `subagent_call_start` 同一个身份。
             dispatch_id=ctx.state.parent_dispatch_id,
         )
+    except UnconfirmedToolOutcome:
+        raise
     except Exception as exc:                      # noqa: BLE001
         log.warning("cascade _finish_child failed for child %s: %s", ctx.run_id, exc)
         fallback["child_status"] = child_summary.get("status")
@@ -1007,116 +1014,135 @@ async def drive_pause_chain(
             _relay_again(ctx.run_id)
             continue
 
-        # 4a. leaf 完成 / cancel / 失败：写 summary（如果 caller 提供了 finalize_fn）
-        #
-        # **接住返回值**（#1083 第 2 条）。此前这里把它丢掉，于是级联回填给父 run
-        # 的是 `LoopResult.status` —— 那个词表只有 completed/failed/cancelled/
-        # void/paused 五种，`blocked` 和 `incomplete` 的子 run 到父 run 眼里
-        # 一律变成 `success`。定稿后的终态只在这份 summary 里。
-        child_summary: dict | None = None
-        if finalize_fn is not None:
-            try:
-                child_summary = await finalize_fn(
-                    ctx.state, ctx.harness, result, ctx.llm,
-                    depth=ctx.state.depth, sub_run_id=ctx.state.sub_run_id,
-                )
-            except Exception as e:
-                log.warning("finalize_fn failed for run %s: %s", ctx.run_id, e)
-        if not isinstance(child_summary, dict):
-            child_summary = None
-
-        # 4b. cascade 给 parent（如果有）
-        if ctx.parent_run_id and ctx.parent_tool_call_id:
-            parent_ctx = get_paused_run(ctx.parent_run_id)
-            if parent_ctx is not None:
-                # 子 run 的收尾**与非暂停路径同一口径**（#1083 第 2 条）。
-                #
-                # 非暂停路径走 `run_node` → `_finish_child`：写
-                # `subagent_call_end(child_status=…)`、子 run 非 completed 时把绑定的
-                # task 置为 blocked、按 summary 返回 status/child_status/blockers/
-                # missing_required_outputs，completed 时登记 post-producing flow。
-                # 级联路径以前一样都不做 —— 于是「暂停过一次」这件事本身改变了
-                # 收尾语义：父 LLM 看到 success、blockers 丢失、审查义务不登记。
-                # 同一个问题两条路答不一样，就一定会分叉。
-                new_payload = _cascade_tool_result(ctx, parent_ctx, result, child_summary)
-                for i in range(len(parent_ctx.messages) - 1, -1, -1):
-                    m = parent_ctx.messages[i]
-                    if (m.role == "tool"
-                            and m.tool_call_id == ctx.parent_tool_call_id):
-                        parent_ctx.messages[i] = LLMMessage(
-                            role="tool",
-                            tool_call_id=ctx.parent_tool_call_id,
-                            name=m.name,
-                            content=json.dumps(new_payload, ensure_ascii=False),
-                        )
-                        # A restart before the next parent model turn must see
-                        # this completion, never its old pause tool receipt.
-                        parent_ctx.state.append_transcript(
-                            "tool_result", name=m.name,
-                            tool_call_id=ctx.parent_tool_call_id,
-                            content=parent_ctx.messages[i].content,
-                            resumed_from_pause=True,
-                            child_run_id=ctx.run_id,
-                        )
-                        from core.agent_loop import _persist_messages_checkpoint
-
-                        _persist_messages_checkpoint(
-                            parent_ctx.state, parent_ctx.messages,
-                            turn=parent_ctx.state.hook_state.get("_current_turn", 0),
-                        )
-                        break
-                # 恢复这件事要**记在父 run 自己身上**（#1083 第 1 条）。
-                # `loop_resume` 在 core/ 里只有 `resume_loop` 一个写点，级联这条路
-                # 不经过它 —— 而平台把 `run.paused` 一律投成 waiting_human，能把它
-                # 改回 running 的只有 run.started / run.resumed / run.retrying。
-                # 于是连续档自动作答之后，父 run 永远停在「Needs your answer」，
-                # 而 worker 里早已没有待答的 pause：**视图说的和事实相反**。
-                # 叶子的答复受理时 `_settle_relays` 已经替它记过了 —— 只记一次。
-                if not parent_ctx.resume_recorded:
-                    parent_ctx.resume_recorded = True
-                    parent_ctx.state.append_transcript(
-                        "loop_resume",
-                        pending_tool_call_id=ctx.parent_tool_call_id,
-                        response_preview=f"子 run {ctx.run_id} 恢复后已收尾"[:200],
-                        recorded_decision=None,
-                        cascaded_from_run_id=ctx.run_id,
-                    )
-                clear_pause(parent_ctx.run_id)
+        # Complete the entire suspended chain before selecting another human
+        # question. A retained ancestor relay belongs to the leaf operation's
+        # owner; presenting it as a new leaf would apply that approval to the
+        # wrong run after a three-or-more-level child finishes.
+        finalize_current = True
+        while True:
+            # 4a. leaf 完成 / cancel / 失败：写 summary（如果 caller 提供了 finalize_fn）
+            #
+            # **接住返回值**（#1083 第 2 条）。此前这里把它丢掉，于是级联回填给父 run
+            # 的是 `LoopResult.status` —— 那个词表只有 completed/failed/cancelled/
+            # void/paused 五种，`blocked` 和 `incomplete` 的子 run 到父 run 眼里
+            # 一律变成 `success`。定稿后的终态只在这份 summary 里。
+            child_summary: dict | None = None
+            if finalize_fn is not None and finalize_current:
                 try:
-                    (parent_ctx.state.root / "pause_pending.json").unlink(missing_ok=True)
-                except Exception:
-                    pass
-                parent_result = await run_loop(
-                    parent_ctx.harness, parent_ctx.state,
-                    parent_ctx.messages, parent_ctx.llm,
-                )
-                if parent_result.status == "paused":
-                    continue  # 又 pause 了，下轮处理
-                # parent 完成 / cancel：也用 finalize_fn 写 summary（如果 parent
-                # 之前是 execute_node 起的；不是 execute_node 起的则 caller 自己处理）
-                if finalize_fn is not None and parent_ctx.state.depth > 0:
-                    try:
-                        await finalize_fn(
-                            parent_ctx.state, parent_ctx.harness, parent_result,
-                            parent_ctx.llm,
-                            depth=parent_ctx.state.depth,
-                            sub_run_id=parent_ctx.state.sub_run_id,
+                    child_summary = await finalize_fn(
+                        ctx.state, ctx.harness, result, ctx.llm,
+                        depth=ctx.state.depth, sub_run_id=ctx.state.sub_run_id,
+                    )
+                except UnconfirmedToolOutcome:
+                    raise
+                except Exception as e:
+                    log.warning("finalize_fn failed for run %s: %s", ctx.run_id, e)
+            if not isinstance(child_summary, dict):
+                child_summary = None
+
+            # 4b. cascade 给 parent（如果有）
+            if ctx.parent_run_id and ctx.parent_tool_call_id:
+                parent_ctx = get_paused_run(ctx.parent_run_id)
+                if parent_ctx is not None:
+                    # 子 run 的收尾**与非暂停路径同一口径**（#1083 第 2 条）。
+                    #
+                    # 非暂停路径走 `run_node` → `_finish_child`：写
+                    # `subagent_call_end(child_status=…)`、子 run 非 completed 时把绑定的
+                    # task 置为 blocked、按 summary 返回 status/child_status/blockers/
+                    # missing_required_outputs；完成不再登记新的 post-producing flow。
+                    # 级联路径以前一样都不做 —— 于是「暂停过一次」这件事本身改变了
+                    # 收尾语义：父 LLM 看到 success、blockers 丢失、审查义务不登记。
+                    # 同一个问题两条路答不一样，就一定会分叉。
+                    new_payload = _cascade_tool_result(ctx, parent_ctx, result, child_summary)
+                    from core.child_dispatch import finish_paused_tool
+
+                    new_payload = await finish_paused_tool(
+                        parent_ctx.state, ctx.parent_tool_call_id, ctx.run_id, new_payload,
+                        messages=parent_ctx.messages)
+                    for i in range(len(parent_ctx.messages) - 1, -1, -1):
+                        m = parent_ctx.messages[i]
+                        if (m.role == "tool"
+                                and m.tool_call_id == ctx.parent_tool_call_id):
+                            parent_ctx.messages[i] = LLMMessage(
+                                role="tool",
+                                tool_call_id=ctx.parent_tool_call_id,
+                                name=m.name,
+                                content=json.dumps(new_payload, ensure_ascii=False),
+                            )
+                            # A restart before the next parent model turn must see
+                            # this completion, never its old pause tool receipt.
+                            parent_ctx.state.append_transcript(
+                                "tool_result", name=m.name,
+                                tool_call_id=ctx.parent_tool_call_id,
+                                content=parent_ctx.messages[i].content,
+                                resumed_from_pause=True,
+                                child_run_id=ctx.run_id,
+                            )
+                            from core.agent_loop import _persist_messages_checkpoint
+
+                            _persist_messages_checkpoint(
+                                parent_ctx.state, parent_ctx.messages,
+                                turn=parent_ctx.state.hook_state.get("_current_turn", 0),
+                            )
+                            break
+                    # 恢复这件事要**记在父 run 自己身上**（#1083 第 1 条）。
+                    # `loop_resume` 在 core/ 里只有 `resume_loop` 一个写点，级联这条路
+                    # 不经过它 —— 而平台把 `run.paused` 一律投成 waiting_human，能把它
+                    # 改回 running 的只有 run.started / run.resumed / run.retrying。
+                    # 于是连续档自动作答之后，父 run 永远停在「Needs your answer」，
+                    # 而 worker 里早已没有待答的 pause：**视图说的和事实相反**。
+                    # 叶子的答复受理时 `_settle_relays` 已经替它记过了 —— 只记一次。
+                    if not parent_ctx.resume_recorded:
+                        parent_ctx.resume_recorded = True
+                        parent_ctx.state.append_transcript(
+                            "loop_resume",
+                            pending_tool_call_id=ctx.parent_tool_call_id,
+                            response_preview=f"子 run {ctx.run_id} 恢复后已收尾"[:200],
+                            recorded_decision=None,
+                            cascaded_from_run_id=ctx.run_id,
                         )
-                    except Exception as e:
-                        log.warning("finalize_fn failed for parent %s: %s",
-                                     parent_ctx.run_id, e)
-                if parent_ctx.parent_run_id and parent_ctx.parent_tool_call_id:
-                    # 3+ 层嵌套：当前简化处理 —— 返 parent final_text，不深递归
-                    final_text = parent_result.final_text or ""
-                    continue   # v3.1：可能还有并行兄弟 paused —— 继续 drain
-                final_text = parent_result.final_text or ""
-                continue       # v3.1：同上
-        # 没有 parent → 这就是顶层 run。完成了记录 final_text，但**不立即退出**：
-        # v3.1（审计 高危#13）：run_nodes_parallel 的多个子 run 可能各自 paused
-        # —— 以前处理完一条链就 break，其余兄弟永远无人问。现在 drain 到
-        # registry 清空为止（get_deepest_paused 返 None 才退出）。
-        final_text = result.final_text or ""
-        continue
+                    clear_pause(parent_ctx.run_id)
+                    try:
+                        (parent_ctx.state.root / "pause_pending.json").unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    from core.node_continuation import continue_node
+                    parent_result = await continue_node(
+                        parent_ctx.harness, parent_ctx.state,
+                        parent_ctx.messages, parent_ctx.llm,
+                    )
+                    if parent_result.status == "paused":
+                        renewed = get_paused_run(parent_ctx.run_id)
+                        if (renewed is not None
+                                and renewed.parent_run_id == parent_ctx.parent_run_id
+                                and not renewed.parent_tool_call_id):
+                            renewed.parent_tool_call_id = parent_ctx.parent_tool_call_id
+                        _relay_again(parent_ctx.run_id)
+                        break  # Drain the newly registered pause in the outer loop.
+                    # This parent is now the terminal child of the next edge. Its
+                    # relay is not another question: finish its original owner and
+                    # propagate its finalized status before choosing any new leaf.
+                    ctx, result = parent_ctx, parent_result
+                    finalize_current = ctx.state.depth > 0
+                    continue
+            if ctx.parent_run_id and not ctx.parent_tool_call_id:
+                parent_ctx = get_paused_run(ctx.parent_run_id)
+                phase = (parent_ctx.pause_event.metadata or {}).get("runtime_phase_parent") if parent_ctx else None
+                if isinstance(phase, dict) and phase.get("child_run_id") == ctx.run_id:
+                    from core.node_continuation import resume_after_child
+                    parent_result = await resume_after_child(parent_ctx, ctx.run_id)
+                    if parent_result.status == "paused":
+                        _relay_again(parent_ctx.run_id)
+                        break
+                    ctx, result = parent_ctx, parent_result
+                    finalize_current = ctx.state.depth > 0
+                    continue
+            # 没有 parent → 这就是顶层 run。完成了记录 final_text，但**不立即退出**：
+            # v3.1（审计 高危#13）：run_nodes_parallel 的多个子 run 可能各自 paused
+            # —— 以前处理完一条链就 break，其余兄弟永远无人问。现在 drain 到
+            # registry 清空为止（get_deepest_paused 返 None 才退出）。
+            final_text = result.final_text or ""
+            break
 
     return final_text
 

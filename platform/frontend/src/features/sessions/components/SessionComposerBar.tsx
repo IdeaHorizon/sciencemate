@@ -89,6 +89,7 @@ function formatBytes(size: number) {
   return `${Math.max(1, Math.round(size / 1024))} KB`;
 }
 
+
 /**
  * 状态徽标 —— **只在有话可说的时候出现**。
  *
@@ -159,6 +160,7 @@ export function SessionComposerBar({
   models = [],
   onModelChange,
   modelBusy,
+  onUseModelAsProjectDefault,
   branch,
   unpublishedCount,
   onOpenChanges,
@@ -184,6 +186,7 @@ export function SessionComposerBar({
   models?: readonly ComposerModelOption[];
   onModelChange?: (backendId: string) => void;
   modelBusy?: boolean;
+  onUseModelAsProjectDefault?: () => void;
   branch: string | null;
   unpublishedCount: number;
   onOpenChanges?: () => void;
@@ -290,7 +293,13 @@ export function SessionComposerBar({
               {item.id === modelId && <Check size={14} />}
             </button>
           ))}
-          <p className="composer-popover-foot">{t({ zh: "切换后只对之后的执行生效。", en: "After switching, it applies to later runs only." })}</p>
+          {onUseModelAsProjectDefault && (
+            <button type="button" className="composer-popover-item" disabled={modelBusy || !modelId}
+              onClick={() => { setOpenMenu(null); onUseModelAsProjectDefault(); }}>
+              {t({ zh: "将当前模型设为项目默认", en: "Use this model as the project default" })}
+            </button>
+          )}
+          <p className="composer-popover-foot">{t({ zh: "切换从下一次模型请求生效。", en: "Switching applies from the next model request." })}</p>
           <Link className="composer-popover-link" href="/settings/models">{t({ zh: "管理模型连接 →", en: "Manage model connections →" })}</Link>
         </Popover>
       </div>

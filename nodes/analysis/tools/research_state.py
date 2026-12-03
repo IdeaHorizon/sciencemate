@@ -107,41 +107,22 @@ def _hypothesis_map(meta: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def frozen_prereg_hypothesis_ids(state: State) -> set[str]:
-    """已冻结协议里**要进裁决账的全部条目** —— 就是全部研究问题。
+    """Read the inventory for historical reports. Research updates use their own selected version."""
+    result = set()
+    for item in state.list_artifacts("pre_registration"):
+        record = state.latest_frozen_artifact(item["id"])
+        if record:
+            result.update(protocol_question_ids(record))
+    return result
 
-    v0.5：这里原本只扫 `H<数字>`。研究问题成为一等公民之后，没有命题的研究
-    （探索 / 表征 / 方法 / 解释 / 复现 / 推导）的条目编号是 `Q1`，按旧判据
-    **整条裁决账直接落空**：上一版条目可以凭空消失、带着一堆没答的问题也能
-    宣布 ready_candidate、收尾闸不触发。
 
-    改的是**一处定义**，不是加三条检查 —— 下面 `validate_update` 里那三条
-    规则一个字没动就同时对新旧格式生效。
+def protocol_question_ids(record: dict) -> set[str]:
+    from core.prereg_commitments import parse_questions
 
-    解析走 `core.prereg_commitments`（唯一真相源）；它认新格式，也永远认
-    legacy 的 `## Hypothesis N (Hx)`。metadata.hypothesis_ids 若有则优先
-    （结构化、权威）。扫盘而不是要求模型申报 —— 申报会漏。
-    """
-    ids: set[str] = set()
-    for entry in state.list_artifacts("pre_registration"):
-        # 版本原语：head 可能是未冻结修订草稿 —— 在册假说以该身份**最新冻结版**
-        # 为准（草稿的声明不作数，但也不能因为有草稿就把已冻结承诺看丢）。
-        record = state.latest_frozen_artifact(str(entry["id"])) or {}
-        meta = _meta(record)
-        if not meta.get("frozen"):
-            continue
-        declared = meta.get("hypothesis_ids")
-        if isinstance(declared, list) and declared:
-            ids.update(str(item).strip() for item in declared if str(item).strip())
-            continue
-        content = str(record.get("content") or "")
-        try:
-            from core.prereg_commitments import parse_questions
-
-            parsed = list(parse_questions(content))
-        except Exception:
-            parsed = []
-        ids.update(parsed or _HYPOTHESIS_ID_RE.findall(content))
-    return {value for value in ids if value}
+    meta = _meta(record)
+    declared = meta.get("hypothesis_ids") or []
+    content = record.get("content") or ""
+    return set(declared or parse_questions(content) or _HYPOTHESIS_ID_RE.findall(content))
 
 
 # ── 校验 ──────────────────────────────────────────────────────────────
@@ -309,13 +290,27 @@ async def _update_research_state(
     completed_experiments: list[dict[str, Any]] | None = None,
     gaps: list[str] | None = None,
     next_steps: list[str] | None = None,
+    protocol_version: dict | None = None,
     **_: Any,
 ) -> dict[str, Any]:
-    rows = [r for r in (hypotheses or []) if isinstance(r, dict)]
+    from core.study_history import assigned_protocol, pinned_protocol
     versions = load_versions(state)
     parent_version, parent_record = versions[-1] if versions else (None, None)
     parent_meta = _meta(parent_record) if parent_record else None
-    frozen_ids = frozen_prereg_hypothesis_ids(state)
+    rows = (parent_meta or {}).get("hypotheses", []) if hypotheses is None else hypotheses
+    selected = assigned_protocol(state)
+    if protocol_version:
+        requested = pinned_protocol(state, protocol_version)
+        if not requested or (selected and requested != selected):
+            return {"status": "error", "error": "指定的协议与已绑定任务、版本或原始字节不符"}
+        selected = requested
+    elif not selected and not state.task_instance_uuid and (parent_meta or {}).get("protocol_version"):
+        selected = pinned_protocol(state, parent_meta["protocol_version"])
+        if not selected:
+            return {"status": "error", "error": "上版研究状态引用的协议版本不可核对；请检查原始记录"}
+    frozen_ids = protocol_question_ids(selected[1]) if selected else set()
+    selector = ({"artifact_id": selected[0], "version": selected[1]["version"],
+                 "sha256": selected[1]["content_hash"]} if selected else None)
 
     problems, advisories = validate_update(
         parent_meta=parent_meta,
@@ -354,6 +349,7 @@ async def _update_research_state(
     metadata = {
         "version": version,
         "parent_version": parent_version,
+        "protocol_version": selector,
         "change_reason": change_reason,
         "verdict": verdict,
         "hypotheses": rows,
@@ -400,6 +396,8 @@ async def _read_research_state(state: State, version: int | None = None, **_: An
 _HYPOTHESIS_ITEM_SCHEMA = {
     "type": "object",
     "properties": {
+        "falsification_criteria": {"type": "string", "description": "已明确的检验或反证条件"},
+        "proposition": {"type": "string", "description": "需要检验的陈述；描述性问题可以留空"},
         "id": {
             "type": "string",
             "description": (
@@ -431,10 +429,10 @@ register_tool(
             "写入新一版 research_state（研究状态）。**版本号由工具计算，不要自己报。**\n"
             "机械门禁（拒绝写入）：上一版的假说不得凭空消失（要放弃就显式 "
             "withdrawn；冻结条目还必须写 withdrawn_reason）；假说判为 "
-            "supported/refuted 必须给 evidence；已冻结 prereg 里的假说必须全部在册。\n"
+            "supported/refuted 必须给 evidence；本次选定协议的条目保留在册。\n"
             "建议项（不拦写入，如实记进 metadata.advisories）：有父版本时写 "
             "change_reason；ready_candidate 前尽量裁决完所有条目。\n\n"
-            "**Use when**：首轮 —— prereg 冻结后建 v1；后续轮 —— 读完 experiment "
+            "**Use when**：首轮 —— 按实际问题建 v1，可不含假设；后续轮 —— 读完 experiment "
             "结果、更新完假说状态之后出新版本。"
         ),
         parameters_schema={
@@ -459,6 +457,7 @@ register_tool(
                 },
                 "change_reason": {"type": "string", "description": "相对上一版改了什么、为什么"},
                 "research_question": {"type": "string"},
+                "protocol_version": {"type": "object", "description": "可选，本次采用的固定方案。给 artifact_id、version、sha256。"},
                 "plan_version": {"type": "string", "description": "当前 research_plan 的版本标识"},
                 "completed_experiments": {
                     "type": "array",
@@ -475,7 +474,7 @@ register_tool(
                 "gaps": {"type": "array", "items": {"type": "string"}},
                 "next_steps": {"type": "array", "items": {"type": "string"}},
             },
-            "required": ["verdict", "hypotheses"],
+            "required": ["verdict"],
         },
         allowed_node_types=["analysis"],
     ),

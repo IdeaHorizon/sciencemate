@@ -1,4 +1,4 @@
-"""白板：覆盖语义 + 容量硬上限。
+"""白板：完整覆盖保存 + 有界上下文预览。
 
 回放的是 2026-08-13 v26 那条 run：append 语义的 scratchpad 涨到 639 条 / 50KB，
 每轮全量注入，模型连着 591 轮只写笔记不干活（1482 轮 / 117M tokens）。
@@ -39,21 +39,22 @@ def test_board_cannot_grow_without_bound(tmp_path):
     assert len(state.scratchpad) < 200              # 板子还是一行
 
 
-def test_oversized_write_is_refused_and_the_old_board_survives(tmp_path):
-    """超容量**拒绝写入且不动原板** —— 删什么是语义判断，留给模型。"""
+def test_oversized_write_saves_full_content_and_bounds_only_the_preview(tmp_path):
     state = _state(tmp_path)
-    whiteboard.write(state, "有用的现状：H1 待验证", turn=1)
-    huge = "废话。" * 4000
-
-    result = whiteboard.write(state, huge, turn=2)
-
-    assert result["status"] == "error"
-    assert result["board_unchanged"] is True
-    assert state.scratchpad == "有用的现状：H1 待验证"     # 原板毫发无伤
-    assert state.scratchpad_revision == 1                # 没算一次改写
-    assert "容量" in result["error"]
-    # 报错必须说清"该往哪儿放"，否则模型只能重试同一条路
-    assert "artifact" in result["error"]
+    whiteboard.write(state, "Earlier state", turn=1)
+    full = "Measured setup, units and unresolved uncertainty.\n" * 4000
+    result = whiteboard.write(state, full, turn=2)
+    assert result["status"] == "success" and result["automatic_display_truncated"]
+    assert state.scratchpad == full.strip() == result["board"]
+    assert state.scratchpad_revision == 2 and result["tokens_remaining"] == 0
+    rendered = whiteboard.render(state, turn=3)
+    assert "预览截断" in rendered and "read_tool_result" in rendered
+    assert whiteboard.measure(rendered) <= whiteboard.capacity_tokens() + 120
+    assert state.scratchpad == full.strip()
+    from core.conversation_store import state_snapshot, restore_snapshot
+    restored = _state(tmp_path / "restored")
+    restore_snapshot(restored, state_snapshot(state))
+    assert restored.scratchpad == full.strip() and restored.scratchpad_revision == 2
 
 
 def test_empty_write_wipes_the_board(tmp_path):
@@ -103,7 +104,7 @@ def test_oversized_board_says_so_instead_of_silently_truncating(tmp_path):
     state = _state(tmp_path)
     state.scratchpad = "\n".join(f"第 {i} 条笔记，内容若干。" for i in range(639))
     rendered = whiteboard.render(state, turn=5)
-    assert rendered and "超出容量" in rendered
+    assert rendered and "预览截断" in rendered
 
 
 def test_render_states_the_age_as_fact_without_a_verdict(tmp_path):

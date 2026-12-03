@@ -251,7 +251,7 @@ def test_declaring_a_missing_prereg_fails_loudly(tmp_path: Path) -> None:
     contract = load_run_contract(state)
 
     assert contract["contract_source"] == "declared_prereg_not_found"
-    assert contract["run_role"] == "secondary"      # fail-closed
+    assert contract["run_role"] == "unknown"      # A missing input cannot establish a scientific role.
 
 
 # ── 执行契约门必须真的挡住 ────────────────────────────────────────────────

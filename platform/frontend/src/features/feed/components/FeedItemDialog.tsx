@@ -10,7 +10,6 @@ import { pushError } from "@/stores/notification";
 import { fc } from "../lib/feed-copy";
 import {
   KIND_BADGE,
-  attribution,
   kindLabel,
   deadlineCountdown,
   hasExternalLink,
@@ -21,6 +20,7 @@ import { useFeedEngagement } from "../hooks/useFeed";
 import { useFeedImageAsset } from "../hooks/useFeedImage";
 import { HandoffAction } from "./HandoffAction";
 import { FeedSaveAction } from "./FeedSaveAction";
+import { FeedAttribution } from "./FeedAttribution";
 
 /**
  * 点开一张卡之后的详情窗。
@@ -154,7 +154,7 @@ export function FeedItemDialog({
 
           {reason && <p className="feed-card-reason">{reason}</p>}
 
-          <p className="feed-dialog-attribution">{attribution(item, lang)}</p>
+          <FeedAttribution className="feed-dialog-attribution" item={item} lang={lang} />
           {Boolean(item.extra.school_library) && <p className="feed-dialog-attribution">{say({ zh: "学校馆藏：{name}", en: "School library: {name}" }, lang, { name: String(item.extra.school_library) })}</p>}
 
           {/* 摘要**不截断** —— 这正是打开详情要看的东西。 */}

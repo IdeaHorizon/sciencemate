@@ -97,25 +97,10 @@ experiment 的结论绑定、本节点的收尾自检全都调它。一个问题
 
 ## 关键工具
 
-- `get_research_goal` —— 解析结构化 research goal（goals / constraints / **must_cover_themes** / **locked_definitions** / iteration 预算）；防复杂诉求退化与分类改写
-- `validate_analysis_outputs(checks=[…])` —— 可只跑其中几项；`research_questions_declared` / `research_questions_covered_by_plan` 是所有科研范式的共性底线，冻结闸会在不可逆那一刻再兜一次
-- `read_research_state` / `update_research_state` —— 版本化研究状态；后续轮的接续点与裁决账
-- `audit_user_goal_alignment` —— 硬门（**freeze 前**）：最终 prereg + research_plan 必须覆盖全部 must_cover 支柱
-- `audit_definition_fidelity` —— 仅对本次请求显式 locked_taxonomy / operation_categories（含 source、request 作用域）核对定义；自由文本解析只作候选，旧缓存与工具参数不产生约束，无显式约束时不适用。恢复同一 run 时可复用原生首轮输入收据，不改历史协议或追认历史研究。
-- `audit_threshold_grounding` —— 硬门（**freeze 前**）：数值 threshold 须有 literature/theory/pilot 等依据 + 科学含义；定性/存在性（qualitative|exists|not_exists）写清判据即可，勿硬编伪精确数字
-- `audit_comparison_protocol` —— 硬门（**freeze 前**）：跨任务须含共同样本/分母/可比较操作/故障处理/**指标与定义统一审查**；异构另须行为映射
-- `audit_resource_feasibility` —— 硬门（**freeze 前**）：多模型/多人标注/大规模人工审计/多完整 benchmark 等须 confirmed 有来源或 assumed 有降级
-- `audit_cost_instrumentation` —— 硬门（**freeze 前**）：步骤级/计算成本分析须有采集方案（度量、Step 挂接、方法、聚合、缺失策略）
-- `cluster_hypothesis_candidates` —— 候选假设去重聚类（Co-Scientist Proximity 轻量版）
-- `evolve_hypothesis` —— Evolution refine 计划（synthesize / simplify / regime_shift 等）
-- `create_concept` —— 注册新方法 / 数据集 / 现象 concept
-- `freeze_artifact` —— 冻结 prereg，返回里直接带 chunk_id（没有单独的登记工具）
-- `create_claim(claim_type='hypothesis')` —— **三件套必填**：
-  - `falsification_criteria_text` 或 `_structured`（数值阈值含 **threshold_rationale**；定性/存在性含清晰判据）
-  - `prereg_chunk_id`
-  - `predicted_outcome`
-- `score_hypothesis_innovation` —— **HIF 创新性评分**（含 Q plausibility / I impact；prereg 前必调）
-- `freeze_artifact` —— 锁 prereg
+- `get_research_goal` 读取研究目标、明确的约束与用户要求。
+- `read_research_state` 与 `update_research_state` 用于读取既有判断、保存有实质变化的判断。
+- `save_artifact` 保存研究材料，`freeze_artifact` 固定前瞻承诺的实际版本。
+- `validate_analysis_outputs(checks=[…])` 按研究需要核对已保存的材料。例如 `threshold_grounding` 检查阈值的依据，`definition_fidelity` 核对用户给定的定义。各项结果均为观察，可带着已说明的局限交付。
 
 ## 关键质量门
 
@@ -146,8 +131,6 @@ python run_node.py --harness analysis --sandbox \
 ## 不该做
 
 - 不 freeze 就让 prereg 跑出去（科研诚信底线）
-- **审计未通过就 freeze**（对齐/定义保真/阈值依据等失败后无法改冻结产物；须先 audit 再 freeze）
-- **先堆额外 audit / cluster / evolve，却漏 required 或未跑 validate** —— 完成闸优先；turn 中途 nudge + finish gate 都会催
 - 没 falsifier 的 conjecture 也算 hypothesis
 - **给没有命题的问题硬造数值闭合条件**（#417 的病灶：历史解释课题为了过门编出
   "差 30 年算削弱、差 20 年算证伪"）—— 写不出 threshold_rationale 就说明这个数是
@@ -156,4 +139,3 @@ python run_node.py --harness analysis --sandbox \
 - **把「没发现新东西」写成探索型问题的失败条件** —— 那会制造编造发现的压力
 - **mode=revise 时重跑整套生成流程**，或为了"让门禁看见"再冻一份内容相同的 prereg
 - baseline 不清就瞎选 —— 用 `request_human_input` 问 user，宁等不错
-- research_plan 给个空架子糊弄过去 —— `validate_analysis_outputs` 的 `research_plan_complete` 会挡五件套缺一，且 **computational_workflow 必须含 mermaid 流程图 + 可审计逐步任务表**（任务类型按领域自选，无学科关键词白名单），并校验 **fork/join/gate DAG**；领域适配性由 `_reviewer` 按 `review_spec` 启发性判断。`audit_computational_workflow` 在 **0 行可审计任务**时不得假通过。

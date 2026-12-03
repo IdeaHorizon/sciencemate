@@ -74,7 +74,13 @@ def standing(record: dict) -> dict | None:
 
 def in_force(record: dict) -> bool:
     """组织还认不认这条。送达、dreaming、组织页读的都是这一个判据。"""
-    return standing(record) is None
+    if standing(record) is not None:
+        return False
+    # Modern cards carry an explicit organizational judgment: a refuted
+    # project hypothesis can become a valid negative organizational finding.
+    return bool(record.get("org_kind")) or record.get("status") not in {
+        "refuted", "superseded", "abandoned", "deprecated", "merged",
+    }
 
 
 def _org_entry(state: Any, org_id: str) -> dict | None:

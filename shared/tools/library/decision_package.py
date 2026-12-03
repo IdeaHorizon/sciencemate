@@ -1,17 +1,12 @@
-"""present_decision_package —— post-producing decision point。
+"""Read and resume already-issued legacy decisions.
 
-每个 producing 节点完后，orchestrator 走顺序：
-  1. run_node(_reviewer, ...)
-  2. run_node(_curator, ...)
-  3. present_decision_package(...)  ← 本工具
-      → unwind 给 chat.py 渲染 ASCII 报告 + 4 个选项给 user
-      → user 输入 1-4 或 auto-approve 倒计时自动选 recommended
-
-工具本身**不阻塞 stdin**：生成结构化 pause_event，metadata 含
-`type='decision_package'` + 推荐选项 index，chat.py 检测后特化处理。
+Normal dispatch does not create these records or expose this tool to the
+orchestrator. Existing explicit user choices retain their original receipts,
+accepted target and durable recovery path.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import json as _json
 import os
@@ -137,14 +132,16 @@ def _red_line_reason(critique: dict) -> str | None:
 
 
 def _apply_critical_veto(
-    critique: dict, action: str, target_node: str | None,
-) -> tuple[str, str | None]:
+    critique: dict, action: str | None, target_node: str | None,
+) -> tuple[str | None, str | None]:
     """B：红线机械否决。有红线且当前推荐是 proceed → 强制降级（有 redirect target
     则 redirect_upstream，否则 revise）；已经是 revise/redirect/abort/escalate 的
     不改（都不会静默放行）。返回 (action, override_note)。"""
     red = _red_line_reason(critique)
     if not red:
         return action, None
+    if action is None:
+        return None, f"存在实际红线（{red}）；本次没有可绑定的动作建议，未知不等于通过或否定。"
     if action == "proceed":
         new_action = "redirect_upstream" if target_node else "revise"
         return new_action, (
@@ -152,6 +149,32 @@ def _apply_critical_veto(
             f"不能直接 PROCEED，已降为 {new_action.upper()}。"
         )
     return action, f"⚠️ 红线（{red}）——推荐已是 {action.upper()}，不放行。"
+
+
+def _saved_single_submission(record: dict, payload: dict) -> bool:
+    """An actual host-bound saved opinion, distinct from a fallback fragment."""
+    from core.artifact_provenance import true_producer
+
+    metadata = record.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        return False
+    identity = metadata.get("composition_request_identity") or {}
+    if not isinstance(identity, dict):
+        return False
+    subject = payload.get("review_subject")
+    return bool(
+        true_producer(record)[0] == "_reviewer"
+        and record.get("content_hash") == hashlib.sha256(str(record.get("content") or "").encode()).hexdigest()
+        and metadata.get("composition_mode") == "single_submission"
+        and payload.get("_composed_by") == "compose_review_critique"
+        and isinstance(payload.get("summary"), str) and payload["summary"].strip()
+        and isinstance(subject, dict) and subject
+        and subject == metadata.get("review_subject") == identity.get("subject")
+        and metadata.get("artifact_under_review") == subject.get("artifact_id")
+        and identity.get("tool_call_id") == metadata.get("composition_tool_call_id")
+        and bool(identity.get("tool_call_id"))
+        and re.fullmatch(r"[0-9a-f]{64}", str(identity.get("arguments_sha256") or ""))
+    )
 
 
 # ── ASCII 渲染 ──────────────────────────────────────────────────────────────
@@ -236,65 +259,17 @@ def recommended_action_for_truncated(truncated: bool, current: str) -> str:
         return current
     return "revise"
 
-def _defers_to_analysis(source_node_type: str) -> bool:
-    """source 节点的 harness 是否声明 post_run_flow: review_curate。
-
-    权威是 harness 声明本身 —— 不是这里再列一张节点名单。名单式判断对下一个
-    想用这档节奏的节点默认漏过。
-    """
-    from core.loader import load_harness
-
-    try:
-        return bool(load_harness(str(source_node_type)).defers_decision_to_analysis)
-    except Exception:
-        return False
-
-
-# ── 授权的动作必须是**可执行**的（2026-09-17 yuankk 会话死循环）────────────
-#
-# 一条 REVISE/REDIRECT 授权的全部意义是"去起 target，起完这条 flow 就关了"。
-# 而"起完能关"在 run_node 里不是自动成立的：绑定（entry → action_in_progress）、
-# 空转计数（action_attempt_count）、闭合（_find_in_progress_entry）三件事全部挂在
-# 同一个前提 `node_owes_post_node_flow(target)` 上。目标若不满足它 ——
-#
-#   绑定跳过 → 永不 action_in_progress → 既关不掉，也**不被空转熔断看见**
-#
-# 熔断器恰好在最需要它的那一档不在场：hook 每轮继续喊"去起 target"，模型每轮照做，
-# 账本一动不动。yuankk 那条会话这样转了 40 轮，最后模型申报 blocked 又被
-# "pending_post_node_flow 非空"驳回 —— 它被卡住的那件事，正是禁止它说自己被卡住的
-# 那件事。
-#
-# 这里原先只挡住了"target 为空"一种不可执行，注释写的却是
-# "Never create an unexecutable action_authorized state"。那句话对"target 是个不
-# 进 flow 账本的节点"一字不差地成立 —— 护栏写成了名单，漏掉了同一类的另一半。
-# 现在把判据摆正：**能不能关掉这条 flow** 才是唯一的问题，两种不可执行同一处答。
-
-
+# Legacy REDIRECT choices must name an actual implementation.
 def _why_this_target_cannot_close_the_flow(target: object) -> str | None:
-    """返回拒绝理由；`None` = 这个目标起完真能把 flow 关掉。"""
-    from core.loader import list_harnesses, node_owes_post_node_flow
-
+    """Legacy card target validation: require an executable implementation only."""
+    from core.loader import node_is_runnable
     name = str(target or "").strip()
     if not name:
-        return (
-            "⛔ 拒绝授权：REDIRECT 必须指名 recommended_target_node。"
-            "没有目标的 action_authorized 是不可执行状态 —— 它会把 producer 门"
-            "永久卡在 target=None 上。请补上目标节点，或改选 REVISE / ABORT。"
-        )
-    if not node_owes_post_node_flow(name):
-        try:
-            legal = sorted(n for n in list_harnesses() if node_owes_post_node_flow(n))
-        except Exception:
-            legal = []
-        return (
-            f"⛔ 拒绝授权：{name!r} 是**服务节点**（post_run_flow: none）或系统节点，"
-            f"它跑完不进 post-node flow 账本 —— 起它一万次，这条 flow 也关不掉，"
-            f"而且空转熔断看不见这种空转。\n\n"
-            f"能关掉这条 flow 的目标只有：{legal or '（读不到节点清单）'}。\n"
-            f"如果根因确实在 {name!r}，那不是一次 REDIRECT —— 由**产出节点自己**去"
-            f"调用这个服务并重新交付（选 REVISE），或 ABORT 后重新编排。"
-        )
+        return "REDIRECT 缺少具体执行目标；保留原决定，选择一个现有节点后继续。"
+    if not node_is_runnable(name):
+        return f"目标节点 {name!r} 不存在；原决定尚未执行。"
     return None
+
 
 
 # ── 选项集的唯一来源（2026-08-19 事故）────────────────────────────────────
@@ -570,6 +545,20 @@ def _render_decision_package(
         confidence = review_critique_json.get("confidence", "?")
         lines.append("🔍 Review (from _reviewer)")
         lines.append(f"  Verdict: {verdict}  (confidence: {confidence})")
+        if not review_critique_json.get("verdict"):
+            lines.append("  审读意见已保存；整体科学结论未知，实际覆盖范围和未核查内容须分别阅读。")
+        if review_critique_json.get("summary"):
+            lines.append("  Scientific opinion:")
+            lines.extend(_capped_lines(str(review_critique_json["summary"]), limit=30, indent="    "))
+        unbound = review_critique_json.get("unbound_observations") or []
+        if unbound:
+            lines.append("  意见已保存；以下可选数据未核实，不能作为通过、否定或关闭旧异议的凭据；无需为格式重投：")
+            for observation in unbound[:12]:
+                lines.append(f"    {observation.get('path') or observation.get('field')}: "
+                             + _capped_text(json.dumps(observation.get("requested_observation"), ensure_ascii=False), 800))
+                lines.append("      " + _capped_text(str(observation.get("reason") or "unverified"), 400))
+            if len(unbound) > 12:
+                lines.append(f"    另有 {len(unbound) - 12} 项，完整原文保留在已保存意见中。")
         if review_critique_json.get("review_scope"):
             lines.append(
                 f"  Review scope: {_capped_text(str(review_critique_json['review_scope']), 600)}"
@@ -617,9 +606,11 @@ def _render_decision_package(
                 lines.append(f"    … （另有 {len(_ordered) - 12} 条未列出）")
         # reviewer 自报的 action 仅供参考；实际推荐以框架否决后的
         # recommended_action_index 为准（B：红线不受平均分稀释）。
-        eff_action = (offer.recommended_id or "proceed").split("_")[0]
+        eff_action = offer.recommended_id.split("_")[0] if offer.recommended_id else None
         lines.append("")
-        if eff_action == "redirect" and recommended_target_node:
+        if eff_action is None:
+            lines.append("  Recommended: unknown — no action was inferred from missing or invalid optional data.")
+        elif eff_action == "redirect" and recommended_target_node:
             lines.append(f"  Recommended: REDIRECT to upstream → '{recommended_target_node}'")
             lines.append(f"    （诊断：source_node 已尽力，根因在上游 {recommended_target_node}）")
         else:
@@ -989,6 +980,9 @@ async def _present_decision_package(
     # 传参却没给/给了个 "null"）没人管，于是合格的 review 被当成不可用。
     # 账本是权威 —— 两个方向都该以它为准。
     _entry0 = _flow_entry_for(state, producing_run_id)
+    if _entry0 is None:
+        return {"status": "error", "error_code": "legacy_decision_not_found",
+                "error": "没有这项已存在的旧决定；普通研究任务直接调用所需节点，审读按需明确调用。"}
     if _entry0 is not None:
         human_decision_reason = human_decision_reason or str(
             _entry0.get("human_decision_reason") or ""
@@ -1123,7 +1117,8 @@ async def _present_decision_package(
             _md = _md if isinstance(_md, dict) else {}
             _body = _parse_critique_json(_rec_inc.get("content") or "") or {}
             _inc = _body.get("review_incomplete") or _md.get("review_incomplete")
-            if _inc and not (_body.get("verdict") or _md.get("verdict")):
+            if (_inc and not (_body.get("verdict") or _md.get("verdict"))
+                    and not _saved_single_submission(_rec_inc, _body)):
                 state.append_transcript(
                     "review_critique_incomplete_rejected",
                     producing_run_id=producing_run_id,
@@ -1177,7 +1172,7 @@ async def _present_decision_package(
                     )
             else:
                 ra = (review_critique_json.get("recommended_action") or {})
-                recommended_action_str = ra.get("action", "proceed")
+                recommended_action_str = ra.get("action") if _saved_single_submission(rec, review_critique_json) else ra.get("action", "proceed")
                 recommended_feedback = ra.get("feedback_to_next_run", "") or ""
                 # v0.5: redirect_upstream 必须含 target_node（上游节点 type）。
                 # v3.6 修复（E2E#1 实测：5 次 redirect 建议 → 0 次执行，74 次执行
@@ -1540,56 +1535,6 @@ async def _present_decision_package(
     state.hook_state["pending_post_node_flow"] = flow
 
     # log to transcript（reviewer 跑挂时也能追责）
-    # ── flow cadence: review_curate 顺延（v2.1 P3d）──────────────────────────
-    # 声明了 review_curate 的 producing 节点（experiment），review 成功时不停下来
-    # 问人 —— 把裁决顺延给下一个 Analysis run。Analysis 本来就是"这条假说成不
-    # 成立、下一步做什么"的裁决者，让它连着判，比先问人再问它少一次决策疲劳。
-    #
-    # 红线（#151/#202/#208 语义原样保留）：**只在 review 成功时顺延**。
-    # review 挂了 / curator 还没整合 → 走下面的正常呈递，继续拦下游。
-    # 不顺延的三种情况（都是"这不是一轮正常出结果的实验"）：
-    #   - review 不可用 → 没有可信审查，就没有可顺延的东西
-    #   - curator 还没整合 → 账本没闭合
-    #   - 框架推翻了 reviewer 推荐（infeasible 强制 REDIRECT、critical veto）
-    #     → 这是**计划层失败**，且 redirect 目标未必是 Analysis（可能是 data）。
-    #       顺延会把目标信息弄丢，也该让人知道计划出问题了。
-    _framework_overrode = bool(framework_override_note)
-    if (action is None and not needs_a_person and not review_unusable and not _framework_overrode
-            and _defers_to_analysis(source_node_type)):
-        deferred_entry = None
-        for entry in flow:
-            if entry.get("producing_run_id") == producing_run_id:
-                entry["decision_state"] = "deferred_to_analysis"
-                entry["deferred_to_node"] = _ANALYSIS_NODE_TYPE
-                entry["decision_options"] = list(presented_actions)
-                entry["decision_recommended_action"] = recommended_action_str
-                entry["recommended_feedback"] = recommended_feedback
-                deferred_entry = entry
-        state.hook_state["pending_post_node_flow"] = flow
-        state.append_transcript(
-            "decision_deferred_to_analysis",
-            source_node_type=source_node_type,
-            producing_run_id=producing_run_id,
-            recommended_action=recommended_action_str,
-            deferred_to_node=_ANALYSIS_NODE_TYPE,
-        )
-        return {
-            "status": "success",
-            "deferred_to": _ANALYSIS_NODE_TYPE,
-            "decision_state": "deferred_to_analysis",
-            "message": (
-                f"{source_node_type} 的 review + curator 都已走完且 review 有效 —— "
-                f"本轮不占用人工决策，裁决顺延给下一个 {_ANALYSIS_NODE_TYPE} run。\n"
-                f"下一步：run_node(node_type='{_ANALYSIS_NODE_TYPE}')，它会读 "
-                f"experiments/ 结果、更新假说状态、出新一版 research_state。\n"
-                f"在那之前不能起别的 producing 节点（框架机械拦截）。"
-            ),
-            "package": package_text,
-            "recommended_action": recommended_action_str,
-            "recommended_feedback": recommended_feedback,
-            "flow_entry": deferred_entry,
-        }
-
     # 决定的身份 = 这一次呈递，不是 producing run。同一个 producing run 的
     # decision package 完全可以被呈递多次（curator 重跑后重呈递、进程重启后
     # 重呈递），每次的条款都可能不同 —— 对平台的不可变快照守卫来说，它们是
@@ -2226,36 +2171,9 @@ register_tool(
     ToolDefinition(
         name="present_decision_package",
         interrupted_recovery=_recover_decision_dispatch,
-        description=(
-            "Post-producing decision point —— **只在 _orchestrator 用**。\n\n"
-            "run_node 完成科研产出后会自动做独立审查，并把 post_node_review 返回给你。"
-            "先理解产出与审查意见，在对话正文里向用户解释你的判断，再调用本工具呈递选择。"
-            "解释的内容和详略按当前情况组织，不套固定模板；卡片只承载选择，报告供查阅。\n\n"
-            "已有目标和授权内的日常决定，由你判断后传 action 直接执行；"
-            "不传 action 时先返回可用动作，供你判断，不会自动替你选推荐项。"
-            "只有确实缺少用户判断、信息或新授权时，填写 human_decision_reason，"
-            "才会暂停提问。决定与理由要先在正常对话里说明，不用固定格式。\n\n"
-            "可用的流程动作（用户仍可正常讨论、补充或改变安排）：\n"
-            "  [1] PROCEED to next stage\n"
-            "  [2] REVISE (re-run source_node with reviewer feedback)\n"
-            "  [3] REDIRECT to upstream（re-run upstream node X，then re-run source_node）\n"
-            "  [4] ABORT pipeline\n"
-            "  [5] EDIT manually then proceed\n\n"
-            "**Recommended option index** 自动从 review_critique 的 recommended_action 推：\n"
-            "  proceed → 0；revise → 1；redirect_upstream → 2；abort → 3；escalate_to_human → 4\n\n"
-            "**REDIRECT 场景**：reviewer 判定 source_node 已尽力，根因在更上游 "
-            "（典型例：experiment 输出弱，根因在 analysis prereg 不严谨；"
-            "analysis 设计 plan 时 baseline 不清，根因在 literature 覆盖不全）。"
-            "此时 reviewer 写 `recommended_action.action='redirect_upstream'` + "
-            "`target_node='<upstream>'` + `feedback_to_next_run='<focused query>'`。"
-            "orchestrator 收到 [3] 选择后调上游节点带这个 focused query，跑完整 "
-            "post-producing flow，然后回头重跑 source_node。\n\n"
-            "**Reviewer 失败的 fallback**：传 review_failed_reason，工具仍渲染包，"
-            "标 `⚠️ review failed, proceeding without`。\n\n"
-            "**Owner opt-out**：source_node 设了 skip_post_node_review 时，"
-            "传 review_critique_artifact_id=null + review_failed_reason=null，"
-            "工具渲染 'Review skipped (owner opted out)'。"
-        ),
+        description=("恢复旧版本已经呈递的明确决策。新任务直接调用所需节点，"
+                     "独立审读按需调用，不需要先通过此工具取得继续工作的许可。"
+                     "未审读或审读失败必须如实保留状态。"),
         parameters_schema={
             "type": "object",
             "properties": {

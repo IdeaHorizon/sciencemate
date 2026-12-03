@@ -45,34 +45,64 @@ def _pages(st: State) -> list[str]:
 
 # ── 简报 ────────────────────────────────────────────────────────────────────
 
-def test_brief_rejects_unknown_rule_clause(tmp_path):
-    """iter2：模型自造规则语法（require=拓扑1..拓扑6 且 …）→ 写入时按语法拒绝并回给语法。"""
-    from nodes.writing.tools.w_brief import RULE_GRAMMAR, _write_brief
+@pytest.mark.parametrize("rule", [None, "min_refs=40", "forbid=[", ";;", "require=,,", "forbid="])
+def test_optional_check_syntax_cannot_discard_the_authors_requirements(tmp_path, rule):
+    from nodes.writing.tools.w_brief import _write_brief
+
     st = _state(tmp_path)
-    r = asyncio.run(_write_brief(st, genre="sci_article_zh", title="t",
-                                 must_haves=[{"id": "R1", "text": "x", "check": "mechanical", "rule": "min_refs=40"}]))
-    assert r["status"] == "error" and r["grammar"] == RULE_GRAMMAR
+    requested = [
+        {"id": "R1", "text": "Keep the original figures."},
+        {"id": "R2", "text": "Deliver editable sources and the compiled PDF.", "check": "mechanical"},
+        {"id": "R3", "text": "Include sample size.", "check": "mechanical", "rule": "require=sample size"},
+    ]
+    if rule is not None:
+        requested[1]["rule"] = rule
+    result = asyncio.run(_write_brief(st, title="Real project", must_haves=requested))
+    assert result["status"] == "success"
+    saved = _brief(st)["must_haves"]
+    assert [r["text"] for r in saved] == [r["text"] for r in requested]
+    assert saved[1] == requested[1]
+    from nodes.writing.tools.w_render import hard_lines
+    checks = hard_lines(st, _pages(st), "", None)["H6_must_haves"]["results"]
+    assert next(row for row in checks if row["id"] == "R2")["passed"] is None
+    assert saved[2]["check"] == "mechanical" and saved[2]["rule"] == "require=sample size"
 
 
-def test_brief_rename_requirement_must_be_mechanical_forbid(tmp_path):
-    """iter7：模型把 case→拓扑 标成 check=referee 绕过只查 mechanical 的闸 → 按这件事判，不按写法判。"""
+def test_a_missing_check_in_an_existing_authors_yaml_is_neither_passed_nor_blocking(tmp_path):
+    from nodes.writing.tools.w_common import paper_dir
+    from nodes.writing.tools.w_render import hard_lines
+
+    state = _state(tmp_path)
+    brief = _brief(state)
+    brief["must_haves"] = [{"id": "R1", "text": "Deliver compiled PDF.", "check": "mechanical"}]
+    (paper_dir(state) / "brief.yaml").write_text(yaml.safe_dump(brief))
+    check = hard_lines(state, _pages(state), "", None)["H6_must_haves"]
+    assert check["passed"] is None and not check["blocking"]
+    assert check["results"][0]["passed"] is None
+
+
+def test_brief_preserves_rename_requirement_without_inventing_a_regex(tmp_path):
+    """An explicit requirement stays visible; semantic review need not invent a mechanical regex."""
     from nodes.writing.tools.w_brief import _write_brief
     st = _state(tmp_path)
     r = asyncio.run(_write_brief(st, genre="sci_article_zh", title="t",
                                  must_haves=[{"id": "R2", "text": "拓扑重命名：case6→拓扑1、case2→拓扑2", "check": "referee"}]))
-    assert r["status"] == "error" and "forbid=" in r["error"]
+    assert r["status"] == "success"
+    assert r["brief"]["must_haves"][0]["text"] == "拓扑重命名：case6→拓扑1、case2→拓扑2"
+    assert r["brief"]["must_haves"][0]["check"] == "referee"
     r = asyncio.run(_write_brief(st, genre="sci_article_zh", title="t",
                                  must_haves=[{"id": "R2", "text": "拓扑重命名：case6→拓扑1", "check": "mechanical",
                                               "rule": "forbid=case[1-6];require=拓扑1"}]))
     assert r["status"] == "success"
 
 
-def test_brief_empty_must_haves_rejected_when_prompt_has_numbered_requirements(tmp_path):
-    """iter10：模型第一次调用就把 must_haves 交空，H6 整轮无牙 → 用户原话有编号要求时不能为空。"""
+def test_numbered_request_is_preserved_without_a_mechanical_rule_gate(tmp_path):
+    """Numbered questions are task content, not an automatic regex-writing admission gate."""
     from nodes.writing.tools.w_brief import _write_brief
     st = _state(tmp_path)
     r = asyncio.run(_write_brief(st, genre="sci_article_zh", title="t", must_haves=None))
-    assert r["status"] == "error" and len(r["candidates"]) >= 5
+    assert r["status"] == "success" and len(r["requirement_candidates"]) >= 5
+    assert r["brief"]["source_request"] == st.hook_state["node_inputs"]["research_question"]
     st2 = _state(tmp_path / "b", with_prompt=False)
     assert asyncio.run(_write_brief(st2, genre="sci_article_zh", title="t", must_haves=None))["status"] == "success"
 
@@ -345,18 +375,21 @@ def test_h12_measures_the_manuscript_not_the_last_figure(tmp_path):
 
 # ── 暂存与装配 ──────────────────────────────────────────────────────────────
 
-def test_stage_prefers_pdf_twin_and_caps_height(tmp_path):
-    """iter6：写手用了 png 而同名 pdf 存在，H9 量不到；竖长条图把图题挤出页外 → 同名 pdf 优先、height 兜底。"""
+def test_stage_keeps_selected_png_and_only_fits_layout_when_requested(tmp_path):
+    """A same-stem PDF is not proof of equivalent content; layout changes are explicit."""
     from nodes.writing.tools.w_brief import load_outline
     from nodes.writing.tools.w_render import _stage_figures
     st = _state(tmp_path)
     figs = Path(st.project_worktree) / "figures"
     (figs / "gpu_server_topologies_1_3.png").write_bytes(b"png")
     sec = Path(st.workspace_root) / "manuscript" / "sections" / "methods.tex"
-    sec.write_text(sec.read_text(encoding="utf-8").replace("gpu_server_topologies_1_3.pdf", "gpu_server_topologies_1_3.png"), encoding="utf-8")
-    _stage_figures(st, load_outline(st))
+    authored = r"\includegraphics[width=\linewidth]{figures/gpu_server_topologies_1_3.png}"
+    sec.write_text(authored, encoding="utf-8")
+    asyncio.run(_stage_figures(st, load_outline(st)))
+    assert sec.read_text(encoding="utf-8") == authored
+    asyncio.run(_stage_figures(st, load_outline(st), auto_layout=True))
     t = sec.read_text(encoding="utf-8")
-    assert "gpu_server_topologies_1_3.pdf" in t and ".png}" not in t
+    assert "gpu_server_topologies_1_3.png" in t
     assert "height=0.8\\textheight,keepaspectratio" in t
 
 
@@ -369,34 +402,45 @@ def test_figure_crosswalk_gives_record_or_figure_text(tmp_path):
     mdir = Path(st.workspace_root) / "manuscript"
     (mdir / "main.tex").write_text("\\input{sections/methods}\n\\input{sections/results}\n", encoding="utf-8")
     cw = _figure_crosswalk(st)
-    assert "图 1" in cw and "gpu_server_topologies_1_3" in cw
+    assert "源码图环境" in cw and "编号以实际 PDF 为准" in cw and "gpu_server_topologies_1_3" in cw
     assert ("图表服务记录：" in cw) and ("稿件图题：" in cw)
 
 
 def test_submit_requires_verdict_on_the_delivered_pdf(tmp_path):
     """iter9：第一轮 minor 后改稿、重渲染、直接提交，交付的 PDF 从没被审读 → 结论绑定 PDF 指纹。"""
-    from nodes.writing.tools.w_deliver import _submit_manuscript
+    from nodes.writing.tools.w_deliver import _submit_manuscript, capture_render_binding, NOTES_SECTIONS
     from nodes.writing.tools.w_referee import _pdf_sha
     st = _state(tmp_path)
+    # This case intentionally exercises an old, unbound identifier-only cache.
+    cache = Path(st.workspace_root) / "manuscript" / "bib_check.json"
+    legacy = [{"key": row["key"], "check": "resolved"} for row in json.loads(cache.read_text())["entries"]]
+    cache.write_text(json.dumps({"entries": legacy}))
     pdf = Path(st.workspace_root) / "manuscript.pdf"
     pdf.write_bytes(b"%PDF-1.4 fake")
     (Path(st.workspace_root) / "render_report.json").write_text(json.dumps(
-        {"status": "success", "pdf_path": str(pdf), "pages": 23, "hard_lines": {"passed": True}}), encoding="utf-8")
-    (Path(st.workspace_root) / "author_notes.md").write_text("# 作者备注\n无", encoding="utf-8")
+        {"status": "success", "pdf_path": str(pdf), "pages": 23, "hard_lines": {"passed": True},
+         **capture_render_binding(st, pdf)}), encoding="utf-8")
+    (Path(st.workspace_root) / "author_notes.md").write_text("\n".join(NOTES_SECTIONS), encoding="utf-8")
     rp = Path(st.workspace_root) / "referee_report.json"
     rep = json.loads(rp.read_text(encoding="utf-8"))
     rep["pdf_sha256"] = "sha256:stale"
     rp.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
     r = asyncio.run(_submit_manuscript(st))
-    assert r["status"] == "error" and "另一版 PDF" in r["error"]
+    assert r["status"] == "success" and any("另一版 PDF" in gap for gap in r["known_gaps"])
+    assert "native_review" not in st.read_artifact(r["artifact"]["id"])["metadata"]
     rep["pdf_sha256"] = _pdf_sha(str(pdf))
     rp.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
-    r = asyncio.run(_submit_manuscript(st))
-    assert r["status"] == "success" and r["artifact"]
+    # Legacy JSON alone is no longer a native review credential. A draft can be
+    # handed off honestly, while ready requires the normal reviewer lifecycle.
+    assert asyncio.run(_submit_manuscript(st))["status"] == "success"
+    r = asyncio.run(_submit_manuscript(st, quality_status="draft", reason="Legacy review requires native re-review"))
+    assert r["status"] == "success" and r["artifact"] and "task_outcome" not in r
     delivered = st.read_artifact(r["artifact"]["id"])
     facts = delivered["metadata"]["bibliography_verification"]
     assert any(entry["check"]["status"] == "unavailable" for entry in facts)
-    assert all(entry["check"]["scope"] == "identifier" for entry in facts)
+    assert all(entry["check"]["status"] == "unavailable"
+               and entry["check"]["scope"] == "input_binding"
+               and entry["check"]["recorded_observation"]["scope"] == "identifier" for entry in facts)
 
 
 # ── 派图 ────────────────────────────────────────────────────────────────────
@@ -426,19 +470,17 @@ def test_review_target_is_the_declared_deliverable():
     assert _review_target("writing", ["writing_asset_receipt__only"]) == "writing_asset_receipt__only"
 
 
-def test_brief_says_whether_pdf_works(tmp_path, monkeypatch):
-    """2026-09-23 干净 Windows：writing 写了 45 分钟，render_manuscript 才发现出不了 PDF。
-    开工那一刻（write_brief）就要把实测结果交到 writing 手里，连同该怎么办。"""
+def test_brief_does_not_run_or_claim_a_pdf_diagnosis(tmp_path, monkeypatch):
+    """A working-memory write does not preflight every publication template."""
     from nodes.writing.tools.w_brief import _write_brief
     from shared.lib import pdf_toolchain
 
     async def broken(state=None, *, timeout=900):
-        return {"works": False, "status": "broken", "reason": "error: program not found",
-                "identity": {"compiler": "tectonic", "biber": None}}
+        pytest.fail("Brief unexpectedly executed a compiler probe")
 
     monkeypatch.setattr(pdf_toolchain, "ensure_measured", broken)
     st = _state(tmp_path, with_prompt=False)
     r = asyncio.run(_write_brief(st, genre="sci_article_zh", title="t"))
     assert r["status"] == "success", "出不了 PDF 不该拦住简报：源码照样能写、能交付"
-    assert "实测**不可用**" in r["pdf_toolchain"] and "program not found" in r["pdf_toolchain"]
-    assert "report_blocker" in r["next"] and "write_outline" in r["next"]
+    assert "Not checked" in r["pdf_toolchain"]
+    assert "report_blocker" not in r["next"]

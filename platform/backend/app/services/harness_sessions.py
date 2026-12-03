@@ -43,7 +43,7 @@ from app.services.harness_runtime import (
     harness_subprocess_env,
     the_interpreter_that_runs_the_harness,
 )
-from app.services.model_backends import credential_is_optional, resolved_api_key
+from app.services.model_backends import credential_is_optional, resolved_api_key, role_delivery_payload
 from app.services.model_role_catalog import REASONING_ROLE
 from app.services.redaction import PROTOCOL_LINE_LIMIT_BYTES
 from app.services.harness_imports import harness_module
@@ -211,66 +211,14 @@ def reasoning_backend(role_bindings: RoleBindings) -> ModelBackendConfig:
     return backend
 
 
-def _backend_fingerprint(role_bindings: RoleBindings) -> str:
-    """这一次 spawn 的**全部**模型绑定的指纹。
+def worker_context_decision(*, same_context: bool, conversation_in_flight: bool,
+                            runtime_compatible: bool = True) -> str:
+    """Startup context or an incompatible runtime can require replacing an idle worker.
 
-    ⚠️ 必须覆盖每一个角色，不只是主模型。worker 的绑定是 spawn 时定死在环境
-    里的，指纹漏掉哪个角色，改那个角色就"改了但没生效"——UI 显示新的、进程
-    里跑的是旧的，而两边都不报错。这正是这次要消灭的那类缝。
+    Models are resolved per request inside the worker, including after an
+    approval answer or backend reconnection. They never enter this decision.
     """
-    parts = []
-    for role in sorted(role_bindings):
-        backend = role_bindings[role]
-        api_key = resolved_api_key(backend) or ""
-        parts.append(
-            "|".join(
-                (
-                    role,
-                    backend.id,
-                    backend.provider,
-                    backend.model,
-                    backend.base_url or "",
-                    hashlib.sha256(api_key.encode()).hexdigest(),
-                )
-            )
-        )
-    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
-
-
-def worker_reuse_decision(*, same_bindings: bool, conversation_in_flight: bool) -> str:
-    """绑定（模型/设置/上下文/指令快照）变了之后，那个还活着的 worker 怎么办。
-
-    worker 的全部绑定都是 **spawn 时定死在环境变量与状态目录里的**
-    （`_child_environment`），所以"换绑定"对一个已经起来的进程没有任何意义
-    —— 只能换掉这个进程。
-
-    - `"reuse"`   绑定没变，接着用；
-    - `"respawn"` 绑定变了且没有在飞的 turn → 杀掉重开，从 checkpoint 接续。
-      **停靠（paused）也走这条**：pause 呈递发生在 turn 边界之后，checkpoint
-      已经落盘（agent_loop 每个 turn 末写 messages_checkpoint.json），旧进程
-      手里没有不可重建的状态。它挂着的 pause 由 stale-binding 钩子立刻标成
-      可恢复 —— 与登出（auth.logout → terminate_user）同一条处理路。
-
-      2026-08-21 之前 paused 在这里被判成 conflict：用户停靠中换了模型，
-      之后每条消息都撞「平台内部错误」，而登出再登录（同样是杀进程）反而
-      能好 —— 同一个动作两个入口两种结局，说明 conflict 从来不是必要的。
-      会话是磁盘上的记录，不是这个进程；能从 checkpoint 重建的东西，缺了
-      就重建，不报错。
-    - `"defer"`   有会话面 op 正在飞 → **这一轮换不掉，下一轮换**。进程带着
-      旧绑定跑着，而杀掉它就是销毁一次正在跑的研究；新 run 的记录也必须与
-      真实执行的绑定一致（记录不许说谎）。所以这一轮照旧用它。
-
-      2026-08-23（D10 删除清单）之前这里叫 `"conflict"`，调用方据此抛
-      `session_busy`。那是"忙 = 拒收"的最后一处 —— 而它拒的是一个完全合法
-      的请求：用户换了模型又说了句话，两件事都没错。现在不拒：这一轮用旧
-      绑定跑完，下一次进来（那时已空闲）自然走 `respawn` 换代。判据没变，
-      **出路多了一条**，而且是自愈的（指纹还是旧的，下次还会被发现）。
-
-      界面上那句话（`modelSwitchNotice`）本来就是这么写的：在飞时说"这一轮
-      仍用原来的模型"。从前文案这么说、机制却是拒收 —— 话说了什么，这里
-      现在真是什么了。
-    """
-    if same_bindings:
+    if same_context and runtime_compatible:
         return "reuse"
     return "defer" if conversation_in_flight else "respawn"
 
@@ -278,7 +226,9 @@ def worker_reuse_decision(*, same_bindings: bool, conversation_in_flight: bool) 
 def _snapshot_hash(snapshot: dict | None) -> str | None:
     if snapshot is None:
         return None
-    payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    # The selected model is mutable request configuration, not worker identity.
+    context = {key: value for key, value in snapshot.items() if key != "modelBackend"}
+    payload = json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -310,22 +260,16 @@ def _paths(
     # Session records are committed through ProjectRepository, never copied to
     # a second hidden Project tree.
     from app.services.project_repository import get_project_repository
-    from app.services.session_runtime_paths import session_runs_root
 
     worktree = get_project_repository().session_path(project_id, session_id)
     if not worktree.is_dir():
         raise HarnessSessionError("Session Git worktree is not initialized")
     # 运行时记录的落点 —— 只有 session_runtime_paths 说了算（那里也解释了
     # 为什么它不再叫 cache：git clean -xdf 会连科研过程记录一起清掉）。
-    session_state = session_runs_root(worktree)
-    # 这几步是持久化前提，不是调模型的前提（RFC_WORKER_START_IS_NOT_A_GATE §G2）：
-    # 建不出、改不了权限、身份文件写不进，记一行、继续 —— worker 自己会对同一批路径
-    # 逐项探测、降级并报进 ready，这里不抢先把这一轮杀掉。
+    session_state = get_project_repository().session_runtime_path(project_id, session_id)
     from app.services.harness_imports import ensure_harness_importable
-
     ensure_harness_importable()
     from shared.lib.private_files import mkdir_private
-
     for directory in (state_root, home_dir, session_state):
         try:
             # 不写 mkdir(mode=0o700)：Windows 上那是只认 owner 的受保护 DACL，提权跑过一次，
@@ -343,45 +287,6 @@ def _paths(
     except OSError as exc:
         logger.warning("cannot publish identity into %s: %s", home_dir, exc)
     return root, home_dir, session_state, worktree, python
-
-
-def _role_delivery_payload(role_bindings: RoleBindings) -> str:
-    """建 worker 的**唯一一条**模型交付通道（HARNESS_MODEL_ROLES）。
-
-    此前这里是一张写死的 env 透传白名单：主模型走 LLM_*，节点内的辅助模型
-    （postprocess 审图 VLM）各读各的环境变量名，靠白名单里手写一行放行。
-    两个后果都实测过：
-
-      1. 名单跟 worker 侧的**凭据擦除名单**分家 —— 白名单认识审图 key、
-         擦除名单不认识，于是它留在 os.environ 里被模型可控的 execute_python
-         （subprocess，继承 env）够得着，也没进脱敏面。
-      2. 那把 key 只能来自"后端进程自己的环境"，用户在 UI 上既看不见也
-         配不了。2026-08-22 实测：本机后端的启动脚本没 export 它，
-         postprocess 渲染完三张 publication 图才在 finalize 处撞墙。
-
-    现在按角色目录**扫**：加一个角色只改 shared/model_roles.yaml，这里自动
-    跟上，没有任何名单要记得改。
-    """
-    payload: dict[str, dict] = {}
-    for role, backend in sorted(role_bindings.items()):
-        base_url = _provider_base_url(backend)
-        api_key = resolved_api_key(backend)
-        if not base_url or (not api_key and not credential_is_optional(backend)):
-            # 缺料的角色**整条不发**，而不是发一条半成品。worker 侧对
-            # "没配"有明确的处理（局面，不是错误）；对"配了但缺字段"没有。
-            #
-            # "没有 key"只有在**我们没有别的办法够到端点**时才算缺料：用户自己
-            # 填了 base_url 的自建端点大多不鉴权（credential_is_optional）。
-            continue
-        payload[role] = {
-            "provider": backend.provider,
-            "model": backend.model,
-            "base_url": base_url,
-            "api_key": api_key or "",
-            "display_name": backend.display_name,
-            "context_window_tokens": backend.context_window_tokens,
-        }
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def _private_runtime_root_from(ready: dict, report: dict[str, Any]) -> Path | None:
@@ -447,21 +352,20 @@ def _child_environment(
     from app.services import ssh_resources
     child_env["HARNESS_ROOT"] = str(root)
     child_env["PYTHONPATH"] = os.pathsep.join((str(root), str(Path(ssh_resources.__file__).resolve().parents[2])))
-    child_env["HARNESS_RESOURCE_RUNTIME"] = json.dumps({
+    from app.services.model_backends import ENV_KEY_FIELDS
+    runtime_context = {
         key: getattr(settings, key) for key in (
-            "database_url", "platform_data_root", "runtime_tenant_id", "profile", "secret_key")
-    })
+            "database_url", "platform_data_root", "runtime_tenant_id", "profile", "secret_key",
+            "harness_bridge_enabled")}
+    runtime_context["harness_root"] = str(root)
+    runtime_context["model_environment"] = {
+        name: getattr(settings, name, "") for name in set(ENV_KEY_FIELDS.values())}
+    child_env["HARNESS_PLATFORM_RUNTIME"] = json.dumps(runtime_context)
     child_env.update(
         {
             # 权限账本在哪（RFC §3.9）：worker → 沙箱启动器，每次 icacls 记一行。诊断包收 logs/ 下的一切。
             "HARNESS_PERMISSIONS_JOURNAL": str(the_data_root() / "logs" / "permissions.jsonl"),
-            "HARNESS_MODEL_ROLES": _role_delivery_payload(role_bindings),
-            # LLM_* 仍然发：harness 里还有直读它们的老路径（CLI 入口的合成
-            # 来源就是它们）。真相源是上面那条通道 —— 这三个是它对 reasoning
-            # 角色的**投影**，由同一个 role_bindings 派生，不会各自演化。
-            "LLM_API_KEY": api_key or "",
-            "LLM_BASE_URL": base_url,
-            "LLM_MODEL": backend.model,
+            "HARNESS_MODEL_ROLES": role_delivery_payload(role_bindings),
             # 瞬时故障值得扛多久。平台上的每一次 harness 调用都属于一个**可能
             # 已经跑了几小时**的会话 —— 2026-08-10 实测：一轮做完 3 个真实
             # LAMMPS 模拟的实验，死在后端 HTTP 503 上，而当时 5xx 的重试阶梯是
@@ -474,16 +378,6 @@ def _child_environment(
             "LLM_RETRY_BUDGET_SECONDS": os.getenv("LLM_RETRY_BUDGET_SECONDS", "600"),
         }
     )
-    # 上下文窗口跟着**这个模型**走（2026-08-18）。
-    #
-    # 此前这条从来没被传下去：worker 一律吃 `LLM_CONTEXT_WINDOW` 的兜底默认
-    # 120000，不管用户选的是哪个模型。摘要器按窗口的 70% 触发压缩，于是一个
-    # 百万窗口的模型也在 84k 处开始反复压 —— 实测一个会话压了 15 次，最后
-    # 调度器自己要求换 session。
-    #
-    # 没配（NULL）就不传，让 harness 用它自己的默认 —— 别替用户编一个数。
-    if backend.context_window_tokens:
-        child_env["LLM_CONTEXT_WINDOW"] = str(int(backend.context_window_tokens))
     # 档位不走环境变量：worker 的三个开关全部由每条请求带来的授权声明投影
     # （`session_driver.apply_autonomy`），spawn 时塞一个 HARNESS_AUTO_APPROVE 只会
     # 在第一次声明到达时被原样覆盖 —— 一个从不生效的开关不该留在这里。
@@ -943,8 +837,6 @@ async def reattach_session(
         project_id=project_id,
         session_id=session_id,
         owner_user_id=owner_user_id,
-        backend_id="",
-        backend_fingerprint="",
         platform_context_hash=None,
         process=None,
         stderr_task=None,
@@ -952,6 +844,7 @@ async def reattach_session(
         spawn_token=str(row.get("spawn_token") or ""),
         channel=channel,
         worker=_ReattachedWorker(pid),
+        model_binding_scope=str(row.get("model_binding_scope") or "worker"),
     )
 
     activity = read_worker_activity(project_id, session_id)
@@ -1331,9 +1224,8 @@ class _ProjectHarnessSession:
         project_id: str,
         session_id: str,
         owner_user_id: str,
-        backend_id: str,
-        backend_fingerprint: str,
         platform_context_hash: str | None,
+        model_binding_scope: str = "worker",
         process: asyncio.subprocess.Process | None,
         stderr_task: asyncio.Task[str] | None,
         provider_secrets: Sequence[str],
@@ -1344,9 +1236,8 @@ class _ProjectHarnessSession:
         self.project_id = project_id
         self.session_id = session_id
         self.owner_user_id = owner_user_id
-        self.backend_id = backend_id
-        self.backend_fingerprint = backend_fingerprint
         self.platform_context_hash = platform_context_hash
+        self.model_binding_scope = model_binding_scope
         self.process = process
         self.stderr_task = stderr_task
         #: 子进程 stderr 的尾巴，`_kill` 收摊时定格 —— 起不来的 worker 临终说了什么，
@@ -1604,6 +1495,12 @@ class _ProjectHarnessSession:
         conversation = self._conversation_request_id
         return {rid for rid in self._pending if rid != conversation}
 
+    async def _closed_control_error(self) -> HarnessSessionError:
+        if self.process is not None and self.stderr_task is not None:
+            with suppress(Exception):
+                return await self._process_exit_error()
+        return HarnessSessionStaleError("The project Harness control connection is unavailable")
+
     async def _rpc_locked(
         self,
         payload: dict,
@@ -1616,18 +1513,7 @@ class _ProjectHarnessSession:
         include_binding: bool = True,
     ) -> dict:
         if not self.alive or not getattr(self.channel, "usable", False):
-            # 进程已经退出、而它的 stderr 还在手上 → 报**为什么**退出的那条，
-            # 不是一句通用的"不在了"。用户看到 "No module named platform_runtime"
-            # 能自己解决；看到"进程不在了"只能来问人。
-            exit_error: HarnessSessionProcessError | None = None
-            if self.process is not None and self.stderr_task is not None:
-                # 先**算**再抛：算的过程可能自己出错（管道已关之类），那种情况
-                # 退回通用话；但算出来的那条必须真的抛出去，不能被兜底吞掉。
-                with suppress(Exception):
-                    exit_error = await self._process_exit_error()
-            if exit_error is not None:
-                raise exit_error
-            raise HarnessSessionStaleError("The project Harness process is no longer alive")
+            raise await self._closed_control_error()
         request_id = str(payload["request_id"])
         # 授权范围与派活方绑定是**会话属性**，不是某个 op 的参数 —— 所以在唯一
         # 的收发口上挂，而不是让每个 op 各自记得带。
@@ -1659,7 +1545,12 @@ class _ProjectHarnessSession:
         async with self._awaiting(
             request_id, on_progress, on_protocol_event, conversation=conversation
         ) as queue:
-            await self.channel.send_line(json.dumps(payload, ensure_ascii=False) + "\n")
+            try:
+                await self.channel.send_line(json.dumps(payload, ensure_ascii=False) + "\n")
+            except ConnectionError as exc:
+                # A process can exit between the liveness check and the write.
+                # Classify that same physical failure once; never replay the RPC.
+                raise await self._closed_control_error() from exc
             return await self._await_terminal(
                 queue, terminal_types=terminal_types, timeout_seconds=timeout_seconds
             )
@@ -1892,6 +1783,7 @@ class _ProjectHarnessSession:
                 on_protocol_event=on_protocol_event,
                 timeout_seconds=settings.harness_timeout_seconds,
             )
+            self.model_binding_scope = str(ready.get("model_binding_scope") or "worker")
             if int(ready.get("sandbox_protocol_version") or 0) != SANDBOX_PROTOCOL_VERSION:
                 await self._kill()
                 raise HarnessSessionError(
@@ -1937,6 +1829,7 @@ class _ProjectHarnessSession:
         unattended: bool = False,
         system_continuation: bool = False,
         max_turns: int = 200,
+        cancelled_run_ids: tuple[str, ...] = (),
     ) -> dict:
         """一次平台操作。
 
@@ -1961,6 +1854,8 @@ class _ProjectHarnessSession:
             else {"op": "turn", "request_id": f"turn-{binding.run_id}", "message": message}
         )
         # 占用由调用方的 `claim()` 持有 —— 这里不再自己加锁、也没有标志要清。
+        if cancelled_run_ids:
+            op_payload["cancelled_run_ids"] = list(cancelled_run_ids)
         if system_continuation:
             op_payload["system_continuation"] = True
         if self.paused:
@@ -1980,25 +1875,13 @@ class _ProjectHarnessSession:
         return {**result, "_session_resumable": self.paused}
 
     async def deliver(self, *, kind: str, text: str, author: str = "user",
-                      message_id: str = "") -> dict:
-        """把一句话送给正在跑的那一轮（P1-2：文件收件箱的归宿）。
-
-        ## 为什么它不需要拿 `_operation_lock`
-
-        这是**管理面**：worker 侧收下即回执，不碰对话状态（D3）。多路复用
-        之后它可以与飞行中的 turn 并发 —— 那正是这条路存在的全部理由。
-        从前它做不到，所以才有了文件收件箱那个补偿机制。
-
-        ## 「可寻址恒真」（D10）
-
-        这个方法**没有被拒分支**。回执里带着 worker 当下的占用状态：收下 ≠
-        马上被处理，两句都要说。不许黑洞 —— 入队黑洞比一个响亮的 409 更糟，
-        409 至少是响的。
-        """
+                      message_id: str = "", run_id: str = "") -> dict:
+        """Concurrent management RPC, including a parked worker's terminal receipt."""
         op = "stop" if kind == "stop" else "interject"
         terminal = await self._rpc_locked(
             {
                 "op": op,
+                "run_id": run_id,
                 "request_id": f"{op}-{uuid4().hex}",
                 "text": text,
                 "author": author,
@@ -2010,8 +1893,12 @@ class _ProjectHarnessSession:
             timeout_seconds=10.0,
             conversation=False,
         )
+        result = terminal.get("result")
+        if isinstance(result, dict):
+            await self._apply_result_pause(result)
         return {
             "delivered": True,
+            "result": result if isinstance(result, dict) else None,
             "item_id": str(terminal.get("item_id") or ""),
             "occupancy": str(terminal.get("occupancy") or ""),
         }
@@ -2291,7 +2178,6 @@ class HarnessSessionManager:
 
     def __init__(self) -> None:
         self._sessions: dict[str, _ProjectHarnessSession] = {}
-        self._cancelled_run_ids: set[str] = set()
         self._registry_lock = asyncio.Lock()
         self._stale_binding_handler: (
             Callable[[AppRunBinding], Awaitable[None]] | None
@@ -2354,7 +2240,7 @@ class HarnessSessionManager:
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
     ) -> _ProjectHarnessSession:
-        backend = reasoning_backend(role_bindings)
+        reasoning_backend(role_bindings)
         root, home_dir, session_state, workspace_dir, python = _paths(
             user, project_id, session_id
         )
@@ -2389,8 +2275,6 @@ class HarnessSessionManager:
             project_id=project_id,
             session_id=session_id,
             owner_user_id=user.id,
-            backend_id=backend.id,
-            backend_fingerprint=_backend_fingerprint(role_bindings),
             platform_context_hash=_snapshot_hash(platform_context_snapshot),
             process=process,
             stderr_task=asyncio.create_task(_drain_stderr(process.stderr)),
@@ -2463,7 +2347,6 @@ class HarnessSessionManager:
     ) -> _ProjectHarnessSession:
         key = self._key(project_id, session_id)
         reasoning_backend(role_bindings)  # 缺主模型立刻报，别拖到 spawn
-        fingerprint = _backend_fingerprint(role_bindings)
         platform_context_hash = _snapshot_hash(platform_context_snapshot)
         async with self._registry_lock:
             if str(project_id) in getattr(self, "_retiring_projects", set()):
@@ -2479,34 +2362,11 @@ class HarnessSessionManager:
                 self._sessions.pop(key, None)
                 existing = None
             if existing:
-                # 两种绑定一起比：模型指纹 / 平台上下文。任何一种漂了，对活
-                # 进程的解法都一样 —— 换进程；分开各写一个 raise 的年代
-                # （2026-08-21 之前），每一种漂移都是一个只有报错没有出路的死角。
-                #
-                # **指令不在这里比。** 它曾经在：指令被烤进 worker 的进程环境，
-                # 改一个字就得换进程。现在 worker 每轮自己读文件，改了下一轮就
-                # 生效 —— 少一种「因为哈希变了所以杀掉正在跑的研究」。
-                same_bindings = (
-                    existing.backend_fingerprint == fingerprint
-                    and existing.platform_context_hash == platform_context_hash
-                )
-                decision = worker_reuse_decision(
-                    same_bindings=same_bindings,
-                    # 锁 **或** worker 自报（与 `is_occupied` 同一份判据）：接回来的
-                    # 会话锁在 worker 手里不在我们手里，只问锁会把一次正跑着的
-                    # 研究判成空闲 → respawn → terminate 掉它。
+                decision = worker_context_decision(
+                    same_context=existing.platform_context_hash == platform_context_hash,
+                    runtime_compatible=getattr(existing, "model_binding_scope", "worker") == "request",
                     conversation_in_flight=self._occupied(existing, project_id, session_id),
                 )
-                if decision == "defer":
-                    # 这一轮换不掉，下一轮换 —— 不拒收（D10）。
-                    #
-                    # 指纹留着旧的，所以下一次进来（那时已空闲）会再被发现一次
-                    # 并走 respawn。自愈，不需要在别处记一个"待换代"标志
-                    # （那种标志就是下一个会被忘记清掉的布尔）。
-                    logger.info(
-                        "Session %s keeps its in-flight bindings; the new ones apply"
-                        " from the next turn", session_id,
-                    )
                 if decision == "respawn":
                     # 停靠中的 pause 随旧进程退场：立刻把那条 run 标成可恢复，
                     # 别让下一条消息去撞 HarnessSessionStaleError。
@@ -2712,37 +2572,6 @@ class HarnessSessionManager:
         if not (session and session.alive and session.paused):
             return None
         return session.offer_id
-
-    def paused_worker_is_stale(self, project_id: str, session_id: str) -> bool:
-        """停在问题上的那个 worker 是不是**接管来的旧一代**（绑定未知 = 起它的不是本后端）。
-
-        新一轮走 `_get_or_create`，绑定对不上就 respawn（停靠的也算，pause 由
-        stale-binding 钩子标成可恢复）。答复那条路此前绕过了这个判断：一个部署
-        前起的 worker 只要一直停在卡上、人一直点，它就永远跑旧代码 —— 修复对它
-        不生效，只能手动换代（2026-09-09 node20，qinp 的 worker 跨了三次部署）。
-        判据与 `_get_or_create` 同一份：接管来的会话指纹为空。
-        """
-        session = self._sessions.get(self._key(project_id, session_id))
-        if not (session and session.alive and session.paused):
-            return False
-        if self._occupied(session, project_id, session_id):
-            return False
-        return not session.backend_fingerprint
-
-    async def retire_paused_worker(self, project_id: str, session_id: str) -> AppRunBinding | None:
-        """让停在问题上的旧一代 worker 体面退场；它挂着的 pause 按 respawn 同一条路
-        标成可恢复。返回被送走的绑定（None = 没有可退的）。"""
-        async with self._registry_lock:
-            key = self._key(project_id, session_id)
-            session = self._sessions.get(key)
-            if session is None or not session.paused:
-                return None
-            orphaned = session.binding
-            await session.terminate()
-            self._sessions.pop(key, None)
-        if orphaned is not None and self._stale_binding_handler is not None:
-            await self._stale_binding_handler(orphaned)
-        return orphaned
 
     def paused_bindings_for_project(self, project_id: str) -> list[AppRunBinding]:
         """这个项目下**所有**停下来等人的活会话 —— 切档即答（升档路径）用。
@@ -3026,6 +2855,7 @@ class HarnessSessionManager:
         autonomy: object | None = None,
         sandbox_attempt: RunAttempt | None = None,
         system_continuation: bool = False,
+        cancelled_run_ids: tuple[str, ...] = (),
     ) -> dict:
         # 一个对象带两个事实（要不要无人值守 / 预授权哪些高危类别），
         # 因为它们来自**同一次**配置读取。拆成两个参数就会出现"模式开着、
@@ -3061,6 +2891,7 @@ class HarnessSessionManager:
                 # 只接前半句，就是 UI 上写着"自主"而实际每轮等人推。
                 unattended=autonomous,
                 system_continuation=system_continuation,
+                **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
             )
 
     async def answer(
@@ -3115,38 +2946,16 @@ class HarnessSessionManager:
                 on_protocol_event=on_protocol_event,
             )
 
-    async def cancel_run(
-        self,
-        *,
-        user_id: str,
-        project_id: str,
-        session_id: str,
-        run_id: str,
-    ) -> bool:
-        """Kill one addressable active process without waiting for its operation lock."""
-        key = self._key(project_id, session_id)
-        async with self._registry_lock:
-            session = self._sessions.get(key)
-            if not session or not session.alive:
-                return False
-            binding = session.binding
-            if (
-                binding is None
-                or binding.user_id != user_id
-                or binding.run_id != run_id
-                or binding.session_id != session_id
-            ):
-                return False
-            self._cancelled_run_ids.add(run_id)
-            self._sessions.pop(key, None)
-            await session._kill()
-            return True
 
-    def was_cancelled(self, run_id: str) -> bool:
-        return run_id in self._cancelled_run_ids
 
-    def clear_cancelled(self, run_id: str) -> None:
-        self._cancelled_run_ids.discard(run_id)
+
+    async def interrupt_run(self, *, user_id: str, project_id: str,
+                            session_id: str, run_id: str, reason: str) -> dict:
+        session = self._sessions.get(self._key(project_id, session_id))
+        binding = session.binding if session and session.alive else None
+        if binding is None or binding.run_id != run_id or binding.session_id != session_id:
+            raise ValueError("the requested execution is no longer current")
+        return await session.deliver(kind="stop", text=reason, author=user_id, run_id=run_id)
 
     async def terminate_project(self, project_id: str, session_ids: list[str]) -> None:
         """Fence new starts, reconnect owned workers, and verify their exit."""
@@ -3184,6 +2993,21 @@ class HarnessSessionManager:
                     stale_bindings.append(session.binding)
                 self._sessions.pop(key, None)
         return stale_bindings
+
+    async def retire_idle_for_workspace_migration(self, project_id: str, session_id: str, owner_user_id: str) -> None:
+        """Retire an idle legacy process; live turns and pending questions survive."""
+        async with self._registry_lock:
+            key = self._key(project_id, session_id)
+            existing = self._sessions.get(key)
+            if existing is None:
+                existing = await self._adopt_locked(project_id, session_id, owner_user_id=owner_user_id)
+            if existing is None:
+                return
+            activity = read_worker_activity(project_id, session_id)
+            if activity is None or activity.state != "idle" or existing.conversation_in_flight or existing.paused:
+                return
+            await existing.terminate()
+            self._sessions.pop(key, None)
 
     async def terminate_all(self) -> None:
         """显式地把所有会话**结束**：发 terminate，退不了就杀。
@@ -3644,17 +3468,13 @@ def _session_runtime_dir(project_id: str, session_id: str) -> Path | None:
     from app.services.project_repository import get_project_repository
 
     try:
-        worktree = get_project_repository().session_path(project_id, session_id)
+        repository = get_project_repository()
+        if not repository.session_path(project_id, session_id).is_dir():
+            return None
+        runs = repository.session_runtime_path(project_id, session_id)
     except Exception:  # 仓库还没初始化 —— 那就不可能有 worker 在跑
         return None
-    if not worktree.is_dir():
-        return None
-    from app.services.session_runtime_paths import runtime_path
-
-    return runtime_path(
-        worktree, "runs",
-        _RUNTIME_DIR_TEMPLATE.format(project_id=project_id, session_id=session_id),
-    )
+    return runs / _RUNTIME_DIR_TEMPLATE.format(project_id=project_id, session_id=session_id)
 
 
 def _session_lock_path(project_id: str, session_id: str) -> Path | None:
@@ -3796,6 +3616,21 @@ async def assert_conversation_runtime_available(
     user_id: str,
 ) -> None:
     """Fail with a recoverable conflict when a live pause was lost."""
+    from app.services.project_repository import get_project_repository
+    repository = get_project_repository()
+    if (repository.project_path(project_id) / ".git").exists():
+        catalogue = repository.workspace_catalogue(project_id)
+        data = catalogue.read()
+        if data and catalogue.workspace(conversation_id)["id"] == "primary" and data["migration"]["conflicts"]:
+            from fastapi import HTTPException
+            from app.services.say import say
+            from app.services.user_interface import language_for
+            viewer = await db.get(User, user_id)
+            raise HTTPException(status_code=409, detail={
+                "code": "research_workspace_conflict",
+                "message": say({"zh": "旧研究版本存在分歧。请在研究工作区选择完整保留的版本继续；原始文件和证据链均已保留。", "en": "Preserved research versions differ. Select a complete preserved workspace to continue; all original files and evidence are retained."}, language_for(viewer)),
+                "paths": [conflict["path"] for conflict in data["migration"]["conflicts"]],
+            })
     result = await db.execute(
         select(Run)
         .where(

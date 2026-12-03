@@ -16,7 +16,7 @@ in scope when it uses one of these forms:
 * ``tool.parameter``;
 * ``tool(parameter=value)`` keyword-call notation;
 * ``tool `parameter``` code notation; or
-* a schema-known adjacent pair at a sentence boundary, such as
+* a schema-known adjacent pair using an API identifier or code notation, such as
   ``safe_execute_python requirements``; or
 * the explicit Chinese relation ``tool 的 parameter 参数``.
 
@@ -228,6 +228,11 @@ def _explicit_parameter_references(
         )
 
     parameter_names = _alternation(list(known_parameters))
+    bare_tool_names = _alternation([name for name in target_tools if "_" in name])
+    bare_tool = (
+        rf"(?<![A-Za-z0-9_-])(?=`|(?:{bare_tool_names})(?![A-Za-z0-9_-]))"
+        rf"`?(?P<tool>{tool_names})`?(?![A-Za-z0-9_-])"
+    )
     natural_patterns = (
         # The Chinese possessive relation remains unambiguous with or without
         # the optional “参数” marker.
@@ -235,11 +240,11 @@ def _explicit_parameter_references(
             rf"{tool}\s+的\s*`?(?P<parameter>{parameter_names})`?"
             rf"(?![A-Za-z0-9_-])(?:\s*参数)?"
         ),
-        # A bare adjacent pair is a claim only at a sentence/line boundary;
-        # this catches “safe_execute_python requirements” without turning
-        # ordinary phrases such as “run_node path” or “task text” into claims.
+        # Underscored API names or explicit code notation disambiguate bare
+        # pairs. An ordinary sentence ending in “review a resource target.”
+        # does not promise a resource(target=...) call.
         re.compile(
-            rf"{tool}\s+(?P<parameter>{parameter_names})`?"
+            rf"{bare_tool}\s+(?P<parameter>{parameter_names})`?"
             rf"(?![A-Za-z0-9_-])(?:\s*参数)?"
             rf"(?=[ \t]*(?:[\n,.;:)，。；：、）】]|$))"
         ),
@@ -741,14 +746,14 @@ def test_guard_rejects_stale_parameter_in_compact_routing_prose() -> None:
         "`safe_execute_python` 的 `requirements` 参数",
     ],
 )
-def test_guard_rejects_original_bug_natural_variants(guidance: str) -> None:
+def test_current_python_requirements_guidance_is_valid_and_schema_drift_is_detected(guidance: str) -> None:
     visible, registered = _runtime_tool_sets()
     target = "safe_execute_python"
     parameter = "requirements"
     owner = "fetch_resource"
     assert target in visible
     assert parameter in _known_parameter_names(registered)
-    assert parameter not in _parameter_names(visible[target])
+    assert parameter in _parameter_names(visible[target])
     mutated_visible = dict(visible)
     mutated_visible[owner] = replace(
         visible[owner],
@@ -759,6 +764,16 @@ def test_guard_rejects_original_bug_natural_variants(guidance: str) -> None:
         mutated_visible,
         {**registered, **mutated_visible},
     )
+    _assert_no_errors(errors)
+
+    # The declaration is now a real supported environment capability. If a
+    # future schema removes it, the same natural guidance must still expose
+    # that drift instead of silently becoming a new hidden prerequisite.
+    schema = to_openai_schema(visible[target])["function"]["parameters"]
+    mutated_visible[target] = replace(visible[target], parameters_schema={
+        **schema, "properties": {name: value for name, value in schema["properties"].items()
+                                  if name != parameter}})
+    errors = _description_schema_errors(mutated_visible, {**registered, **mutated_visible})
 
     assert any(
         error.owner == owner
@@ -767,6 +782,20 @@ def test_guard_rejects_original_bug_natural_variants(guidance: str) -> None:
         and "absent" in error.reason
         for error in errors
     ), [error.render() for error in errors]
+
+
+def test_resource_as_an_ordinary_noun_does_not_claim_a_tool_parameter() -> None:
+    _, registered = _runtime_tool_sets()
+    # Other suites can add a legitimate same-named parameter to the shared
+    # vocabulary. Reproduce that condition without mutating the live registry.
+    registered = {**registered, "schema_vocabulary_probe": ToolDefinition(
+        name="schema_vocabulary_probe", description="Parser vocabulary fixture",
+        parameters_schema={"type": "object", "properties": {"target": {"type": "string"}}})}
+    assert "resource" in registered
+    assert _explicit_parameter_references(
+        "Before submission, choose and review a resource target.", registered, registered) == []
+    explicit = _explicit_parameter_references("Use resource.target.", registered, registered)
+    assert [(reference.target, reference.parameter) for reference in explicit] == [("resource", "target")]
 
 
 def test_reference_grammar_ignores_non_schema_shell_and_status_words() -> None:

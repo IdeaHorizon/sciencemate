@@ -45,10 +45,7 @@ from app.services.harness_contract import workspace_transcript_module
 def _session_runtime_root(project_id: str, session_id: str) -> Path:
     from app.services.project_repository import get_project_repository
 
-    from app.services.session_runtime_paths import runtime_path
-
-    worktree = get_project_repository().session_path(project_id, session_id)
-    return runtime_path(worktree, "runs").resolve()
+    return get_project_repository().session_runtime_path(project_id, session_id).resolve()
 
 
 def _approved_runtime_root(path: Path, project_id: str, session_id: str) -> Path | None:

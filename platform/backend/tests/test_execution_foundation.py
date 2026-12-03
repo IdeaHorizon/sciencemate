@@ -1852,3 +1852,30 @@ print(json.dumps(facts()))
         "adapterSourceSha256": ADAPTER_SOURCE_SHA256,
     }
     assert tool["payload"]["runtimeBuild"]["resourceAdapter"] == "__main__.adapter"
+
+
+@pytest.mark.asyncio
+async def test_a_run_attributes_each_response_to_its_actual_model_after_a_live_switch(execution_db):
+    service = ExecutionIngestService()
+    context = _context()
+    bindings = [{"backend_id": "original", "model": "original-model", "role": "reasoning"},
+                {"backend_id": "replacement", "model": "replacement-model", "role": "reasoning"}]
+    records = [{"event": "run_start", "at": AT, "node_type": "survey"}] + [
+        {"event": "llm_response", "at": AT, "turn": index + 1, "model_binding": binding,
+         "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+        for index, binding in enumerate(bindings)]
+    path = _runtime_transcript("runs/models/transcript.jsonl", records)
+    await ingest_transcript_like_production(
+        execution_db, service=service, context=context, path=path, harness_states={})
+    run = await execution_db.get(Run, context.run_id)
+    assert run.summary["initialModelBackendId"] == "original"
+    assert run.summary["modelBackendIds"] == ["original", "replacement"]
+    assert run.summary["modelBackendId"] is None
+    usage = list((await execution_db.scalars(
+        select(ExecutionEvent).where(ExecutionEvent.kind == "usage.updated")
+        .order_by(ExecutionEvent.sequence))).all())
+    assert [row.payload["modelBinding"] for row in usage] == bindings
+    await ingest_transcript_like_production(
+        execution_db, service=service, context=context, path=path, harness_states={})
+    assert run.summary["modelBackendIds"] == ["original", "replacement"]
+    assert run.total_tokens == 30

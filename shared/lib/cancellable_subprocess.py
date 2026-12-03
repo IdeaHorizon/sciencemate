@@ -2,7 +2,7 @@
 
 模型进程只允许通过 ``spawn_and_wait`` 进入某个隔离后端（``core.isolation``），
 后端由 ``HARNESS_EXECUTOR`` 选择；这里不知道也不该知道后端是 Docker、seatbelt
-还是 cgroup。等待与 ``state.kill_event`` 竞争，取消或超时走后端的 ``terminate``，
+还是 cgroup。等待与 the execution cancellation event 竞争，取消或超时走后端的 ``terminate``，
 宿主侧进程组也会被回收。``writable_roots=None`` 只供参数完全由框架控制的内部命令。
 
 「唯一」由 ``tests/test_model_commands_reach_the_os_through_one_throat.py`` 扫盘钉着：
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 import math
 import os
@@ -27,6 +28,174 @@ from shared.lib import process_control
 log = logging.getLogger(__name__)
 
 _DRAIN_GRACE_S = 5.0
+PROCESS_TREE_UNCONFIRMED = "HARNESS_PROCESS_TREE_UNCONFIRMED"
+
+
+def process_tree_receipt(stderr: bytes | str) -> dict | None:
+    """Decode cleanup diagnostics for a result already classified as unknown.
+
+    The runtime transcript is the owner record. Payload stderr alone is never
+    execution authority, and this helper cannot authorize a retry or a signal.
+    """
+    value = stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else str(stderr)
+    for line in reversed(value.splitlines()):
+        if line.startswith(PROCESS_TREE_UNCONFIRMED + " "):
+            try:
+                receipt = json.loads(line[len(PROCESS_TREE_UNCONFIRMED) + 1:])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(receipt, dict):
+                return receipt
+    return None
+
+
+def _tree_unknown(stderr: bytes, receipt: dict) -> tuple[str, None, bytes]:
+    line = PROCESS_TREE_UNCONFIRMED + " " + json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+    return "unknown", None, stderr + (b"\n" if stderr and not stderr.endswith(b"\n") else b"") + line.encode() + b"\n"
+
+
+def _observe_owned_scope(probe, *args, **kwargs):
+    """Retry the original owner's OS inspection; never launch or replay its payload."""
+    try:
+        return probe(*args, **kwargs)
+    except SystemError:
+        # Some native process table reads race process exit on Darwin. A
+        # successful return still requires the full original ownership checks.
+        log.warning("Retrying process scope inspection after a native observer error", exc_info=True)
+        return probe(*args, **kwargs)
+
+
+async def _observe_tree(tree: process_control.ProcessTree) -> None:
+    while True:
+        sampling = asyncio.create_task(asyncio.to_thread(_observe_owned_scope, tree.sample))
+        try:
+            await asyncio.shield(sampling)
+        except asyncio.CancelledError:
+            # Do not race a still-running psutil sample against settlement.
+            await sampling
+            raise
+        await asyncio.sleep(0.02)
+
+
+async def _complete_owned(task):
+    """Cancellation of a waiter cannot abandon an already accepted command."""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
+async def _settle_tree(state, proc, tree, observer, launch, kill_group, *,
+                       backend_name, marker, payload_status, payload_returncode, owner_action_id=None) -> dict:
+    """Close the existing synchronous owner before making its result terminal."""
+    errors = []
+    if observer is not None:
+        observer.cancel()
+        observed = await asyncio.gather(observer, return_exceptions=True)
+        for error in observed:
+            if isinstance(error, Exception):
+                errors.append(f"tree_observer_failed:{type(error).__name__}")
+    try:
+        await asyncio.to_thread(_observe_owned_scope, tree.discover)
+    except Exception as exc:
+        errors.append(f"tree_discovery_failed:{type(exc).__name__}")
+    stop_argv = getattr(launch, "stop_argv", ()) if launch is not None else ()
+    if launch is not None and (stop_argv or payload_status in {"timeout", "cancelled"}):
+        try:
+            stopped = await asyncio.to_thread(launch.terminate)
+            if stop_argv and stopped is False:
+                errors.append("backend_scope_stop_unconfirmed")
+        except Exception as exc:
+            errors.append(f"backend_scope_stop_failed:{type(exc).__name__}")
+    try:
+        if _observe_owned_scope(tree.owns_group):
+            kill_group()
+    except Exception as exc:
+        errors.append(f"group_cleanup_failed:{type(exc).__name__}")
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=_DRAIN_GRACE_S)
+    except (asyncio.TimeoutError, OSError) as exc:
+        errors.append(f"root_exit_unconfirmed:{type(exc).__name__}")
+    if payload_returncode is None:
+        payload_returncode = proc.returncode
+    try:
+        report = await asyncio.to_thread(_observe_owned_scope, tree.settle, grace_s=1.0)
+    except Exception as exc:
+        errors.append(f"tree_settlement_failed:{type(exc).__name__}")
+        report = {
+            "cleanup_confirmed": False,
+            "root": {"pid": tree.root_pid, "birth_identity": tree.identities[tree.root_pid]},
+            "known_processes": [{"pid": pid, "birth_identity": identity}
+                                for pid, identity in sorted(tree.identities.items())],
+            "remaining_pids": [], "unknown_pids": sorted(tree.identities),
+            "errors": [], "reaped_pids": [],
+        }
+    report["errors"].extend(errors)
+    report["cleanup_confirmed"] = report["cleanup_confirmed"] and not errors
+    from core import approvals
+
+    operation = approvals.current_operation(state) or {}
+    scope_kind = ("job" if backend_name == "win32" else "cgroup"
+                  if getattr(launch, "unit", None) and stop_argv else "observed_tree")
+    report.update({
+        "owner": {"run_id": getattr(state, "run_id", None), "tool": operation.get("tool"),
+                  "tool_call_id": operation.get("tool_call_id"),
+                  "dispatch_anchor": operation.get("dispatch_anchor"),
+                  "arguments_sha256": approvals.invocation_arguments_digest(operation.get("arguments"))},
+        "payload_status": payload_status, "payload_returncode": payload_returncode,
+        "basis": "kernel_scope" if scope_kind in {"job", "cgroup"} else "observed_tree",
+        "scope": {"backend": backend_name, "kind": scope_kind,
+                  "unit": getattr(launch, "unit", None), "launch_marker": marker},
+        "safe_to_retry": False,
+    })
+    if owner_action_id is not None:
+        report["owner"]["action_id"] = owner_action_id
+    if scope_kind == "observed_tree":
+        if not report["cleanup_confirmed"]:
+            try:
+                report["scope"]["host"] = process_control.local_process_host()
+                if await asyncio.to_thread(process_control.observe_previous_exit, report):
+                    report.update(cleanup_confirmed=True, remaining_pids=[], unknown_pids=[],
+                                  prior_observation_errors=list(report["errors"]), errors=[],
+                                  observation_source="process_tree_reobserved")
+            except Exception as exc:
+                log.warning("Could not reobserve the original process scope: %s", exc)
+        report["observation_limits"] = [
+            "A fast detached descendant that clears its marker before observation is not kernel-contained."
+        ]
+    if report["cleanup_confirmed"] and launch is not None:
+        try:
+            cleaned = await asyncio.to_thread(launch.cleanup)
+            if cleaned is False:
+                report["cleanup_confirmed"] = False
+                report["errors"].append("backend_cleanup_unconfirmed")
+        except Exception as exc:
+            report["cleanup_confirmed"] = False
+            report["errors"].append(f"backend_cleanup_failed:{type(exc).__name__}")
+    if not report["cleanup_confirmed"] and getattr(launch, "scratch_dir", None) is not None:
+        report["retained_scratch_path"] = str(launch.scratch_dir)
+    try:
+        state.append_transcript("process_tree_settlement", **report)
+        reaped = [pid for pid in report["reaped_pids"] if pid != proc.pid]
+        if reaped:
+            state.append_transcript("orphans_reaped", count=len(reaped), pids=reaped[:20])
+    except Exception as exc:
+        log.warning("process tree settlement record failed: %s", exc)
+    # The transcript owns the full process list. Keep the model-facing receipt
+    # bounded even if a Pool created thousands of children.
+    receipt = dict(report)
+    for key in ("known_processes", "remaining_pids", "unknown_pids", "errors", "reaped_pids"):
+        receipt[key + "_count"] = len(report[key])
+        receipt[key] = report[key][:32]
+    transcript_path = getattr(state, "transcript_path", None)
+    if transcript_path is not None:
+        receipt["transcript_path"] = str(transcript_path)
+    receipt["transcript_event"] = "process_tree_settlement"
+    if not receipt["cleanup_confirmed"]:
+        approvals.record_physical_unknown(state, receipt)
+    return receipt
 
 
 def group_killer(proc: asyncio.subprocess.Process) -> Callable[[], None]:
@@ -141,11 +310,12 @@ async def spawn_and_wait(
     sandbox_environment: "dict[str, str] | None" = None,
     sandbox_home: str = "host",
     sandbox_ephemeral: bool = False,
+    owner_action_id: str | None = None,
 ) -> tuple[str, int | None, bytes, bytes]:
     """起子进程并等它**退出**。返回 (status, returncode, stdout, stderr)。
 
-    status ∈ {"done", "cancelled", "timeout", "spawn_failed"}。
-    支持 `state.kill_event` 抢占；这里等进程退出，不等管道 EOF。
+    status ∈ {"done", "cancelled", "timeout", "spawn_failed", "unknown"}。
+    支持 Execution 中断信号抢占；这里等进程退出，不等管道 EOF。
 
     ``spawn_failed`` = **载荷一次都没跑**，returncode 恒为 None。三个来源：后端拒绝派发
     （契约错）、操作系统起不了最外层包装、以及**墙的最内层（我们自己的启动器）exec 载荷
@@ -162,16 +332,23 @@ async def spawn_and_wait(
     必须给）—— 调度器的只读探查 shell（#1187，``core.sandbox.model_tool_wall``）。
     """
     import tempfile
+    from core import approvals
+
+    unsettled = approvals.current_physical_unknown(state)
+    if unsettled is not None:
+        status, returncode, stderr = _tree_unknown(b"", unsettled)
+        return status, returncode, b"", stderr
 
     sandbox_launch = None
     windows_native = False
+    backend_name = None
     if writable_roots is not None:
         from core import isolation as _isolation
         from core import sandbox as _sandbox
 
-        from shared.lib.shell import posix_shell
+        from shared.lib.shell import posix_shell_argv
 
-        inner = [posix_shell(), "-c", args[0]] if shell else list(args)
+        inner = posix_shell_argv(args[0]) if shell else list(args)
         if not inner:
             return "spawn_failed", None, b"", b"empty sandbox command"
         sandbox_cwd = cwd
@@ -192,6 +369,7 @@ async def spawn_and_wait(
                                **(lease.env() if lease is not None else _gpu.HIDDEN)}
         try:
             backend = _isolation.select_backend()
+            backend_name = getattr(backend, "name", None)
             windows_native = getattr(backend, "name", "") == "win32"
             spec = _isolation.CommandSpec(
                 argv=tuple(inner),
@@ -243,6 +421,7 @@ async def spawn_and_wait(
     err_f = tempfile.NamedTemporaryFile(prefix="hf_err_", suffix=".log", delete=False)
     out_path, err_path = out_f.name, err_f.name
     proc = spawn_task = wait_task = kill_task = None
+    tree = observer = settlement_task = None
     try:
         spawn = (asyncio.create_subprocess_shell(args[0], cwd=cwd, env=spawn_env,
                                                  stdout=out_f, stderr=err_f,
@@ -260,65 +439,30 @@ async def spawn_and_wait(
             return "spawn_failed", None, b"", str(e).encode()
 
         kill = group_killer(proc)
+        if sandbox_launch is not None:
+            tree = process_control.ProcessTree(proc.pid, marker=launch_marker)
+            observer = asyncio.create_task(_observe_tree(tree))
         wait_task = asyncio.ensure_future(proc.wait())
-        kill_event = getattr(state, "kill_event", None)
-        kill_task = (asyncio.ensure_future(kill_event.wait())
-                     if kill_event is not None else None)
-        tasks = [wait_task] + ([kill_task] if kill_task is not None else [])
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while True:
-            done, _ = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()),
-                                         return_when=asyncio.FIRST_COMPLETED)
-            # kill_event 绑在别的 event loop 上（同一个 state 跨两次 asyncio.run）时，
-            # `Event.wait()` 立刻以 RuntimeError 结束 —— 那不是"有人按了停止"，是
-            # 没有可用的停止信号。原来这里把它当成取消，把一条健康命令 SIGKILL 成
-            # rc=-9（writing 的双次编译真撞了）。信号坏了就当没有信号，吵一声。
-            if (kill_task is not None and kill_task in done
-                    and not kill_task.cancelled() and kill_task.exception() is not None):
-                log.warning("kill_event is unusable (%s); running without a cancel signal",
-                            kill_task.exception())
-                tasks, kill_task = [wait_task], None
-                if wait_task in done:
-                    break
-                continue
-            break
+        from core.cancellation import execution_for
+        interruption = execution_for(state).event
+        kill_task = asyncio.create_task(interruption.wait())
+        done, _ = await asyncio.wait([wait_task, kill_task], timeout=timeout,
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if kill_task in done:
+            # The Execution owns loop transfer. A broken control primitive is
+            # an execution failure; never silently leave a payload unstoppable.
+            kill_task.result()
         if wait_task in done:
             status = "done"
-            # 命令结束后整棵进程树死（I3 的 GROUP_KILL）：`nohup x &` 留下的后代不能
-            # 成为下一条命令的隐藏状态。镜像后端在容器里已经清过一遍，这里对它的
-            # 宿主侧 docker 客户端组是空操作；原生后端就靠这一下。
-            if sandbox_launch is not None:
-                kill()
         else:
             status = "cancelled" if (kill_task is not None
                                      and kill_task in done) else "timeout"
-            sandbox_cancel_requested = False
-            if sandbox_launch is not None:
+            if sandbox_launch is None:
+                kill()
                 try:
-                    outcome = await asyncio.to_thread(sandbox_launch.terminate)
-                    # False = 后端这边没有可停的东西（原生后端没 cgroup 时），
-                    # 别等 drain，直接杀进程组。
-                    sandbox_cancel_requested = outcome is not False
-                except Exception as exc:
-                    log.error("failed to terminate launch: %s", exc)
-            # The host client is the only observer that waits for PID 1 to
-            # finish killing/reaping the payload.  Killing it immediately
-            # after a successful cancel request lets the caller return while
-            # the Attempt is still transiently busy, so pause/end eviction can
-            # leak its cgroup reservation.  Let the supervisor publish the
-            # terminal result first; the process-group kill remains the bounded
-            # fallback when cancellation itself failed or the client wedges.
-            if not sandbox_cancel_requested:
-                kill()
-            try:
-                await asyncio.wait_for(asyncio.shield(wait_task),
-                                       timeout=_DRAIN_GRACE_S)
-            except Exception:
-                kill()
-                if not wait_task.done():
-                    wait_task.cancel()
+                    await asyncio.wait_for(asyncio.shield(wait_task), timeout=_DRAIN_GRACE_S)
+                except Exception:
+                    kill()
         if kill_task is not None and not kill_task.done():
             kill_task.cancel()
         # Windows cannot rename a file while our capture handles still own it.
@@ -327,6 +471,7 @@ async def spawn_and_wait(
         err_f.close()
         _out_b, _err_b = _read_tail(out_path), _read_tail(err_path)
         returncode = proc.returncode
+        payload_returncode = returncode
         if status == "done" and sandbox_launch is not None:
             # 墙的最内层是我们自己的启动器（landlock / _exec.py / win32）：它 exec 载荷
             # 失败时以普通非零码退出、并在 stderr 打一行约定标记。那次载荷一次都没跑，
@@ -362,6 +507,21 @@ async def spawn_and_wait(
                         _ef.write(line.encode("utf-8"))
                     _err_b = _read_tail(err_path)
                     returncode = _isolation.SANDBOX_LIMIT_EXIT_CODES[resource]
+        if tree is not None:
+            settlement_task = asyncio.create_task(_settle_tree(
+                state, proc, tree, observer, sandbox_launch, kill,
+                backend_name=backend_name, marker=launch_marker, owner_action_id=owner_action_id,
+                payload_status=status, payload_returncode=payload_returncode))
+            receipt = await asyncio.shield(settlement_task)
+            _out_b, _err_b = _read_tail(out_path), _read_tail(err_path)
+            if not receipt["cleanup_confirmed"]:
+                before_receipt = len(_err_b)
+                status, returncode, _err_b = _tree_unknown(_err_b, receipt)
+                # Retained full stderr must include the actual cleanup receipt.
+                with open(err_path, "ab") as _ef:
+                    _ef.write(_err_b[before_receipt:])
+            elif status in {"timeout", "cancelled"}:
+                returncode = proc.returncode
         if spill is not None and spill_dir is not None:
             _op = _preserve_large_output(out_path, spill_dir, "stdout")
             _ep = _preserve_large_output(err_path, spill_dir, "stderr")
@@ -378,49 +538,55 @@ async def spawn_and_wait(
             _out_b, _err_b = to_utf8(_out_b), to_utf8(_err_b)
         return status, returncode, _out_b, _err_b
     except asyncio.CancelledError:
-        # Task.cancel() bypasses the kill_event/timeout branch above. Settle the
+        # Task.cancel() bypasses the interruption/timeout branch above. Settle the
         # same owned launch before propagating cancellation to its caller.
         if proc is None and spawn_task is not None:
             try:
-                proc = await asyncio.shield(spawn_task)
+                proc = await _complete_owned(spawn_task)
             except Exception as exc:
                 log.warning("cancelled process creation failed: %s", exc)
         if proc is not None:
-            if wait_task is None:
-                wait_task = asyncio.ensure_future(proc.wait())
             if sandbox_launch is not None:
+                if tree is None:
+                    tree = process_control.ProcessTree(proc.pid, marker=launch_marker)
+                if settlement_task is None:
+                    settlement_task = asyncio.create_task(_settle_tree(
+                        state, proc, tree, observer, sandbox_launch, group_killer(proc),
+                        backend_name=backend_name, marker=launch_marker, owner_action_id=owner_action_id,
+                        payload_status="cancelled", payload_returncode=proc.returncode))
+                # Cancellation may be repeated while shutdown is in progress.
+                # The same owner still completes its bounded settlement once.
+                await _complete_owned(settlement_task)
+            else:
+                group_killer(proc)()
                 try:
-                    await asyncio.to_thread(sandbox_launch.terminate)
-                except Exception as exc:
-                    log.error("failed to terminate cancelled launch: %s", exc)
-            group_killer(proc)()
-            if wait_task is not None:
-                try:
-                    await asyncio.wait_for(asyncio.shield(wait_task), timeout=_DRAIN_GRACE_S)
+                    await asyncio.wait_for(proc.wait(), timeout=_DRAIN_GRACE_S)
                 except Exception:
                     group_killer(proc)()
         raise
     finally:
+        if sandbox_launch is not None and proc is not None and settlement_task is None:
+            # A capture/diagnostic exception also cannot abandon an accepted
+            # payload. This is the same owner, not another execution attempt.
+            tree = tree or process_control.ProcessTree(proc.pid, marker=launch_marker)
+            settlement_task = asyncio.create_task(_settle_tree(
+                state, proc, tree, observer, sandbox_launch, group_killer(proc),
+                backend_name=backend_name, marker=launch_marker, owner_action_id=owner_action_id,
+                payload_status="unknown", payload_returncode=proc.returncode))
+            await _complete_owned(settlement_task)
+        if sandbox_launch is None and proc is not None and proc.returncode is None:
+            group_killer(proc)()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=_DRAIN_GRACE_S)
+            except Exception:
+                group_killer(proc)()
         for pending in (kill_task, wait_task):
             if pending is not None and not pending.done():
                 pending.cancel()
         await asyncio.gather(*(task for task in (kill_task, wait_task) if task is not None),
                              return_exceptions=True)
-        if sandbox_launch is not None:
-            if launch_marker and not getattr(sandbox_launch, "stop_argv", None):
-                # 没有 cgroup 可停（无 systemd --user scope 的 Linux、macOS）：进程组杀不到
-                # setsid 出去的后代，按环境标记收尾（#1094）。有 scope 的机器下面的 cleanup
-                # 停 slice 已经整片收掉，不必再扫一遍进程表。记账层永不杀轮。
-                try:
-                    reaped = await asyncio.to_thread(process_control.kill_marked, launch_marker)
-                except Exception as exc:  # noqa: BLE001
-                    reaped = []
-                    log.warning("orphan sweep failed: %s", exc)
-                if reaped:
-                    try:
-                        state.append_transcript("orphans_reaped", count=len(reaped), pids=reaped[:20])
-                    except Exception as exc:  # noqa: BLE001
-                        log.warning("orphans_reaped record failed: %s", exc)
+        if sandbox_launch is not None and proc is None:
+            # The outer spawn was refused, so no accepted payload owns scratch.
             sandbox_launch.cleanup()
         for f, p in ((out_f, out_path), (err_f, err_path)):
             try:

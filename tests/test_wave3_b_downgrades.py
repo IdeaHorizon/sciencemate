@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from core.bootstrap import bootstrap
+from core.project_workspace import working_directory
 from core.state import State
 from core.tool_registry import execute, get_tool
 
@@ -33,7 +34,7 @@ def _st(tmp_path, node_type="experiment") -> State:
 
 def test_edit_file_needs_no_read_ritual(tmp_path):
     st = _st(tmp_path)
-    f = Path(st.root) / "notes.md"
+    f = working_directory(st) / "notes.md"
     f.write_text("alpha beta\n", encoding="utf-8")
     assert str(f) not in st.files_read
     res = asyncio.run(execute("edit_file", st, path=str(f), old_string="beta", new_string="gamma"))
@@ -43,7 +44,7 @@ def test_edit_file_needs_no_read_ritual(tmp_path):
 
 def test_edit_file_identical_strings_is_a_noop_success(tmp_path):
     st = _st(tmp_path)
-    f = Path(st.root) / "notes.md"
+    f = working_directory(st) / "notes.md"
     f.write_text("alpha\n", encoding="utf-8")
     res = asyncio.run(execute("edit_file", st, path=str(f), old_string="alpha", new_string="alpha"))
     assert res["status"] == "success" and res["replacements_made"] == 0, res
@@ -51,7 +52,7 @@ def test_edit_file_identical_strings_is_a_noop_success(tmp_path):
 
 def test_edit_file_empty_old_string_is_refused_by_the_schema(tmp_path):
     st = _st(tmp_path)
-    f = Path(st.root) / "notes.md"
+    f = working_directory(st) / "notes.md"
     f.write_text("alpha\n", encoding="utf-8")
     res = asyncio.run(execute("edit_file", st, path=str(f), old_string="", new_string="x"))
     assert res["status"] == "error" and res.get("parameter_violations"), res

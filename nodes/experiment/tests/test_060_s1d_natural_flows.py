@@ -151,7 +151,7 @@ def test_scientific_success_needs_task_obligations_but_honest_failure_uses_the_n
     assert est["scope"]["scope"] == "scientific" and ledger.bootstrap_phase(state) == "ready", est
     unsupported = asyncio.run(finish._finish(state, outcome="success", summary="x"))
     assert unsupported.get("status") == "success_unsupported", unsupported
-    assert any(row.get("gap") == "task_verification_missing" for row in unsupported["gaps"]), unsupported
+    assert unsupported['execution_status'] == 'not_run', unsupported
     assert not {a.get("type") for a in state.list_artifacts()} & set(tx.TRIO)
     honest = asyncio.run(finish._finish(state, outcome="failed", summary="x"))
     assert honest["status"] == "success", honest
@@ -162,7 +162,7 @@ def test_scientific_success_needs_task_obligations_but_honest_failure_uses_the_n
 
 # ── Codex 36 P0-D / P1：finish 只消费 ready 的 A；scope 不默认；中途冻结失败可恢复；重入读回完整 ──
 
-def test_finish_refuses_when_bootstrap_is_only_half_done(tmp_path, monkeypatch):
+def test_honest_finish_survives_missing_optional_snapshot_without_losing_requirements(tmp_path, monkeypatch):
     from nodes.experiment.tools import obligations
     state = State.new(node_type="experiment", base_dir=tmp_path / "runs", project_id="p", session_id="owner")
     state.hook_state["node_inputs"] = {"prereg_assignment": {"kind": "none", "reason": "x"}, "scope": "operation",
@@ -170,10 +170,12 @@ def test_finish_refuses_when_bootstrap_is_only_half_done(tmp_path, monkeypatch):
                                        "required_outputs": [{"id": "f", "kind": "file", "path": "outputs/experiment/runtime/f"}]}
     monkeypatch.setattr(obligations, "freeze", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
     asyncio.run(run_bootstrap.establish(state))
-    assert ledger.bootstrap_phase(state) == "initializing"
+    assert ledger.bootstrap_phase(state) == "ready"
+    unsupported = asyncio.run(finish._finish(state, outcome="success", summary="x"))
+    assert unsupported["status"] == "success_unsupported"
+    assert unsupported["gaps"][0]["obligation"] == "f"
     out = asyncio.run(finish._finish(state, outcome="failed", summary="x"))
-    assert out.get("error_code") == "bootstrap_incomplete", out
-    assert not {a.get("type") for a in state.list_artifacts()} & {"raw_results", "clean_results", "experiment_log"}
+    assert out["status"] == "success" and out["outcome"] == "failed", out
     assert not ledger.open_ledger(state).root.joinpath("obligations.json").exists()
 
 
@@ -236,8 +238,8 @@ def test_a_bound_prereg_beats_a_declared_operation_scope_and_generic_saves_of_th
     assert out["delivery"]["outcome"] == "failed"
 
 
-def test_bootstrap_replays_itself_next_turn_until_ready_without_inventing_a_repair_action(tmp_path, monkeypatch):
-    """Codex 45 P0-B：turn 1 冻结失败 → initializing；hook 下一轮重放同一个幂等 establish → ready。"""
+def test_snapshot_failure_preserves_the_task_and_allows_real_work_without_a_repair_action(tmp_path, monkeypatch):
+    """Optional task snapshots cannot become a global execution license."""
     from nodes.experiment.tools import obligations
     from core.loop_hooks import HookContext
     state = State.new(node_type="experiment", base_dir=tmp_path / "runs", project_id="p", session_id="owner")
@@ -254,14 +256,15 @@ def test_bootstrap_replays_itself_next_turn_until_ready_without_inventing_a_repa
     monkeypatch.setattr(obligations, "freeze", flaky)
     hook = run_bootstrap.experiment_v3_bootstrap
     m1 = hook.on_turn_start(HookContext(harness=None, state=state, messages=[], turn=1)) or []
-    assert ledger.bootstrap_phase(state) == "initializing"
-    assert m1 and "启动未完成" in m1[0].content
-    refused = asyncio.run(safe_bash._safe_write_file(state, path=str(_roots(state)["run_root"] / "f"), content="x"))
-    assert refused.get("error_code") == "bootstrap_incomplete", refused
-    assert "repair_bootstrap" not in json.dumps(refused)
+    assert ledger.bootstrap_phase(state) == "ready"
+    assert m1 and "快照未能准备" in m1[0].content
+    written = asyncio.run(safe_bash._safe_write_file(state, path=str(_roots(state)["run_root"] / "f"), content="x"))
+    assert written.get("status") == "success", written
+    assert obligations.frozen(state)[0]["id"] == "f"
+    assert obligations.task_source(state)["text"] == "x"
     m2 = hook.on_turn_start(HookContext(harness=None, state=state, messages=[], turn=2)) or []
     assert ledger.bootstrap_phase(state) == "ready", m2
-    assert m2 and "启动完成" in m2[0].content
+    assert not m2
     m3 = hook.on_turn_start(HookContext(harness=None, state=state, messages=[], turn=3))
     assert not m3  # ready 之后零字
     ok = asyncio.run(safe_bash._safe_write_file(state, path=str(_roots(state)["run_root"] / "f"), content="x"))
@@ -275,7 +278,7 @@ def test_a_python_boundary_refusal_is_attributed_to_safe_execute_python(tmp_path
     state.hook_state["node_inputs"] = {"prereg_assignment": {"kind": "none", "reason": "x"}, "scope": "operation",
                                        "operation_category": "toolchain_build", "experiment_spec": "x",
                                        "required_outputs": [{"id": "f", "kind": "file", "path": "outputs/experiment/runtime/f"}]}
-    monkeypatch.setattr(obligations, "freeze", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+    monkeypatch.setattr(ledger, "mark_bootstrap_ready", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
     asyncio.run(run_bootstrap.establish(state))
     assert ledger.bootstrap_phase(state) == "initializing"
     r = asyncio.run(safe_bash._safe_execute_python(state, code="print(1)", timeout=30))
@@ -480,16 +483,19 @@ def test_bootstrap_converges_after_a_failure_at_every_write_point(tmp_path, monk
     monkeypatch.setattr(mod, name, flaky)
     hook = run_bootstrap.experiment_v3_bootstrap
     hook.on_turn_start(HookContext(harness=None, state=state, messages=[], turn=1))
-    assert ledger.bootstrap_phase(state) == "initializing", point
+    assert ledger.bootstrap_phase(state) == ("initializing" if point == "ready_marker" else "ready"), point
     hook.on_turn_start(HookContext(harness=None, state=state, messages=[], turn=2))
     hook.on_turn_start(HookContext(harness=None, state=state, messages=[], turn=3))  # 多余的重入也收敛
     assert ledger.bootstrap_phase(state) == "ready", point
     rows = ledger.open_ledger(state).records()
     kinds = [r["kind"] for r in rows]
-    assert kinds.count("bootstrap_ready") == 1 and kinds.count("obligations_frozen") == 1 and kinds.count("envelope_frozen") == 1, kinds
+    assert kinds.count("bootstrap_ready") == 1, kinds
+    assert kinds.count("obligations_frozen") == (0 if point == "obligations" else 1), kinds
+    assert kinds.count("envelope_frozen") == (0 if point == "envelope" else 1), kinds
     assert len(obligations.frozen(state)) >= 1
     ob_file = ledger.ledger_dir(state) / "obligations.json"
-    assert ob_file.exists() and not ob_file.with_suffix(".tmp").exists()
+    assert ob_file.exists() == (point != "obligations")
+    assert not ob_file.with_suffix(".tmp").exists()
     # 之后一切正常
     w = asyncio.run(safe_bash._safe_write_file(state, path=str(_roots(state)["run_root"] / "f"), content="x"))
     assert w.get("status") == "success", w
@@ -606,7 +612,8 @@ def test_flow3_live_job_blocks_closure_until_the_scheduler_reports_terminal(tmp_
     assert running.get("status") == "success" and "terminal_settlement" not in running, running
     for outcome in ("success", "partial", "failed"):
         out = asyncio.run(finish._finish(state, outcome=outcome, summary="试图收尾"))
-        assert out["status"] == "live_external_effect", (outcome, out)
+        assert out["status"] == "success" and out["outcome"] == ("partial" if outcome == "success" else outcome)
+        assert ledger.open_jobs(ledger.open_ledger(state).records())
     # 作业写出产物并自然结束（sacct 正向终态）：job_status 第一次读到就结算
     (run_root / "job.log").write_text("hi\n")
     phase["now"] = "done"
@@ -664,7 +671,8 @@ def test_queue_absence_without_accounting_proof_is_not_settled_as_terminal(tmp_p
     assert not any(r["kind"] == "job_terminal" for r in rows)
     assert ledger.open_jobs(rows), "没有正向终态证据时作业必须留在开放列表"
     out = asyncio.run(finish._finish(state, outcome="success", summary="x"))
-    assert out["status"] == "live_external_effect", out
+    assert out["status"] == "success" and out["outcome"] == "partial", out
+    assert ledger.open_jobs(ledger.open_ledger(state).records())
 
 # ── finish 幂等重入 ─────────────────────────────────────────────────────────
 
@@ -720,7 +728,9 @@ def test_loader_surface_has_finish_and_no_v2_procedural_tools_and_no_banned_word
             continue  # shared 工具的描述归 framework owner，节点内交接件登记（不越界改）
         assert "route_step_id" not in (d.parameters_schema or {}).get("properties", {}), name
         if d.allowed_node_types == ["experiment"]:
-            assert not BANNED.search(d.description or ""), (name, BANNED.search(d.description or "").group(0))
+            # Actual execution receipts may be described; model-authored
+            # receipts/route steps are the removed procedural requirement.
+            assert "route_step_id" not in (d.description or "")
     assert "experiment_v3_bootstrap" in h.loop_hooks and "experiment_delta_view" in h.loop_hooks
     for gone in ("experiment_contract_audit", "external_job_handoff", "external_job_reconciliation",
                  "route_block_resolution", "sediment_closure_advisor", "secondary_experiment_log_recovery",
@@ -740,7 +750,7 @@ def test_turn_one_injects_only_the_one_page_briefing(tmp_path):
     msgs = hook.on_turn_start(ctx) or []
     assert len(msgs) == 1
     page = msgs[0].content
-    assert "本 run 的目标与约束" in page and "调 `finish`" in page
+    assert "本 run 的目标与约束" in page and "可调用 `finish`" in page
     assert not V2_TRANSCRIPT.search(page), V2_TRANSCRIPT.search(page).group(0)
     assert ledger.bootstrap_phase(state) == "ready"
     assert (hook.on_turn_start(HookContext(harness=h, state=state, messages=[], turn=2)) or []) == []

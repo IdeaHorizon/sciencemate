@@ -1,0 +1,71 @@
+{
+  "source_url": "https://assets.ctfassets.net/o78em1y1w4i4/4MpsJHO0MOJ2xZuwGTAbOZ/7bc64af36477c5d6cfce335a1f872363/elsarticle.zip",
+  "retrieved_on": "2026-11-30",
+  "archive_sha256": "0b093093e84db49f99bcc9a7c3f69ed1fb61b0147c6d296427aff7963e7f50f6",
+  "files": [
+    {
+      "path": "upstream/elsarticle/elsarticle-template-num.tex",
+      "sha256": "cbd7247fd453f458056f59070c84b275d53b8d97cb05140bd610b5efbd0d47a8"
+    },
+    {
+      "path": "upstream/elsarticle/elsarticle-num.bst",
+      "sha256": "0db2e53b2378cbe5815e436c1afe9dcac67123a32406fa8f11fad7978808e202"
+    },
+    {
+      "path": "upstream/elsarticle/elsarticle.dtx",
+      "sha256": "0e8bdc4d34050ec6ccd4a54e43d15ed1f2ae8ea9c07c3efc688fad75a07ffac3"
+    },
+    {
+      "path": "upstream/elsarticle/elsarticle.ins",
+      "sha256": "e171080918ed70d1676f44c9197373793f34ce69763415b2a8daa99a6ce7c879"
+    },
+    {
+      "path": "upstream/elsarticle/elsarticle-harv.bst",
+      "sha256": "f1f4e7503b7e9e225b0b4c7be370a82a34f4f9b0b7fe99c32bb5c7aa91b8da34"
+    },
+    {
+      "path": "upstream/elsarticle/elsarticle-template-harv.tex",
+      "sha256": "f38d90a86c045a026c29e0fc08dc630447047475db9f43157feb84afab17b5be"
+    },
+    {
+      "path": "upstream/elsarticle/elsarticle-template-num-names.tex",
+      "sha256": "59c721067d692a5f534bade43f7b7f64fe28e64df4246012c4d9bf1b7067e504"
+    },
+    {
+      "path": "upstream/elsarticle/doc/elsdoc.tex",
+      "sha256": "5f397d4418159fa2e7159f1422ab2566a268071b54c20b58a067f95ab5057c7f"
+    },
+    {
+      "path": "upstream/elsarticle/doc/rvdtx.sty",
+      "sha256": "9764552990c7a2542d0634ccb4b4b101f15929a0ae780ec5c43c8dbe71bd7888"
+    },
+    {
+      "path": "upstream/elsarticle/doc/pdfwidgets.sty",
+      "sha256": "66cd205e53d9dd28960c820108d4bd8eab86e25cf626ec65ec413367fce75086"
+    },
+    {
+      "path": "upstream/elsarticle/manifest.txt",
+      "sha256": "98107738354036eb489d5ec5438247cccc9145cd28135c31f439120f54566165"
+    },
+    {
+      "path": "upstream/elsarticle/changelog.txt",
+      "sha256": "b63a73b66689f8089fc3b2bcf9092446527ba24a17c717ca382a1ac7337980fe"
+    },
+    {
+      "path": "upstream/elsarticle/elsarticle-num-names.bst",
+      "sha256": "e7ce499923c323d537c6d2b3860d747f261261921e3735a64b8f8234e4961cdb"
+    },
+    {
+      "path": "upstream/elsarticle/README",
+      "sha256": "95ab70d6fd901aa8a15f6dbce919d08ef72ae172c939094914753a195043db4c"
+    }
+  ],
+  "note": "Unmodified upstream source assets. Documentation PDFs and sample images omitted; no sample scientific content is installed into manuscripts.",
+  "derived_assets": [
+    {
+      "path": "upstream/elsarticle/elsarticle.cls",
+      "sha256": "01addb492c5d075b320636ac3a30d8a5762fa937220dea07a5e107042d25384d",
+      "derivation": "upstream docstrip installer elsarticle.ins; no source changes"
+    }
+  ]
+}

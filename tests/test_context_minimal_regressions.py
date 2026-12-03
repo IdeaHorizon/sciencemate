@@ -155,6 +155,70 @@ async def test_summary_respects_its_own_known_provider_window(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_summary_reserves_reasoning_and_visible_output_in_one_request(tmp_path):
+    state, h = State.new(node_type="writing", base_dir=tmp_path), harness()
+    messages = history()
+    budgets = []
+
+    class ReasoningSummary:
+        async def chat(self, messages, *, max_tokens, **kwargs):
+            budgets.append(max_tokens)
+            # The recorded Writing run needed 4,134 output tokens at turn 41.
+            enough = max_tokens >= 4134
+            return LLMResponse(content=LEDGER if enough else "", tool_calls=[],
+                               finish_reason="stop" if enough else "length",
+                               usage={"completion_tokens": 4134 if enough else max_tokens})
+
+    ctx = sm.SummarizerContext(h, state, messages, sm.estimate_tokens(messages), ReasoningSummary(), 41)
+    result = await sm._strategy_llm(ctx)
+    assert ctx.summary_failure is None and len(budgets) == 1
+    assert any(DECISION in (message.content or "") for message in result)
+
+
+@pytest.mark.asyncio
+async def test_optional_reasoning_allowance_shrinks_to_known_provider_window(tmp_path, monkeypatch):
+    state, h = State.new(node_type="writing", base_dir=tmp_path), harness()
+    state.hook_state[sm.PROVIDER_HARD_CAP_KEY] = 10_000
+    monkeypatch.setattr(sm, "presend_margin", lambda cap: 400)
+    monkeypatch.setattr(sm, "estimate_tokens", lambda messages: 5000)
+    monkeypatch.setattr(sm, "effective_calibration", lambda state: 1.0)
+    budgets = []
+
+    class BoundedSummary(Summary):
+        async def chat(self, messages, **kwargs):
+            budgets.append(kwargs["max_tokens"])
+            return await super().chat(messages, **kwargs)
+
+    ctx = sm.SummarizerContext(h, state, history(), 5000, BoundedSummary(), 41)
+    await sm._strategy_llm(ctx)
+    assert ctx.summary_failure is None and budgets == [4600]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("measured, expected_attempts", [(3000, 1), (0, 2), (None, 2)])
+async def test_summary_uses_completed_output_measurement_if_local_estimate_is_larger(
+        tmp_path, monkeypatch, measured, expected_attempts):
+    state, h = State.new(node_type="writing", base_dir=tmp_path), harness()
+    messages, prompts = history(), []
+    monkeypatch.setattr(sm, "estimate_text_tokens", lambda text: 4900)
+
+    class MeasuredSummary:
+        async def chat(self, messages, **kwargs):
+            prompts.append(messages[-1].content)
+            return LLMResponse(content=LEDGER, tool_calls=[], finish_reason="stop",
+                               usage={"completion_tokens": measured})
+
+    ctx = sm.SummarizerContext(h, state, messages, sm.estimate_tokens(messages), MeasuredSummary(), 21)
+    await sm._strategy_llm(ctx)
+    assert len(prompts) == expected_attempts
+    if expected_attempts == 1:
+        assert ctx.summary_failure is None
+    else:
+        assert ctx.summary_failure == "oversized_ledger"
+        assert "超出长度" in prompts[1]
+
+
+@pytest.mark.asyncio
 async def test_failed_update_retains_the_previous_scientific_ledger(tmp_path):
     state, llm, h = State.new(node_type="literature", base_dir=tmp_path), Summary("All done."), harness()
     old = sm.build_compression_notice(1, "old", sm._COMPRESSION_SUMMARY_HEADER + "\n" + LEDGER)

@@ -57,19 +57,14 @@ def test_experiment_still_has_the_safe_path():
         "experiment 连 safe 执行工具都没有了 —— 它还怎么跑计算？")
 
 
-def test_the_boundary_deny_is_not_bypassable():
-    """`pip install` / `subprocess` 这类走**边界硬拒**，不是高危确认。
+def test_execution_adapter_cannot_expand_the_runs_write_scope(tmp_path):
+    import pytest
+    from core.state import State
+    from shared.tools.library.python_exec import execution_scope
 
-    区别要紧：高危确认可以被 `/bypass` 放行，边界硬拒不行。当年那条
-    directive 想要的正是后者的强度。
-    """
-    import inspect
-
-    from shared.tools.library import python_exec
-
-    src = inspect.getsource(python_exec)
-    boundary_at = src.find("match_boundary_violation")
-    bypass_at = src.find("bypass_enabled")
-    assert boundary_at > 0, "边界检查不见了"
-    assert bypass_at < 0 or boundary_at < bypass_at, (
-        "边界硬拒必须在 bypass 判断**之前** —— 否则 /bypass 能绕过写边界")
+    state = State.new("experiment", tmp_path / "runs")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(ValueError, match="writable scope"):
+        with execution_scope(state, writable_roots=[outside]):
+            pytest.fail("Adapter granted write access outside the run")

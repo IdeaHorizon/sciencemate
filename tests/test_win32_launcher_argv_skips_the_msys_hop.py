@@ -88,5 +88,6 @@ def test_posix_backends_keep_the_cd_wrapper(tmp_path, monkeypatch):
     launch = sandbox.prepare_attempt_command(
         ["/bin/echo", "hi"], state=None, cwd=work, writable_roots=[work])
 
-    assert launch.argv[:4] == [shell.posix_shell(), "-c", 'cd -- "$0" && exec "$@"',
-                               str(work.resolve())]
+    prefix = shell.posix_shell_argv('cd -- "$0" && exec "$@"', str(work.resolve()))
+    assert list(launch.argv[:len(prefix)]) == prefix
+    assert list(launch.argv[-2:]) == ["/bin/echo", "hi"]

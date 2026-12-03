@@ -137,13 +137,11 @@ def test_interrupted_delivery_does_not_abandon_a_later_open_job(tmp_path, monkey
     led.append("intent", nonce="later-job", scheduler="slurm", output_root="job-output")
     led.append("job_bound", nonce="later-job", external_id="77")
     result = _run(finish._finish(state, outcome="failed", summary="retry"))
-    assert result["status"] == "live_external_effect"
-    assert not _finish_rows(led)
-    led.append("job_terminal", nonce="later-job", derived_state="COMPLETED", exit_code="0:0")
-    recovered = _run(finish._finish(state, outcome="failed", summary="retry"))
-    assert recovered["status"] == "success" and recovered["reused_manifest"] is True
-    assert recovered["delivery"]["summary"] == "first delivery"
+    assert result["status"] == "success" and result["delivery"]["summary"] == "first delivery"
     assert len(_finish_rows(led)) == 1
+    assert ledger.open_jobs(led.records())[0]["external_id"] == "77"
+    led.append("job_terminal", nonce="later-job", derived_state="COMPLETED", exit_code="0:0")
+    assert not ledger.open_jobs(led.records())
 
 
 def test_final_delivery_snapshot_preserves_unbound_failure_without_new_task_condition(tmp_path, check_ok, monkeypatch):
@@ -260,13 +258,13 @@ def test_scientific_valid_formal_input_uses_the_exact_frozen_binding(tmp_path):
     }
 
 
-def test_unknown_success_still_needs_task_verification_before_manifest(tmp_path):
+def test_unknown_success_still_needs_actual_execution_before_manifest(tmp_path):
     state, led = _state(tmp_path, scope=None)
 
     result = _run(finish._finish(state, outcome="success", summary="unsupported success"))
 
     assert result["status"] == "success_unsupported", result
-    assert any(row.get("gap") == "task_verification_missing" for row in result["gaps"]), result
+    assert result['execution_status'] == 'not_run', result
     assert tx.read_manifest(state) is None
     assert _finish_rows(led) == []
 
@@ -288,7 +286,7 @@ def _add_open_fact(led, fact):
 
 @pytest.mark.parametrize("fact", ("intent", "submitted", "unknown", "action"))
 @pytest.mark.parametrize("outcome", ALL_OUTCOMES)
-def test_open_or_unknown_effect_blocks_every_outcome_without_manifest(tmp_path, fact, outcome):
+def test_open_effect_survives_report_publication_for_every_outcome(tmp_path, fact, outcome):
     state, led = _state(tmp_path, scope="operation")
     _add_open_fact(led, fact)
     kwargs = ({"blocker": {"summary": "cannot settle the effect yet"}}
@@ -296,10 +294,13 @@ def test_open_or_unknown_effect_blocks_every_outcome_without_manifest(tmp_path, 
 
     result = _run(finish._finish(state, outcome=outcome, summary="must remain open", **kwargs))
 
-    assert result["status"] == "live_external_effect", (fact, outcome, result)
-    assert result["error_code"] == "terminal_closure_with_live_or_unknown_effect"
-    assert tx.read_manifest(state) is None
-    assert _finish_rows(led) == []
+    assert result["status"] == "success", (fact, outcome, result)
+    assert result["outcome"] == ("partial" if outcome in {"success", "cancelled"} else outcome)
+    assert tx.read_manifest(state)["commit"] and len(_finish_rows(led)) == 1
+    if fact == "action":
+        assert any(r["state"] == "started" for r in led.project_actions())
+    else:
+        assert ledger.open_jobs(led.records())[0]["state"] == fact
 
 
 def test_existing_manifest_recovers_first_delivery_without_re_evaluation_or_new_parameters(

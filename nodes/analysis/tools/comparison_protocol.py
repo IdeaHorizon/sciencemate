@@ -553,6 +553,7 @@ async def _audit_comparison_protocol(
 register_tool(
     ToolDefinition(
         name="audit_comparison_protocol",
+        internal_only=True,
         description=(
             "审计跨任务/异构比较协议。\n\n"
             "**基础必填**：common_sample / common_denominator / comparable_ops / "

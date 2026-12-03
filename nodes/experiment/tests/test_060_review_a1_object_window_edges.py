@@ -126,7 +126,7 @@ def test_checked_object_cannot_roll_back_to_an_older_successful_producer(
                 "deliverable-check": [check], "file-check": [file_method, check],
                 "glob-before": [glob_method, check], "glob-after": [check, glob_method],
             }[entry]
-            deliverables = [{"path": "runtime/result.txt"}] if entry == "deliverable-check" else None
+            deliverables = [{"path": "runtime/result.txt"}]
 
             def close():
                 return runner.run(finish._finish(

@@ -74,7 +74,7 @@ def _analysis_state(tmp_path, *, verdicts: list[dict], measured=None, discharges
     st = State.new(node_type="hypothesis", base_dir=tmp_path / "runs",
                    project_id=project_id)
     prereg_id = st.save_artifact("pre_registration", "ews", PREREG, {})["id"]
-    st.mark_frozen(prereg_id)
+    frozen = st.mark_frozen(prereg_id)
     # 冻结即登记（freeze_artifact 对 pre_registration 的自动 chunk）
     asyncio.run(_kb_register_artifact_as_chunk(st, artifact_id=prereg_id))
     if with_evidence:
@@ -91,7 +91,8 @@ def _analysis_state(tmp_path, *, verdicts: list[dict], measured=None, discharges
     save_typed_artifact(
         st, artifact_type="research_state", name="research_state",
         content="# Research State v3",
-        metadata={"version": 3, "verdict": "ready_candidate", "hypotheses": verdicts},
+        metadata={"version": 3, "verdict": "ready_candidate", "hypotheses": verdicts,
+                  "protocol_version": {"artifact_id": prereg_id, "version": frozen["version"], "sha256": frozen["content_hash"]}},
     )
     return st
 

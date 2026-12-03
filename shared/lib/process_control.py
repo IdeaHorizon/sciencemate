@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import socket
 import sys
 import threading
 import time
@@ -387,6 +388,195 @@ LAUNCH_MARKER = "HF_LAUNCH_ID"
 
 def new_launch_marker() -> str:
     return uuid4().hex
+
+
+def local_process_host():
+    return {"hostname": socket.gethostname(), "boot_time": psutil.boot_time()}
+
+
+def observe_previous_exit(receipt):
+    """Reobserve a terminal synchronous payload on its original boot, without signalling or relaunching."""
+    scope = receipt.get("scope") or {}
+    marker = scope.get("launch_marker")
+    root = receipt.get("root") or {}
+    processes = receipt.get("known_processes") or []
+    if (receipt.get("cleanup_confirmed") is not False or receipt.get("basis") != "observed_tree"
+            or scope.get("kind") != "observed_tree" or scope.get("host") != local_process_host()
+            or not isinstance(marker, str) or not re.fullmatch(r"[0-9a-f]{32}", marker)
+            or receipt.get("payload_status") != "done" or type(receipt.get("payload_returncode")) is not int
+            or not processes or root not in processes or any(not isinstance(row, dict)
+                or type(row.get("pid")) is not int or row["pid"] <= 1 or not row.get("birth_identity")
+                for row in processes)):
+        return False
+    # Backend or job teardown must be acknowledged by its own backend. Only
+    # an interrupted observation of this local tree can be reconciled here.
+    if not receipt.get("errors") or not all(
+            str(error).startswith(("tree_settlement_failed:", "tree_discovery_failed:", "tree_observer_failed:"))
+            for error in receipt["errors"]):
+        return False
+    tree = ProcessTree(root["pid"], marker)
+    tree.identities = {row["pid"]: row["birth_identity"] for row in processes}
+    for _ in range(2):
+        tree.discover()
+        running, unknown = tree.remaining()
+        if running or unknown or tree.errors:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+class ProcessTree:
+    """Transient observations owned by one synchronous command, not a job.
+
+    Birth identities prevent signalling a reused PID. Kernel Jobs/cgroups are
+    stronger containment; on other hosts this supplements the inherited marker
+    with observed descendants, including children that replace their environment.
+    It does not claim to see a fast double-fork that clears its marker before any
+    observation. Keep that platform limitation separate from an actual failed
+    cleanup of a process we did identify.
+    """
+
+    def __init__(self, pid: int, marker: str | None = None) -> None:
+        self.root_pid = int(pid)
+        self.marker = marker
+        self.identities: dict[int, str | None] = {self.root_pid: birth_identity(pid)}
+        self.errors: list[str] = []
+        self.signalled: set[int] = set()
+
+    def _error(self, message: str) -> None:
+        if message not in self.errors:
+            self.errors.append(message)
+
+    def _remember(self, pid: int) -> None:
+        if pid not in self.identities:
+            self.identities[pid] = birth_identity(pid)
+
+    def sample(self) -> None:
+        """Observe descendants while their parents still expose the relationship."""
+        for pid, identity in list(self.identities.items()):
+            if not alive(pid) or identity_matches(pid, identity) is not True:
+                continue
+            try:
+                children = psutil.Process(pid).children(recursive=True)
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                continue
+            except (psutil.AccessDenied, psutil.Error) as exc:
+                self._error(f"descendants_unreadable:{pid}:{type(exc).__name__}")
+                continue
+            for child in children:
+                self._remember(child.pid)
+
+    def _marked(self) -> None:
+        if not self.marker or _WINDOWS:
+            return
+        try:
+            for proc in psutil.process_iter(["pid"]):
+                pid = int(proc.info["pid"])
+                if pid == os.getpid():
+                    continue
+                try:
+                    matches = proc.environ().get(LAUNCH_MARKER) == self.marker
+                except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                    continue
+                except (psutil.AccessDenied, OSError):
+                    # An unrelated protected process is not evidence that our
+                    # command survived. Known unreadable children are retained
+                    # in the identity/remaining check below.
+                    continue
+                if matches:
+                    self._remember(pid)
+        except (psutil.Error, OSError) as exc:
+            self._error(f"marker_scan_failed:{type(exc).__name__}")
+
+    def _group_members(self) -> None:
+        """Observe members of the group created for this call, before signalling.
+
+        Some macOS programs expose an empty environ even when they inherited
+        our marker. The retained group is another observation source, not a
+        reusable number to kill blindly. Refuse it once a different process
+        has taken the root PID; every observed member still gets a birth check.
+        This remains observed-tree cleanup, not a kernel containment claim.
+        """
+        if _WINDOWS:
+            return
+        root_same = identity_matches(self.root_pid, self.identities[self.root_pid])
+        if root_same is not True and psutil.pid_exists(self.root_pid):
+            return
+        try:
+            for proc in psutil.process_iter(["pid"]):
+                pid = int(proc.info["pid"])
+                try:
+                    if os.getpgid(pid) == self.root_pid:
+                        self._remember(pid)
+                except (ProcessLookupError, OSError):
+                    continue
+        except (psutil.Error, OSError) as exc:
+            self._error(f"group_scan_failed:{type(exc).__name__}")
+
+    def remaining(self) -> tuple[list[int], list[int]]:
+        running, unknown = [], []
+        for pid, identity in self.identities.items():
+            if not alive(pid):
+                continue
+            same = identity_matches(pid, identity)
+            if same is True:
+                running.append(pid)
+            elif same is None:
+                unknown.append(pid)
+            # False means that the observed process is gone and the number may
+            # now belong to somebody else. Never signal that new occupant.
+        return sorted(running), sorted(unknown)
+
+    def owns_group(self) -> bool:
+        """Anchor a POSIX group to a still-live observed process before killing it."""
+        if _WINDOWS:
+            return True  # Group owns a Job handle, not a reusable numeric PGID.
+        for pid, identity in list(self.identities.items()):
+            if identity_matches(pid, identity) is not True or not alive(pid):
+                continue
+            try:
+                if os.getpgid(pid) == self.root_pid:
+                    return True
+            except (ProcessLookupError, OSError):
+                continue
+        return False
+
+    def discover(self) -> None:
+        self.sample()
+        self._group_members()
+        self._marked()
+
+    def settle(self, *, grace_s: float = 1.0) -> dict:
+        """Kill owned leftovers and confirm quiescence before releasing the call."""
+        deadline = time.monotonic() + max(0.0, grace_s)
+        quiet = 0
+        while True:
+            self.discover()
+            running, unknown = self.remaining()
+            for pid in running:
+                if pid in {0, 1, os.getpid()}:
+                    self._error(f"invalid_owned_pid:{pid}")
+                    continue
+                # Recheck immediately before signalling; a PID is not identity.
+                if identity_matches(pid, self.identities[pid]) is True:
+                    if kill(pid):
+                        self.signalled.add(pid)
+                    else:
+                        self._error(f"kill_unconfirmed:{pid}")
+            running, unknown = self.remaining()
+            quiet = quiet + 1 if not running and not unknown else 0
+            if quiet >= 2 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        return {
+            "cleanup_confirmed": not running and not unknown and not self.errors,
+            "root": {"pid": self.root_pid, "birth_identity": self.identities[self.root_pid]},
+            "known_processes": [{"pid": pid, "birth_identity": identity}
+                                for pid, identity in sorted(self.identities.items())],
+            "remaining_pids": running, "unknown_pids": unknown,
+            "errors": list(self.errors),
+            "reaped_pids": sorted(pid for pid in self.signalled if not alive(pid)),
+        }
 
 
 def kill_marked(marker: str, *, grace_s: float = 1.0) -> list[int]:

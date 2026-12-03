@@ -58,6 +58,7 @@ async def test_native_build_manages_passes_and_preserves_the_selected_bibliograp
     assert all(
         "-no-shell-escape" in command for command, _ in calls if Path(command[0]).name == "xelatex"
     )
+    assert result.final_diagnostics is None  # convergence hashes are not TeX diagnostics
 
 
 def test_missing_bibliography_program_is_not_reported_as_no_latex(monkeypatch):

@@ -60,7 +60,7 @@ def build_messages(
         _write_first_turn_node_inputs_receipt(state, node_inputs)
     return [
         opening_system_prompt(system),
-        LLMMessage(role="user", content=user),
+        node_input_message(state, user),
     ]
 
 
@@ -109,6 +109,8 @@ def _write_first_turn_node_inputs_receipt(state, node_inputs: dict | None) -> No
             "contract": TYPED_FIRST_TURN_NODE_INPUTS_RECEIPT,
             "run_id": getattr(state, "run_id", None),
             "node_type": getattr(state, "node_type", None),
+            "input_source": {"kind": "node_delegation" if state.parent_run_id else "direct_node_input",
+                             "parent_run_id": state.parent_run_id},
             "values": values,
             "value_sha256": {k: _sha(v) for k, v in values.items()},
             "digest": _sha(values),
@@ -138,6 +140,7 @@ def _write_first_turn_node_inputs_receipt(state, node_inputs: dict | None) -> No
                     values=values,
                     value_sha256=receipt["value_sha256"],
                     digest=receipt["digest"],
+                    input_source=receipt["input_source"],
                     first_turn_digest=first_digest,
                     supersedes_digest=previous_digest,
                     parent_dispatch_id=getattr(state, "parent_dispatch_id", None),
@@ -448,6 +451,17 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
     # 三轮实测漂移的主信道是转述链（用户原文 → orchestrator 措辞 → 节点操作化）：
     # V 刻度被反转、"低难度"维度消失，都发生在"节点只见到转述版"那一步。
     # 放在 PROFILE/PROJECT 之前 —— 它的权威性高于任何被模型改写过的状态文件。
+    if getattr(state, "parent_run_id", None):
+        sections.append(
+            "## 本次委派来源（运行时事实）\n"
+            f"本节点输入由父 run `{state.parent_run_id}` 委派，并非一条新的人类原话。"
+            "在原用户授权内完成父节点交代的具体问题，保留真实预算、只读与执行边界；"
+            "不要把局部咨询扩大为重新开题。父节点转述的科学结论、已验证标签或要求保持的解释"
+            "仍需按实际证据判断，不因名为 constraints / human_directive 就变成人类确定的科学答案。"
+            "发现影响当前问题的反例可核查、反驳并回传原调用方。原始人类要求由下方真实 intake 提供；"
+            "若人类明确要求某个假设条件，则保留为条件并说明其论证范围。"
+        )
+        _mark("delegated_task_provenance")
     if state is not None and state.project_root is not None:
         try:
             from core.research_intake import render_intake_section
@@ -505,8 +519,8 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
         from core.memory_delivery import constitution_block, situation_block
 
         # 宪法：用户所立，权威最高，排在被模型改写过的任何状态之前。
-        constitution = _frozen(
-            state, "memory_constitution", lambda: constitution_block(state) or "")
+        constitution = constitution_block(state) or ""
+        state.hook_state["_memory_constitution_text"] = constitution
         if constitution:
             sections.append(constitution)
             _mark("memory_constitution")
@@ -540,7 +554,7 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
             _mark("skills")
 
     if harness.expected_outputs:
-        sections.append("## 你必须产出这些 artifact")
+        sections.append("## 可用交付形式（按本次任务选择）")
         for k, desc in harness.expected_outputs.items():
             sections.append(f"- `{k}`：{desc}")
         _mark("expected_outputs")
@@ -627,6 +641,9 @@ def _owner_review_spec_section(
     try:
         spec_path = (Path(node_dir("_reviewer")) / "specs/project_synthesis.md"
                      if source == "_project" else Path(node_dir(source)) / "review_spec.md")
+        if source == "research" and not spec_path.is_file():
+            # The continuous owner and legacy Writing use the same manuscript reviewer.
+            spec_path = Path(node_dir("writing")) / "review_spec.md"
     except Exception:
         return None
     if state is not None:
@@ -716,6 +733,12 @@ def _producer_side_effect_section(
     return "\n".join(lines)
 
 
+def node_input_message(state: State, text: str) -> LLMMessage:
+    """The executor knows who dispatched the task, independent of its field names."""
+    origin = "delegation" if getattr(state, "parent_run_id", None) else "caller"
+    return LLMMessage(role="user", content=text, origin=origin)
+
+
 def render_node_inputs(node_inputs: dict) -> str:
     """Render the caller's explicit current task identically on fresh and resume."""
     corrections = {key: node_inputs[key] for key in ("human_directive", "reviewer_feedback")
@@ -791,6 +814,9 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
             _mark("kb_context")
             # ── Phase D（v0.3.2+）启发式注入头：让 LLM 知道 KB 是参考不是 ground truth ──
             sections.append("## 项目 KB 状态（💡 历史记录参考，**不是 ground truth**）")
+            for entity, health in (state.hook_state.get("_knowledge_retrieval") or {}).items():
+                if health.get("semantic") == "unavailable":
+                    sections.append(f"{entity} 当前使用词项检索，语义检索不可用；零命中不代表没有相关知识。")
             # v3：4 个 entity；claim_type 内含 hypothesis/synthesis/question/etc 子类
             claim_type_breakdown = kb_totals.get("by_claim_type", {})
             ct_str = (
@@ -808,7 +834,7 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
             # 启发式使用原则（用户决策：不要 challenge_kb_claim 硬工具，启发式引导）
             sections.append(
                 "**使用原则**（用 KB 但不被 KB 锁死）：\n"
-                "- 写新 claim/concept 前先 `search_kb` 找已有 —— 找到的 id 必须复用\n"
+                "- 写新 claim/concept 前先 `search_kb` 找已有；仅条件和含义相同才复用，相似条目不能吞掉新观察\n"
                 "- 看每条 claim 的 **scope_dimensions** —— 你当前任务跟它同 scope 吗？\n"
                 "  - scope 不同 → 你的判断**优先**于 KB，不必受约束"
                 "（dead_end 也一样：仅在其 scope 内成立）\n"
@@ -842,11 +868,15 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
                     f"那些条目。你可以用别的 query 再查。）"
                 )
 
-    if harness.required_outputs:
-        sections.append(
-            f"## 提醒：必须产出的 artifact 类型 = {harness.required_outputs}。"
-            f"在结束前用这些 `artifact_type` 调用 `save_artifact`。"
-        )
+    required_outputs = harness.required_outputs_for(node_inputs)
+    if required_outputs:
+        reminder = f"## 本次交付类型（节点常见的可选结构化形式）：{required_outputs}。"
+        reminder += "按本次实际任务选择；只读查询或自然语言答复不必为结束制造artifact记录。用户明确要求的实际成果仍以任务为准。"
+        if getattr(state, "project_worktree", None) is not None:
+            reminder += "实际成果可保存在本节点工作目录；工作区有改动不等于任务已经完成。"
+        if "save_artifact" in harness.tools:
+            reminder += "需要登记结构化产物时可用 `save_artifact`，选择对应的 `artifact_type`。"
+        sections.append(reminder)
         _mark("required_outputs_reminder")
 
     if not sections:
@@ -917,104 +947,11 @@ _CLAIM_TYPE_PRIORITY: dict[str, int] = {
 
 
 def _search_kb_for_context(state: State, query: str) -> dict[str, list[dict]]:
-    """跨语义 entity 检索，per-entity cap 见 _FORCED_INJECT_ENTITIES。
+    """Use the same retrieval/health contract as tools and experience recall."""
+    from core.knowledge_retrieval import retrieve
 
-    Phase D (v0.3.2+)：优先用 semantic 检索（embedding cosine）；不可用时退回
-    substring 兜底。invalid status 自动过滤。返按 claim_type 分层 + cosine 排序。
-
-    env HARNESS_DISABLE_SEMANTIC_DEDUP=1 → 跳过 semantic，纯 substring。
-    """
-    import os as _os
-
-    use_semantic = _os.getenv("HARNESS_DISABLE_SEMANTIC_DEDUP") != "1"
-    out: dict[str, list[dict]] = {}
-    q = (query or "").lower().strip()
-
-    SEMANTIC_ENTITIES = {"claims", "concepts"}
-
-    semantic_hits: dict[str, list[tuple[str, float]]] = {}
-    if use_semantic and q:
-        try:
-            from core.embeddings import get_default_embedding_client
-            from core.kb_vector_index import (
-                query_across_scopes,
-                should_rebuild,
-            )
-
-            client = get_default_embedding_client()
-            # 索引未初始化 → 这次跳过 semantic
-            org_ready = not should_rebuild("org", client=client)
-            proj_ready = not state.project_id or not should_rebuild(
-                "project",
-                state.project_id,
-                client=client,
-            )
-            if org_ready and proj_ready:
-                # query 前缀跟 embed text template 一致（passage:）；e5 model 要求
-                qvec = client.embed([q])[0]
-                for ent in SEMANTIC_ENTITIES:
-                    cap = _FORCED_INJECT_ENTITIES.get(ent, 5)
-                    hits = query_across_scopes(
-                        ent,
-                        qvec,
-                        top_k=cap * 2,
-                        project_id=state.project_id,
-                        min_cosine=0.30,  # 宽召回 → 后续靠 claim_type 排序
-                    )
-                    semantic_hits[ent] = [(h[0], h[1]) for h in hits]
-        except Exception:
-            semantic_hits = {}
-
-    for entity, cap in _FORCED_INJECT_ENTITIES.items():
-        records = state.list_kb(entity)
-        invalid = _INVALID_STATUSES_INJECT.get(entity, set())
-        if invalid:
-            records = [r for r in records if r.get("status") not in invalid]
-        if not records:
-            out[entity] = []
-            continue
-
-        # semantic 命中（如果有）+ substring fallback
-        sem_ids_to_cos: dict[str, float] = dict(semantic_hits.get(entity, []))
-        if sem_ids_to_cos:
-            # Only actual vector-search hits are eligible.  The previous code
-            # sorted *every* record and then sliced ``[:cap]``; when fewer than
-            # cap records cleared the cosine threshold, unrelated org claims
-            # with cosine=0 were still injected (and high-priority dead_end /
-            # methodological types received an extra rank boost).  That turns
-            # cross-project scientific capital into topic contamination.
-            records = [r for r in records if r.get("id") in sem_ids_to_cos]
-
-            # 按 cosine 排，但同 cosine 时按 claim_type 优先级（principle 类排前）
-            def rank_key(r):
-                cid = r.get("id", "")
-                cos = sem_ids_to_cos.get(cid, 0.0)
-                ct_boost = _CLAIM_TYPE_PRIORITY.get(
-                    r.get("claim_type", ""),
-                    50,
-                )
-                # 主：cosine；副：claim_type priority
-                return -(cos + (ct_boost - 50) / 200.0)
-
-            ranked = sorted(records, key=rank_key)
-            picked = ranked[:cap]
-            out[entity] = picked
-        else:
-            # substring fallback
-            if q:
-                records = [r for r in records if q in str(r).lower()]
-
-            # 仍按 claim_type 分层
-            def fallback_key(r):
-                ct_boost = _CLAIM_TYPE_PRIORITY.get(
-                    r.get("claim_type", ""),
-                    50,
-                )
-                return -ct_boost
-
-            records = sorted(records, key=fallback_key)
-            out[entity] = records[:cap]
-    return out
+    return {entity: retrieve(state, entity, query, limit=cap)["records"]
+            for entity, cap in _FORCED_INJECT_ENTITIES.items()}
 
 
 def _kb_totals(state: State) -> dict[str, int | dict]:
@@ -1052,12 +989,13 @@ def _format_kb_entry_rich(entity: str, r: dict) -> str:
     if entity == "claims":
         ct = r.get("claim_type") or "?"
         status = r.get("status", "provisional")
-        indep = r.get("independent_source_count") or len(r.get("sources") or [])
+        cited = len(r.get("sources") or [])
         repl = r.get("replication_count", 0)
         conf = r.get("confidence", 0.5)
         labels = [
             f"status={status}",
-            f"indep_sources={indep}",
+            f"cited_sources={cited}",
+            f"revision={r.get('revision', 0)}",
         ]
         if repl > 0:
             labels.append(f"replications={repl}")
@@ -1076,9 +1014,16 @@ def _format_kb_entry_rich(entity: str, r: dict) -> str:
         ]
         scope_dims = r.get("scope_dimensions") or {}
         if scope_dims:
-            scope_str = " ".join(f"{k}={v}" for k, v in scope_dims.items() if v)
+            import json
+            scope_str = json.dumps(scope_dims, ensure_ascii=False, sort_keys=True)
             if scope_str:
-                lines.append(f"  scope: {scope_str}")
+                complete = len(scope_str.encode()) <= 1200
+                lines.append(f"  scope{' (incomplete preview)' if not complete else ''}: {scope_str[:400] if not complete else scope_str}")
+        else:
+            lines.append("  scope: unknown; do not assume universal applicability")
+        if (r.get("evidence") or {}).get("needs_review"):
+            lines.append("  ⚠ evidence changed or unavailable; re-read cited revisions before relying on this conclusion")
+        lines.append(f"  read: get_kb_record(entity='claims', kb_id='{rid}')")
 
         # claim_type 特殊提示
         if ct == "dead_end" and r.get("dont_repeat_reason"):

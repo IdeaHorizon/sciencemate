@@ -33,6 +33,8 @@
 
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import os
 import shutil
@@ -56,7 +58,7 @@ NATIVE = "darwin" if sys.platform == "darwin" else "linux"
 class _State:
     def __init__(self) -> None:
         self.events: list[dict] = []
-        self.kill_event = None
+        _test_cancellation.execution_for(self)
 
     def append_transcript(self, event_type: str, **payload) -> None:
         self.events.append({"event": event_type, **payload})

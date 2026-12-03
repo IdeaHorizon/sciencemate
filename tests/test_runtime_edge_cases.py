@@ -1,6 +1,8 @@
 """边界 case：kill/inject 跟 pause/summarizer/特殊内容 的交互。"""
 from __future__ import annotations
 
+from core import cancellation
+
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -70,8 +72,7 @@ async def test_kill_signal_written_during_pause_then_resume(tmp_path: Path):
                                  pending_tool_call_id="tc_1"),
     ))
     # 模拟父在 ask 之前写 kill
-    state.hook_state["kill_signal"] = {"reason": "kill in pause",
-                                          "requested_by": "test"}
+    cancellation.request(state, reason='kill in pause', requested_by='test')
 
     captured_status = []
 
@@ -166,7 +167,7 @@ async def test_inject_complex_content(tmp_path: Path):
 async def test_cancel_takes_priority_over_inject(tmp_path: Path):
     """同一 turn 既有 kill_signal 也有 injected_messages → kill 优先，不消费 inject。"""
     state = State.new(node_type="literature", base_dir=tmp_path)
-    state.hook_state["kill_signal"] = {"reason": "priority", "requested_by": "t"}
+    cancellation.request(state, reason='priority', requested_by='t')
     state.hook_state["injected_messages"] = [
         {"content": "shouldn't be seen", "source": "test"},
     ]
@@ -240,9 +241,7 @@ async def test_cancel_arriving_at_turn_3_exits_at_turn_4(tmp_path: Path):
     )
 
     def turn3_kill():
-        state.hook_state["kill_signal"] = {
-            "reason": "late kill", "requested_by": "test",
-        }
+        cancellation.request(state, reason='late kill', requested_by='test')
     tc_resp = lambda i: LLMResponse(
         content=None, tool_calls=[{
             "id": f"tc_{i}", "type": "function",

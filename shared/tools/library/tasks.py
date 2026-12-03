@@ -47,6 +47,8 @@ async def _task(
     no_prereg_reason: str = "",
     parent_revision_digest: str = "",
     reason: str = "",
+    proposal_reference: dict | None = None,
+    planned_task_key: str = "",
     **_: Any,
 ) -> dict:
     """任务管理统一入口。`action` 决定操作。
@@ -75,6 +77,9 @@ async def _task(
     if action not in ("create", "list") and not task_id:
         return {"status": "error", "error": f"{action} 需要 task_id"}
 
+    if (proposal_reference is not None or planned_task_key) and action != "contract":
+        return {"status": "error", "error": "proposal_reference/planned_task_key only apply to action=contract"}
+
     try:
         if action == "create":
             t = tl.create(
@@ -87,9 +92,8 @@ async def _task(
                 "status": "success", "task": t.to_dict(),
                 "task_instance_uuid": t.task_instance_uuid,
                 "hint": (
-                    "新 task 创建为 pending。**Txx 只是别名，派发要用 "
-                    "task_instance_uuid**。派 experiment / observation / derivation "
-                    "之前先 action='contract' 写下这一趟要做什么、绑哪份预注册。"),
+                    "任务已加入可选工作清单。普通节点委派直接给 node_type 和 task 即可，"
+                    "不要求合同或预注册。需要引用已有合同身份时使用其精确 uuid/digest。"),
             }
 
         if action == "contract":
@@ -122,9 +126,27 @@ async def _task(
                               "没做决定。"),
                 }
             assignment = None
+            selected = None
             filled_from = ""
             try:
-                if prereg_artifact_id:
+                from core.planned_task_proposal import ProposalPending, select_for_contract
+                from core.naming import same_node
+                if proposal_reference is not None or planned_task_key:
+                    if proposal_reference is None:
+                        raise ProposalPending("planned_task_selection_required", "Select an exact proposal reference")
+                    selected = select_for_contract(state, proposal_reference, planned_task_key)
+                    if (no_prereg_reason or prereg_artifact_id or prereg_version or prereg_content_hash
+                            or (objective and objective != selected.task.objective)
+                            or (intended_use and intended_use != selected.task.intended_use)
+                            or (target_node and not same_node(target_node, selected.task.recommended_node))):
+                        raise ProposalPending("planned_task_selection_conflict",
+                            "Selected proposal and explicit contract fields disagree; choose one exact source")
+                    objective = selected.task.objective
+                    intended_use = selected.task.intended_use
+                    target_node = selected.task.recommended_node
+                    assignment = PreregAssignment.exact(selected.prereg.artifact_id,
+                        version=selected.prereg.version, content_hash=selected.prereg.content_hash)
+                elif prereg_artifact_id:
                     # exact 绑定三件齐全才写得进合同（#1099）：只给 id 时从冻结 head
                     # 补 version + content_hash，补不齐 / 对不上账就在这一步拒 ——
                     # 不留给子 run 起步时以 prereg_assignment_invalid 才暴露。
@@ -142,7 +164,10 @@ async def _task(
                     actor=f"{state.node_type}:{state.run_id}",
                     reason=reason,
                     parent_revision_digest=parent_revision_digest,
+                    planned_task=selected.as_dict() if selected is not None else None,
                 )
+            except ProposalPending as exc:
+                return exc.as_dict()
             except PreregAssignmentUnresolved as exc:
                 return {"status": "error", "error_code": "prereg_assignment_unresolved",
                         "error": str(exc), **exc.detail}
@@ -154,6 +179,7 @@ async def _task(
                 "task_contract_revision": rev.revision,
                 "task_contract_digest": rev.digest,
                 "target_node": rev.target_node,
+                **({"planned_task": rev.planned_task} if rev.planned_task is not None else {}),
                 "prereg_assignment": rev.assignment_kind,
                 **({"prereg_binding": {**assignment.as_dict(), "filled_from": filled_from}}
                    if filled_from else {}),
@@ -220,8 +246,8 @@ register_tool(
             "      · `no_prereg_reason` = 明说这一趟不绑（这是一个决定，所以要理由）；\n"
             "      · 两个都不给 = **pending_assignment（还没安排）**，不等于「明确不绑」。\n"
             "    改主意就带 `parent_revision_digest` 再写一条，旧的留着 —— 这本账只追加。\n"
-            "    派 experiment / observation / derivation **必须**先有合同，派发时带 "
-            "`task_instance_uuid` + `task_contract_digest`\n"
+            "    合同为可选记录，不是节点执行许可。显式引用合同用 "
+            "`task_instance_uuid` + `task_contract_digest`；普通委派直接用 node_type/task。\n"
             "  - `start`：开始做某 task（同一 owner 可并行多个 in_progress）。\n"
             "  - `complete`：标记完成。可选 notes 写完成笔记\n"
             "  - `block`：标 blocked。必填 blocked_reason（非空，说清为什么被卡）\n"
@@ -266,6 +292,13 @@ register_tool(
                                      "description": "contract 可选：省略则从冻结 head 补；给了就必须是冻结版"},
                 "prereg_content_hash": {"type": "string",
                                           "description": "contract 可选：省略则按所选版本从账本补；给了就必须对得上"},
+                "proposal_reference": {"type": "object", "additionalProperties": False,
+                    "properties": {"artifact_id": {"type": "string"}, "version": {"type": "string"},
+                                   "content_hash": {"type": "string"}},
+                    "required": ["artifact_id", "version", "content_hash"],
+                    "description": "contract：显式选择冻结 planned_task_proposal 的确切版本与 hash"},
+                "planned_task_key": {"type": "string",
+                    "description": "contract：该 proposal 内的 stable planned-task key，不从 next_steps 猜"},
                 "no_prereg_reason": {"type": "string",
                                        "description": "contract：明说这一趟不绑预注册，并给理由。与 prereg_artifact_id 互斥"},
                 "parent_revision_digest": {"type": "string",

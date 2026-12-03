@@ -12,7 +12,7 @@
     **run status / summary.json** 自报的 `completed`。
 
 两处问的是同一个问题、读的是同一批机械账本（`pending_post_node_flow` 账本 / 子 run
-的 summary.json / TaskList），今天口径也刻意对齐：**条目还在 `pending_post_node_flow`
+的 summary.json ），今天口径也刻意对齐：**条目还在 `pending_post_node_flow`
 里就算没走完**、**每个 node_type 只看最近一次尝试**、**磁盘对账一律走
 `core.run_history`**。但**没有任何机制保证它们继续对齐**。
 
@@ -38,12 +38,9 @@
    没有它们的事件都要去磁盘上找**，这正是 E2E-3 那个"成功的 writing run 对父进程
    完全隐形"的修法。）
 
-2. **`include_project_tasks`**：只有 run status 侧看。
-   TaskList 是**项目级长账**；continuous 若拿它当终态门禁，一条没人关掉的陈旧
-   task 就能让持续模式永远停不下来（自动续轮会一直烧算力）。run status 侧没有这个
-   风险 —— 它只是**如实汇报一次**，不驱动下一轮。
+项目计划记录未来或其他工作的安排，始终由 TaskList 提供，不参与运行完成判定。
 
-3. **`include_blocking_obligations`**：两条路径都看（原来只有 chat.py 看，见下）。
+2. **`include_blocking_obligations`**：两条路径都看（原来只有 chat.py 看，见下）。
 
 判定层**不许有副作用**：这里只读账本，不建目录、不写状态、不问 LLM。
 "LLM 说已完成"从来不是这里的输入。
@@ -80,9 +77,6 @@ log = logging.getLogger(__name__)
 # 当时确实还没有终态），但"暂停着"同样不是闭环，所以它必须进判定 —— 磁盘对账会把
 # resume 之后真跑完的那次纠正回 completed（见 _reconcile_with_disk）。
 _TERMINAL_CHILD_EVENTS = frozenset({"subagent_call_end", "subagent_call_paused"})
-
-# TaskList 里"还没收尾"的状态（core/tasks.py 的 4 态里除 completed 之外全算）。
-_OPEN_TASK_STATUSES = frozenset({"pending", "in_progress", "blocked"})
 
 # post-producing 3-step flow 卡在哪一步的定位口径 —— 与
 # `core/loop_hooks_builtin.py::_post_node_review_flow_reminder_on_turn_start`
@@ -146,17 +140,6 @@ class StartedProducer:
     started_attempts: int = 0
 
 
-@dataclass(frozen=True)
-class OpenTask:
-    """项目 TaskList 里还没收尾的一条 task。"""
-
-    task_id: str
-    status: str
-    title: str = ""
-    owner_node: str | None = None
-    blocked_reason: str | None = None
-
-
 # ── 口径参数 ────────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -171,7 +154,6 @@ class ClosureScope:
     name: str
     producer_node_types: frozenset[str] | None = None
     """`None` = 本 run 编排过的全部 producing 节点；显式集合 = 只看这些。"""
-    include_project_tasks: bool = False
     include_blocking_obligations: bool = True
 
 
@@ -179,7 +161,6 @@ CONTINUOUS_TERMINAL = ClosureScope(
     name="continuous_terminal",
     # 刻意只看 writing：后来的 project_synthesis 决策可以合法取代被放弃的上游尝试。
     producer_node_types=frozenset({"writing"}),
-    include_project_tasks=False,
     include_blocking_obligations=True,
 )
 """chat.py 的 continuous 终态门禁：驳回模型自报的 `CONTINUOUS_STATUS: complete`。"""
@@ -187,7 +168,6 @@ CONTINUOUS_TERMINAL = ClosureScope(
 RUN_STATUS = ClosureScope(
     name="run_status",
     producer_node_types=None,
-    include_project_tasks=True,
     include_blocking_obligations=True,
 )
 """core/executor.py 的 run status 判据（issue #221）：驳回 summary.json 的
@@ -207,7 +187,6 @@ class OpenWork:
     started_attempts: dict[str, int] = field(default_factory=dict, repr=False)
     open_flow_entries: tuple[dict, ...] = ()
     open_curator_entries: tuple[dict, ...] = ()
-    open_tasks: tuple[OpenTask, ...] = ()
     obligations: tuple[Any, ...] = ()
     """本项目全部未了结义务（含非 blocking）—— 给 `obligations.render` 复用，
     省掉同一轮里第二次全盘扫描。"""
@@ -221,7 +200,7 @@ class OpenWork:
         **hook_state 里有 post-producing flow 账本条目**（后者只可能由本 run 里某个
         producing 子 run 成功后登记）。
 
-        项目级信号（TaskList / obligations）**刻意不算**证据 —— 它们可能来自上一个
+        项目级信号（obligations）**刻意不算**证据 —— 它们可能来自上一个
         run，拿它们当"编排过"会让每一轮纯对话都被降级，那只是把一个误报换成另一个。
         磁盘对账捞回来的孤儿 run 也不算：那是"补上事实"，不是"本 run 派过它"。
         """
@@ -234,7 +213,6 @@ class OpenWork:
             or self.started_without_terminal_record
             or self.open_flow_entries
             or self.open_curator_entries
-            or self.open_tasks
             or self.blocking_obligations
         )
 
@@ -448,115 +426,28 @@ def flow_open_step(entry: dict) -> str:
 
 
 def open_post_node_flows(state: Any) -> tuple[dict, ...]:
-    """未走完的 post-producing flow 条目（**原始 entry**，投影交给各消费方）。
+    """Only already-issued explicit legacy pauses/actions remain outstanding.
 
-    权威口径：**条目还在 `pending_post_node_flow` 里就算没走完**。一条正式决策包
-    只在被答复并**机械记账**之后才出列，所以它单纯的存在就比任何 LLM 写下的完成
-    句子更强。`decision_state='awaiting_human'` 必须能扛过进程重启：内存里的 pause
-    registry 重启后就没了，持久化的 flow 仍然需要被重新摆出来并解决。
-
-    这里**不另发明**一套"哪些 state 才算 done" —— 两处口径各自演化正是 review 门
-    完整性那一串 PR 反复在修的接缝（`flow_open_step` 只做定位，不参与判定）。
+    Old automatic review/decision bookkeeping is historical feedback, never a
+    permit for future work. An actual pending user choice or accepted action is
+    preserved until its pause driver finishes or the user stops it.
     """
-    return tuple(
-        entry for entry in (state.hook_state.get("pending_post_node_flow") or [])
-        if isinstance(entry, dict)
-    )
+    explicit_states = {"awaiting_human", "awaiting_manual_edit", "action_authorized", "action_in_progress"}
+    return tuple(entry for entry in (state.hook_state.get("pending_post_node_flow") or [])
+                 if isinstance(entry, dict) and entry.get("decision_state") in explicit_states)
 
 
-# ── 一条 flow 空转了没（2026-09-17）──────────────────────────────────────────
-#
-# 原来的空转熔断（run_node 的 `_MAX_ACTION_ATTEMPTS`）数的是**成功绑定过几次**，
-# 而绑定本身挂在 `node_owes_post_node_flow(target)` 上。目标满足不了它的时候，
-# 绑定被跳过 ⇒ 计数器一次都不加 ⇒ **熔断器恰好在最需要它的那一档结构性缺席**。
-# yuankk 那条会话就这么转了 40 轮，账本上干干净净、一次 attempt 都没有。
-#
-# 所以计数必须搬到**跳不过去的那一侧**：每轮 hook 把这条 entry 摆到调度器面前一
-# 次，就问一次"上次摆完到现在，它动过没有"。动过 = 归零；没动过 = 累加。这样不论
-# 将来冒出哪种新的关不掉形态，它都在 N 轮内响，而不是 40 轮后静默停摆。
-#
-# 落盘的是**证据**（轮数 + 上次的状态指纹），不是判决 —— "算不算卡住"现算。
-
-#: 同一条 flow 被摆到调度器面前这么多轮而状态一动不动，就是空转不是进展。
-#: 与 run_node 的 `_MAX_ACTION_ATTEMPTS` 同一个数量级：它们回答的是同一个问题
-#: （"还要不要再试一次"），只是从两侧观测。
-MAX_FLOW_STALL_ROUNDS = 5
-
+# Historical readers (chat.py) may display old counters. New work never
+# advances them or turns them into dispatch authority.
 STALL_ROUNDS_KEY = "flow_stall_rounds"
-STALL_SIGNATURE_KEY = "flow_stall_signature"
-
-
-def flow_progress_signature(entry: dict) -> str:
-    """这条 entry 的"有没有往前走"指纹。变了 = 有进展；没变 = 原地踏步。
-
-    取的是**推进这条 flow 会改变**的那些字段：两个 state、授权目标、已起过几次、
-    上次失败原因。刻意不含时间戳/轮次之类必然变化的东西 —— 那会让指纹永远"在变"，
-    熔断器再次形同虚设。
-    """
-    return "|".join(str(entry.get(k) or "") for k in (
-        "review_state",
-        "decision_state",
-        "authorized_action",
-        "authorized_target_node",
-        "action_attempt_count",
-        "action_last_failure",
-    ))
-
-
-def note_flow_was_put_to_the_orchestrator(entry: dict) -> int:
-    """记一次"这条 entry 又摆到调度器面前了"，返回累计空转轮数。
-
-    调用方只有一个：每轮把 flow 提醒注入上下文的那个 hook。它是**跳不过去的**
-    那一侧 —— 不管目标节点是什么类型、绑定成不成功，注入都照常发生。
-    """
-    signature = flow_progress_signature(entry)
-    if entry.get(STALL_SIGNATURE_KEY) != signature:
-        entry[STALL_SIGNATURE_KEY] = signature
-        entry[STALL_ROUNDS_KEY] = 1
-        return 1
-    rounds = int(entry.get(STALL_ROUNDS_KEY) or 0) + 1
-    entry[STALL_ROUNDS_KEY] = rounds
-    return rounds
 
 
 def flow_is_stalled(entry: dict) -> bool:
-    """现算：这条 flow 已经空转到"再催也没用"的地步了。
-
-    这同时是"`blocked` 还能不能被驳回"的判据。持续模式驳回 `blocked` 的理由是
-    "你还有自己推得动的东西"；一条已经证明推不动的 flow 让这个理由不成立 ——
-    继续驳回就成了"你被它卡住"和"你不许说你被它卡住"同时为真。
-    """
-    return int(entry.get(STALL_ROUNDS_KEY) or 0) > MAX_FLOW_STALL_ROUNDS
+    """Read the historical diagnostic only; no new run increments it."""
+    return int(entry.get(STALL_ROUNDS_KEY) or 0) > 5
 
 
-def stalled_post_node_flows(state: Any) -> tuple[dict, ...]:
-    return tuple(e for e in open_post_node_flows(state) if flow_is_stalled(e))
-
-
-def _open_project_tasks(state: Any) -> tuple[OpenTask, ...]:
-    """项目 TaskList 里还没收尾的 task（pending / in_progress / blocked）。"""
-    root = getattr(state, "project_root", None)
-    if root is None:
-        return ()
-    jsonl = Path(root) / "tasks" / "tasks.jsonl"
-    # 故意不直接 new TaskList()：它的 __init__ 会 mkdir + 之后 rewrite 视图。
-    # 判定层不该有副作用；没建过 task 系统就是"没有未完成 task"。
-    if not jsonl.exists():
-        return ()
-    try:
-        from .tasks import TaskList
-        tasks = TaskList(jsonl.parent).list_all()
-    except Exception:      # noqa: BLE001 —— 账本读不动不能让判定层挂
-        log.warning("closure: TaskList 读取失败", exc_info=True)
-        return ()
-    return tuple(
-        OpenTask(task_id=t.id, status=t.status, title=(t.title or "")[:160],
-                 owner_node=t.owner_node, blocked_reason=t.blocked_reason)
-        for t in tasks if t.status in _OPEN_TASK_STATUSES
-    )
-
-
-# ── 来源 4：未了结义务 ──────────────────────────────────────────────────────
+# ── 来源 3：未了结义务 ──────────────────────────────────────────────────────
 
 def _collect_obligations(state: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
     """`(全部, 其中 blocking 的)`。来源见 core/obligations.py。"""
@@ -602,7 +493,6 @@ def open_work(state: Any, scope: ClosureScope) -> OpenWork:
     # 后台节点，没有"未整合"这种未完成工作。legacy 镜像 pending_curator_integrations
     # 连同这里的口径一并删除。
     curator = ()
-    tasks = _open_project_tasks(state) if scope.include_project_tasks else ()
     all_obl, blocking_obl = (
         _collect_obligations(state) if scope.include_blocking_obligations
         else ((), ()))
@@ -615,7 +505,6 @@ def open_work(state: Any, scope: ClosureScope) -> OpenWork:
         started_attempts=dict(started),
         open_flow_entries=flows,
         open_curator_entries=curator,
-        open_tasks=tasks,
         obligations=all_obl,
         blocking_obligations=blocking_obl,
     )

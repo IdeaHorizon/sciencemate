@@ -57,7 +57,8 @@ def _session(monkeypatch, resumed):
 
     session = platform_runtime.PlatformSession.__new__(platform_runtime.PlatformSession)
     session.state = SimpleNamespace(
-        append_transcript=lambda *a, **k: None, run_id="r", root=None, hook_state={}
+        append_transcript=lambda *a, **k: None, run_id="r", root=None, hook_state={},
+        execution=__import__("core.cancellation", fromlist=["Execution"]).Execution()
     )
     session.messages = []
     session._tailer = None
@@ -79,6 +80,7 @@ def _session(monkeypatch, resumed):
         "pause_event": {"question": "q"}, "pause_id": "p", "pause_pending_path": None,
     }
     monkeypatch.setattr(chat, "_save_conversation", lambda *a, **k: None)
+    monkeypatch.setattr(session_driver, "checkpoint_session", lambda *a, **k: None)
     monkeypatch.setattr("core.project_workspace.request_completion_checkpoint", lambda *a, **k: None)
     return session, seen, emitted
 

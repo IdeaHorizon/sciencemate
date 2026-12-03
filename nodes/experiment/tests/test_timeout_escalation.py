@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import time
 import tempfile
@@ -41,21 +43,18 @@ class _FakeState:
             },
         }
         self.transcript: list = []
-        self.kill_event = None
+        _test_cancellation.execution_for(self)
 
     def append_transcript(self, event: str, **kw) -> None:
         self.transcript.append((event, kw))
 
 
 @pytest.fixture
-def runattempt_state():
+def runattempt_state(tmp_path):
     """Give one production test one RunAttempt lease and always release it."""
-    from nodes.experiment.tools.subprocess_policy import (
-        register_approved_subprocess_write_root,
-    )
-
-    state = _FakeState()
-    register_approved_subprocess_write_root(state, str(state.execution_root))
+    from nodes.experiment.tests.test_python_bounded_execution import _state
+    state, work = _state(tmp_path)
+    state.execution_root = work
     try:
         yield state
     finally:
@@ -145,38 +144,10 @@ def test_payload_marks_absence_of_output():
     assert payload["made_output_before_kill"] is False
 
 
-def test_first_timeout_forbids_a_larger_foreground_timeout():
-    st = _FakeState()
-    payload = te.build_timeout_payload(
-        st, tool="run_bash", cmd="curl https://github.com/a/b", timeout_s=300)
-    nxt = payload["next_steps"]
-    assert "timeout=" not in nxt
-    assert "submit_job" in nxt
-    assert "request_human_input" in nxt
-    assert "不允许以更大的 timeout" in nxt
 
 
-def test_first_timeout_offers_no_foreground_timeout_escalation():
-    """After timeout, durable submit_job replaces a longer foreground wait."""
-    st = _FakeState()
-    payload = te.build_timeout_payload(
-        st, tool="run_bash", cmd="curl https://github.com/a/b", timeout_s=300)
-    assert "timeout=1800" not in payload["next_steps"]
-    assert "submit_job" in payload["next_steps"]
 
 
-def test_ladder_narrows_options_as_count_grows():
-    st = _FakeState()
-    cmd = "curl https://github.com/a/b"
-    first = te.build_timeout_payload(st, tool="run_bash", cmd=cmd, timeout_s=300)
-    second = te.build_timeout_payload(st, tool="run_bash", cmd=cmd, timeout_s=300)
-    assert first["timeout_count_for_target"] == 1
-    assert second["timeout_count_for_target"] == 2
-    assert "timeout=" not in first["next_steps"]
-    assert "timeout=" not in second["next_steps"]
-    assert "submit_job" in second["next_steps"]
-    assert "request_human_input" in second["next_steps"]
-    assert second["warning"]                     # 预告下一次会被硬拒
 
 
 def test_timeout_is_recorded_in_transcript():
@@ -186,61 +157,16 @@ def test_timeout_is_recorded_in_transcript():
     assert [e for e, _ in st.transcript] == ["bash_timeout"]
 
 
-# ── 硬熔断：首次超时后不再让它同步重跑 ────────────────────────────────
-
-def test_sync_execution_blocked_after_first_timeout():
-    st = _FakeState()
-    cmd = "curl -L https://github.com/a/b"
-    te.build_timeout_payload(st, tool="run_bash", cmd=cmd, timeout_s=300)
-    blocked = te.check_sync_block(st, tool="run_bash", cmd=cmd)
-    assert blocked is not None
-    assert blocked["status"] == "error"
-    assert blocked["prior_timeouts"] == 1
+# ── 次数只作观察；真实 owner 决定已有副作用与清理状态 ─────────────────
 
 
-def test_block_applies_across_different_command_spellings():
-    """换个工具重下同一个 host 不能绕过熔断 —— 实证里正是靠换写法绕了 6 次。"""
-    st = _FakeState()
-    for cmd in ("git clone https://github.com/a/b.git",
-                "curl -L https://github.com/a/b/archive/master.zip",
-                "wget https://github.com/a/b/archive/master.zip"):
-        te.build_timeout_payload(st, tool="run_bash", cmd=cmd, timeout_s=300)
-    assert te.check_sync_block(
-        st, tool="run_bash",
-        cmd="curl --retry 3 https://github.com/a/b/archive/master.zip") is not None
 
 
-def test_backgrounded_retry_is_not_exempt_from_sync_block():
-    """手工后台化不是 experiment 的恢复路径，不能绕开熔断。"""
-    st = _FakeState()
-    cmd = "curl -L https://github.com/a/b"
-    for _ in range(5):
-        te.build_timeout_payload(st, tool="run_bash", cmd=cmd, timeout_s=300)
-    assert te.check_sync_block(st, tool="run_bash", cmd=cmd) is not None
-    assert te.check_sync_block(
-        st, tool="run_bash",
-        cmd="setsid nohup curl -L https://github.com/a/b > /tmp/d.log 2>&1 &") is not None
 
 
-def test_block_does_not_leak_to_unrelated_targets():
-    st = _FakeState()
-    for _ in range(5):
-        te.build_timeout_payload(st, tool="run_bash",
-                                 cmd="curl https://github.com/a/b", timeout_s=300)
-    assert te.check_sync_block(
-        st, tool="run_bash", cmd="curl https://archive.ubuntu.com/x") is None
-    assert te.check_sync_block(st, tool="run_bash", cmd="make -j8") is None
 
 
-def test_block_message_forbids_jumping_to_infeasible():
-    """实证里的最终误判：把'同步跑不动'写成了'环境不可行'。"""
-    st = _FakeState()
-    cmd = "curl https://github.com/a/b"
-    for _ in range(3):
-        te.build_timeout_payload(st, tool="run_bash", cmd=cmd, timeout_s=300)
-    blocked = te.check_sync_block(st, tool="run_bash", cmd=cmd)
-    assert "infeasible" in blocked["error"]
-    assert "request_human_input" in blocked["error"]
+
 
 
 def test_declared_long_foreground_runs_and_is_witnessed(tmp_path, monkeypatch):
@@ -306,7 +232,7 @@ def test_exec_timeout_returns_ladder_not_bare_status(runattempt_state):
 
     res = asyncio.run(run())
     assert res["status"] == "timeout"
-    assert "next_steps" in res and "request_human_input" in res["next_steps"]
+    assert "next_steps" in res and "按任务继续同步执行" in res["next_steps"]
     assert res["timeout_count_for_target"] == 1
 
 
@@ -341,7 +267,7 @@ def test_exec_timeout_kills_whole_process_tree(runattempt_state):
     from nodes.experiment.tools.safe_bash import _exec_and_log
 
     state = runattempt_state
-    escaped = state.root / "child-survived"
+    escaped = state.execution_root / "child-survived"
     cmd = ("python3 -c \"import time;from pathlib import Path;time.sleep(3);"
            f"Path(r'{escaped}').write_text('escaped')\" | cat")
 
@@ -363,7 +289,7 @@ def test_direct_shell_completion_kills_background_child(runattempt_state):
     from nodes.experiment.tools.safe_bash import _exec_and_log
 
     state = runattempt_state
-    escaped = state.root / "background-survived"
+    escaped = state.execution_root / "background-survived"
     cmd = ("python3 -c \"import time;from pathlib import Path;time.sleep(2);"
            f"Path(r'{escaped}').write_text('escaped')\" & echo started")
     # First materialization includes Docker provisioning, which is not part of
@@ -407,20 +333,13 @@ def test_scheduler_command_heads_and_shell_wrappers_are_detected():
     # Command substitutions can execute scheduler words outside a simple
     # command head, so they deliberately use conservative fallback.
     assert escalation.looks_backgrounded("echo " + chr(36) + "(sbatch job.sh)")
-@pytest.mark.parametrize(("command", "blocker_kind"), (
-    ("$runner --version", "unverifiable_dynamic_execution"),
-    ("if then", "bash_parse_error"),
-))
-def test_safe_run_bash_reports_unknown_execution_without_mislabeling_it(
-    command, blocker_kind,
-):
-    from nodes.experiment.tools.safe_bash import _safe_run_bash
-
-    result = asyncio.run(_safe_run_bash(_FakeState(), command))
-
-    assert result["status"] == "error"
-    assert result["blocker"]["kind"] == blocker_kind
-    assert "这不表示检测到了后台任务或 srun" in result["error"]
+@pytest.mark.parametrize('command,uncertainty', [('$runner --version', 'dynamic_execution'), ('if then', 'parse_error')])
+def test_unknown_static_source_is_recorded_without_becoming_an_execution_license(command, uncertainty):
+    from nodes.experiment.tools.safe_bash import _bash_static_validity_block
+    state = _FakeState()
+    assert _bash_static_validity_block(state, command, expected_duration_s=None, check_after_seconds=None) is None
+    assert state.transcript[-1][0] == 'bash_static_observations'
+    assert state.transcript[-1][1]['observations']['static_uncertainty'] == uncertainty
 
 
 def test_and_list_is_not_mistaken_for_a_background_launch():
@@ -562,7 +481,7 @@ def test_missing_tree_sitter_is_reported_as_analyzer_unavailable(monkeypatch):
     "gmake -ki",
     "env MAKEFLAGS=--ignore-errors make",
 ))
-def test_ignore_errors_build_is_rejected_by_both_static_validity_gates(command):
+def test_local_ignore_errors_build_is_observed_without_altering_submission_policy(command):
     from nodes.experiment.tools.resource_manager import (
         _submission_static_validity_block,
     )
@@ -578,10 +497,11 @@ def test_ignore_errors_build_is_rejected_by_both_static_validity_gates(command):
     submit_state = _FakeState()
     submit_block = _submission_static_validity_block(submit_state, command)
 
-    assert safe_block["status"] == "error"
-    assert safe_block["blocker"]["uncertainty_kind"] == "ignore_errors_build"
-    assert submit_block["status"] == "error"
-    assert submit_block["blocker"]["uncertainty_kind"] == "ignore_errors_build"
+    assert safe_block is None
+    assert safe_state.transcript[-1][1]['observations']['static_uncertainty'] == 'ignore_errors_build'
+    assert submit_block is None
+    assert submit_state.transcript[-1][1]['observations']['static_uncertainty'] == 'ignore_errors_build'
+    assert submit_state.transcript[-1][1]['tool'] == 'submit_job'
 
 
 @pytest.mark.parametrize("command", (
@@ -643,3 +563,20 @@ def test_remote_shell_is_rejected_inside_submit_payload_too(command):
 
     assert block["status"] == "error"
     assert block["blocker"]["kind"] == "unmanaged_background_launch"
+
+
+@pytest.mark.parametrize('prior', [0, 1, 8])
+def test_timeout_counts_preserve_facts_and_do_not_narrow_execution_options(prior):
+    state = _FakeState()
+    command = 'curl https://github.com/a/b'
+    for _ in range(prior):
+        te.record_timeout(state, command)
+    result = te.build_timeout_payload(state, tool='safe_run_bash', cmd=command, timeout_s=30, stdout='68%')
+    assert result['status'] == 'timeout'
+    assert result['timeout_count_for_target'] == prior + 1
+    assert result['partial_stdout'] == '68%'
+    assert '按任务继续同步执行' in result['next_steps']
+    assert 'submit_job' in result['next_steps']
+    assert 'unknown' in result['next_steps']
+    assert '必须二选一' not in result['next_steps']
+    assert 'warning' not in result

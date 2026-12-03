@@ -500,39 +500,19 @@ async def _audit_threshold_grounding(
         "artifact_id": artifact_id,
         "message": report["reason"],
         "audited_source": audited_source,
+        "workflow_blocking": False,
         **report,
     }
-    if audited_source == "draft_preview":
-        out["message"] += (
-            "\n⚠️ 本次审的是你传入的**草稿**（还没有任何已提交承诺）。"
-            "freeze 门与收尾校验会按 create_claim / prereg 的实际提交重审 —— "
-            "把 rationale 写进提交本身，别只写在传参里。"
-        )
-    if draft_preview is not None and draft_preview.get("passed") and not report["passed"]:
-        out["message"] += (
-            "\n⛔ 分歧：你传入的草稿能通过，但**已提交的承诺集**没过（审计以"
-            "提交为准）。修法不是再传一遍参数，而是用 create_claim / 重新保存"
-            "未冻结 prereg，让提交本身带上完整 threshold_rationale。"
-        )
-        out["draft_preview_passed"] = True
+    if draft_preview is not None:
+        out["draft_preview_passed"] = draft_preview["passed"]
     return out
 
 
 register_tool(
     ToolDefinition(
         name="audit_threshold_grounding",
-        description=(
-            "审计假说 **threshold 依据**（数值）或 **定性/存在性判据**。\n\n"
-            "- 数值比较（> < >= <= == !=）或纯数字 threshold："
-            "须有 literature/theory/pilot 等 threshold_rationale + scientific_meaning；"
-            "禁止拍脑袋比例。\n"
-            "- 定性/存在性（comparison=qualitative|exists|not_exists）："
-            "不要求编数字；须写清可观察判据（criterion 或 threshold 文字）。\n\n"
-            "**Use when**：补全 falsifier 并 save pre_registration 草稿后、"
-            "**freeze_artifact 之前**（必调）；validate 前再确认。\n"
-            "passed=false → 补依据或改 comparison 分支并重 save 未冻结 prereg；"
-            "禁止无依据数字 freeze；禁止为过门禁硬编伪精确阈值。"
-        ),
+        internal_only=True,
+        description="Observe the scientific basis of thresholds in saved commitments or a supplied draft.",
         parameters_schema={
             "type": "object",
             "properties": {

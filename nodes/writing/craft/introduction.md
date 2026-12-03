@@ -1,27 +1,5 @@
-# 引言
+# Introduction
 
-三段式的论证动作（领地 → 缺口 → 占领），可以分多段，但顺序不变。
+Explain the scientific problem and why its answer matters to the intended reader. Read the closest relevant studies: what is already established, what remains uncertain, and which alternative explanations are live. Define the precise advance the present evidence supports; do not infer novelty from an empty local knowledge base.
 
-## 领地（两到三段）
-- 从领域的重要性写到本文关心的具体子问题，每段一个层次，逐步收窄。
-- 引文献是为了立起「现状」，不是为了展示读过多少。每段引用 3 到 6 篇，句子里要说这些工作**做到了什么**，不是「有人研究了 X [1-8]」。
-- 与本文对象直接相关的工作要点名：它们的方法、它们的结论、它们和本文的差别。
-
-## 缺口（一段）
-- 用一句话把缺口逼出来：「上述工作分别覆盖了 A、B、C，但没有在同一口径下比较 A×B×C 的协同影响」。
-- 缺口要是本文真能补的，不要立一个本文也补不了的大旗。
-
-## 占领（一到两段）
-- 说清本文要回答的问题与最有证据的发现。一个主问题足够时不扩成问题清单；必要且相依的子问或用户明确要求的多问可以保留。
-- 说明方法和哪些成果对这条论证必要；项目里独立但非必要的方向不因已经完成就自动进入正文，其去向记在提纲与作者备注中，保留原证据。
-- 方法一句概括：用什么工具、什么对象、什么规模。
-- 贡献列表，编号，每条具体到可验证：「构建了……统一实验矩阵（6 拓扑 × 4 策略 × 2 算法 × 4 网络，768 个单元）」而不是「进行了系统评估」。
-- 可选：一句文章组织。
-
-## 不要
-- 不提前报告详细结果数字（趋势性的可以）。
-- 不写「随着……的发展」开头。
-- 不把方法细节写进引言。
-
-## 输出格式
-以 \section{引言} 开头，需要小节时用 \subsection。引用用 \cite{key}，key 只能用给你的参考文献列表里的。
+Lead the reader from a consequential question through the specific gap to the present approach and finding. Prior work should do argumentative work, not form a citation catalogue. Broader significance must follow from the supported result. Write a coherent narrative in the requested language and revise it when the main result or its scope changes.

@@ -1,0 +1,186 @@
+{
+  "source_url": "https://mirrors.ctan.org/macros/latex/contrib/revtex.zip",
+  "retrieved_on": "2026-11-30",
+  "archive_sha256": "5a5ebc9831ae219b2bcf2f8b408dc07a55a9e244af1317f1f25ca187daa40d82",
+  "files": [
+    {
+      "path": "upstream/revtex/aip/aipguide4-2.tex",
+      "sha256": "6359a23f5eaabae9182a045967e462a0da7d8a463807a8df0a8e78f7b108898e"
+    },
+    {
+      "path": "upstream/revtex/aip4-2.dtx",
+      "sha256": "f4b679e2de0959d4a2f0e8376a1e197ace280593b04102f94b822b1ecdf805d9"
+    },
+    {
+      "path": "upstream/revtex/ltxfront.dtx",
+      "sha256": "c3d5bb86d520bdc28e0567990cf2fbca3febe8a553347a4971593f11514bbf63"
+    },
+    {
+      "path": "upstream/revtex/revtex-bst.dtx",
+      "sha256": "66377d2606c0fb6f45106b5edc5f6cf648b654fa5c3b213e6f310385ee4257ca"
+    },
+    {
+      "path": "upstream/revtex/auguide/docs.sty",
+      "sha256": "8c69c2682edd6f0be6c6acb340623fefd469db9390f4163ff90fbc03defb0987"
+    },
+    {
+      "path": "upstream/revtex/auguide/summary4-2.tex",
+      "sha256": "fcbc0b781bbe7e5654915d2c929c86f3051ce45917a86310e672244b1bd2509e"
+    },
+    {
+      "path": "upstream/revtex/auguide/auguide4-2.tex",
+      "sha256": "6ae95a6c99da71f33e2c406d53d3a3f1a573c8e2b386c2ce8eddc173b46a21a4"
+    },
+    {
+      "path": "upstream/revtex/revtex4-2.dtx",
+      "sha256": "6575bfb049e828aee4c672462e0bfd795df1b485e9d731c04cd1862069f56254"
+    },
+    {
+      "path": "upstream/revtex/sample/aip/aiptemplate.tex",
+      "sha256": "0db73a65d38c80ddd2e1f877bf1939e1194e190b044cec07e460a72b092ee952"
+    },
+    {
+      "path": "upstream/revtex/sample/aip/aipsamp.bib",
+      "sha256": "fd5070e090819f67bd739939089f9c1cfe36021e48bf2fa1b86348d7f950280e"
+    },
+    {
+      "path": "upstream/revtex/sample/aip/aipsamp.tex",
+      "sha256": "bd67303f6988fefa1a0953706e67c16e33460a305db5bf52953a90fa60e55541"
+    },
+    {
+      "path": "upstream/revtex/sample/sor/sorsamp.bib",
+      "sha256": "fd5070e090819f67bd739939089f9c1cfe36021e48bf2fa1b86348d7f950280e"
+    },
+    {
+      "path": "upstream/revtex/sample/sor/sorsamp.tex",
+      "sha256": "dccd247e3c32adc586c5679f3979c6de9d3dc87a7a423a95bc293caa60c30e95"
+    },
+    {
+      "path": "upstream/revtex/sample/sor/sortemplate.tex",
+      "sha256": "03a07d5e11b9dd0b479bf31db62bda57858cc39bafa98c61b029e05e71d1c5f3"
+    },
+    {
+      "path": "upstream/revtex/sample/aps/apssamp.tex",
+      "sha256": "9d813074afa316ce205cb7c69583b8b70ab4961084ca9626f36aff1aaa4b36ec"
+    },
+    {
+      "path": "upstream/revtex/sample/aps/apssamp.bib",
+      "sha256": "3b2c3d8cfbe4bd01270054d2aace435616535e74c8ce9484829fd1de1a8ce4b2"
+    },
+    {
+      "path": "upstream/revtex/sample/aps/apstemplate.tex",
+      "sha256": "39193cf43fe558ceb605e150310ae06e59600124748815d62b9269a508f4702c"
+    },
+    {
+      "path": "upstream/revtex/sample/aapm/aapmtemplate.tex",
+      "sha256": "701a6c8173795065f7a29b8c15371798975a3c1b0c6ff822dcca1c64e9a9304c"
+    },
+    {
+      "path": "upstream/revtex/sample/aapm/aapmsamp.bib",
+      "sha256": "e0bb6865dd1974cad531b858cb1fe88c26c70cd72daeb2159840721223c013c3"
+    },
+    {
+      "path": "upstream/revtex/sample/aapm/aapmsamp.tex",
+      "sha256": "1ec23375ea84e41a62e3f36f024e511572ba82bd443da7710e8e3ebf309a5c5d"
+    },
+    {
+      "path": "upstream/revtex/ltxgrid.dtx",
+      "sha256": "9b54b52a02c534cd56e58d98a8450a00e96612a12c06427d714781cbf02d16a3"
+    },
+    {
+      "path": "upstream/revtex/ltxdocext.dtx",
+      "sha256": "18c213551a20e419ad3efc993e73977308128fefe1c40af9fab7fc9da2676c7d"
+    },
+    {
+      "path": "upstream/revtex/aps/apsguide4-2.tex",
+      "sha256": "2f1a46c0cbb9c836eca2d876a08b67e2a980210a901213e678153f2ac9d9508d"
+    },
+    {
+      "path": "upstream/revtex/ltxutil.dtx",
+      "sha256": "b5ac7a4dd94a23079f6a6659927e39b4638a8854e9ac3d8af5f99e63b6c1834a"
+    },
+    {
+      "path": "upstream/revtex/README",
+      "sha256": "b047d33f9a7c79d990bcc9627baff23e2aa154fc57b2b129b7d593c8cb9c12c0"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/revsymb4-2.sty",
+      "sha256": "7614d7446d929f49917e54c8590d7ff7408572a9d2d293d209ea718540947d3e"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/aip4-2.rtx",
+      "sha256": "c9be497e89fcdc0a27174351d8ee5c94a2ed9a6057acfd5e62795e6a544b00de"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/ltxgrid.sty",
+      "sha256": "18c9dc3288f8eebbb9401eab5deb6f378954da29b4176a12be3ae3567b5dae7f"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/aps4-2.rtx",
+      "sha256": "52d33501cae6dfdf339efeb2a79fda0a2780d1d39d96b61a1c6a6311da6ca05e"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/aps11pt4-2.rtx",
+      "sha256": "f0ad65dcca6ed1352c3edda5b086b678301bce743a6ac44e69d4dc34a114a6de"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/aps10pt4-2.rtx",
+      "sha256": "0cc5d7fab6ffd59ba5779f9ddfad990cb8a71438ea390277bafff1824bbcb8e4"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/apsrmp4-2.rtx",
+      "sha256": "d467dd7ef50ce824be8034c503a11a5b4552d7f71d7272c71f590f31a9612549"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/ltxutil.sty",
+      "sha256": "847d54f1b7a5cab3edccdb0ae2efd2d03f49c18f7b0e0cef8eff1f34ef63d63f"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/revtex4-2.cls",
+      "sha256": "58727044fa47fff2663615774f8f24baab978944bbc55f84f8dc08ef91f67358"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/ltxfront.sty",
+      "sha256": "99e79d9d491f87c7ecf59eede97dd2a91c210519e57da1144ad618766c774ee2"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/ltxdocext.sty",
+      "sha256": "0d6c5b939cb9421ab807432ed38b157c7819fb22890ead33ed0150c1f1093a57"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/sor4-2.rtx",
+      "sha256": "8cb5df1cf2acbd88b062cca8178d4c9f17bbcecdf8478ca385dc702c56349a5a"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/aps12pt4-2.rtx",
+      "sha256": "ed800427c862eee9fec9c705ca7fb1d82dc1f6abee5598257653e89d875e94bd"
+    },
+    {
+      "path": "upstream/tds/tex/latex/revtex/aapm4-2.rtx",
+      "sha256": "fbc3d8ff0fb508fd024a678be32249ea904688a1fee0a2665b88ef2afdf788cc"
+    },
+    {
+      "path": "upstream/tds/bibtex/bst/revtex/apsrmp4-2.bst",
+      "sha256": "39cdccedb1b2716c1df2b5da403ab9e7cb29aa67957bf73160ab52b798835fa4"
+    },
+    {
+      "path": "upstream/tds/bibtex/bst/revtex/aipnum4-2.bst",
+      "sha256": "e69b7e6656784ef660ea243d9417fce5fc72742b084dc9775943c9dcfa714598"
+    },
+    {
+      "path": "upstream/tds/bibtex/bst/revtex/apsrev4-2.bst",
+      "sha256": "68e8c6680907dfe0c5a0126eb5eb917952150feca2eb6c56042fdd7f7e79aa97"
+    },
+    {
+      "path": "upstream/tds/bibtex/bst/revtex/aapmrev4-2.bst",
+      "sha256": "e2a5ba3a29860e15cfd601b989886d2331019ff55e057ae72340774eec031c33"
+    },
+    {
+      "path": "upstream/tds/bibtex/bst/revtex/aipauth4-2.bst",
+      "sha256": "8683493417cb86a0e6fb7f8cd4fd7087b1a653eeaeab34ab347f6f7da6528d81"
+    }
+  ],
+  "note": "Unmodified upstream source assets. Documentation PDFs and sample images omitted; no sample scientific content is installed into manuscripts.",
+  "runtime_archive_source_url": "https://cdn.journals.aps.org/test/345f0cd4-cab7-4271-9a46-7331fb57618a/revtex-tds-2023-05-30.zip",
+  "runtime_archive_sha256": "2e749b136da5a551acb2d150dc186182cd5ee28d98570acff017f604f398bfc9"
+}

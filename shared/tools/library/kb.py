@@ -26,6 +26,8 @@
 """
 from __future__ import annotations
 
+from core.study_history import working_study_scope
+
 import json
 from typing import Any
 
@@ -79,6 +81,65 @@ async def _create_concept(
         return {"status": "error", "error": str(e)}
 
 
+async def _mark_concept_for_review(
+    state: State,
+    concept_id: str,
+    expected_revision: int,
+    reasoning: str,
+    evidence_ids: list[str],
+    **_: Any,
+) -> dict:
+    """Review the concept version actually read, retaining its content and history."""
+    if type(expected_revision) is not int or expected_revision < 1:
+        return {"status": "error", "error": "expected_revision must be a positive integer"}
+    if not isinstance(reasoning, str) or not reasoning.strip():
+        return {"status": "error", "error": "reasoning is required"}
+    if not isinstance(evidence_ids, list) or not 1 <= len(evidence_ids) <= 32:
+        return {"status": "error", "error": "Provide 1 to 32 existing KB evidence IDs"}
+    record = state.get_kb_record("concepts", concept_id)
+    if record is None:
+        return {"status": "error", "error": "Concept does not exist"}
+    if record.get("scope") == "org":
+        return {"status": "error", "error": "Organization concept review requires the organization correction workflow"}
+    entities = {"chunk": "chunks", "experiment": "experiments", "claim": "claims"}
+    for evidence_id in evidence_ids:
+        entity = entities.get(evidence_id.split("_", 1)[0]) if isinstance(evidence_id, str) else None
+        if not entity or state.get_kb_record(entity, evidence_id) is None:
+            return {"status": "error", "error": "Evidence ID is not an existing chunk, experiment or claim"}
+    try:
+        updated = state.update_lifecycle(
+            "concepts", concept_id,
+            status_change={"to_status": "needs_review", "expected_revision": expected_revision,
+                           "evidence_ids": list(dict.fromkeys(evidence_ids))},
+            reasoning=reasoning.strip(),
+        )
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
+    if updated is None:
+        return {"status": "error", "error": "Concept does not exist"}
+    landed = state.get_kb_record("concepts", concept_id)
+    return {"status": "success", "id": concept_id, "new_status": "needs_review",
+            "reviewed_revision": expected_revision, "revision": landed.get("revision")}
+
+
+register_tool(
+    ToolDefinition(
+        name="mark_concept_for_review",
+        description=("将项目内与来源条件冲突的 concept 标为待复审，保存原文和历史并移出默认检索。"
+                     "先 get_kb_record 核对当前 revision，提供来源证据与理由；版本已变化时重新读取。"
+                     "claim 的 concept_ids 表示关联，概念复审需逐项核对实际来源。"),
+        parameters_schema={"type": "object", "properties": {
+            "concept_id": {"type": "string"},
+            "expected_revision": {"type": "integer", "minimum": 1},
+            "reasoning": {"type": "string", "minLength": 1},
+            "evidence_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 32},
+        }, "required": ["concept_id", "expected_revision", "reasoning", "evidence_ids"]},
+        risk_level="medium",
+    ),
+    _mark_concept_for_review,
+)
+
+
 from core.kb_promotion import KNOWLEDGE_CARD_FIELDS as _CARD_FIELDS
 
 register_tool(
@@ -99,7 +160,7 @@ register_tool(
             "metric / domain / task / person / group\n"
             "  - canonical_name：normalize 后用作 id 来源；大小写/标点不影响\n"
             "  - attributes：dict，按 type 不同字段不同（如 person 有 affiliations，dataset 有 size/modality）\n"
-            "  - scope：通常不传，框架按 concept_type 默认 org（全部 concept 都默认共享）；涉密时可 'project'\n\n"
+            "  - scope：通常不传，默认 project；跨项目共享通过既有 org 晋升流程\n\n"
             "**返回**：`{id, scope, created}`。created=False 表示同名 concept 已存在，aliases/attributes 自动 merge。"
         ),
         parameters_schema={
@@ -163,11 +224,7 @@ async def _create_claim(state: State, claim_text: str, claim_type: str,
     out = await write_claim(state, claim_text, claim_type, **fields)
     if out.get("status") == "success" and fields.get("adoption") == "proposed":
         out["adoption"] = "proposed"
-        out["note"] = (
-            "这是提案期假说，已如实记 adoption=proposed（不是已采纳的断言）。"
-            "承诺的正式落点仍是预注册（未冻结改草稿；已冻结走 save_artifact("
-            "amendment_reason=...) 修订链）；裁决落 research_state 后框架在 "
-            "Analysis 收尾自动投影成已采纳 claim。")
+        out["note"] = "工作假设已保存。若此假设属于特定事前方案，可在该方案下另行记录其约定。"
     return out
 
 
@@ -252,25 +309,11 @@ async def write_claim(
     if hypothesis_id is not None and str(hypothesis_id).strip():
         rec["hypothesis_id"] = str(hypothesis_id).strip()
 
-    # v3.1（审计 高危#4）：hypothesis 的 prereg_chunk_id 不只验非空 ——
-    # 该 chunk 必须真实存在（引用不存在的 id 是契约违约）。来源 artifact 是否
-    # 已 freeze 则**如实入账**而不拦：chunk 已带 origin_artifact_frozen /
-    # version / content_hash 钉死了当时的事实，claim 标 prereg_frozen 让下游
-    # （experiment 启动闸只认冻结的预注册）与终审看得见。
-    if claim_type == "hypothesis" and not (hypothesis_id or "").strip():
-        # RFC 2026-08-18：hypothesis claim 的身份挂在 (预注册身份, 问题 id) 上。
-        # 缺 hypothesis_id 就退回按措辞寻址 —— 修订会产生平行 claim、旧判据
-        # 永远清不掉（#395-2）。契约必须送到调用方：合法取值就是预注册里的
-        # 问题/假说 id。
-        return {
-            "status": "error",
-            "error": (
-                "hypothesis 类 claim 必须带 hypothesis_id（预注册里的问题/假说 "
-                "id，如 'H1' / 'Q2'）。它是这条 claim 的身份锚：同一 id 在预注册"
-                "修订后重新 create_claim 会**原地更新**同一条 claim（保留修订"
-                "历史），而不是造出并存的重复 claim。"
-            ),
-        }
+    if claim_type == "hypothesis":
+        if not rec.get("hypothesis_id"):
+            return {"status": "error", "error": "请给出稳定的 hypothesis_id（如 H1）。若已选用研究协议，请沿用其中的问题编号。"}
+        if not prereg_chunk_id:
+            rec["working_study_scope"] = working_study_scope(state)
     if claim_type == "hypothesis" and prereg_chunk_id:
         prereg_chunk = state.get_kb_record("chunks", prereg_chunk_id)
         if prereg_chunk is None:
@@ -332,10 +375,7 @@ async def write_claim(
         if "prereg_frozen" in rec:
             out["prereg_frozen"] = rec["prereg_frozen"]
             if not rec["prereg_frozen"]:
-                out["note"] = (
-                    f"prereg chunk {prereg_chunk_id!r} 的来源预注册**尚未冻结**，"
-                    "已如实记 prereg_frozen=false。冻结（freeze_artifact）仍然欠着："
-                    "experiment 只认冻结后的预注册，未冻结的判据事后可改、不构成承诺。")
+                out["note"] = "所引方案为可修订的设计稿。保留此版本引用，其他研究工作照常进行。"
         return out
     except SchemaValidationError as e:
         return {"status": "error", "error": str(e)}
@@ -358,8 +398,8 @@ register_tool(
             "  - empirical：观测/测量得出的结论（最常用；理论推导也归此，"
             "推导链写进 claim_text）\n"
             "  - methodological：关于'怎么做'的可复用结论（配方、踩过的坑、参数选择理由）\n"
-            "  - hypothesis：★仅 _curator 采纳时写入。必须有 prereg_chunk_id + "
-            "predicted_outcome —— 承诺本体在冻结的 pre_registration 里\n"
+            "  - hypothesis：用稳定 hypothesis_id 跟踪待检验命题；可按需关联精确方案和 "
+            "predicted_outcome\n"
             "  - synthesis：多 claim 聚出的高阶结论（sources 须含 ≥ 2 个 claim_id）\n"
             "  - dead_end：已知不通的路（必填 dont_repeat_reason）。它会被 reviewer "
             "机械比对，防别的项目再走一遍\n\n"
@@ -406,7 +446,7 @@ register_tool(
                                    "pre_registration 时返回值里的 `chunk_id`（冻结即登记，"
                                    "不需要再调别的登记工具）"},
                 "hypothesis_id": {"type": "string",
-                    "description": "(hypothesis only) 必填。预注册里的问题/假说 id（如 'H1'/'Q2'）——"
+                    "description": "(hypothesis only) 必填。本项目内稳定的问题/假说 id（如 'H1'/'Q2'）——"
                                    "这是 claim 的**身份锚**：预注册修订后用同一 id 重新 create_claim "
                                    "会原地更新同一条 claim（带修订历史），不会产生并存的重复 claim"},
                 "predicted_outcome": {"type": "string",
@@ -752,6 +792,12 @@ async def _update_claim_status(
         "session_flips_so_far": state.hook_state.get(
             "session_claim_flips", {}).get(claim_id, 0),
     }
+    if new_status == "needs_review" and isinstance(updated.get("concept_ids"), list):
+        ids = list(dict.fromkeys(cid for cid in updated["concept_ids"]
+                                 if isinstance(cid, str) and cid.startswith("concept_")))
+        result["related_concept_ids_to_check"] = ids[:20]
+        result["related_concepts_truncated"] = len(ids) > 20
+        result["concept_review_note"] = "按原始来源核对关联概念的 description/attributes。确认存在条件冲突后，可用 mark_concept_for_review 记录概念复审。"
     if _verdict_downgrade_note:
         result["landed_status"] = updated["status"]
         result["authority_note"] = _verdict_downgrade_note
@@ -854,6 +900,7 @@ async def _search_kb(
     source_contains: str | None = None,
     include_invalid: bool = False,
     projection: str = "summary",
+    conditions: dict | None = None,
     **_: Any,
 ) -> dict:
     # entity_type 不传 = 全景仪表盘（原 kb_overview）。「看大势」和「按条件找」
@@ -862,15 +909,15 @@ async def _search_kb(
         return frame_payload(await _kb_overview(state, recent_n=recent_n), via="kb")
     # entity_type / projection 的枚举由 parameters_schema 声明，派发口核一次。
     records = state.list_kb(entity_type, scope_filter=scope)
-    q = query.strip().lower() if query else ""
-
+    # A request for the review queue is an explicit historical/governance read,
+    # not an invitation to put these claims back into normal task context.
+    review_queue = status_filter == "needs_review"
     out: list[dict] = []
     for r in records:
         # 默认隐藏 invalid status
-        if not include_invalid:
-            if entity_type == "claims" and r.get("status") in ("refuted", "superseded"):
-                continue
-            if entity_type == "concepts" and r.get("status") in ("merged_into", "deprecated"):
+        if not (include_invalid or review_queue):
+            from core.knowledge_retrieval import is_current
+            if not is_current(r):
                 continue
 
         # type filter
@@ -906,23 +953,21 @@ async def _search_kb(
             if not any(source_contains in str(s) for s in srcs):
                 continue
 
-        # text query
-        if q:
-            blob = " ".join(str(r.get(k, "")) for k in
-                            ("canonical_name", "description", "claim_text",
-                             "experiment_text", "text"))
-            if q not in blob.lower():
-                continue
-
         out.append(r)
-        if len(out) >= limit:
-            break
+
+    from core.knowledge_retrieval import retrieve
+    found = retrieve(state, entity_type, query, records=out, limit=limit,
+                     scope=scope, include_invalid=include_invalid or review_queue, conditions=conditions)
+    out = found["records"]
 
     # 有界投影 + token 预算：保证单次结果与 KB 总量无关（根因修复 2026-07 —— curator
     # dreaming 一次 limit=200 拉回 159 条全量 claim = 83k tokens 顶爆 context）。
     # summary（默认）只返回摘要行；full 超预算自动降级。想看全文用 get_kb_record。
     from shared.lib.kb_result_budget import budget_kb_search
     result = budget_kb_search(out, entity_type, projection=projection)
+    result["total_matched"] = found["total_matched"]
+    result["retrieval_health"] = found["health"]
+    result["truncated"] = result["truncated"] or found["total_matched"] > len(out)
     # 兼容旧 caller：保留 count 字段（= returned）。
     result["count"] = result["returned"]
     # KB 里存的是外部来源与历史记录（#730）：读进对话只许走数据框，入库见证一并呈现。
@@ -951,7 +996,8 @@ register_tool(
             "  - scope：'project'/'org'/None（None=跨两层 union）\n"
             "  - confidence_min/max：[0,1] 区间过滤（仅 claims）\n"
             "  - status_filter：'open'/'provisional'/'validated' 等\n"
-            "  - include_invalid：默认 False（隐藏 refuted/superseded）\n"
+            "  - include_invalid：默认 False（隐藏 refuted/superseded/needs_review 与未采纳提案）；"
+            "显式 status_filter='needs_review' 可读取复审队列，不会将它们恢复为正常知识\n"
             "  - **projection**：'summary'（默认，每条只回 id + 一行摘要 + 关键字段）"
             "/ 'full'（回全量 record）。**先 summary 扫，再对想深读的具体 id 用 "
             "`get_kb_record` 拿全文**——像用搜索引擎先看标题摘要再点开。full 模式"
@@ -989,6 +1035,7 @@ register_tool(
                     "description": "找 records 引用任一这些 concept_id"},
                 "source_contains": {"type": "string",
                     "description": "(claims only) sources 子串过滤如 'arxiv:2401'"},
+                "conditions": {"type": "object", "description": "请求的实验条件；精确匹配优先，缺失和冲突明确标注"},
                 "include_invalid": {"type": "boolean", "default": False,
                     "description": "包括 refuted/superseded/deprecated"},
             },
@@ -1299,15 +1346,47 @@ async def _get_kb_record(
     state: State,
     entity: str,
     kb_id: str,
+    revision: int | None = None,
+    offset: int = 0,
+    limit: int = 12000,
     **_: Any,
 ) -> dict:
     # entity 枚举由 parameters_schema 声明（enum=ENTITIES），派发口核一次。
-    rec = state.get_kb_record(entity, kb_id)
+    if offset and revision is None:
+        return {"status": "error", "error": "分页续读必须带上一页返回的 revision，避免拼接不同修订"}
+    rec = state.get_kb_record(entity, kb_id, revision=revision)
     if rec is None:
         return {"status": "error",
                 "error": f"找不到 {entity}/{kb_id}（已被 supersede 或不存在）"}
+    evidence_status = None
+    if entity == "claims":
+        from core.knowledge_retrieval import evidence_view
+        view = evidence_view(state, rec)
+        evidence_status = {"needs_review": view["needs_review"], "n_sources": len(view["links"]),
+            "outdated_sources": [str(s)[:160] for s in view["outdated_sources"][:5]],
+            "unresolved_sources": [str(s)[:160] for s in view["unresolved_sources"][:5]],
+            "current_version_unchecked": sum(link.get("current_version_check") == "source_project_not_open" for link in view["links"]),
+            "citation_versions_known": sum(bool(link.get("version_known")) for link in view["links"])}
     # 同 search_kb：数据框 + 读时见证（#730）。
-    return frame_payload({"status": "success", "entity": entity, "record": rec},
+    import json
+    body = json.dumps(rec, ensure_ascii=False)
+    limit = max(256, min(int(limit), 16000))
+    offset = max(0, int(offset))
+    if len(body.encode()) > limit or offset:
+        raw = body.encode()
+        # Offsets are bytes; preserve whole UTF-8 codepoints for exact reassembly.
+        if offset > len(raw) or (offset < len(raw) and raw[offset] & 0xC0 == 0x80):
+            return {"status": "error", "error": "offset must be a UTF-8 boundary returned as next_offset"}
+        page = raw[offset:offset + limit].decode(errors="ignore")
+        next_offset = offset + len(page.encode())
+        return frame_payload({"status": "success", "entity": entity, "kb_id": kb_id,
+            "revision": rec.get("revision", 0), "record_json_page": page, "offset": offset,
+            "total_bytes": len(raw), "truncated": next_offset < len(raw),
+            "evidence_status": evidence_status,
+            "read_ref": {"entity": entity, "kb_id": kb_id, "revision": rec.get("revision", 0),
+                         "offset": next_offset, "limit": limit} if next_offset < len(raw) else None,
+            "next_offset": next_offset if next_offset < len(raw) else None}, via="kb")
+    return frame_payload({"status": "success", "entity": entity, "record": rec, "evidence_status": evidence_status},
                          via="kb", source=str(rec.get("source") or "") or None)
 
 
@@ -1331,6 +1410,9 @@ register_tool(
                     "description": "concepts / claims / experiments / chunks"},
                 "kb_id": {"type": "string",
                     "description": "KB record id（如 'claim_abc123'）"},
+                "revision": {"type": "integer", "minimum": 0, "description": "历史修订；省略读取当前版本"},
+                "offset": {"type": "integer", "minimum": 0, "description": "大型记录分页的 next_offset"},
+                "limit": {"type": "integer", "minimum": 256, "maximum": 16000},
             },
             "required": ["entity", "kb_id"],
         },
@@ -2405,36 +2487,12 @@ _VERDICT_TO_CLAIM_STATUS = {
 }
 
 
-def _latest_prereg_artifact(state: State) -> tuple[str, dict] | None:
-    """本项目当前版的预注册 (artifact_id, record)。与 frozen_questions 同一选法：
-    同身份取 version 最大。"""
-    best: tuple[int, str, dict] | None = None
-    for entry in state.list_artifacts(artifact_type="pre_registration"):
-        rec = state.read_artifact(entry["id"])
-        if not isinstance(rec, dict):
-            continue
-        try:
-            version = int(rec.get("version") or 1)
-        except (TypeError, ValueError):
-            version = 1
-        if best is None or version > best[0]:
-            best = (version, entry["id"], rec)
-    return (best[1], best[2]) if best else None
-
-
-def _prereg_chunk_id(state: State, prereg_id: str) -> str | None:
-    """冻结预注册登记出来的 chunk（同一 artifact 取最新版）。"""
-    best: tuple[int, str] | None = None
-    for ch in state.list_kb("chunks"):
-        if ch.get("origin_artifact_id") != prereg_id or not ch.get("origin_artifact_frozen"):
-            continue
-        try:
-            version = int(ch.get("origin_artifact_version") or 0)
-        except (TypeError, ValueError):
-            version = 0
-        if best is None or version > best[0]:
-            best = (version, str(ch.get("id")))
-    return best[1] if best else None
+def _prereg_chunk_id(state: State, aid: str, version: int) -> str | None:
+    for chunk in state.list_kb("chunks"):
+        if (chunk.get("origin_artifact_id") == aid and chunk.get("origin_artifact_frozen")
+                and str(chunk.get("origin_artifact_version")) == str(version)):
+            return chunk["id"]
+    return None
 
 
 async def _evidence_chunk_ids(state: State, evidence: Any) -> list[str]:
@@ -2471,7 +2529,8 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
     返回每条问题的处置（也写进 transcript 事件 `kb_claim_projected`），让
     "投影了没有、落成了什么"是可查的事实而不是日志里的一句话。
     """
-    from core.prereg_commitments import frozen_questions
+    from core.prereg_commitments import parse_questions
+    from core.study_history import pinned_protocol
 
     meta = research_state.get("metadata") if isinstance(research_state, dict) else None
     rows = (meta or {}).get("hypotheses") if isinstance(meta, dict) else None
@@ -2479,21 +2538,14 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
         return []
     version = (meta or {}).get("version")
 
-    prereg = _latest_prereg_artifact(state)
-    if prereg is None:
-        state.append_transcript("kb_claim_projection_skipped", reason="no_pre_registration")
+    selector = meta.get("protocol_version") or {}
+    selected = pinned_protocol(state, selector) if selector else None
+    if selector and not selected:
+        state.append_transcript("kb_claim_projection_skipped", reason="selected_version_unavailable")
         return []
-    prereg_id, _prereg_rec = prereg
-    prereg_chunk = _prereg_chunk_id(state, prereg_id)
-    if prereg_chunk is None:
-        reg = await _kb_register_artifact_as_chunk(state, artifact_id=prereg_id)
-        prereg_chunk = str(reg.get("chunk_id") or "") or None
-    if prereg_chunk is None:
-        state.append_transcript("kb_claim_projection_skipped",
-                                reason="prereg_not_chunked", prereg_id=prereg_id)
-        return []
-
-    questions = frozen_questions(state)
+    prereg_id, record = selected or (None, {})
+    prereg_chunk = _prereg_chunk_id(state, prereg_id, record["version"]) if selected else None
+    questions = parse_questions(record.get("content") or "")
     outcomes: list[dict] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -2502,10 +2554,15 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
         verdict = str(row.get("status") or "").strip().lower()
         q = questions.get(qid)
         outcome: dict[str, Any] = {"hypothesis_id": qid, "verdict": verdict}
-        if q is None or not q.is_hypothesis or verdict not in _VERDICT_TO_CLAIM_STATUS:
+        proposition = (q.proposition if q and q.is_hypothesis else "") or str(row.get("proposition") or "").strip()
+        bound = bool(q and q.is_hypothesis)
+        if bound and not prereg_chunk:
+            outcomes.append({**outcome, "action": "skipped", "reason": "selected_version_not_chunked"})
+            continue
+        if not proposition or verdict not in _VERDICT_TO_CLAIM_STATUS:
             # 不带命题的问题没有 claim 可立；withdrawn 等不是裁决。
             outcome["action"] = "skipped"
-            outcome["reason"] = ("no_proposition" if q is None or not q.is_hypothesis
+            outcome["reason"] = ("no_proposition" if not proposition
                                  else f"verdict_{verdict or 'empty'}_not_projected")
             outcomes.append(outcome)
             state.append_transcript("kb_claim_projected", **outcome)
@@ -2518,17 +2575,18 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
             (c for c in state.list_kb("claims")
              if c.get("claim_type") == "hypothesis"
              and str(c.get("hypothesis_id") or "").upper() == qid
-             and c.get("prereg_artifact_id") == prereg_id),
+             and (c.get("prereg_artifact_id") == prereg_id if bound else
+                  c.get("working_study_scope") == working_study_scope(state))),
             None,
         )
-        criteria = "\n".join(item.describe() for item in q.closure) or q.proposition
+        criteria = ("\n".join(item.describe() for item in q.closure) if bound else "") or str(row.get("falsification_criteria") or "")
         created = {"status": "success", "id": existing["id"], "created": False} if existing else await write_claim(
             state,
-            claim_text=q.proposition,
+            claim_text=proposition,
             claim_type="hypothesis",
             hypothesis_id=qid,
-            prereg_chunk_id=prereg_chunk,
-            predicted_outcome=q.proposition,
+            prereg_chunk_id=prereg_chunk if bound else None,
+            predicted_outcome=proposition,
             falsification_criteria_text=criteria,
             sources=await _evidence_chunk_ids(state, row.get("evidence")),
             orphan_reason=(

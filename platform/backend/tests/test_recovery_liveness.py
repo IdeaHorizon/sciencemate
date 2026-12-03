@@ -9,7 +9,7 @@ session_not_recoverable（E2E v13 实测：9 个 MD 全跑完、数据在磁盘�
 本文件曾经全是 inspect.getsource 的**文本断言**，结果：判据函数的 import
 写错了模块（local_execution 而非 harness_sessions），运行时必 ImportError，
 而这些文本断言**全绿** —— 测的是"源码里写了这个词"，不是"这条路走得通"。
-现在一律走真入口 recover_stale_session，用真 DB 对象。
+通过同一会话恢复入口验证，不新建会话或 Git 分支。
 """
 
 import uuid
@@ -64,7 +64,7 @@ async def _fixture(db, *, stale_reason: str, execution_kernel="formal_harness"):
         workspace_id="w",
         project_id=str(project.id),
         session_id=session_id,
-        status="stale_unknown",
+        status="waiting_human",
         summary={
             **({} if execution_kernel is _OMIT else {"executionKernel": execution_kernel}),
             "staleReason": stale_reason,
@@ -76,138 +76,53 @@ async def _fixture(db, *, stale_reason: str, execution_kernel="formal_harness"):
     return user, project, session_id
 
 
-async def _recover(db, user, project, session_id):
-    return await sessions_service.recover_stale_session(
-        db, user=user, project=project, source_session_id=session_id
-    )
+@pytest.mark.asyncio
+@pytest.mark.parametrize("death", ["harness_process_gone", "app_server_restart", "oom", "unknown"])
+async def test_lost_execution_reopens_the_same_session_without_a_git_fork(
+    db_session, monkeypatch, death
+):
+    user, project, session_id = await _fixture(db_session, stale_reason=death)
+    source = await db_session.get(SessionProjection, session_id)
+    source.git_worktree_path = "/existing/research/worktree"
+    source.git_branch = "session/existing"
+    source.git_head_commit_sha = "a" * 40
+    source.platform_context_snapshot = {"modelBackend": {"id": "selected-model"}}
+    source.research_settings_snapshot = {"setting": "preserved"}
+    original = (source.git_worktree_path, source.git_branch, source.git_head_commit_sha,
+                source.platform_context_snapshot, source.research_settings_snapshot)
 
-
-def _detail_code(exc: HTTPException) -> str:
-    return exc.detail["code"] if isinstance(exc.detail, dict) else str(exc.detail)
+    async def gone(*args, **kwargs):
+        raise HarnessSessionStaleError("worker was lost")
+    monkeypatch.setattr("app.services.harness_sessions.assert_conversation_runtime_available", gone)
+    resumed, abandoned = await sessions_service.resume_stale_session(
+        db_session, user=user, project=project, session_id=session_id)
+    assert resumed is source and resumed.session_id == session_id
+    assert abandoned
+    assert (resumed.git_worktree_path, resumed.git_branch, resumed.git_head_commit_sha,
+            resumed.platform_context_snapshot, resumed.research_settings_snapshot) == original
 
 
 @pytest.mark.asyncio
-async def test_runtime_lost_with_unlabelled_death_is_recoverable(db_session, monkeypatch):
-    """死因标签不是 app_server_restart，但运行时确实接不上 → 必须放行。
-
-    这就是 E2E v13 卡住的现场：harness 子进程没了，标签对不上，用户被
-    409 指过来又被 409 挡回去。
-    """
-    user, project, session_id = await _fixture(db_session, stale_reason="harness_process_gone")
-
-    async def probe(*args, **kwargs):
-        raise HarnessSessionStaleError("harness runtime is gone")
-
-    monkeypatch.setattr(
-        "app.services.harness_sessions.assert_conversation_runtime_available", probe
-    )
-
-    with pytest.raises(HTTPException) as caught:
-        await _recover(db_session, user, project, session_id)
-    # 被资格门放行了，栽在下一道（缺 base revision）——这正是我们要的证据
-    assert _detail_code(caught.value) == "recovery_context_incomplete"
-
-
-@pytest.mark.asyncio
-async def test_live_runtime_is_not_recoverable(db_session, monkeypatch):
-    """还能接着跑 → 不给恢复（否则平白开出一条分叉）。"""
-    user, project, session_id = await _fixture(db_session, stale_reason="harness_process_gone")
-
-    async def probe(*args, **kwargs):
-        return None  # 活着
-
-    monkeypatch.setattr(
-        "app.services.harness_sessions.assert_conversation_runtime_available", probe
-    )
-
-    with pytest.raises(HTTPException) as caught:
-        await _recover(db_session, user, project, session_id)
-    assert _detail_code(caught.value) == "session_not_recoverable"
-
-
-@pytest.mark.asyncio
-async def test_legacy_app_server_restart_still_recoverable_without_probe(db_session, monkeypatch):
-    """老路径不依赖活性探测：探测说"活着"也照旧认 app_server_restart 标记。"""
+async def test_live_runtime_is_never_forked_or_abandoned(db_session, monkeypatch):
     user, project, session_id = await _fixture(db_session, stale_reason="app_server_restart")
-
-    async def probe(*args, **kwargs):
+    async def live(*args, **kwargs):
         return None
-
-    monkeypatch.setattr(
-        "app.services.harness_sessions.assert_conversation_runtime_available", probe
-    )
-
+    monkeypatch.setattr("app.services.harness_sessions.assert_conversation_runtime_available", live)
     with pytest.raises(HTTPException) as caught:
-        await _recover(db_session, user, project, session_id)
-    assert _detail_code(caught.value) == "recovery_context_incomplete"
+        await sessions_service.resume_stale_session(
+            db_session, user=user, project=project, session_id=session_id)
+    assert caught.value.detail["code"] == "session_runtime_alive"
 
 
 @pytest.mark.asyncio
-async def test_probe_blowing_up_is_fail_closed(db_session, monkeypatch):
-    """判据自身出错（含 import 写错这种）→ 不放行，而不是默认放行。"""
-    user, project, session_id = await _fixture(db_session, stale_reason="harness_process_gone")
-
-    async def probe(*args, **kwargs):
-        raise RuntimeError("probe itself is broken")
+async def test_probe_failure_cannot_mutate_the_session(db_session, monkeypatch):
+    user, project, session_id = await _fixture(db_session, stale_reason="unknown")
+    async def broken(*args, **kwargs):
+        raise RuntimeError("probe broken")
 
     monkeypatch.setattr(
-        "app.services.harness_sessions.assert_conversation_runtime_available", probe
+        "app.services.harness_sessions.assert_conversation_runtime_available", broken
     )
-
-    with pytest.raises(HTTPException) as caught:
-        await _recover(db_session, user, project, session_id)
-    assert _detail_code(caught.value) == "session_not_recoverable"
-
-
-@pytest.mark.asyncio
-async def test_a_run_without_execution_kernel_is_still_recoverable(db_session, monkeypatch):
-    """`executionKernel` 没写过 ≠ 不是本平台跑的。
-
-    这个字段在很多 run 上根本没被写进 summary。恢复判据原来要求它 **等于**
-    "formal_harness"，于是那些 run 永远通不过 —— 恢复入口对它们等于不存在。
-
-    2026-08-22 实测：一条 writing run 的 worker 死在 `running` 上，平台连续
-    见证了 6 次（summary.runtimeWitness 6 条，条条 app_server_restart /
-    observedStatus=running），6 次都没能按自己的见证放行恢复，只因为这个字段
-    是 None。同时 cancel 那一侧正确地拒绝伪造它够不到的运行时状态 —— 两道闸
-    各自都对，合起来把 run 永久焊死。
-
-    `mark_orphaned_harness_runs` 早就把同一个 bug 修成了"只用来排除别的内核"。
-    这条测试钉住两边同款。
-    """
-    user, project, session_id = await _fixture(
-        db_session, stale_reason="app_server_restart", execution_kernel=_OMIT
-    )
-
-    async def probe(*args, **kwargs):
-        return None  # 探针说"接得上" —— 老路径不依赖它
-
-    monkeypatch.setattr(
-        "app.services.harness_sessions.assert_conversation_runtime_available", probe
-    )
-
-    with pytest.raises(HTTPException) as caught:
-        await _recover(db_session, user, project, session_id)
-    # 走到 recovery_context_incomplete 就说明**恢复资格这道门过了**
-    # （这个 fixture 故意没给 git 基线）。要是资格没过，
-    # 报的会是 session_not_recoverable。
-    assert _detail_code(caught.value) == "recovery_context_incomplete"
-
-
-@pytest.mark.asyncio
-async def test_another_kernel_is_still_excluded(db_session, monkeypatch):
-    """放宽不等于放弃：明确标着别的内核的 run 仍然不归这条路管。"""
-    user, project, session_id = await _fixture(
-        db_session, stale_reason="app_server_restart", execution_kernel="local_demo"
-    )
-
-    async def probe(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(
-        "app.services.harness_sessions.assert_conversation_runtime_available", probe
-    )
-
-    with pytest.raises(HTTPException) as caught:
-        await _recover(db_session, user, project, session_id)
-    assert _detail_code(caught.value) == "session_not_recoverable"
+    with pytest.raises(RuntimeError, match="probe broken"):
+        await sessions_service.resume_stale_session(
+            db_session, user=user, project=project, session_id=session_id)

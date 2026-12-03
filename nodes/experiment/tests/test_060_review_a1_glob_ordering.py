@@ -86,12 +86,13 @@ def test_sufficient_glob_candidates_do_not_require_repairing_unselected_failure(
         assert evidence["producers"] == [ids["good"]]
         assert [row["path"] for row in evidence["selected_objects"]] == [str(good)]
         objects = [row for row in evaluation["checks"] if row.get("assessment_kind") == "delivery_object"]
-        assert [row["evidence"]["path"] for row in objects] == [str(good)]
+        assert objects == [], 'An optional glob observation does not implicitly declare delivered objects.'
         assert not evaluation["gaps"], evaluation
         assert obligations.obligations_path(state).read_bytes() == frozen_a
 
         closed = runner.run(finish._finish(
             state, outcome="success", summary="One valid candidate was produced; the optional failed candidate is not delivered.",
+            deliverables=[{'path': str(good)}],
             verification=verification,
         ))
         rows = led.records()

@@ -83,7 +83,10 @@ def test_the_message_tells_a_bad_record_from_a_missing_id(tmp_path) -> None:
     # 坏记录那条不许被说成"找不到"
     bad_line = next(ln for ln in message.splitlines() if "half_written" in ln)
     assert "找不到" not in bad_line, "记录坏了被说成找不到 → 模型会去核对 id 然后原地打转"
-    assert "重新产出" in message or "重跑" in message, "要给出真正的下一步"
+    assert "list_artifacts" in message and "原始项目文件" in message
+    assert "找不到这个 id" in next(ln for ln in message.splitlines() if "never_existed" in ln)
+    assert "没有启动子节点" in message
+    assert "重新产出" not in message and "重跑" not in message
 
 
 def test_auto_resolution_skips_malformed_records(tmp_path) -> None:

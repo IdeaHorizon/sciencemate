@@ -63,6 +63,7 @@ async def query(user: User, project_id: str, entity: str, *,
         "op": "kb_query",
         "request_id": f"kb-{uuid4().hex}",
         "project_id": project_id,
+        "workspace_dir": _workspace_dir(project_id),
         # 读哪一层。`org` = 全组织共用的那一份（晋升上去的知识），和"某个项目的"
         # 是两件事，所以说出来而不是靠 project_id 空不空推。
         "scope": scope,
@@ -91,6 +92,7 @@ async def stats(user: User, project_id: str, *, scope: str = "project") -> dict[
         "op": "kb_query",
         "request_id": f"kb-{uuid4().hex}",
         "project_id": project_id,
+        "workspace_dir": _workspace_dir(project_id),
         "scope": scope,
         "home_dir": str(_home_dir(user)),
         "org_home": str(the_org_home(user.institution_id)),
@@ -113,6 +115,7 @@ async def resolve_proposal(user: User, project_id: str, proposal_id: str, *,
         "op": "kb_resolve_proposal",
         "request_id": f"kb-{uuid4().hex}",
         "project_id": project_id,
+        "workspace_dir": _workspace_dir(project_id),
         "home_dir": str(_home_dir(user)),
         "org_home": str(the_org_home(user.institution_id)),
         "proposal_id": proposal_id,
@@ -251,3 +254,12 @@ async def _ask(request: dict[str, Any], *,
         child_env=harness_subprocess_env(root),
         timeout_s=_TIMEOUT_SECONDS,
     )
+
+
+def _workspace_dir(project_id: str) -> str | None:
+    if not project_id:
+        return None
+    from app.services.project_repository import get_project_repository
+    repository = get_project_repository()
+    root = repository.project_path(project_id)
+    return str(repository.session_path(project_id, "knowledge-view")) if root.is_dir() else None

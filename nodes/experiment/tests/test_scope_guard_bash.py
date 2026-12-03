@@ -816,24 +816,24 @@ def test_safe_write_file_requires_scope_before_writer_or_parent_creation(
     assert target.parent.exists() is False
 
 
-def test_safe_write_file_uses_same_path_authorization(monkeypatch):
+def test_safe_write_file_refuses_readonly_dependency_before_writer(monkeypatch):
     st = _mk_state()
-    # A fake writer must not manufacture permission to write /etc. Exercise
-    # the node approval inside Core ownership, with a read-only dependency.
+    # Core ownership is necessary, but it does not override an explicit
+    # readonly dependency role or justify an unfulfillable approval.
     dependency = sb.experiment_output_dir(st, "runtime") / "dependency"
     st.hook_state["path_roles"] = {"dependency_root": str(dependency)}
     target = str(dependency / "config.txt")
 
+    calls = []
     async def fake_write(state, path, content, create_dirs=True, **kwargs):
+        calls.append(path)
         return {"status": "success", "path": path}
 
     monkeypatch.setattr(sb, "_orig_write_file", fake_write)
-    first = asyncio.run(sb._safe_write_file(st, target, "x"))
-    assert first["status"] == "pause"
-
-    second = asyncio.run(resume_result(st, first, sb._safe_write_file, {"path": target, "content": "x"}))
-    assert second["status"] == "success"
-    assert asyncio.run(sb._safe_write_file(st, target, "x"))["status"] == "pause"
+    result = asyncio.run(sb._safe_write_file(st, target, "x"))
+    assert result["status"] == "error", result
+    assert "pause_event" not in result
+    assert calls == []
 
 
 def test_python_scope_guard_does_not_offer_unenforceable_global_authorization():
@@ -858,9 +858,6 @@ def test_python_scope_guard_does_not_treat_subprocess_argv_as_write_target():
         "subprocess.run(['/usr/bin/python', '--version'], check=False)"
     )
     assert sb._scope_guard_python(st, code) is None
-    highrisk = sb._unified_highrisk_gate(
-        st, code, mode="python", tool="safe_execute_python", kind="python")
-    assert highrisk is not None and highrisk["status"] == "pause"
 
 
 def test_python_scope_guard_does_not_treat_open_read_mode_as_write():
@@ -1012,36 +1009,19 @@ def test_external_python_cwd_capability_is_obtainable_through_public_hitl(
     ]
 
 
-def test_python_source_pause_names_the_registered_public_tool(
-    tmp_path,
-) -> None:
+def test_python_source_label_in_core_write_domain_adds_no_tool_approval(tmp_path) -> None:
     state = _mk_state("python-source-tool-name")
-    worktree = tmp_path / "source-worktree"
+    worktree = sb.experiment_output_dir(state, "runtime", create=True) / "source-worktree"
     worktree.mkdir()
-    subprocess.run(["git", "init", "-q", str(worktree)], check=True)
     target = worktree / "model.py"
     state.hook_state["path_roles"] = {
-        "source_worktree_root": {
-            "path": str(worktree),
-            "writable": True,
-        },
+        "source_worktree_root": {"path": str(worktree), "writable": True},
     }
-    code = (
-        "from pathlib import Path\n"
-        f"""Path({str(target)!r}).write_text("changed")"""
-    )
+    assert _core_sandbox.model_path_is_writable(state, target)
+    code = f"from pathlib import Path\nPath({str(target)!r}).write_text('changed')"
 
-    first = sb._scope_guard_python(state, code)
-
-    assert first is not None and first["status"] == "pause"
-    assert first["pause_event"]["metadata"]["tool"] == "safe_execute_python"
-    assert "工具：safe_execute_python" in first["pause_event"]["context"]
-
-    async def check(state, code):
-        return sb._scope_guard_python(state, code) or {"status": "success"}
-    result = asyncio.run(resume_result(state, first, check, {"code": code}))
-    assert result["status"] == "success"
-    assert sb._scope_guard_python(state, code) is not None
+    for comment in ("", "# revised explanation\n"):
+        assert sb._scope_guard_python(state, comment + code) is None
 
 
 @pytest.mark.parametrize(
@@ -1054,24 +1034,22 @@ def test_python_source_pause_names_the_registered_public_tool(
         "rg --pre=/tmp/hf-sentinel needle .",
     ],
 )
-def test_public_bash_blocks_embedded_process_launchers_before_spawn(
-    monkeypatch,
+def test_public_bash_observes_embedded_launchers_without_method_refusal(
+    tmp_path, monkeypatch,
     command,
 ) -> None:
-    state = _mk_state("embedded-launcher")
+    from nodes.experiment.tests.test_python_bounded_execution import _state
+    state, work = _state(tmp_path)
     calls = []
-
-    async def forbidden(*_args, **_kwargs):
+    async def execute(*args, **kwargs):
         calls.append(True)
-        raise AssertionError("内嵌启动器必须在任何执行入口前拒绝")
-
-    monkeypatch.setattr(sb, "_exec_and_log", forbidden)
-
-    result = asyncio.run(sb._safe_run_bash(state, command, timeout=10))
-
-    assert result["status"] == "error"
-    assert result["blocker"]["kind"] == "embedded_process_launcher"
-    assert calls == []
+        return {"status": "success", "returncode": 0, "stdout_tail": "", "stderr_tail": ""}
+    monkeypatch.setattr(sb, "_exec_and_log", execute)
+    result = asyncio.run(sb._safe_run_bash(state, command, cwd=str(work), timeout=10))
+    assert result["status"] == "success", result
+    assert calls == [True]
+    events = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
+    assert any(event.get("event") == "bash_static_observations" for event in events)
 
 
 def test_framework_guard_exception_blocks_payload_even_with_bypass(monkeypatch):

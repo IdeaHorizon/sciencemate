@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import shlex
 import sys
 from pathlib import Path
@@ -157,11 +158,16 @@ def test_changing_file_to_check_keeps_the_same_objects_provenance(tmp_path, prov
     original_a = obligations.obligations_path(state).read_bytes()
     original_inputs = copy.deepcopy(state.hook_state["node_inputs"])
     payload_before = copy.deepcopy(_payload_starts(state))
-    # Keep the first call unsealed even for the positive control. Correcting
-    # the method must preserve source facts; only the task assessment changes.
+    # A wrong optional marker is an observation. Actual source provenance
+    # independently constrains the explicitly delivered object.
     first = _finish(state, _verification(state, expect="WRONG_EXPECTED_MARKER"))
-    assert first.get("status") == "success_unsupported", first
-    assert delivery_transaction.read_manifest(state) is None
+    if provenance == 'unknown':
+        assert first.get("status") == "success_unsupported", first
+        assert delivery_transaction.read_manifest(state) is None
+    else:
+        assert first.get('status') == 'success', first
+        clean = json.loads(state.read_artifact(first['artifact_ids']['clean_results'])['content'])
+        assert any(not c['passed'] and not c['required'] for c in clean['evaluation']['checks'])
 
     corrected = _finish(state, _verification(state, include_file=False))
 

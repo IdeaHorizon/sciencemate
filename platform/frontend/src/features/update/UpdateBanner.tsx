@@ -16,11 +16,11 @@ import { useT } from "@/shared/i18n";
  * 重启之后端口会变、壳会把窗口指到新地址，所以这一页只需要说「正在重启」，
  * 不用自己刷新。重启回来的第一屏说一次「已更新到 X（原 Y）」，点「知道了」不再提。
  *
- * 下载校验与即将重启这两段用 `UpdateProgress`（转圈 + 一句话 + 过了几秒）—— 和关于页同一份。
+ * 下载校验与即将重启这两段用 `UpdateProgress`（真实下载进度与当前阶段）—— 和关于页同一份。
  */
 export function UpdateBanner() {
   const t = useT();
-  const { status, phase, problem, elapsedSeconds, install, restart, acknowledge } = useUpdate();
+  const { status, phase, problem, progress, install, restart, acknowledge } = useUpdate();
 
   const available = status?.available_version;
   const staged = status?.staged_version;
@@ -33,7 +33,7 @@ export function UpdateBanner() {
 
   return (
     <div className="update-banner" role="status">
-      {needsReinstall && phase === "idle" ? (
+      {needsReinstall && !staged && phase === "idle" ? (
         <>
           <span>{t({ zh: "有新版本 {version}，这次需要重新安装。", en: "Version {version} is available and needs a fresh install." }, { version: available ?? "" })}</span>
           {status?.reinstall_url ? (
@@ -41,7 +41,12 @@ export function UpdateBanner() {
           ) : null}
         </>
       ) : phase === "installing" || phase === "restarting" ? (
-        <UpdateProgress phase={phase} version={available ?? staged} elapsedSeconds={elapsedSeconds} />
+        <UpdateProgress phase={phase} version={available ?? staged} progress={progress} />
+      ) : staged ? (
+        <>
+          <span>{t({ zh: "更新 {version} 已下载，重启后生效。", en: "Update {version} is downloaded and takes effect after a restart." }, { version: staged })}</span>
+          <button type="button" onClick={() => void restart()}>{t({ zh: "重启完成更新", en: "Restart to finish updating" })}</button>
+        </>
       ) : justUpdated && phase === "idle" ? (
         <>
           <span>{sayItWasUpdated(justUpdated.from, justUpdated.to, t)}</span>
@@ -49,11 +54,6 @@ export function UpdateBanner() {
             <a href={justUpdated.notes_url} target="_blank" rel="noreferrer">{t({ zh: "查看更新内容", en: "What's new" })}</a>
           ) : null}
           <button type="button" onClick={() => void acknowledge()}>{t({ zh: "知道了", en: "Got it" })}</button>
-        </>
-      ) : staged && !available ? (
-        <>
-          <span>{t({ zh: "更新 {version} 已就绪，重启后生效。", en: "Update {version} is ready; it takes effect after a restart." }, { version: staged ?? "" })}</span>
-          <button type="button" onClick={() => void restart()}>{t({ zh: "立即重启", en: "Restart now" })}</button>
         </>
       ) : (
         <>

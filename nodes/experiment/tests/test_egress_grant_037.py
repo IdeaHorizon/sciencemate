@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import importlib
 import json
@@ -185,7 +187,7 @@ def _drive(state, llm, answer: str) -> int:
                         # The official harness must now park instead of claiming
                         # completion; stop the probe through its real Core owner.
                         assert waiting["decision"]["code"] == "closure_manifest_missing", waiting
-                        state.hook_state["kill_signal"] = {"reason": "network probe inspected", "requested_by": "test"}
+                        _test_cancellation.execution_for(state).interrupt({"reason": "network probe inspected", "requested_by": "test"})
                     await asyncio.sleep(0.01)
                 return task.result()
         finally:

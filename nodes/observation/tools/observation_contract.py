@@ -1,99 +1,15 @@
-"""observation 节点的产物契约 —— 写入门与冻结门。
+"""Preserve observational records and attach honest, nonblocking diagnostics.
 
-## 这个节点防的原罪和 experiment 不是同一个
-
-experiment 是**干预式**取证：让世界（或它的模型）发生一件本不会发生的事。它的
-原罪是**伪造执行** —— 没跑说跑了、改了输出。所以它的闸围绕"这个数真是这次运行
-产的"：可回放解析、输出 hash、执行记录。
-
-observation 是**检视式**取证：世界已经把记录留下了，系统性地去看。它的原罪是
-**摘樱桃** —— 只捡支持自己的材料。伪造执行那套闸在这里一条也拦不住摘樱桃：
-每条引用都真实存在、每个 DOI 都解析得开，照样可以只挑对自己有利的那七条。
-
-## 但纪律不能只有一套 —— 那会把这个节点做成"只会做系统性综述的节点"
-
-第一版把"协议先冻再取证"当成了**所有** observation run 的硬闸。那默认了一件
-事：**你开工前就知道自己在找什么**。
-
-这对系统性综述 / meta-analysis 成立，对整类研究不成立 —— 扎根理论明确要求范畴
-从材料里涌现而**不能**预设；史学考据常常是顺着线索走的；数据探索的价值恰恰在
-撞见没预期的模式。硬要它们先冻协议，等于把发现型研究全判成不合规。
-
-那正是 experiment 那个病的同款：experiment 的闸默认"研究 = 跑计算实验"，而
-第一版 observation 的闸默认"研究 = 做系统性综述"。
-
-## 正确的分法：两种模式，纪律不同但都硬
-
-    exploratory（发现）   不要求冻协议 —— "什么算相关"本来就是这一趟要找的
-                          ⛔ **机械禁止勾除闭合条目**
-                          产物是 findings：新模式、证据张力、涌现的新问题
-
-    confirmatory（兑现）  必须先冻协议，覆盖度必须有分母
-                          ✅ 可以勾除闭合条目
-
-分完之后纪律**比原来更硬**，因为它对上了真正的认识论红线：**不能用生成假设的
-那批材料去确证同一个假设**。第一版要求人人先冻协议，反而把这条红线糊掉了 ——
-它让"先探索后确证"这条唯一诚实的路径无法表达，于是探索只能伪装成确证。
-
-`exploratory` + 写了 `closure_discharges` = 硬拒。这一条就是 anti-HARKing 在
-取样这一侧的机械形态。
-
-## findings 是一等产物，不是副产品
-
-英国饮食那趟最有价值的一段思考是：发现两条 claim 互相矛盾，并找到第三条作为
-理论中介协调它们。第一版设计里它只是一条 guideline —— 不是产物、不进 KB、
-writing 读不到。
-
-所以 findings 进契约：每条挂证据、声明推理类型，**溯因型必须列竞争解释**。
-"我想到的唯一解释"不是结论。
-
-## 两道门怎么分（2026-08-23 重划）
-
-判据**一个字都不重写**：两道门调同一批函数，冻结门查的是写入门的超集。
-分界线是**这一条判得动判不动，以及绕过它有多大破坏**：
-
-| | 写入门（每次 save，必经） | 冻结门（freeze 时，自愿） |
-|---|---|---|
-| 查什么 | 只看这份 draft 自己就能判的 | 要**对照项目其他事实**才能判的 |
-| 具体 | mode 合法、取样纪律痕迹、findings 结构、探索不许勾账、覆盖度算术 | 勾账键对不对得上冻结 prereg、confirmatory 的协议与分母 |
-
-⚠️ 为什么 anti-HARKing 那条必须站在**写入面**：`core.prereg_commitments.
-_scan_result_metadata` 收兑现记录时**不看产物冻没冻** —— 它按类型
-（`carries_discharge_ledger`）扫全部产物的 metadata。所以一份 exploratory 记录
-只要写了 `closure_discharges`、哪怕从不调 `freeze_artifact`，那些勾账**照样进账本**。
-把这条挂在冻结门上，等于留了一条"不冻结就什么都不查"的近路 —— 与 2026-08-23
-derivation 那次事故（模型 9 次 check_step、2 次 save、0 次 freeze）同一个形状。
-
-**闸放哪层按对手是谁推。对手是"不冻结就交付"，闸就不能只长在冻结上。**
-
-## 判据形态：问数据，不问自证
-
-闸全部走"字段必须存在且非空"而不是"某个布尔标记是不是 true" —— 框架文档已写明
-后者"逼着每个工具自己写一个 passed: true，判据变成自证"。
-
-空判定的唯一实现在 `shared/lib/metadata_contract`：`0` 与 `False` 是**合法取值**
-（真的什么都没排除时 `n_excluded: 0` 就是对的），把它当"没填"会逼模型编一个
-非零数字出来 —— 闸反过来制造它要防的行为。
-
-⚠️ 这些闸只保证**纪律的痕迹在**，不保证研究**做得好**。后者是语义判断，归
-reviewer。这条边界不许被"多加几个闸更严格"的直觉侵蚀：闸一旦开始查内容质量，
-就会重演"门要一个形式、模型就生产这个形式"（英国饮食那趟 846 万 tokens 的病）。
-
-## 不在这里的：credibility 与 verdicts
-
-它们**不是 metadata 契约**，是正文的段落（`## Verdict` / `## Credibility`，
-见 harness 的 expected_outputs）。2026-08-19 QC 退役时，那两条
-`artifact_content_regex`（查正文有没有 Credibility 段、有没有裁决词）被翻译成了
-`required_metadata` 里的两个 metadata 键 —— **换了执法位置，也换了字段的落点**，
-而给模型的契约没跟着改。后果是模型每份记录写两遍（正文一份、metadata 一份），
-两份必然各自演化；而 `metadata.verdicts` 全仓**没有任何读者**（writing 的输入
-审计查的是 `closure_discharges` 或单数 `verdict`，实测 5 份真跑无一写单数）。
-
-裁决的落点是正文与 `closure_discharges`，不是再复制一个键。
+Saving/freezing raw work is independent of research quality. Confirmation claims
+are resolved against actual source/protocol identities; unresolved declarations
+remain claims and cannot enter the commitment ledger. Source identity is not
+scientific support. Display contracts describe optional consumers, not evidence.
 """
 from __future__ import annotations
 
 import csv
+import hashlib
+from copy import deepcopy
 import io
 import json
 import math
@@ -291,12 +207,12 @@ def _frozen_closure_keys(state: Any) -> set[str]:
         return set()
 
 
-def audit_observation_log(state: Any, artifact_id: str) -> dict[str, Any]:
+def audit_observation_log(state: Any, artifact_id: str, *, record: dict | None = None) -> dict[str, Any]:
     """冻结前审计 —— 写入门那套的**超集**，加上要对照项目事实才能判的两条。
 
     返回 {passed, mode, missing, reasons}，不抛异常。
     """
-    record = state.read_artifact(artifact_id)
+    record = record if record is not None else state.read_artifact(artifact_id)
     if not isinstance(record, dict) or record.get("type") != _LOG_TYPE:
         return {
             "passed": False, "mode": None, "missing": [], "advisories": {},
@@ -362,43 +278,18 @@ from shared.tools.library.artifacts_extra import (  # noqa: E402
 #: 契约与拒绝是同一件事的两面 —— 渲染进模型真正调用的那个工具的说明里，
 #: 而不是只在被拒时才出现（「契约必须送到调用方」）。
 _SAVE_CONTRACT = {
-    "mode": (
-        f"{'/'.join(KNOWN_MODES)} 之一。exploratory=发现（不要求先冻协议，"
-        "⛔**不许**写 closure_discharges / measured_metrics）；"
-        "confirmatory=兑现（协议先冻、覆盖度带分母，可以勾账）。"
+    "mode": "Optional scientific context: exploratory or confirmatory. A label is not proof of confirmation.",
+    "coverage / adversarial_search / findings": (
+        "Record actual selection, coverage, counterevidence and findings where known. "
+        "Missingness and inconsistent counts remain visible quality observations, not a refusal to save."
     ),
-    "coverage.sources_consulted": "看了哪些源 —— 哪怕在探索，也要能说清视野覆盖到哪。",
-    "adversarial_search.queries": (
-        "主动找反证用的反向 query。**找不到反证是结论，找都没找不是** —— "
-        "两者在结果上都表现为「没有反证材料」，只有过程记录能区分。"
-        "一条都没找到就写 n_contradicting_found: 0（合法取值，别编一个非零数）。"
-    ),
-    "findings": (
-        "这一趟**看到了什么**，结构化。每条挂 statement + evidence + "
-        "inference_type（descriptive / inductive / abductive）；"
-        "**溯因型必须列 competing_explanations** —— 我想到的唯一解释不是结论。"
+    "closure_discharges / measured_metrics": (
+        "Optional declarations keyed to actual prospective commitments. Only actual protocol and "
+        "source identities can bind these declarations; unresolved fields are preserved as "
+        "claimed_confirmatory_fields, never counted as verified or fulfilled merely by a label. "
+        "No full receipt block must be copied."
     ),
 }
-
-
-#: 拒绝必须给出**正路** —— 只说"不许"，调用方唯一能做的就是重试。
-#: 两道门拒的是同一条规则，出口说明就只能有一份。
-_EXPLORATORY_WAY_OUT = (
-    "exploratory 模式不许写 closure_discharges / measured_metrics —— "
-    "探索产出交给 Analysis 立成研究问题、冻结闭合条件，"
-    "再起一趟 confirmatory run 兑现。"
-)
-
-
-def _way_out(reasons: dict[str, str]) -> str:
-    """只在真的撞上那条规则时才讲它的正路。
-
-    无条件附上等于给每次拒绝都塞一段不相干的话：confirmatory 少写了个分母，
-    却被告知"exploratory 不许勾账" —— 报错一旦开始讲不相干的规则，
-    调用方就学会跳过报错正文。
-    """
-    hit = {"exploratory_cannot_close", "exploratory_cannot_measure"} & set(reasons)
-    return _EXPLORATORY_WAY_OUT if hit else ""
 
 
 def _record_advisories_on_draft(draft: dict, advisories: dict[str, str]) -> None:
@@ -415,49 +306,158 @@ def _record_advisories_on_draft(draft: dict, advisories: dict[str, str]) -> None
         metadata["advisories"] = merged
 
 
-def _observation_log_save_gate(state, draft: dict) -> dict[str, Any]:
-    audit = audit_record_shape((draft or {}).get("metadata"))
-    _record_advisories_on_draft(draft, audit["advisories"])
-    if not audit["reasons"]:
-        return {}
-    return {
-        "failures": dict(audit["reasons"]),
-        "missing": audit["missing"],
-        "mode": audit["mode"],
-        "advisories": audit["advisories"],
-        "hint": (
-            "这份记录**长什么样**是每次写入都查的（冻结是自愿动作，不能把纪律"
-            "挂在自愿动作上）。metadata 必须含 mode；取样纪律痕迹与 findings "
-            "结构（statement + evidence；abductive 列 competing_explanations）"
-            "缺了会照存盘、如实记进 metadata.advisories。"
-            + _way_out(audit["reasons"])
-        ),
+def _resolve_source_record(state, reference: str) -> tuple[dict | None, dict | None]:
+    """Read a real artifact/raw KB chunk; summaries and prose IDs are not receipts."""
+    try:
+        record = state.read_artifact(reference)
+    except Exception:
+        record = None
+    if isinstance(record, dict) and isinstance(record.get("content"), str):
+        kind = "artifact"
+        content = record["content"]
+    else:
+        try:
+            record = state.get_kb_record("chunks", reference)
+        except Exception:
+            record = None
+        if not isinstance(record, dict) or not isinstance(record.get("text"), str):
+            return None, None
+        kind = "kb_chunk"
+        content = record["text"]
+    actual_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    recorded_hash = record.get("content_hash") if kind == "artifact" else record.get("origin_content_hash")
+    if recorded_hash and recorded_hash != actual_hash:
+        return None, {"reference": reference, "status": "identity_conflict", "scope": "source_identity_only"}
+    receipt = {"reference": reference, "kind": kind, "content_hash": actual_hash,
+               "scope": "source_identity_only", "scientific_support": "not_evaluated"}
+    for key in ("type", "version", "produced_by_node_type", "produced_by_run_id", "source", "origin_artifact_id"):
+        if record.get(key) is not None:
+            receipt[key] = record[key]
+    return record, receipt
+
+
+def _reference_from_evidence(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        return str(value.get("artifact_id") or value.get("source_id") or value.get("ref") or "").strip()
+    return ""
+
+
+def _bind_confirmation_sources(state, metadata: dict) -> dict[str, str]:
+    """Keep unauthenticated declarations out of the actual commitment fields."""
+    observations: dict[str, str] = {}
+    bindings: dict[str, Any] = {}
+    previous_bindings = metadata.get("source_bindings")
+    previous_bindings = previous_bindings if isinstance(previous_bindings, dict) else {}
+    mode = str(metadata.get("mode") or "").strip().lower()
+    protocol_ref = str(_dig(metadata, "search_protocol.frozen_ref") or "").strip()
+    protocol, protocol_receipt = _resolve_source_record(state, protocol_ref) if protocol_ref else (None, None)
+    protocol_frozen = bool(protocol and (
+        ((protocol.get("metadata") or {}).get("frozen") and protocol.get("type") == "search_protocol")
+        or (protocol.get("origin_artifact_frozen") and str(protocol.get("origin_artifact_id") or "").startswith("search_protocol__"))
+    ))
+    prior_protocol = previous_bindings.get("search_protocol")
+    if isinstance(prior_protocol, dict) and protocol_receipt and prior_protocol.get("content_hash") != protocol_receipt["content_hash"]:
+        protocol_frozen = False
+        observations["search_protocol.frozen_ref"] = "Protocol content changed since the recorded binding; confirmation identity is unverified."
+    if protocol_receipt:
+        bindings["search_protocol"] = protocol_receipt
+    legal = _frozen_closure_keys(state)
+    try:
+        from core.prereg_commitments import frozen_questions
+        metric_keys = {metric for question in frozen_questions(state).values() for metric in question.metrics}
+    except Exception:
+        metric_keys = set()
+    claims = deepcopy(metadata.get("claimed_confirmatory_fields") or {})
+    if not isinstance(claims, dict):
+        claims = {"previous_claimed_fields": claims}
+    for field in ("closure_discharges", "discharged_closure_items", "measured_metrics", "metric_measurements"):
+        block = metadata.get(field)
+        if not isinstance(block, dict):
+            continue
+        accepted, unresolved = {}, {}
+        for key, entry in block.items():
+            path = f"{field}.{key}"
+            problems = []
+            if mode != CONFIRMATORY:
+                problems.append("mode is not confirmatory")
+            if not protocol_frozen:
+                problems.append("frozen search protocol identity is unverified")
+            known_keys = legal if field in ("closure_discharges", "discharged_closure_items") else metric_keys
+            if key not in known_keys:
+                problems.append("prospective commitment identity is unverified")
+            evidence = entry.get("evidence") if isinstance(entry, dict) else None
+            refs = evidence if isinstance(evidence, list) else [evidence]
+            receipts = []
+            prior = previous_bindings.get(path)
+            prior_hashes = {r.get("reference"): r.get("content_hash") for r in prior if isinstance(r, dict)} if isinstance(prior, list) else {}
+            for item in refs:
+                reference = _reference_from_evidence(item)
+                record, receipt = _resolve_source_record(state, reference) if reference else (None, None)
+                if record is None:
+                    problems.append(f"source identity unavailable or conflicting: {reference or '<missing evidence>'}")
+                elif isinstance(entry, dict) and entry.get("source_hash") and entry["source_hash"] != receipt["content_hash"]:
+                    problems.append(f"source_hash conflicts with actual source: {reference}")
+                elif reference in prior_hashes and prior_hashes[reference] != receipt["content_hash"]:
+                    problems.append(f"source content changed since recorded binding: {reference}")
+                else:
+                    receipts.append(receipt)
+            if problems:
+                unresolved[key] = deepcopy(entry)
+                observations[path] = "; ".join(dict.fromkeys(problems))
+            else:
+                accepted[key] = deepcopy(entry)
+                bindings[path] = receipts
+        if unresolved:
+            previous = claims.get(field)
+            if previous is not None and previous != unresolved:
+                history = metadata.get("confirmatory_claim_history", [])
+                history = history if isinstance(history, list) else [history]
+                history.append({field: previous})
+                metadata["confirmatory_claim_history"] = history
+            claims[field] = unresolved
+        # An empty mapping cannot be mistaken for a discharge by downstream readers.
+        metadata[field] = accepted
+    if claims:
+        metadata["claimed_confirmatory_fields"] = claims
+    metadata["source_bindings"] = bindings
+    return observations
+
+
+def _observe_observation_log(state, record: dict) -> dict[str, Any]:
+    metadata = record.setdefault("metadata", {})
+    if not isinstance(metadata, dict):
+        return {"failures": {"metadata": "metadata must be an object"}}
+    from shared.lib.optional_metadata import retain_unparsed
+    optional_observations = retain_unparsed(metadata,
+        {field: dict for field in ("closure_discharges", "discharged_closure_items",
+                                  "measured_metrics", "metric_measurements")})
+    audit = audit_observation_log(state, "<draft>", record=record)
+    source_observations = _bind_confirmation_sources(state, metadata)
+    _record_advisories_on_draft(record, audit["advisories"])
+    metadata["quality_observations"] = {
+        **audit, "passed": not (audit["reasons"] or audit["missing"] or audit["advisories"] or source_observations or optional_observations),
+        "workflow_blocking": False, "source_observations": source_observations,
+        "scientific_support": "not_evaluated",
+        "optional_field_observations": optional_observations,
     }
+    return {}
+
+
+def _observation_log_save_gate(state, draft: dict) -> dict[str, Any]:
+    return _observe_observation_log(state, draft)
 
 
 def _observation_log_freeze_gate(state, artifact_id, record):
-    audit = audit_observation_log(state, artifact_id)
-    state.append_transcript(
-        "observation_pre_freeze_gate",
-        artifact_id=artifact_id, mode=audit["mode"], passed=audit["passed"],
-        missing=audit["missing"], reasons=audit["reasons"],
-        advisories=audit["advisories"],
-    )
-    if audit["passed"]:
-        return {}
-    mode = audit["mode"]
-    return {
-        "failures": dict(audit["reasons"]),
-        "missing": audit["missing"],
-        "mode": mode,
-        "reasons": audit["reasons"],
-        "advisories": audit["advisories"],
-        "hint": (
-            f"本 run 模式={mode or '未声明'}。metadata 必须含 mode；勾账的键要"
-            "逐字照抄冻结 prereg 里的 `id`，对不上账本一条都不认。"
-            + _way_out(audit["reasons"])
-        ),
-    }
+    snapshot = deepcopy(record)
+    result = _observe_observation_log(state, snapshot)
+    if result.get("failures"):
+        return result
+    metadata = snapshot["metadata"]
+    audit = metadata["quality_observations"]
+    state.append_transcript("observation_pre_freeze_gate", artifact_id=artifact_id, **audit)
+    return {"derived": metadata}
 
 
 def _parse_result_rows(content: Any) -> tuple[list[str], list[dict[str, Any]]]:
@@ -520,17 +520,21 @@ def audit_observation_results_shape(draft: Any) -> dict[str, Any]:
     advisories: dict[str, str] = {}
     table_kind = str(metadata.get("table_kind") or "").strip()
     contract = RESULT_TABLE_CONTRACTS.get(table_kind)
-    if contract is None:
-        failures["table_kind"] = (
-            "metadata.table_kind 必须是 " + " / ".join(sorted(RESULT_TABLE_CONTRACTS))
-        )
+    # Raw observations are not obliged to choose a visualization vocabulary.
+    try:
+        columns, rows = _parse_result_rows(draft.get("content"))
+    except ValueError as exc:
         return {"passed": False, "table_kind": table_kind or None,
-                "failures": failures, "advisories": advisories}
-
-    if metadata.get("schema_version") != 1:
-        failures["schema_version"] = "metadata.schema_version 必须是整数 1"
+                "failures": {"content": str(exc)}, "advisories": {}}
+    if contract is None:
+        if table_kind:
+            advisories["table_kind"] = "Display kind is not recognized; original records remain available."
+        return {"passed": True, "table_kind": table_kind or None,
+                "row_count": len(rows), "columns": columns, "failures": {}, "advisories": advisories}
+    if metadata.get("schema_version") not in (None, 1):
+        advisories["schema_version"] = "Unrecognized display schema version; preserve original evidence."
     if not _is_filled(metadata.get("observation_log_ref")):
-        failures["observation_log_ref"] = "必须指向本轮 observation_log"
+        advisories["observation_log_ref"] = "No linked observation log; source linkage remains unverified."
     roles = (
         metadata.get("field_roles")
         if isinstance(metadata.get("field_roles"), dict)
@@ -724,52 +728,35 @@ def audit_observation_results_shape(draft: Any) -> dict[str, Any]:
 
 def _observation_results_save_gate(state, draft: dict) -> dict[str, Any]:
     audit = audit_observation_results_shape(draft)
+    metadata = draft.setdefault("metadata", {})
+    metadata["quality_observations"] = {**audit, "workflow_blocking": False,
+                                        "scope": "record_format_and_declared_display", "source_linkage": "unverified"}
     _record_advisories_on_draft(draft, audit.get("advisories") or {})
-    if audit["passed"]:
-        return {}
-    return {
-        "failures": audit["failures"],
-        "advisories": audit.get("advisories") or {},
-        "table_kind": audit.get("table_kind"),
-        "hint": (
-            "observation_results 必须是可解析、列真实存在、数值可画的表；"
-            "语义角色/顺序声明/逐行 source_ref 缺了会照存盘、如实记进 "
-            "metadata.advisories。field_roles 只声明列的科学含义，"
-            "颜色、坐标布局和标签位置由 Postprocess 决定。"
-        ),
-    }
+    # A malformed records document is an input error. Display choices and
+    # scientific findings do not confiscate the original observations.
+    failures = {key: value for key, value in audit["failures"].items() if key == "content"}
+    return {"failures": failures, "hint": "Use parseable CSV/TSV or JSON records; visualization metadata is optional."} if failures else {}
 
 
 def _observation_results_freeze_gate(state, artifact_id, record):
     audit = audit_observation_results_shape(record)
-    failures = dict(audit["failures"])
-    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-    log_ref = str(metadata.get("observation_log_ref") or "")
-    linked = state.read_artifact(log_ref) if log_ref else None
-    if not isinstance(linked, dict) or linked.get("type") != _LOG_TYPE:
-        failures["observation_log_ref"] = "冻结前必须能解析到本轮 observation_log"
-    state.append_transcript(
-        "observation_results_pre_freeze_gate",
-        artifact_id=artifact_id,
-        table_kind=audit.get("table_kind"),
-        passed=not failures,
-        failures=failures,
-        advisories=audit.get("advisories") or {},
-    )
-    return {} if not failures else {"failures": failures}
+    state.append_transcript("observation_results_quality_observed", artifact_id=artifact_id,
+                            passed=audit["passed"], failures=audit["failures"],
+                            advisories=audit.get("advisories") or {}, workflow_blocking=False)
+    failures = {key: value for key, value in audit["failures"].items() if key == "content"}
+    return {"failures": failures} if failures else {"derived": {"quality_observations": audit}}
 
 
 _RESULTS_SAVE_CONTRACT = {
     "content": "CSV/TSV 或 JSON records；每行一个可核验观察，不得夹长篇 prose。",
-    "metadata.schema_version": "整数 1。",
+    "metadata.schema_version": "Optional display-format version; raw evidence does not need it.",
     "metadata.table_kind": (
-        "event_timeline / claim_evidence_matrix / categorical_composition / "
-        "diverging_comparison / radar_profile。"
+        "Optional visualization hint; raw observations need not select a chart kind."
     ),
     "metadata.field_roles": (
         "把语义角色映射到真实列名；每种 table_kind 的必需角色由门返回。"
     ),
-    "metadata.observation_log_ref": "本轮 observation_log artifact id。",
+    "metadata.observation_log_ref": "Optional source log reference; omitted links are explicitly unverified.",
     "metadata.<kind>_contract": (
         "顺序、单位、值域等科学语义；不包含颜色或手工坐标布局。"
     ),

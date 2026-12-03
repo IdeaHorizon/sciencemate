@@ -29,7 +29,7 @@ test("nothing is drawn unless there is something to do", () => {
 });
 
 test("install happens before restart, never the other way round", () => {
-  const install = HOOK.indexOf("api.installUpdate()");
+  const install = HOOK.indexOf("api.installUpdate(setProgress)");
   const restart = HOOK.indexOf("api.restartForUpdate()");
   assert.ok(install > 0 && restart > install, "先重启后安装，或少了一步");
 });
@@ -60,7 +60,7 @@ test("after the restart the first screen says it was updated, once", () => {
 
 test("the about page shows progress while updating instead of only greying the button", () => {
   assert.match(PANEL, /updating\s*\?\s*<small><UpdateProgress /, "关于页装的时候没画进度");
-  assert.match(PANEL, /\{updating \? null : staged && !available/, "装的时候还摆着更新按钮 —— 可以重复点");
+  assert.match(PANEL, /\{updating \? null : staged/, "装的时候还摆着更新按钮 —— 可以重复点");
 });
 
 test("a shell change the shell cannot apply itself is said out loud, with a place to go", () => {
@@ -68,7 +68,7 @@ test("a shell change the shell cannot apply itself is said out loud, with a plac
   assert.match(BANNER, /shell_update\?\.needs_reinstall/, "横幅没看 shell_update.needs_reinstall —— 后端算了没人用");
   assert.match(BANNER, /需要重新安装/, "需要重装时没有一句人话");
   assert.match(BANNER, /href=\{status\.reinstall_url\}/, "说了要重装却不给地址 —— 等于没提示");
-  const reinstall = BANNER.indexOf("needsReinstall && phase");
+  const reinstall = BANNER.indexOf("needsReinstall && !staged && phase");
   const updateButton = BANNER.indexOf("void install(");
   assert.ok(reinstall > 0 && reinstall < updateButton, "「需要重装」那条分支排在「现在更新」按钮之后 —— 按钮会先命中");
   assert.match(API, /shell_update: \{ changed: boolean \| null; needs_reinstall: boolean \} \| null;/, "ApiClient 的 UpdateStatus 没带 shell_update");
@@ -76,7 +76,7 @@ test("a shell change the shell cannot apply itself is said out loud, with a plac
 });
 
 test("the client hits the update endpoints", () => {
-  for (const path of ['"/update"', '"/update/install"', '"/update/restart"', '"/update/acknowledge"']) {
+  for (const path of ['"/update"', '/update/install', '"/update/restart"', '"/update/acknowledge"']) {
     assert.ok(API.includes(path), `ApiClient 没有打 ${path}`);
   }
 });

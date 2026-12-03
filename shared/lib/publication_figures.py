@@ -145,11 +145,19 @@ def figure_binding_hash(metadata: dict[str, Any]) -> str:
     if metadata.get("annotated_values_hash_version") == 1:
         payload["annotated_values_hash_version"] = 1
         payload["annotated_values"] = metadata.get("annotated_values")
+    if metadata.get("execution_binding_version") == 1:
+        payload["execution_binding_version"] = 1
+        payload["execution_receipt"] = metadata.get("execution_receipt")
+        payload["render_operation_id"] = metadata.get("render_operation_id")
+    if metadata.get("source_file_binding_version") == 1:
+        payload["source_file_binding_version"] = 1
+        payload["source_files"] = metadata.get("source_files")
+        payload["file_annotated_values"] = metadata.get("file_annotated_values")
     return _hash_json(payload)
 
 
 
-# ── 图上印的数，必须等于它自己声称的出处（#439）──────────────────────────────
+# ── 可选数值注解的核对观察（不授予保存或消费许可）────────────────────────
 
 
 class FigureContradictsItsSource(PublicationFigureError):
@@ -197,12 +205,13 @@ def annotated_value_conflicts(
     源哈希校验抓不到这一类：两边读的**确实是同一份源**，分叉在算法里。
     图上那些数字此前只以像素存在，下游没有任何一方能把它和正文的数放在一起比。
 
-    这道闸要求图记录声明 ``annotated_values``：图上印了哪些数、每个数声称来自
+    可选 ``annotated_values`` 说明图上印了哪些数、每个数声称来自
     哪份产物的哪个字段路径、容差是多少。声明了就逐条比对；**没声明就跳过**
     —— 见 :func:`value_check_at_mint` / :func:`validate_figure_record`，缺席本身
     会被落账、被披露，而不是悄悄放行。
 
-    ``sources`` 是 ``{artifact_id: 已解析的产物内容}``。拿不到某份出处**不算
+    这份清单是观察，不是阻断渲染、保存或消费的门。``sources`` 是
+    ``{artifact_id: 已解析的产物内容}``。拿不到某份出处**不算
     通过**，记一条"够不到出处"；够不到和对得上必须分开
     （相关：观测不到不许当成对得上）。
     """
@@ -267,17 +276,16 @@ VALUE_CHECK_NOT_RUN = (
 def _check_annotated_values(
     metadata: dict[str, Any], sources: Mapping[str, Any] | None,
 ) -> str | None:
-    """图文对账的唯一判据：对不上就抛；没声明返回缺席事实；对上了返回 None。
+    """Return a scientific observation, never permission to save or consume a figure.
 
-    对不上不是充分性问题：图上印的数和它自己声称的出处不一致，是**自相矛盾**
-    （记录完整性，B），所以抛而不是披露。没有声明的按缺席处理 —— postprocess
-    还没开始填这个字段，闸不该因此拦住所有图；但它的缺席必须**看得见**，
-    否则和"查过了、没问题"长得一模一样。
+    Optional annotations can contain an unavailable source, a free-text location,
+    or a genuine numerical disagreement. Keep those facts visible without
+    discarding an executed render or making the model resubmit the same code.
+    File hashes and actual record identity remain independently enforced.
     """
     conflicts = annotated_value_conflicts(metadata, sources)
     if conflicts:
-        raise FigureContradictsItsSource(
-            "图上印的数值与它声称的出处对不上：" + "；".join(conflicts))
+        return "图文数值对账未确认：" + "；".join(conflicts)
     declared = metadata.get("annotated_values")
     # 与 annotated_value_conflicts 同一个「声明了」口径：非空数组。不是数组的
     # 真值（比如一个 dict）那边不比，这边就不许当成「比过了」。
@@ -332,28 +340,11 @@ def value_check_at_mint(
     metadata: dict[str, Any],
     read_artifact: Callable[[str], dict[str, Any] | None],
 ) -> dict[str, Any]:
-    """铸 figure 记录那一刻做图文对账；返回要落进记录的对账账（``ran`` …）。
+    """Keep optional scientific checks in the saved record, without a save gate.
 
-    ## 为什么挂在铸造侧（#439 第二次落地）
-
-    PR#1007 把对账挂在 :func:`validate_figure_record` 上，而它唯一的生产调用方是
-    旧 writing 的 stage 图工具 —— writing 重建（6ba051b14，2026-09-18）把它整个删了，
-    此后对账与「未运行」的披露**哪儿都不发生**。那个调用方还不传 ``sources``，
-    任何一条声明都会被判成「够不到出处」。
-
-    重挂之前量过两条候选路：research_runs/ 下 16 个真跑工作区（yuankk 夹具循环 10 轮 +
-    node20 快照 6 个）共 195 份 figure 记录，**0 份冻结过**
-    —— 冻结门挂上去仍是一道没人走的闸；writing 重建后只扫盘上的图文件、读
-    ``figure__*.md`` 里的 Caption 行，不读记录。每张图都走、又归框架的只有这一处：
-    ``core.state.State.save_artifact``（render_figure 在那里落账）。
-
-    出处读的是这张图声称的那几份：``source_artifact_ids`` ∪ 各条声明的
-    ``source_artifact_id``，按 ``read_artifact`` 读当前版本 —— 铸造那一刻它就是
-    render_figure 刚算完 ``source_hashes`` 的那一版。读不到的不放进来，由
-    :func:`annotated_value_conflicts` 记成「够不到出处」。
-
-    返回 ``{"ran": False, "note": …}``（没声明：缺席落账，不拦）或
-    ``{"ran": True, "checked": [label…]}``；对不上抛 :class:`FigureContradictsItsSource`。
+    Missing declarations, inaccessible fields and disagreements return an
+    unconfirmed observation with the original details. Only a comparison that
+    actually succeeded returns checked labels. None grants scientific approval.
     """
     declared = metadata.get("annotated_values")
     absent = _check_annotated_values(metadata, declared_sources(metadata, read_artifact))
@@ -481,11 +472,9 @@ CHECK_MEANING: dict[str, str] = {
     "record_unreadable": "账本上有这份图记录，盘上读不到它的正文",
 }
 
-#: 修法只有一条路：重新铸。手改文件或记录只会让指纹再对不上一次。
 REMEDY = (
-    "修法：由图表服务（postprocess）用 render_figure 重新出这张图 —— 同一 output_name "
-    "存成新版本，记录与文件一起换新；writing 侧用 request_figures 重派这张图，再 "
-    "read_dossier(part='figures', rebuild=true) 取新文件。不要手改图文件或图记录：指纹会再对不上。"
+    "该记录不能认证当前文件的图题或来源；保留原记录和实际字节，不补写指纹。"
+    "如需新的执行证明，可用 render_figure 保存真实新记录；已有实际文件仍可按其真实状态读取。"
 )
 
 
@@ -499,6 +488,9 @@ class FigureIntegrityFinding:
     detail: str
 
     def message(self) -> str:
+        if self.check == "historical_output":
+            return (f"图记录 {self.record_id}（{self.path}）描述历史输出，不能用它的图题解释当前文件。"
+                    f"{self.detail}。历史指纹保留；当前记录与文件单独核验，无需因此重绘。")
         meaning = CHECK_MEANING.get(self.check, "图记录完整性没过")
         return (f"图 {self.record_id}（{self.path}）不能当真图用：{meaning}"
                 f"【{self.check}】。原话：{self.detail}。{REMEDY}")
@@ -514,6 +506,8 @@ class FigureIntegrityAudit:
 
     checked: list[str] = field(default_factory=list)
     findings: list[FigureIntegrityFinding] = field(default_factory=list)
+    current_files: list[dict[str, Any]] = field(default_factory=list)
+    historical_outputs: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def refused(self) -> dict[str, FigureIntegrityFinding]:
@@ -525,7 +519,9 @@ class FigureIntegrityAudit:
 
     def as_dict(self) -> dict[str, Any]:
         return {"checked": list(self.checked),
-                "findings": [finding.as_dict() for finding in self.findings]}
+                "findings": [finding.as_dict() for finding in self.findings],
+                "current_files": list(self.current_files),
+                "historical_outputs": list(self.historical_outputs)}
 
 
 def _posix(value: str) -> str:
@@ -632,6 +628,41 @@ def audit_figure_files(worktree: Path | str | None, rel_paths: Iterable[str]) ->
         audit.findings.append(FigureIntegrityFinding(
             path=rel, record_id=artifact_id, check=error.check, detail=str(error)[:600]))
 
+    def current_vouchers(rel: str, digest: str) -> list[str]:
+        """Exact current bytes, independently vouched for by a valid record head."""
+        valid = []
+        for artifact_id, is_head, _bound in by_hash.get(digest, []):
+            if not is_head or verdict(artifact_id, files_on_disk=False) is not None:
+                continue
+            record = store.record(artifact_id) or {}
+            if any(_posix(str(item.get("path") or "")) == rel
+                   and item.get("content_hash") == digest
+                   for item in (record.get("metadata") or {}).get("files", [])
+                   if isinstance(item, dict)):
+                valid.append(artifact_id)
+        return list(dict.fromkeys(valid))
+
+    def historical_replacements(artifact_id: str) -> list[dict[str, Any]]:
+        if verdict(artifact_id, files_on_disk=False) is not None:
+            return []  # A forged binding cannot become an authentic history entry.
+        record = store.record(artifact_id) or {}
+        replacements = []
+        for item in (record.get("metadata") or {}).get("files", []):
+            claimed = _posix(str(item.get("path") or ""))
+            path = _workspace_file(root, claimed)
+            if path is None or not path.is_file():
+                continue
+            actual = sha256_file(path)
+            if actual == item.get("content_hash"):
+                continue
+            vouchers = [aid for aid in current_vouchers(claimed, actual) if aid != artifact_id]
+            if not vouchers:
+                return []  # Unexplained tampering stays unverified, never superseded.
+            replacements.append({"record_id": artifact_id, "path": claimed,
+                "record_content_hash": item.get("content_hash"),
+                "current_content_hash": actual, "current_record_ids": vouchers})
+        return replacements
+
     for rel in dict.fromkeys(_posix(p) for p in rel_paths):
         if not rel or not (root / rel).is_file():
             continue
@@ -640,6 +671,14 @@ def audit_figure_files(worktree: Path | str | None, rel_paths: Iterable[str]) ->
             audit.checked.append(rel)
             error = verdict(head.artifact_id, files_on_disk=True)
             if error is not None:
+                if error.check == "file_bytes":
+                    replacements = historical_replacements(head.artifact_id)
+                    if replacements:
+                        audit.historical_outputs.extend(replacements)
+                        error = PublicationFigureError(
+                            "当前字节由其他真实记录认证：" + ", ".join(
+                                f"{item['path']} → {item['current_record_ids']}"
+                                for item in replacements), check="historical_output")
                 refuse(rel, head.artifact_id, error)
             continue
         owner = exact.get(rel)
@@ -650,6 +689,11 @@ def audit_figure_files(worktree: Path | str | None, rel_paths: Iterable[str]) ->
         if owner is None and not vouchers:
             continue   # 同名不同字节：不是任何一份记录的副本
         audit.checked.append(rel)
+        current = current_vouchers(rel, digest)
+        if current:
+            audit.current_files.append({"path": rel, "content_hash": digest,
+                                        "record_ids": current})
+            continue
         if any((verdict(aid, files_on_disk=False) is None) if is_head else bound
                for aid, is_head, bound in vouchers):
             continue

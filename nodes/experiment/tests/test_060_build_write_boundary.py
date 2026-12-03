@@ -115,9 +115,7 @@ def test_real_local_managed_build_finishes_in_the_owned_custom_directory(project
                 ))
 
 
-def test_in_tree_build_reaches_the_real_backend_after_consuming_permission_without_a_route(project_state):
-    from shared.lib import dangerous_commands as danger
-
+def test_in_tree_build_reaches_the_real_backend_without_an_extra_source_approval(project_state):
     state = project_state
     cwd = Path(state.workspace_root) / "trusted-source"
     _makefile(cwd)
@@ -128,15 +126,8 @@ def test_in_tree_build_reaches_the_real_backend_after_consuming_permission_witho
         "source_worktree_root": {"path": str(cwd), "writable": True},
     }
     cmd = "make -j1"
-    approval = safe_bash._scope_authorization_text(
-        kind="bash", cmd=cmd, cwd=str(cwd), target=str(cwd),
-        scope="source_worktree_modification", op="make",
-    )
-    from tests._approval_support import resume_result
-    first = _run(safe_bash._safe_run_bash(state, cmd=cmd, cwd=str(cwd), timeout=30))
-    result = _run(resume_result(state, first, safe_bash._safe_run_bash,
-        {"cmd": cmd, "cwd": str(cwd), "timeout": 30}))
-    assert not danger.is_confirmed(state, approval)
+    result = _run(safe_bash._safe_run_bash(state, cmd=cmd, cwd=str(cwd), timeout=30))
+    assert result.get("status") != "pause", result
     if "GIT_UNWRITABLE cannot be enforced" in result.get("error", ""):
         # Landlock cannot rebind a complete Git worktree while denying .git.
         # Removing the route ceremony must not suppress Core's capability veto.

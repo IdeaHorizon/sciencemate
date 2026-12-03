@@ -1,7 +1,7 @@
 ---
 name: formal-input-recovery
 description: |
-  通过 Data 服务，或在 Data 终态失败后由冻结契约明确授权的 Experiment 兜底，恢复缺失的预注册正式输入。所需数据集、
+  通过 Data 服务、Experiment 同源续办或冻结契约允许的旧兜底路径，恢复缺失的正式输入。所需数据集、
   预处理结构、网格、输入包或前处理产物缺失时使用。
 applies_when:
   - 任何绑定 frozen prereg 的 scientific run 缺少预注册正式输入或前处理产物
@@ -35,7 +35,7 @@ status: validated
    持久化 spec、payload 与 child 回执。Data 是同步服务，必须等待数据返回并验收，
    不能把这项工作退回调用方。若 Data 因权限 pause，保留同一请求；恢复后先调用
    `reconcile_data_dispatch()`，由它从直属 child 的完整终态 artifact 清单机械回填回执：
-   唯一 dataset 继续验收，唯一 blocker 才可记录；不得重派或手选历史报告。
+   数据集继续验收，方法报告作为指导，明确的 blocker 可记录；不得重派或手选历史报告。
 3. Data 服务不完整、受阻或需要权限时，普通返回只能把 `dispatch_data_request` 返回的
    `child_run_id` 与 `all_child_artifacts` 中的 blocker id 传给 `record_data_delivery_outcome`；
    若该 child pause 后恢复，必须先调用 `reconcile_data_dispatch`，只接受它从同一直属
@@ -43,11 +43,26 @@ status: validated
    不能授权兜底。可恢复报告对应的 child 已结束后，补齐环境或不改变请求含义的输入，
    可用同一 spec 重派；仍运行、暂停或状态未知时接续原 child，已有交付先验收。
    多次受阻不证明数据不可得；无进展时诊断或诚实受阻，修改冻结请求须走原修订机制。
+   若同一受管 Data 子任务已有可核实终态，先看 `data_handoff`。有部分文件就保留已核实的字节；
+   方法和地址须按原请求核对后才可使用。原要求、来源和权限都适用时，Experiment 可以直接
+   补齐剩余工作，不必再次派 Data 或单独申请换执行者。缺凭据、需要改变来源、或原协议要求
+   Data 独立交付时，报告具体缺口，走原任务的权限或修订流程。
+
+4. 同源续办的整包用既有 `experiment_fallback_inputs` 类型登记，
+   `generation_mode=experiment_data_continuation`，记录原 `spec_id`、`data_run_id`、
+   package_dir、manifest_path、manifest_sha256、冻结预注册三元组和 scientific_params
+   （非科学服务请求为 {}）。逐项复用 Data 已核文件的原始字节，或核对原请求固定的 SHA-256，
+   或用 `fetch_resource` 对原请求中的精确公开 URL 取得字节回执。使用原请求的文件名，
+   manifest 记录各文件 SHA-256。`verify_experiment_fallback_inputs` 完成字节和来源核验，
+   不需要先调 `authorize_experiment_fallback`。方法建议不是字节或科学适用性的证明。
+   无法证明来源时，保留已执行的准备工作及缺口，不把未验文件当成正式输入。
+
+5. 旧的正式兜底路径（`experiment_fallback_after_data_failure`）仍按冻结策略处理。
    只有冻结 prereg 的
    `input_delivery_policy.mode=experiment_data_fallback` 且
    `experiment_fallback_permitted=true` 时，Experiment 才可接手；否则在 experiment_log 中保留
    精确缺失输入证据并 report_blocker。不得把运行改标为成功，也不得静默替换或合成数据。
-4. 获授权的兜底按同一冻结 formal spec 的来源、资产和 scientific_params 获取或转换输入，
+   获授权的兜底按同一冻结 formal spec 的来源、资产和 scientific_params 获取或转换输入，
    调用 `authorize_experiment_fallback` 后生成带 manifest、逐文件 hash 与 Data blocker 链的
    `experiment_fallback_inputs`，并调用 `verify_experiment_fallback_inputs`。它可作为本 run 的
    正式输入，但不是 scope deviation，也不授权改变数据源、模型、方法或参数，更不能单独

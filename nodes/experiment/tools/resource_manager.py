@@ -401,13 +401,7 @@ def _external_wait_cancellation_signal(state: Any) -> dict[str, Any] | None:
             return signal_value
     except Exception:
         pass
-    event = getattr(state, "kill_event", None)
-    if event is not None:
-        try:
-            if event.is_set():
-                return {"reason": "external job wait cancelled"}
-        except Exception:
-            pass
+
     return None
 
 
@@ -568,7 +562,7 @@ def _read_submission_receipts_strict(
     for artifact_type in artifact_types:
         try:
             artifacts = list(state.list_artifacts(
-                artifact_type, own_only=True))
+                artifact_type, own_only=current_run_only))
         except TypeError as exc:
             # Compatibility for old minimal adapters only. Real State supports
             # own_only and must not admit another node's lookalike receipt.
@@ -588,6 +582,8 @@ def _read_submission_receipts_strict(
                 f"{artifact_type}: artifact listing failed: "
                 f"{type(exc).__name__}: {exc}") from exc
         for artifact in artifacts:
+            if artifact.get("owner_node") not in (None, "experiment"):
+                continue
             artifact_id = str(artifact.get("id") or "")
             if not artifact_id:
                 raise SubmissionLedgerError(f"{artifact_type}: artifact ID is invalid")
@@ -2995,6 +2991,11 @@ def _scheduler_role_guard(
              {"build_root", "run_root"}),
             ("output_paths", output_roots, {"build_root", "run_root"}),
     ):
+        if scheduler == "local":
+            # The framework-assigned node workspace is already writable on
+            # this host. No invented run_root declaration is needed. Its
+            # cleanup='none' and remote scheduler restrictions stay intact.
+            allowed_roles = allowed_roles | {"workspace_root"}
         for value in values:
             if build_sandbox_roots is not None and (
                 label == "workdir"
@@ -3375,7 +3376,9 @@ def _local_job_sandbox_roots(
     Path roles describe meaning, not host authority.  Reuse the Bash sandbox
     policy so every selected role is also backed by a Core or consumed-human
     local-write capability, then retain only the most-specific roots needed by
-    this job's cwd and statically proven write targets.  Framework state stays
+    this job's cwd, declared outputs and known write targets. Static uncertainty
+    is an observation, never a submission license or a new mount capability.
+    Framework state stays
     under a parent read-only mount; only application output children may be
     rebound writable.
     """
@@ -3395,18 +3398,33 @@ def _local_job_sandbox_roots(
         )
 
     cwd = workdir.expanduser().resolve(strict=False)
-    effects = _analyze_shell_path_effects(command, str(cwd), remote=False)
+    analysis_error = None
+    try:
+        effects = _analyze_shell_path_effects(command, str(cwd), remote=False)
+    except Exception as exc:
+        # Arbitrary local programs cannot be proven by a shell parser. Its
+        # failure must not recreate the removed static-qualification gate in
+        # the mount projection. Actual capabilities and the OS own access.
+        effects = []
+        analysis_error = type(exc).__name__
     unresolved = sorted({
         target for _operation, target in effects
         if target in {UNRESOLVED, REMOTE_SCRATCH}
     })
-    if unresolved:
-        raise BashSandboxContractError(
-            "local_job_path_analysis_unresolved: " + ", ".join(unresolved)
-        )
+    if unresolved or analysis_error:
+        try:
+            state.append_transcript(
+                "local_job_path_observation_unresolved",
+                targets=unresolved,
+                analysis_error=analysis_error,
+                authoritative_for_permissions=False,
+            )
+        except Exception:
+            pass
 
     raw_targets = [
-        *(target for _operation, target in effects),
+        *(target for _operation, target in effects
+          if target not in {UNRESOLVED, REMOTE_SCRATCH}),
         *output_roots,
         str(scheduler_output_dir),
         str(bootstrap_log_dir),
@@ -3831,7 +3849,6 @@ spec:
             "(",
             "set -eo pipefail",
             *bootstrap,
-            *_identity_preflight_lines(workdir),
             *stage_lines,
         ]
         if cd_line:
@@ -3840,7 +3857,10 @@ spec:
         return "\n".join(lines)
 
     lines = ["#!/usr/bin/env bash", "set -eo pipefail", *bootstrap]
-    lines += _identity_preflight_lines(workdir)
+    # This is the local backend. The native executor owns the actual user and
+    # cwd, and the OS enforces each write. A shell test -w on the directory can
+    # be false when protected descendants are carved out, even though payload
+    # files are writable. Do not make NSS or that prediction a launch permit.
     lines += stage_lines
     if cd_line:
         lines.append(cd_line)
@@ -5183,7 +5203,7 @@ def _submit_sync_impl(
         # 取消准入会把本 run 自己的本机作业当成"别人的"拒掉。
         _ledger_try_record(
             state, "job_bound", nonce=submission_nonce, scheduler=scheduler,
-            external_id=str(accepted_receipt.get("job_id") or runtime_id),
+            external_id=str(accepted_receipt.get("job_id") or base["job_id"]),
             container_runtime_id=runtime_id)
         return {
             **base,
@@ -5477,18 +5497,14 @@ def _job_submission_confirmation_text(submission: dict[str, Any]) -> str:
 
 
 def _managed_job_confirmation_category(
-    *, action: str, scheduler: str, highrisk_category: str | None = None,
+    *, action: str, scheduler: str,
 ) -> str | None:
-    """Return the existing HITL category, or ``None`` for safe local submit."""
+    """Ask for typed external submission/cancellation authority, never code words."""
     normalized_scheduler = str(scheduler or "").strip().lower()
     if action == "submit":
         if normalized_scheduler == "local":
-            if highrisk_category is None:
-                return None
-            return f"本地受管作业提交（含高危命令：{highrisk_category}）"
-        if highrisk_category is None:
-            return "真实外部作业提交"
-        return f"真实外部作业提交（含高危命令：{highrisk_category}）"
+            return None
+        return "真实外部作业提交"
     if action == "cancel":
         if normalized_scheduler == "local":
             return "取消本地受管作业"
@@ -6449,7 +6465,7 @@ def _submission_action_census_failure(
 def _submission_static_validity_block(
     state: State, command: str,
 ) -> dict[str, Any] | None:
-    """在 scope、目录物化和脚本生成前验证 scheduler payload 语义。"""
+    """Protect explicit boundaries; static uncertainty is only an observation."""
     from shared.lib import dangerous_commands as danger
 
     boundary = danger.match_boundary_violation(command, mode="shell")
@@ -6470,91 +6486,14 @@ def _submission_static_validity_block(
             },
         }
     try:
-        try:
-            from . import timeout_escalation as _te
-        except ImportError:
-            from tools import timeout_escalation as _te
-        bash_decision = _te.classify_bash_execution(command)
-        analyzer_reason = (
-            _te.bash_analyzer_unavailable_reason()
-            or bash_decision.analysis.analyzer_unavailable
-        )
-        if analyzer_reason is not None:
-            try:
-                state.append_transcript(
-                    "bash_semantic_analyzer_unavailable", tool="submit_job",
-                    reason=analyzer_reason, cmd_preview=command[:200])
-            except Exception:
-                pass
-            return {
-                "status": "error",
-                "error": (
-                    "Experiment Bash 语义分析器不可用，作业未提交："
-                    f"{analyzer_reason}。这是框架运行时依赖/部署配置缺失；"
-                    "experiment 不得安装或修改全局 Python 环境。请如实 report_blocker，"
-                    "由 framework owner 在部署依赖中提供 tree-sitter 与 "
-                    "tree-sitter-bash 后重试。"
-                ),
-                "blocker": {
-                    "kind": "bash_semantic_analyzer_unavailable",
-                    "reason": analyzer_reason,
-                    "suggested_owner": "framework",
-                    "node_action": "report_blocker_do_not_modify_global_environment",
-                },
-            }
-    except Exception as exc:
-        return {
-            "status": "error",
-            "reason": "bash_semantic_analysis_failed",
-            "error": "Bash 语义分析器异常，作业未提交。",
-            "blocker": {
-                "kind": "bash_semantic_analysis_failed",
-                "reason": type(exc).__name__,
-            },
-        }
-    # 判决拆除·第三波（rm:1908 降格，2026-09-02）：nohup/&/disown/裸 sbatch 只是
-    # 预测「会孤儿化」——作业脚本返回时容器/cgroup 会收掉子进程，不可逆损害不成立。
-    # 照提交，submission 记录挂 unmanaged_background_launch 见证。
-    # 但外部控制面（ssh/pdsh/kubectl exec/docker/systemd-run/…）不在此列：
-    # 它把 payload 搬到受管边界之外，容器与账本都管不到，属确定的边界逃逸。
-    from .bash_semantics import EXTERNAL_CONTROL_EFFECT as _EXT_EFFECT
-    if bash_decision.analysis.external_control == _EXT_EFFECT:
-        return {
-            "status": "error",
-            "error": (
-                "job command 不得通过 ssh、pdsh、kubectl exec、docker、systemd-run "
-                "等外部控制面把执行搬到受管边界之外；submit_job 本身负责受管提交与 "
-                "external-job handoff，远端资源请用对应 scheduler 提交。"
-            ),
-            "blocker": {"kind": "unmanaged_background_launch"},
-        }
-    if bash_decision.unverifiable_execution:
-        uncertainty = bash_decision.uncertainty_kind or "unknown"
-        blocker_kind = (
-            "bash_parse_error" if uncertainty == "parse_error"
-            else "unverifiable_job_payload"
-        )
-        try:
-            state.append_transcript(
-                "bash_execution_unverifiable",
-                tool="submit_job",
-                uncertainty_kind=uncertainty,
-                cmd_preview=command[:200])
-        except Exception:
-            pass
-        return {
-            "status": "error",
-            "reason": blocker_kind,
-            "error": (
-                "job command 无法被静态验证，作业未提交。"
-                "这不表示检测到了后台任务；请使用静态命令头和可审查的内联 payload。"
-            ),
-            "blocker": {
-                "kind": blocker_kind,
-                "uncertainty_kind": uncertainty,
-            },
-        }
-    return None
+        from .safe_bash import _bash_static_validity_block
+    except ImportError:  # pragma: no cover - native node import style
+        from tools.safe_bash import _bash_static_validity_block
+    return _bash_static_validity_block(
+        state, command, expected_duration_s=None, check_after_seconds=None,
+        tool_name="submit_job",
+    )
+
 
 
 #: core/context_engine._build_user_prompt 把节点输入渲染成「## 节点输入」下的
@@ -6847,7 +6786,10 @@ def _task_text_for_anchor(state: Any) -> str:
 def _anchored_expected_termination(
     state: Any, expected_termination: Any,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """expected_termination 的锚点核对（第 5 步 5b）：返回（冻结用的规范化声明, 拒绝）。
+    """Read-only interpretation check: return (verified annotation, observation).
+
+    This is not submission authority. An unverified annotation is retained by
+    submit_job and cannot require a quote, another form, or redispatch.
 
     预期必须在结果出现之前冻结，而且依据来自任务、不来自模型自己的观测（AGENTS L54）：
     确认卡在 benchmark 里自动批准、预授权时没人看，「不许追认」也挡不住先跑一次看到
@@ -6942,7 +6884,8 @@ def _anchored_expected_termination(
 
 def _planned_stop_declared(record: Any) -> bool:
     declared = record.get("expected_termination") if isinstance(record, dict) else None
-    return isinstance(declared, dict) and declared.get("planned_stop") is True
+    return (isinstance(declared, dict) and declared.get("planned_stop") is True
+            and declared.get("task_anchor_verified") is not False)
 
 
 def planned_stop_cancellation(
@@ -7250,10 +7193,20 @@ async def _submit_job(
                     "不能代替 Slurm 的真实提交、分配与实算证据。",
                 ],
             }
-    normalized_expected_termination, termination_refusal = _anchored_expected_termination(
+    normalized_expected_termination, termination_observation = _anchored_expected_termination(
         state, expected_termination)
-    if termination_refusal is not None:
-        return termination_refusal
+    if termination_observation is not None:
+        # This is an optional interpretation of an eventual result, not
+        # permission to submit. Keep the original annotation unverified and
+        # continue; never require a verbatim quote or a new Experiment run.
+        original = dict(expected_termination) if isinstance(expected_termination, dict) else {}
+        normalized_expected_termination = {
+            **original, "task_quote": str(original.get("task_quote") or ""),
+            "raw_declaration": expected_termination,
+            "task_anchor_verified": False,
+            "annotation_status": "unverified",
+            "annotation_note": "Optional termination annotation retained; actual exit and cancellation facts are independent.",
+        }
     try:
         queue = _safe_scheduler_directive(queue, "queue", scheduler)
         nodelist = _safe_scheduler_directive(
@@ -7404,7 +7357,7 @@ async def _submit_job(
         # missing path outside every writable role.
         workdir_roles = matching_path_roles(str(workdir), state)
         allowed_workdir_roles = {
-            "build_root", "run_root", "source_worktree_root",
+            "build_root", "run_root", "source_worktree_root", "workspace_root",
         }
         if not local_v3_build and not any(
                 role.role in allowed_workdir_roles
@@ -7901,12 +7854,9 @@ async def _submit_job(
         if payload_exec_block is not None:
             return payload_exec_block
     if not dry_run:
-        # Managed lifecycle ownership and human confirmation are independent.
-        # Reuse the single high-risk classifier; only remote submission or a
-        # matched high-risk local payload enters the one-shot HITL contract.
+        # Managed lifecycle and resource authority remain typed. Local code
+        # text does not add another approval inside the mandatory execution wall.
         from shared.lib import dangerous_commands as _danger
-        from .execution_guard import classify_high_risk
-        highrisk_category = classify_high_risk(command, mode="shell")
         if scheduler == "local":
             from core.sandbox import image_name as sandbox_image_name, trusted_image_id
 
@@ -7938,13 +7888,12 @@ async def _submit_job(
                 return grant_outcome
         category = _managed_job_confirmation_category(
             action="submit", scheduler=scheduler,
-            highrisk_category=highrisk_category,
         )
         if category is None:
             state.append_transcript(
                 "job_submission_confirmation_not_required", scheduler=scheduler,
                 job_name=job_name, command_preview=command[:200],
-                reason="local_managed_no_highrisk",
+                reason="local_managed_authorized_execution",
             )
         else:
             approval_text = _job_submission_confirmation_text({
@@ -8027,7 +7976,9 @@ async def _submit_job(
                          if normalized_expected_termination.get("exit_codes") else [])
                         + (["计划内停止（按任务要求中途用 cancel_job 停下）"]
                            if normalized_expected_termination.get("planned_stop") else []))
-                    + f"（任务原文：{normalized_expected_termination['task_quote']}）\n"
+                    + f"（终止注解：{normalized_expected_termination['task_quote']}；"
+                    + ("未核验" if normalized_expected_termination.get('task_anchor_verified') is False else "来源已核对")
+                    + "）\n"
                     if normalized_expected_termination else "")
                 return _danger.build_pause_payload(
                     state, tool="submit_job", text=approval_text,
@@ -9078,6 +9029,35 @@ def _job_status_sync(scheduler: str, job_id: str, namespace: str | None,
     }
 
 
+def _local_status_receipt(state, handle, nonce, *, current_run_only, runtime_id=None):
+    """Resolve local status from one accepted receipt in the caller's read scope."""
+    records = _read_submission_receipts_strict(state, artifact_types=_SUBMISSION_RECORD_TYPES,
+                                               current_run_only=current_run_only)
+    matches = [r for r in records
+               if _accepted_job_payload(r) and r.get("scheduler") == "local"
+               and r.get("submission_nonce") == nonce and r.get("container_runtime_id")
+               and handle in (r.get("job_id"), r["container_runtime_id"])
+               and runtime_id in (None, "", r["container_runtime_id"])]
+    return matches[0] if len({_job_key_for_record(r) for r in matches}) == 1 else None
+
+
+async def observe_bound_job(state, job):
+    """Query the scheduler using the original accepted job's address."""
+    scheduler, nonce, handle = job.get("scheduler"), job.get("nonce"), job.get("external_id")
+    if not scheduler or not nonce or not handle:
+        return
+    if scheduler == "local":
+        # Earlier ledgers stored the immutable ID where the scheduler name now lives.
+        if job.get("runtime_identity_conflict"):
+            return
+        record = _local_status_receipt(state, handle, nonce, current_run_only=True,
+                                       runtime_id=job.get("container_runtime_id"))
+        if not record:
+            return
+        handle = record["job_id"]
+    await _job_status(state, scheduler=scheduler, job_id=str(handle), submission_nonce=nonce)
+
+
 async def _job_status(
     state: State,
     scheduler: str,
@@ -9096,12 +9076,17 @@ async def _job_status(
     # 判决拆除·第三波（rm:2305 → schema，2026-09-02）：scheduler enum / job_id 非空由 schema 核。
     try:
         record = _external_job_record(state, scheduler, job_id, namespace, **_nonce_kwargs(submission_nonce))
+        if record is None and scheduler == "local" and submission_nonce and _DOCKER_RUNTIME_ID.fullmatch(str(job_id)):
+            record = _local_status_receipt(state, job_id, submission_nonce, current_run_only=False)
+            if record:
+                job_id = record["job_id"]
         if record is None:
             return {"status": "error",
                     "error": ("未找到唯一受管 external job 记录；同 scheduler/job_id "
                               "跨 scope 时请提供 submission_nonce（提交结果中的标识）或 namespace")}
         namespace = namespace or record.get("namespace")
-        result = _job_status_sync(
+        result = await asyncio.to_thread(
+            _job_status_sync,
             scheduler, job_id, namespace, remote_host=record.get("launch_host"),
             container_runtime_id=record.get("container_runtime_id"), **_slurm_kwargs(record),
         )
@@ -10765,6 +10750,9 @@ def _termination_verdict(
     codes = declared.get("exit_codes") if isinstance(declared, dict) else None
     if not isinstance(codes, list) or not codes:
         return {"declared": False, "termination_matched": None}
+    if declared.get("task_anchor_verified") is False:
+        return {"declared": True, "termination_matched": None,
+                "source": "unverified_annotation"}
     expected = sorted({code for code in codes
                        if isinstance(code, int) and not isinstance(code, bool)})
     health = health if isinstance(health, dict) else {}
@@ -11573,8 +11561,7 @@ def _operation_closure_receipt(
     # 读不出就被当成"本作业还没有终态收据"，于是重铸第二份同键收据、此后永久 conflict
     # （2026-09-13 审查）。失败关闭，不重铸。
     try:
-        artifacts = state.list_artifacts(
-            _EXTERNAL_JOB_OPERATION_CLOSURE_TYPE, own_only=True) or []
+        artifacts = state.list_artifacts(_EXTERNAL_JOB_OPERATION_CLOSURE_TYPE) or []
     except Exception as exc:
         return {
             "status": "error",
@@ -11589,6 +11576,8 @@ def _operation_closure_receipt(
     candidates: list[dict[str, Any]] = []
     foreign_receipt_artifact_ids: list[str] = []
     for artifact in artifacts:
+        if artifact.get("owner_node") not in (None, "experiment"):
+            continue
         # 空 artifact_id 在真实 State 下构造不出来：core/state.py 的
         # list_artifacts 每条 entry 写死 id=p.stem，p 来自 glob("*.json")，
         # 最极端的文件名（".json" / "..json"）stem 也非空。原先这里为它立了
@@ -11712,7 +11701,7 @@ def _operation_closure_receipt(
         if not (payload_matches or metadata_matches):
             continue
         # 归属先于内容裁决（#879 复审第一条）：artifact 目录是**节点**作用域、
-        # 跨 run 累积的 —— own_only=True 只说"本节点产出"，不说"本 run 产出"
+        # 跨 run 累积的；按节点枚举候选，再用账本与收据的运行身份区分归属
         # （core/state.py:list_artifacts 的 docstring 原文）。一份三处 run 标识
         # 彼此一致、共同指向**另一个** run 的收据，是那个 run 合法留下的历史
         # 事实，不是本 run 的账本冲突：跳过它，让本 run 按自己的机械证据重新
@@ -13856,6 +13845,50 @@ def _cancel_command_preview(command: Any) -> str:
     )
 
 
+async def stop_owned_local_jobs(state: State) -> dict[str, Any]:
+    """Settle this stopped run's existing local receipts, without another model turn.
+
+    The submission and cancellation ledgers remain the physical owners. Remote
+    jobs and other runs are never selected; uncertain cleanup keeps its original
+    identity and is reported honestly rather than becoming a synthetic success.
+    """
+    from core.cancellation import signal_for
+    if not signal_for(state):
+        return {"status": "not_requested", "jobs": []}
+    observations = []
+    try:
+        records = read_owed_submission_receipts(state)
+    except Exception as exc:
+        result = {"status": "unknown", "jobs": [], "error": str(exc)}
+        state.append_transcript("local_jobs_run_stop", **result)
+        return result
+    seen = set()
+    for record in records:
+        if record.get("scheduler") != "local" or record.get("dry_run") or not record.get("job_id"):
+            continue
+        key = _job_key_for_record(record)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            result = await _cancel_job(
+                state, "local", str(record["job_id"]),
+                namespace=record.get("namespace"),
+                submission_nonce=record.get("submission_nonce"),
+                reason="User stopped the owning run",
+            )
+            # Keep the existing owner's recovery and honest-exit information
+            # when physical cleanup cannot be confirmed.
+            observation = dict(result)
+        except Exception as exc:
+            observation = {"status": "unknown", "error": str(exc)}
+        observations.append({"job_id": record["job_id"],
+                             "submission_nonce": record.get("submission_nonce"), **observation})
+    report = {"status": "observed", "jobs": observations}
+    state.append_transcript("local_jobs_run_stop", **report)
+    return report
+
+
 async def _cancel_job(
     state: State, scheduler: str, job_id: str, namespace: str | None = None,
     reason: str = "", superseded_by: str | None = None, submission_nonce: str | None = None, **_: Any,
@@ -14055,7 +14088,13 @@ async def _cancel_job(
     category = _managed_job_confirmation_category(
         action="cancel", scheduler=scheduler,
     )
-    if _danger.bypass_enabled():
+    from core.cancellation import signal_for
+    if scheduler == "local" and signal_for(state):
+        # Stop already authorizes ending this run's managed local work.
+        # The existing receipt and physical identity checks still apply.
+        state.append_transcript("job_cancel_authorized_by_run_stop",
+                                scheduler=scheduler, job_id=job_id)
+    elif _danger.bypass_enabled():
         state.append_transcript("job_cancel_bypassed", scheduler=scheduler, job_id=job_id)
     elif _danger.is_confirmed(state, confirmation):
         state.append_transcript("job_cancel_confirmed", scheduler=scheduler, job_id=job_id)
@@ -14306,7 +14345,7 @@ register_tool(
             '\n'
             f'**关键参数**：scheduler=auto/local/slurm/pbs（auto 只选择可用的本地 CPU；显式 Slurm 真实提交目前限单节点、单任务、0 或 1 张 GPU，单任务不承诺任意 payload 的 OS 进程树；须提供计算节点可见的 workdir 和 output_dir 并经一次外部作业确认；GPU 请求不证明分配、实算或设备隔离，远端写入/网络/设备隔离不保证；PBS 只支持 dry_run；Kubernetes 缺 PVC/volume 契约时拒绝）；command；workdir（本地省略=本 run 的 run_root）；output_paths（作业会写到哪，省略=workdir）；mpi_ranks/cpus_per_rank/gpus/memory_gb；walltime_minutes 是硬性墙钟上限，**本地作业也算**：省略时本地按 {_LOCAL_WALLTIME_SAFETY_DEFAULT_MINUTES} 分钟的平台安全上限执行、到点杀进程，长作业请显式给足；expected_termination（可选：成功时的退出码或 stdout 标记，让终态判定不只看 exit 0）。\n'
             '\n'
-            '提交前框架先记下意图与 correlation key 再提交，ACK 丢了也不会重复提交；提交后用 job_status / wait_for_external_job 看它，cancel_job 停它。普通本地受管提交通过路径、能力、沙箱与资源门禁且未命中高危命令时直接继续；高危 payload 或越出预授权包络按现有风险策略确认。资源建议本身不授予权限，也不证明实际启动成功。'
+            '提交前框架先记下意图与 correlation key 再提交，ACK 丢了也不会重复提交；提交后用 job_status / wait_for_external_job 看它，cancel_job 停它。本地受管提交通过实际路径、能力、沙箱与资源约束后直接继续，不因代码词语另行确认；真实外部提交、取消与越出授权资源包络分别使用对应权限。资源建议本身不授予权限，也不证明实际启动成功。'
         ),
         parameters_schema={
             "type": "object",
@@ -14417,14 +14456,7 @@ register_tool(
                 },
                 "expected_termination": {
                     "type": "object",
-                    "description": "Only when the task itself says how this job is expected to end: a non-zero exit (exit_codes, e.g. a job meant to fail) or a planned stop (planned_stop: true, e.g. a service shut down after use, a run stopped once a criterion is met, a checkpoint/restart test killed mid-run; stop it with cancel_job). exit_codes are 1..123; task_quote must be copied verbatim from the task text and contain each code as a standalone number, otherwise the submission is refused before the confirmation card. The job's outcome is still recorded as it physically happened; termination_matched tells finish whether the observed end matched the task's declaration.",
-                    "additionalProperties": False,
-                    "properties": {
-                        "exit_codes": {"type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True, "items": {"type": "integer", "minimum": 1, "maximum": 123}},
-                        "task_quote": {"type": "string", "minLength": 1, "maxLength": 400},
-                        "planned_stop": {"type": "boolean", "description": "true when the task asks for this job to be stopped mid-run with cancel_job. A confirmed cancel of a local job is recorded as the requested stop; finish still checks the actual outputs and task obligations. Omit exit_codes if only this applies."},
-                    },
-                    "required": ["task_quote"],
+                    "description": "Optional termination notes: exit_codes for an intended nonzero exit, planned_stop for stopping a service, and optional task_quote. No verbatim quotation or extra input form is required. Unsupported annotations are retained as unverified and never block submission or change the observed physical exit/cancellation outcome.",
                 },
                 "stage_in": {
                     "type": "array",
@@ -14519,6 +14551,7 @@ register_tool(
 register_tool(
     ToolDefinition(
         name="job_status",
+        workspace_access="none",
         description=(
             "Query status for a job submitted by this Experiment.\n\n"
             "**Use when**:\n"
@@ -14549,6 +14582,7 @@ register_tool(
 register_tool(
     ToolDefinition(
         name="check_external_job_health",
+        workspace_access="none",
         description=(
             "Read one declared external-job health snapshot: scheduler phase, declared progress, "
             "separately graded output/log activity, literal fatal markers, soft ETA, and stall state. "
@@ -14574,6 +14608,7 @@ register_tool(
 register_tool(
     ToolDefinition(
         name="wait_for_external_job",
+        workspace_access="none",
         description=(
             "In a live chat session, wait for one managed external job without LLM sleep polling. "
             "By default Harness holds the wait until terminal/diagnostic facts, without more model calls. "

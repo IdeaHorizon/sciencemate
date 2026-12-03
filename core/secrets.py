@@ -87,6 +87,18 @@ def is_secret_name(name: str) -> bool:
     """环境变量名像不像凭据。给隔离后端脱敏子进程环境用 —— 同一条正则，不另抄。"""
     return bool(_SECRET_NAME_RE.search(name))
 
+
+_GIT_INJECTED_SETTING = re.compile(r"GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)_[0-9]+)\Z", re.I)
+
+
+def inherited_child_environment() -> dict[str, str]:
+    """Copy host settings without credentials or session-specific Git configuration."""
+    # Git's injected key/value pairs and their count form one configuration.
+    # Removing only KEY_n leaves Git unable to start and can expose VALUE_n.
+    return {key: value for key, value in os.environ.items()
+            if not is_secret_name(key) and not _GIT_INJECTED_SETTING.fullmatch(key)}
+
+
 _MASK = "«REDACTED:{name}»"
 _REGISTERED_SECRETS: dict[str, str] = {}
 

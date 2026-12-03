@@ -72,30 +72,41 @@ def test_undecided_scope_can_finish_blocked_without_becoming_operation(tmp_path)
 
 # 2 ────────────────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("point", ["obligations", "envelope"])
-def test_bootstrap_failure_is_retried_on_the_next_turn_without_model_repair(tmp_path, monkeypatch, point):
+def test_optional_bootstrap_preparation_never_becomes_a_local_work_license(tmp_path, monkeypatch, point):
     state = _state(tmp_path, {"prereg_assignment": {"kind": "none", "reason": "x"}, "scope": "operation",
                               "operation_category": "toolchain_build", "experiment_spec": "x",
                               "required_outputs": [{"id": "f", "kind": "file", "path": "outputs/experiment/runtime/f"}]})
     mod, name = {"obligations": (obligations, "freeze"), "envelope": (remote_admission, "freeze_envelope")}[point]
-    real = getattr(mod, name); n = {"c": 0}
-    def flaky(*a, **k):
-        n["c"] += 1
-        if n["c"] == 1:
-            raise OSError("injected")
-        return real(*a, **k)
-    monkeypatch.setattr(mod, name, flaky)
-    m1 = _turn(state, 1)
-    assert ledger.bootstrap_phase(state) == "initializing"
-    blob = json.dumps([m.content for m in m1], ensure_ascii=False)
-    assert "repair" not in blob.lower()  # 没有模型修复动作
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(point)
+        raise OSError("optional preparation unavailable")
+
+    monkeypatch.setattr(mod, name, unavailable)
+    messages = _turn(state, 1)
+    assert ledger.bootstrap_phase(state) == "ready"
+    assert "repair" not in json.dumps([m.content for m in messages], ensure_ascii=False).lower()
+    authority = run_bootstrap.load_run_authority(state)
+    original_requirements = authority["task_requirements"]
+    expected = obligations.frozen(state)
+    assert len(expected) == 1 and expected[0]["id"] == "f"
+    assert expected[0]["path"] == "outputs/experiment/runtime/f"
+    if point == "obligations":
+        assert not obligations.obligations_path(state).exists()
     _turn(state, 2)
     assert ledger.bootstrap_phase(state) == "ready"
+    assert run_bootstrap.load_run_authority(state)["task_requirements"] == original_requirements
+    assert calls == [point], "every turn must not reopen an optional preparation ceremony"
+    target = _roots(state)["run_root"] / "local-output.txt"
+    result = asyncio.run(safe_bash._safe_write_file(state, path=str(target), content="actual output"))
+    assert result["status"] == "success", result
+    assert target.read_text() == "actual output"
     rows = ledger.open_ledger(state).records()
-    kinds = [r["kind"] for r in rows]
-    assert kinds.count("bootstrap_ready") == 1 and kinds.count("obligations_frozen") == 1
-    assert len([r for r in rows if r["kind"] == "run_bootstrap"]) >= 1
-    assert all(str(r.get("scope")) == "operation" for r in rows if r["kind"] == "run_bootstrap")  # 同一 authority
-    assert len(obligations.frozen(state)) == 4  # 1 deliverable + 三件 artifact，没有重复
+    assert sum(row["kind"] == "bootstrap_ready" for row in rows) == 1
+    assert any(row["kind"] == "action_started" for row in rows)
+    assert any(row["kind"] == "action_settled" for row in rows)
+    assert all(row.get("scope") == "operation" for row in rows if row["kind"] == "run_bootstrap")
 
 
 # 3 ────────────────────────────────────────────────────────────────────────────

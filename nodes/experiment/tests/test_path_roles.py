@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from nodes.experiment.tools.build_contract import validate_contract
 from nodes.experiment.tools import path_roles
 from nodes.experiment.tools.path_roles import _iter_role_values
@@ -48,7 +50,7 @@ def test_trusted_source_path_alias_means_immutable_baseline():
 
     roles = collect_path_roles(State(), include_runtime=False)
     baseline = next(r for r in roles if r.role == "source_baseline_root")
-    assert baseline.path == "/tmp/source"
+    assert baseline.path == str(Path("/tmp/source").resolve())
     assert baseline.writable is False
     assert baseline.legacy_alias == "source_path"
 

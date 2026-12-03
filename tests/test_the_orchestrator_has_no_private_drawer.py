@@ -17,8 +17,6 @@ import pytest
 
 import shared.tools.builtin  # noqa: F401  # register shared filesystem tools
 from core import closing_manifest, project_bootstrap
-from core.loop_hooks import HookContext
-from core.loop_hooks_builtin import _presentation_gate_before_finish
 from core.project_workspace import (
     _NODE_WORKSPACES,
     producing_node_dirs,
@@ -132,40 +130,20 @@ def test_its_artifacts_are_visible_to_other_nodes(tmp_path: Path) -> None:
 
 # ── 呈现即入档 ────────────────────────────────────────────────────────────
 
-class _Message:
-    def __init__(self, role: str, content: str) -> None:
-        self.role, self.content = role, content
-
-
-def _ctx(state: State, text: str) -> HookContext:
-    return HookContext(state=state, harness=None, messages=[_Message("assistant", text)], turn=3)
-
-
-def test_scratch_paths_in_the_outgoing_text_are_held_back(tmp_path: Path) -> None:
-    root = _worktree(tmp_path)
-    state = _orchestrator(root)
+def test_scratch_links_are_disclosed_in_the_original_reply(tmp_path: Path) -> None:
+    state = _orchestrator(_worktree(tmp_path))
     scratch = ".research/runtime/runs/1788723286-9837f2/scratch/fig.png"
-
-    held = _presentation_gate_before_finish(_ctx(state, f"结果如图：![收敛](" + scratch + ")"))
-
-    assert held is not None and len(held) == 1
-    assert scratch in held[0].content
-    assert "project/notes/" in held[0].content, "递回去的话必须说清该放哪"
-    events = [line for line in state.transcript_path.read_text().splitlines()
-              if "presentation_gate_held" in line]
-    assert events
+    original = f"结果如图：![收敛]({scratch})"
+    reply = closing_manifest.append_to_reply(state, original)
+    assert reply.startswith(original)
+    assert "尚未登记为持久交付文件" in reply
+    assert scratch in reply[len(original):]
 
 
-def test_record_paths_pass_and_other_nodes_are_not_judged(tmp_path: Path) -> None:
-    root = _worktree(tmp_path)
-    state = _orchestrator(root)
-    assert _presentation_gate_before_finish(_ctx(state, "见 [笔记](notes/summary.md) 和 ![图](notes/fig.png)")) is None
-    # 只对锚在 scratch 的节点判：别的节点没有 scratch，正文也不直接给用户看。
-    hypothesis = State.new("hypothesis", root / ".research" / "runtime" / "runs",
-                           project_id="p1", project_worktree=root)
-    assert _presentation_gate_before_finish(
-        _ctx(hypothesis, "![x](.research/runtime/runs/r/scratch/x.png)")
-    ) is None
+def test_a_public_record_link_needs_no_cache_disclosure(tmp_path: Path) -> None:
+    state = _orchestrator(_worktree(tmp_path))
+    original = "见 [笔记](notes/summary.md) 和 ![图](notes/fig.png)"
+    assert closing_manifest.append_to_reply(state, original) == original
 
 
 def test_the_judgement_is_the_markdown_target_shape() -> None:

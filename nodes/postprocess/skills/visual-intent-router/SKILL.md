@@ -19,4 +19,4 @@ Do not parse logs, clean records, aggregate measurements, remove outliers, recom
 
 ## Output
 
-There is no typed brief. Your working notes (chosen form, rejected alternatives, open questions) live as ordinary workspace files or in the final caption; the deliverable is the `figure` record minted by `render_figure`, which carries the provenance binding and findings.
+There is no typed brief. Working notes are ordinary files. Deliver the actual requested files; `render_figure` can also preserve a source/code/output record. Existing source files bind directly with `source_paths`, without registration or synthetic artifacts. A caption or unparsed field location does not establish numerical verification. Do not reconstruct whole data tables as tool annotations.

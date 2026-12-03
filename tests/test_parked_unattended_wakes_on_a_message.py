@@ -129,6 +129,7 @@ async def _drive(
         },
         {
             "op": "run_unattended", "request_id": "un-p",
+            "app_binding": {"run_id": "run-parked"},
             "message": "自己跑", "max_turns": 2,
         },
     ]
@@ -138,7 +139,9 @@ async def _drive(
     async def _deposit_later():
         await asyncio.sleep(deposit_after_s)
         if deposit_kind == "stop":
-            source.send({"op": "stop", "request_id": "stop-1", "author": "tester"})
+            source.send(
+                {"op": "stop", "request_id": "stop-1", "author": "tester", "run_id": "run-parked"}
+            )
         else:
             source.send({
                 "op": "interject", "request_id": "int-1",

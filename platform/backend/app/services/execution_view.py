@@ -163,16 +163,12 @@ def _say(phrase: Mapping[str, str], lang: str) -> str:
     return phrase.get(lang) or phrase["zh"]
 
 
-def has_live_runtime(project_id: str, session_id: str) -> bool:
-    """这个会话此刻有没有一个活的 harness 进程在手上。
-
-    **`/stop` 的准入条件就是这一句**，view 的 `canStop` 也是这一句。共用一个
-    函数是有意的：按钮的可见性与端点的准入若各写一份，就会重演"按钮亮着、
-    按下去 409"。
-    """
+def has_live_runtime(project_id: str, session_id: str, run_id: str) -> bool:
+    """Whether this exact execution still has an addressable worker."""
     from app.services.harness_sessions import harness_session_manager
 
-    return harness_session_manager.live_binding(project_id, session_id) is not None
+    binding = harness_session_manager.live_binding(project_id, session_id)
+    return bool(binding and binding.run_id == run_id)
 
 
 def phase_of(observed_status: str) -> str:
@@ -383,7 +379,9 @@ def build(
         "canStop": bool(live_runtime and may_drive),
         # 「能不能发」不在这里 —— 见模块头：那是 `answer` 回答的问题，而且它
         # 必须和"让位给谁"一起回答，否则就会重演把人锁在中间的那 6 小时。
-        "label": _label(phase, outcome, waiting, lang),
+        "label": ("Stopping" if phase == PHASE_ALIVE and
+                  (run.summary or {}).get("interruptionRequestedAt")
+                  else _label(phase, outcome, waiting)),
         "runId": run.id,
         "since": _iso(run.started_at or run.created_at),
     }

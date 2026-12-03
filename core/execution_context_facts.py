@@ -21,7 +21,8 @@ os、shell 路径、python 路径、multiprocessing 是 spawn、路径分隔符�
 
 写进 prompt 的话每个平台一份、后端一改就过期；这里的每一行都从现有的真相源读出来，
 不另存一份：``shared.lib.hostinfo.os_description``、``core.isolation.enforcement_snapshot``
-（行为探针探出来的不变量，不是按功能名猜的）、``shared.lib.shell.bash_shell``、
+（行为探针探出来的不变量，不是按功能名猜的）、``shared.lib.shell.posix_shell_argv`` /
+``bash_shell``、
 ``sys.executable``。后端特有的事实按后端名查表，表里只放**由该后端的墙决定**的事
 （见 ``_BACKEND_NOTES``），不放会随部署变化的东西。
 
@@ -111,9 +112,11 @@ def gather(*, snapshot: dict[str, Any] | None = None, platform: str | None = Non
 
     if shell is None:
         try:
-            from shared.lib.shell import bash_shell
+            import shlex
+            from shared.lib.shell import bash_shell, posix_shell_argv
 
-            shell = bash_shell()
+            shell = (f"通用 POSIX: {shlex.join(posix_shell_argv('')[:-1])}；"
+                     f"显式 Bash: {bash_shell()}")
         except Exception as exc:
             shell = f"（找不到受管 shell：{exc}）"
     facts["shell"] = shell

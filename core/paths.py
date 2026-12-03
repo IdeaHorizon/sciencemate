@@ -184,6 +184,52 @@ def project_dir(project_id: str | None) -> Path | None:
     return projects_root() / project_id
 
 
+def project_run_roots(state: Any) -> list[Path]:
+    """Conversation runtimes are separate; their project evidence is discoverable."""
+    import json
+    from core.workspace_runtime import identity
+    roots = [Path(state.root).parent.resolve()]
+    catalogue = identity(state).get("runtime_catalogue")
+    if catalogue:
+        data = json.loads(Path(catalogue).read_text())
+        if data.get("project_id") != state.project_id:
+            raise ValueError("Runtime catalogue belongs to another research project")
+        roots.extend(Path(binding["runtime_path"]).resolve() for binding in data["sessions"].values())
+        roots.extend(Path(value).resolve() for value in data.get("preserved_runtime_paths", []))
+    return list(dict.fromkeys(roots))
+
+
+def project_run_path(state: Any, run_id: str) -> Path | None:
+    """Resolve a run only through this project's registered roots; reject ambiguity."""
+    if not run_id or run_id in {".", ".."} or "/" in run_id or "\\" in run_id:
+        return None
+    matches = []
+    for root in project_run_roots(state):
+        path = (root / run_id).resolve()
+        if path.parent == root and path.is_dir():
+            matches.append(path)
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous preserved run identity: {run_id}")
+    return matches[0] if matches else None
+
+
+def deliverables_dir(project_id: str | None, deliverable_subdir: str = "") -> Path | None:
+    """**项目级**永久交付物 `projects/<id>/deliverables/<subdir>/`。
+
+    ⚠️ 消歧（v0.9）：这里的 deliverables 专指 freeze/promote 之后的项目级 B 类产物
+    （prereg / results / manuscript）。run 目录里的投稿包 zip **不是**这个，走
+    `writing_bundles_dir(state.root)` → `<run>/outputs/writing/bundles/`。
+    v0.9 之前两者同名 `deliverables/` 但层级和语义都不同，已改名分开。
+    """
+    p = project_dir(project_id)
+    if p is None:
+        return None
+    d = p / "deliverables"
+    if deliverable_subdir:
+        d = d / deliverable_subdir
+    return d
+
+
 def run_dir(run_id: str, project_id: str | None = None) -> Path:
     """[v0.8 起] 计算 run 目录路径。
 

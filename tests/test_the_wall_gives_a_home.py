@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import json
 import os
@@ -38,7 +40,7 @@ NATIVE = isolation.native_backend_name()
 class _State:
     def __init__(self) -> None:
         self.events: list[dict] = []
-        self.kill_event = None
+        _test_cancellation.execution_for(self)
 
     def append_transcript(self, event_type: str, **payload) -> None:
         self.events.append({"event": event_type, **payload})
@@ -242,3 +244,16 @@ def test_an_unknown_home_is_a_contract_error(tmp_path: Path) -> None:
     with pytest.raises(isolation.IsolationContractError, match="valid values: host, own"):
         isolation.CommandSpec(argv=("x",), cwd=str(tmp_path), writable_roots=(tmp_path,),
                               home="mine")
+
+
+def test_child_does_not_inherit_a_partial_host_git_configuration(tmp_path, monkeypatch):
+    import subprocess
+
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "example.caller")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "caller-only")
+    env = payload_environment(None, scratch_dir=tmp_path)
+    assert not {"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"} & env.keys()
+    result = subprocess.run(["git", "-C", str(tmp_path), "config", "--get", "example.caller"],
+                            env=env, capture_output=True)
+    assert result.returncode == 1 and not result.stderr

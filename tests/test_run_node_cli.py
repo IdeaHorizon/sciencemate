@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+from core import cancellation
+
 import asyncio
 import json
 import os
@@ -273,8 +275,9 @@ async def test_fake_orchestrator_wrapping_is_run_node_only_not_framework(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_fake_orchestrator_cancel_branch(tmp_path: Path):
-    """cancel 关键词 → cancel_node 工具被调用，写 child kill_signal。"""
+@pytest.mark.parametrize("waiting_human", [False, True])
+async def test_fake_orchestrator_cancel_branch(tmp_path: Path, waiting_human):
+    """CLI 控制面中断执行；等人时也不得把停止当成答复。"""
     import importlib.util
     spec = importlib.util.spec_from_file_location(
         "_rn", Path(__file__).parent.parent / "run_node.py",
@@ -294,12 +297,15 @@ async def test_fake_orchestrator_cancel_branch(tmp_path: Path):
             run_id=s.run_id, node_type="literature", state=s,
         ))
         paused_event = asyncio.Event()
+        if waiting_human:
+            paused_event.set()
         queue: asyncio.Queue[str] = asyncio.Queue()
         await mod._fake_orchestrator_handle_interrupt(
             "停了吧 思路不对",
             paused_event=paused_event, pause_answer_queue=queue,
         )
-        kill = s.hook_state.get("kill_signal")
+        assert queue.empty()
+        kill = cancellation.signal_for(s)
         assert kill is not None
         assert "停了吧" in kill["reason"]
         assert "test-mode" in kill["reason"]
@@ -323,7 +329,9 @@ async def test_race_main_task_routes_input_to_inject_while_running(tmp_path: Pat
 
     from core.bootstrap import bootstrap
     from core.pause import (
-        ActiveRunInfo, clear_all, register_active,
+        ActiveRunInfo,
+        clear_all,
+        register_active,
     )
     from core.state import State
 
@@ -421,7 +429,7 @@ async def test_race_main_task_routes_cancel_keyword_to_kill_signal(tmp_path: Pat
         )
         await feeder
 
-        kill = child_state.hook_state.get("kill_signal")
+        kill = cancellation.signal_for(child_state)
         assert kill is not None
         assert "停了吧" in kill["reason"]
     finally:
@@ -474,7 +482,7 @@ async def test_race_main_task_interrupt_sentinel_ignored(tmp_path: Path):
 
         # __INTERRUPT__ 不应被当作 user 输入 inject
         assert not child_state.hook_state.get("injected_messages")
-        assert not child_state.hook_state.get("kill_signal")
+        assert not cancellation.signal_for(child_state)
     finally:
         clear_all()
 

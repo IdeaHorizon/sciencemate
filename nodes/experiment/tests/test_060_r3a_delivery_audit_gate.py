@@ -145,18 +145,11 @@ def test_delivery_audit_does_not_settle_a_missing_manifest(tmp_path, monkeypatch
 
 
 def test_delivery_audit_rejects_exact_frozen_identity_drift_without_repair(
-    tmp_path,
+    tmp_path, restore_legacy_freeze,
 ):
     state, led = _state(tmp_path)
     sealed = tx.settle_delivery(state, led, _manifest(state))
-    manifest = tx.read_manifest(state)
-    raw_id = sealed["artifact_ids"]["raw_results"]
-    state.mark_frozen(
-        raw_id,
-        metadata_patch=dict(
-            manifest["artifacts"]["raw_results"]["metadata"],
-        ),
-    )
+    restore_legacy_freeze(state, sealed["artifact_ids"]["raw_results"])
     manifest_before = tx.manifest_path(state).read_bytes()
     ledger_before = _ledger_bytes(state)
 

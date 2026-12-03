@@ -1,5 +1,7 @@
 """Data command adapters share the real process wall and cancellation owner."""
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 
 import pytest
@@ -11,8 +13,8 @@ from nodes.data.tools import mesh_generator
 @pytest.mark.asyncio
 async def test_a_stopped_data_run_never_starts_another_mesher(tmp_path):
     state = State.new("data", tmp_path)
-    state.kill_event = asyncio.Event()
-    state.kill_event.set()
+    _test_cancellation.execution_for(state).event = asyncio.Event()
+    _test_cancellation.execution_for(state).interrupt({"reason": "test stop", "requested_by": "test"})
     called = []
 
     def generator(**params):
@@ -33,7 +35,7 @@ async def test_async_mesh_review_cancellation_reaps_its_real_process(tmp_path, h
     from shared.lib.process_control import alive
 
     state = State.new("data", tmp_path / "runs")
-    state.kill_event = asyncio.Event()
+    _test_cancellation.execution_for(state).event = asyncio.Event()
     marker = state.root / "scratch" / "payload.pid"
     calls = []
 
@@ -65,7 +67,7 @@ async def test_async_mesh_review_cancellation_reaps_its_real_process(tmp_path, h
         assert marker.exists(), await task
         pid = int(marker.read_text())
         if how == "signal":
-            state.kill_event.set()
+            _test_cancellation.execution_for(state).interrupt({"reason": "test stop", "requested_by": "test"})
         else:
             task.cancel()
         with pytest.raises(asyncio.CancelledError):

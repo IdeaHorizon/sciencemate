@@ -45,8 +45,11 @@ import difflib
 import hashlib
 import json
 import logging
+import os
 import re
 import subprocess
+import tempfile
+from functools import wraps
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,7 +63,7 @@ log = logging.getLogger("ledger")
 LEDGER_RELATIVE = ".research/ledger/records.jsonl"
 
 #: 只有 freeze 行能写的 metadata 键（读时由账本折进 record）。save 行一律剥掉。
-FREEZE_OWNED_METADATA = ("frozen", "frozen_at", "frozen_version", "freeze_reason")
+FREEZE_OWNED_METADATA = ("frozen", "frozen_at", "frozen_version", "freeze_reason", "selected_test")
 
 #: 正文的落盘格式：类型 → 扩展名。表里没有的按正文形状判（见 `extension_for`）。
 #: 只登记**形状不能从正文看出来**的类型；markdown 是默认值不用登记。
@@ -68,6 +71,9 @@ _FORMAT_BY_TYPE: dict[str, str] = {
     "manuscript": ".tex",
     "build_env": ".sh",
 }
+
+_BODY_FORMATS = {"markdown": ".md", "text": ".txt", "json": ".json"}
+
 
 _EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 
@@ -158,6 +164,36 @@ class Head:
     saves: list[dict] = field(default_factory=list)    # 全部 save 行，版本升序
 
 
+def _serialized(method):
+    @wraps(method)
+    def invoke(self, *args, **kwargs):
+        from shared.lib.filelock import exclusive
+        from core.paths import home
+        identity = hashlib.sha256(os.fsencode(self.ledger_path.resolve())).hexdigest()
+        with exclusive(home() / "locks" / "artifact-records" / identity):
+            return method(self, *args, **kwargs)
+    return invoke
+
+
+def study_blob_path(digest: str) -> str:
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Invalid study version digest")
+    return f".research/ledger/study-versions/{digest}"
+
+
+def _replace_bytes(path: Path, body: bytes) -> None:
+    # Keep the native working file readable throughout an update.
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(body)
+        if path.exists():
+            os.chmod(name, path.stat().st_mode & 0o777)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 class RecordStore:
     """一份账本 + 它管辖的正文文件。
 
@@ -237,10 +273,10 @@ class RecordStore:
 
     # ── 折账 ─────────────────────────────────────────────────────────────
 
-    def heads(self, *, include_retired: bool = False) -> dict[str, Head]:
+    def heads(self, *, include_retired: bool = False, rows: list[dict] | None = None) -> dict[str, Head]:
         """`{artifact_id: Head}`，按账本顺序折出来。"""
         heads: dict[str, Head] = {}
-        for row in self.rows():
+        for row in self.rows() if rows is None else rows:
             event = str(row.get("event") or "")
             artifact_id = str(row.get("id") or "").strip()
             if not artifact_id:
@@ -268,7 +304,7 @@ class RecordStore:
                     # 不该发生：冻结后的覆盖必须带 amendment（State 在写入前拒绝）。
                     # 账本里若真出现，如实保留冻结状态在旧版上，head 是未冻结的新版。
                     pass
-                if previous and previous.frozen:
+                if previous and previous.frozen_version:
                     # 修订：冻结的那一版仍是"最近冻结版"，head 是草稿。
                     head.frozen_version = previous.frozen_version
                     head.frozen_sha256 = previous.frozen_sha256
@@ -359,6 +395,14 @@ class RecordStore:
         content = self._read_content(head)
         if content is None:
             return None
+        if sha256_text(content) != head.sha256 and self._transaction_marker(artifact_id).is_file():
+            # Only the save commit window reads its previous complete version.
+            # Ordinary native file edits remain visible, with the ledger hash
+            # available to callers that must authenticate accepted bytes.
+            previous = self._historical_content(head)
+            if previous is None:
+                return None
+            content = previous
         return self.assemble(head, content)
 
     def versions(self, artifact_id: str) -> list[dict]:
@@ -368,7 +412,8 @@ class RecordStore:
         （按账本里那一版的 sha256 在这条路径的历史里找同哈希的 blob）。都找不到
         时 `content` 为空串 —— 但 `content_hash` 永远在，消费方按哈希核对即可。
         """
-        heads = self.heads(include_retired=True)
+        rows = self.rows()
+        heads = self.heads(include_retired=True, rows=rows)
         head = next((heads[key] for key in artifact_id_aliases(artifact_id) if key in heads), None)
         if head is None:
             return []
@@ -394,9 +439,11 @@ class RecordStore:
             )
             # 每一版各自折进冻结它那一行的补丁：v1 冻过、v2 修订、v3 再冻，历史里
             # v1 仍是冻结过的那一版。
-            frame.metadata = {**frame.metadata, **_freeze_patch(head.saves, self.rows(), artifact_id, version)}
+            frame.metadata = {**frame.metadata, **_freeze_patch(head.saves, rows, artifact_id, version)}
             if version == head.version and not head.retired:
                 content = self._read_content(head)
+                if content is None or sha256_text(content) != frame.sha256:
+                    content = self._historical_content(frame)
             else:
                 content = self._historical_content(frame)
             out.append(self.assemble(frame, content))
@@ -412,6 +459,16 @@ class RecordStore:
         return None
 
     def _historical_content(self, frame: Head) -> str | None:
+        from core.study_history import PLAN_TYPES
+        if frame.artifact_type in PLAN_TYPES and re.fullmatch(r"[a-f0-9]{64}", frame.sha256):
+            path = self.root / study_blob_path(frame.sha256)
+            if path.resolve().is_relative_to(self.root.resolve()):
+                try:
+                    text = path.read_bytes().decode()
+                    if sha256_text(text) == frame.sha256:
+                        return text
+                except (OSError, UnicodeError):
+                    pass
         if self.snapshot_dir is not None:
             stem = Path(frame.path).stem
             ext = _EXT_RE.search(frame.path)
@@ -421,6 +478,17 @@ class RecordStore:
                 if sha256_text(text) == frame.sha256:
                     return text
             except (OSError, UnicodeDecodeError):
+                pass
+        descriptor = self.root / ".research/workspace.json"
+        if descriptor.is_file():
+            try:
+                directory = json.loads(descriptor.read_text()).get("evidence_archive")
+                if directory:
+                    body = Path(directory) / frame.sha256[:2] / frame.sha256[2:]
+                    content = body.read_text(encoding="utf-8")
+                    if sha256_text(content) == frame.sha256:
+                        return content
+            except (OSError, ValueError):
                 pass
         return self._git_content(frame.path, frame.sha256)
 
@@ -452,10 +520,60 @@ class RecordStore:
 
     # ── 写 ──────────────────────────────────────────────────────────────
 
+    def write_target(self, *, artifact_id: str, artifact_type: str,
+                     content: str, directory: Path,
+                     body_format: str | None = None) -> tuple[str, Path]:
+        """Validate a body destination without changing its path identity.
+
+        The owner is the originally allocated record directory. Following a
+        later symlink must not silently move that allocation to another node,
+        outside the store, or into runtime control. This is a host path check,
+        not an OS guarantee against concurrent path replacement.
+        """
+        if body_format is not None and body_format not in _BODY_FORMATS:
+            raise ValueError("Unsupported artifact body format")
+        raw_root = Path(os.path.abspath(self.root))
+        if raw_root.is_symlink():
+            raise ValueError("record store root was redirected by a symlink")
+        root = raw_root.resolve(strict=False)
+        existing = self.head(artifact_id)
+        if existing is not None and existing.path:
+            relative = existing.path
+            target = raw_root / relative
+            owner = target.parent
+            if body_format is not None:
+                expected = root / owner.relative_to(raw_root)
+                if not target.resolve(strict=False).is_relative_to(expected):
+                    raise ValueError("existing record path resolves outside its allocated owner directory")
+                target = target.with_suffix(_BODY_FORMATS[body_format])
+                relative = target.relative_to(raw_root).as_posix()
+        else:
+            target = Path(directory) / f"{artifact_id}{_BODY_FORMATS[body_format] if body_format else extension_for(artifact_type, content)}"
+            target = Path(os.path.abspath(target))
+            owner = Path(os.path.abspath(directory))
+            relative = ""
+        try:
+            owner_relative = owner.relative_to(raw_root)
+        except ValueError as exc:
+            raise ValueError(f"record owner must live under the store root: {owner}") from exc
+        expected_owner = root / owner_relative
+        resolved = target.resolve(strict=False)
+        if not resolved.is_relative_to(expected_owner):
+            raise ValueError(f"record path resolves outside its allocated owner directory: {target}")
+        if not relative:
+            relative = resolved.relative_to(root).as_posix()
+        return relative, resolved
+
+    def _transaction_marker(self, artifact_id: str) -> Path:
+        from core.workspace_runtime import locks_for
+        return locks_for(self.root) / "native-transactions" / hashlib.sha256(artifact_id.encode()).hexdigest()
+
+    @_serialized
     def save(self, *, artifact_id: str, artifact_type: str, name: str, content: str,
              metadata: dict, directory: Path, created_at: str, provenance: dict,
              produced_by_node_type: str, produced_by_run_id: str,
-             by_node: str, by_run: str, amendment: dict | None = None) -> dict:
+             by_node: str, by_run: str, amendment: dict | None = None,
+             body_format: str | None = None) -> dict:
         """落一版正文 + 一条 save 行。返回写入的 record（消费方形状）。
 
         `directory` 是首次落盘的目录；同一身份之后的版本沿用账本里的 path
@@ -475,49 +593,81 @@ class RecordStore:
             version = existing.version + 1
             prev_sha = existing.sha256
         else:
-            ext = extension_for(artifact_type, content)
-            target = Path(directory) / f"{artifact_id}{ext}"
-            relative = self._relative(target)
             version = 1
             prev_sha = None
-        target = self.root / relative
+        relative, target = self.write_target(artifact_id=artifact_id,
+            artifact_type=artifact_type, content=content, directory=directory,
+            body_format=body_format)
         target.parent.mkdir(parents=True, exist_ok=True)
         if existing is not None and self.snapshot_dir is not None:
             self._snapshot(existing)
         payload = (content or "").encode("utf-8")
-        target.write_bytes(payload)
-        row = {
-            "event": "save",
-            "id": artifact_id,
-            "type": artifact_type,
-            "name": name,
-            "path": relative,
-            "version": version,
-            "sha256": hashlib.sha256(payload).hexdigest(),
-            "created_at": created_at,
-            "provenance": provenance,
-            "produced_by_node_type": produced_by_node_type,
-            "produced_by_run_id": produced_by_run_id,
-            "metadata": metadata,
-            "by_node": by_node,
-            "by_run": by_run,
-        }
-        if prev_sha:
-            row["prev_sha256"] = prev_sha
-        if amendment is not None:
-            row["amendment"] = amendment
-        self._append(row)
+        from core.study_history import PLAN_TYPES
+        digest = hashlib.sha256(payload).hexdigest()
+        if artifact_type in PLAN_TYPES:
+            history = self.root / study_blob_path(digest)
+            if not history.resolve().is_relative_to(self.root.resolve()):
+                raise ValueError("Study history path outside the record store")
+            history.parent.mkdir(parents=True, exist_ok=True)
+            if not history.exists() or history.read_bytes() != payload:
+                _replace_bytes(history, payload)
+        if amendment and (existing is None or amendment.get("from_version") != existing.version):
+            raise ValueError("Amendment parent changed; reload the current version")
+        if existing and existing.frozen and existing.frozen_version == existing.version:
+            if (amendment or {}).get("from_version") != existing.version:
+                raise ValueError("Frozen version changed before save; reload and amend its current version")
+        marker = self._transaction_marker(artifact_id)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        try:
+            _replace_bytes(target, payload)
+            row = {
+                "event": "save",
+                "id": artifact_id,
+                "type": artifact_type,
+                "name": name,
+                "path": relative,
+                "version": version,
+                "sha256": digest,
+                "created_at": created_at,
+                "provenance": provenance,
+                "produced_by_node_type": produced_by_node_type,
+                "produced_by_run_id": produced_by_run_id,
+                "metadata": metadata,
+                "by_node": by_node,
+                "by_run": by_run,
+            }
+            if artifact_type in PLAN_TYPES:
+                row["study_blob"] = digest
+            if prev_sha:
+                row["prev_sha256"] = prev_sha
+            if amendment is not None:
+                row["amendment"] = amendment
+            self._append(row)
+        finally:
+            marker.unlink(missing_ok=True)
         head = self.head(artifact_id)
         assert head is not None
         return self.assemble(head, content)
 
+    @_serialized
     def freeze(self, artifact_id: str, *, metadata_patch: dict, by_node: str, by_run: str,
-               frozen_at: str | None = None) -> dict:
+               frozen_at: str | None = None, expected_version: int | None = None,
+               expected_hash: str | None = None) -> dict:
         """冻结 head：一条 freeze 行，文件一个字节不动。返回冻结后的 record。"""
         head = self.head(artifact_id)
         if head is None:
             raise KeyError(artifact_id)
         artifact_id = head.artifact_id
+        body = self._read_content(head)
+        if (body is None or sha256_text(body) != head.sha256
+                or (expected_version is not None and expected_version != head.version)
+                or (expected_hash is not None and expected_hash != head.sha256)):
+            raise ValueError("Study version or bytes changed before pinning; reread its current version")
+        if head.frozen and head.frozen_version == head.version:
+            if metadata_patch.get("selected_test") and head.metadata.get("selected_test") != metadata_patch["selected_test"]:
+                raise ValueError("This version was already pinned with a different test declaration")
+            return self.assemble(head, body)
         stamp = frozen_at or datetime.now(timezone.utc).isoformat()
         patch = {**metadata_patch, "frozen": True, "frozen_at": stamp}
         self._append({
@@ -533,6 +683,7 @@ class RecordStore:
         })
         return self.record(artifact_id) or {}
 
+    @_serialized
     def carry(self, rows: list[dict], **stamp: Any) -> list[dict]:
         """把**别的账本**里的行接到本账本末尾：行内容一字不改，只按本账本重新接链。
 
@@ -562,6 +713,7 @@ class RecordStore:
             carried.append(self._append({**body, **stamp}))
         return carried
 
+    @_serialized
     def retire(self, artifact_id: str, *, reason: str, by_node: str, by_run: str) -> bool:
         """撤下一个未冻结的身份：文件删掉，账本留一行。冻结的拒绝。"""
         head = self.head(artifact_id)

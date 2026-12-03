@@ -37,16 +37,16 @@ def _alias_write(path_expr: str, marker: str) -> str:
     )
 
 
-def test_managed_source_root_under_run_root_is_not_replayed_writable(tmp_path) -> None:
+def test_managed_source_root_under_owned_run_root_is_writable(tmp_path) -> None:
     state, run_root = _scientific_primary_state(tmp_path)
     (run_root / ".python-scratch" / "tmp").mkdir(parents=True)
     source = run_root / "source"  # framework default managed_source_root
     source.mkdir()
     writable, _readonly = python_sandbox_roots(state, str(source))
-    assert _only_scratch_inside_run_root(writable, run_root), writable
+    assert source in writable, writable
 
 
-def test_managed_source_root_under_run_root_rejects_real_write(tmp_path) -> None:
+def test_managed_source_root_under_owned_run_root_allows_real_write(tmp_path) -> None:
     _require_native_backend()
     state, run_root = _scientific_primary_state(tmp_path)
     source = run_root / "source"
@@ -57,13 +57,14 @@ def test_managed_source_root_under_run_root_rejects_real_write(tmp_path) -> None
             state, _alias_write("'results.txt'", "nested-source"),
             cwd=str(source), timeout=30))
         assert "entered-nested-source" in str(result.get("stdout_tail") or ""), result
-        assert not target.exists(), result
+        assert result["status"] == "success", result
+        assert target.exists(), result
     finally:
         _evict_attempt(state)
 
 
-def test_literal_target_under_nested_source_rejected_from_build_root(tmp_path) -> None:
-    """不只是 cwd：AST 认出的字面目标同样会重新打开嵌套角色。"""
+def test_literal_target_under_owned_nested_source_from_build_root(tmp_path) -> None:
+    """Literal targets share the same actual writable domain as cwd."""
     _require_native_backend()
     state, run_root = _scientific_primary_state(tmp_path)
     source = run_root / "source"
@@ -74,8 +75,7 @@ def test_literal_target_under_nested_source_rejected_from_build_root(tmp_path) -
         result = asyncio.run(safe_bash._safe_execute_python(
             state, f"open({str(target)!r}, 'w').write('forbidden')\n",
             cwd=str(build_root), timeout=30))
-        assert not target.exists(), result
+        assert result["status"] == "success", result
+        assert target.exists(), result
     finally:
         _evict_attempt(state)
-
-# 实测：f5acfb52 上 bwrap 与 Landlock 三条都红；原型修法（scientific-primary 下跳过落在 run_root 内的所有可写角色）下两后端全绿。

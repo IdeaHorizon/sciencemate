@@ -8,6 +8,7 @@ import { useLanguage, useT } from "@/shared/i18n";
 import { useProjectCatalog } from "../hooks/useCatalog";
 import { artifactKindLabel } from "../lib/kind-label";
 import { outputPaths, sessionOutputs } from "../lib/session-outputs";
+import { OUTPUT_STATUS_LABEL, outputStatus } from "../lib/output-status";
 
 export function SessionOutputsPanel({ projectId, sessionId, onOpenFile, active = true }: {
   projectId: string; sessionId: string; onOpenFile: (path: string) => void; active?: boolean;
@@ -15,10 +16,10 @@ export function SessionOutputsPanel({ projectId, sessionId, onOpenFile, active =
   const t = useT();
   const catalog = useProjectCatalog(projectId, sessionId, active);
   const [query, setQuery] = useState("");
-  const [finalizedOnly, setFinalizedOnly] = useState(false);
+  const [deliveredOnly, setDeliveredOnly] = useState(false);
   const entries = catalog.data?.entries ?? [];
-  const { primary, figures, data, other } = sessionOutputs(finalizedOnly ? entries.filter((entry) => entry.frozen) : entries, query);
-  const filtered = Boolean(query.trim()) || finalizedOnly;
+  const { primary, figures, data, other } = sessionOutputs(deliveredOnly ? entries.filter((entry) => entry.isDeliverable) : entries, query);
+  const filtered = Boolean(query.trim()) || deliveredOnly;
   return (
     <section className="session-outputs-panel" aria-label={t({ zh: "会话产物", en: "Session outputs" })}>
       <header className="session-outputs-heading">
@@ -34,9 +35,9 @@ export function SessionOutputsPanel({ projectId, sessionId, onOpenFile, active =
           aria-label={t({ zh: "搜索产物", en: "Search outputs" })}
           placeholder={t({ zh: "搜索名称或文件…", en: "Search names or files…" })} />
       </label>
-      <label className="session-outputs-filter"><input type="checkbox" checked={finalizedOnly}
-        onChange={(event) => setFinalizedOnly(event.target.checked)} />
-        {t({ zh: "仅已定稿", en: "Finalized only" })}</label>
+      <label className="session-outputs-filter"><input type="checkbox" checked={deliveredOnly}
+        onChange={(event) => setDeliveredOnly(event.target.checked)} />
+        {t({ zh: "仅已交付", en: "Delivered only" })}</label>
       <div className="session-outputs-list">
         {catalog.isLoading && <p role="status" className="session-outputs-empty">{t({ zh: "正在加载产物…", en: "Loading outputs…" })}</p>}
         {catalog.isError && <div role="alert" className="session-outputs-error">
@@ -76,17 +77,18 @@ function OutputCard({ entry, onOpenFile }: { entry: CatalogEntry; onOpenFile: (p
   const paths = outputPaths(entry);
   const primary = paths[0];
   const kind = artifactKindLabel(entry.kind, lang);
-  const date = new Date(entry.frozen ? entry.frozenAt : entry.createdAt);
+  const status = outputStatus(entry);
+  const finalized = status === "finalized";
+  const date = new Date(finalized ? entry.frozenAt : entry.createdAt);
   const dateLabel = Number.isNaN(date.getTime()) ? "" : date.toLocaleDateString(lang === "zh" ? "zh-CN" : "en-US");
   const fileLabel = (path: string) => path === entry.recordPath && entry.files.length > 0
     ? t({ zh: "产物记录", en: "Output record" }) : path.split("/").pop() || path;
   return <li className="session-output-card">
     <h4>{entry.name || kind}</h4>
     <p className="session-output-meta"><span>{kind} · v{entry.version}</span>
-      <span className={`session-output-status${entry.frozen ? " is-finalized" : ""}`}>{entry.frozen
-        ? t({ zh: "已定稿", en: "Finalized" }) : t({ zh: "未定稿", en: "Not finalized" })}</span>
-      {dateLabel && <time dateTime={date.toISOString()} title={entry.frozen
-      ? t({ zh: "定稿时间", en: "Finalized" }) : t({ zh: "创建时间", en: "Created" })}>{dateLabel}</time>}</p>
+      <span className={`session-output-status${finalized ? " is-finalized" : ""}`}>{t(OUTPUT_STATUS_LABEL[status])}</span>
+      {dateLabel && <time dateTime={date.toISOString()} title={finalized
+      ? t({ zh: "版本保存时间", en: "Version saved" }) : t({ zh: "创建时间", en: "Created" })}>{dateLabel}</time>}</p>
     {primary ? <button type="button" className="session-output-open" title={primary} onClick={() => onOpenFile(primary)}>
       <FileText size={13} /><span>{fileLabel(primary)}</span><ArrowUpRight size={12} />
     </button> : <p className="session-output-unavailable">{t({ zh: "暂无可打开的文件", en: "No file available to open" })}</p>}

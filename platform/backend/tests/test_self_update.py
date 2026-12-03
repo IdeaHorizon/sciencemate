@@ -561,23 +561,29 @@ async def test_update_status_is_readable_and_shaped(runtime_client, monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_restart_without_a_staged_update_is_refused(runtime_client, monkeypatch, tmp_path) -> None:
-    """个人档：任何本机用户都能重启（researcher 也行），但没暂存就没什么可重启的。"""
+async def test_maintenance_restart_without_a_staged_update_is_allowed(runtime_client, monkeypatch, tmp_path) -> None:
+    """Authenticated personal users can request maintenance restart at the same version."""
     from app.config import settings
+    monkeypatch.setattr("app.services.diagnostics_process._RESTARTING", False)
 
     monkeypatch.setattr(settings, "profile", "personal")
     monkeypatch.setattr(settings, "platform_data_root", str(tmp_path))
     client, _ = runtime_client
     token = await _token(client, "researcher@atrium.local")
 
+    called = []
+    monkeypatch.setattr(su, "schedule_restart", lambda: called.append(True))
     response = await client.post("/api/v1/update/restart", headers=_headers(token))
-    assert response.status_code == 409, response.text
+    assert response.status_code == 200, response.text
+
+    assert called == [True] and response.json()["staged_version"] is None
 
 
 @pytest.mark.asyncio
 async def test_an_org_server_only_lets_admins_install(runtime_client, monkeypatch, tmp_path) -> None:
     """组织档：装更新 = 换整台服务器的 harness。researcher 不行，institution_admin 行。"""
     from app.config import settings
+    monkeypatch.setattr("app.services.diagnostics_process._RESTARTING", False)
 
     monkeypatch.setattr(settings, "profile", "org")
     monkeypatch.setattr(settings, "platform_data_root", str(tmp_path))
@@ -585,8 +591,11 @@ async def test_an_org_server_only_lets_admins_install(runtime_client, monkeypatc
     researcher = await _token(client, "researcher@atrium.local")
     admin = await _token(client, "institution.admin@atrium.local")
 
+    called = []
+    monkeypatch.setattr(su, "schedule_restart", lambda: called.append(True))
     assert (await client.post("/api/v1/update/restart", headers=_headers(researcher))).status_code == 403
-    assert (await client.post("/api/v1/update/restart", headers=_headers(admin))).status_code == 409  # 过了权限，卡在"没暂存"
+    assert (await client.post("/api/v1/update/restart", headers=_headers(admin))).status_code == 200
+    assert called == [True]
 
 
 def test_a_private_update_source_gets_the_token_on_every_request(monkeypatch) -> None:

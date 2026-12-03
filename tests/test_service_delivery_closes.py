@@ -277,7 +277,7 @@ def test_backfill_actually_calls_the_translator(tmp_path, child_run, parent):
     assert Path(p).is_file(), f"父 run 解析不到这张图：{p}"
 
 
-def test_dispatch_rejects_input_keys_that_miss_the_declared_contract(parent):
+def test_an_extra_business_field_does_not_qualify_dispatch(parent):
     """派发处机械校验输入契约 —— 不让调用方靠背参数名。
 
     实测事故（2026-08-07 UI）：orchestrator 直调 postprocess 传 `figure_spec`，
@@ -289,12 +289,10 @@ def test_dispatch_rejects_input_keys_that_miss_the_declared_contract(parent):
     loader 读进 NodeHarness，只是 run_node 从不把它告诉调用方。契约是声明
     数据，派发处就该拿它把关。
     """
-    res = _run_node(parent, node_type="postprocess",
-                    node_inputs={"figure_spec": "画个负载均衡对比图"})
-    assert res["status"] == "error"
-    assert "visual_requests" in str(res.get("expected_inputs"))
-    assert res["received_keys"] == ["figure_spec"]
-    assert "不要重试同样的调用" in res["error"]
+    from core.model_roles import ModelRoleUnavailable
+    with pytest.raises(ModelRoleUnavailable):
+        _run_node(parent, node_type="postprocess", task="Use the existing source for this plot",
+                  node_inputs={"figure_spec": "画个负载均衡对比图"})
 
 
 def test_dispatch_allows_declared_key_with_extra_fields(parent):
@@ -343,7 +341,7 @@ def test_callers_are_told_the_callee_input_contract_mechanically():
         messages = _callee_contracts_on_turn_start(_Ctx(state))
         assert messages, "有 callable_nodes 就必须注入契约"
         body = messages[0].content
-        assert "`data`" in body and "spec" in body
+        assert "`data`" in body and "task" in body
         # 每个 state 只注入一次，不刷屏
         assert _callee_contracts_on_turn_start(_Ctx(state)) is None
 
@@ -351,7 +349,9 @@ def test_callers_are_told_the_callee_input_contract_mechanically():
         orch = State.new(node_type="_orchestrator", base_dir=Path(td), project_id="p_cc2")
         orch.hook_state["_callable_nodes"] = ["*"]
         body = _callee_contracts_on_turn_start(_Ctx(orch))[0].content
-        assert "visual_requests" in body, "postprocess 的输入契约必须在 orchestrator 视野里"
+        assert "node_inputs_file" in body and "原参数" in body
+        assert "prereg_assignment" not in body and "visual_requests" not in body
+        assert len(body) < 2000, "The delegation introduction became a business-field form again"
         assert "`postprocess`（service）" in body
         assert "_reviewer" not in body, "架构私有节点不进清单"
 
@@ -380,16 +380,8 @@ def test_mode_branching_covers_both_contract_and_behaviour():
     ]
     assert harness.required_outputs_for({}) == ["survey_report", "literature_index"]
 
-    # 行为侧：prompt 必须真的按 mode 分流，且写明定向模式不跑完整流程
-    raw = yaml.safe_load(
-        (Path(__file__).resolve().parents[1] / "nodes/literature/harness.yaml")
-        .read_text(encoding="utf-8")
-    )
-    prompt = raw["system_prompt"]
-    for mode in ("targeted_lookup", "contradiction_check", "method_lookup", "landscape"):
-        assert mode in prompt, f"prompt 未提及 mode={mode}"
-    assert "max_papers" in prompt
-    assert "别跑完整工作流" in prompt
+    # These remain compatibility output hints. Ordinary task dispatch does not
+    # require a mode selection or a field form; production covers real routing.
 
 
 # test_mode_branching_reaches_every_layer_that_can_fail_a_run 已随 QC 层删除（2026-08-22）：「能 fail 一个 run 的层」不再包含 QC；模式分流的其余层由同文件其它用例覆盖

@@ -189,11 +189,21 @@ a.feed-card-title:hover {
 
 .feed-card-attribution {
   min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  font-size: var(--font-size-caption);
+  color: var(--color-fg-subtle);
+}
+
+.feed-card-attribution > span,
+.feed-dialog-attribution > span {
+  display: block;
+}
+
+.feed-card-attribution > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--font-size-caption);
-  color: var(--color-fg-subtle);
 }
 
 .feed-card-actions {
@@ -525,10 +535,22 @@ a.feed-card-title:hover {
 /* ── 接入课题（挑一个课题把这条带过去）───────────────────────── */
 
 .feed-handoff {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
+  flex: 1 1 100%;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.feed-handoff-options {
+  max-height: min(12rem, 35vh);
+  overflow-y: auto;
+  padding: var(--space-1);
+}
+
+.feed-handoff-options .feed-chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .feed-handoff-label {

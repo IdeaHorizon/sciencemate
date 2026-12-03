@@ -268,7 +268,7 @@ async def _drive(tmp_path: Path, monkeypatch, *, leave_after_s: float,
             "workspace_dir": str(worktree),
         },
         {"op": "run_unattended", "request_id": "un-w", "message": "自己跑",
-         "max_turns": 2},
+         "max_turns": 2, "app_binding": {"run_id": "run-w"}},
     ])
     events: list[dict] = []
 
@@ -282,7 +282,9 @@ async def _drive(tmp_path: Path, monkeypatch, *, leave_after_s: float,
                 # 对照组必须有自己的终局。停靠是 1 小时，没有这一下测试只会
                 # 超时 —— 而超时和"停错了"长得一样，那样这条判据什么都没说。
                 await asyncio.sleep(1.5)
-                source.send({"op": "stop", "request_id": "stop-w", "author": "tester"})
+                source.send(
+                    {"op": "stop", "request_id": "stop-w", "author": "tester", "run_id": "run-w"}
+                )
 
     monkeypatch.setattr(session_driver, "next_action", parked_next_action)
     monkeypatch.setattr(pr, "_NO_WATCHER_GRACE_S", 1.0)

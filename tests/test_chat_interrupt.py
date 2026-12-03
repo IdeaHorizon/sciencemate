@@ -5,6 +5,8 @@ orchestrator 的 fork-mode 决策，验证不同 LLM 决策的应用结果。
 """
 from __future__ import annotations
 
+from core import cancellation
+
 import asyncio
 import importlib.util
 import json
@@ -195,7 +197,7 @@ async def test_handle_interrupt_calls_cancel_tool(tmp_path: Path):
                             tools=["runtime_control"], max_turns=2,
                             max_output_tokens=2048)
     await chat._handle_interrupt(parent, harness, llm, "停了吧")
-    sig = child.hook_state.get("kill_signal")
+    sig = cancellation.signal_for(child)
     assert sig is not None
     assert "user said stop" in sig["reason"]
 
@@ -223,7 +225,7 @@ async def test_handle_interrupt_no_tool_call_prints_explanation(
     out = capsys.readouterr().out
     assert "跟当前节点工作无关" in out
     # child 没收到信号
-    assert not child.hook_state.get("kill_signal")
+    assert not cancellation.signal_for(child)
     assert not child.hook_state.get("injected_messages")
 
 
@@ -315,6 +317,7 @@ def test_do_stop_signal_writes_kill_signal_to_top_and_children(tmp_path: Path):
     state = State.new(node_type="_orchestrator", base_dir=tmp_path)
     state.hook_state["continuous_mode"] = True
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(state.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child))
     try:
@@ -323,8 +326,8 @@ def test_do_stop_signal_writes_kill_signal_to_top_and_children(tmp_path: Path):
         unregister_active(child.run_id)
 
     assert n == 1
-    assert state.hook_state["kill_signal"]["requested_by"] == "user_stop:u1"
-    assert child.hook_state["kill_signal"]["requested_by"] == "user_stop:u1"
+    assert cancellation.signal_for(state)["requested_by"] == "user_stop:u1"
+    assert cancellation.signal_for(child)["requested_by"] == "user_stop:u1"
     assert not chat._continuous_loop(state), \
         "continuous 不关 → 本轮刚停 driver 立刻又排下一轮，看起来像停不下来"
 

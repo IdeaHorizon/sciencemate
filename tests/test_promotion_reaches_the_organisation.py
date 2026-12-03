@@ -247,7 +247,7 @@ def test_saying_complete_hands_the_finished_project_to_the_organisation():
 
     st, _ch, _finding, dead = _a_finished_project()
 
-    said = builtin._offer_to_the_organisation_before_finish(
+    said = builtin._offer_to_the_organisation_on_end(
         _saying(st, "论文已冻结。\n\nCONTINUOUS_STATUS: complete"))
 
     assert said is None, "它不该让调度器为组织知识再跑一轮"
@@ -259,7 +259,7 @@ def test_an_ordinary_reply_hands_over_nothing():
 
     st, _ch, _finding, _dead = _a_finished_project()
 
-    builtin._offer_to_the_organisation_before_finish(_saying(st, "我先看一下数据。"))
+    builtin._offer_to_the_organisation_on_end(_saying(st, "我先看一下数据。"))
 
     assert _org(st, "claims") == [] and kp.review_queue() == []
 

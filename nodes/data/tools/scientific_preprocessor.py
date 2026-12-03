@@ -29,7 +29,7 @@ from core import paths
 from core.state import State
 from nodes.data.pipeline_contract import merge_parameter_updates, revision_contract
 from nodes.data.planning.schemas import canonical_workflow_capability, normalize_asset_contract
-from nodes.data.planning.store import approved_plan, witness_plan_approval
+from nodes.data.planning.store import witness_plan_approval
 from nodes.data.planning.request_contract import (
     build_preprocessing_work_order,
     normalize_preprocessing_request,
@@ -73,7 +73,6 @@ from .scientific_assets import (
     inspect_scientific_asset_path,
 )
 from .package_publisher import (
-    discard_incomplete_delivery as _discard_incomplete_preprocessing_delivery,
     prepare_package_staging,
     remap_published_paths,
     stage_runtime_mesh_asset as _stage_runtime_mesh_asset,
@@ -635,9 +634,13 @@ def _build_universal_manifest_contract(
     }
 
 
-def _parse_json_object(raw: str, field_name: str) -> tuple[dict[str, Any], str | None]:
+def _parse_json_object(raw: str | dict, field_name: str) -> tuple[dict[str, Any], str | None]:
     if not raw:
         return {}, None
+    if isinstance(raw, dict):
+        return dict(raw), None
+    if not isinstance(raw, str):
+        return {}, f"{field_name} must be a JSON object or JSON object string"
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -7571,8 +7574,9 @@ async def _build_scientific_preprocessing_package(
         data_workspace = Path(
             str(getattr(state, "workspace_root", None) or state.root)
         ).expanduser().resolve()
+        from nodes.data.workspace import readable_work_roots
         download_roots = [
-            (Path(str(state.root)) / ".data_node_work" / "downloads").resolve(),
+            *(root / "downloads" for root in readable_work_roots(state)),
             (data_workspace / "data_preprocessing" / "public_downloads").resolve(),
         ]
         if (
@@ -8337,92 +8341,16 @@ async def _build_scientific_preprocessing_package(
     }
 
 
-def _merge_approved_package_step_arguments(
-    state: State,
-    kwargs: dict[str, Any],
-) -> dict[str, Any]:
-    """Preserve approved structured package arguments on manual tool calls."""
-    active_step = getattr(state, "hook_state", {}).get("_active_preprocessing_step") or {}
-    if active_step.get("tool_name") == "build_scientific_preprocessing_package":
-        return kwargs  # The executor already bound the exact approved step.
-
-    def coerce_parameters(value: Any, field_name: str) -> dict[str, Any]:
-        if isinstance(value, dict):
-            return dict(value)
-        parsed, _ = _parse_json_object(str(value or ""), field_name)
-        return parsed
-
-    plan = approved_plan(state)
-    if not isinstance(plan, dict):
-        return kwargs
-    approved_args: dict[str, Any] = {}
-    for step in plan.get("generation_steps") or []:
-        if not isinstance(step, dict):
-            continue
-        if step.get("tool_name") != "build_scientific_preprocessing_package":
-            continue
-        candidate = step.get("tool_arguments") or {}
-        if isinstance(candidate, dict):
-            approved_args = dict(candidate)
-        break
-    if not approved_args:
-        return kwargs
-
-    current = dict(kwargs)
-    approved_params = coerce_parameters(approved_args.get("parameters"), "approved.parameters")
-    current_params = coerce_parameters(current.get("parameters"), "parameters")
-    current_analysis = current_params.get("requirement_analysis") if isinstance(current_params, dict) else None
-    current_stages = (
-        current_analysis.get("calculation_stages")
-        if isinstance(current_analysis, dict)
-        else None
-    )
-    approved_analysis = approved_params.get("requirement_analysis") if isinstance(approved_params, dict) else None
-    approved_stages = (
-        approved_analysis.get("calculation_stages")
-        if isinstance(approved_analysis, dict)
-        else None
-    )
-    needs_approved_params = bool(approved_stages and not current_stages)
-    if needs_approved_params:
-        merged_params = {**approved_params, **current_params}
-        merged_params["requirement_analysis"] = approved_analysis
-        if approved_params.get("reference_evidence") and not current_params.get("reference_evidence"):
-            merged_params["reference_evidence"] = approved_params.get("reference_evidence")
-        current["parameters"] = json.dumps(merged_params, ensure_ascii=False)
-        state.append_transcript(
-            "approved_package_arguments_restored",
-            reason="manual package call lacked approved calculation_stages",
-            approved_stage_count=len(approved_stages or []),
-        )
-
-    for key in (
-        "spec",
-        "discipline",
-        "reference_evidence",
-        "mesh_generation_result",
-    ):
-        if key not in current or current.get(key) in (None, "", [], {}):
-            if approved_args.get(key) not in (None, "", [], {}):
-                current[key] = approved_args.get(key)
-    return current
-
-
 async def _gated_build_scientific_preprocessing_package(
     state: State,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    # 判决拆除 O9（随根 store:468 降格，2026-08-31）：评审不再是通行许可，
-    # 未评审执行照跑并打 plan_approval_status:unapproved。
+    # Historical entry-point name retained for callers. A plan is context, not
+    # permission and must not silently overwrite the current caller's arguments.
     approval_stamp = witness_plan_approval(state, "build_scientific_preprocessing_package")
-    # 判决拆除（sp:8575 删，2026-08-31）：「plan 必须含本步骤」是审批链重复
-    # 抄件（同规则第 3 处抄写）；唯一登记点在 executor dispatch（plan_deviation）。
-    kwargs = _merge_approved_package_step_arguments(state, kwargs)
-    try:
-        result = await _build_scientific_preprocessing_package(state=state, **kwargs)
-    except Exception:
-        _discard_incomplete_preprocessing_delivery(state)
-        raise
+    # Preserve actual partial files and diagnostics on failure; a failed build
+    # does not grant authority to delete already materialized evidence.
+    result = await _build_scientific_preprocessing_package(state=state, **kwargs)
     if isinstance(result, dict):
         result.setdefault("plan_approval_status", approval_stamp["plan_approval_status"])
     return result

@@ -164,14 +164,37 @@ def test_the_fetch_boundary_opens_before_the_first_spawn(tmp_path, monkeypatch):
 
 # ── Codex 27 号：bootstrap 原子 ready；fetch 的目录物化在 begin 之后 ─────────
 
-def test_a_half_finished_bootstrap_refuses_writers_and_does_not_fall_back_to_legacy(tmp_path, monkeypatch):
-    """meta 在、ready 不在 = initializing：既不能当普通 v3 run，也不能退回旧协议透传。"""
-    from nodes.experiment.tools import obligations, resource_manager as rm
+def test_optional_requirements_snapshot_failure_keeps_original_task_and_recorded_local_work(tmp_path, monkeypatch):
+    from nodes.experiment.tools import safe_bash
 
     state = _fresh(tmp_path)
     monkeypatch.setattr(obligations, "freeze", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     established = asyncio.run(run_bootstrap.establish(state))
     assert established["obligations"]["status"] == "error"
+    assert ledger.bootstrap_phase(state) == "ready" and ledger.v3_active(state)
+    assert not obligations.obligations_path(state).exists()
+    required = obligations.frozen(state)
+    assert len(required) == 1 and required[0]["id"] == "input"
+    assert required[0]["path"] == "outputs/experiment/runtime/input.bin"
+    assert obligations.task_source(state)["text"] == "取一份输入"
+    target = Path(_destination(state)).with_name("snapshot-fallback.txt")
+    result = asyncio.run(safe_bash._safe_write_file(state, path=str(target), content="actual local output"))
+    assert result["status"] == "success", result
+    assert target.read_text() == "actual local output"
+    records = ledger.open_ledger(state).records()
+    assert any(row["kind"] == "action_started" for row in records)
+    assert any(row["kind"] == "action_settled" for row in records)
+    assert not any(row["kind"] == "bootstrap_incomplete" for row in records)
+
+
+def test_a_half_finished_bootstrap_refuses_writers_and_does_not_fall_back_to_legacy(tmp_path, monkeypatch):
+    """meta 在、ready 不在 = initializing：既不能当普通 v3 run，也不能退回旧协议透传。"""
+    from nodes.experiment.tools import resource_manager as rm
+
+    state = _fresh(tmp_path)
+    monkeypatch.setattr(ledger, "mark_bootstrap_ready", lambda *a, **k: (_ for _ in ()).throw(OSError("owner marker unavailable")))
+    established = asyncio.run(run_bootstrap.establish(state))
+    assert "ready_error" in established["obligations"]
     assert ledger.bootstrap_phase(state) == "initializing" and ledger.v3_active(state) is False
     kinds = [r["kind"] for r in ledger.open_ledger(state).records()]
     assert "bootstrap_incomplete" in kinds and "bootstrap_ready" not in kinds

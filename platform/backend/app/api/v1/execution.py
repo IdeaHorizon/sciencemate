@@ -108,8 +108,8 @@ class CanonicalExecutionRoute(APIRoute):
 router = APIRouter(route_class=CanonicalExecutionRoute)
 
 
-class CancelRunRequest(BaseModel):
-    reason: str = Field(default="Cancelled by user", min_length=1, max_length=500)
+class InterruptRunRequest(BaseModel):
+    reason: str = Field(default="Interrupted by user", min_length=1, max_length=500)
 
 
 def get_runtime_tenant_id() -> str:
@@ -206,7 +206,7 @@ def _run_view(run: Run, observed_status: object, summary: object, lang: str = "z
         run,
         observed_status=status_val,
         failure=record.get("failure") if isinstance(record.get("failure"), dict) else None,
-        live_runtime=_view.has_live_runtime(run.project_id, run.session_id),
+        live_runtime=_view.has_live_runtime(run.project_id, run.session_id, run.id),
         was_waiting_on=record.get("staleFromStatus"),
         lang=lang,
     )
@@ -428,40 +428,65 @@ async def get_run(
     )
 
 
-@router.post("/runs/{run_id}/cancel", response_model=None)
-async def cancel_run(
-    run_id: str,
-    payload: CancelRunRequest,
+
+
+@router.post("/runs/{run_id}/interrupt", response_model=None)
+async def interrupt_run(
+    run_id: str, payload: InterruptRunRequest,
     user: User = Depends(get_current_user),
     tenant_id: str = Depends(get_runtime_tenant_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict | JSONResponse:
-    """Cancel the exact addressable local Harness process for a running Run."""
-    from app.services.local_execution import cancel_local_run
-
+    """Interrupt one exact execution. The worker owns its terminal result."""
+    from app.services.harness_sessions import HarnessSessionError, harness_session_manager
+    from app.services.sessions import get_session, require_drive_access
     run = await db.scalar(select(Run).where(Run.tenant_id == tenant_id, Run.id == run_id))
-    if not run or not await _session_authorized(
-        db, tenant_id=tenant_id, session_id=run.session_id, user=user
-    ):
+    if not run or not await _session_authorized(db, tenant_id=tenant_id,
+                                               session_id=run.session_id, user=user):
         return _error(404, "not_found", "Run not found.")
-    if run.status == RunStatus.CANCELLED.value:
-        return {"runId": run.id, "status": RunStatus.CANCELLED.value}
-    cancellable = {status.value for status in CANCELLABLE_RUN_STATUSES}
-    if run.status not in cancellable:
-        return _error(409, "conflict", f"Run is already terminal ({run.status}).")
-    cancelled = await cancel_local_run(
-        db,
-        user=user,
-        run=run,
-        reason=payload.reason.strip(),
-    )
-    if not cancelled:
-        return _error(
-            409,
-            "runtime_not_addressable",
-            "The live runtime is not addressable by this user; its status was not falsified.",
-        )
-    return {"runId": run.id, "status": RunStatus.CANCELLED.value}
+    if run.status not in {status.value for status in CANCELLABLE_RUN_STATUSES}:
+        return {"runId": run.id, "status": run.status}
+    project, _ = await get_session(db, user, run.project_id, run.session_id)
+    await require_drive_access(db, user=user, project=project, session_id=run.session_id)
+    # Persist user intent before delivery, so a crash cannot auto-resume stopped work.
+    from datetime import UTC, datetime
+
+    from app.services.execution_ingest import ExecutionIngestService, IngestContext
+    raw = {"event": "execution_interrupt_requested", "at": datetime.now(UTC).isoformat(),
+           "reason": payload.reason, "requested_by": str(user.id)}
+    await ExecutionIngestService().ingest_raw_record(db,
+        context=IngestContext(tenant_id=run.tenant_id, workspace_id=run.workspace_id,
+            project_id=run.project_id, session_id=run.session_id, run_id=run.id,
+            actor_user_id=str(user.id)),
+        file_identity=f"interrupt:{run.id}", byte_offset=0,
+        raw_line=json.dumps(raw).encode(), raw=raw, adapter_state={})
+    await db.commit()
+    try:
+        receipt = await harness_session_manager.interrupt_run(
+            user_id=str(user.id), project_id=str(run.project_id),
+            session_id=str(run.session_id), run_id=str(run.id), reason=payload.reason)
+    except (ValueError, HarnessSessionError) as exc:
+        return _error(409, "execution_conflict", str(exc))
+    settled = receipt.get("result")
+    if isinstance(settled, dict):
+        # A paused worker has no in-flight turn RPC to deliver its terminal
+        # result. Project that same worker-confirmed receipt through the common
+        # ingester; the API never invents cancellation or kills the worker.
+        status = str(settled.get("status") or "")
+        if status not in {"cancelled", "completed", "failed", "void"}:
+            return _error(
+                502, "invalid_interrupt_receipt", "Worker returned an invalid terminal result"
+            )
+        raw = {"event": "run_end", "at": datetime.now(UTC).isoformat(), "status": status}
+        await ExecutionIngestService().ingest_raw_record(db,
+            context=IngestContext(tenant_id=run.tenant_id, workspace_id=run.workspace_id,
+                project_id=run.project_id, session_id=run.session_id, run_id=run.id,
+                actor_user_id=str(user.id)),
+            file_identity=f"worker-interrupt-result:{run.id}", byte_offset=0,
+            raw_line=json.dumps(raw).encode(), raw=raw, adapter_state={})
+        await db.commit()
+        return {"runId": run.id, "status": status}
+    return {"runId": run.id, "status": "interrupt_requested"}
 
 
 @router.get(

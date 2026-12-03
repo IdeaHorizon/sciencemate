@@ -25,7 +25,6 @@ from app.models.execution import (
     RunStatus,
     SessionProjection,
 )
-from app.models.model_backend import ModelBackendConfig
 from app.models.project import OperationMode, Project, ProjectConfig
 from app.models.resource import ProjectResource
 from app.models.user import User
@@ -68,7 +67,7 @@ from app.services.harness_transcript_ingest import (  # noqa: F401
     TranscriptWritePendingError,
 )
 from app.services.instructions import publish_research_settings
-from app.services.model_backends import effective_backend, resolve_role_bindings
+from app.services.model_backends import resolve_session_role_bindings
 from app.services.model_role_catalog import REASONING_ROLE
 from app.services.attempts import latest_attempt, latest_attempt_no
 from app.services.redaction import DEFAULT_REDACTION_POLICY
@@ -152,6 +151,12 @@ async def _freeze_attempt_sandbox_manifest(
         .resolve(strict=True)
     )
     grants: dict[Path, str] = {workspace: "rw"}
+    runtime = get_project_repository().session_runtime_path(context.project_id, context.session_id)
+    if not runtime.resolve().is_relative_to(workspace):
+        # Existing conversations retain their exact durable run paths after
+        # their research files move into the shared project workspace.
+        runtime.mkdir(parents=True, exist_ok=True)
+        grants[runtime.resolve()] = "rw"
     # harness 自己的代码要**读得到**。
     #
     # 2026-09-06 真机实测（Mac 安装包，一个真课题跑到 experiment 节点）：模型写好
@@ -165,7 +170,7 @@ async def _freeze_attempt_sandbox_manifest(
     # preflight。Docker 年代这堵墙看不见（harness 烘在镜像里，不需要挂载），
     # PR C 把 Docker 删掉之后它就露出来了，而 macOS 上又没有 docker 兜底。
     #
-    # 只读，不可写：这不放宽任何写边界 —— 写边界仍然只有工作区那一个。
+    # harness 只读；写授权仅限研究工作区和本会话的运行目录。
     harness_root = Path(settings.harness_root).expanduser().resolve()
     if harness_root.is_dir() and not harness_root.is_relative_to(workspace):
         grants[harness_root] = "ro"
@@ -1012,6 +1017,7 @@ async def _model_reply(
     rejoin: "RejoinTarget | None" = None,
     language: str = "zh",
     system_continuation: bool = False,
+    cancelled_run_ids: tuple[str, ...] = (),
 ):
     if rejoin is not None:
         # 接回在飞那一轮（#785）：请求不由本进程发出，只接它的终止 result。
@@ -1084,6 +1090,7 @@ async def _model_reply(
             autonomy=autonomy,
             sandbox_attempt=sandbox_attempt,
             system_continuation=system_continuation,
+            **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
         )
     status = str(result.get("status") or "")
     if status not in {"completed", "paused", "cancelled", "void", "failed"}:
@@ -1118,71 +1125,6 @@ async def _model_reply(
     )
 
 
-async def cancel_local_run(
-    db: AsyncSession,
-    *,
-    user: User,
-    run: Run,
-    reason: str,
-) -> bool:
-    """Kill one live local Harness process and durably project cancellation."""
-    if run.status == RunStatus.CANCELLED.value:
-        return True
-    killed = await harness_session_manager.cancel_run(
-        user_id=str(user.id),
-        project_id=str(run.project_id),
-        session_id=str(run.session_id),
-        run_id=str(run.id),
-    )
-    if not killed:
-        return False
-
-    service = ExecutionIngestService()
-    context = IngestContext(
-        tenant_id=run.tenant_id,
-        workspace_id=run.workspace_id,
-        project_id=run.project_id,
-        session_id=run.session_id,
-        run_id=run.id,
-        actor_user_id=str(user.id),
-    )
-    raw = {"at": _now(), "event": "run_end", "status": "cancelled"}
-    encoded = json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()
-    await service.ingest_raw_record(
-        db,
-        context=context,
-        file_identity=f"app-cancel:{run.id}",
-        byte_offset=0,
-        raw_line=encoded,
-        raw=raw,
-        adapter_state={},
-    )
-    commands = list(
-        (
-            await db.scalars(
-                select(Command).where(
-                    Command.tenant_id == run.tenant_id,
-                    Command.run_id == run.id,
-                    # 同上：还没有结果的那些，就是还没收尾的那些。
-                    Command.result.is_(None),
-                    Command.error.is_(None),
-                )
-            )
-        ).all()
-    )
-    for command in commands:
-        # 取消也是一个**结果**：写下它，命令就不再"没有结果"了。
-        command.error = {"code": "cancelled", "message": reason}
-    refreshed_run = await db.get(Run, run.id, populate_existing=True)
-    if refreshed_run:
-        refreshed_run.summary = {
-            **(refreshed_run.summary or {}),
-            "title": "Execution cancelled",
-            "cancelReason": reason,
-        }
-    await db.commit()
-    await notify_execution_observers()
-    return True
 
 
 async def execute_local_turn(
@@ -1212,29 +1154,14 @@ async def execute_local_turn(
     收尾一步不少，也不另写一份。"""
     service = ExecutionIngestService()
     project_id = str(project.id) if project else f"global-{user.id[:8]}"
-    # 这一趟会话的**全部**模型角色绑定，一次解析齐。会话上可以显式钉住主
-    # 模型（conversation.model_backend_id），辅助角色仍按注册表当下的指派走。
-    #
-    # 为什么整份一起解析：worker 的绑定是 spawn 时定死的，指纹覆盖全部角色。
-    # 少解析一个角色 = 那个角色永远是"未配置"，而 UI 上明明指派好了 —— 那
-    # 正是这次要拆掉的那种缝（机制存在但没接到路径）。
-    role_bindings = await resolve_role_bindings(db, user)
-    pinned = (
-        await db.get(ModelBackendConfig, conversation.model_backend_id)
-        if conversation.model_backend_id
-        else None
-    )
-    if pinned is not None:
-        role_bindings[REASONING_ROLE] = pinned
-    elif REASONING_ROLE not in role_bindings:
-        role_bindings[REASONING_ROLE] = await effective_backend(db, user)
+    # Startup validates the same selection that the worker resolves per request.
+    role_bindings = await resolve_session_role_bindings(db, user, conversation)
     backend = role_bindings[REASONING_ROLE]
     backend_id = str(backend.id)
-    if project and not conversation.platform_context_snapshot:
+    if project:
         conversation.platform_context_snapshot = build_platform_context_snapshot(
             project=project,
             session=conversation,
-            backend=backend,
         )
         await db.flush()
     platform_context_snapshot = (
@@ -1242,6 +1169,17 @@ async def execute_local_turn(
         if isinstance(conversation.platform_context_snapshot, dict)
         else None
     )
+    workspace_expected_head = str((platform_context_snapshot or {}).get("baseCommitSha") or "")
+    execution_provenance = {
+        "researchWorkspace": (platform_context_snapshot or {}).get("researchWorkspace"),
+        "effectiveModels": {
+            role: {"backendId": str(config.id), "provider": config.provider,
+                   "model": config.model, "baseUrl": config.base_url,
+                   "contextWindowTokens": config.context_window_tokens,
+                   "configUpdatedAt": str(config.updated_at) if config.updated_at else None}
+            for role, config in role_bindings.items()
+        },
+    }
     actor_user_id = str(user.id)
     # 这个人用哪种语言读失败文案 —— **在这里取，不在失败路径上取**。
     #
@@ -1307,6 +1245,12 @@ async def execute_local_turn(
     else:
         run_id = paused_binding.run_id if paused_binding else f"run_{uuid4().hex}"
     session_id = paused_binding.session_id if paused_binding else str(conversation.session_id)
+    if rejoin is not None or paused_binding is not None:
+        existing_run = await db.get(Run, run_id)
+        prior = existing_run.summary if existing_run and isinstance(existing_run.summary, dict) else {}
+        execution_provenance = {key: prior[key] for key in ("effectiveModels", "researchWorkspace") if key in prior}
+        if "effectiveModels" not in execution_provenance:
+            execution_provenance["modelProvenanceUnknown"] = True
     operation_id = uuid4().hex
     context = IngestContext(
         tenant_id=settings.runtime_tenant_id,
@@ -1346,6 +1290,10 @@ async def execute_local_turn(
             raw=raw,
             adapter_state=state,
         )
+        if raw.get("event") == "run_start":
+            projected = await db.get(Run, run_id)
+            if projected:
+                projected.summary = {**(projected.summary or {}), **execution_provenance}
         offset += len(encoded) + 1
         # The control-plane projection must be visible while model/tool work is
         # still running. Keep every projection transaction short and durable.
@@ -1470,6 +1418,7 @@ async def execute_local_turn(
         await notify_execution_observers()
 
     async def _ingest_one_fact(fact_db: AsyncSession, event: dict) -> None:
+        nonlocal workspace_expected_head
         # 摄取本身只有一份实现（补齐路径调的是同一个函数）。
         fact_context = context
         attempt_no = await latest_attempt_no(fact_db, run_id)
@@ -1483,7 +1432,10 @@ async def execute_local_turn(
             event=event,
             harness_states=harness_states,
         )
-        if native_event.get("event") == "workspace_changed":
+        if (native_event.get("event") == "workspace_changed"
+                and not native_event.get("internal_only")):
+            # Runtime bookkeeping is already ingested as durable internal
+            # telemetry. It is not an author-facing research-file update.
             await on_progress(
                 {
                     "event": "workspace.changed",
@@ -1532,6 +1484,7 @@ async def execute_local_turn(
                     workspace_prefix=str(native_event.get("workspace_prefix") or ""),
                     paths=[str(path) for path in native_event.get("paths") or []],
                     expected_head_commit=expected_head_commit,
+                    root_file_hashes=native_event.get("root_file_hashes"),
                 )
             except Exception as exc:
                 logger.error(
@@ -1616,6 +1569,8 @@ async def execute_local_turn(
                     }
                 )
             if checkpoint is not None:
+                if checkpoint.commit_sha:
+                    workspace_expected_head = checkpoint.commit_sha
                 await on_progress(
                     {
                         "event": "workspace.checkpointed",
@@ -1783,7 +1738,7 @@ async def execute_local_turn(
         if continuation is not None:
             from app.models.execution import ASSERTS_ACTIVE_WORK
             from app.models.project import ProjectStatus
-            from app.services.restart_resume import _latest_runs
+            from app.services.restart_resume import _latest_runs, can_resume
 
             latest = next((r for r in await _latest_runs(db)
                            if r.session_id == session_id and r.project_id == project_id), None)
@@ -1792,13 +1747,13 @@ async def execute_local_turn(
             await db.refresh(conversation)
             await db.refresh(project)
             current_policy = await project_autonomy_policy(db, project, lang=language)
+            predecessor = await db.get(Run, continuation.payload["predecessorRunId"])
             if (latest is None or latest.id != run_id
                     or latest.status not in {s.value for s in ASSERTS_ACTIVE_WORK}
                     or conversation.archived_at is not None
                     or conversation.lifecycle_status != "active"
                     or project.status == ProjectStatus.ARCHIVED
-                    or not current_policy.unattended
-                    or "*" not in current_policy.authorized_risk_classes):
+                    or not can_resume(current_policy, predecessor)):
                 await ingest({"event": "run_end", "status": "cancelled"})
                 await service.complete_command(
                     db, tenant_id=settings.runtime_tenant_id, command_id=continuation.id,
@@ -1808,6 +1763,18 @@ async def execute_local_turn(
                 return {"reply": "Continuation superseded before dispatch.", "status": "cancelled",
                         "run_id": run_id, "command_id": continuation.id, "session_id": session_id}
             await db.commit()
+        # Cancellation is terminal in the App ledger even when killing the worker
+        # prevented its native checkpoint from recording a terminal child receipt.
+        cancelled_run_ids = ()
+        if not is_answer and rejoin is None:
+            from app.database import get_session_factory
+
+            async with get_session_factory()() as facts:
+                cancelled_run_ids = tuple(await facts.scalars(select(Run.id).where(
+                    Run.tenant_id == context.tenant_id, Run.project_id == project_id,
+                    Run.session_id == session_id, Run.parent_run_id.is_(None),
+                    Run.status == RunStatus.CANCELLED.value, Run.id != run_id,
+                )))
         reply, usage, harness_result = await _model_reply(
             role_bindings,
             message,
@@ -1827,6 +1794,7 @@ async def execute_local_turn(
             rejoin=rejoin,
             language=language,
             system_continuation=system_continuation,
+            **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
         )
         # 终止事件到达 ≠ reader 读完了。`_read_forever` 每读一行是"先摄取、再
         # 把事件放进等它的那个队列"，所以主协程被唤醒时，队列后面还排着几行 ——
@@ -1890,7 +1858,7 @@ async def execute_local_turn(
                 run_status="completed",
                 workspace_prefix=workspace_prefix,
                 paths=[relative],
-                expected_head_commit=str(conversation.git_head_commit_sha or ""),
+                expected_head_commit=workspace_expected_head,
             )
             if checkpoint.commit_sha:
                 conversation.git_head_commit_sha = checkpoint.commit_sha
@@ -1911,10 +1879,20 @@ async def execute_local_turn(
                 }
             )
 
-        harness_paused = bool(harness_result and harness_result.get("status") == "paused")
-        raw_harness_status = (
+        returned_harness_status = (
             str(harness_result.get("status") or "completed") if harness_result else "completed"
         )
+        # The fact writer was drained/refreshed above. A legacy answer wrapper
+        # can return generic completed after its native operation was cancelled;
+        # that RPC return does not reverse the actual cancellation or authorize
+        # automatic publication/SSE success.
+        native_run = await db.get(Run, run_id)
+        native_status = native_run.status if native_run is not None else None
+        native_ended = native_run.ended_at if native_run is not None else None
+        raw_harness_status = (
+            "cancelled" if native_status == RunStatus.CANCELLED.value else returned_harness_status
+        )
+        harness_paused = raw_harness_status == "paused"
         projected_status = {
             "completed": "completed",
             "paused": "waiting_human",
@@ -2040,13 +2018,16 @@ async def execute_local_turn(
                     "resumable": pause_resumable,
                 }
             )
-        else:
+        elif not (native_ended is not None and native_status == projected_status):
+            # The original native terminal is already a durable fact. Do not
+            # manufacture a second run_end from the transport wrapper.
             await ingest({"event": "run_end", "status": projected_status})
         run = await db.get(Run, run_id)
         primary_artifact_id = None
         if run:
             run.summary = {
                 **(run.summary or {}),
+                **execution_provenance,
                 "title": (
                     "Permission required"
                     if harness_paused and pause_reason == "waiting_permission"
@@ -2059,7 +2040,10 @@ async def execute_local_turn(
                 "assistantMessage": reply,
                 "artifactId": primary_artifact_id,
                 "artifactIds": [],
-                "modelBackendId": backend.id,
+                "initialModelBackendId": (run.summary or {}).get("initialModelBackendId", backend.id),
+                "modelBackendId": ((run.summary or {}).get("modelBackendId")
+                                   if (run.summary or {}).get("modelBackendIds") else backend.id),
+                "returnedHarnessStatus": returned_harness_status if harness_result else None,
                 "executionKernel": "local_demo" if backend.provider == "demo" else "formal_harness",
                 # worker 起来时哪些持久化前提没成立（降级是会话级事实，成功的轮也记）：
                 # 条幅、诊断包、后端重启后的读者都从这里读（RFC_WORKER_START_IS_NOT_A_GATE §3.3）。
@@ -2163,8 +2147,8 @@ async def execute_local_turn(
         }
     except asyncio.CancelledError:
         # Task cancellation is reserved for App Server shutdown. A browser/SSE
-        # disconnect never cancels this server-owned task, and explicit Run
-        # cancellation continues to flow through ``cancel_local_run``.
+        # disconnect never cancels this server-owned task. Explicit interruption
+        # produces a worker-owned execution result.
         await db.rollback()
         raise
     except Exception as exc:
@@ -2176,29 +2160,6 @@ async def execute_local_turn(
         # 里才会这样，所以"模型调用失败"那类测试一直是绿的。
         command_id = sa_inspect(command).identity[0] if command is not None else None
         await db.rollback()
-        if harness_session_manager.was_cancelled(run_id):
-            # terminal-state: delegated to cancel_local_run
-            #   —— 它已经 ingest 了 `run_end status=cancelled`。这里再写一次会
-            #   和取消方抢同一个事实。委托要**写出来**而不是靠读代码的人推断，
-            #   所以这行标记留着（给读代码的人和将来的静态检查）。
-            #
-            #   注：原文这里说"scripts/audit_run_exit_paths.py 认这个标记"。
-            #   那个脚本 2026-08-11 已删除 —— 它对真实历史回放给出 0 真 6 假，
-            #   而且把真 bug 重新注入之后输出一模一样（变异测试没过）。
-            #   量具本身会撒谎时，比没有量具更糟。标记的价值不依赖那个脚本。
-            harness_session_manager.clear_cancelled(run_id)
-            return {
-                "reply": "Harness execution was cancelled.",
-                "command_id": command_id,
-                "run_id": run_id,
-                "session_id": session_id,
-                "conversation_id": conversation.session_id,
-                "artifact_id": None,
-                "model_backend_id": backend_id,
-                "status": "cancelled",
-                # 没有 `view`：这条路径上库里的事务未必还能查。缺席是诚实的
-                # ——客户端据此重新查一次会话，而不是拿一份编出来的局面往下走。
-            }
         current = (current_pause_result(getattr(exc, "details", None))
                    if getattr(exc, "code", "") == "pause_conflict" else None)
         live_binding = harness_session_manager.paused_binding(project_id, session_id)
@@ -2404,6 +2365,8 @@ async def execute_local_turn(
             run = await db.get(Run, run_id)
             if run:
                 run.summary = {
+                    **(run.summary or {}),
+                    **execution_provenance,
                     # 标题跟着失败本身走 —— 平台重启打断时写 "Execution failed"
                     # 是在陈述一件没发生的事。
                     "title": str(failure.get("title") or "Execution failed"),
@@ -2411,7 +2374,9 @@ async def execute_local_turn(
                     "staleReason": terminal_state_for(exc)[1],
                     "failure": failure,
                     "assistantMessage": None,
-                    "modelBackendId": backend_id,
+                    "initialModelBackendId": (run.summary or {}).get("initialModelBackendId", backend_id),
+                    "modelBackendId": ((run.summary or {}).get("modelBackendId")
+                                       if (run.summary or {}).get("modelBackendIds") else backend_id),
                     "executionKernel": "formal_harness",
                     # 环境那一节：活 worker 的降级事实 + 带路径的硬失败做成同形事件 + 同 code 连续第二次
                     # 自动跑的 doctor（RFC_WORKER_START_IS_NOT_A_GATE §3.6：第二次不再把人当重试循环）。

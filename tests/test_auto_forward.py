@@ -72,7 +72,7 @@ def test_ordering_survives_a_clock_that_does_not_move(monkeypatch):
     state.save_artifact("pre_registration", "h_new", "new")
 
     auto_ids, ambig, _ = _auto_resolve_required_inputs(state, ["pre_registration"])
-    assert auto_ids == ["pre_registration__h_new"], (
+    assert auto_ids == [], (
         "时钟不走时分不出先后 —— 时序在指望时钟精度，而不是写入方自己保证")
     assert ambig["pre_registration"][0] == "pre_registration__h_new"
 
@@ -124,8 +124,7 @@ def test_auto_resolve_picks_latest_on_ambiguity():
     auto_ids, ambig, missing = _auto_resolve_required_inputs(
         state, ["pre_registration"],
     )
-    assert len(auto_ids) == 1
-    assert auto_ids[0] == "pre_registration__h_new"   # 最新
+    assert auto_ids == []  # Multiple records remain unselected.
     assert "pre_registration" in ambig
     assert len(ambig["pre_registration"]) == 2
     # 候选按 created_at 倒序
@@ -334,7 +333,6 @@ def test_run_node_missing_required_input_is_not_a_refusal(monkeypatch, tmp_path)
 
     import core.executor
     monkeypatch.setattr(core.executor, "execute_node", fake_execute_node)
-    monkeypatch.setattr("shared.tools.run_node._run_post_producing_flow", no_flow)
     monkeypatch.setattr("core.llm.LLMClient", lambda: MagicMock())
 
     # 派 experiment 现在必须带任务身份（#1080 第 3 条）：这一趟在做哪件事不能靠

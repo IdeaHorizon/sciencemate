@@ -1,22 +1,5 @@
-# 讨论与结论
+# Discussion and conclusion
 
-## 讨论
-四个动作，各一到两段，可用小节：
-1. 解释：主要发现为什么会这样，机理是什么（这是讨论区别于结果的地方）。
-2. 对照：与已有工作一致还是不一致，为什么；引用具体文献并说它们的结论。
-3. 启示：对实践（部署、设计、方法学）意味着什么，写具体。
-4. 局限性：单独小节「局限性」，逐条列出，每条说清是什么局限、影响哪类结论、怎么补。这是全文唯一集中写边界的地方。
+Answer the scientific question at the strength the evidence permits. Explain what the finding changes relative to specific prior work, what alternatives remain, and which boundaries matter. Distinguish a tested mechanism from a plausible explanation. Do not strengthen correlational evidence into causality by editing.
 
-## 讨论不要
-- 不重复结果数字，引用结果小节即可。
-- 不在每段末尾加免责句。
-- 不引入结果里没有的新发现。
-
-## 结论
-- 用能被别人转述的主结论回答本文问题，条数由证据与用户要求决定；可以只有一个主结论，也可以有必要相依的回答，不套三到五条配额。
-- 一句适用边界（引用局限性小节，不重写）。
-- 一到两句未来工作，具体到可操作。
-- 不出现新数据、新引用。
-
-## 输出格式
-讨论以 \section{讨论} 开头，局限性用 \subsection{局限性}。结论以 \section{结论} 开头。两者分两次起草时各自独立成文。
+Scientific limitations and adverse evidence remain visible to readers. Describe their effect on inference, not internal audit machinery. A missing study can justify a specific next test; it cannot be written as already completed. A useful discussion develops interpretation rather than repeating every result. A separate conclusion is optional when the article type integrates it into discussion; avoid redundant summaries.

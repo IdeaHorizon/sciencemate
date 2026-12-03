@@ -1,10 +1,7 @@
-"""照 scientific-primary 的 SQLite 恢复指引走一遍：不能静默读到未提交的数据。
+"""SQLite can recover its own hot journal inside genuinely writable work.
 
-run_root 只读之后，作业被杀时留下热回滚日志（``-journal``）的库，普通读与
-``mode=ro`` 都会报 ``attempt to write a readonly database``，结果里给出 SQLite
-恢复指引。指引给了两条路：「干净关闭的库用 immutable=1」和「把库及其伴随
-文件复制到 $TMPDIR」。本用例按指引原文逐条照做；任一条路只要返回
-success，读到的就必须是已提交的数据。
+No immutable=1 or companion-file advice is inferred from a scientific label.
+The independent committed-state oracle must match the actual safe-tool result.
 """
 from __future__ import annotations
 
@@ -91,46 +88,9 @@ def test_sqlite_recovery_does_not_lead_to_silent_torn_read(tmp_path) -> None:
         assert truth == (3, 0)
         expected = f"count,neg= {truth[0]} {truth[1]}"
 
-        first = _py(
-            state, "import sqlite3\nc = sqlite3.connect('res.db')\n" + _QUERY,
-            run_root)
-        assert first["status"] == "error", first
-        assert first.get("reason") == "scientific_primary_run_root_readonly", first
-        recovery = str(first.get("recovery") or "")
-        assert recovery, first
-
-        followed = []
-        # 路一：指引把 immutable=1 当读法，且没点名热日志（-journal）这个例外
-        # → 读到这句话的模型会照做。
-        if "immutable=1" in recovery and "-journal" not in recovery:
-            followed.append(("immutable=1", _py(
-                state,
-                "import sqlite3\n"
-                "c = sqlite3.connect('file:res.db?mode=ro&immutable=1', uri=True)\n"
-                + _QUERY,
-                run_root,
-            )))
-        # 路二：把库连同指引点名、且确实存在的伴随文件复制进 Python 的
-        # $TMPDIR 再读。轻量 Python 里 shutil.copy 会被早期门拦下，bash 的
-        # $TMPDIR 又是另一个目录，所以这里用 bash 复制到显式的 scratch 路径。
-        companions = [
-            f"res.db{suffix}" for suffix in ("-wal", "-shm", "-journal")
-            if suffix in recovery and (run_root / f"res.db{suffix}").exists()
-        ]
-        names = " ".join(["res.db", *companions])
-        copied = _bash(state, f"cp {names} .python-scratch/tmp/", run_root)
-        assert copied["status"] == "success", copied
-        followed.append((f"copy {names}", _py(
-            state,
-            "import os, sqlite3\n"
-            "c = sqlite3.connect(os.path.join(os.environ['TMPDIR'], 'res.db'))\n"
-            + _QUERY,
-            run_root,
-        )))
-
-        for label, result in followed:
-            if result.get("status") == "success":
-                assert expected in str(result.get("stdout_tail") or ""), (
-                    label, recovery, result)
+        result = _py(state, "import sqlite3\nc = sqlite3.connect('res.db')\n" + _QUERY, run_root)
+        assert result["status"] == "success", result
+        assert expected in result.get("stdout_tail", ""), result
+        assert "recovery" not in result
     finally:
         _evict_attempt(state)

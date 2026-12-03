@@ -3,7 +3,7 @@
 主要场景：
   - 主 harness（orchestrator）拿到 user 中途反馈 → 跑决策 → 用这两个工具直接
     操作正在跑（或已 paused）的 child run 的 state.hook_state
-  - child agent loop 每轮 turn_start 自动检测 hook_state 里的 kill_signal /
+  - child agent loop 每轮 turn_start 自动检测 所属执行的取消信号 /
     injected_messages，反应（取消退出 / 把内容 inject 成 system message）
 
 这是把"user 中途打断 → orchestrator decide → child 调整"这条路径走通的关键。
@@ -117,15 +117,11 @@ async def _cancel_node(
     if child_state is None:
         return _missing_child_error(state, child_run_id)
 
-    child_state.hook_state["kill_signal"] = {
-        "reason": reason.strip(),
-        "requested_by": f"{state.node_type}:{state.run_id}",
-        "requested_at": datetime.now(UTC).isoformat(),
-    }
-    # 2026-07-14：光写 hook_state 不够——child 若正阻塞在 safe_run_bash 等子进程
-    # 里，agent_loop 的 turn_start 检查要等这个工具调用返回才轮到，实测卡了 9 分钟
-    # （直到内层 timeout 参数自然到期）。kill_event 让阻塞中的 run_bash 立刻响应。
-    child_state.kill_event.set()
+    from core import cancellation
+    cancellation.request(child_state, reason=reason.strip(),
+                         requested_by=f"{state.node_type}:{state.run_id}")
+    from core.pause import interrupt_pauses
+    interrupt_pauses(child_state.execution)
     state.append_transcript(
         "cancel_node_requested",
         child_run_id=child_run_id,
@@ -135,10 +131,7 @@ async def _cancel_node(
         "status": "success",
         "child_run_id": child_run_id,
         "note": (
-            "kill_signal 已写入 child state.hook_state 且 kill_event 已 set；"
-            "若 child 正阻塞在 run_bash 类调用中会立刻中断，否则下一轮 turn_start "
-            "检测到退出，status='cancelled'。"
-            "已 paused 的 child：要先 resume 一次（如答 'cancelled'）才会触发 kill 检查。"
+            "已请求中断该执行及其子执行；结果以执行终态记录为准。"
         ),
     }
 
@@ -436,6 +429,7 @@ register_tool(
     ToolDefinition(
         name="runtime_control",
         replayable_read=lambda arguments: arguments.get("action") in {"progress", "list_active", "jobs"},
+        workspace_access="none",
         description=(
             "**控制正在跑 / paused 的 child run 的统一入口**。`action` 决定操作：\n\n"
             "  - `inject`：注入 system message 到 child 的 message 流。child 下轮\n"

@@ -267,11 +267,9 @@ def _clean_html(value: str) -> str:
 
 
 def _safe_download_dir(state: State) -> Path:
-    root = Path(str(state.root)).expanduser().resolve()
-    # Downloads are run-local intermediates.  Keep the public data-node root
-    # reserved for the atomically published preprocessing package.
-    download_dir = root / ".data_node_work" / "downloads"
-    return download_dir
+    from nodes.data.workspace import work_root
+
+    return work_root(state) / "downloads"
 
 
 def _safe_filename(value: str, default: str = "downloaded_file") -> str:
@@ -920,60 +918,9 @@ async def data_web_download(
     asset_kind = str(asset_kind or "geometry_or_mesh").strip().lower()
     _authorized_by_approved_search = bool(_.get("_authorized_by_approved_search"))
     discovery_only = discovery_only or bool(_.get("_discovery_only"))
-    if not _authorized_by_approved_search:
-        _witness_reference_plan_context(state, "data_web_download")
-        store = PlanningStore(state)
-        reference_status = store.approval_status("reference_evidence_only")
-        reference_record = store.get_plan(reference_status.get("approved_plan_id")) if reference_status.get("approved") else None
-        active_step = state.hook_state.get("_active_preprocessing_step") or {}
-        plan = (
-            reference_record.get("plan")
-            if reference_record and active_step.get("plan_kind") != "preprocessing_generation"
-            else (approved_plan(state) or {})
-        )
-        # The executor may repair an approved step's arguments without
-        # replacing its DAG. Authorize that effective call, not its stale URL.
-        # This context is executor-owned; direct tool calls still use the plan.
-        approval = store.approval_status(active_step.get("plan_kind") or "preprocessing_generation")
-        if (active_step.get("plan_id") == approval.get("approved_plan_id") and approval.get("approved")
-                and active_step.get("tool_name") == "data_web_download"
-                and isinstance(active_step.get("tool_arguments"), dict)):
-            plan = {**plan, "generation_steps": [
-                {**step, "tool_arguments": active_step["tool_arguments"]}
-                if step.get("id") == active_step.get("step_id") and step.get("tool_name") == "data_web_download"
-                else step for step in plan.get("generation_steps") or []
-            ]}
-        authorized, reason, _authorized_request = _plan_authorizes_reference_download(plan, url)
-        if not authorized:
-            emit_progress(state, "web_download_blocked", "not authorized by approved plan", reason=reason)
-            return {
-                "status": "not_authorized_by_plan",
-                "error": (
-                    "Execution may only download URLs that were selected during planning. "
-                    "Add a data_web_download generation step to the approved plan before downloading."
-                ),
-                "url": url,
-                "reason": reason,
-                "download_skipped": True,
-                "approved_download_requests": _plan_reference_requests(plan, "data_web_download"),
-            }
-        if _authorized_request:
-            asset_kind = str(_authorized_request.get("asset_kind") or asset_kind).strip().lower()
-            expected_filename = str(
-                _authorized_request.get("expected_filename") or expected_filename
-            ).strip()
-            expected_revision = str(
-                _authorized_request.get("expected_revision") or expected_revision
-            ).strip()
-            output_name = str(
-                _authorized_request.get("output_name") or output_name or expected_filename
-            ).strip()
-        # The approved URL may be a repository file page.  Provider adapters
-        # deterministically resolve that page to its raw-content URL inside
-        # this same tool call. Preserve the authorization already granted to
-        # the approved step so the internal resolution is not misclassified
-        # as a second, unplanned download request.
-        _authorized_by_approved_search = True
+    # Plans record scientific intent; public acquisition is not gated by an AI plan.
+    # The URL, transfer and filesystem boundaries below still apply.
+    _witness_reference_plan_context(state, "data_web_download")
     emit_progress(state, "web_download", url[:120])
     allowed, reason = _url_is_allowed(url)
     if not allowed:

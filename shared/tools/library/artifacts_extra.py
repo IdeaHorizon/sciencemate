@@ -18,6 +18,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from core.prereg_parameters import declared_execution_contract, valid_execution_contract
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
 from shared.lib.artifact_text import artifact_text
@@ -190,40 +191,12 @@ def _run_role_declaration_violations(
     run_role: str | None,
     expected_params: Any = None,
 ) -> tuple[list[str], dict]:
-    """prereg 必须显式声明本课题的实验运行算不算正式证据。
-
-    背景（E2E v14 实测）：Analysis 冻结了 prereg，metadata 里只有 capital_basis /
-    frozen / frozen_at / freeze_reason。experiment 那边的规矩是"未声明 → 按
-    secondary 记录"（`nodes/experiment/harness.yaml`），于是**这个课题此后每一次
-    实验都不是正式证据**，verdict 恒为 inconclusive。等发现时 prereg 已冻结，
-    不可逆——7.4M tokens 撞在一扇焊死的门上。
-
-    规则本身是对的（防挑数据：不能"跑出了数字"就算证据，必须事前说死哪次算）。
-    坏在没人把这条要求送到唯一能满足它的那一方，而且失败发生在不可逆之后。
-    所以门设在冻结这一刻，报错必须给出合法值。
-
-    2026-09-21（#979）：这道门原先还要求同时申报 `analysis_eligible`，理由写的是
-    "与消费方 `nodes/experiment/tools/preflight.py:141` 同源"。**那个消费方已经
-    不在了**——experiment 2026-09-11 把 `analysis_eligible` 从目标契约整个删除
-    （`nodes/experiment/AGENTS.md:143`），所有门禁改读自己真正的判据，正式证据资格
-    现在由 `requires_hypothesis_verdict` 从 execution_mode + run_role 现算。一道
-    为不存在的下游强制的申报，模型每次冻结都要答一遍，而答案没有任何人读——
-    它和"问过了、有人在看"长得一模一样。所以收掉字段，留下这道门：门真正管住的
-    是 `run_role` 和 `expected_params`，这两样至今仍被 experiment 读。
-
-    返回 (violations, 要写进 metadata 的声明)。
-    """
+    """Preserve the declared role independently of structured parameter availability."""
     existing = dict(record.get("metadata") or {})
     role = run_role if run_role is not None else existing.get("run_role")
 
     if role is None:
-        return ([
-            "缺 run_role 声明。冻结不可逆，而 experiment 对未声明的 prereg 一律按 "
-            "secondary 记录 —— 冻结后这个课题的**任何实验都不能作为正式证据**，"
-            "verdict 恒为 inconclusive，且没有补救路径。\n"
-            "  正式实验（绝大多数情况）：run_role=\"primary\"（同时必须给 expected_params）\n"
-            "  探索/调试（结果明确不进正式统计）：run_role=\"secondary\""
-        ], {})
+        return (['冻结记录未声明实验角色 run_role（primary / secondary）。'], {})
 
     normalized = str(role or "").strip().lower()
     if normalized not in _RUN_ROLES:
@@ -231,40 +204,14 @@ def _run_role_declaration_violations(
             f"run_role={role!r} 不是合法值。合法值只有：{', '.join(_RUN_ROLES)}。"
         ], {})
 
-    is_primary = normalized == "primary"
-
     declaration = {"run_role": normalized}
-
-    # 声明"算正式证据"就必须同时交出要比对的参数集。
-    #
-    # 这是 run_role 那条的**同一个坑再往下一格**：experiment 的
-    # scientific_execution_preflight 对 primary run 要求
-    # `frozen pre_registration.metadata.expected_params`，缺了直接
-    # `safe_bash.py:3108` 硬拒（"禁止执行，需 formal amendment"）。而
-    # `nodes/experiment/hooks.py:1989` 的注释白纸黑字写着"目前尚无节点写它"。
-    #
-    # 于是修好 run_role 之后会出现更糟的局面：以前是"跑得动但不算数"，变成
-    # "根本跑不动"。补这一格才算真修完 —— 判据是"修完之后一批待办自己消失"。
-    #
-    # 只对 primary 要求：探索性 prereg（secondary）那边 preflight 本来就跳过。
-    if is_primary:
-        params = expected_params
-        if params is None:
-            params = (record.get("metadata") or {}).get("expected_params")
+    if normalized == "primary":
+        params = expected_params if expected_params is not None else existing.get("expected_params")
         if not isinstance(params, dict) or not params:
-            return ([
-                "声明了 run_role=\"primary\" 却没给 expected_params。"
-                "experiment 会拿本次 simulation 的 execution_params **逐字段**比对"
-                "冻结 prereg 里的 expected_params，缺了就直接拒绝执行"
-                "（不是记一笔，是不让跑）——而冻结不可逆。\n"
-                "  expected_params 是你在此刻承诺的结构化参数集，例如：\n"
-                "    {\"n_particles\": 4000, \"timestep\": 0.005,\n"
-                "     \"cooling_rates\": [5e-5, 5e-4, 1e-3, 5e-3],\n"
-                "     \"T_start\": 2.0, \"T_end\": 0.01, \"ensemble\": \"NPT\"}\n"
-                "  只写你真要机械比对的量；写进去就是承诺，跑的时候对不上要走"
-                "正式 amendment。确实不做正式实验就声明 "
-                "run_role=\"secondary\"。"
-            ], {})
+            contract = declared_execution_contract(existing)
+            if valid_execution_contract(contract) and contract["scientific_params"]:
+                return ([], declaration)
+            return (["已声明 primary。冻结记录缺少用于逐项比对的 expected_params。"], declaration)
         declaration["expected_params"] = params
 
     return ([], declaration)
@@ -395,18 +342,19 @@ def _publish_contract(tool_name: str, artifact_type: str,
     )
 
 
-async def _run_freeze_gate(state, artifact_id: str, record: dict) -> dict | None:
+async def _run_freeze_gate(state, artifact_id: str, record: dict) -> tuple[dict | None, dict]:
     import inspect as _inspect
 
     gate = FREEZE_GATES.get(str(record.get("type") or ""))
     if gate is None:
-        return None
+        return None, {}
     result = gate(state, artifact_id, record)
     if _inspect.isawaitable(result):
         result = await result
     failures = (result or {}).get("failures") or {}
     if not failures:
-        return None
+        derived = (result or {}).get("derived")
+        return None, dict(derived) if isinstance(derived, dict) else {}
     out = {k: v for k, v in (result or {}).items() if k not in ("failures",)}
     out.update({
         "status": "error",
@@ -415,7 +363,7 @@ async def _run_freeze_gate(state, artifact_id: str, record: dict) -> dict | None
         "reasons": failures,
         "hint": (result or {}).get("hint", ""),
     })
-    return out
+    return out, {}
 
 
 #: 冻结后自动登记成 KB chunk 的产物类型。C 类（chunk_then_drop）由策略表现算，
@@ -431,61 +379,6 @@ def _should_auto_chunk(artifact_type: str) -> bool:
     return is_chunk_then_drop(artifact_type)
 
 
-def _closure_debt_note(state: Any, record: dict) -> str | None:
-    """冻结一份带兑现账的产物时，把还欠着的闭合条件当场报回去。
-
-    ## 为什么是"冻结那一刻"
-
-    `render_commitment_brief` 已经把逐条 ⬜/✅ 清单摆给模型看了 —— **每个节点每一
-    轮**，连字段格式都写了。2026-09-07 真机：experiment 在 160 多轮里看着那 8 个
-    ⬜，把 experiment_log 冻上，收工。硬闸在三次派工之后的 writing 输入门上，于是
-    writing 白跑一轮（还排版编译出一份「我为什么写不出论文」的 PDF）→ 决策卡
-    REDIRECT → experiment 回去补账 → 再派一次 writing。
-
-    所以缺的不是"告诉过没有"，是**告诉的时机**：常驻简报是背景，模型可以一直往后
-    放；而冻结这份产物就是在宣布"这就是我这一轮的证据"，欠账在那一刻才真正变成
-    "现在就该处理的事"。同一条原理的人那半边是 PR#843（把闭合账亮到决策卡上）。
-
-    **不拒绝。** 冻结照常成功 —— 这一层早就定过调子（顺序闸降格：冻结件机械写入
-    未闭合状态即账真，拒绝只制造第二份判决）。这里只把事实送到手边。
-
-    全程吞异常：冻结是"从此改不了"的那一步，绝不能因为一个诊断算不出来而失败。
-    """
-    try:
-        from shared.lib.artifact_policy import carries_discharge_ledger
-
-        if not carries_discharge_ledger(str(record.get("type") or "")):
-            return None
-        from core.prereg_commitments import closure_tally
-
-        tally = closure_tally(state)
-    except Exception:
-        return None
-    if tally is None or not tally.total or not tally.open_total:
-        return None
-
-    lines = [
-        f"⚠️ 冻结这份产物 = 宣布「这就是本轮证据」，但预注册闭合账还欠 "
-        f"{tally.open_total}/{tally.total} 条："
-    ]
-    for item in tally.open_items[:8]:
-        lines.append(f"  ⬜ {item}")
-    if tally.open_total > min(len(tally.open_items), 8):
-        lines.append(f"  … 另有 {tally.open_total - min(len(tally.open_items), 8)} 条")
-    lines.append(
-        "兑现记录写在**本产物的 metadata**：数值条 `measured_metrics`、陈述条 "
-        "`closure_discharges`（discharged 必须挂 evidence）。写在正文散文里不算 —— "
-        "账本只读结构化字段。"
-    )
-    lines.append(
-        "现在补最省事：`amend_artifact` 补上字段再冻。等到 writing 那步才发现，"
-        "要走「writing 被拦 → 决策卡 REDIRECT → 本节点重跑补账 → writing 再跑」"
-        "一整圈。真做不到的条目也要显式申报（`not_run` / `not_applicable` / "
-        "数值条的定性降级），别让它停在「未申报」。"
-    )
-    return "\n".join(lines)
-
-
 async def _freeze_artifact(
     state: State,
     artifact_id: str,
@@ -494,6 +387,13 @@ async def _freeze_artifact(
     expected_params: Any = None,
     **_: Any,
 ) -> dict:
+    return await _pin_current_version(state, artifact_id, reason, run_role, expected_params)
+
+
+async def _pin_current_version(state, artifact_id, reason="", run_role=None, expected_params=None, *,
+                               selection=None, test=None):
+    if hasattr(state, "resolve_artifact_id"):
+        artifact_id = state.resolve_artifact_id(artifact_id) or artifact_id
     # Freeze is irreversible and may register a manuscript into the KB.
     # An artifact whose own post-producing review flow still awaits curator /
     # decision **is frozen anyway** — but the frozen record carries the open
@@ -525,6 +425,38 @@ async def _freeze_artifact(
     # 同一个 bug 的另一份拷贝。`find_artifact_path` 是 v2.1 规定的跨节点读入口，
     # 且与 `read_artifact` 同一套搜索顺序（"读到哪份"和"路径指哪份"必须同解）。
     path = state.find_artifact_path(artifact_id)
+    if path is None or not path.exists():
+        return {
+            "status": "error",
+            "error": (
+                f"找不到 artifact {artifact_id!r}。已在本 Session 的全部节点目录里"
+                f"找过；用 list_artifacts 确认 id 拼写，或先 save_artifact 再 freeze。"
+            ),
+        }
+
+    record = state.read_artifact(artifact_id)
+    if not isinstance(record, dict):
+        return {"status": "error", "error": f"读取 artifact {artifact_id!r} 失败"}
+
+    from core.ledger import record_version
+
+    metadata = dict(record.get("metadata") or {})
+    from core.ledger import sha256_text
+    if record.get("content_hash") and sha256_text(record.get("content") or "") != record["content_hash"]:
+        return {"status": "error", "error": "Current file does not match the recorded version"}
+    if selection and selection != (record_version(record), record.get("content_hash")):
+        return {"status": "error", "error": "Protocol version changed; inspect the selected version again"}
+    if test and (record.get("type") != "pre_registration" or
+                 metadata.get("frozen") and metadata.get("selected_test") != test):
+        return {"status": "error", "error": "Select an unpinned protocol version or its identical prior test declaration"}
+    if metadata.get("frozen"):
+        return {"status": "success",
+                "artifact_id": artifact_id,
+                "already_frozen": True,
+                "version": record_version(record),
+                "content_hash": record.get("content_hash"),
+                "frozen_at": metadata.get("frozen_at")}
+
     # ── 冻结是**所有者对自己承诺的签字**，不能代签 ─────────────────────────
     #
     # freeze 写的是账本（core/ledger）。v2.1 的规矩是"读跨节点、写不跨节点"，
@@ -551,88 +483,26 @@ async def _freeze_artifact(
                     "error": (
                         f"{artifact_id!r} 是 {owner} 节点的产物，只有它能冻结自己的"
                         f"承诺（冻结 = 作者签字，不能代签）。\n"
-                        f"正确做法：run_node(node_type={owner!r}, node_inputs={{...}})，"
-                        f"在 node_inputs 里说明要冻结哪一份、以及 run_role /"
-                        f" expected_params 分别取什么。"
+                        f"如确需新增作者承诺，请让原 {owner} 任务继续处理这份记录；"
+                        "已有结果可直接读取，无需重跑研究或重发原参数。"
                     ),
                     "owner_node": owner,
                 }
-    if path is None or not path.exists():
-        return {
-            "status": "error",
-            "error": (
-                f"找不到 artifact {artifact_id!r}。已在本 Session 的全部节点目录里"
-                f"找过；用 list_artifacts 确认 id 拼写，或先 save_artifact 再 freeze。"
-            ),
-        }
-
-    record = state.read_artifact(artifact_id)
-    if not isinstance(record, dict):
-        return {"status": "error", "error": f"读取 artifact {artifact_id!r} 失败"}
-
     # 类型声明的冻结门先跑（experiment/observation 的证据门都在这层执行）。
-    gate_block = await _run_freeze_gate(state, artifact_id, record)
+    expected_record = json.loads(json.dumps(record))
+    gate_block, gate_metadata = await _run_freeze_gate(state, artifact_id, record)
     if gate_block:
         return gate_block
 
-    # ── v3.4 prereg 可行性探测（E2E#1/#2 同一剧本连演两次）────────────────────
-    # 两次 E2E 的 prereg 都承诺了平台没有的资源（GPT-4o / GPT-4o-mini / 3 名人工
-    # 标注员），且全程零承认。探测是真的（资源登记 / 闭合条件 / capital_basis /
-    # 数值自洽 / run_role 声明），但它们预测的是**未来的协议偏离**，而申报式
-    # 偏离本就是合法路径（execution_commitment / amendment）。所以冻结照做，
-    # 探测结果**如实写进冻结件** `metadata.freeze_warnings`（run_role 子句缺席
-    # 另标 `run_role_undeclared`：experiment 对未声明的 prereg 按 secondary 记，
-    # 这里不替作者编一份声明）。HARNESS_PREREG_GATE=0 跳过探测（应急口）。
-    # 非 prereg、或跳过探测时都走这条默认值 —— 否则下面 metadata.update
-    # 会 NameError（探测只在 prereg 分支里算这个变量）。
+    # Keep the declaration on the frozen record. Optional diagnostics report
+    # only their own observations and do not change the author's role.
     run_role_declaration: dict = {}
     freeze_warnings: list[str] = []
     if (record.get("type") == "pre_registration"
             and os.getenv("HARNESS_PREREG_GATE", "1") != "0"):
         violations = _prereg_feasibility_violations(record)
-        # v3.8 承诺对象化：判据解析不出来 = 这条假设根本没被对象化，后面的判定
-        # 门禁对它形同虚设。fail-loud —— 宁可拒绝冻结，也不留看不见的洞。
-        # ── v0.5 研究问题闸 ────────────────────────────────────────────
-        # 公理二：开工前必须承诺"怎样算答完"，而且这份承诺要冻结。
-        # 这里守的就是这一条 —— 但**不再要求那份承诺必须长成数值三元组**。
-        #
-        # 旧版把"可核对"实现成了"必须有 metric/comparison/threshold"，后果是
-        # ① 一条散文形式的假设根本冻不进来；② 没有命题的研究（探索/表征/方法/
-        # 解释/复现/推导）压根不进承诺账，整套门禁对它不生效。于是历史解释类
-        # 课题为了过门编出"差 30 年算削弱、差 20 年算证伪"。
-        # 现在：闭合条件可以是数值条，也可以是陈述条；缺的是**闭合条件本身**才拦。
-        try:
-            from core.prereg_commitments import (
-                closure_shape_hint,
-                parse_questions,
-                questions_without_closure,
-                sections_without_parsable_criteria,
-            )
-            _content = artifact_text(record)
-            _questions = parse_questions(_content)
-            if not _questions:
-                violations.append(
-                    "预注册里没有任何研究问题。协议必须至少声明一个 —— "
-                    "`## Research Questions` 段下写 `### Q1: <要回答什么>`，"
-                    "每个问题给 `output_kind`、【判断某句话对不对时】`proposition`、"
-                    "以及一个 ```yaml``` 闭合条件块（`- metric/comparison/threshold` "
-                    "或 `- statement: <可观察的条件>`）。"
-                    "没有问题的协议关不掉，也没人能说它被糊弄了。")
-            else:
-                _no_closure = questions_without_closure(_content)
-                if _no_closure:
-                    violations.append(
-                        f"研究问题 {', '.join(_no_closure)} 没有任何闭合条件。"
-                        "每个问题都必须承诺「怎样算答完」，冻结后不可改。\n"
-                        + closure_shape_hint())
-                _bad = sections_without_parsable_criteria(_content)
-                if _bad:
-                    violations.append(
-                        f"研究问题 {', '.join(_bad)} 声称写了闭合条件/Falsification "
-                        "Criteria，但框架一条都解析不出来 —— 那这个问题没被对象化，"
-                        "关闭门禁对它形同虚设。\n" + closure_shape_hint())
-        except Exception:
-            pass
+        # Freezing commits the actual protocol. A heading parser cannot
+        # establish that a prose protocol lacks a question or a stopping rule.
         violations += _prereg_capital_basis_violations(state, record)
         # 数值自洽：协议里声明的量必须跟它自己写的定义公式对得上。
         # E2E v18：表里 γ=10⁻² 配 n_steps=90，而同一张表上方就写着
@@ -644,24 +514,21 @@ async def _freeze_artifact(
                 violations.append(f"数值与正文公式不自洽：{item}")
         except Exception:
             pass
+        freeze_warnings.extend(violations)
+    run_role_undeclared = False
+    if record.get("type") == "pre_registration":
         role_violations, run_role_declaration = _run_role_declaration_violations(
             record, run_role, expected_params)
-        freeze_warnings = list(violations) + list(role_violations)
-        run_role_undeclared = bool(role_violations)
-    else:
-        run_role_undeclared = False
-
-    metadata = dict(record.get("metadata") or {})
-    if metadata.get("frozen"):
-        return {"status": "success",
-                "artifact_id": artifact_id,
-                "already_frozen": True,
-                "frozen_at": metadata.get("frozen_at")}
+        if os.getenv("HARNESS_PREREG_GATE", "1") != "0":
+            freeze_warnings.extend(role_violations)
+            run_role_undeclared = "run_role" not in run_role_declaration
 
     # 运行角色声明与 frozen 同一次写入：experiment 侧读的就是**冻结后**的
     # prereg metadata，晚写一步等于没写。冻结是账本上的一行（core/ledger），
     # 文件一个字节不动 —— 文件哈希 = 正文哈希 = 账本钉死的那个哈希。
-    patch: dict = dict(run_role_declaration)
+    patch: dict = {**run_role_declaration, **gate_metadata}
+    if test:
+        patch["selected_test"] = test
     if freeze_warnings:
         patch["freeze_warnings"] = freeze_warnings
     if run_role_undeclared:
@@ -671,7 +538,15 @@ async def _freeze_artifact(
         patch["pending_review_flows"] = open_review_flows
     if reason:
         patch["freeze_reason"] = reason
-    record = state.mark_frozen(artifact_id, patch)
+    from core.workspace_runtime import artifact_write_lock
+    with artifact_write_lock(state):
+        if state.read_artifact(artifact_id) != expected_record:
+            return {"status": "error", "error": "Artifact changed during review; read and review the current version"}
+        try:
+            record = state.mark_frozen(artifact_id, patch, expected_version=record_version(record),
+                                       expected_hash=record.get("content_hash"))
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
     metadata = dict(record.get("metadata") or {})
     try:
         state.append_transcript("frozen_path_registered", artifact_id=artifact_id,
@@ -691,31 +566,17 @@ async def _freeze_artifact(
     # 冻结即登记：账本那一行就是平台 commit 咽喉（checkpoint_session_workspace）
     # 据以拒绝后续改动的依据。没有第二份拷贝（曾经的 deliverables/ 与
     # org/_archive/ 抄件已删：目录页、收尾清单、发布链全读账本）。
-    from core.ledger import record_version as _record_version
-
     result: dict = {
         "status": "success",
         "artifact_id": artifact_id,
         "frozen_at": metadata["frozen_at"],
-        "version": _record_version(record),
+        "version": record_version(record),
+        "content_hash": record.get("content_hash"),
     }
-    debt = _closure_debt_note(state, record)
-    if debt:
-        result["closure_debt"] = debt
-        result["note"] = (result.get("note", "") + "\n\n" + debt).strip()
     if freeze_warnings:
         result["freeze_warnings"] = freeze_warnings
         result["run_role_undeclared"] = run_role_undeclared
-        result["note"] = (
-            "已冻结，但以下探测结果**如实写进了冻结件 metadata.freeze_warnings**"
-            "（终审与 experiment 都看得见）：\n- " + "\n- ".join(freeze_warnings)
-            + "\n\n承诺了平台登记里没有的资源：写进 metadata.execution_commitment"
-            "（substitutes: {\"<资源名>\": \"<替代>\"} / deferred: [...]）或走正式 "
-            "amendment 改写协议。"
-            + ("\n缺 run_role / expected_params 声明：experiment 对未声明的 prereg "
-               "一律按 secondary 记录——本课题的实验将不作为正式证据，"
-               "除非走 amendment 补上声明。"
-               if run_role_undeclared else ""))
+        result["note"] = "已冻结。登记时的观察见 freeze_warnings。"
     if open_review_flows:
         result["review_state"] = "open"
         result["pending_flows"] = open_review_flows
@@ -772,6 +633,7 @@ async def _freeze_artifact(
 
     await _file_sediment_findings_as_proposals(state, record, result)
     return result
+
 
 
 #: 沉淀段里"这是一条发现"的写法。节点模板用 `- **claim**: …`，模型也会写成
@@ -883,13 +745,14 @@ register_tool(
             "    **自动登记成 KB chunk**，`chunk_id` 随返回值给你\n\n"
             "**Do NOT use when**：\n"
             "  - artifact 还可能继续改 → 先别 freeze\n\n"
-            "**返回**：`{status, artifact_id, frozen_at, version, chunk_id?}`。\n"
+            "**返回**：`{status, artifact_id, frozen_at, version, content_hash, chunk_id?}`。\n"
             "  `chunk_id` 就是 `create_experiment(frozen_log_chunk_id=…)` 和 hypothesis "
             "立 claim 时要的那个锚 —— 冻结时一并给你，不需要再调别的工具登记。\n"
             "  已 frozen 调本工具是 no-op。\n\n"
             "**版本语义（RFC 2026-08-18）**：freeze 冻的是当前**版本**。之后要修订：save_artifact "
-            "带 amendment_reason 重发（同 type 同 name）→ 产生未冻结新版本；新版本要治理新的"
-            "实验必须再次 freeze。冻结版的快照与逐字段差异由框架自动入账本。"
+            "在实际写权限内保存同 type 同 name，amendment_reason 可选，产生未冻结新版本；"
+            "旧冻结只绑定旧版。是否需要固定新快照取决于实际用户约束与用途，"
+            "不把再次 freeze 当普通修订、结束或文件交付手续。旧版和实际差异由框架记录。"
         ),
         parameters_schema={
             "type": "object",
@@ -900,20 +763,15 @@ register_tool(
                     "type": "string",
                     "enum": list(_RUN_ROLES),
                     "description": (
-                        "**冻结 pre_registration 时必填**（其它类型忽略）。"
-                        "primary=本课题的正式实验，结果可作为证据；"
-                        "secondary=探索/调试，结果不进正式统计。"
-                        "冻结不可逆：未声明则 experiment 一律按 secondary 记录，"
-                        "此后该课题任何实验都出不了 confirmatory verdict。"
+                        "预注册的实验角色。primary 表示主实验，secondary 表示探索或调试。"
+                        "已在产物 metadata 中声明时沿用原值。"
                     ),
                 },
                 "expected_params": {
                     "type": "object",
                     "description": (
-                        "**run_role=primary 时必填**。此刻承诺的结构化科学"
-                        "参数集，例如 {\"n_particles\": 4000, \"timestep\": 0.005, "
-                        "\"cooling_rates\": [5e-5, 5e-3]}。experiment 会拿实际 "
-                        "execution_params 逐字段比对，对不上就拒绝执行。"
+                        "可在冻结时声明要与实际运行比对的科学参数。"
+                        "已在预注册的结构化数据中保存的参数由运行时读取。"
                     ),
                 },
             },
@@ -926,3 +784,79 @@ register_tool(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+async def _record_prospective_test(state, *, test_scope, analysis_rule, artifact_id="", version=None,
+                                   content_hash="", protocol_path="", test_id="", prior_data_access="",
+                                   registration_reference="", **_):
+    test = {"test_scope": test_scope.strip(), "analysis_rule": analysis_rule.strip()}
+    if not all(test.values()) or bool(protocol_path) == bool(artifact_id):
+        return {"status": "error", "error": "Give a test scope, analysis rule and one protocol file or artifact"}
+    test.update({k: v.strip() for k, v in {"prior_data_access": prior_data_access,
+                 "registration_reference": registration_reference}.items() if v.strip()})
+    if artifact_id:
+        record = state.read_artifact(artifact_id)
+        if not record:
+            return {"status": "error", "error": "Protocol artifact is unavailable"}
+        from core.ledger import record_version
+        return await _pin_current_version(state, artifact_id, test=test, selection=(
+            version if version is not None else record_version(record), content_hash or record.get("content_hash")))
+
+    from core.paths import home
+    from core.secrets import is_sensitive_path
+    from hashlib import sha256
+    from pathlib import Path
+    from shared.lib.filelock import exclusive, LockHeld
+    from shared.tools.builtin import _save_artifact
+
+    root = Path(state.project_worktree or state.root).resolve()
+    try:
+        source = (root / protocol_path).resolve(strict=True)
+        relative = source.relative_to(root)
+        if not source.is_file() or is_sensitive_path(source) or any(p in {".git", ".research", ".state"} for p in relative.parts):
+            raise ValueError("Select the research protocol in the project")
+        raw = source.read_bytes()
+        body = raw.decode("utf-8")
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "error": f"Cannot read protocol source: {exc}"}
+    digest = sha256(raw).hexdigest()
+    if version is not None or (content_hash and content_hash != digest):
+        return {"status": "error", "error": "Native protocol changed or a typed artifact version was supplied"}
+    source_key = json.dumps([relative.as_posix(), test_id], ensure_ascii=False)
+    name = "study-" + sha256(source_key.encode()).hexdigest()[:28]
+    aid = "pre_registration__" + name
+    # The lock is per native protocol and test. Contention never blocks the event loop.
+    key = sha256(os.fsencode(root / name)).hexdigest()
+    try:
+        with exclusive(home() / "locks" / "prospective-tests" / key, blocking=False):
+            previous = state.read_artifact(aid) or {}
+            meta = previous.get("metadata") or {}
+            if previous.get("content_hash") != digest or meta.get("test_declaration") != test:
+                saved = await _save_artifact(state, "pre_registration", name, content=body,
+                    metadata={"protocol_source_path": relative.as_posix(), "source_sha256": digest,
+                              "test_id": test_id, "test_declaration": test},
+                    amendment_reason="Updated native protocol or test declaration" if previous else "")
+                if saved.get("status") != "success":
+                    return saved
+                aid = saved["id"]
+                selected = saved["version"]
+            else:
+                selected = previous["version"]
+            return await _pin_current_version(state, aid, selection=(selected, digest), test=test)
+    except LockHeld:
+        return {"status": "error", "retryable": True, "error": "This test is being recorded; reread and retry"}
+
+
+register_tool(ToolDefinition(
+    name="record_prospective_test",
+    description="When adopting a specific future test, give the native UTF-8 protocol_path (or an existing artifact_id), "
+                "data scope and analysis rule. The framework captures the exact bytes and time. State any prior "
+                "access with its basis. External registration requires its own receipt. Optional test_id distinguishes "
+                "several tests sharing one file. Exploratory research needs no such operation.",
+    parameters_schema={"type": "object", "properties": {
+        **{key: {"type": "string"} for key in ("artifact_id", "protocol_path", "test_id", "content_hash",
+                                              "test_scope", "analysis_rule", "prior_data_access", "registration_reference")},
+        "version": {"type": "integer", "minimum": 1}},
+        "required": ["test_scope", "analysis_rule"],
+        "oneOf": [{"required": ["protocol_path"]}, {"required": ["artifact_id"]}]},
+    risk_level="medium"), _record_prospective_test)

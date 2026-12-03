@@ -103,6 +103,8 @@ def _present(st: State, passed_cid: str | None) -> tuple[dict, str]:
 
 
 def _events(st: State) -> list[dict]:
+    if not st.transcript_path.is_file():
+        return []
     return [json.loads(x) for x in
             st.transcript_path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
@@ -144,13 +146,9 @@ def test_matching_ids_are_not_disturbed() -> None:
 
 
 def test_a_critique_older_than_the_run_cannot_be_its_review() -> None:
-    """账本里没有这条 producing run 时的兜底：早于本 run 开跑的 critique
-    不可能是对它的审查 —— 判据必须带起点，不能只问「这个 artifact 在不在」。"""
+    """An existing legacy card cannot present an older critique as this run's review."""
     # stale 的登记时刻在本 run 开跑之前
     st = _setup(ledger_cid=None, stale_created_at="2026-08-30T13:33:08.507529+00:00")
-    st.hook_state["pending_post_node_flow"] = []          # 账本里没有这条
-
-    entry_holder = st.hook_state.setdefault("pending_post_node_flow", [])
     asyncio.run(_present_decision_package(
         st, source_node_type="hypothesis", producing_run_id=PRODUCING_RUN,
         review_critique_artifact_id="review_critique__stale"))
@@ -159,16 +157,26 @@ def test_a_critique_older_than_the_run_cannot_be_its_review() -> None:
             if e.get("event")
             == "review_critique_predates_the_run_it_claims_to_review"], \
         "陈年 critique 被当成了本轮审查"
-    del entry_holder
 
 
 def test_a_fresh_critique_is_not_flagged_as_stale() -> None:
     """反向：本轮写的 critique 不许被新鲜度闸误伤。"""
     st = _setup(ledger_cid=None)
-    st.hook_state["pending_post_node_flow"] = []
     asyncio.run(_present_decision_package(
         st, source_node_type="hypothesis", producing_run_id=PRODUCING_RUN,
         review_critique_artifact_id="review_critique__v8"))
     assert not [e for e in _events(st)
                 if e.get("event")
                 == "review_critique_predates_the_run_it_claims_to_review"]
+
+
+@pytest.mark.parametrize("critique", ["review_critique__stale", "review_critique__v8"])
+def test_no_existing_decision_does_not_create_a_new_human_review_ceremony(critique) -> None:
+    st = _setup(ledger_cid=None)
+    st.hook_state["pending_post_node_flow"] = []
+    result = asyncio.run(_present_decision_package(st, source_node_type="hypothesis",
+        producing_run_id=PRODUCING_RUN, review_critique_artifact_id=critique))
+    assert result["status"] == "error"
+    assert result["error_code"] == "legacy_decision_not_found"
+    assert st.hook_state["pending_post_node_flow"] == []
+    assert not _events(st)

@@ -8,7 +8,6 @@ import { say, useLanguage } from "@/shared/i18n";
 import { fc } from "../lib/feed-copy";
 import {
   KIND_BADGE,
-  attribution,
   kindLabel,
   deadlineCountdown,
   hasExternalLink,
@@ -19,6 +18,7 @@ import { useFeedEngagement, useFeedImpression } from "../hooks/useFeed";
 import { useFeedImageAsset } from "../hooks/useFeedImage";
 import { HandoffAction } from "./HandoffAction";
 import { FeedSaveAction } from "./FeedSaveAction";
+import { FeedAttribution } from "./FeedAttribution";
 
 /**
  * 一张资讯卡。
@@ -201,7 +201,7 @@ export function FeedItemCard({
       )}
 
       <div className="feed-card-foot">
-        <span className="feed-card-attribution">{attribution(item, lang)}</span>
+        <FeedAttribution className="feed-card-attribution" item={item} lang={lang} />
         <div className="feed-card-actions">
           <FeedSaveAction item={item} />
           {/* 从一条资讯直通一个研究 —— 别家的资讯产品到链接为止，这里能接

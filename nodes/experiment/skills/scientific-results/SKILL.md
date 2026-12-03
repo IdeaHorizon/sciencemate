@@ -49,6 +49,10 @@ status: proposed
 ## 3. 执行并保留原始事实
 
 - 有界、同步、可在本次调用内完成的计算使用 `safe_run_bash` 或 `safe_execute_python`。
+  Python 可以使用同步 `subprocess`、`multiprocessing.Pool` 和科学库直接保存工作区产物；
+  scientific 身份不改变真实目录权限。需要依赖时传 `requirements`，环境服务先复用已满足
+  的版本，必要时准备 run 内环境，并返回实际解释器、版本观察和失败原因。
+  环境版本回执不等于包的 import 或科学方法已通过验证。
 - 会跨调用存活、需要调度资源、取消或恢复的计算使用 `submit_job`，再用 `job_status` /
   `wait_for_external_job` 跟踪到物理终态。
 - 保留源码/输入身份、配置、stdout、stderr、return code、作业终态、程序版本和原始输出路径。

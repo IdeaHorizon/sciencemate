@@ -85,12 +85,12 @@ def _read_payload(state: Any, artifact: dict[str, Any], expected_type: str,
 def _all_payloads(state: Any, artifact_type: str,
                   *, require_same_run: bool = True) -> list[dict[str, Any]]:
     try:
-        artifacts = state.list_artifacts(artifact_type, own_only=True)
+        artifacts = state.list_artifacts(artifact_type, own_only=require_same_run)
     except TypeError:  # 最小测试替身的兼容面；真实 State 始终支持 own_only。
         artifacts = state.list_artifacts(artifact_type)
     return [_read_payload(state, artifact, artifact_type,
                           require_same_run=require_same_run)
-            for artifact in artifacts or []]
+            for artifact in artifacts or [] if artifact.get("owner_node") in (None, "experiment")]
 
 
 def _terminal_intent_validation_error(intent: dict[str, Any]) -> str | None:
@@ -1176,10 +1176,7 @@ def adopted_intent_artifact_ids(state: Any) -> set[str]:
     校验 produced_by_run_id；但字段不完整或缺少正面探活证据的记录不算数
     （fail-closed，缺证据时 intent 继续保留其输出根）。
     """
-    try:
-        artifacts = state.list_artifacts(_INTENT_ADOPTION_TYPE, own_only=True)
-    except TypeError:  # 最小测试替身的兼容面；真实 State 始终支持 own_only。
-        artifacts = state.list_artifacts(_INTENT_ADOPTION_TYPE)
+    artifacts = state.list_artifacts(_INTENT_ADOPTION_TYPE)
     adopted: set[str] = set()
     for artifact in artifacts or []:
         outer = state.read_artifact(str(artifact.get("id") or ""))

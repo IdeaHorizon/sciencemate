@@ -425,7 +425,11 @@ async def test_plan_only_and_combined_use_same_cached_generator(monkeypatch):
     result=await run_literature_search_plan({'query':'数字素养研究的构成和影响因素及其提升路径'})
     assert result['search_plan']==plan['bilingual_queries']
     monkeypatch.setattr(academic_strategy,'generate_academic_strategy',lambda q:({'bilingual_queries':[]},{}))
-    with pytest.raises(RequestError):await run_literature_search_plan({'query':'失败计划'})
+    fallback = await run_literature_search_plan({'query':'失败计划'})
+    assert fallback['search_plan'][0]['query'] == '失败计划'
+    assert fallback['search_plan'][0]['translation_status'] == 'not_performed'
+    assert fallback['search_plan'][0]['en'] == ''
+    assert fallback['strategy_diagnostics']['query_provenance']['translation_performed'] is False
 
 
 def test_synonyms_do_not_dilute_relevance_and_late_core_is_required():

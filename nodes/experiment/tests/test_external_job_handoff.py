@@ -786,11 +786,15 @@ def test_resolve_unknown_orphan_tool_description_uses_native_isolation_terms():
 
 
 def _dead_pid() -> int:
-    """A pid that is mechanically provable as absent on this host."""
-    candidate = int(Path("/proc/sys/kernel/pid_max").read_text(encoding="utf-8").strip())
-    while os.path.exists(f"/proc/{candidate}"):
-        candidate -= 1
-    return candidate
+    """A real exited child, without assuming this host has Linux pid_max."""
+    from shared.lib.process_control import alive
+
+    with subprocess.Popen([sys.executable, "-c", "pass"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL) as child:
+        child.wait(timeout=10)
+    assert not alive(child.pid)
+    return child.pid
 
 
 def _local_pid_reference(pid: int | str) -> str:
@@ -818,6 +822,8 @@ def _isolated_orphan(tmp_path: Path, observed_processes: list[str],
     return state, root, recorded["artifact_id"]
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(),
+                    reason="Legacy orphan PID-death certificate requires Linux /proc; Darwin remains unconfirmed.")
 def test_resolve_unknown_orphan_releases_lock_on_dead_processes_and_silent_roots(tmp_path):
     from nodes.experiment.tools.resource_manager import (
         _active_output_conflicts, _read_json_artifact, _resolve_unknown_orphan,
@@ -871,7 +877,12 @@ def test_resolve_unknown_orphan_refuses_while_declared_process_is_alive(tmp_path
         state, artifact_id=orphan_id, reason="想直接解锁"))
 
     assert refused["status"] == "error"
-    assert "存活" in refused["error"]
+    if Path("/proc").is_dir():
+        assert "存活" in refused["error"]
+        assert refused["process_probes"][0]["state"] == "alive"
+    else:
+        assert "无法机械探活" in refused["error"]
+        assert refused["process_probes"][0]["state"] == "unavailable"
     assert "resolve_unknown_orphan" in refused["next_action"]
     assert "output_paths" in refused["next_action"]
     assert state.list_artifacts("unknown_orphan_resolution") == []
@@ -984,7 +995,7 @@ def test_resolve_unknown_orphan_refuses_when_roots_were_written_after_record(tmp
         _active_output_conflicts, _resolve_unknown_orphan,
     )
 
-    state, root, orphan_id = _isolated_orphan(tmp_path, [_local_pid_reference(_dead_pid())])
+    state, root, orphan_id = _isolated_orphan(tmp_path, [])
     fresh = root / "match_log.json"
     fresh.write_text("{}", encoding="utf-8")
     os.utime(fresh, (time.time() + 60, time.time() + 60))
@@ -1053,6 +1064,8 @@ def test_resolve_unknown_orphan_requires_reason_and_project_local_orphan(tmp_pat
     assert state.list_artifacts("unknown_orphan_resolution") == []
 
 
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(),
+                    reason="Legacy orphan PID-death certificate requires Linux /proc; Darwin remains unconfirmed.")
 def test_resolve_unknown_orphan_is_idempotent(tmp_path):
     from nodes.experiment.tools.resource_manager import _resolve_unknown_orphan
 
@@ -1186,7 +1199,11 @@ def test_resolve_unknown_orphan_refuses_non_ascii_digit_pid_without_raising(tmp_
     probe = rm._probe_observed_process_liveness(
         "pid=１２３４５@" + socket.gethostname())
     assert probe["pid"] == "12345"
-    assert probe["state"] in {"alive", "dead"}
+    if Path("/proc").is_dir():
+        assert probe["state"] in {"alive", "dead"}
+    else:
+        assert probe["state"] == "unavailable"
+        assert "没有 /proc" in probe["detail"]
 
 
 
@@ -1202,7 +1219,12 @@ def test_resolve_unknown_orphan_normalizes_zero_padded_pid(tmp_path):
         state, artifact_id=orphan_id, reason="从 ps 的定宽列里抄来的 pid"))
 
     assert refused["status"] == "error"
-    assert "存活" in refused["error"]
+    if Path("/proc").is_dir():
+        assert "存活" in refused["error"]
+        assert refused["process_probes"][0]["state"] == "alive"
+    else:
+        assert "无法机械探活" in refused["error"]
+        assert refused["process_probes"][0]["state"] == "unavailable"
     assert refused["process_probes"][0]["pid"] == str(os.getpid())
     assert state.list_artifacts("unknown_orphan_resolution") == []
     assert _active_output_conflicts(state, [str(root)])
@@ -1782,6 +1804,7 @@ def test_pid_host_match_refuses_same_short_name_in_a_different_domain(monkeypatc
 
     monkeypatch.setattr(rm.socket, "gethostname", lambda: "spr-cu01.dc1.internal")
     alive = os.getpid()
+    local_state = "alive" if Path("/proc").is_dir() else "unavailable"
 
     foreign = rm._probe_observed_process_liveness(f"pid={alive}@spr-cu01.dc2.internal")
     assert foreign["state"] == "unavailable"
@@ -1792,11 +1815,11 @@ def test_pid_host_match_refuses_same_short_name_in_a_different_domain(monkeypatc
 
     # 同域全限定、或任一方没写域（本集群自述常写短名）仍按同一台机器处理。
     assert rm._probe_observed_process_liveness(
-        f"pid={alive}@spr-cu01.dc1.internal")["state"] == "alive"
-    assert rm._probe_observed_process_liveness(f"pid={alive}@SPR-CU01")["state"] == "alive"
+        f"pid={alive}@spr-cu01.dc1.internal")["state"] == local_state
+    assert rm._probe_observed_process_liveness(f"pid={alive}@SPR-CU01")["state"] == local_state
     monkeypatch.setattr(rm.socket, "gethostname", lambda: "spr-cu01")
     assert rm._probe_observed_process_liveness(
-        f"pid={alive}@spr-cu01.dc1.internal")["state"] == "alive"
+        f"pid={alive}@spr-cu01.dc1.internal")["state"] == local_state
 
 
 def test_submit_job_stops_reporting_orphan_conflict_after_resolution(
@@ -3507,7 +3530,8 @@ def test_external_wait_cancels_while_scheduler_probe_is_still_running(monkeypatc
     class WaitState:
         def __init__(self):
             self.hook_state = {}
-            self.kill_event = asyncio.Event()
+            from core.cancellation import Execution
+            self.execution = Execution()
 
     async def scenario():
         state = WaitState()
@@ -3519,7 +3543,7 @@ def test_external_wait_cancels_while_scheduler_probe_is_still_running(monkeypatc
                 break
             await asyncio.sleep(0.01)
         assert started.is_set()
-        state.kill_event.set()
+        state.execution.interrupt({"reason": "test interrupted"})
         with pytest.raises(RunCancelled):
             await asyncio.wait_for(task, timeout=1.5)
         release.set()

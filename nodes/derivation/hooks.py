@@ -240,48 +240,12 @@ def _record_finish_checks(state, fired: list[str]) -> None:
 
 
 def _board_on_before_finish(ctx: HookContext) -> list[LLMMessage] | None:
-    """收尾前：账本里还有验不过的式子，而你要收工了。
-
-    ⚠️ 这道闸**只放一次**（框架侧 `_finish_gate_used` 置位），所以它必须
-    说得准、说得可操作 —— 拿它去跟模型拉锯，第二次就没有机会了。
-
-    它不是硬拦：`failed` 的式子留在账本里完全可能是正常的（探索过程中的
-    试错、被撤掉的路线）。真正不许放行的是"failed 的步骤还挂在链上当结论"，
-    那条在冻结门（写入面）查，不在这里。这里只负责**让模型在收工前看见它**
-    —— 忘了自己有一步没修，和明知故犯，是两件事。
-    """
-    messages: list[str] = []
-    fired: list[str] = []
-
-    # ① 切题自查 —— 每次收尾都问，不只在有 failed 时问。
-    #    那道真实错题的账本是 0 次 failed，只查 failed 的话它根本不会被问到。
-    aligned = _asked_vs_answered(ctx.state)
-    if aligned:
-        messages.append(aligned)
-        fired.append("alignment")
-
+    """Observe unresolved science without forcing another turn or a freeze ritual."""
     failures = _open_failures(ctx.state)
-    if not failures:
-        _record_finish_checks(ctx.state, fired)
-        return ([LLMMessage(role="system", content="\n\n".join(messages))]
-                if messages else None)
-    listed = "\n".join(
-        f"  · {str(r.get('lhs') or '')[:70]} vs {str(r.get('rhs') or '')[:70]}"
-        for r in failures[:_MAX_LISTED])
-    messages.append((
-        f"⛔ 收尾前对一下账：本 run 有 {len(failures)} 条式子验下来**不成立**，"
-        f"而它们至今没有被重验推翻：\n{listed}\n\n"
-        "在收工之前，对每一条给个交代（三选一，都是合法出口）：\n"
-        "  1. 它错在哪、改对了 —— 补上适用域或修正式子，**重验一次**\n"
-        "  2. 这条路线已经撤掉 —— 确认它没有出现在 derivation_log 的 steps 里\n"
-        "  3. 它本身就是一个发现（原命题不成立）—— 写进 findings，"
-        "并让 verdict 如实反映\n\n"
-        "**证否是结果，不是失败。** 但把它留在账本里不说话，"
-        "下游没法知道你是修了、撤了、还是没看见。"
-    ))
-    fired.append("open_failures")
-    _record_finish_checks(ctx.state, fired)
-    return [LLMMessage(role="system", content="\n\n".join(messages))]
+    ctx.state.append_transcript("derivation_finish_observations", failed_count=len(failures),
+                                unresolved_probes=[r.get("probe") for r in failures],
+                                workflow_blocking=False)
+    return None
 
 
 register_loop_hook(LoopHook(
@@ -294,5 +258,4 @@ register_loop_hook(LoopHook(
         "另挂收尾闸：还有验不过的式子就在收工前要一次交代（只放一次，不硬拦）。"
     ),
     on_turn_start=_board_on_turn_start,
-    on_before_finish=_board_on_before_finish,
 ))

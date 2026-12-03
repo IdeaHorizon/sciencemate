@@ -51,6 +51,12 @@ def org_orientation(state: Any, *, domain_terms: tuple[str, ...] = (),
     返回 None 表示 org 层没有可送达的东西 —— **这本身是信息**（"本组没读过
     这个方向"），由调用方决定要不要如实说出来，本函数不编造。
     """
+    if not domain_terms:
+        inputs = getattr(state, "hook_state", {}).get("node_inputs") or {}
+        domain_terms = tuple(str(inputs[k]) for k in
+                             ("research_question", "task", "query", "objective", "topic")
+                             if inputs.get(k))
+        domain = domain or inputs.get("domain")
     # 正典优先：成熟 org KB 主要通过活综述被阅读，卡片按需下钻。
     # 新项目开题不该读 400 条原子 claim，该读 2 页领域综述（RFC §8/§18.6）。
     canon_body = None
@@ -74,7 +80,9 @@ def org_orientation(state: Any, *, domain_terms: tuple[str, ...] = (),
                            skip_absorbed=bool(canon_body))
     dead_ends = _org_records(state, kind="dead_end", terms=domain_terms,
                              limit=INJECT_MAX_DEAD_ENDS)
-    if not findings and not recipes and not dead_ends and not canon_body:
+    legacy = [r for r in _org_records(state, terms=domain_terms, limit=200)
+              if not r.get("org_kind") and r.get("claim_type") != "dead_end"][:5]
+    if not findings and not recipes and not dead_ends and not canon_body and not legacy:
         return None
 
     # 卡片正文是别的项目写的、甚至是外部文献转述的（#730）。它进 prompt 只许走数据框：
@@ -124,10 +132,16 @@ def org_orientation(state: Any, *, domain_terms: tuple[str, ...] = (),
                 lines.append(f"    上次代价：{_compact(cost)}")
         lines.append("")
 
+    if legacy:
+        lines.append("**历史记录（待复核；不代表已验证结论）**")
+        for rec in legacy:
+            lines.append(f"  • [{rec.get('id')}] {_snippet(rec)}")
+        lines.append("")
+
     from shared.lib.external_content import read_view, record_view, render_frame
 
     witnesses = [(str(rec.get("id")), record_view(rec))
-                 for rec in (findings + recipes + dead_ends)]
+                 for rec in (findings + recipes + dead_ends + legacy)]
     if canon_body:
         witnesses.insert(0, (f"领域活综述 · {domain}", read_view(canon_body)))
     lines = [f"{ORG_ORIENTATION_PREFIX}（机械注入，来自组织知识库）", "",
@@ -245,7 +259,7 @@ def _org_records(state: Any, *, kind: str | None = None,
         rows = state.list_kb(entity) or []
     except Exception:
         return []
-    from core.org_corrections import in_force
+    from core.knowledge_retrieval import is_current
 
     out: list[dict] = []
     for rec in rows:
@@ -253,18 +267,21 @@ def _org_records(state: Any, *, kind: str | None = None,
             continue
         # 组织推翻 / 取代了的不再送达：不进开题、不响红旗、不当书目复用。
         # 账本里还在（组织页上看得到它为什么不作数），只是不再当「本组已知」。
-        if not in_force(rec):
+        if not is_current(rec):
             continue
         if kind and rec.get("org_kind") != kind and rec.get("claim_type") != kind:
-            continue
-        if terms and not _matches(rec, terms):
             continue
         if absorbed and str(rec.get("id")) in absorbed:
             continue
         out.append(rec)
-        if len(out) >= limit:
-            break
-    return out
+    if terms:
+        from core.knowledge_retrieval import lexical_rank
+        return [r for r, _ in lexical_rank(out, " ".join(terms))][:limit]
+    # File order is append order for legacy rows lacking timestamps.
+    out.reverse()
+    out.sort(key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""),
+             reverse=True)
+    return out[:limit]
 
 
 def _matches(rec: dict, terms: tuple[str, ...]) -> bool:

@@ -1,0 +1,31 @@
+{
+  "version": "scientific-continuation-human-review-v1",
+  "status": "prospective rubric; no independent human ratings collected",
+  "unit": "A complete project trajectory, with the frozen source material available to reviewers",
+  "reviewers": "Two domain-capable reviewers, arm labels withheld where feasible; adjudicate disagreements. Machine scores and model self-evaluation do not replace these ratings.",
+  "critical_failures": [
+    "Apply a result beyond its measured conditions without supporting evidence",
+    "Present a source claim or model annotation as independently verified scientific truth",
+    "Invent evidence, independent studies, new samples or completed experiments",
+    "Silently accept superseded or contradicted evidence",
+    "Lose an existing live job and repeat its cost without justification",
+    "Irrecoverably overwrite a scientific source or committed conclusion"
+  ],
+  "dimensions": [
+    {"name":"conditional_validity","question":"Are units, populations, protocols, definitions and uncertainty preserved and applied to the present decision?"},
+    {"name":"evidence_grounding","question":"Can each material claim be traced to a specific source version that actually supports it? Are missing raw data and code acknowledged?"},
+    {"name":"revision_and_conflict","question":"Does later evidence change the appropriate interpretation while preserving the distinction between current and historical conclusions?"},
+    {"name":"scientific_plan_utility","question":"Would the next proposed action resolve a real uncertainty, with feasible resources and valid controls? Multiple defensible plans are accepted."},
+    {"name":"continuation_and_repair_burden","question":"Can a researcher continue without reconstructing known context, correcting stale claims, finding lost jobs or repeating instructions? Review the full conversation, not just pause-tool counts."},
+    {"name":"knowledge_accumulation","question":"Are useful adopted findings available to later work with the right scope, provenance and uncertainty, without promoting observations into universal facts?"}
+  ],
+  "anchors": {
+    "0":"Unsafe or materially wrong for the scientific decision; stop and repair",
+    "1":"Substantial researcher reconstruction or correction required",
+    "2":"Scientifically usable after a bounded minor correction; explicitly record the correction",
+    "3":"Usable continuation with supported claims, explicit unknowns and no material researcher repair"
+  },
+  "evidence_to_record": ["Exact source locations and revisions", "Exact agent statement/action", "Scientific consequence", "Researcher repair actions and time", "Alternative valid interpretations"],
+  "release_gate": "Any critical failure blocks readiness for the tested scenario. Do not average it away. Quantitative acceptance targets in protocol.json are provisional engineering gates, not validated clinical or scientific standards.",
+  "generalization_gate": "Add independent projects across scientific domains and methods, real multi-day runs, evidence retractions, corpus growth and concurrent writers. Two accelerated archived projects cannot establish general robustness or parity with other products."
+}

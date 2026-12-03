@@ -129,3 +129,13 @@ def test_unregistered_custom_loop_does_not_resolve(tmp_path, monkeypatch):
     # 直接验证 allowed_custom_loops 是 gate 的数据源即可。
     from shared.lib.exemptions import allowed_custom_loops
     assert "definitely_not_registered_node" not in allowed_custom_loops()
+
+def test_installed_loop_keeps_its_package_identity_for_deferred_tool_imports():
+    import importlib
+    from core import custom_loop
+    from nodes.writing import agent_loop
+
+    selected = custom_loop.resolve_custom_loop("writing")
+    assert selected is agent_loop.run_loop
+    package = selected.__globals__["__package__"]
+    assert importlib.import_module(".tools.w_common", package).__name__ == "nodes.writing.tools.w_common"

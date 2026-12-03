@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 import logging
 from datetime import UTC, datetime
 from uuid import UUID
@@ -333,6 +334,16 @@ async def resolve_role_bindings(
     return bindings
 
 
+async def resolve_session_role_bindings(db, user, session):
+    """Resolve the current session selection and auxiliary roles together."""
+    bindings = await resolve_role_bindings(db, user)
+    if session.model_backend_id:
+        bindings[REASONING_ROLE] = await get_visible_backend(db, user, session.model_backend_id)
+    elif REASONING_ROLE not in bindings:
+        bindings[REASONING_ROLE] = await effective_backend(db, user)
+    return bindings
+
+
 async def set_effective_default(
     db: AsyncSession, user: User, config: ModelBackendConfig, *, role: str = REASONING_ROLE
 ) -> None:
@@ -636,3 +647,29 @@ async def bring_in_what_others_provide(db, user) -> None:
 async def tell_the_provider_about_the_choice(config: ModelBackendConfig, role: str) -> None:
     for hook in AFTER_ROLE_CHOICE_EXTENSIONS:
         await hook(config, role)
+
+def role_delivery_payload(role_bindings: dict[str, ModelBackendConfig]) -> str:
+    """Serialize a complete role snapshot for bootstrap or request resolution."""
+    from app.services.harness_runtime import _provider_base_url
+
+    payload: dict[str, dict] = {}
+    for role, backend in sorted(role_bindings.items()):
+        base_url = _provider_base_url(backend)
+        api_key = resolved_api_key(backend)
+        if not base_url or (not api_key and not credential_is_optional(backend)):
+            # 缺料的角色**整条不发**，而不是发一条半成品。worker 侧对
+            # "没配"有明确的处理（局面，不是错误）；对"配了但缺字段"没有。
+            #
+            # "没有 key"只有在**我们没有别的办法够到端点**时才算缺料：用户自己
+            # 填了 base_url 的自建端点大多不鉴权（credential_is_optional）。
+            continue
+        payload[role] = {
+            "backend_id": str(backend.id),
+            "provider": backend.provider,
+            "model": backend.model,
+            "base_url": base_url,
+            "api_key": api_key or "",
+            "display_name": backend.display_name,
+            "context_window_tokens": backend.context_window_tokens,
+        }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

@@ -17,24 +17,25 @@
     measure() ──→ toolchain/pdf.json（最近一次实测的记录，带时间与工具身份）
                    ├─→ 系统提示里的平台资源登记（调度器 / writing 开工前就知道）
                    ├─→ doctor（读记录）与打包自检（装完在安装位置真编一次）
-                   └─← 编译失败而日志里没有 TeX 报错时，latex.py 当场重测一次，据此
+                   └─← 编译失败而没有明确源码诊断时，latex.py 当场重测一次，据此
                        判「稿子的错」还是「这台机器的事」
 
 记录不是配置：它记的是「什么时候、用哪套工具、编没编过」。工具身份（编译器与 biber 的
 路径和指纹、墙的后端）变了，记录就不再被当作当前的答案，下一次 ``ensure_measured``
-（写论文开工时）重新实测。
+或明确诊断请求时可以重新实测。保存写作简报不运行这些样本，也不以观测记录作为写稿许可。
 
 ## 宏包从哪来（随包 tectonic）
 
 墙里断网（macOS / Linux 真断），而 tectonic 的宏包是按需联网取的。取包只在框架**自己
 写死**的样本上联网（:func:`acquire_packages`：这里的中英文稿件与出图样本 = 平台模板 + 出图前言要的
 全部宏包），模型的稿子永远断网、只用缓存。触发点在唯一的编译路径上（``latex.run_tex``：
-断网编译失败而 TeX 一句没说 = 取包撞墙 → 取包 → 重编一次），所以不管第一次编的是
+明确缺构建依赖，或在 TeX 诊断前失败 → 一次取包 → 一次断网重编），所以不管第一次编的是
 稿子、示意图还是量字宽，也不管缓存是不是被清过，都是同一条路。
 
 ## 样本 = 平台模板的需求
 
-样本的文档类、宏包与 biblatex 选项照 ``nodes/writing/renderers/*/main.tex.tmpl`` 写；
+中英文样本直接使用各自真实 renderer；另外固定普通文章 profiles 覆盖 10/11/12pt、
+T1/Latin Modern、常用文本/数学字号、natbib/microtype 与 numeric/authoryear 书目。
 两边的对齐由 ``tests/test_pdf_toolchain_is_measured.py`` 机械钉住 —— 模板加了一个宏包而
 样本没跟上，那条测试就红，而不是让实测对一个模板用不到的子集说「能」。
 """
@@ -51,7 +52,10 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from shared.tools.library.latex import CompileRun
 
 from core import paths
 
@@ -68,7 +72,7 @@ Text and formula $\int_0^1 e^x\,\mathrm{d}x=e-1$, citation\cite{probe}.
 """
     if language == "zh":
         body += "中文正文。\n"
-    return (render_template("zh_article", language)
+    return (render_template("en_article" if language == "en" else "zh_article", language)
             .replace("<<TITLE>>", "Compiler probe").replace("<<AUTHORS>>", "Anonymous")
             .replace("<<SECTIONS>>", body).replace("<<APPENDIX>>", "")
             .replace(r"\input{sections/abstract}", "Probe abstract.")
@@ -100,8 +104,46 @@ PROBE_TIKZ_TEX = r"""\documentclass[border=6pt]{standalone}
 \end{document}
 """
 
+
+def _compatibility_probe(size: int) -> str:
+    """Fixed ordinary-article profiles, never composed from a manuscript/log.
+
+    Standard/T1/Latin Modern text, small text and math exercise real font
+    metrics; the variants cover BibTeX/natbib and both common biblatex families.
+    """
+    packages = r"\usepackage[T1]{fontenc}" + "\n"
+    if size != 10:
+        packages += r"\usepackage{lmodern}" + "\n"
+    packages += r"\usepackage{microtype,amsmath,amssymb}" + "\n"
+    if size == 10:
+        packages += r"\usepackage{natbib}" + "\n"
+        citation = r"Citation \citep{probe}."
+        references = r"\bibliographystyle{plainnat}\bibliography{probe}"
+    else:
+        style = "authoryear" if size == 11 else "numeric"
+        packages += (r"\usepackage[backend=biber,style=" + style + r"]{biblatex}" + "\n"
+                     + r"\addbibresource{probe.bib}" + "\n")
+        citation = r"Citation \autocite{probe}."
+        references = r"\printbibliography"
+    body = "\n".join(
+        "{" + command + r" Text $x_1+\sum_{i=1}^n i=\frac{n(n+1)}{2}$.}" for command in
+        (r"\normalsize", r"\small", r"\footnotesize", r"\scriptsize", r"\tiny", r"\large"))
+    return (rf"\documentclass[{size}pt]{{article}}" + "\n" + packages
+            + r"\begin{document}" + "\n" + body + "\n" + citation + "\n"
+            + references + "\n" + r"\end{document}" + "\n")
+
+
+# Product capabilities, not case-specific filenames. Network access is granted
+# only to these immutable sources, in fresh framework-owned temporary trees.
+ARTICLE_PROBES = {
+    "probe.tex": PROBE_TEX,
+    "probe-en.tex": PROBE_EN_TEX,
+    **{f"probe-article-{size}.tex": _compatibility_probe(size) for size in (10, 11, 12)},
+}
+ACQUISITION_PROBES = {**ARTICLE_PROBES, "probe-tikz.tex": PROBE_TIKZ_TEX}
+
 #: 平台的 PDF 能力在提示里叫什么 —— 模型据此判断哪些交付受它影响。
-WHAT = "PDF 排版（中英文正文 + GB/T 7714 参考文献 + 插图）"
+WHAT = "PDF 排版（中英文正文 + 常用文章字体与书目 + 插图）"
 
 
 def _tiny_pdf() -> bytes:
@@ -177,7 +219,8 @@ def identity() -> dict[str, Any]:
         "biber_fingerprint": _fingerprint(biber),
         "backend": _backend_name(),
         "samples_sha256": hashlib.sha256(
-            (PROBE_TEX + PROBE_EN_TEX + PROBE_BIB + PROBE_TIKZ_TEX).encode()).hexdigest(),
+            json.dumps({**ACQUISITION_PROBES, "probe.bib": PROBE_BIB},
+                       sort_keys=True).encode()).hexdigest(),
     }
 
 
@@ -206,11 +249,10 @@ def _reason(run: Any, compile_dir: Path, timeout: int, tex_name: str = "probe.te
 
 
 def _write_samples(work: Path) -> None:
-    (work / "probe.tex").write_text(PROBE_TEX, encoding="utf-8")
-    (work / "probe-en.tex").write_text(PROBE_EN_TEX, encoding="utf-8")
+    for name, source in ACQUISITION_PROBES.items():
+        (work / name).write_text(source, encoding="utf-8")
     (work / "probe.bib").write_text(PROBE_BIB, encoding="utf-8")
     (work / "probe-figure.pdf").write_bytes(_tiny_pdf())
-    (work / "probe-tikz.tex").write_text(PROBE_TIKZ_TEX, encoding="utf-8")
 
 
 #: 取宏包的预算。第一次要把平台用到的包全取下来（2026-09-24 本机，空缓存：约 4 分钟、
@@ -218,35 +260,94 @@ def _write_samples(work: Path) -> None:
 ACQUIRE_TIMEOUT_S = 900
 
 
-async def acquire_packages(state: Any | None) -> str:
+async def acquire_packages(state: Any | None, *, attempts: list[dict[str, Any]] | None = None,
+                           trigger: dict[str, Any] | None = None) -> str | CompileRun:
     """tectonic：用平台**自己写死**的中英文稿件与出图样本联网编一次，把平台要的宏包取进持久缓存。
 
-    调用方只有一个：``latex.run_tex`` —— 断网的 tectonic 编译失败而 TeX 一句没说（取包
-    撞了墙）时，它调这里，再断网重编一次。这是框架拼的取物命令（``CommandSpec.network_access``
+    调用方只有一个：``latex.run_tex`` —— 明确缺构建依赖或在排版前失败时，它调这里，
+    再断网重编一次。这是框架拼的取物命令（``CommandSpec.network_access``
     留给的正是这一类）：文档里没有一个字来自模型；之后模型的稿子、框架的示意图与量字宽，
     都在断网的墙里用这里取进来的包。macOS / Linux 的墙真断网，不取，随包 tectonic 一个包
     都拿不到（2026-09-24 本机：``tcp connect error: Operation not permitted``）。
 
-    返回取包失败的原话（都编过了为空）。
+    返回取包失败的原话（都编过了为空）。unknown/cancelled返回原CompileRun，
+    不再启动下一个profile或原稿重试；真实未确认scope保留原现场与拥有者。
     """
     from shared.tools.library import latex
 
     root = Path(tempfile.mkdtemp(prefix="hf-pdf-acquire-")).resolve()
     said: list[str] = []
+    started = time.monotonic()
+    unsettled = False
+    stopped = None
+    deadline = asyncio.get_running_loop().time() + ACQUIRE_TIMEOUT_S
+    record: dict[str, Any] = {
+        "kind": "trusted_template_profiles", "started_at": datetime.now(timezone.utc).isoformat(),
+        "timeout_s": ACQUIRE_TIMEOUT_S, "max_batches": 1, "offline_retries": 1,
+        "resources": [], "status": "running",
+        "identity": identity(), "trigger": trigger or {},
+    }
+    if attempts is not None:
+        attempts.append(record)
+    if state is not None:
+        try:
+            state.append_transcript("pdf_dependency_acquisition_started", acquisition=record.copy())
+        except OSError:
+            pass
     try:
-        for name in ("probe.tex", "probe-en.tex", "probe-tikz.tex"):
+        for name, source in ACQUISITION_PROBES.items():
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                said.append(f"固定 profiles 取包达到总预算 {ACQUIRE_TIMEOUT_S} 秒")
+                break
             work = root / name.removesuffix(".tex")
             work.mkdir()
             _write_samples(work)
-            run = await latex.run_tex(state, work, name, "xelatex", ACQUIRE_TIMEOUT_S, network=True)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                said.append(f"固定 profiles 取包达到总预算 {ACQUIRE_TIMEOUT_S} 秒")
+                break
+            resource_started = time.monotonic()
+            run = await latex.run_tex(state, work, name, "xelatex", remaining, network=True,
+                                      acquire_dependencies=False)
+            reason = ""
             if not (run.status == "done" and run.returncode == 0):
-                said.append(f"{name}: {_reason(run, work, ACQUIRE_TIMEOUT_S, name)}")
+                reason = ("dependency acquisition process scope is unconfirmed"
+                          if run.status == "unknown" else _reason(run, work, ACQUIRE_TIMEOUT_S, name))
+                said.append(f"{name}: {reason}")
+            record["resources"].append({
+                "name": name, "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                "network": True, "status": run.status, "returncode": run.returncode,
+                "seconds": round(time.monotonic() - resource_started, 3), "reason": reason,
+                "commands": run.commands,
+                "stdout_tail": run.stdout.decode("utf-8", errors="replace")[-2000:],
+                "stderr_tail": run.stderr.decode("utf-8", errors="replace")[-2000:],
+            })
+            if run.status in {"unknown", "cancelled"}:
+                unsettled = run.status == "unknown"
+                stopped = run.status
+                return run._replace(dependency_acquisitions=(record,))
+            if run.status in {"timeout", "spawn_failed"}:
+                break
+    except BaseException as exc:
+        said.append(f"取包未完成：{type(exc).__name__}")
+        raise
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        record.update({"status": stopped or ("failed" if said else "completed"),
+                       "finished_at": datetime.now(timezone.utc).isoformat(),
+                       "seconds": round(time.monotonic() - started, 3), "reason": "；".join(said)})
+        if state is not None:
+            try:
+                state.append_transcript("pdf_dependency_acquisition_finished", acquisition=record.copy())
+            except OSError:
+                pass
+        if not unsettled:
+            shutil.rmtree(root, ignore_errors=True)
     return "；".join(said)
 
 
-async def measure(state: Any | None = None, *, timeout: int = 900) -> dict[str, Any]:
+async def measure(state: Any | None = None, *, timeout: int = 900,
+                  acquire_dependencies: bool = True) -> dict[str, Any]:
     """真编一次样本，写下记录并返回它。
 
     走 ``latex.run_tex`` —— 模型的稿子走的那一条：同一个编译器选择、同一堵墙、墙给的
@@ -257,23 +358,33 @@ async def measure(state: Any | None = None, *, timeout: int = 900) -> dict[str, 
 
     ident = identity()
     started = time.monotonic()
+    measured: list[dict[str, Any]] = []
+    acquisitions: list[dict[str, Any]] = []
     work = Path(tempfile.mkdtemp(prefix="hf-pdf-probe-")).resolve()
+    unsettled = False
+    works = False
     try:
         _write_samples(work)
-        absent = latex.absent_compilers()
-        for name in ("probe.tex", "probe-en.tex"):
-            run = await latex.run_tex(state, work, name, "xelatex", timeout)
+        for name, source in ARTICLE_PROBES.items():
+            run = await latex.run_tex(state, work, name, "xelatex", timeout,
+                                      acquire_dependencies=acquire_dependencies and not acquisitions)
+            acquisitions.extend(run.dependency_acquisitions)
             pdf = work / Path(name).with_suffix(".pdf")
             works = (run.status == "done" and run.returncode == 0 and pdf.is_file()
                      and latex._is_pdf_file(pdf))
-            if not works and ident["compiler"] == "tectonic":
-                # These sources are framework-owned: their failure can also be
-                # a partly populated cache, even when TeX emitted an error.
-                acquired = await acquire_packages(state)
-                if not acquired:
-                    run = await latex.run_tex(state, work, name, "xelatex", timeout)
-                    works = (run.status == "done" and run.returncode == 0 and pdf.is_file()
-                             and latex._is_pdf_file(pdf))
+            measured.append({"name": name, "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                             "network": False, "status": run.status, "returncode": run.returncode,
+                             "works": None if run.status in {"unknown", "cancelled"} else works,
+                             "missing_dependencies": list(run.missing_dependencies),
+                             "commands": run.commands})
+            if run.status == "unknown":
+                unsettled = not run.workdir or Path(run.workdir).resolve().is_relative_to(work)
+                return latex.unconfirmed_compile_result(run, works=None,
+                    staging_path=run.workdir or str(work), identity=ident, profiles=measured)
+            if run.status == "cancelled":
+                return {"status": "cancelled", "works": None, "identity": ident,
+                        "reason": "Toolchain measurement was cancelled", "profiles": measured,
+                        "dependency_acquisitions": acquisitions}
             if not works:
                 break
         if works:
@@ -284,7 +395,8 @@ async def measure(state: Any | None = None, *, timeout: int = 900) -> dict[str, 
         else:
             status, reason = "broken", _reason(run, work, timeout, name)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if not unsettled:
+            shutil.rmtree(work, ignore_errors=True)
     record = {
         "schema_version": 1,
         "works": works,
@@ -293,6 +405,8 @@ async def measure(state: Any | None = None, *, timeout: int = 900) -> dict[str, 
         "measured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "seconds": round(time.monotonic() - started, 1),
         "identity": ident,
+        "profiles": measured,
+        "dependency_acquisitions": acquisitions,
     }
     _write_record(record)
     return record
@@ -310,7 +424,11 @@ def describe(record: dict[str, Any] | None) -> str:
     """给系统提示与 doctor 的一行。不带时间戳：答案不变，这一行就不变。"""
     if not record:
         return (f"{WHAT}：这台机器上还没实测过（刚装好或工具链刚换过）；"
-                "写论文开工时（write_brief）会实测一次，编译失败时也会。")
+                "保存写作简报不触发实测；需要 PDF 时编译实际工程，必要诊断随该调用记录。")
+    if record.get("status") == "unknown" or record.get("outcome") == "unknown":
+        return f"{WHAT}：本次实测尚未确认；原编译进程与现场仍由运行时接管。"
+    if record.get("status") == "cancelled":
+        return f"{WHAT}：本次实测已取消，未形成当前工具链可用性结论。"
     ident = record.get("identity") or {}
     tools = ident.get("compiler") or "?"
     if ident.get("compiler") == "tectonic":
@@ -318,8 +436,8 @@ def describe(record: dict[str, Any] | None) -> str:
     if record.get("works"):
         return f"{WHAT}：实测可用（{tools}）。"
     return (f"{WHAT}：实测**不可用**（{tools}）—— {record.get('reason') or '原因没留下'}。"
-            "这不是稿件能解决的问题：需要 PDF 的交付（论文、报告）开工前先告诉用户，"
-            "别写到最后一步才发现；可以先交付 LaTeX 源码。")
+            "这是已记录的工具链观察；保留真实诊断，按需要修复环境或先交付 LaTeX 源码，"
+            "不必为保存简报或继续写稿重跑预检。")
 
 
 def describe_for_prompt() -> str:

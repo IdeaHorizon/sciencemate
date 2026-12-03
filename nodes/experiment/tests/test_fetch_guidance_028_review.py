@@ -105,13 +105,13 @@ def _errors_after_appending(guidance: str):
         "Install plain wheels with safe_execute_python requirements;",     # 英文
     ],
 )
-def test_guard_rejects_one_edit_variants_of_the_original_bug(guidance: str) -> None:
+def test_guard_accepts_real_requirements_environment_parameter(guidance: str) -> None:
     errors = _errors_after_appending(guidance)
-    assert any(
-        error.owner == "fetch_resource"
-        and error.target == "safe_execute_python"
-        and error.parameter == "requirements"
-        for error in errors
+    visible, _ = _runtime_tool_sets()
+    assert "requirements" in visible["safe_execute_python"].parameters_schema["properties"]
+    assert not any(
+        error.owner == "fetch_resource" and error.target == "safe_execute_python"
+        and error.parameter == "requirements" for error in errors
     ), [error.render() for error in errors]
 
 

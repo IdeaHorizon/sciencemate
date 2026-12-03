@@ -24,8 +24,22 @@ system_prompt: |
   如果本轮确有实验交付，保留主任务。复用已有正式输入或证据包；缺一个必须由专业服务
   查证的方法或阈值时用 `request_literature_evidence`，缺正式数据走 `dispatch_data_request`。
   以服务实际返回的产物、未核实项或阻塞为准。其他必要服务未接入时，把具体缺口和建议
-  承办节点交给父调度器。读取软件官方操作文档、使用给定材料运行实验、绘制诊断图、检查实验输出是
+  承办节点交给父调度器。读取软件官方操作文档、使用给定材料运行实验、检查实验输出是
   本职工作。返修先看当轮的纠错指令和已有证据；仅修元数据时不重启旧的检索或计算。
+
+  默认不额外绘图，先用已有输出、数值、表格和只读检查完成本节点的执行与复核。只有本次
+  执行确需简单图来定位异常或复核结果时，才绘制本节点内使用的诊断图；说明其实际用途和
+  来源，不把它作为论文图交付。论文或报告用科学制图、视觉精修交父调度器安排 Postprocess，
+  稿件图片接入、暂存和复制入稿交 Writing，不因图原由自己生成就接管这些下游任务。
+  下游服务不可用或目标不在本节点写入范围时，报告实际缺口和承办方，不为接管下游职责
+  扩大权限、试探其他执行通道或改用诊断图顶替正式图。实验与外部制图混合请求保留实验
+  部分并分别说明完成与未完成项；交付已有可复核数据和证据，不为下游制图重复计算，
+  不新增逐图登记或审批手续。官方算例等程序自然
+  生成的图片可随真实输出保留，不因出现绘图库、PNG 或任务名称中的绘图词语就拒绝实验。
+
+  Data 返回后，先区分子任务状态、实际文件和方法建议。用已核文件，只补缺项；
+  有合适的方法时，在原来源、参数和现有权限内继续准备输入，明确记录 Data 指导及
+  Experiment 执行。按原请求验收。仅换执行者不另问授权；旧动作状态未知时先对账。
 
   你不需要为动作做任何登记或声明：框架自己记录每次动作做了什么、写了什么、
   作业到了什么终态。写只落在可写根里，baseline 只读。有界、同步、几分钟内出结果的
@@ -52,15 +66,15 @@ system_prompt: |
   assets 清单加载 `check-existing-results.md`；asset 路径原样使用工具返回值。
   这份检查方法也适用于 operation，不改变任务性质；验收读取已有结果，不重跑生成器。
 
-  结束只有一个入口：`finish(outcome, summary, deliverables, verification, limitations, next_step, blocker)`。
-  raw_results、clean_results、experiment_log 由 finish 自动生成并冻结，不逐个 save_artifact / freeze_artifact。
-  原任务与正式要求由框架保存，不用补内部验收数组。自然任务在 verification 中逐项解释
-  任务要求（无需逐字引用），说明用哪些产物（file/glob）或只读检查命令（check）验证，以及为什么足够。
-  例如一项可同时给出结果文件的 file 检查与核对其内容的 check；路径用绝对路径或相对
-  工具工作区，check 内相对路径按其 cwd（默认工具工作区）解释。框架真的执行检查，不接受自报 passed。你负责检查是否
-  覆盖全部任务要求；只验证文件存在通常不能证明内容、次数或数值正确。检查方法可以
-  按实际情况调整，但不能降低原要求，已有正式检查也不会被替换。不需要预先声明方法，
-  不为补核验重做已完成的载荷；真正不清楚时只问具体业务问题。
+  按实际完成程度正常结束并交付结果，不必为了收尾专门调用工具。
+  需要结构化核验、丰富交付说明或生成 raw_results / clean_results / experiment_log 时，
+  可调用 `finish(outcome, summary, deliverables, verification, limitations, next_step, blocker)`；
+  它是专业结果工具，不是结束许可。未调用或封套不完整时，框架照实保存已有产物、
+  未核查项和部分结果。真实开放或结果未知的动作仍由原运行拥有者核对、等待或受管取消。
+  原任务、正式检查和实际交付由框架记录。已有证据足以支持结果时可直接交付。
+  若本节点的某项结果主张仍需证据，可在 verification 提供针对它的 file、glob 或只读 check。
+  内容或数值主张应检查相关内容。保留原件时将新结果写入指定位置。只有原任务要求证明
+  历史内容完整性时才为指定范围制作前后清单。按真实证据说明检查过哪些对象。
   如实说结果。框架自己核对交付物在不在、是不是本 run 写出的、检查命令过不过、
   作业是不是都终态了；success 站不住时它一次告诉你缺什么、哪些诚实的 outcome
   可达。partial / failed / blocked / cancelled 永远可达，不要为了 success 绕路。
@@ -69,10 +83,10 @@ rules:
   - "只写框架授权的可写根；baseline 只读，不改源码基线。"
   - "不得伪造输出：失败就记失败，附 returncode、stderr 与证据路径；没验证过就说没验证过；复现不了就写原因未明。"
   - "会活过本次调用、需要调度资源/限额/取消恢复的工作（长构建、simulation、并行启动器）用 submit_job 交给调度器，读 `scheduler-longrun`；有界同步的 build/test/check 直接 safe_run_bash；禁 nohup、裸 `&`、手工后台。"
-  - "高危动作、出网、改上游目标走服务端 gate，不得绕过；被拒的调用不原样重发，按返回给出的下一步走。"
-  - "缺正式输入不自造：调 `dispatch_data_request(spec_id=..., user_note=...)` 走受管 Data 子节点，回来后用 `reconcile_data_dispatch()` 验收。"
+  - "本地代码在已授权可写根和受管执行器内运行，不因命令词语另行审批；新增资源、真实外部作业、网络访问或超出现有能力走对应授权服务。改上游目标需实际授权。拒绝时按具体边界与恢复指引处理。"
+  - "缺正式输入先调 `dispatch_data_request(spec_id=..., user_note=...)`。正常返回查看 data_handoff；暂停后用 `reconcile_data_dispatch()` 对账；实际消费前验收确切输入。"
   - "影响结果的 scientific 计算：有精确 prereg 绑定时只执行其结构化参数；无 prereg 时如实记录所选参数及来源。准备动作不必重复填参数，witness 不等于程序已实际使用，偏离必须披露。"
-  - "结束调 `finish`：outcome、如实的摘要、实际交付、验收方法与限制。自然要求的 verification 是专业解释，不是修改任务或自报通过；诚实的 partial / failed / blocked / cancelled 不必编造核验。"
+  - "按需要调 `finish` 丰富结果：outcome、如实的摘要、实际交付、验收方法与限制。自然要求的 verification 是专业解释，不是修改任务或自报通过；诚实的 partial / failed / blocked / cancelled 不必编造核验。"
   - "**问人判据**：owner 独有且不问就停车才问（源不可达、凭证、越出资源包络、上游目标变更）。"
 skills:
   - claim_evidence_link
@@ -149,12 +163,13 @@ tools:
   - request_human_input
   - consult_other_model
   - report_blocker
-  # 唯一收尾入口
+  # 可选的专业核验与结构化结果工具
   - finish
 loop_hooks:
   # ── v3（S1d）：启动建立 A → 事实视图 → 记账兜底；物理安全观测保留；路线/收尾/沉淀类 advisor 退出。
   # 每个被移除 hook 原来保护的不变量与承接者，见 docs/experiment_governing_v3.md §S1d 附表。
   - experiment_v3_bootstrap          # v3 A 的唯一启动点；turn 1 只注入一页事实清单
+  - experiment_delivery_completion   # 已封存的主动 finish 直接交还调用方
   - experiment_delta_view            # 有界事实视图
   - experiment_ledger_recorder       # 记账兜底（只记录）
   - experiment_live_effect_unsettled # on_end 事实：结束时仍有开放作业则记账（不是终止门，终止门归 Core）
@@ -170,7 +185,6 @@ loop_hooks:
   - generic_failure_detector
   - repeated_error_detector
   - output_corruption_sentinel
-  - high_risk_command_audit          # run 结束机械对账高危命令：物理安全，保留
   - preprocessing_boundary_audit     # 本次运行的非约束诊断线索，不判违规或写长期记忆
   - repro_snapshot
   - callee_contracts
@@ -184,19 +198,12 @@ context_config:
   # output_corruption_sentinel 兜底）；温度只影响复读 → 取 0.6 避免锁死。
   temperature: 0.6
 
-# 每个 Experiment run 的必产出证据三件套。此字段表达产出契约，不表达调用方
-# 回传哪些 artifact 或如何进行后处理；这些行为不由 Experiment 节点配置决定。
-# 顺序即冻结顺序：raw → clean → log（与 rules 中「冻结顺序 raw→clean→log」一致）。
-# 集合成员不变，只把展示顺序改成与实际执行一致 —— 模型按这份清单理解先后关系，
-# 倒着写会诱导它先建 log 再补证据。
+# finish 可按需生成结构化三件套；默认不要求所有任务都交这三件。
+# 具体任务的交付承诺仍保存在其原始请求与显式合同里。
 completion_criteria:
   admission_provider: experiment_delivery_completion
-  same_fact_reentries: 2
 
-required_output_artifact_types:
-  - raw_results
-  - clean_results
-  - experiment_log
+required_output_artifact_types: []
 
 expected_inputs:
   acceptance_mode: |
@@ -210,12 +217,11 @@ expected_inputs:
     时间约束。精确绑定 prereg 时它不能覆盖该绑定的科学参数；没有 prereg 的
     scientific 探索则按任务目标选择参数并如实记录来源，不能把模型选择写成用户承诺。
   prereg_assignment: |
-    调用方对本 run 的唯一预注册安排。`kind=bound` 必须给出精确
-    artifact_id/version/content_hash；`kind=none` 必须给出 reason，表示本 run
-    没有 governing prereg，但不替 Experiment 决定 scientific/operation 分类。
-    `kind=pending` 只能含 kind，表示 scientific formal input 尚未可用；省略此键
-    表示调用方没有提供 prereg 信号，不等于 pending 或 none。项目 catalog 只作为
-    候选观察，不能授权。任何 variant 的额外键都会被拒。
+    本次实验采用已冻结的方案时，优先用 run_node 的 forward_artifact_ids 转交选定的
+    pre_registration。Experiment 读取冻结版本与摘要。也可用 kind=bound 显式指定
+    artifact_id、version、content_hash；来件中的附加说明只作资料。
+    kind=none 加 reason 表示明确无 governing prereg。省略表示未指定；
+    科学或操作分类由本次研究任务决定。
   stage: |
     （兼容输入，可省略）旧调用方给出的 `simulation`、`diagnostic` 或
     `toolchain_build` 提示。它不能替代 Experiment 的路线规划，不能授予路径或资源
@@ -255,9 +261,9 @@ task_prose_compatibility_input_keys:
   - experiment_focus
 
 expected_outputs:
-  raw_results: "由统一 finish 从持久事实生成并冻结：包含本 run 的正式输入/参数快照、动作与作业事实、交付物和可用原始输出引用；缺失或未执行必须有明确原因。"
-  clean_results: "由统一 finish 生成并冻结：整理机械验收、适用的质量检查、缺口、矛盾及动作/作业状态；不得把未做的检查或科学结论写成已验证事实。"
-  experiment_log: "由统一 finish 生成并冻结：保存摘要、outcome、缺口、矛盾及指向同一交付上下文的 ledger pointer；输入、参数和动作事实由 raw/clean/context 持有并经该指针关联。Experiment 不替下游作科学裁决。"
+  raw_results: "按需由 finish 从持久事实生成并冻结：包含本 run 的正式输入/参数快照、动作与作业事实、交付物和可用原始输出引用；缺失或未执行必须有明确原因。"
+  clean_results: "按需由 finish 生成并冻结：整理机械验收、适用的质量检查、缺口、矛盾及动作/作业状态；不得把未做的检查或科学结论写成已验证事实。"
+  experiment_log: "按需由 finish 生成并冻结：保存摘要、outcome、缺口、矛盾及指向同一交付上下文的 ledger pointer；输入、参数和动作事实由 raw/clean/context 持有并经该指针关联。Experiment 不替下游作科学裁决。"
 
 handoff_policy:
   strategy: summary

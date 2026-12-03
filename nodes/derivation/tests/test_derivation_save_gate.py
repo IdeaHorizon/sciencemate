@@ -114,16 +114,13 @@ def test_the_incident_shape_is_recorded_as_unverified(state):
     assert "steps_structure" in advisories, "未验状态必须如实写进产物 metadata"
 
 
-def test_a_forged_structured_stamp_still_cannot_be_written(state):
-    """B 保留：dict 形状的伪造章（未注册工具署名）仍拒——报错说清出路。"""
+def test_a_forged_stamp_is_saved_as_an_unverified_claim(state):
+    """Saving the draft is allowed; a self-authored credential grants no verified label."""
     result = _save(state, [_FORGED_STEP])
-    assert result["status"] == "error", "伪造的结构化验证章被写进去了"
-    assert "steps_structure" in result["reasons"]
-    assert state.read_artifact("derivation_log__t") is None
-    hint = result["hint"]
-    assert "原样贴" in hint
-    assert "probe" in hint
-    assert "未验不是罪" in hint, "要写明未验是合法的，否则模型会去给每一步编个章"
+    assert result["status"] == "success"
+    saved = state.read_artifact("derivation_log__t")["metadata"]["steps"][0]
+    assert "verification" not in saved and saved["verification_state"] == "unverified"
+    assert saved["claimed_verification"] == _FORGED_STEP["verification"]
 
 
 def test_a_real_verification_block_passes(state):
@@ -225,8 +222,11 @@ def test_an_exploratory_run_still_may_not_discharge(state):
                              "justification": "cited_theorem"}],
                   "assumptions": [], "findings": [],
                   "closure_discharges": {"Q1#1": {"status": "discharged"}}}))
-    assert out["status"] == "error"
-    assert "exploratory_cannot_close" in out["failed_checks"]
+    assert out["status"] == "success"
+    metadata = state.read_artifact("derivation_log__e2")["metadata"]
+    assert metadata["closure_discharges"] == {}
+    assert metadata["claimed_confirmatory_fields"]["closure_discharges"]
+
 
 
 def test_a_missing_assumptions_key_is_surfaced_not_refused(state):
@@ -242,3 +242,49 @@ def test_a_missing_assumptions_key_is_surfaced_not_refused(state):
     record = state.read_artifact("derivation_log__e3")
     advisories = record["metadata"].get("advisories") or {}
     assert "assumptions" in advisories.get("derivation_record", "")
+
+
+def test_only_a_runtime_reference_binds_the_actual_checked_expression(state):
+    result = asyncio.run(D._check_step(state, "(a+b)**2", "a**2+2*a*b+b**2"))
+    ref = result["verification"]["probe"]
+    saved = _save(state, [{"id": "S1", "claim": "expand the square", "verification_ref": ref}])
+    assert saved["status"] == "success"
+    step = state.read_artifact("derivation_log__t")["metadata"]["steps"][0]
+    assert step["verification"]["status"] == "verified"
+    assert step["verification"]["checked_expression"]["lhs"] == "(a+b)**2"
+
+
+def test_failed_runtime_receipt_is_preserved_even_if_model_claims_verified(state):
+    result = asyncio.run(D._check_step(state, "exp(a+b)", "exp(a)+exp(b)"))
+    assert result["verification"]["status"] == "failed"
+    ref = result["verification"]["probe"]
+    saved = _save(state, [{"id": "S1", "claim": "bad exponential expansion", "verification_ref": ref,
+                           "verification": {"status": "verified", "probe": ref}}])
+    assert saved["status"] == "success"
+    metadata = state.read_artifact("derivation_log__t")["metadata"]
+    assert metadata["steps"][0]["verification"]["status"] == "failed"
+    assert metadata["quality_observations"]["failed_steps"] == ["S1"]
+
+
+@pytest.mark.parametrize("checked_rhs,expected_actual", [("a**2+2*a*b+b**2", True), ("a**2+b**2", False)])
+def test_only_actual_verified_receipt_can_back_a_confirmatory_discharge(state, monkeypatch, checked_rhs, expected_actual):
+    from types import SimpleNamespace
+    from core import prereg_commitments as commitments
+    monkeypatch.setattr(commitments, "frozen_questions", lambda state: {"Q1": SimpleNamespace(closure=[SimpleNamespace(key="C")], metrics={})})
+    checked = asyncio.run(D._check_step(state, "(a+b)**2", checked_rhs))
+    ref = checked["verification"]["probe"]
+    metadata = _metadata([{"id": "S1", "claim": "expansion", "verification_ref": ref}])
+    metadata["closure_discharges"] = {"C": {"status": "discharged", "evidence": "S1", "step_id": "S1"}}
+    saved = asyncio.run(_save_artifact(state, "derivation_log", "confirmation", content="Actual reasoning", metadata=metadata))
+    assert saved["status"] == "success", saved
+    actual = commitments.declared_discharges(state)
+    assert ("C" in actual) is expected_actual
+    record = state.read_artifact(saved["id"])
+    if expected_actual:
+        receipt = record["metadata"]["confirmation_receipt_bindings"]["closure_discharges.C"]
+        assert receipt["status"] == "verified"
+        assert receipt["lhs"] == "(a+b)**2"
+    else:
+        assert record["metadata"]["steps"][0]["verification"]["status"] == "failed"
+        assert record["metadata"]["claimed_confirmatory_fields"]["closure_discharges"]["C"]["status"] == "discharged"
+        assert record["metadata"]["quality_observations"]["passed"] is False

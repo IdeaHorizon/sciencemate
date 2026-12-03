@@ -17,16 +17,3 @@ def _isolate_harness_home(monkeypatch, tmp_path):
     monkeypatch.setenv("HARNESS_FRAMEWORK_HOME", str(tmp_path / "harness-home"))
     monkeypatch.setenv("HARNESS_FRAMEWORK_ORG_HOME", str(tmp_path / "harness-home" / "org"))
     yield
-
-
-@pytest.fixture(autouse=True)
-def _pdf_toolchain_already_measured(monkeypatch):
-    """write_brief 开工时会实测一次 PDF 工具链（真编一份样本，几十秒）。写作流程的测试
-    不测这件事，给它一份「实测可用」的记录；测它的用例自己换掉（test_brief_says_whether_pdf_works）。"""
-    from shared.lib import pdf_toolchain
-
-    async def measured(state=None, *, timeout=900):
-        return {"works": True, "status": "works", "reason": "",
-                "identity": {"compiler": "latexmk", "biber": "/usr/bin/biber"}}
-
-    monkeypatch.setattr(pdf_toolchain, "ensure_measured", measured)

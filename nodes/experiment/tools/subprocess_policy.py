@@ -1,7 +1,6 @@
 """Experiment-owned subprocess policy layered over the framework sandbox API."""
 from __future__ import annotations
 
-import stat
 from pathlib import Path
 from typing import Any
 
@@ -16,17 +15,6 @@ class PythonSandboxContractError(PathRoleSandboxContractError):
 
 class BashSandboxContractError(PathRoleSandboxContractError):
     """路径角色无法形成不自相矛盾的 Bash 写能力。"""
-
-
-_PYTHON_EXECUTION_ROLES = frozenset({
-    "run_root", "build_root", "managed_source_root",
-    "source_patch_root", "approved_write_root",
-})
-_PYTHON_ALWAYS_WRITABLE_ROLES = frozenset({"run_root"})
-_PYTHON_ALWAYS_READONLY_ROLES = frozenset({
-    "source_baseline_root", "source_worktree_root", "workspace_root",
-    "experiment_root", "dependency_root",
-})
 
 
 def _canonical_path(value: Any) -> Path | None:
@@ -54,6 +42,32 @@ def _nearest_existing_overlay(path: Path | None) -> Path | None:
     return current
 
 
+def runtime_state_write_forbidden(state: Any, value: str | Path) -> bool:
+    """Roles/grants cannot turn Core's runtime control tree into model work."""
+    root = _canonical_path(getattr(state, "root", None))
+    path = _canonical_path(value)
+    if root is None or path is None:
+        return False
+    if _inside(root, path):
+        return True
+    if not _inside(path, root):
+        return False
+    from core.sandbox import model_path_is_writable
+    return not model_path_is_writable(state, path)
+
+
+def validate_model_payload_roots(state: Any, writable: list[Path], readonly: list[Path]) -> tuple[list[Path], list[Path]]:
+    """Check the actual process/manifest projection, not code or role labels."""
+    for value in writable:
+        if runtime_state_write_forbidden(state, value):
+            raise PathRoleSandboxContractError(f"framework_control_write_forbidden: {value}")
+    root = _canonical_path(getattr(state, "root", None))
+    readonly = list(readonly)
+    if root is not None and root.exists() and root not in readonly:
+        readonly.append(root)
+    return list(writable), readonly
+
+
 _APPROVED_WRITE_CAPABILITIES_KEY = "_approved_subprocess_write_roots"
 
 
@@ -70,7 +84,8 @@ def approved_subprocess_write_roots(state: Any) -> list[Path]:
         return []
     return [path for value in entries
             if (path := _canonical_path(value)) is not None
-            and not overlaps_project_worktree(state, path)]
+            and not overlaps_project_worktree(state, path)
+            and not runtime_state_write_forbidden(state, path)]
 
 
 def register_approved_subprocess_write_root(state: Any, value: str) -> Path:
@@ -80,6 +95,8 @@ def register_approved_subprocess_write_root(state: Any, value: str) -> Path:
         raise PathRoleSandboxContractError("人工批准路径不是有效绝对路径")
     if overlaps_project_worktree(state, path):
         raise PathRoleSandboxContractError("项目目录的写入范围由 Core 分配")
+    if runtime_state_write_forbidden(state, path):
+        raise PathRoleSandboxContractError("runtime control directories cannot be granted to model code")
     hook_state = getattr(state, "hook_state", None)
     if not isinstance(hook_state, dict):
         raise PathRoleSandboxContractError("run 缺少可持久化 capability 状态")
@@ -98,7 +115,7 @@ def _local_write_capability_roots(state: Any) -> list[Path]:
 
     writable, _readonly = sandbox.model_tool_roots(state)
     if writable is None:
-        writable = sandbox.write_roots_for(state)
+        raise PathRoleSandboxContractError("model write boundary is unavailable")
     values = list(writable or [])
     values.extend(approved_subprocess_write_roots(state))
     roots: list[Path] = []
@@ -110,6 +127,8 @@ def _local_write_capability_roots(state: Any) -> list[Path]:
 
 
 def path_has_local_write_capability(state: Any, value: str | Path) -> bool:
+    if runtime_state_write_forbidden(state, value):
+        return False
     path = _canonical_path(value)
     return any(_inside(path, root) for root in _local_write_capability_roots(state))
 
@@ -122,255 +141,14 @@ def _role_has_local_write_capability(state: Any, role_path: Path) -> bool:
     )
 
 
-def _is_scientific_primary(state: Any) -> bool:
-    """Whether this run's accepted contract requires the scientific-primary wall.
-
-    This decision comes from the run contract, never from Python source
-    inference.  AST findings may still reject a known formal write earlier,
-    but an unrecognized call cannot widen the filesystem capability installed
-    for the child process.
-    """
-    try:
-        from .run_contract import load_run_contract
-    except ImportError:  # pragma: no cover - node runtime import style
-        from tools.run_contract import load_run_contract
-    contract = load_run_contract(state)
-    return (
-        str(contract.get("execution_mode") or "") == "scientific"
-        and str(contract.get("run_role") or "") == "primary"
-    )
-
-
-def _validate_existing_scratch_tree(scratch: Path) -> None:
-    """Reject aliases that could make the scratch bind write outside itself.
-
-    This runs both before the caller materializes the standard subdirectories
-    and immediately before spawn.  ``lstat`` is intentional: resolving first
-    would erase the evidence that a directory entry is a symlink.
-    """
-    if not scratch.exists():
-        return
-    pending = [scratch]
-    while pending:
-        current = pending.pop()
-        try:
-            metadata = current.lstat()
-        except OSError as exc:
-            raise PythonSandboxContractError(
-                "scientific_primary_python_scratch_unsafe: cannot inspect "
-                f"{current}: {type(exc).__name__}: {exc}; delete the unsafe "
-                "entry and retry"
-            ) from exc
-        if stat.S_ISLNK(metadata.st_mode):
-            raise PythonSandboxContractError(
-                "scientific_primary_python_scratch_unsafe: symlink at "
-                f"{current}; delete that path and retry"
-            )
-        if stat.S_ISDIR(metadata.st_mode):
-            try:
-                pending.extend(current.iterdir())
-            except OSError as exc:
-                raise PythonSandboxContractError(
-                    "scientific_primary_python_scratch_unsafe: cannot list "
-                    f"{current}: {type(exc).__name__}: {exc}; delete the "
-                    "unsafe entry and retry"
-                ) from exc
-        elif metadata.st_nlink > 1:
-            raise PythonSandboxContractError(
-                "scientific_primary_python_scratch_unsafe: hard-linked "
-                f"non-directory at {current} (st_nlink={metadata.st_nlink}); "
-                "delete that path and retry"
-            )
-
-
-def scientific_python_scratch_root(
-    state: Any,
-    *,
-    require_exists: bool,
-) -> Path | None:
-    """Return the capability-safe scratch root for scientific-primary Python.
-
-    The writable bind must name the dedicated directory itself.  Resolving a
-    symlink here and then handing its target to Core would turn a run-local
-    scratch exception into write access to the target (including run_root).
-    Validate both before materialization and again before spawn.
-    """
-    if not _is_scientific_primary(state):
-        return None
-    try:
-        from .path_roles import experiment_output_dir
-    except ImportError:  # pragma: no cover - node runtime import style
-        from tools.path_roles import experiment_output_dir
-
-    runtime_entry = Path(experiment_output_dir(
-        state, "runtime", create=False))
-    scratch_entry = runtime_entry / ".python-scratch"
-    try:
-        if scratch_entry.is_symlink():
-            raise PythonSandboxContractError(
-                "scientific_primary_python_scratch_unsafe: symlink at "
-                f"{scratch_entry}; delete that path and retry"
-            )
-    except OSError as exc:
-        raise PythonSandboxContractError(
-            "scientific_primary_python_scratch_unsafe: "
-            f"cannot inspect .python-scratch: {type(exc).__name__}: {exc}"
-        ) from exc
-    if scratch_entry.exists() and not scratch_entry.is_dir():
-        raise PythonSandboxContractError(
-            "scientific_primary_python_scratch_unsafe: .python-scratch must "
-            f"be a directory ({scratch_entry}); delete that path and retry"
-        )
-    _validate_existing_scratch_tree(scratch_entry)
-
-    runtime = _canonical_path(runtime_entry)
-    scratch = _canonical_path(scratch_entry)
-    if (
-        runtime is None
-        or scratch is None
-        or not _inside(scratch, runtime)
-        or _inside(runtime, scratch)
-    ):
-        raise PythonSandboxContractError(
-            "scientific_primary_python_scratch_unsafe: resolved scratch "
-            "must be a strict descendant of run_root and must not contain it"
-        )
-    if require_exists and (
-        not scratch_entry.exists() or not scratch_entry.is_dir()
-    ):
-        raise PythonSandboxContractError(
-            "scientific_primary_python_scratch_unavailable"
-        )
-    return scratch
-
-
 def python_sandbox_roots(
-    state: Any, cwd: str | None, *,
-    authorized_targets: list[str] | None = None,
+    state: Any, cwd: str | None, *, authorized_targets: list[str] | None = None,
 ) -> tuple[list[Path], list[Path]]:
-    """为单次轻量 Python 构造最小 OS 写能力。
-
-    公共 sandbox 为通用工具保留 state、共享临时目录和缓存写面；轻量
-    Python 不继承这些宽能力。这里复用 ``core.sandbox.confine`` 的全盘
-    默认只读模型，只精确回放当前执行角色和本次已通过 scope 确认的字面
-    目标角色。operational run 保留 run_root 写能力；scientific-primary
-    则把 run_root 保持只读，只回放其 ``.python-scratch`` 子目录。
-    """
-    from core import sandbox
+    """Python and Bash share actual capabilities and explicit readonly roles."""
     try:
-        from .path_roles import (
-            collect_path_roles,
-            validate_path_roles,
-        )
-    except ImportError:  # pragma: no cover - node runtime import style
-        from tools.path_roles import (
-            collect_path_roles,
-            validate_path_roles,
-        )
-
-    contract = validate_path_roles(state)
-    if not contract["valid"]:
-        raise PythonSandboxContractError("; ".join(contract["errors"]))
-
-    _base_writable, readonly = sandbox.model_tool_roots(state)
-    if _base_writable is None:
-        # Python 完整性边界不服从 bypass；这里只恢复公共只读覆盖，
-        # 不恢复公共 /tmp、用户 cache 或整个 state.root 的宽写能力。
-        readonly = sandbox.readonly_overrides_for(state)
-
-    roles = collect_path_roles(state)
-    scientific_primary = _is_scientific_primary(state)
-    run_roots = [
-        path
-        for role in roles
-        if role.role == "run_root"
-        and (path := _canonical_path(role.path)) is not None
-    ]
-    cwd_path = _canonical_path(cwd)
-    target_paths = [
-        path for value in (authorized_targets or [])
-        if (path := _canonical_path(value)) is not None
-    ]
-    protected: list[Path] = []
-    protected_values = list(readonly or []) + [
-        getattr(state, "root", None),
-        getattr(state, "project_worktree", None),
-        getattr(state, "workspace_root", None),
-    ]
-    for value in protected_values:
-        path = _nearest_existing_overlay(_canonical_path(value))
-        if path is not None and path not in protected:
-            protected.append(path)
-    for role in roles:
-        path = _canonical_path(role.path)
-        if (not role.writable or role.container_only
-                or role.role in _PYTHON_ALWAYS_READONLY_ROLES):
-            overlay = _nearest_existing_overlay(path)
-            if overlay is not None and overlay not in protected:
-                protected.append(overlay)
-        if scientific_primary and any(
-                _inside(path, root) or _inside(root, path)
-                for root in run_roots):
-            overlay = _nearest_existing_overlay(path)
-            if overlay is not None and overlay not in protected:
-                protected.append(overlay)
-
-    # 根文件系统默认只读；仅按 path-role 回放本次执行所需的精确
-    # 可写根。run-local TMP/cache 已由调用方设置，因此不继承公共 scratch。
-    writable: list[Path] = []
-    for role in roles:
-        path = _canonical_path(role.path)
-        if path is None or not path.exists() or not role.writable or role.container_only:
-            continue
-        # scientific-primary 的轻量 Python 只能读整棵 run_root。角色名不能
-        # 把墙重新打开：cwd/AST 命中的 managed_source_root、approved root，
-        # 或包住 run_root 的祖先写根都不能被回放。唯一例外在循环后精确加入
-        # 已验证的 .python-scratch。
-        if scientific_primary and any(
-                _inside(path, root) or _inside(root, path)
-                for root in run_roots):
-            continue
-        allowed = (
-            role.role in _PYTHON_ALWAYS_WRITABLE_ROLES
-            and str(role.source).startswith("framework:")
-        )
-        if role.role in _PYTHON_EXECUTION_ROLES and _inside(cwd_path, path):
-            allowed = True
-        if role.role in _PYTHON_EXECUTION_ROLES and any(
-                _inside(target, path) for target in target_paths):
-            allowed = True
-        # source_worktree 默认只读；只有 AST 已识别写动作且 scope 确认已
-        # 通过时，调用方才把该目标放进 authorized_targets。
-        if role.role == "source_worktree_root" and any(
-                _inside(target, path) for target in target_paths):
-            allowed = True
-        if allowed:
-            if not _role_has_local_write_capability(state, path):
-                raise PythonSandboxContractError(
-                    f"path_capability_required: {role.role}={path}")
-            if path not in writable:
-                writable.append(path)
-
-    if scientific_primary:
-        scratch = scientific_python_scratch_root(
-            state, require_exists=True)
-        if (
-            scratch is None
-            or not scratch.is_dir()
-            or not any(_inside(scratch, root) for root in run_roots)
-            or any(_inside(root, scratch) for root in run_roots)
-        ):
-            raise PythonSandboxContractError(
-                "scientific_primary_python_scratch_unavailable"
-            )
-        if not _role_has_local_write_capability(state, scratch):
-            raise PythonSandboxContractError(
-                f"path_capability_required: python_scratch={scratch}"
-            )
-        if scratch not in writable:
-            writable.append(scratch)
-
-    return writable, protected
+        return bash_sandbox_roots(state, cwd, authorized_targets=authorized_targets)
+    except BashSandboxContractError as exc:
+        raise PythonSandboxContractError(str(exc)) from exc
 
 
 _BASH_CWD_WRITABLE_ROLES = frozenset({
@@ -404,13 +182,12 @@ def bash_sandbox_roots(
 
     base_writable, readonly = sandbox.model_tool_roots(state)
     if base_writable is None:
-        base_writable = sandbox.write_roots_for(state)
-        readonly = sandbox.readonly_overrides_for(state)
+        raise BashSandboxContractError("model write boundary is unavailable")
     roles = collect_path_roles(state)
     state_root = _canonical_path(getattr(state, "root", None))
 
-    # Core 的通用工具能力包含整个 state.root；对模型 payload 来说，这会把
-    # transcript、artifact 与恢复状态一并暴露为可写。这里先把框架状态和受保护
+    # Trusted lifecycle capability may include state.root; model payloads must
+    # never inherit transcript/artifact/recovery writes. Keep runtime state and
     # 角色压成只读，再只回绑本次 cwd 或已确认目标对应的精确 role root。
     integrity_overlays: list[Path] = []
     integrity_values = [getattr(state, "root", None)]
@@ -489,4 +266,4 @@ def bash_sandbox_roots(
             if path not in writable:
                 writable.append(path)
 
-    return writable, protected
+    return validate_model_payload_roots(state, writable, protected)

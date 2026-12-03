@@ -307,10 +307,10 @@ def build_dialogue_context(
     mode = resolve_mode(state, inputs)["mode"]
     required = load_harness("hypothesis").required_outputs_for({"mode": mode})
     grounding = [
-        # Completion gate first — extra audits must not burn the turn budget.
-        f"【完成闸优先】本轮 mode={mode}，先闭合 required outputs（{' / '.join(required)}）"
-        "与 validate_analysis_outputs(passed=true)；额外 audit/cluster/evolve 不得挤占轮次",
-        "【完成闸优先】按本轮交付契约保存产物后尽早 validate；沿用已有科学承诺时不为补格式重新生成或冻结协议",
+        # Preserve the actual task; diagnostics never authorize progress.
+        f"【本轮工作】mode={mode}；按实际任务保存科学结果，质量观察随交付保留"
+        "；不把审计通过作为开展工作或交付的资格",
+        "【本轮工作】沿用已有承诺与未变的研究状态，不为分数、格式或版本增长重新做研究",
         "禁止把多支柱用户诉求退化成其中单一小点；must_cover_themes 须全部覆盖",
         "最终 hypothesis 集合 + research_plan 合集必须覆盖全部 must_cover_themes",
         "research_plan / computational_workflow 必须遵守 inferred_constraints 与对话中的禁做/只用约束",
@@ -349,10 +349,10 @@ def format_dialogue_brief(ctx: dict[str, Any]) -> str:
     # Surface completion-gate priority first so get_research_goal brief leads with it.
     gate_items = [
         c for c in (ctx.get("grounding_checklist") or [])
-        if isinstance(c, str) and c.startswith("【完成闸优先】")
+        if isinstance(c, str) and c.startswith("【本轮工作】")
     ]
     if gate_items:
-        lines.append("  completion_gate (最高优先 — 先于额外 audit):")
+        lines.append("  task_context (scientific work, no validation prerequisite):")
         for c in gate_items:
             lines.append(f"    - {_clip(c, 220)}")
     themes = ctx.get("must_cover_themes") or []

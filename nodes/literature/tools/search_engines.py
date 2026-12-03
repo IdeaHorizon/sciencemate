@@ -33,9 +33,21 @@ def source_failure_message(source: str, diagnostic: dict) -> str:
     if isinstance(status, int) and status >= 500:
         return f"{source} 检索服务暂不可用（HTTP {status}），本次已跳过，不影响其他来源结果。"
     if diagnostic.get("status") == "timeout":
+        if diagnostic.get("timeout_type") == "ReadTimeout":
+            return f"{source} 读取响应超时，本次已跳过，不影响其他来源结果。"
         return f"{source} 请求超时，本次已跳过，不影响其他来源结果。"
     code = f"（HTTP {status}）" if status else ""
     return f"{source} 请求未成功{code}，本次已跳过，不影响其他来源结果。"
+
+
+def source_failure_warning(source: str, diagnostic: dict) -> dict:
+    warning = {"code": "source_request_failed", "sources": [source],
+               "reason": diagnostic.get("status"), "http_status": diagnostic.get("http_status"),
+               "detail": source_failure_message(source, diagnostic)}
+    if diagnostic.get("status") == "timeout":
+        warning["timeout_type"] = diagnostic.get("timeout_type")
+        warning["elapsed_seconds"] = diagnostic.get("elapsed_seconds")
+    return warning
 
 
 @dataclass
@@ -2001,7 +2013,7 @@ class SearchManager:
         timeout_sec: int = 0, date_from: str | None = None,
         title_only: bool = False,
     ) -> list:
-        t0 = time.time()
+        t0 = time.monotonic()
         diag = {"status": "failed", "raw_count": 0, "elapsed_seconds": None}
         self._emit_progress({
             "stage": "source",
@@ -2009,16 +2021,15 @@ class SearchManager:
             "source": name,
             "source_status": "started",
         })
+        deadline = asyncio.timeout(timeout_sec if timeout_sec > 0 else None)
         try:
             if title_only:
                 coro = engine.search(query, limit, date_from=date_from, title_only=True)
             else:
                 coro = engine.search(query, limit, date_from=date_from)
-            if timeout_sec > 0:
-                results = await asyncio.wait_for(coro, timeout=timeout_sec)
-            else:
+            async with deadline:
                 results = await coro
-            elapsed = round(time.time() - t0, 2)
+            elapsed = round(time.monotonic() - t0, 2)
             diag.update({"status": "ok", "raw_count": len(results), "elapsed_seconds": elapsed})
             if elapsed > 5:
                 print(f"  [Timing] ⚠️ {name}: {elapsed}s ({len(results)}篇) — 慢源")
@@ -2042,16 +2053,20 @@ class SearchManager:
                 except Exception:
                     pass  # A preview must never break source retrieval.
             return results
-        except asyncio.TimeoutError:
-            diag.update({"status": "timeout", "error": f"超过 {timeout_sec}s"})
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            elapsed = round(time.monotonic() - t0, 2)
+            kind = "deadline" if deadline.expired() else type(exc).__name__
+            detail = f"超过 {timeout_sec}s" if kind == "deadline" else f"{kind}: {str(exc)[:200]}"
+            diag.update({"status": "timeout", "timeout_type": kind, "error": detail,
+                         "elapsed_seconds": elapsed})
             self._last_search_diagnostics[name] = diag
-            print(f"  [Timing] {name}: >{timeout_sec}s (超时跳过)")
+            print(f"  [Timing] {name}: {elapsed}s (超时跳过: {detail})")
             self._emit_progress({
                 "stage": "source",
-                "detail": f"{name} 超时：等待超过 {timeout_sec} 秒，已跳过",
+                "detail": source_failure_message(name, diag),
                 "source": name,
                 "source_status": "timeout",
-                "elapsed_seconds": timeout_sec,
+                "elapsed_seconds": elapsed,
             })
             return []
         except Exception as e:
@@ -2064,7 +2079,7 @@ class SearchManager:
                     detail += f" (Retry-After: {retry_after})"
             else:
                 detail = f"{type(e).__name__}: {str(e)[:200]}"
-            elapsed = round(time.time() - t0, 2)
+            elapsed = round(time.monotonic() - t0, 2)
             if response is not None:
                 diag["http_status"] = response.status_code
             diag.update({"status": "error", "error": detail, "elapsed_seconds": elapsed})
@@ -2253,10 +2268,7 @@ class SearchManager:
                     audit_warnings.append({"code": "source_no_matches", "sources": [src],
                                            "detail": "请求成功但返回零篇；不是请求异常。"})
                 elif diag.get("status") in {"error", "timeout"}:
-                    audit_warnings.append({"code": "source_request_failed", "sources": [src],
-                                           "reason": diag.get("status"),
-                                           "http_status": diag.get("http_status"),
-                                           "detail": source_failure_message(src, diag)})
+                    audit_warnings.append(source_failure_warning(src, diag))
             for src, count in source_counts.items():
                 diagnostics.setdefault(src, {}).update({"deduped_count": count})
             return deduped, {

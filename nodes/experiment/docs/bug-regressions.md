@@ -511,7 +511,7 @@
 - **缺陷家族**：`BF-05 进程与超时生命周期`、`BF-06 命令语义`、`BF-07 路径与工作目录权威`、`BF-11 资源可行性顺序`。
 - **被破坏的不变量**：静态识别只能提供友好诊断；任何实际 Python 都必须受 PID、内存、时间、日志和整树取消边界。根文件系统和框架/项目/源码/依赖默认只读，只能按本次路径角色恢复精确写面；临时文件和缓存属于当前 run；全局 bypass 不得关闭完整性沙箱。
 - **当前是否有回归测试**：有，但仅在当前 `WORKTREE`：别名/getattr/exec/pty corpus、所有 safe Python 必经 supervisor、Python 终态标签映射、路径角色重叠零启动、缺失 protected role 的最近祖先只读覆盖、框架状态/源码 worktree 的精确覆盖、公共 `/tmp` 与用户 cache 不进入 writable roots、run-local scratch 及全部线程变量为 4。另有真实动态拼接 Popen 微测命中 PID cgroup；这不能替代 NumPy/Matplotlib 与动态文件写的最终生产微测。
-- **当前是否已有结构性保护**：有；轻量 Python 默认申请 4 GiB，经弹性余量约 5 GiB、64 PID，数值库线程预算为 4，并复用现有 supervisor。沙箱从根文件系统只读开始，仅恢复 `run_root`、当前执行角色或已通过路径门的目标；`TMPDIR/TMP/TEMP`、`XDG_CACHE_HOME`、`MPLCONFIGDIR` 和 `PYTHONPYCACHEPREFIX` 全部落到 run-local `.python-scratch`。正式科学、显式进程树和重依赖负载仍转交 `safe_run_bash` 或 `submit_job`。
+- **当前是否已有结构性保护**：有；轻量 Python 默认申请 4 GiB，经弹性余量约 5 GiB、64 PID，数值库线程预算为 4，并复用现有 supervisor。沙箱从根文件系统只读开始，仅恢复 `run_root`、当前执行角色或已通过路径门的目标；`TMPDIR/TMP/TEMP`、`XDG_CACHE_HOME`、`MPLCONFIGDIR` 和 `PYTHONPYCACHEPREFIX` 全部落到 run-local `.python-scratch`。2026-11-29 起已删除科学标签、进程方法、依赖列表强制换工具的门：同步有界 Python、subprocess/Pool 与 Bash 共用实际目录能力和 Core 进程树生命周期；需跨调用存活的作业仍走 `submit_job`。requirements 复用共享环境服务，先探测同解释器环境，再按实际缺项准备依赖；失败或清理未知保留原始事实。科学专属 run_root 全树只读与 SQLite AST 归因/恢复提示已删除；明确 readonly 源和 Core 控制记录仍由真实执行域保护。
 - **仍未覆盖的路径**：AST 不完备是设计边界而非待补黑名单；真实 GPU/MPI/大内存 Python、cgroup OOM/PID 硬事件、Swap 压力事件与 kill-event 竞态仍需专项 E2E。OS 沙箱只能约束文件系统视图，不能证明任意 native extension 的网络、设备或内核行为；这些能力仍需独立平台契约。
 
 ### EXP-REG-045 — envelope 的 `storage_binding.roles` 只报"不支持"，不报合法键

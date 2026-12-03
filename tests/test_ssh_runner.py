@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import runpy
 import subprocess
 import sys
 import time
@@ -45,6 +46,21 @@ def terminal(remote, job_id, timeout=10):
             return job
         time.sleep(0.05)
     raise AssertionError("Job never reached a terminal state")
+
+
+def test_status_reads_the_completed_receipt_when_the_supervisor_exits_during_poll(tmp_path, monkeypatch):
+    agent = runpy.run_path(str(AGENT))
+    running = {"state": "running", "supervisor_pid": 123, "supervisor_identity": "old-process"}
+    record = tmp_path / "record.json"
+    agent["write_json"](record, running)
+
+    def complete_then_exit(pid):
+        agent["write_json"](record, {**running, "state": "succeeded", "exit_code": 0})
+        return None
+
+    read_job = agent["read_job"]
+    monkeypatch.setitem(read_job.__globals__, "identity", complete_then_exit)
+    assert read_job(tmp_path)["state"] == "succeeded"
 
 
 def test_reconnect_and_replay_do_not_duplicate_a_job(remote):

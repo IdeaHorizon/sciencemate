@@ -168,7 +168,7 @@ def test_revise_nudge_reads_the_same_output_contract_as_executor(tmp_path):
     _seed_round_one(state)
     harness = load_harness("hypothesis")
     snapshot = _completion_gate_snapshot(HookContext(harness, state, [], turn=8))
-    assert snapshot["required"] == harness.required_outputs_for({"mode": "revise"}) == ["research_state"]
+    assert snapshot["required"] == harness.required_outputs_for({"mode": "revise"}) == []
 
 
 def test_tool_arguments_cannot_create_a_second_definition_authority(tmp_path):

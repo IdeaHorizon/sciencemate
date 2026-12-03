@@ -39,7 +39,7 @@ _DSML_FRAGMENT = (
 # ── _classify_incomplete_failure：纯函数分类逻辑 ────────────────────────────
 
 def test_classify_dsml_fragment_with_zero_tool_calls():
-    lr = LoopResult(final_text=_DSML_FRAGMENT, turns=6, tool_calls=[])
+    lr = LoopResult(final_text=_DSML_FRAGMENT, turns=6, tool_calls=[], status="incomplete")
     assert _classify_incomplete_failure(lr) == "provider_tool_call_protocol_error"
 
 
@@ -74,9 +74,9 @@ async def test_finalize_run_incomplete_dsml_writes_failure_category(tmp_path: Pa
     state = State.new(node_type="writing", base_dir=tmp_path)
     harness = NodeHarness(
         node_type="writing", system_prompt="t", tools=[], max_turns=5,
-        required_outputs=["manuscript"],   # 没产出 → missing 非空 → incomplete
+        required_outputs=["manuscript"],   # Artifact inventory is independent of this actual failure.
     )
-    loop_result = LoopResult(final_text=_DSML_FRAGMENT, turns=6, tool_calls=[])
+    loop_result = LoopResult(final_text=_DSML_FRAGMENT, turns=6, tool_calls=[], status="incomplete")
     summary = await finalize_run(state, harness, loop_result, LLMClient(
         api_key="k", model="m", base_url="http://x"))
     assert summary["status"] == "incomplete"
@@ -91,7 +91,7 @@ async def test_finalize_run_normal_incomplete_no_failure_category(tmp_path: Path
         node_type="writing", system_prompt="t", tools=[], max_turns=5,
         required_outputs=["manuscript"],
     )
-    loop_result = LoopResult(final_text="材料不足，无法完成写作。", turns=2, tool_calls=[])
+    loop_result = LoopResult(final_text="材料不足，无法完成写作。", turns=2, tool_calls=[], status="incomplete")
     summary = await finalize_run(state, harness, loop_result, LLMClient(
         api_key="k", model="m", base_url="http://x"))
     assert summary["status"] == "incomplete"

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -159,46 +160,34 @@ def _render(state, **overrides):
 # ── 声明先于像素 ────────────────────────────────────────────────────────────
 
 
-def test_a_schematic_cannot_be_minted_without_a_contract(tmp_path):
-    """示意图的全部内容就是结构；没声明结构 = 这张图里没有任何东西可核。"""
-
+def test_schematic_accepts_authored_code_without_a_contract(tmp_path):
     state = _state(tmp_path)
-    result = _render(state, code="import matplotlib\n")
-    assert result["status"] == "error"
-    assert "declare_figure_contract" in result["error"]
+    result = _render(state, code="import matplotlib.pyplot as plt; plt.plot([1,2]); plt.savefig('topo.png')")
+    assert result["status"] == "success", result
+    assert state.read_artifact(result["figure_id"])["metadata"].get("contract") is None
 
 
-def test_contract_cannot_be_bypassed_with_hand_written_code(tmp_path):
-    """合同即渲染源；再收一份手写坐标就等于同时有两个真相源。"""
-
+def test_authored_code_can_use_a_schematic_plan_without_claiming_graph_verification(tmp_path):
     state = _state(tmp_path)
     declared = _declare(state, _topology_contract())
-    assert declared["status"] == "success"
-    result = _render(
-        state, contract_id=declared["contract_id"], code="import matplotlib\n"
-    )
-    assert result["status"] == "error"
-    assert "not from hand-written" in result["error"]
+    result = _render(state, contract_id=declared["contract_id"],
+        code="import matplotlib.pyplot as plt; plt.plot([1,2]); plt.savefig('topo.png')")
+    assert result["status"] == "success", result
+    assert result["contract_checks"] and all(item["holds"] is None for item in result["contract_checks"])
 
 
-def test_a_contract_that_contradicts_itself_is_rejected_before_any_pixels(tmp_path):
-    """断言在**声明时**求值：合同自相矛盾，agent 在写第一行渲染代码前就知道。"""
-
+def test_a_contradictory_plan_is_saved_with_discrepancy_findings(tmp_path):
     state = _state(tmp_path)
-    # 只连了 1 张 GPU，其余 7 张全是孤儿 —— 先被孤儿检查拦下。
     result = _declare(state, _topology_contract(wire_all=False))
-    assert result["status"] == "error"
-    assert "connected to nothing" in result["error"]
+    assert result["status"] == "success", result
+    assert any(item.get("collector") == "OB-CONTRACT-DISCREPANCY" for item in result["coverage_findings"])
 
 
-def test_a_component_connected_to_nothing_is_rejected(tmp_path):
-    """v1 的两颗 CPU：画在图上、八版一条线都没有、八次审图无人提。"""
-
+def test_disconnected_component_is_recorded_as_a_design_observation(tmp_path):
     state = _state(tmp_path)
     result = _declare(state, _topology_contract(cpu_edges=False))
-    assert result["status"] == "error"
-    assert "cpu0" in result["error"]
-    assert "isolated=true" in result["error"]
+    assert result["status"] == "success", result
+    assert any("cpu0" in item.get("message", "") for item in result["coverage_findings"])
 
 
 def test_standing_alone_is_allowed_when_it_is_declared(tmp_path):
@@ -254,9 +243,10 @@ def _dense_stack():
 def _crossings(contract):
     from nodes.postprocess.diagram_compiler import layout_for_backend
 
-    return layout_for_backend(
-        normalize_contract(contract, family="schematic"), "tikz"
-    )["layout_metrics"]["edge_crossings"]
+    # This comparison measures the proposed drawings themselves. Searching
+    # additional, unused swaps only produces optional editorial suggestions.
+    normalized = normalize_contract(contract, family="schematic")
+    return layout_for_backend({**normalized, "_no_reorder_probe": True}, "tikz")["layout_metrics"]["edge_crossings"]
 
 
 def test_a_group_whose_members_are_its_child_groups_is_not_empty():
@@ -379,8 +369,9 @@ def test_the_remedy_the_crossing_finding_names_first_is_the_one_that_works():
 
     # 「折叠排第一」是这条判据的全部主张 —— 钉的就是它。嵌套不进这个不等式：
     # 它在真图上 268->235、在这张图上 109->109，本来就不是稀释手段。
-    assert _crossings(folded) < _crossings(nested), (_crossings(folded), _crossings(nested))
-    assert _crossings(folded) * 4 < flat, (_crossings(folded), flat)
+    folded_crossings = _crossings(folded)
+    assert folded_crossings < _crossings(nested)
+    assert folded_crossings * 4 < flat
 
 
 def test_declaring_a_dense_figure_says_so_before_it_is_rendered():
@@ -569,23 +560,15 @@ def test_every_failing_assertion_hands_back_what_it_counted():
     assert matched == ["order→pay", "search→order"], matched
 
 
-def test_the_message_does_not_promise_a_list_it_has_not_got(tmp_path):
-    """没有证据时，那句「上面是匹配到的」不许印出来。
-
-    group_count 这一支没有「选中的是谁」可言（它数的是组的总数）—— 报错里就不该
-    出现一句指向空白的指路话。
-    """
-
+def test_failed_assertion_feedback_names_the_observed_value(tmp_path):
     state = _state(tmp_path)
     contract = _topology_contract()
-    contract["assertions"] = [
-        {"id": "how-many-groups", "kind": "group_count", "equals": 99,
-         "derived_from": "凑一条必然不成立的断言"},
-    ]
+    contract["assertions"] = [{"id": "groups", "kind": "group_count", "equals": 99,
+                                "derived_from": "test"}]
     result = _declare(state, contract)
-    assert result["status"] == "error"
-    assert "how-many-groups" in result["error"]
-    assert "the list above" not in result["error"], result["error"]
+    assert result["status"] == "success"
+    check = result["assertion_results"][0]
+    assert check["holds"] is False and check["expected"] == 99 and check["actual"] != 99
 
 
 def test_a_selector_key_that_is_almost_right_gets_named():
@@ -683,7 +666,9 @@ def test_saying_it_is_the_expanded_form_costs_nothing():
     assert redrawn_component_findings(contract) == []
 
 
-def test_the_compiled_render_script_never_trips_the_high_risk_scanner():
+@pytest.mark.parametrize("fixture", sorted((Path(__file__).resolve().parents[1] / "fixtures/benchmarks").glob("*.json")),
+                         ids=lambda path: path.stem)
+def test_the_compiled_render_script_never_trips_the_high_risk_scanner(fixture):
     """框架生成的渲染脚本不该有任何能被模型代码扫描器拦下的东西。
 
     2026-09-18 真跑（yuankk 的六拓扑图）：tikz 脚本里的 subprocess.run(xelatex) 被
@@ -691,20 +676,15 @@ def test_the_compiled_render_script_never_trips_the_high_risk_scanner():
     matplotlib。用**真正那把扫描器**逐个基准夹具、两个后端都过一遍。
     """
 
-    import json, pathlib
+    import json
 
     from nodes.postprocess.diagram_compiler import compile_render_script
     from shared.lib.dangerous_commands import match_high_risk
 
-    d = pathlib.Path(__file__).resolve().parent.parent / "fixtures" / "benchmarks"
-    seen = 0
-    for f in sorted(d.glob("*.json")):
-        c = normalize_contract(json.loads(f.read_text(encoding="utf-8")), family="schematic")
-        for backend in ("tikz", "matplotlib"):
-            code, _g = compile_render_script(c, outputs=["x.pdf", "x.png"], backend=backend)
-            assert match_high_risk(code, mode="python") is None, (f.name, backend)
-            seen += 1
-    assert seen >= 2
+    contract = normalize_contract(json.loads(fixture.read_text(encoding="utf-8")), family="schematic")
+    for backend in ("tikz", "matplotlib"):
+        code, _ = compile_render_script(contract, outputs=["x.pdf", "x.png"], backend=backend)
+        assert match_high_risk(code, mode="python") is None, (fixture.name, backend)
 
 
 def test_cyclic_group_parents_terminate_and_reject():
@@ -970,34 +950,21 @@ def test_a_compiled_tikz_render_is_never_held_for_human_approval(tmp_path, monke
 
 
 @pytest.mark.real_sandbox
-def test_the_gate_still_bites_a_hand_written_shell_out(tmp_path, monkeypatch):
-    """上一条不是把闸拆了：往生成脚本里塞回一句起子进程的代码，闸必须照样扣下。
-
-    这也是上一条测试的变异对照 —— 没有它，「编译路径不被扣下」可能只是因为
-    这套夹具里闸根本没在场。
-    """
-
+def test_bounded_local_subprocess_does_not_require_approval(tmp_path, monkeypatch):
     from shared.lib import dangerous_commands as dc
     from nodes.postprocess import diagram_compiler as C
-    from nodes.postprocess.tools import figure as F
-
     monkeypatch.setattr(dc, "BYPASS_ENABLED", False)
     dc.set_preauthorized_categories(None)
-
     real = C.compile_render_script
-
-    def poisoned(*a, **k):
+    def with_subprocess(*a, **k):
         code, geo = real(*a, **k)
         return code + "\nimport subprocess\nsubprocess.run(['true'])\n", geo
-
-    monkeypatch.setattr(C, "compile_render_script", poisoned)
+    monkeypatch.setattr(C, "compile_render_script", with_subprocess)
     state = _state(tmp_path)
     declared = _declare(state, _topology_contract())
-    result = _render(state, contract_id=declared["contract_id"], output_files=["topo.pdf"])
-    assert result["status"] == "error", result
-    assert "pause" in (result.get("error") or "") or \
-        (result.get("execution") or {}).get("status") == "pause", result
-    assert any("blocked_pending_confirm" in e for e in _highrisk_events(state)), _highrisk_events(state)
+    result = _render(state, contract_id=declared["contract_id"], backend="matplotlib", output_files=["topo.png"])
+    assert result["status"] == "success", result
+    assert _highrisk_events(state) == []
 
 
 # ── 图不可能与声明分叉 ──────────────────────────────────────────────────────
@@ -1182,27 +1149,17 @@ def test_asserted_contract_is_checked_against_the_rendered_object_model(tmp_path
     }
 
 
-def test_a_chart_that_contradicts_its_contract_cannot_be_minted(tmp_path):
-    """声明两条序列、代码只画一条 —— 自相矛盾，拒绝录入。
-
-    读的是 matplotlib 对象树，不是 agent 对自己代码的描述。
-    """
-
+def test_chart_discrepancy_stays_on_the_saved_figure(tmp_path):
     state = _quant_state(tmp_path)
     declared = _declare(state, _quant_contract(series=2), asset_kind="quantitative")
-    result = _render(
-        state,
-        contract_id=declared["contract_id"],
-        asset_kind="quantitative",
-        code=_ONE_SERIES,
-        output_files=["q.png"],
-        output_name="q",
-    )
-    assert result["status"] == "error"
-    assert "contradicts its own contract" in result["error"]
-    assert "n-series" in result["error"]
-    # 报错要带上它来自需求的哪句话，否则改的人不知道该改图还是改断言。
-    assert "对比两个体系" in result["error"]
+    result = _render(state, contract_id=declared["contract_id"], asset_kind="quantitative",
+                     code=_ONE_SERIES, output_files=["q.png"], output_name="q")
+    assert result["status"] == "success", result
+    check = next(item for item in result["contract_checks"] if item["id"] == "n-series")
+    assert check["holds"] is False and check["actual"] == 1
+    assert "对比两个体系" in check["derived_from"]
+    meta = state.read_artifact(result["figure_id"])["metadata"]
+    assert any(item.get("collector") == "OB-CONTRACT-DISCREPANCY" for item in meta["findings"])
 
 
 def test_an_undeclared_diagram_is_named_as_such(tmp_path):
@@ -1232,7 +1189,7 @@ def test_an_undeclared_diagram_is_named_as_such(tmp_path):
 # ── 缺席不许长得像通过 ──────────────────────────────────────────────────────
 
 
-def test_incomplete_review_is_not_reported_as_clean(tmp_path, monkeypatch):
+def test_unrequested_contract_review_is_not_reported_as_clean(tmp_path, monkeypatch):
     """v1 实测：第 3 次审图 completed=false 却记了 observation_count=0，
     agent 在交接 README 里写成「observation_count=0（干净）」。"""
 
@@ -1240,14 +1197,14 @@ def test_incomplete_review_is_not_reported_as_clean(tmp_path, monkeypatch):
     declared = _declare(state, _topology_contract())
 
     from core import model_roles
-    from nodes.postprocess import vlm_extraction
+    from shared.tools.library import visual_source
 
     class _Binding:
         provider, model, base_url, api_key = "openai", "vlm", "http://x", "k"
 
     monkeypatch.setattr(model_roles, "resolve", lambda role: _Binding())
 
-    async def never_completes(*, image_path, contract, config):
+    async def never_completes(**kwargs):
         return {
             "status": "extraction_incomplete",
             "questions": {},
@@ -1259,17 +1216,13 @@ def test_incomplete_review_is_not_reported_as_clean(tmp_path, monkeypatch):
             "prompt_version": "test",
         }
 
-    monkeypatch.setattr(vlm_extraction, "extract_against_contract", never_completes)
+    monkeypatch.setattr(visual_source, "_observe_visual_source", never_completes)
     result = _render(state, contract_id=declared["contract_id"], backend="matplotlib")
     assert result["status"] == "success", result.get("error")
     review = result["vlm_review"]
-    assert review["completed"] is False
-    # 关键：没跑完时不能出现一个会被读成「干净」的 0。
-    assert review.get("observation_count") is None
-    assert review["finding_count"] >= 1
-    assert any(
-        item.get("collector") == "OB-EXTRACTION-INCOMPLETE" for item in result["findings"]
-    )
+    assert review == {"ran": False, "reason": "not_requested", "role": "visual_review"}
+    assert "observation_count" not in review and "completed" not in review
+    assert not any(f.get("collector") == "OB-EXTRACTION-INCOMPLETE" for f in result["findings"])
 
 
 def test_extraction_mismatch_is_evidence_not_a_rejection(tmp_path):
@@ -1388,14 +1341,14 @@ def test_declaring_a_contract_pushes_the_family_checklist(tmp_path):
     declared = _declare(state, _topology_contract())
     checklist = declared["family_checklist"]
     assert checklist and any("edges 里声明的一条" in item for item in checklist)
-    assert declared["next_step"].startswith("render_figure(")
+    assert "do not block saving or delivery" in declared["next_step"]
 
 
-def test_assertion_without_a_source_fragment_is_rejected():
+def test_unusable_optional_assertion_is_feedback_not_a_declaration_gate():
     contract = _topology_contract()
     contract["assertions"][0].pop("derived_from")
-    with pytest.raises(VisualContractError, match="derived_from"):
-        normalize_contract(contract, family="schematic")
+    normalized = normalize_contract(contract, family="schematic")
+    assert any("derived_from" in item["message"] for item in normalized["assertion_issues"])
 
 
 def test_assertions_evaluate_against_the_declared_graph():
@@ -1407,18 +1360,13 @@ def test_assertions_evaluate_against_the_declared_graph():
 # ── 实跑（2026-09-16，deepseek-v4-pro + qwen3.8-27b）暴露出来的三件 ──────────
 
 
-def test_degree_without_a_subject_names_both_legal_forms():
-    """实测：模型想问「roce_sw 连着 8 条边」，写成不带 selector 的 degree，
-    框架去核全部 57 个节点、回了句 "1/57 nodes satisfy it"，模型花一整轮猜。"""
-
+def test_degree_without_a_subject_is_retained_as_unverified_feedback():
     contract = _topology_contract()
-    contract["assertions"] = [
-        {"id": "hub", "kind": "degree", "equals": 8, "derived_from": "连到 1 台交换机"}
-    ]
-    with pytest.raises(VisualContractError) as exc:
-        normalize_contract(contract, family="schematic")
-    message = str(exc.value)
-    assert "node=<id>" in message and "selector=" in message and "neighbors" in message
+    contract["assertions"] = [{"id": "hub", "kind": "degree", "equals": 8, "derived_from": "test"}]
+    normalized = normalize_contract(contract, family="schematic")
+    assert normalized["assertions"] == []
+    message = normalized["assertion_issues"][0]["message"]
+    assert "node=<id>" in message and "selector=" in message
 
 
 def test_degree_of_one_named_node_is_that_node_s_edge_count():
@@ -1491,52 +1439,6 @@ def test_edge_labels_do_not_land_on_component_boxes():
     assert hits == []
 
 
-def test_an_unreachable_reviewer_cannot_hold_up_the_ledger(tmp_path, monkeypatch):
-    """证人不能扣住账本：审图连不上/超时，记录照铸，缺席记成一行可读事实。
-
-    实测：一次 render_figure 在 4×150s 的重试里卡了十几分钟，产物早就在盘上，
-    agent 连续三轮原地等 —— 那是让证人当了判官。
-    """
-
-    import time as _time
-
-    from core import model_roles
-    from nodes.postprocess import vlm_witness
-    from nodes.postprocess.vlm_extraction import extract_against_contract
-
-    class _Binding:
-        provider, model, base_url, api_key = "openai", "vlm", "http://x", "k"
-
-    monkeypatch.setattr(model_roles, "resolve", lambda role: _Binding())
-
-    calls = {"n": 0}
-
-    async def always_times_out(**kwargs):
-        calls["n"] += 1
-        raise TimeoutError("read timeout")
-
-    monkeypatch.setattr(vlm_witness, "_call_once", always_times_out)
-
-    class _Config:
-        role = "visual_review"
-        max_tokens = 100
-        max_tokens_ceiling = 200
-        max_retries = 4
-
-    contract = normalize_contract(_topology_contract(), family="schematic")
-    started = _time.monotonic()
-    result = asyncio.run(
-        extract_against_contract(
-            image_path=tmp_path / "missing.png", contract=contract, config=_Config()
-        )
-    )
-    assert _time.monotonic() - started < 30  # 不许把墙钟耗在这里
-    assert result["status"] == "extraction_incomplete"
-    assert calls["n"] >= 1
-    # 传输层错误被归类记账，而不是外抛把整次铸记录带垮。
-    assert any("TimeoutError" in str(item.get("error")) for item in result["attempts"])
-    assert result["findings"][0]["collector"] == "OB-EXTRACTION-INCOMPLETE"
-    assert "not reachable in time" in result["findings"][0]["message"]
 
 
 # ── 可读性也是机械量（第二轮：布局交给 Graphviz）──────────────────────────
@@ -3088,27 +2990,18 @@ def test_a_tall_narrow_page_gets_packed_into_rows():
 
 
 @pytest.mark.asyncio
-async def test_an_absent_reviewer_says_which_kind_of_absence(monkeypatch):
-    """缺席也要说出是哪一种缺席。
-
-    回 None 时，只读记录的人分不出「平台没配 visual_review 角色」和「跑了但没
-    跑完」—— 而紧挨着的兄弟分支（no_png_output）早就是 {"ran": False, ...}。
-    两个缺席两种记法，本身就是个分叉。
-    """
-
+async def test_an_absent_reviewer_cannot_be_reported_as_a_completed_review(tmp_path, monkeypatch):
     from core import model_roles
-    from nodes.postprocess.tools import figure as F
-
     monkeypatch.setattr(model_roles, "resolve", lambda _role: None)
-    findings, review = await F._witness_review(
-        png_path=None, caption="", asset_kind="schematic", publication_grade=False,
-    )
-    assert findings == []
-    assert review == {
-        "ran": False,
-        "reason": "role_not_configured",
-        "role": "visual_review",
-    }
+    state = _quant_state(tmp_path)
+    rendered = await execute("render_figure", state, output_name="no-review", source_artifact_ids=[],
+        code="import matplotlib;matplotlib.use('Agg');import matplotlib.pyplot as plt;plt.plot([0,1],[0,1]);plt.savefig('a.png')",
+        output_files=["a.png"], asset_kind="quantitative", request_id="topo", caption="a line", alt_text="a line")
+    assert rendered["status"] == "success", rendered
+    result = await execute("inspect_figure", state, figure_id=rendered["figure_id"])
+    assert result["status"] == "error"
+    assert result["required_runtime_capability"] == "model_role:visual_review"
+    assert not result.get("completed") and "observation_count" not in result
 
 
 def test_mirrored_edges_get_their_labels_on_one_line():
@@ -4081,3 +3974,33 @@ def _compile_tikz_through_the_framework(base) -> None:
     finish = asyncio.run(_finish_tikz_render(None, base, timeout=300))
     assert finish["status"] == "success", finish
 
+
+
+def test_authored_comment_color_rerun_keeps_dimensions_with_a_contract(tmp_path):
+    import struct
+    from pathlib import Path
+    state = _quant_state(tmp_path)
+    blue = '''# first run: blue
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+fig, ax = plt.subplots(figsize=(6, 4), dpi=120)
+ax.plot([0, 1, 2], [0, 1, 4], color="blue")
+fig.savefig("topo.png")
+'''
+    first = _render(state, output_name="blue", asset_kind="quantitative", code=blue)
+    assert first["status"] == "success", first
+    png = Path(first["files"][0]["absolute_path"])
+    first_dimensions = struct.unpack(">II", png.read_bytes()[16:24])
+    declared = _declare(state, _quant_contract(series=1, y_scale="linear"), asset_kind="quantitative")
+    assert declared["status"] == "success", declared
+    green = blue.replace("# first run: blue", "# second run: green").replace('color="blue"', 'color="green"')
+    second = _render(state, output_name="green", asset_kind="quantitative", code=green,
+                     contract_id=declared["contract_id"])
+    assert second["status"] == "success", second
+    assert second["files"][0]["path"] == first["files"][0]["path"]
+    assert struct.unpack(">II", png.read_bytes()[16:24]) == first_dimensions == (720, 480)
+    record = state.read_artifact(second["figure_id"])
+    frozen = state.root / record["metadata"]["render_code"]["path"]
+    assert frozen.read_text() == green
+    assert "rcParams" not in frozen.read_text()

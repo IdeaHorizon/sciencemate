@@ -41,11 +41,11 @@ def _follow_cues(cue_dir):
             for path in sorted(cue_dir.glob("*.json")):
                 if path in seen:
                     continue
-                seen.add(path)
                 cue = json.loads(path.read_text(encoding="utf-8"))
                 event = dict(cue.get("emit") or {})
                 event_type = event.pop("type")
                 emit(event_type, **event)
+                seen.add(path)
         except Exception as exc:  # noqa: BLE001 - 提词器坏了要看得见
             sys.stderr.write(f"cue error: {exc!r}\\n"); sys.stderr.flush()
         time.sleep(0.02)
@@ -91,7 +91,9 @@ def cue(cue_dir: Path, **event: object) -> Path:
     cue_dir.mkdir(parents=True, exist_ok=True)
     index = len(list(cue_dir.glob("*.json")))
     path = cue_dir / f"{index:04d}.json"
-    path.write_text(json.dumps({"emit": event}, ensure_ascii=False), encoding="utf-8")
+    pending = path.with_suffix(".pending")
+    pending.write_text(json.dumps({"emit": event}, ensure_ascii=False), encoding="utf-8")
+    pending.replace(path)
     return path
 
 

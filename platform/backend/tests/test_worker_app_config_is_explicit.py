@@ -56,18 +56,19 @@ def test_worker_uses_delivered_config_even_with_a_checkout_dotenv(tmp_path, prof
         """
 import json, os
 from types import SimpleNamespace
-from core import remote_resources
+from core import platform_services as remote_resources
 from platform_runtime import _apply_request_scope
 context = json.loads(os.environ[remote_resources.DELIVERY_ENV])
 before = dict(os.environ)
-session = SimpleNamespace(state=SimpleNamespace(project_id='project'))
+session = SimpleNamespace(state=SimpleNamespace(project_id='project', session_id='session'))
 request = {'app_binding': {'user_id': 'user'}}
 _apply_request_scope(session, request)
 assert session.state.hook_state["approval_principal"] == "user"
 from app.config import settings
 assert all(getattr(settings, key) == value for key, value in context.items())
 assert settings.debug is False
-assert remote_resources._handler is not None
+from core.remote_resources import _handler
+assert _handler is not None
 assert dict(os.environ) == {
     key: value for key, value in before.items() if key != remote_resources.DELIVERY_ENV
 }
@@ -76,7 +77,7 @@ _apply_request_scope(session, request)
 assert settings.debug is False
 print('bound')
 """,
-        HARNESS_RESOURCE_RUNTIME=json.dumps(context),
+        HARNESS_PLATFORM_RUNTIME=json.dumps(context),
         HARNESS_CONTROL_SOCKET=str(tmp_path / "worker.sock"),
         PLATFORM_ENV_FILE=str(inherited),
     ) == "bound"
@@ -95,7 +96,7 @@ def test_worker_restores_environment_after_a_failed_bootstrap_and_can_retry(tmp_
         """
 import json, os
 from pydantic import ValidationError
-from core import remote_resources
+from core import platform_services as remote_resources
 before = dict(os.environ)
 try:
     remote_resources.bind_worker(user_id='user', project_id='project')
@@ -110,11 +111,12 @@ context = json.loads(before[remote_resources.DELIVERY_ENV])
 context['profile'] = 'personal'
 os.environ[remote_resources.DELIVERY_ENV] = json.dumps(context)
 remote_resources.bind_worker(user_id='user', project_id='project')
-assert remote_resources._handler is not None
+from core.remote_resources import _handler
+assert _handler is not None
 assert 'PLATFORM_ENV_FILE' not in os.environ
 print('retried')
 """,
-        HARNESS_RESOURCE_RUNTIME=json.dumps(context),
+        HARNESS_PLATFORM_RUNTIME=json.dumps(context),
         HARNESS_CONTROL_SOCKET=str(tmp_path / "worker.sock"),
         DATABASE_URL="outer-process-placeholder",
     ) == "retried"

@@ -72,8 +72,8 @@ def test_budget_rows_truncates_and_flags():
     kept, truncated = budget_rows(big_rows, max_tokens=2000)  # 2000 tok ≈ 8000 chars
     assert truncated is True
     assert len(kept) < 100
-    # 至少留 1 条（不会因为单条就大到 0 条）
-    assert len(kept) >= 1
+    # The first oversized row cannot bypass the hard budget.
+    assert kept == []
 
 
 def test_budget_rows_keeps_all_when_small():

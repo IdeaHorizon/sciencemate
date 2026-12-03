@@ -15,14 +15,24 @@ from nodes.writing.tools.w_render import hard_lines
 def network(monkeypatch):
     client = httpx.AsyncClient
 
-    def use(handler):
+    def use(handler, *, registry=False):
+        def respond(request):
+            # Existing DOI cases exercise content negotiation for other registrars.
+            if not registry and request.url.host == "api.crossref.org":
+                return httpx.Response(404)
+            return handler(request)
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(
-            **kw, transport=httpx.MockTransport(handler)))
+            **kw, transport=httpx.MockTransport(respond)))
     return use
 
 
 def test_http500_is_unknown_and_draft_is_preserved(tmp_path, network):
     st = _state(tmp_path)
+    from nodes.writing.tools.w_brief import load_brief
+    from nodes.writing.tools.w_common import write_yaml
+    brief = load_brief(st)
+    brief["genre"] = "sci_article_en"  # no unrelated legacy 20-reference count requirement
+    write_yaml(st, st.workspace_root / "brief.yaml", brief)
     network(lambda req: httpx.Response(500))
     result = asyncio.run(w_bib._write_bibliography(st,
         '@misc{outage, title={Service report}, url={https://example.org/report}}'))
@@ -189,18 +199,133 @@ def test_malformed_url_does_not_discard_bibliography(tmp_path):
 
 def test_referee_receives_unknown_facts_not_only_passed_boolean(tmp_path, monkeypatch, network):
     from nodes.writing.tools import w_referee
+    from nodes.writing.tests.test_author_delivery import _rendered, _native_reviewer
     st = _state(tmp_path)
     network(lambda req: httpx.Response(500))
     asyncio.run(w_bib._write_bibliography(st,
         '@misc{outage, title={A report}, url={https://example.org/paper}}'))
-    (st.workspace_root / "render_report.json").write_text(json.dumps({
-        "status": "success", "hard_lines": {"passed": True}}))
-    seen = []
-
-    async def referee(*args, **kwargs):
-        seen.append(kwargs["user"])
-        return '{"verdict":"minor", "comments":[]}'
-
-    monkeypatch.setattr(w_referee, "bounded_llm", referee)
+    _rendered(st)
+    seen = _native_reviewer(st, monkeypatch)
     assert asyncio.run(w_referee._referee_review(st))["status"] == "success"
-    assert '"status": "unavailable"' in seen[0] and "outage" in seen[0]
+    subject = st.read_artifact(seen[0]["node_inputs"]["artifact_id"])
+    facts = subject["metadata"]["bibliography_verification"]
+    assert any(f["key"] == "outage" and f["check"]["status"] == "unavailable" for f in facts)
+
+
+def test_article_url_compares_citation_metadata_on_write_and_read(tmp_path, network):
+    st = _state(tmp_path)
+    page = ('<html><head><meta name="citation_title" content="Measured seasonal variation">'
+            '<meta name="citation_author" content="Nguyen, An"></head></html>')
+    network(lambda req: httpx.Response(200, text=page, headers={"content-type": "text/html; charset=UTF-8"}))
+    bib = '@article{coast, title={A genealogy of instruments}, author={Lee, Chris}, url={https://example.org/a}}'
+    result = asyncio.run(w_bib._write_bibliography(st, bib))
+    assert result["bad"] == ["coast"]
+    fact = asyncio.run(w_bib._read_bibliography(st))["entries"][0]["check"]
+    assert fact["comparisons"] == {"title": "mismatch", "author": "mismatch"}
+    assert fact["claim_support"] == "not_assessed"
+
+
+def test_related_article_in_body_does_not_establish_page_identity(network):
+    from nodes.literature.tools.reference_metadata import resolve_reference
+    network(lambda req: httpx.Response(200, headers={"content-type": "text/html"},
+        text='<html><head></head><body><meta name="citation_title" content="Another article"></body></html>'))
+    fact = asyncio.run(resolve_reference("url", "https://example.org/a", {"title": "Another article"}))
+    assert fact["scope"] == "identifier" and fact["metadata_comparison"] == "not_performed"
+
+
+def test_public_given_name_distinguishes_same_surname_different_initials():
+    from nodes.literature.tools.reference_metadata import compare_reference_metadata
+
+    metadata = {"title": "A physical measurement", "families": ["Garcia"], "given_names": ["Elena"]}
+    def compare(author):
+        return compare_reference_metadata({"title": metadata["title"], "author": author}, metadata)["status"]
+    assert compare("Garcia, S.") == "mismatch"
+    assert compare("Garcia, É.") == "resolved"
+    assert compare("Garcia") == "resolved"
+
+
+def test_publisher_romanization_is_not_reported_as_wrong_authorship():
+    from nodes.literature.tools.reference_metadata import compare_reference_metadata
+
+    fields = {"author": "Ostergard, P."}
+    assert compare_reference_metadata(fields, {"families": ["Østergård"]})["comparisons"]["author"] == "unavailable"
+    assert compare_reference_metadata(fields, {"families": ["Sandberg"]})["comparisons"]["author"] == "mismatch"
+
+
+@pytest.mark.parametrize(("identifier", "article_id", "expected"), [
+    ("2401.00001v2", "2401.00001", "mismatch"),
+    ("math.GT/0112345", "math.GT/0112345", "mismatch"),
+    ("2401.00001", "2401.00002", "unavailable"),
+])
+def test_bibliography_uses_only_the_requested_arxiv_article(tmp_path, network, identifier, article_id, expected):
+    st = _state(tmp_path)
+    requests = []
+
+    def lookup(req):
+        requests.append(str(req.url))
+        if req.url.host == "export.arxiv.org":
+            return httpx.Response(403)
+        return httpx.Response(200, text=f'<html><head><meta name="citation_title" content="Primary study">'
+            f'<meta name="citation_author" content="Lovelace, Ada"><meta name="citation_arxiv_id" content="{article_id}">'
+            '</head><body>Research article</body></html>')
+
+    network(lookup)
+    bib = '@misc{study, title={Primary study}, author={Lovelace, B.}, archiveprefix={arXiv}, eprint={' + identifier + '}}'
+    saved = asyncio.run(w_bib._write_bibliography(st, bib))
+    check = saved["entries"][0]["check"]
+    assert check["status"] == expected
+    assert requests[0] == "https://arxiv.org/abs/" + identifier
+    if expected == "mismatch":
+        assert len(requests) == 1 and check["comparisons"]["author"] == "mismatch"
+        assert check["claim_support"] == "not_assessed"
+    else:
+        assert len(requests) == 2 and check["article_lookup"]["http_status"] == 200
+
+
+def test_arxiv_limited_record_stays_unchecked_without_second_lookup(network):
+    from nodes.literature.tools.reference_metadata import resolve_reference
+    calls = []
+    def rate_limited(req):
+        calls.append(str(req.url))
+        return httpx.Response(429)
+    network(rate_limited)
+    found = asyncio.run(resolve_reference("arxiv", "2401.00001", {"title": "An article"}))
+    assert found["status"] == "unavailable" and found["http_status"] == 429
+    assert calls == ["https://arxiv.org/abs/2401.00001"]
+
+
+def test_typeset_and_unicode_titles_keep_the_scientific_symbol():
+    from nodes.literature.tools.reference_metadata import compare_reference_metadata
+    reference = {"title": "Transport in the α phase"}
+    def compare(title):
+        return compare_reference_metadata({"title": title}, reference)["comparisons"]["title"]
+    assert compare(r"Transport in the $\alpha$ phase") == "match"
+    assert compare(r"Transport in the $\beta$ phase") != "match"
+    first = {"title": r"Study of $\UnpublishedModelA$"}
+    assert compare_reference_metadata(first, {"title": r"Study of $\UnpublishedModelB$"})["status"] != "resolved"
+
+def test_registry_detects_deposited_author_mismatch_and_honours_throttling(network):
+    from nodes.literature.tools.reference_metadata import resolve_reference
+    requests = []
+    def publisher(request):
+        requests.append(request.url.host)
+        assert request.url.host == "api.crossref.org"
+        return httpx.Response(200, json={"message": {"DOI": "10.5555/test", "title": ["A result"],
+                 "author": [{"family": "Smith", "given": "Jane"}]}})
+    network(publisher, registry=True)
+    result = asyncio.run(resolve_reference("doi", "10.5555/test", {"title": "A result", "author": "Smith, P."}))
+    assert result["comparisons"] == {"title": "match", "author": "mismatch"}
+    assert result["claim_support"] == "not_assessed"
+    def busy(request):
+        requests.append(request.url.host)
+        return httpx.Response(429, headers={"Retry-After": "120"})
+    network(busy, registry=True)
+    result = asyncio.run(resolve_reference("doi", "10.5555/test", {"title": "A result"}))
+    assert result["status"] == "unavailable" and result["retry_after"] == "120"
+    assert requests == ["api.crossref.org", "api.crossref.org"]
+
+
+def test_inline_deposit_formatting_preserves_word_boundaries_and_math():
+    from nodes.literature.tools.reference_metadata import compare_reference_metadata
+    fields = {"title": "Bravyi and 0 < x < 2"}
+    assert compare_reference_metadata(fields, {"title": "<scp>B</scp>ravyi and 0 &lt; x &lt; 2"})["status"] == "resolved"

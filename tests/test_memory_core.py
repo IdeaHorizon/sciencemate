@@ -174,7 +174,7 @@ def test_short_is_accepted_empty_is_not(st):
 # ── 去重 ────────────────────────────────────────────────────────────────────
 
 
-def test_chinese_near_dup_merges_regardless_of_spacing(st):
+def test_chinese_paraphrases_remain_separate_with_a_similarity_hint(st):
     """中文里空格位置是任意的，不该改变去重判定。
 
     这条是回归钉：按空格分段再取 bigram 时，跨空格的字对凭空消失，
@@ -182,9 +182,9 @@ def test_chinese_near_dup_merges_regardless_of_spacing(st):
     """
     _note(st, "声明所有检查通过前必须实际读 QC 结果，否则会 hallucinate 通过")
     res = _note(st, "声明 所有检查通过 之前 必须 实际 读 QC 结果 否则 会 hallucinate 通过")
-    assert res["created"] is False
-    assert res["seen"] == 2
-    assert len(M.manual_entries(st, section=M.SECTION_PITFALL)) == 1
+    assert res["created"] is True
+    assert res["similar_entries"]
+    assert len(M.manual_entries(st, section=M.SECTION_PITFALL)) == 2
 
 
 def test_genuinely_different_lessons_are_not_merged(st):
@@ -200,7 +200,7 @@ def test_recurrence_escalates_to_defect_and_says_stop_recording(st):
     base = "experiment_log 的 verdict 章节又一次缺失导致质量门失败"
     res = None
     for i in range(M.DEFECT_RECURRENCE):
-        res = _note(st, base + ("" if i == 0 else f" 第{i}次"))
+        res = _note(st, base)
     assert res["defect"] is True
     assert "修根因" in res["note"]
     assert len(M.manual_entries(st, section=M.SECTION_PITFALL)) == 1

@@ -1,26 +1,7 @@
-# 标题与摘要
+# Title and summary
 
-## 标题
-- 说清对象、方法与主要发现三者中至少两个；具体到能与同领域最近的三篇区分开。
-- 不用冒号堆砌，不超过 30 个汉字加必要英文缩写。
-- 坏例：「基于仿真的 MoE 推理研究」。好例：「MoE 推理中 GPU 服务器拓扑、并行策略与拥塞控制的协同仿真评估」。
+Follow the brief's language and target article type; Chinese conversation does not imply a Chinese manuscript. Make the title precise about the supported finding, without inflated novelty or a fabricated mechanism.
 
-## 摘要（250–450 字）
-按五个动作写，每个动作一到两句，不加小标题：
-1. 背景：问题为什么重要（一句）。
-2. 缺口：现有工作缺什么（一句）。
-3. 做了什么：对象、方法、规模。写清几种拓扑、几种策略、多少配置单元。
-4. 关键结果：围绕本文主张给出最有证据的发现与边界；定量比较带数字、对象和范围，证明或反例说明其结论，不凑发现条数。这是摘要的主体。
-5. 意义与边界：一句。
+A summary gives an accessible scientific problem, the actual approach, the most consequential supported finding, and what it changes. Its structure and length follow the article type. Important scope belongs next to the finding it qualifies. Include the denominator/comparison needed to interpret a number. Do not force a numerical result into a proof-based paper.
 
-## 关键词
-4 到 8 个，中文为主，专名保留英文。
-
-## 不要
-- 不引用文献，不引用图表。
-- 不写「本文首先……然后……最后……」的流程句。
-- 不在摘要里堆限定语；边界一句就够。
-
-## 输出格式
-只输出摘要正文与关键词行，不写 \section。关键词行写成：
-\par\noindent\textbf{关键词：}词一；词二；词三
+A Nature-style referenced summary may require citations: use the current venue rules rather than a universal ban. Do not claim a literature gap without reading the closest work. Write keywords only if appropriate to the requested format. LaTeX abstract.tex is a fragment without a section heading; the renderer supplies the abstract environment. Revisit the title/summary after every consequential result revision.

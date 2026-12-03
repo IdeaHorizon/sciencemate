@@ -588,6 +588,7 @@ async def _audit_resource_feasibility(
 register_tool(
     ToolDefinition(
         name="audit_resource_feasibility",
+        internal_only=True,
         description=(
             "审计高成本资源承诺是否可执行。\n\n"
             "检测到多模型 / 多人标注 / 大规模人工审计 / 多个完整 benchmark 时，"

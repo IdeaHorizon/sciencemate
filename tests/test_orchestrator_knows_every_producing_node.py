@@ -92,20 +92,12 @@ def test_runtime_contracts_classify_all_producing_nodes_for_the_orchestrator(tmp
     assert seen == _producing_nodes(), f"Model-visible producing classification differs: {seen}"
 
 
-def test_the_dispatch_criterion_is_about_being_cited_not_difficulty():
-    """★ 「该不该起 producing run」的判据必须是**会不会被下游引用**。
-
-    2026-08-23 wangd 拍板。判据挂在"难不难"上会两头错：简单但要写进论文的
-    引理被直答（没有可核验记录），复杂但用户只是随口问的问题被起了 run
-    （浪费 + 决策疲劳）。
-    """
+def test_dispatch_follows_actual_work_instead_of_requiring_a_run_for_every_citation():
     prompt = _orchestrator_prompt()
-    assert "会不会被别人引用" in prompt or "会不会被下游引用" in prompt, (
-        "找不到「会不会被引用」这条判据 —— 它是 2026-08-23 定的调度依据")
-    # 反面也要在场：不给反面，引导会被读成"什么都派"
-    assert "随口问" in prompt, (
-        "缺少反面 —— 不写明「随口问就直接答」，调度器会对每个问题都起 run，"
-        "那比现在更糟")
+    assert "按实际工作选择专业节点" in prompt
+    assert "现有结果已经足够时直接使用" in prompt
+    assert "不能仅因将被论文引用就重跑一次" in prompt
+    assert "简单引理可以直接写清前提和证明" in prompt
 
 
 def test_the_three_evidence_modalities_are_distinguished():

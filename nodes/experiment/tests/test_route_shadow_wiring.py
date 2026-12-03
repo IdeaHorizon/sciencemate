@@ -145,7 +145,8 @@ def test_safe_execute_python_shadow_observes_without_changing_success(tmp_path, 
     assert observed[0]["tool"] == "safe_execute_python"
     assert observed[0]["program"] == "python"
     assert executor_call["sandbox_profile"] == "python"
-    assert executor_call["sandbox_write_targets"] == []
+    assert {Path(p).name for p in executor_call["sandbox_write_targets"]} == {"tmp", "cache"}
+    assert all(".python-scratch" in Path(p).parts for p in executor_call["sandbox_write_targets"])
     assert executor_call["sandbox_roots"] is not None
     assert executor_call["execution_action"]["tool"] == "safe_execute_python"
     assert executor_call["execution_decision"]["tool"] == "safe_execute_python"
@@ -412,7 +413,7 @@ def test_probe_entry_inside_run_writable_root_is_rejected(
         tmp_path, monkeypatch):
     """绝不放宽：入口落在本 run 可写根内 → 无只读豁免，仍是未知入口。"""
     state = _state(tmp_path)
-    bindir = Path(state.root) / "planted-bin"
+    bindir = safe_bash.experiment_output_dir(state, "runtime", create=True) / "planted-bin"
     _fake_probe_tool(bindir, "nc-config")
     monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
 
@@ -505,7 +506,7 @@ def test_missing_probe_entry_requires_uninfluenced_path_lookup(
         execution_stage="diagnostic", state=state)
     assert action["read_only"] is True
 
-    bindir = Path(state.root) / "planted-bin"
+    bindir = safe_bash.experiment_output_dir(state, "runtime", create=True) / "planted-bin"
     bindir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
     influenced = safe_bash._bash_route_action(
@@ -591,7 +592,7 @@ def test_absent_path_entry_exemption_never_covers_glob_entries(
     """
     state = _state(tmp_path)
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    run_root = Path(state.root)
+    run_root = safe_bash.experiment_output_dir(state, "runtime", create=True)
     runs_root = run_root.parent
     planted_bin = run_root / "bin"
     for name in ("ls", "python3.12", "solver"):
@@ -674,7 +675,7 @@ def test_absent_path_entry_inside_run_writable_root_is_never_exempt(
     """不变量：run 可写根内的入口即使当前不存在也不豁免（本 run 能造出它）。"""
     state = _state(tmp_path)
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    planted = Path(state.root) / "planted-bin" / "python3.12"
+    planted = safe_bash.experiment_output_dir(state, "runtime", create=True) / "planted-bin" / "python3.12"
     assert not planted.exists()
 
     action = safe_bash._bash_route_action(
@@ -1395,7 +1396,7 @@ def test_missing_explicit_build_role_is_never_auto_materialized(
     monkeypatch,
 ):
     state = _state(tmp_path, bind_scope=False)
-    build_root = state.root / "caller-owned-build"
+    build_root = safe_bash.experiment_output_dir(state, "build") / "caller-owned-build"
     state.hook_state["node_inputs"] = {
         "fixture": "route_shadow_wiring",
         "requested_work": "验证显式 caller-owned build_root 不会被自动物化。",
@@ -1909,7 +1910,8 @@ def test_safe_execute_python_writes_managed_route_receipt(tmp_path, monkeypatch)
     assert result["route_attempt"]["outcome"] == "success"
     assert result["route_attempt"]["receipt_persisted"] is True
     assert executor_call["sandbox_profile"] == "python"
-    assert executor_call["sandbox_write_targets"] == []
+    assert {Path(p).name for p in executor_call["sandbox_write_targets"]} == {"tmp", "cache"}
+    assert all(".python-scratch" in Path(p).parts for p in executor_call["sandbox_write_targets"])
     assert executor_call["sandbox_roots"] is not None
     assert executor_call["resource_profile"] is None
     snapshot = execution_route.build_route_snapshot(state)

@@ -182,6 +182,7 @@ def test_validate_passes_non_materials_workflow() -> None:
     result = asyncio.run(_validate_analysis_outputs(state))
     assert result["passed"] is True
     assert "research_plan_complete" not in result["failed_checks"]
+    assert result["workflow_blocking"] is False
 
 
 def test_validate_fails_on_plausibility_reject() -> None:
@@ -203,7 +204,8 @@ def test_validate_fails_on_plausibility_reject() -> None:
     )
     result = asyncio.run(_validate_analysis_outputs(state))
     assert result["passed"] is False
-    assert "hif_plausibility_gate" in result["failed_checks"]
+    assert "hif_plausibility_gate" not in result["failed_checks"]
+    assert result["workflow_blocking"] is False
 
 
 def test_validate_fails_on_high_r() -> None:
@@ -248,7 +250,8 @@ def test_validate_fails_on_missing_computational_workflow() -> None:
     # 随验证报告交 reviewer 当修订项）。本断言此前还停在两层拆分之前的语义上，
     # 在 origin/main 就是红的 —— 现在按实际契约断言：如实报，但不拦完成。
     assert "research_plan_complete" in result["advisory_failures"]
-    assert "research_plan_complete" not in result["failed_checks"]
+    assert "research_plan_complete" in result["failed_checks"]
+    assert result["workflow_blocking"] is False
 
 
 def test_conclusion_audit_flags_paraphrase() -> None:

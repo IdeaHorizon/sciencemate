@@ -145,95 +145,42 @@ async def test_answering_proceed_closes_the_flow_instead_of_re_presenting(tmp_pa
     assert not still_open, "PROCEED 之后 flow 仍开着 —— 下一轮会重新呈递"
 
 
-# ── 2. 自动审查后把结果交回调度器 ────────────────────────────────────────
-
+# Ordinary dispatch and loop continuation have no compulsory review card.
 @pytest.mark.asyncio
-async def test_one_dispatch_returns_review_before_presenting_a_decision(tmp_path, wired):
+async def test_one_dispatch_returns_actual_work_without_implicit_review(tmp_path, wired):
     from shared.tools.run_node import _run_node_tool
-
     state = _state(tmp_path)
-    out = await _run_node_tool(state, "analysis", node_inputs={
-        "mode": "fresh", "research_question": "确定本次研究问题与闭合条件"},
-        user_note="先立研究设计：把问题和闭合条件定下来。")
-
-    assert "_reviewer" in wired, "运行时没有自己派 reviewer —— 手续又回到调度器手上"
-    assert out["status"] == "success"
-    assert "pause_event" not in out
-    assert out["post_node_review"]["review_critique_artifact_id"] == "review_critique__auto"
-    assert "定义明确" in out["post_node_review"]["critique"]["content"]
-    assert out["final_text_preview"] == "analysis 交付完成"
-
-
-# ── 3. 弹框仍由调度器显式调用 ────────────────────────────────────────────
-
-@pytest.mark.asyncio
-async def test_the_orchestrator_can_explain_then_explicitly_present(tmp_path, wired):
-    from shared.tools.run_node import _run_node_tool
-    from shared.tools.library.decision_package import _present_decision_package
-
-    state = _state(tmp_path)
-    out = await _run_node_tool(state, "analysis", node_inputs={
-        "mode": "fresh", "research_question": "确定本次研究问题与闭合条件"},
-        user_note="先立研究设计：把问题和闭合条件定下来。")
-
-    assert wired == ["analysis", "_reviewer"], f"派发序列不对：{wired}"
-    assert out["status"] == "success"
-    entry = state.hook_state["pending_post_node_flow"][0]
-    assert entry["decision_state"] == "pending"
-    presented = await _present_decision_package(
-        state, source_node_type="analysis", producing_run_id=out["child_run_id"],
-        human_decision_reason="测试中的研究取舍由用户确认。",
-    )
-    assert presented["status"] == "pause"
-    assert entry["decision_state"] == "awaiting_human"
-    assert "analysis 交付完成" in presented["pause_event"]["context"]
-    assert "pre_registration__t1" in presented["pause_event"]["context"]
+    out = await _run_node_tool(state, "analysis", node_inputs={"research_question": "设计研究"})
+    assert wired == ["analysis"]
+    assert out["status"] == "success" and out["review_status"] == "not_requested"
+    assert not out.get("pause_event")
+    assert not state.hook_state.get("pending_post_node_flow")
 
 
 @pytest.mark.asyncio
-async def test_review_reaches_the_llm_and_its_explanation_precedes_the_pause(tmp_path, wired):
+async def test_normal_agent_loop_can_dispatch_two_nodes_and_finish_without_a_review_card(tmp_path, wired):
     from unittest.mock import AsyncMock, MagicMock
-
     from core.agent_loop import run_loop
     from core.harness import NodeHarness
     from core.llm import LLMMessage, LLMResponse
     from core.pause import clear_all
-
-    def reply(content, name, arguments, call_id):
-        return LLMResponse(
-            content=content, finish_reason="tool_calls", usage={"total_tokens": 10},
-            tool_calls=[{"id": call_id, "type": "function", "function": {
-                "name": name, "arguments": json.dumps(arguments),
-            }}],
-        )
-
-    explanation = "研究计划已经完成。独立审查认为定义明确、设计可执行，我建议接受并继续，下面请你选择。"
+    def request(node, call_id):
+        return LLMResponse(content="继续授权任务", finish_reason="tool_calls", usage={"total_tokens": 10},
+            tool_calls=[{"id": call_id, "type": "function", "function": {"name": "run_node",
+                "arguments": json.dumps({"node_type": node, "node_inputs": {"research_question": "整理现有证据"}})}}])
     llm = MagicMock()
-    llm.chat = AsyncMock(side_effect=[
-        reply("开始研究设计。", "run_node", {"node_type": "analysis",
-              "node_inputs": {"research_question": "形成可检验的研究计划"}}, "produce"),
-        reply(explanation, "present_decision_package", {
-            "source_node_type": "analysis", "producing_run_id": "r_hyp",
-            "human_decision_reason": "需要用户选择下一阶段的研究方向。",
-        }, "decide"),
-    ])
-    harness = NodeHarness(
-        node_type="_orchestrator", system_prompt="test", kb_query="_disable",
-        tools=["run_node", "present_decision_package"], max_turns=3,
-    )
+    llm.chat = AsyncMock(side_effect=[request("analysis", "first"), request("writing", "second"),
+        LLMResponse(content="草稿已写出，尚未独立审读。", tool_calls=[], finish_reason="stop", usage={"total_tokens": 10})])
+    harness = NodeHarness(node_type="_orchestrator", system_prompt="test", kb_query="_disable",
+                          tools=["run_node"], max_turns=4)
     state = _state(tmp_path)
     clear_all()
     try:
-        result = await run_loop(harness, state, [LLMMessage(role="user", content="形成研究计划。")], llm)
-        assert result.status == "paused"
-        assert llm.chat.call_count == 2
-        review_inputs = llm.chat.call_args_list[1].args[0]
-        assert any(message.role == "tool" and "定义明确" in (message.content or "") for message in review_inputs)
-        events = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
-        said_at = next(i for i, event in enumerate(events) if event.get("content") == explanation)
-        card_at = next(i for i, event in enumerate(events) if event.get("event") == "decision_package_presented")
-        assert said_at < card_at
-        assert any(message.role == "assistant" and message.content == explanation for message in result.messages)
+        result = await run_loop(harness, state, [LLMMessage(role="user", content="整理并写稿")], llm)
+        assert result.status == "completed"
+        assert wired == ["analysis", "writing"] and llm.chat.call_count == 3
+        assert not state.hook_state.get("pending_post_node_flow")
+        assert "尚未独立审读" in result.final_text
     finally:
         clear_all()
 
@@ -282,34 +229,17 @@ async def test_an_incomplete_record_is_written_with_honest_advisories(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_harking_record_still_cannot_be_written(tmp_path):
-    """B 保留：exploratory 勾账（closure_discharges）仍在必经之路上被拒
-    （判决拆除批 3w：obs 224/233 升 B —— 放行即账假）。"""
+async def test_an_unsubstantiated_confirmatory_claim_is_saved_as_a_claim_without_closing_the_ledger(tmp_path):
     from shared.tools.builtin import _save_artifact
-
-    out = await _save_artifact(
-        _observation_state(tmp_path), "observation_log", "x",
-        content="c",
-        metadata={"mode": "exploratory",
-                  "closure_discharges": {"Q1#1": {"status": "discharged"}}})
-
-    assert out["status"] == "error"
-    assert "exploratory_cannot_close" in out["failed_checks"]
-
-
-@pytest.mark.asyncio
-async def test_removing_the_gate_lets_the_harking_record_through(tmp_path):
-    """变异检验：把门摘掉，上一条必须转绿 —— 不转就说明挡住它的不是这道门。"""
-    from shared.tools.builtin import _save_artifact
-    from shared.tools.library import artifacts_extra as ax
-
+    from core.prereg_commitments import declared_discharges, declared_measurements
     state = _observation_state(tmp_path)
-    gate = ax.SAVE_GATES.pop("observation_log")
-    try:
-        out = await _save_artifact(
-            state, "observation_log", "x", content="c",
-            metadata={"mode": "exploratory",
-                      "closure_discharges": {"Q1#1": {"status": "discharged"}}})
-        assert out["status"] == "success", out.get("error")
-    finally:
-        ax.SAVE_GATES["observation_log"] = gate
+    claim = {"Q1#1": {"status": "discharged"}}
+    out = await _save_artifact(state, "observation_log", "x", content="c",
+        metadata={"mode": "exploratory", "closure_discharges": claim})
+    assert out["status"] == "success"
+    record = state.read_artifact("observation_log__x")
+    assert record["content"] == "c"
+    assert record["metadata"]["claimed_confirmatory_fields"]["closure_discharges"] == claim
+    assert record["metadata"]["closure_discharges"] == {}
+    assert record["metadata"]["quality_observations"]["passed"] is False
+    assert declared_discharges(state) == {} and declared_measurements(state) == {}

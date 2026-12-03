@@ -259,7 +259,9 @@ def test_spawn_and_wait_reaches_the_os_through_the_selected_backend(monkeypatch,
     assert spec.network_access is False
     assert spec.limits.walltime_seconds == 20, "timeout 要落到 limits.walltime_seconds"
     assert backend.launch is not None and backend.launch.cleaned, "launch.cleanup 没被调"
-    assert [e["event"] for e in state.events] == ["isolation_enforcement"]
+    assert [e["event"] for e in state.events] == [
+        "isolation_enforcement", "process_tree_settlement"]
+    assert state.events[-1]["cleanup_confirmed"] is True
 
 
 def test_shell_commands_are_wrapped_before_they_reach_the_backend(monkeypatch, tmp_path):
@@ -274,8 +276,8 @@ def test_shell_commands_are_wrapped_before_they_reach_the_backend(monkeypatch, t
     assert status == "done"
     # shell=True 的包法要走 the_shell（POSIX /bin/sh；Windows 是随包 MSYS bash），
     # 别把 "/bin/sh" 写死 —— 那是 P0-6 之前的 POSIX 假设，Windows 上会红。
-    from shared.lib.shell import posix_shell
-    assert json.loads(out.decode()) == [posix_shell(), "-c", "echo a && echo b"]
+    from shared.lib.shell import posix_shell_argv
+    assert json.loads(out.decode()) == posix_shell_argv("echo a && echo b")
 
 
 def test_network_access_is_carried_to_the_backend_as_a_fact(monkeypatch, tmp_path):

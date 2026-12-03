@@ -16,6 +16,7 @@ from typing import Any
 
 from core import paths
 from core.state import State
+from nodes.data.workspace import work_root, require_writable_output
 from nodes.data.delivery_contract import (
     artifact_name_for_attempt, outcome_fields,
 )
@@ -79,13 +80,9 @@ def package_paths(
     state: State,
     delivery_name: str = "",
 ) -> tuple[Path, Path]:
-    root = Path(str(state.root)).expanduser().resolve()
-    # ``state.root`` is run-local cache.  With a bound project, the data node's
-    # workspace is the durable output anchor shared by the other nodes; keep
-    # the staging tree run-local and promote only the reviewed package there.
-    delivery_root = Path(
-        str(getattr(state, "workspace_root", None) or root)
-    ).expanduser().resolve()
+    from core.project_workspace import working_directory
+
+    delivery_root = working_directory(state).resolve()
     if not delivery_name or delivery_name == "preprocessing":
         # A readable directory is presentation metadata, not a mutation of the
         # caller's signed request. Explicit caller names still take precedence.
@@ -106,7 +103,9 @@ def package_paths(
     # test_node_calls_paths_helper 把关）—— 命名空间是本节点的需求，"包落在
     # workspace 的哪一层"是布局，布局只有 core.paths 一个真相源。
     final = paths.data_package_dir(delivery_root, namespace)
-    return root / WORK_ROOT_NAME / STAGING_NAME, final
+    staging = require_writable_output(state, work_root(state) / STAGING_NAME)
+    require_writable_output(state, final)
+    return staging, final
 
 
 def prepare_package_staging(
@@ -349,9 +348,8 @@ def save_failed_review(
     package_review: dict[str, Any],
 ) -> Path:
     """Keep the failed candidate available for inspection and targeted repair."""
-    audit_root = Path(
-        str(getattr(state, "workspace_root", None) or state.root)
-    ).expanduser().resolve()
+    from core.project_workspace import working_directory
+    audit_root = working_directory(state).resolve()
     audit_dir = audit_root / "audit" / Path(state.root).name
     audit_dir.mkdir(parents=True, exist_ok=True)
     content = json.dumps({**package_review, "run_id": state.run_id, "staging_dir": str(staging)}, indent=2, ensure_ascii=False, default=str)
@@ -364,19 +362,18 @@ def save_failed_review(
 def cleanup_generated_workspaces(state: State, *, downloads_only: bool = False) -> list[str]:
     root = Path(str(state.root)).expanduser().resolve()
     removed: list[str] = []
-    work_root = root / WORK_ROOT_NAME
+    business_root = work_root(state)
     if downloads_only:
-        work_root = work_root / "downloads"
-    if work_root.is_symlink() or work_root.parent.is_symlink():
+        business_root = business_root / "downloads"
+    if business_root.is_symlink() or business_root.parent.is_symlink():
         return removed
-    if work_root.is_dir():
-        shutil.rmtree(work_root)
-        removed.append(str(work_root))
+    if business_root.is_dir():
+        shutil.rmtree(business_root)
+        removed.append(str(business_root))
     if downloads_only:
         return removed
-    data_root = Path(
-        str(getattr(state, "workspace_root", None) or root)
-    ).expanduser().resolve() / DELIVERY_ROOT_NAME
+    from core.project_workspace import working_directory
+    data_root = working_directory(state).resolve() / DELIVERY_ROOT_NAME
     if data_root.is_dir():
         for metadata in data_root.rglob(".DS_Store"):
             try:
@@ -388,7 +385,7 @@ def cleanup_generated_workspaces(state: State, *, downloads_only: bool = False) 
 
 def discard_incomplete_delivery(state: State) -> list[str]:
     """Discard only run-local staging; never touch an earlier published request."""
-    staging = Path(str(state.root)).expanduser().resolve() / WORK_ROOT_NAME / STAGING_NAME
+    staging = work_root(state) / STAGING_NAME
     if not staging.is_dir():
         return []
     shutil.rmtree(staging)

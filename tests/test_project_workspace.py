@@ -106,7 +106,7 @@ async def test_node_reads_upstream_but_cannot_write_it(tmp_path: Path) -> None:
 
     assert read["status"] == "success" and "measured=7" in read["content"]
     assert denied["status"] == "error"
-    assert "may only write paper" in denied["error"]
+    assert "writable workspace/scratch" in denied["error"]
     assert (project / "experiments/results.md").read_text() == "measured=7\n"
 
 
@@ -184,10 +184,11 @@ async def test_shell_escape_fails_at_write_time(tmp_path: Path) -> None:
         assert not (project / "plan/escape.txt").exists()
         # 原生报错要精确到那一行、那个路径（只读 bind/rootfs 报 EROFS/EPERM）。
         stderr = result.get("stderr_tail", "")
+        normalized_stderr = stderr.casefold()
         assert (
-            "Operation not permitted" in stderr
-            or "Permission denied" in stderr
-            or "Read-only file system" in stderr
+            "operation not permitted" in normalized_stderr
+            or "permission denied" in normalized_stderr
+            or "read-only file system" in normalized_stderr
         ), stderr
         assert "plan/escape.txt" in stderr
         # 且必须翻译成"这是谁的、该怎么做" —— 否则读起来像环境故障
@@ -258,7 +259,7 @@ async def test_platform_checkpoint_between_tools_becomes_the_next_guard_baseline
 
 
 @pytest.mark.asyncio
-async def test_project_worktree_rejects_background_child_mutation_lane(tmp_path: Path) -> None:
+async def test_project_worktree_runs_background_request_once_in_foreground(tmp_path: Path, monkeypatch) -> None:
     project = _worktree(tmp_path)
     state = State.new(
         "_orchestrator",
@@ -268,6 +269,13 @@ async def test_project_worktree_rejects_background_child_mutation_lane(tmp_path:
     )
     state.hook_state["_callable_nodes"] = ["*"]
 
+    from core.llm import LLMResponse
+
+    class Survey:
+        async def chat(self, messages, **kwargs):
+            return LLMResponse(content="Survey completed.", tool_calls=[], finish_reason="stop", usage={})
+
+    monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: Survey())
     result = await execute(
         "run_node",
         state,
@@ -276,9 +284,11 @@ async def test_project_worktree_rejects_background_child_mutation_lane(tmp_path:
         background=True,
     )
 
-    assert result["status"] == "error"
-    assert "Session worktree" in result["error"]
-    assert "background" in result["error"]
+    assert result["status"] == "success", result
+    events = [json.loads(line) for line in (state.root / "transcript.jsonl").read_text().splitlines()]
+    normalized = [e for e in events if e["event"] == "run_node_scheduling_normalized"]
+    assert [e["execution"] for e in normalized] == ["foreground"]
+    assert sum(e["event"] == "subagent_call_start" for e in events) == 1
 
 
 def test_project_file_output_is_reviewable_without_artifact_import(tmp_path: Path) -> None:
@@ -311,14 +321,9 @@ def test_project_file_output_is_reviewable_without_artifact_import(tmp_path: Pat
     assert result["imported_artifacts"] == []
     assert result["project_workspace"]["paths"] == ["plan/research-plan.md"]
     assert result["can_start_standard_review"] is True
-    # v2.1：可进标准 review 就必须**同时**登记 post-node flow —— #143 的
-    # reviewer 门正是靠这条 entry 认人。两者不一致的后果实测过：v2 下
-    # can_start_standard_review=True 但没有 entry，门只好整个排除 v2，于是
-    # 不合格的 producer 也能拉起一轮 40 turn 的 review（E2E 烧 4.6M token）。
-    flow = state.hook_state.get("pending_post_node_flow") or []
-    assert len(flow) == 1
-    assert flow[0]["producing_node"] == "hypothesis"
-    assert flow[0]["review_state"] == "pending"
+    # Review is an explicit capability, not a new mandatory permit chain.
+    assert not state.hook_state.get("pending_post_node_flow")
+    assert result["review_status"] == "not_requested"
 
 
 @pytest.mark.asyncio
@@ -542,7 +547,9 @@ async def test_run_node_registers_delegation_at_the_tool_entry_point(tmp_path: P
         pass                      # 测试环境没有 LLM，子节点跑不起来是预期的
     # 委派面是**子树**：hypothesis 自己会调 literature（callable_nodes 声明），
     # 孙辈那次登记发生在子的 state 上，父收不到 —— 所以必须在这里就推导出来。
-    assert [str(p) for p in _delegated_workspaces(state)] == ["plan", "literature"]
+    assert {str(p) for p in _delegated_workspaces(state)} == {
+        "plan", "literature", "data", "observation", "derivation", "experiments",
+    }
 
     # 子节点产物不得被父守卫回滚
     (project / "plan" / "artifacts").mkdir(parents=True, exist_ok=True)
@@ -846,3 +853,86 @@ def test_a_huge_diff_is_cut_per_file_and_says_it_was_cut(
     assert delta["patch_truncated"] is True
     assert delta["patch"].count("diff --git ") == 2, "每个文件都得留头"
     assert delta["additions"] == 400, "统计数是独立事实，不随正文截断缩水"
+
+
+@pytest.mark.asyncio
+async def test_host_artifact_ledger_changes_are_internal_telemetry_not_author_scope_warnings(tmp_path):
+    """A real host save writes a source body plus runtime ledger, without blaming the author."""
+    project = _worktree(tmp_path)
+    state = State.new("writing", tmp_path / "runtime", project_id="p", project_worktree=project)
+    result = await execute("save_artifact", state, artifact_type="manuscript",
+                           name="actual_host_save", content="\\section{Results}\nMeasured text.\n")
+    assert result["status"] == "success"
+    assert "workspace_scope_warning" not in result
+    assert "out_of_scope_paths" not in result
+    record = state.read_artifact(result["id"])
+    assert record["content"] == "\\section{Results}\nMeasured text.\n"
+    ledger = project / ".research/ledger/records.jsonl"
+    assert json.loads(ledger.read_text().splitlines()[-1])["id"] == result["id"]
+    events = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
+    internal = [e for e in events if e.get("event") == "workspace_changed" and e.get("internal_only")]
+    assert any(e["paths"] == [".research/ledger/records.jsonl"] for e in internal)
+    assert any(e.get("event") == "workspace_changed" and "paper/manuscript__actual_host_save.tex" in e.get("paths", [])
+               and not e.get("internal_only") for e in events)
+    assert not any(e.get("event") == "workspace_out_of_scope_writes"
+                   and ".research/ledger/records.jsonl" in e.get("paths", []) for e in events)
+
+
+def test_bookkeeping_only_host_change_keeps_actual_fingerprint_and_no_author_warning(tmp_path):
+    from core.project_workspace import capture_before_tool, enforce_after_tool
+    import hashlib
+
+    project = _worktree(tmp_path)
+    state = State.new("writing", tmp_path / "runtime", project_id="p", project_worktree=project)
+    saved = state.save_artifact("manuscript", "stable", "actual source")
+    capture_before_tool(state)
+    state.mark_frozen(saved["id"])
+    ledger = project / ".research/ledger/records.jsonl"
+    assert enforce_after_tool(state, "freeze_host_record") is None
+    internal = [e for e in _changes(state) if e.get("internal_only")]
+    assert internal[-1]["paths"] == [".research/ledger/records.jsonl"]
+    assert internal[-1]["file_stats"][0]["after_signature"] == hashlib.sha256(ledger.read_bytes()).hexdigest()
+    assert state.latest_frozen_artifact(saved["id"])["content"] == "actual source"
+
+
+def test_mixed_host_bookkeeping_and_other_owner_change_preserves_nonattributed_observation(tmp_path):
+    from core.project_workspace import capture_before_tool, enforce_after_tool
+
+    project = _worktree(tmp_path)
+    state = State.new("writing", tmp_path / "runtime", project_id="p", project_worktree=project)
+    capture_before_tool(state)
+    state.save_artifact("manuscript", "own", "actual own source")
+    other = project / "figures/existing.png"
+    other.write_bytes(b"changed outside the observer's owner")
+    report = enforce_after_tool(state, "observed_host_changes")
+    assert report["paths"] == ["figures/existing.png"]
+    assert "未归因" in report["note"]
+    assert "你" not in report["note"]
+    assert other.read_bytes() == b"changed outside the observer's owner"
+    assert any(e.get("internal_only") and e["paths"] == [".research/ledger/records.jsonl"] for e in _changes(state))
+
+
+@requires_sandbox
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["run_bash", "execute_python"])
+async def test_process_can_start_in_existing_input_directory_without_granting_writes(tmp_path, tool):
+    from shared.tools.library import python_exec  # noqa: F401
+
+    project = _worktree(tmp_path)
+    state = State.new("experiment", tmp_path / "runtime", project_id="p", project_worktree=project)
+    materials = project / "sources"
+    materials.mkdir()
+    sample = materials / "sample.txt"
+    sample.write_text("original sample")
+    if tool == "run_bash":
+        read, write = {"cmd": "cat sample.txt"}, {"cmd": "printf changed > sample.txt"}
+    else:
+        read = {"code": "from pathlib import Path; print(Path('sample.txt').read_text())"}
+        write = {"code": "from pathlib import Path; Path('sample.txt').write_text('changed')"}
+    result = await execute(tool, state, cwd="sources", **read)
+    assert result["status"] == "success" and "original sample" in result["stdout_tail"], result
+    refused = await execute(tool, state, cwd=str(materials), **write)
+    assert refused["status"] == "error" and sample.read_text() == "original sample"
+    missing = materials / "absent"
+    assert (await execute(tool, state, cwd=str(missing), **read))["status"] == "error"
+    assert not missing.exists()

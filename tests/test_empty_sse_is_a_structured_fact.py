@@ -142,7 +142,7 @@ async def test_fallback_receives_the_shared_deadline(monkeypatch):
                              "finish_reason": "stop"}], "usage": {}}
 
     monkeypatch.setattr(LLMClient, "_post_with_retry", fake_post)
-    response = await _client().chat([LLMMessage(role="user", content="?")])
+    response = await _client().chat([LLMMessage(role="user", content="?")], max_retries=1)
     assert response.content == "ok"
     assert isinstance(seen.get("deadline"), float)
     # 而且恢复记录跟着响应一起出来了

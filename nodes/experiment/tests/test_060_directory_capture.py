@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import tempfile
 
 import pytest
 
@@ -164,7 +165,9 @@ def test_directory_symlinks_do_not_read_external_contents(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("kind", ["fifo", "socket"])
 def test_special_files_are_not_hashed_or_misreported_as_regular(tmp_path, kind):
-    path = tmp_path / "special"
+    short_root = tempfile.TemporaryDirectory(prefix="hf-ipc-", dir="/tmp" if os.name == "posix" else None) if kind == "socket" else None
+    root = Path(short_root.name) if short_root is not None else tmp_path
+    path = root / "special"
     server = None
     if kind == "fifo":
         os.mkfifo(path)
@@ -178,11 +181,13 @@ def test_special_files_are_not_hashed_or_misreported_as_regular(tmp_path, kind):
         assert "sha256" not in row and "hash_error" not in row
         assert row["inode"] == path.lstat().st_ino
         with _bounded_identity_read():
-            actual = _snapshot(roots=[tmp_path])
+            actual = _snapshot(roots=[root])
         assert actual["entries"][str(path)]["kind"] == "other"
     finally:
         if server is not None:
             server.close()
+        if short_root is not None:
+            short_root.cleanup()
 
 
 def test_symlink_file_identity_does_not_hash_its_target(tmp_path, monkeypatch):

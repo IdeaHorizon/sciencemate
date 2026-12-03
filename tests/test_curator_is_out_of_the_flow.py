@@ -59,7 +59,8 @@ _META = {"type": "decision_package", "producing_run_id": "run-lit-1"}
 
 def test_review_done_is_enough_to_close_the_flow():
     """两步闭合：producing → reviewer → decision。中间没有 curator 那一步。"""
-    from shared.tools.run_node import _unresolved_flow_reason
+    from core.closure import open_post_node_flows
+    from types import SimpleNamespace
 
     entry = {
         "producing_node": "literature",
@@ -69,7 +70,7 @@ def test_review_done_is_enough_to_close_the_flow():
         "decision_state": "done",
         "accepted_action": "proceed",
     }
-    assert _unresolved_flow_reason(entry) is None, (
+    assert open_post_node_flows(SimpleNamespace(hook_state={"pending_post_node_flow": [entry]})) == (), (
         "review 过了、决策做了，flow 就该闭合 —— curator 不再是它的前置"
     )
 

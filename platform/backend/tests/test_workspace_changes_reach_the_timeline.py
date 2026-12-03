@@ -219,3 +219,69 @@ async def test_a_legacy_dispatch_becomes_a_fact_without_copying_its_note(
     assert outcome.event.kind == "node.dispatched"
     assert outcome.event.payload == {"nodeType": "literature", "background": False}
     assert outcome.event.visibility == "summary", "这是对话，不该藏在 trace 档里"
+
+
+@pytest.mark.parametrize("internal_only", [True, False])
+async def test_normal_chat_keeps_internal_change_durable_without_author_progress(
+    runtime_client, monkeypatch, internal_only,
+):
+    """Actual native-file ingestion uses different audiences for control and paper changes."""
+    import json
+    import hashlib
+    from datetime import datetime, timezone
+    from .test_local_runtime_api import _headers, _token
+    from .test_the_catalog_endpoint_shows_the_paper import _open_session, _worktree
+
+    client, _factory = runtime_client
+    token = await _token(client, "researcher@atrium.local")
+    project_id, session_id = await _open_session(client, token)
+    root = await _worktree(project_id, session_id)
+    from app.services.harness_transcript_ingest import _session_runtime_root
+    transcript = _session_runtime_root(project_id, session_id) / "orchestrator__audience-fixture/transcript.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_bytes(b"")
+    relative = ".research/ledger/records.jsonl" if internal_only else "paper/actual_results.md"
+    changed = root / relative
+    changed.parent.mkdir(parents=True, exist_ok=True)
+    changed.write_text("actual fixture host bytes\n")
+
+    async def actual_protocol_boundary(role_bindings, message, project, user, project_id,
+            conversation_id, run_id, session_id, platform_context_snapshot, is_answer,
+            on_progress, on_protocol_event, **kwargs):
+        facts = [{"event": "run_start", "node_type": "_orchestrator"},
+                 {"event": "workspace_changed", "node_type": "writing", "tool_name": "save_artifact",
+                  "paths": [relative], "files_changed": 1, "internal_only": internal_only,
+                  "file_stats": [{"path": relative, "before_signature": None,
+                                  "after_signature": hashlib.sha256(changed.read_bytes()).hexdigest()}]},
+                 {"event": "run_end", "status": "completed"}]
+        for native in facts:
+            native["at"] = datetime.now(timezone.utc).isoformat()
+            raw = (json.dumps(native) + "\n").encode()
+            offset = transcript.stat().st_size
+            with transcript.open("ab") as stream:
+                stream.write(raw)
+            await on_protocol_event({"type": "transcript", "transcript_path": str(transcript),
+                "byte_start": offset, "byte_end": offset + len(raw), "event": native})
+        result = {"status": "completed", "run_id": transcript.parent.name,
+                  "final_text": "Actual fixture change recorded.", "tokens_used_delta": 0,
+                  "transcript_path": str(transcript), "artifact_paths": [],
+                  "pause_event": None, "pause_pending_path": None, "_session_resumable": False}
+        return result["final_text"], {"total_tokens": 0, "coverage": "partial"}, result
+
+    monkeypatch.setattr("app.services.local_execution._model_reply", actual_protocol_boundary)
+    response = await client.post(f"/api/v1/chat/projects/{project_id}/stream", headers=_headers(token),
+        json={"answer": {"kind": "text", "text": "Observe actual change audiences"}, "conversation_id": session_id})
+    assert response.status_code == 200, response.text
+    frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    progress = [event for event in frames if event.get("type") == "progress" and event.get("event") == "workspace.changed"]
+    assert len(progress) == int(not internal_only), progress
+    if not internal_only:
+        assert "writing changed 1 Project file(s)" == progress[0]["detail"]
+    page = (await client.get(f"/api/v1/sessions/{session_id}/events", headers=_headers(token))).json()
+    stored = [event for event in page["items"] if event["kind"] == "workspace.changed"]
+    assert len(stored) == 1 and stored[0]["payload"]["internalOnly"] is internal_only
+    assert stored[0]["payload"]["files"][0]["path"] == relative
+    assert changed.read_text() == "actual fixture host bytes\n"
+
+
+from .test_local_runtime_api import runtime_client  # noqa: E402,F401

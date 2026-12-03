@@ -38,6 +38,23 @@ def test_being_unable_to_reach_anything_is_still_refused(monkeypatch):
     assert "LLM_API_KEY" not in str(caught.value)
 
 
+def test_worker_accepts_app_role_snapshot_without_legacy_cli_variables(monkeypatch):
+    import json
+    from core import model_roles
+
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.setenv(model_roles.DELIVERY_ENV, json.dumps({
+        "reasoning": {"provider": "openai_compatible", "base_url": "http://127.0.0.1:3456",
+                      "model": "selected-research-model", "backend_id": "app-account-model"}}))
+    try:
+        model_roles.install_from_environment(force=True)
+        pr._require_provider_environment()
+        assert model_roles.require("reasoning").model == "selected-research-model"
+    finally:
+        model_roles.install_from_environment(force=True)
+
+
 def test_this_file_asks_the_question_in_exactly_one_place():
     """判据扫的是「这个问题被答了几次」，不是某两行长什么样。
 
@@ -50,7 +67,7 @@ def test_this_file_asks_the_question_in_exactly_one_place():
         and {getattr(e, "value", None) for e in node.elts if isinstance(e, ast.Constant)}
         >= {"LLM_BASE_URL", "LLM_MODEL"}
     ]
-    assert len(lists_of_provider_vars) == 1, (
+    assert len(lists_of_provider_vars) == 0, (
         f"「够到端点要哪些环境变量」在这个文件里被答了 {len(lists_of_provider_vars)} 次")
 
     callers = [node for node in ast.walk(tree)

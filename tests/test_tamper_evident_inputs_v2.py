@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import ast
 import inspect
 
 import pytest
@@ -24,8 +25,17 @@ def test_tamper_evident_scan_is_not_excluded_under_v2():
 
 def test_handoff_convention_stays_disabled_under_v2():
     """(1) 文件传递约定在 v2 下仍然关闭 —— 下游读上游目录，不够就报阻塞。"""
-    source = inspect.getsource(executor)
-    assert "missing_inputs = (\n        []\n        if project_workspace_mode" in source
+    tree = ast.parse(inspect.getsource(executor.execute_node))
+    value = next(
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "missing_inputs"
+                for target in node.targets)
+    )
+    assert isinstance(value, ast.IfExp)
+    assert isinstance(value.test, ast.Name) and value.test.id == "project_workspace_mode"
+    assert isinstance(value.body, ast.List) and not value.body.elts
 
 
 @pytest.mark.parametrize("frozen,expected_blocked", [(True, False), (False, True)])

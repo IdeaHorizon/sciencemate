@@ -103,8 +103,8 @@ def read_for_state(state: Any, version: int | None = None) -> dict[str, Any]:
     versions = versions_for_state(state)
     if not versions:
         return {"status":"success", "exists":False, "message":(
-            "本项目还没有 research_state —— 这是第一轮 Analysis。"
-            "走完 prereg 冻结后用 update_research_state 建立 v1。")}
+            "本项目尚无已保存的 research_state。"
+            "可直接分析已有材料，按需用 update_research_state 保存研究判断。")}
     if version is None:
         picked_version, record = versions[-1]
     else:

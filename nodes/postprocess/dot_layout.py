@@ -43,6 +43,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -166,9 +167,15 @@ def _build_dot_source(
         lines.append(
             f"{pad}  style=rounded; penwidth=1.6; margin={CLUSTER_MARGIN_PT};"
         )
-        # 簇标题的高度由渲染端画，这里只用一个占位 label 让 dot 留出空间。
+        # Reserve the typesetter's heading dimensions. A string of blank
+        # characters inherits Graphviz's host font and has unrelated width.
         if group["label"]:
-            lines.append(f'{pad}  label="{"".ljust(len(group["label"]) * 2)}";')
+            from .diagram_compiler import GROUP_LABEL_FS, _text_width
+            width = max(1, math.ceil(_text_width(group["label"], GROUP_LABEL_FS)))
+            height = math.ceil(GROUP_LABEL_FS * 1.2)
+            lines.append(f'{pad}  label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" '
+                         f'CELLPADDING="0" FIXEDSIZE="TRUE" WIDTH="{width}" HEIGHT="{height}">'
+                         '<TR><TD></TD></TR></TABLE>>;')
             lines.append(
                 f"{pad}  labelloc={'t' if group['label_position'] == 'top' else 'b'};"
             )
@@ -221,8 +228,16 @@ def _build_dot_source(
     for nid in sorted(node_ids - in_group):
         emit_node(nid, "  ")
 
+    # The declared order is already encoded by the invisible rank chain.
+    # A real backward link must still be drawn, but competing rank constraints
+    # can move its source to the front of the row on older Graphviz versions.
+    rank_positions = {nid: (group["id"], i, j) for group in contract["groups"]
+                      for i, rank in enumerate(group["ranks"]) for j, nid in enumerate(rank)}
     for edge in contract["edges"]:
         attrs = ["weight=4"]
+        left, right = rank_positions.get(edge["from"]), rank_positions.get(edge["to"])
+        if left and right and left[:2] == right[:2] and left[2] > right[2]:
+            attrs.append("constraint=false")
         if edge["kind"] == "bus":
             attrs.append("penwidth=2.4")
         if edge["kind"] == "dashed":

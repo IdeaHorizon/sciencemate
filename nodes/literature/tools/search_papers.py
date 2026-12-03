@@ -398,6 +398,23 @@ async def _search_papers(
         return {"status": "error", "error": f"搜索失败: {type(e).__name__}: {str(e)[:200]}"}
 
 
+def _recover_interrupted_search(arguments: dict, *, state: State, tool_call_id: str):
+    # Question-mode CNKI can create a browser job. Its physical owner must
+    # reconcile that job. An explicitly public lookup has no such submission.
+    if arguments.get("include_cnki") is not False or arguments.get("include_school") is True:
+        return None
+    # The conversation store already restored any confirmed, call-bound result.
+    # Index rows may predate the request or reflect a partially completed lookup.
+    return {"result": {
+        "status": "error", "code": "search_result_unavailable_after_interruption",
+        "query": arguments.get("query"), "tool_call_id": tool_call_id,
+        "automatic_retry_performed": False,
+        "error": "The public lookup was interrupted before its result was confirmed. "
+                 "It supplies no citation evidence or evidence of zero matches. "
+                 "Continue with verified sources or make a new lookup if needed.",
+    }}
+
+
 async def _dispatch_search_papers(state, query: str, query_mode: str = "question", **kwargs):
     # Existing programmatic keyword callers retain their explicit contract. The
     # agent-facing default now uses the same question pipeline as the search UI.
@@ -497,8 +514,9 @@ register_tool(
             },
             "required": ["query"],
         },
-        allowed_node_types=["literature"],
+        allowed_node_types=["literature", "research"],
         risk_level="low",
+        interrupted_recovery=_recover_interrupted_search,
     ),
     _dispatch_search_papers,
 )
@@ -518,5 +536,5 @@ register_tool(ToolDefinition(
         "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
         "refresh_sources": {"type": "boolean", "default": False},
     }, "required": ["search_id"]},
-    allowed_node_types=["literature"], risk_level="low",
+    allowed_node_types=["literature", "research"], risk_level="low",
 ), _read_literature_candidates)

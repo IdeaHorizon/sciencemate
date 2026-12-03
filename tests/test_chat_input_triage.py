@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from core import cancellation
+
 import json
 import sys
 from pathlib import Path
@@ -151,14 +153,15 @@ def test_panic_stop_signals_orchestrator_and_children(tmp_path, capsys):
 
     state = _state(tmp_path)
     child = State.new(node_type="experiment", base_dir=tmp_path, project_id="p_triage")
+    child.execution.attach(state.execution)
     register_active(ActiveRunInfo(run_id=child.run_id, node_type="experiment",
                                     state=child))
     try:
         cs = chat_mod.ChatState()
         chat_mod._do_panic_stop(state, cs)
-        assert state.hook_state["kill_signal"]["requested_by"] == "user_panic"
-        assert child.hook_state["kill_signal"]["requested_by"] == "user_panic"
-        assert cs.panic.is_set()
+        assert cancellation.signal_for(state)["requested_by"] == "user"
+        assert cancellation.signal_for(child)["requested_by"] == "user"
+        assert state.execution.event.is_set()
     finally:
         unregister_active(child.run_id)
 
@@ -435,7 +438,9 @@ def test_pty_subprocess_exit_restores_termios():
 def test_bracketed_paste_coalesces_multiline_into_one_input():
     """真 PTY：发 ESC[200~ 多行 ESC[201~ + 单独 Enter，readline 应把整段多行作为
     **一个** input() 返回（内部换行不触发 accept-line）。libedit 后端不支持 → skip。"""
-    import os as _os, sys as _sys, time as _time
+    import os as _os
+    import sys as _sys
+    import time as _time
     pty = pytest.importorskip("pty")
     import readline as _rl
     if "libedit" in (getattr(_rl, "__doc__", "") or "").lower():

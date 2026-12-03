@@ -1,5 +1,7 @@
 """Accepted work keeps its original owner while completion is suspended."""
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 import json
 
@@ -91,8 +93,20 @@ async def test_bounded_reentry_then_non_tool_resume_keeps_same_parent_await(tmp_
 
 
 @pytest.mark.asyncio
-async def test_stop_preempts_suspension_without_a_model_turn(tmp_path, monkeypatch):
+@pytest.mark.parametrize("observing_owner", [False, True])
+async def test_stop_preempts_suspension_without_a_model_turn(tmp_path, monkeypatch, observing_owner):
     state, harness, _, calls, runner = setup(tmp_path, monkeypatch, cap=1)
+    reading, released = asyncio.Event(), asyncio.Event()
+
+    async def observe(state, decision):
+        reading.set()
+        try:
+            await asyncio.Future()
+        finally:
+            released.set()
+
+    if observing_owner:
+        monkeypatch.setattr(loop_hooks._HOOKS["test_admit"], "observe_completion_change", observe)
 
     async def drive():
         with cancellation.bind_run(state):
@@ -100,10 +114,13 @@ async def test_stop_preempts_suspension_without_a_model_turn(tmp_path, monkeypat
 
     task = asyncio.create_task(drive())
     await suspended()
-    state.hook_state["kill_signal"] = {"reason": "user stop", "requested_by": "user"}
+    if observing_owner:
+        await asyncio.wait_for(reading.wait(), 3)
+    _test_cancellation.execution_for(state).interrupt({"reason": "user stop", "requested_by": "user"})
     with pytest.raises(cancellation.RunCancelled):
         await asyncio.wait_for(task, 3)
     assert len(calls) == 1
+    assert released.is_set() == observing_owner
     assert not (state.root / "summary.json").exists()
 
 
@@ -117,7 +134,7 @@ async def test_default_loop_owns_admission_but_nested_loop_does_not_stamp_it(tmp
     monkeypatch.setattr("core.agent_loop._run_loop_body", body)
     task = asyncio.create_task(run_loop(harness, state, [], object()))
     await suspended()
-    state.hook_state["kill_signal"] = {"reason": "stop"}
+    _test_cancellation.execution_for(state).interrupt({"reason": "stop"})
     assert (await asyncio.wait_for(task, 3)).status == "cancelled"
     records = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
     assert not any(
@@ -249,9 +266,79 @@ async def test_observer_cannot_invalidate_facts_after_an_ending_is_published(tmp
     assert "node_task_outcome" not in state.hook_state
     records = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
     assert not any(row["event"] == "loop_finished" for row in records)
-    state.hook_state["kill_signal"] = {"reason": "stop"}
+    _test_cancellation.execution_for(state).interrupt({"reason": "stop"})
     with pytest.raises(cancellation.RunCancelled):
         await asyncio.wait_for(task, 3)
+
+
+@pytest.mark.asyncio
+async def test_observer_batch_failure_records_missing_observation_without_holding_ending(
+    tmp_path, monkeypatch,
+):
+    state, harness, sealed, calls, runner = setup(tmp_path, monkeypatch, cap=1)
+    sealed[0] = True
+
+    async def unavailable(*args):
+        raise ValueError("sensitive observer details must not enter the receipt")
+
+    monkeypatch.setattr(loop_hooks, "run_on_end", unavailable)
+    with cancellation.bind_run(state):
+        result = await asyncio.wait_for(
+            completion_driver.drive(harness, state, [], object(), runner), 3)
+    assert result.status == "completed"
+    assert result.completion_admission["disposition"] == "allow"
+    assert calls == [state.run_id]
+    assert get_active_run(state.run_id) is None
+    observation = state.hook_state["_completion_admission"]["last_observer_observation"]
+    assert observation == {"status": "observation_unavailable", "phase": "on_end",
+                           "owner": "framework", "error_type": "ValueError"}
+    records = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
+    assert any(row["event"] == "completion_observation_unavailable" for row in records)
+    assert not any(row["event"] == "run_suspended" for row in records)
+    assert "sensitive" not in json.dumps(observation)
+
+
+@pytest.mark.asyncio
+async def test_observer_failure_still_rechecks_actual_experiment_effects(tmp_path, monkeypatch):
+    from core.loader import load_harness
+    from nodes.experiment.completion_admission import experiment_completion_admission
+    from nodes.experiment.tests.test_060_core_completion_handoff import _state
+
+    state, led = _state(tmp_path)
+    harness = load_harness("experiment")
+    monkeypatch.setitem(loop_hooks._HOOKS, harness.completion_provider,
+                        loop_hooks.LoopHook(harness.completion_provider,
+                                            on_completion_admission=experiment_completion_admission))
+
+    async def observation_fails_after_acceptance(*args):
+        # The real current ledger now owns an unresolved submission identity.
+        # A failed observer must not turn the earlier allow into a final stamp.
+        led.append("intent", nonce="accepted-during-observation", scheduler="slurm")
+        raise RuntimeError("observer unavailable")
+
+    monkeypatch.setattr(loop_hooks, "run_on_end", observation_fails_after_acceptance)
+
+    async def runner():
+        return LoopResult("existing result", 1, messages=[], terminal_cause="model_finished")
+
+    async def drive():
+        with cancellation.bind_run(state):
+            return await completion_driver.drive(harness, state, [], object(), runner)
+
+    task = asyncio.create_task(drive())
+    try:
+        await suspended()
+        assert not task.done()
+        decision = state.hook_state["_completion_admission"]["last_decision"]
+        assert decision["code"] == "experiment_live_or_unknown_effect"
+        assert decision["facts"]["effects"]["jobs"][0]["nonce"] == "accepted-during-observation"
+        assert state.hook_state["_completion_admission"]["last_observer_observation"]["status"] == "observation_unavailable"
+        assert "node_task_outcome" not in state.hook_state
+        assert get_active_run(state.run_id).state is state
+    finally:
+        _test_cancellation.execution_for(state).interrupt({"reason": "temporary test teardown"})
+        with pytest.raises(cancellation.RunCancelled):
+            await asyncio.wait_for(task, 3)
 
 
 @pytest.mark.asyncio
@@ -267,7 +354,7 @@ async def test_custom_executor_cannot_release_its_parent_before_admission(
     children = []
     calls = []
 
-    async def body(h, state, messages, llm):
+    async def body(h, state, messages, llm, **_runtime_options):
         calls.append(state.run_id)
         return LoopResult("custom candidate", 1, messages=messages, terminal_cause="model_finished")
 

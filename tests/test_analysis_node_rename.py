@@ -95,17 +95,17 @@ def test_old_artifact_continues_same_frozen_identity_and_hash_chain(tmp_path):
     )
     store.freeze(old_id, metadata_patch={}, by_node="hypothesis", by_run="original-run")
     original_ledger = store.ledger_path.read_bytes()
-    row = state.list_artifacts("analysis_research_overview", own_only=True)[0]
+    assert state.list_artifacts("analysis_research_overview", own_only=True) == []
+    row = state.list_artifacts("analysis_research_overview")[0]
     assert row["id"] == old_id
     assert row["owner_node"] == "hypothesis"  # historical producer is evidence
-    with pytest.raises(StateContractError, match="amendment_reason"):
-        state.save_artifact("analysis_research_overview", "analysis_research_overview", "# Updated")
     saved = state.save_artifact(
-        "analysis_research_overview",
-        "analysis_research_overview",
-        "# Updated",
-        amendment_reason="Update the research plan",
-    )
+        "analysis_research_overview", "analysis_research_overview", "# Updated")
+    current = state.read_artifact(old_id)
+    assert current["amendment"]["reason"] is None
+    assert current["amendment"]["diff"]["content_changed"]
+    assert current["produced_by_node_type"] == "hypothesis"
+    assert not current["metadata"].get("frozen")
     assert saved["id"] == old_id
     assert saved["version"] == 2
     assert path.read_text() == "# Updated"

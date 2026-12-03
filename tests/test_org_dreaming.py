@@ -39,7 +39,7 @@ def _finding(state: State, statement: str, *, project: str,
 # ── 近重复归并：复利最具象的形态 ────────────────────────────────────────────
 
 
-def test_identical_statements_merge_at_write_and_count_as_replication():
+def test_identical_statements_merge_provenance_without_inventing_replication():
     """**逐字相同**的结论在写入时就合并了（内容寻址）—— 不留给 dreaming。
 
     关键是合并时别把跨项目复现吞掉：一律 max 会让两个项目独立得出同一条
@@ -51,9 +51,12 @@ def test_identical_statements_merge_at_write_and_count_as_replication():
     b = _finding(st, "逐字相同的一条结论", project="p_ge", sources=["doi:10/b"])
 
     assert a["id"] == b["id"], "内容寻址：同文即同条"
-    assert b["replication_count"] == 2, "跨项目独立得出 = 真复现"
+    assert b["replication_count"] == 1, "不同项目不能机械证明实验独立性"
+    assert b["supporting_project_count"] == 2
     assert [h["project_id"] for h in b["promotion_history"]] == ["p_si", "p_ge"]
     assert set(b["sources"]) == {"doi:10/a", "doi:10/b"}, "证据取并集"
+    again = _finding(st, "逐字相同的一条结论", project="p_ge", sources=["doi:10/b"])
+    assert again["supporting_project_count"] == 2 and again["replication_count"] == 1
 
 
 def test_two_projects_near_duplicate_proposes_merge():

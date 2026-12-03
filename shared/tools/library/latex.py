@@ -29,11 +29,13 @@ project、CJK 引擎自动选择、PDF 校验、路径逃逸防护）迁移上�
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -67,14 +69,17 @@ _TEX_ERROR_LINES = tuple(re.compile(p, re.M) for p in (
     r"^(.*Runaway argument.*)$",
     r"^(.*Undefined control sequence.*)$",
     r"^(ERROR - .+)$",           # biber 的 .blg
+    # Classic BibTeX reports a value/type error, then identifies the entry
+    # and the executing .bst line. The paper's .log can still say PDF written.
+    r"^((?:[^\n]{1,300}\n)?---[^\n]+ for entry [^\n]+\nwhile executing---line \d+ of file [^\n]+)$",
+    r"^((?:Repeated entry|I was expecting [^\n]+|Illegal, [^\n]+)---line \d+ of file [^\n]+)$",
 ))
 
 
 def tex_errors(text: str, *, limit: int = 10) -> list[str]:
     """日志里 TeX / biber **自己**说出来的错（去重、保序）。
 
-    有这些行 = 编译器读了稿子并指出了哪里不对，下一步在写稿的人手里。一行都没有而
-    编译又失败了，就不能直接当成稿子的错 —— 见 ``_compile_latex`` 的失败归属。
+    报错行只是事实；缺包/字体也是 TeX 报错，不能据此直接归咎稿件。
     """
     found: list[str] = []
     for pattern in _TEX_ERROR_LINES:
@@ -82,29 +87,81 @@ def tex_errors(text: str, *, limit: int = 10) -> list[str]:
     return list(dict.fromkeys(line for line in found if line))[:limit]
 
 
-def _log_stamps(compile_dir: Path, tex_name: str) -> dict[Path, int]:
-    """``<stem>.log`` / ``.blg`` 此刻的修改戳（不存在的不列）。"""
+@contextmanager
+def _current_logs(compile_dir: Path, tex_name: str):
+    """Read only logs produced by this compiler invocation, even on coarse-clock filesystems."""
     stem = compile_dir / Path(tex_name).stem
-    stamps: dict[Path, int] = {}
-    for path in (stem.with_suffix(".log"), stem.with_suffix(".blg")):
+    paths = (stem.with_suffix(".log"), stem.with_suffix(".blg"))
+    with tempfile.TemporaryDirectory(dir=compile_dir) as previous:
+        preserved = []
         try:
-            stamps[path] = path.stat().st_mtime_ns
-        except OSError:
-            continue
-    return stamps
+            for path in paths:
+                if path.is_file() or path.is_symlink():
+                    old = Path(previous) / path.name
+                    path.replace(old)
+                    preserved.append((path, old))
+            yield paths
+        finally:
+            for path, old in preserved:
+                if not path.exists() and not path.is_symlink():
+                    old.replace(path)
 
 
-def _tex_complaints(before: dict[Path, int], after: dict[Path, int],
-                    stdout_parts: list[bytes]) -> list[str]:
-    """**这一次**编译里 TeX / biber 说出来的错：只读这次写过的日志（戳变了或新出现的）。
+# Build resources, not manuscript inputs (.tex/.bib/graphics). An unknown custom
+# class/package can be absent from the original project as well as the toolchain;
+# report that uncertainty without instructing the author to rewrite the paper.
+_BUILD_RESOURCE_SUFFIXES = {".sty", ".cls", ".clo", ".bbx", ".cbx", ".lbx", ".bst",
+                            ".tfm", ".fd", ".def", ".cfg", ".enc", ".map", ".pfb",
+                            ".otf", ".ttf"}
+_STANDARD_RESOURCES = {
+    "article.cls", "ctexart.cls", "size10.clo", "size11.clo", "size12.clo",
+    "fontenc.sty", "lmodern.sty", "natbib.sty", "microtype.sty", "biblatex.sty",
+    "numeric.bbx", "numeric.cbx", "numeric-comp.bbx", "numeric-comp.cbx",
+    "authoryear.bbx", "authoryear.cbx", "plainnat.bst",
+}
 
-    工程目录整棵拷进现场，上一轮留下的 ``main.log`` 会跟着进来；这次编译若在排版开始前
-    就失败（取包撞墙），那份旧日志原封不动 —— 读它就会把上一轮的错当成这一轮的。
+
+def missing_build_dependencies(text: str) -> list[dict[str, str]]:
+    """Recognize explicit missing support files; never infer from undefined macros.
+
+    These names are diagnostics only: they are never interpolated into TeX,
+    shell commands, URLs, or requests to the package transport.
     """
-    logs = [path.read_text(encoding="utf-8", errors="replace")
-            for path, stamp in after.items() if before.get(path) != stamp]
-    logs += [part.decode("utf-8", errors="replace") for part in stdout_parts]
-    return tex_errors("\n".join(logs))
+    found: dict[str, dict[str, str]] = {}
+    patterns = (
+        r"(?:[Ff]ile|I can't find file)\s*[`'\"]([^`'\"\n]+)[`'\"]\s*(?:not found|was not found|could not be found)",
+        r"(?:I can't find file|could not find (?:input )?file)\s*[`'\"]([^`'\"\n]+)[`'\"]",
+        r"[Ff]ile\s+([^\s`'\"]+\.(?:sty|cls|clo|bbx|cbx|lbx|bst|tfm|fd))\s+(?:not found|missing)",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, text or "", re.I):
+            filename = match.group(1)
+            if Path(filename).suffix.lower() not in _BUILD_RESOURCE_SUFFIXES:
+                continue
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            line_end = text.find("\n", match.end())
+            line = text[line_start:line_end if line_end >= 0 else len(text)]
+            fatal_style = (Path(filename).suffix.lower() in {".bbx", ".cbx"}
+                           and re.search(r"Package biblatex Error: Style [^\n]+not found", text))
+            # Optional .fd/.cfg lookup failures and missing .bbl on the first
+            # pass are routine. Require a fatal diagnostic, not mere lookup.
+            if not fatal_style and not re.search(
+                    r"(?:^\s*!|(?:LaTeX|Package\s+\S+)\s+Error:|^\s*error:|I can't find file|could not find (?:input )?file)",
+                    line, re.I):
+                continue
+            found.setdefault(filename, {"file": filename, "evidence": match.group(0)[:500]})
+    # TeX wraps this diagnostic at its print width, including 'installed'.
+    for match in re.finditer(
+            r"Font [^\n=]*=([^\s=]+)\s+at\s+[^\n]*(?:\n[^\n]*)?"
+            r"not loadable:\s*Metric \(TFM\) file or inst\s*alled\s+font not found", text or "", re.I):
+        filename = match.group(1) + ".tfm"
+        found.setdefault(filename, {"file": filename, "evidence": match.group(0)[:500]})
+    for filename, item in found.items():
+        basename = Path(filename).name
+        standard_font = bool(re.fullmatch(r"(?:cm[a-z]+|ec[a-z]+|lm[a-z]+)\d+\.tfm", basename))
+        item["origin"] = ("toolchain_dependency_missing" if basename in _STANDARD_RESOURCES or standard_font
+                          else "project_or_toolchain_dependency_missing")
+    return list(found.values())[:32]
 
 
 def _safe_output_name(raw: str) -> str | None:
@@ -196,6 +253,12 @@ def _copy_project_tree(source: Path, workdir: Path,
         if any(resolved_early == ex or _path_within(resolved_early, ex) for ex in excluded):
             continue                     # 构建目录：不拷自己
         rel = path.relative_to(source)
+        if any(part in {".git", ".research", ".state", ".ssh", "__pycache__"} for part in rel.parts):
+            continue
+        from core.secrets import is_sensitive_path
+        if is_sensitive_path(path):
+            skipped.append(str(rel))
+            continue
         if path.is_symlink():
             skipped.append(str(rel))
             continue
@@ -314,7 +377,11 @@ def _select_engine(requested: str, source_text: str) -> tuple[str | None, str | 
     if requested != "auto":
         return requested, None
 
-    contains_cjk = bool(_CJK_TEXT.search(source_text))
+    magic = re.search(r"(?im)^\s*%\s*!\s*TEX\s+(?:program|TS-program)\s*=\s*(xelatex|lualatex|pdflatex)\b", source_text)
+    if magic:
+        return magic.group(1).lower(), None
+    unicode_engine = re.search(r"\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\s*\{[^}]*\b(?:fontspec|unicode-math|xeCJK)\b", source_text)
+    contains_cjk = bool(_CJK_TEXT.search(source_text)) or bool(unicode_engine)
     # Engine availability belongs to the trusted sandbox image contract, not
     # the host Python environment running the control plane.
     return ("xelatex" if contains_cjk else "pdflatex"), None
@@ -494,13 +561,37 @@ class CompileRun(NamedTuple):
     读代码的人以为"起不来"已经有人处理了。具名字段就没有藏得住的空槽。
     """
 
-    status: str                    # spawn 的原话：done / cancelled / timeout / spawn_failed
+    status: str                    # done / cancelled / timeout / spawn_failed / unknown
     returncode: int | None
     commands: list[list[str]]
     stdout: bytes
     stderr: bytes
     compiler: str                  # "latexmk" / "tectonic"
     argv0: str
+    workdir: str | None = None
+
+    dependency_acquisitions: tuple[dict[str, Any], ...] = ()
+    missing_dependencies: tuple[dict[str, str], ...] = ()
+    final_diagnostics: str | None = None
+
+
+def unconfirmed_compile_result(run: CompileRun, **facts: Any) -> dict[str, Any]:
+    """A compiler's unconfirmed process scope cannot become a source error."""
+    from shared.lib.cancellable_subprocess import process_tree_receipt
+
+    if run.workdir:
+        facts.setdefault("staging_path", run.workdir)
+    stderr = (run.stderr or b"").decode("utf-8", errors="replace")
+    return {**facts, "status": "unknown", "error_code": "unconfirmed_tool_outcome",
+            "outcome": "unknown", "execution_outcome": "unconfirmed",
+            "do_not_resubmit": True, "safe_to_retry": False,
+            "returncode": None, "compiler": run.compiler, "commands": run.commands,
+            "dependency_acquisitions": list(run.dependency_acquisitions),
+            "missing_dependencies": list(run.missing_dependencies),
+            "process_tree_receipt": process_tree_receipt(stderr),
+            "stdout_tail": (run.stdout or b"").decode("utf-8", errors="replace")[-1500:],
+            "stderr_tail": stderr[-1500:],
+            "error": "The compiler process scope is unconfirmed. Runtime retains the original action; reconcile it before recompiling."}
 
 
 async def run_tex(
@@ -511,6 +602,8 @@ async def run_tex(
     timeout: float,
     *,
     network: bool = False,
+    recorder: bool = False,
+    acquire_dependencies: bool = True,
 ) -> CompileRun:
     """把 ``compile_dir/tex_name`` 编成 PDF —— **框架的每一次 TeX 编译都走这里。**
 
@@ -529,13 +622,16 @@ async def run_tex(
     一条外带通道（「网络与数据不同框」）。所以 ``network=True`` 只给框架**自己写死**的样本
     （``shared.lib.pdf_toolchain.acquire_packages`` 取宏包进缓存），模型的稿子永远断网、用
     缓存里的包；没有别的调用方打开它由 ``tests/test_pdf_toolchain_is_measured.py`` 扫盘钉住。
-    缓存里缺包（第一次编、或缓存被清）由这里自己补：断网的 tectonic 失败而 TeX 一句没说，
-    就先取包、再断网重编一次 —— 不管第一次编的是哪个调用方，都走同一条路。
+    明确缺构建依赖、或没有 TeX 报错的取 bundle 失败，最多触发一次可信固定 profiles
+    取包与一次断网重编。未定义宏属于源码接口错误，不触发取包。measure 禁止另开补包循环。
     """
     deadline = asyncio.get_running_loop().time() + timeout
     commands: list[list[str]] = []
     stdout_parts: list[bytes] = []
     stderr_parts: list[bytes] = []
+    acquisitions: list[dict[str, Any]] = []
+    missing: list[dict[str, str]] = []
+    current: str | None = None
 
     async def run(command: list[str], *, home: str = "host") -> tuple[str, int | None]:
         if asyncio.get_running_loop().time() >= deadline:
@@ -559,20 +655,28 @@ async def run_tex(
         command = [
             binary,
             _LATEXMK_FLAGS[engine],
+            "-norc",              # imported project rc files are executable Perl
+            "-no-shell-escape",
+            "-cd-",               # caller owns the chosen project working root
             "-interaction=nonstopmode",
             "-halt-on-error",
             "-file-line-error",
-            tex_name,
         ]
+        if recorder:
+            command.append("-recorder")
+        command.append(tex_name)
         status, returncode = await run(command)
     elif kind in _TEX_ENGINES:
         command = [binary, "-no-shell-escape", "-interaction=nonstopmode",
-                   "-halt-on-error", "-file-line-error", tex_name]
-        bcf = compile_dir / Path(tex_name).with_suffix(".bcf")
+                   "-halt-on-error", "-file-line-error"]
+        if recorder:
+            command.append("-recorder")
+        command.append(tex_name)
+        bcf = compile_dir / (Path(tex_name).stem + ".bcf")
         previous_bcf = bcf.stat().st_mtime_ns if bcf.is_file() else None
         status, returncode = await run(command)
         if status == "done" and returncode == 0:
-            aux = compile_dir / Path(tex_name).with_suffix(".aux")
+            aux = compile_dir / (Path(tex_name).stem + ".aux")
             helper = ("biber" if bcf.is_file() and bcf.stat().st_mtime_ns != previous_bcf else
                       "bibtex" if aux.is_file() and r"\bibdata{" in aux.read_text(
                           encoding="utf-8", errors="replace") else None)
@@ -591,13 +695,13 @@ async def run_tex(
                 status, returncode = await run(command)
                 digest = hashlib.sha256()
                 for suffix in (".aux", ".toc", ".out"):
-                    path = compile_dir / Path(tex_name).with_suffix(suffix)
+                    path = compile_dir / (Path(tex_name).stem + suffix)
                     if path.is_file():
                         digest.update(suffix.encode() + path.read_bytes())
-                current = digest.hexdigest()
-                if current == previous:
+                current_digest = digest.hexdigest()
+                if current_digest == previous:
                     break
-                previous = current
+                previous = current_digest
             else:
                 if status == "done" and returncode == 0:
                     returncode = 1
@@ -611,22 +715,54 @@ async def run_tex(
         # latexmk 走系统的 TeX Live，是用户的程序（home="host"：个人宏包在 TEXMFHOME 里）。
         # --keep-logs 让它落 <stem>.log，版式审计要读。engine（xelatex/pdflatex）对 tectonic
         # 无意义：它就是 XeTeX（xelatex 的超集）。
-        command = [binary, "--keep-logs", "--outdir", str(compile_dir), tex_name]
-        before = _log_stamps(compile_dir, tex_name)
-        status, returncode = await run(command, home="own")
-        if (not network and status == "done" and returncode != 0
-                and not _tex_complaints(before, _log_stamps(compile_dir, tex_name), stdout_parts)):
-            # 断网的 tectonic 失败了，TeX 却一句没说：它要的包不在缓存里（这台机器第一次编、
-            # 或缓存被清过）—— 取包那一步撞了墙，排版根本没开始。框架用自己写死的样本联网
-            # 把平台要的包取进缓存，再断网重编这一次。取包不占调用方的编译预算（它是在准备
-            # 环境，不是在编这份稿子）；取不到的原话放在 stderr 最前面，归属判据读得到。
+        command = [binary, "--untrusted", "--keep-logs"]
+        if not network:
+            # Defense in depth: no network lookup even on an OS backend whose
+            # network boundary is only observed rather than enforceable.
+            command.append("--only-cached")
+        command += ["--outdir", str(compile_dir), tex_name]
+        async def compile_once():
+            with _current_logs(compile_dir, tex_name) as logs:
+                status, code = await run(command, home="own")
+                if status in {"unknown", "cancelled"}:
+                    return status, code, None, []
+                pieces = [p.read_text(encoding="utf-8", errors="replace") for p in logs
+                          if p.is_file() and not p.is_symlink()]
+                pieces.extend(part.decode("utf-8", errors="replace")
+                              for part in stdout_parts[-1:] + stderr_parts[-1:])
+                diagnostic = "\n".join(pieces)
+                return status, code, diagnostic, missing_build_dependencies(diagnostic)
+
+        status, returncode, current, missing = await compile_once()
+        if (not network and acquire_dependencies and status == "done" and returncode != 0
+                and (missing or not tex_errors(current))):
             from shared.lib import pdf_toolchain
 
-            failed = await pdf_toolchain.acquire_packages(state)
+            trigger = {"kind": "missing_build_dependencies" if missing else "pre_tex_failure",
+                       "missing_dependencies": missing}
+            failed = await pdf_toolchain.acquire_packages(state, attempts=acquisitions, trigger=trigger)
+            if isinstance(failed, CompileRun):
+                return failed._replace(commands=[*commands, *failed.commands],
+                    stdout=b"\n".join([*stdout_parts, failed.stdout]),
+                    stderr=b"\n".join([*stderr_parts, failed.stderr]),
+                    dependency_acquisitions=tuple(acquisitions))
             if failed:
                 stderr_parts.append(f"error: 联网取宏包没成功：{failed}".encode("utf-8"))
+            # Environment preparation has its own recorded global deadline;
+            # the source receives exactly one fresh offline compilation budget.
             deadline = asyncio.get_running_loop().time() + timeout
-            status, returncode = await run(command, home="own")
+            status, returncode, current, missing = await compile_once()
+            retry_observation = {
+                "network": False, "status": status, "returncode": returncode,
+                "missing_dependencies": missing,
+            }
+            if acquisitions:
+                acquisitions[-1]["offline_retry"] = retry_observation
+            if state is not None:
+                try:
+                    state.append_transcript("pdf_dependency_offline_retry", retry=retry_observation)
+                except OSError:
+                    pass
     return CompileRun(
         status=status,
         returncode=returncode,
@@ -635,7 +771,100 @@ async def run_tex(
         stderr=b"\n".join(stderr_parts),
         compiler=kind,
         argv0=binary,
+        workdir=str(compile_dir),
+        dependency_acquisitions=tuple(acquisitions),
+        missing_dependencies=tuple(missing),
+        final_diagnostics=current,
     )
+
+
+def _copied_input_hashes(workdir: Path) -> dict[str, str]:
+    return {path.relative_to(workdir).as_posix(): "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in workdir.rglob("*") if path.is_file() and not path.is_symlink()}
+
+
+def _recorded_project_inputs(workdir: Path, compile_dir: Path, stem: str,
+                             main_relative: str, before: dict[str, str]) -> dict[str, Any]:
+    """Map TeX's recorder back to copied project inputs, excluding system files.
+
+    BibTeX/Biber inputs are also read from their generated logs/control file;
+    TeX's .fls alone does not observe the bibliography processor.
+    """
+    recorder = compile_dir / f"{stem}.fls"
+    observed: set[str] = {main_relative}
+    lookup_basenames: set[str] = set()
+    generated_paths: set[str] = set()
+    generated = {".aux", ".log", ".bcf", ".blg", ".out", ".fls", ".fdb_latexmk",
+                 ".toc", ".lof", ".lot", ".xdv", ".dvi"}
+    limitations = []
+    if recorder.is_file():
+        recorder_lines = recorder.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in recorder_lines:
+            if line.startswith("OUTPUT "):
+                raw_output = Path(line[7:].strip().strip('"'))
+                output = raw_output.resolve() if raw_output.is_absolute() else (compile_dir / raw_output).resolve()
+                if output.is_relative_to(workdir.resolve()):
+                    generated_paths.add(output.relative_to(workdir.resolve()).as_posix())
+        for line in recorder_lines:
+            if not line.startswith("INPUT "):
+                continue
+            raw = Path(line[6:].strip().strip('"'))
+            path = raw.resolve() if raw.is_absolute() else (compile_dir / raw).resolve()
+            if path.suffix.lower() in {".tex", ".sty", ".cls", ".def", ".cfg", ".bst", ".bbx", ".cbx", ".ttf", ".otf"}:
+                lookup_basenames.add(path.name)
+            if not path.is_relative_to(workdir.resolve()):
+                continue
+            local = path.relative_to(workdir.resolve()).as_posix()
+            if local in generated_paths or local not in before:
+                continue  # compiler-created auxiliary files are not editable input
+            if path.suffix.lower() == ".bbl" and path.is_file():
+                # An unchanged supplied .bbl is a valid source-only bibliography.
+                # A newly generated .bbl is covered by its actual .bib below.
+                if "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest() != before[local]:
+                    continue
+            observed.add(local)
+        mode = "tex_recorder"
+    else:
+        mode = "project_fallback"
+        prefix = compile_dir.relative_to(workdir) / stem
+        entry_products = {str(prefix) + suffix for suffix in generated | {".pdf"}}
+        observed.update(name for name in before if name not in entry_products)
+        limitations.append("This compiler did not emit a recorder; project files are a conservative fallback")
+
+    bibliography_paths = set()
+    bcf = compile_dir / f"{stem}.bcf"
+    if bcf.is_file():
+        import xml.etree.ElementTree as ET
+        try:
+            document = ET.fromstring(bcf.read_text(encoding="utf-8", errors="replace"))
+            bibliography_paths.update(element.text.strip() for element in document.iter()
+                                      if element.tag.rsplit("}", 1)[-1] == "datasource" and element.text)
+        except ET.ParseError:
+            limitations.append("Bibliography control XML could not be parsed")
+    blg = compile_dir / f"{stem}.blg"
+    if blg.is_file():
+        log = blg.read_text(encoding="utf-8", errors="replace")
+        bibliography_paths.update(re.findall(r"Database file #\d+:\s*(.+)", log))
+        bibliography_paths.update(re.findall(r"Found BibTeX data source ['\"](.+?)['\"]", log))
+    for raw in bibliography_paths:
+        path = (compile_dir / raw).resolve()
+        if path.is_relative_to(workdir.resolve()):
+            local = path.relative_to(workdir.resolve()).as_posix()
+            if local in before:
+                observed.add(local)
+    # Successful simple/older toolchains may omit a bibliography control file.
+    # Conservatively retain .bib files, rather than silently losing references.
+    if not bibliography_paths:
+        bibs = [name for name in before if Path(name).suffix.lower() == ".bib"]
+        if bibs:
+            observed.update(bibs)
+            limitations.append("Bibliography processor inputs unavailable; all project .bib files retained")
+    return {"mode": mode, "files": [{"path": name, "sha256": before[name]}
+                                      for name in sorted(observed) if name in before],
+            "limitations": limitations,
+            "lookup_basenames": sorted(lookup_basenames),
+            "generated_paths": sorted(generated_paths),
+            "scope": "Copied project inputs and bibliography controls; system packages/fonts and arbitrary Python I/O are not fully captured"}
 
 
 async def _compile_latex(
@@ -647,12 +876,16 @@ async def _compile_latex(
     source_dir: str | None = None,
     main_tex: str = "main.tex",
     engine: str = "auto",
+    project_cwd: str = "main",
+    record_dependencies: bool = False,
     **_: Any,
 ) -> dict[str, Any]:
     """Compile either tex_source or a project directory into a fresh PDF."""
     safe_output_name = _safe_output_name(output_name)
     if not safe_output_name:
         return _error("output_name 只能包含字母、数字、点、下划线和连字符，且不能是路径")
+    if project_cwd not in {"main", "root"}:
+        return _error("project_cwd must be main or root")
 
     has_source = bool(tex_source and tex_source.strip())
     has_project = bool(source_dir and source_dir.strip())
@@ -681,6 +914,11 @@ async def _compile_latex(
         # （现场、产物）。source **包含**产物目录是合法的常见布局，
         # 交给 _copy_project_tree 跳过即可。
         source_resolved = source.resolve()
+        requested_main = (source_resolved / safe_main_tex).resolve()
+        if not requested_main.is_relative_to(source_resolved):
+            return _error("main_tex resolves outside source_dir; no source or build directory was modified")
+        if not requested_main.is_file():
+            return _error(f"main_tex 不存在: {safe_main_tex}")
         for wiped in (workdir, outdir):
             wiped_resolved = wiped.resolve()
             if source_resolved == wiped_resolved or _path_within(source_resolved, wiped_resolved):
@@ -689,6 +927,8 @@ async def _compile_latex(
                     "（构建前会被清空）。请把稿件源放在 latex_build 之外，"
                     f"例如 {source_resolved.parent.name}/ 下的工程目录。"
                 )
+            if requested_main == wiped_resolved or _path_within(requested_main, wiped_resolved):
+                return _error("main_tex is inside a latex_build directory that this compilation would reset; move or copy the source to a dedicated source directory. No files were removed.")
 
     # 两个都先清空。产物目录也必须清 —— 否则一次失败的编译会把上一轮的 PDF
     # 留在原地冒充这一轮的交付物（下游只按路径取件，认不出它是旧的）。
@@ -723,26 +963,34 @@ async def _compile_latex(
         return _error(engine_error, requested_engine=engine)
     assert selected_engine is not None
 
-    compile_dir = tex_path.parent
-    run = await run_tex(
-        state,
-        compile_dir,
-        tex_path.name,
-        selected_engine,
-        timeout,
-    )
+    compile_dir = workdir if has_project and project_cwd == "root" else tex_path.parent
+    tex_argument = tex_path.relative_to(compile_dir).as_posix()
+    build_entry = compile_dir / tex_path.name
+    # An imported tree can contain old products and latexmk timestamps. Neither
+    # an old PDF nor an old recorder may become this run's successful output.
+    for suffix in (".pdf", ".aux", ".log", ".out", ".fls", ".fdb_latexmk"):
+        build_entry.with_suffix(suffix).unlink(missing_ok=True)
+    source_fingerprint = _source_fingerprint(workdir if has_project else None, tex_path, source_text)
+    copied_inputs = _copied_input_hashes(workdir) if record_dependencies else {}
+    run_options = {"recorder": True} if record_dependencies else {}
+    run = await run_tex(state, compile_dir, tex_argument, selected_engine, timeout, **run_options)
     returncode = run.returncode
     commands = run.commands
 
     decoded_stdout = run.stdout.decode("utf-8", errors="replace")
     decoded_stderr = run.stderr.decode("utf-8", errors="replace")
+    if run.status == "unknown":
+        return unconfirmed_compile_result(run, engine=selected_engine,
+            source_mode=source_mode, workdir=str(workdir), output_dir=str(outdir))
     build_log_path = compile_dir / f"{tex_path.stem}.harness-build.log"
     command_text = "\n".join(" ".join(command) for command in commands)
     build_log_path.write_text(
-        f"commands:\n{command_text}\n\nstdout:\n{decoded_stdout}\n\nstderr:\n{decoded_stderr}\n",
+        f"commands:\n{command_text}\n\nstdout:\n{decoded_stdout}\n\nstderr:\n{decoded_stderr}\n"
+        + "\ndependency_acquisitions:\n"
+        + json.dumps(list(run.dependency_acquisitions), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    final_log_path = tex_path.with_suffix(".log")
+    final_log_path = build_entry.with_suffix(".log")
     result_log_path = final_log_path if final_log_path.exists() else build_log_path
     final_log_text = result_log_path.read_text(encoding="utf-8", errors="replace")
     layout_audit = audit_latex_log(final_log_text)
@@ -760,6 +1008,9 @@ async def _compile_latex(
         "returncode": returncode,
         "skipped_project_paths": skipped_project_paths,
         "layout_audit": layout_audit,
+        "project_cwd": project_cwd,
+        "compile_directory": str(compile_dir),
+        "dependency_acquisitions": list(run.dependency_acquisitions),
     }
     if run.status == "spawn_failed":
         return _launch_failure(run, decoded_stderr, common)
@@ -772,21 +1023,36 @@ async def _compile_latex(
     if run.status == "cancelled":
         # 人按了停止。这不是稿子的问题、也不是我们的 bug —— 压成"编译失败"会让
         # 模型回头去改一份没毛病的稿子（这正是压平 status 的代价）。
-        return _error(
-            "编译被取消（有人停止了这次运行）",
-            error_code=_errs.REJECTED,
-            recovery="重新发起编译即可；本次没有产出 PDF。",
-            **common,
-        )
+        return {"status": "cancelled", "error": "编译被取消（有人停止了这次运行）",
+                "error_code": _errs.REJECTED,
+                "recovery": "本次没有交付 PDF；后续执行由用户决定。", **common}
 
-    pdf_path = tex_path.with_suffix(".pdf")
+    pdf_path = build_entry.with_suffix(".pdf")
     if returncode != 0:
-        blg = tex_path.with_suffix(".blg")
-        errors = tex_errors("\n".join((
+        blg = build_entry.with_suffix(".blg")
+        diagnostics = run.final_diagnostics if run.final_diagnostics is not None else "\n".join((
             final_log_text,
             blg.read_text(encoding="utf-8", errors="replace") if blg.is_file() else "",
             decoded_stdout,
-        )))
+            decoded_stderr,
+        ))
+        errors = tex_errors(diagnostics)
+        missing = list(run.missing_dependencies) or missing_build_dependencies(diagnostics)
+        if missing:
+            standard = all(item["origin"] == "toolchain_dependency_missing" for item in missing)
+            return _error(
+                "LaTeX 构建依赖缺失：" + "、".join(item["file"] for item in missing),
+                error_code=_errs.TOOLCHAIN_MISSING,
+                failure_kind=("toolchain_dependency_missing" if standard else "build_dependency_missing"),
+                missing_dependencies=missing, latex_errors=errors,
+                recovery=(
+                    "当前工具链缺少标准文章/字体依赖；查看 dependency_acquisitions 的受控取包结果，"
+                    "由平台修复依赖后重编。保持稿件源码，不通过删宏包或改写正文绕过环境缺失。" if standard else
+                    "缺少构建资源；目前不能确认它属于原工程未附的自定义依赖还是工具链。"
+                    "核对原工程附件与工具链安装，补齐明确列出的依赖后重编；保留当前源码。"
+                ),
+                stdout_tail=decoded_stdout[-3000:], stderr_tail=decoded_stderr[-1500:], **common,
+            )
         if not errors:
             # 编译器起来了、失败了，却**一句 TeX 报错都没留下**。这不能直接当成稿子的错：
             # 2026-09-23 干净 Windows 上 tectonic 每次 5 秒 `os error 5`，日志是空的，
@@ -795,7 +1061,13 @@ async def _compile_latex(
             # 再编一次 —— 它也编不过，就是这台机器的事。
             from shared.lib import pdf_toolchain
 
-            verdict = await pdf_toolchain.measure(state)
+            # This build already spent its one acquisition batch. A fallback
+            # capability measurement may observe offline, never start another.
+            measure_options = {"acquire_dependencies": False} if run.dependency_acquisitions else {}
+            verdict = await pdf_toolchain.measure(state, **measure_options)
+            from core.conversation_store import tool_result_is_unconfirmed
+            if tool_result_is_unconfirmed(verdict) or verdict.get("status") == "cancelled":
+                return {**verdict, "compilation": common}
             if not verdict.get("works"):
                 return _error(
                     "这台机器现在出不了 PDF —— 不是这份稿件的问题。框架拿一份已知能编过的"
@@ -853,13 +1125,17 @@ async def _compile_latex(
         "engine": selected_engine,
         "source_mode": source_mode,
         "main_tex": str(safe_main_tex) if safe_main_tex else tex_path.name,
+        "project_cwd": project_cwd,
         "source_dir": _display(state, source),
         "commands": commands,
         "returncode": returncode,
         "pdf_sha256": hashlib.sha256(pdf_bytes).hexdigest(),
         "pdf_size_bytes": len(pdf_bytes),
         "layout_audit": layout_audit,
-        **_source_fingerprint(source, tex_path, source_text),
+        "dependency_acquisitions": list(run.dependency_acquisitions),
+        # This is the staged input snapshot supplied to the compiler, captured
+        # before await; later author or compiler writes cannot rewrite history.
+        **source_fingerprint,
     }
     delivered_pdf, provenance_path = _promote(outdir, pdf_path, build_record)
     build_receipt_id: str | None = None
@@ -889,6 +1165,9 @@ async def _compile_latex(
             },
         )
         build_receipt_id = saved_receipt["id"]
+    dependencies = (_recorded_project_inputs(workdir, compile_dir, tex_path.stem,
+                    tex_path.relative_to(workdir).as_posix(), copied_inputs)
+                    if record_dependencies else None)
     return {
         "status": "success",
         "pdf_path": str(delivered_pdf),
@@ -898,6 +1177,7 @@ async def _compile_latex(
         "size_bytes": len(pdf_bytes),
         "pdf_sha256": hashlib.sha256(pdf_bytes).hexdigest(),
         "log_tail": decoded_stdout[-2000:],
+        **({"project_dependencies": dependencies} if dependencies is not None else {}),
         **common,
     }
 
@@ -912,11 +1192,13 @@ register_tool(
             "XeLaTeX/LuaLaTeX。优先使用 latexmk，缺失时改用 tectonic（它自带按需取包、"
             "多轮编译和 BibTeX/Biber；此时 engine 参数无意义——tectonic 就是 XeTeX）。"
             "两者都不在这台机器上时返回 error_code=toolchain_missing，那是环境缺失、"
-            "不是稿件问题，重试和改源码都无效。编译失败却没有 TeX 报错时，框架会用一份"
+            "不是稿件问题，重试和改源码都无效。明确缺宏包/字体时返回具体依赖与受控取包记录，"
+            "不通过删宏包改写稿件绕过缺失；未知自定义依赖保留工程或环境归属不确定性。"
+            "编译失败却没有 TeX 报错时，框架会用一份"
             "已知能编过的样本在同一条路上重编：样本也编不过同样返回 toolchain_missing"
             "（附 toolchain 实测记录）。返回 PDF、构建日志、实际引擎和 SHA-256。"
-            "TeX 返回 0 后仍会审计最终日志；表格/浮动体越界、alignment 溢出、"
-            "大幅盒子溢出或未解析引用会失败，失败的 PDF 不会被提升。"
+            "TeX 返回后保留实际日志与版面诊断；失败编译不提升旧PDF，成功生成的新PDF不会因启发式版面诊断被销毁。"
+            "project_cwd=root可在所选工程根运行嵌套main_tex；record_dependencies=true返回实际项目recorder及书目处理器输入。"
             "编译在 run 缓存里进行，成功后只把 PDF 和一份 build.json（编译出处）"
             "提升到 latex_build/<output_name>/ —— 源码副本和 .aux/.log 等中间件"
             "**不**进工作区，需要时按返回的 workdir/log_path 去 run 缓存里读。"
@@ -927,7 +1209,7 @@ register_tool(
                 "tex_source": {"type": "string", "description": "完整单文件 .tex 源码。"},
                 "source_dir": {
                     "type": "string",
-                    "description": "LaTeX 项目目录；相对路径从当前 run 目录解析。",
+                    "description": "当前项目内的LaTeX工程目录；复用普通工作区路径解析。",
                 },
                 "main_tex": {
                     "type": "string",
@@ -944,6 +1226,10 @@ register_tool(
                     "enum": ["auto", "pdflatex", "xelatex", "lualatex"],
                     "default": "auto",
                 },
+                "project_cwd": {"type": "string", "enum": ["main", "root"], "default": "main",
+                                "description": "main从入口文件父目录编译；root从所选source_dir编译，保留工程根相对input/graphics路径。"},
+                "record_dependencies": {"type": "boolean", "default": False,
+                                        "description": "记录实际TeX与BibTeX/Biber项目输入及其编译前副本哈希；不能捕获全部系统或Python I/O。"},
                 "timeout": {
                     "type": "integer",
                     "default": 180,

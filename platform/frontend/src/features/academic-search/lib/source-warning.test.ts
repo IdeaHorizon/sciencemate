@@ -19,6 +19,18 @@ test("source rate limiting remains distinct from timeout and server errors",()=>
   assert.match(sourceWarning({code:"source_request_failed",reason:"timeout",detail:"timeout"},p=>p.zh) || "",/超时/);
 });
 
+test("HTTP timeouts survive the old cache and use real elapsed time on new searches",()=>{
+  const old = {code:"source_request_failed", reason:"error", sources:["biorxiv"],
+    detail:"biorxiv 后续分页暂未完成：ReadTimeout: "};
+  assert.match(sourceWarning(old, p=>p.zh) ?? "", /biorxiv：读取响应超时/);
+  assert.match(sourceWarning(old, p=>p.en) ?? "", /timed out reading the response/);
+  const recent = {...old, reason:"timeout", timeout_type:"ReadTimeout", elapsed_seconds:15.74};
+  assert.match(sourceWarning(recent, p=>p.zh) ?? "", /读取响应超时（等待 15\.74 秒）/);
+  assert.match(sourceWarning({...recent, timeout_type:"deadline"}, p=>p.zh) ?? "", /达到本轮等待上限/);
+  assert.match(sourceWarning({...old, detail:"HTTP 429: ReadTimeout:"}, p=>p.zh) ?? "", /请求受到限流/);
+  assert.doesNotMatch(sourceWarning({...old, detail:"HTTP 503: ReadTimeout:"}, p=>p.zh) ?? "", /超时/);
+});
+
 test('partial CNKI categories and empty international batches do not duplicate or contradict results',()=>{
   const empty={code:'remote_search_no_match',detail:'远程来源没有合格结果'};
   const cnki={code:'source_incomplete',sources:['cnki'],detail:'知网暂未提供结果'};

@@ -37,13 +37,13 @@ _SYSTEM_FINGERPRINTS = {
     "rules": "## 硬约束",
     "guidelines": "## 建议",
     "blocker_rights": "## 🆘 当前节点解决不了的问题",
-    "expected_outputs": "## 你必须产出这些 artifact",
+    "expected_outputs": "## 可用交付形式（按本次任务选择）",
     "kb_heuristic": "## 💡 KB 使用启发式",
 }
 _USER_FINGERPRINTS = {
     "node_inputs": "## 节点输入",
     "upstream_artifacts": "## 可用的上游 artifact",
-    "required_outputs_reminder": "## 提醒：必须产出的 artifact 类型",
+    "required_outputs_reminder": "## 本次交付类型",
 }
 
 
@@ -144,3 +144,25 @@ def test_orchestrator_gets_no_producing_only_channels(tmp_path):
     assert "blocker_rights" not in m["system"]
     assert "kb_heuristic" not in m["system"]
     _both_directions(m["system"], msgs[0].content, _SYSTEM_FINGERPRINTS)
+
+
+def test_described_alternative_outputs_do_not_require_every_output_type(tmp_path):
+    from core.loader import load_harness
+    root = tmp_path / "nodes" / "optional_delivery"
+    root.mkdir(parents=True)
+    (root / "harness.yaml").write_text("""node_type: optional_delivery
+system_prompt: Choose the actual requested output.
+tools: []
+required_output_artifact_types: []
+expected_outputs:
+  dataset: Dataset when conversion is requested.
+  inspection: Inspection report when only inspection is requested.
+""")
+    harness = load_harness("optional_delivery", nodes_dir=root.parent)
+    assert harness.required_outputs == [] and harness.required_output_artifact_types == []
+    state = State.new(node_type="optional_delivery", base_dir=tmp_path / "runs")
+    text = "\n".join(message.content or "" for message in build_messages(harness, state))
+    assert "可用交付形式（按本次任务选择）" in text
+    assert "Dataset when conversion is requested." in text
+    assert "Inspection report when only inspection is requested." in text
+    assert "你必须产出这些 artifact" not in text

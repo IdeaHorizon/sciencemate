@@ -121,7 +121,7 @@ async def test_the_session_change_endpoint_answers_from_git(runtime_client) -> N
     )
     assert changes.status_code == 200, changes.text
     body = changes.json()
-    assert body["gitBranch"] == f"session/{session_id}"
+    assert body["gitBranch"] == "main"
     assert len(body["gitHeadCommitSha"]) == 40
     assert body["changedPaths"] == [], "刚建的会话相对 main 没有内容改动"
     assert body["conflicts"] == []
@@ -170,9 +170,11 @@ async def test_resolving_with_the_project_version_actually_clears_the_conflict(
     client, _factory = runtime_client
     token = await _token(client, "researcher@atrium.local")
     project_id = (await client.get("/api/v1/projects/", headers=_headers(token))).json()[0]["id"]
+    workspace = await client.post(f"/api/v1/projects/{project_id}/workspaces", headers=_headers(token), json={"title": "Conflict fixture"})
+    assert workspace.status_code == 201, workspace.text
     session_id = (await client.post(
         f"/api/v1/projects/{project_id}/sessions", headers=_headers(token),
-        json={"title": "冲突解决"},
+        json={"title": "冲突解决", "researchWorkspaceId": workspace.json()["id"]},
     )).json()["id"]
 
     repo = get_project_repository()

@@ -1,0 +1,91 @@
+# Legacy genre compatibility and optional organization examples.
+# Actual venue rules, format resources and research guidance are selected separately.
+id: sci_article_en
+document_kind: research_article
+display_name: English research article
+language:
+  body: en
+  figures: en
+  title: en
+renderer: en_article
+allow_custom_parts: true
+variants:
+  imrad:
+    description: Methods before results
+    parts:
+    - abstract
+    - introduction
+    - methods
+    - results
+    - discussion
+    - conclusion
+  results_first:
+    description: Main argument and findings before detailed methods
+    parts:
+    - abstract
+    - introduction
+    - results
+    - discussion
+    - methods
+    - conclusion
+  author_chapters:
+    description: Use the actual author structure and explicit outline, not a prescribed
+      chapter list
+    parts: []
+parts:
+  abstract:
+    heading: null
+    moves:
+    - State the scientific problem
+    - Explain the supported advance and its importance
+    - Preserve material scope
+  introduction:
+    heading: Introduction
+    moves:
+    - Establish the real question
+    - Compare the closest prior work
+    - State the supported contribution
+  background:
+    heading: Background
+    moves:
+    - Only background needed to understand this argument
+  methods:
+    heading: Methods
+    moves:
+    - Describe actual methods and analysis choices
+    - Explain reproducible settings and assumptions
+  results:
+    heading: Results
+    moves:
+    - Advance the research question through evidence
+    - Explain comparisons and what they establish
+    - Preserve conflicting observations
+  discussion:
+    heading: Discussion
+    moves:
+    - Interpret findings and alternatives
+    - Relate to specific work
+    - Explain importance and limitations
+  conclusion:
+    heading: Conclusion
+    moves:
+    - Answer the question at the strength the evidence permits
+  appendix:
+    heading: Supplementary information
+    moves:
+    - Detailed supporting methods proofs and results
+front_matter:
+- title
+- authors_optional
+- keywords
+back_matter:
+- references
+references:
+  min_count: 0
+  style: numeric
+default_parts:
+- abstract
+- introduction
+- methods
+- results
+- discussion

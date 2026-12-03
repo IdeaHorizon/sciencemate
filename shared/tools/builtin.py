@@ -23,10 +23,10 @@ from shared.lib.cancellable_subprocess import spawn_and_wait
 
 
 def _resolve_path(state: State, path: str, *, write: bool = False) -> Path:
-    """把传入的 path 解析成绝对 Path。相对路径按 state.root 解释。"""
+    """把 path 解析成绝对路径；相对写入锚在所属工作目录，历史记录只读兼容。"""
     from core.project_workspace import resolve_tool_path
 
-    return resolve_tool_path(state, path, write=write)
+    return resolve_tool_path(state, path, write=write, root_file=write)
 
 
 # ── save_artifact ────────────────────────────────────────────────────────────
@@ -50,8 +50,8 @@ def _producing_output_owners() -> dict:
     """artifact_type -> {node_type, ...} 有明确 owner、不许他人凭空新建的产出。
 
     包含两部分：
-      1. producing 节点（不以 `_` 开头）声明的 required_output —— 真正的
-         deliverable，owner 唯一。
+      1. producing 节点（不以 `_` 开头）声明的可用输出种类；可产生某类
+         记录不意味着每次调用必须交齐。旧 required 声明仍作为兼容来源。
       2. `_ARCH_OWNED_TYPES`：需要 owner 保护的架构节点产出（目前只有
          review_critique，见上方 issue #202 注释）。
     """
@@ -64,7 +64,7 @@ def _producing_output_owners() -> dict:
             h = load_harness(nt)
         except Exception:
             continue
-        for t in (h.required_output_artifact_types or []):
+        for t in set(h.expected_outputs or {}) | set(h.required_output_artifact_types or []):
             owners.setdefault(t, set()).add(nt)
     return owners
 
@@ -357,10 +357,9 @@ register_tool(
             "**非 Project/legacy 运行**：仍可按 harness 声明保存 typed output，"
             "供 read_artifact 和旧 summary 流程使用。\n\n"
             "**Do NOT use when**：\n"
-            "  - 跑过程的临时文件（log / plot / 中间 dump）→ 用 write_file 到任意路径\n"
+            "  - 跑过程的临时文件（log / plot / 中间 dump）→ 用 write_file 到所属工作区\n"
             "  - user 个人偏好持久化 → 走 propose_profile_update\n"
-            "  - 结构化研究主张 → 用 create_claim（KB）；**假设的承诺本体**是冻结的 "
-            "pre_registration artifact，KB 里的 hypothesis claim 由 _curator 采纳时写入\n"
+            "  - 结构化研究主张 → 用 create_claim（KB）；工作假设可随证据修订。\n"
             "  - 短期工作笔记 → write_scratchpad；可复用的 observation/pitfall → memory_note\n"
             "  - **你是 _orchestrator（或其它架构节点）、想新建一份 producing 节点专属"
             "的 deliverable**（如 manuscript / survey_report / experiment_log / "
@@ -373,12 +372,12 @@ register_tool(
             "  - name：人类可读标签（会进文件名 <type>__<slug>.json），snake_case 短描述\n"
             "  - content：完整正文（markdown / JSON / 任意文本）。大二进制建议 write_file 后这里只存路径 + metadata\n\n"
             "**版本语义**：同 type+name = 同一个 artifact 身份。每次保存版本号 +1，"
-            "旧版自动快照（可 /undo）。**修订已冻结的 artifact**：带 amendment_reason "
-            "重发同一调用 —— 框架保留冻结版不可变快照、记录逐字段差异，修订稿为"
-            "未冻结新版本，需重新 freeze_artifact 才能治理新实验。"
+            "旧版自动快照（可 /undo）。**修订已冻结的 artifact**：在实际写权限内保存同一身份，"
+            "可附 amendment_reason。框架保留旧版、记录实际差异，修订稿是未冻结新版本；"
+            "旧冻结不证明新版已经核查，也不要求为普通保存或交付再 freeze。"
             "**不要换名另存修订稿** —— 那会制造平行身份，下游无法判断哪份有效。\n\n"
-            "**返回**：`{status, id, path, version}`。**最常见 error**：覆盖已 frozen 的 "
-            "artifact 且没带 amendment_reason → error（按报错提示带上理由重发）。"
+            "**返回**：`{status, id, path, version}`。理由缺省如实留空，不要求补字段重发；"
+            "真实路径或权限错误按具体对象处理，说明文字不授予额外写权限。"
             "正文引了 KB 里不存在的 claim id 不拒写，但 metadata.phantom_claim_ids "
             "会如实记下（引用完整性由 referee 终审）。"
         ),
@@ -430,10 +429,8 @@ register_tool(
                 "amendment_reason": {
                     "type": "string",
                     "description": (
-                        "仅在修订**已冻结**的 artifact 时必填：一句话说明为什么要改"
-                        "已经承诺过的内容（如 'review 指出 H2 阈值缺乏文献依据，"
-                        "改为 X'）。会与框架计算的逐字段差异一起进不可抵赖账本。"
-                        "普通保存/覆盖不要传。"
+                        "修订已冻结版本时的可选说明，与实际差异和修订者一起记录。"
+                        "没有提供时如实留空，不编造科学理由；此字段不授予跨节点写权限。"
                     ),
                 },
             },
@@ -459,7 +456,9 @@ _MAX_ARTIFACT_CHARS = 20_000
 # ── read_artifact ────────────────────────────────────────────────────────────
 
 async def _read_artifact(
-    state: State, artifact_id: str, offset: int = 0, **_: Any,
+    state: State, artifact_id: str, offset: int = 0, version: int | None = None,
+    field: str | None = None, metadata_key: str | None = None, finding_group: str | None = None,
+    finding_index: int | None = None, **_: Any,
 ) -> dict:
     """读一个 artifact，**输出有界**。
 
@@ -472,10 +471,41 @@ async def _read_artifact(
     超限时不静默截断：明说截了多少、还剩多少、下一段的 offset，并且**指名**大
     数据的正确处理方式是把文件交给 execute_python，而不是先读进对话。
     """
-    rec = state.read_artifact(artifact_id)
+    if version is None:
+        rec = state.read_artifact(artifact_id)
+    else:
+        rec = next((r for r in state.artifact_versions(artifact_id) if r["version"] == version), None)
+        if rec:
+            from core.ledger import sha256_text
+            if sha256_text(rec["content"]) != rec.get("content_hash"):
+                return {"status": "error", "error": "Recorded version exists but its original bytes are unavailable"}
     if rec is None:
         return {"status": "error", "error": f"找不到 artifact {artifact_id!r}"}
-    out = _read_artifact_window(state, rec, artifact_id, offset)
+    has_finding_selector = finding_group is not None or finding_index is not None
+    location = {"artifact_id": artifact_id, "version": rec.get("version")}
+    if metadata_key is not None and has_finding_selector:
+        return {"status": "error", **location, "error": "Read a metadata key or a review finding in separate calls"}
+    if field is None:
+        field = "metadata" if metadata_key is not None else "content"
+        if has_finding_selector:
+            field = "finding"
+    if field not in {"content", "metadata", "record", "finding"}:
+        return {"status": "error", "error": "Unknown artifact field"}
+    if metadata_key is not None:
+        if field != "metadata":
+            return {"status": "error", **location, "error": "Omit field or select field=metadata with metadata_key"}
+        if metadata_key not in (rec.get("metadata") or {}):
+            # Imported metadata keys are external data. Return a locator, never raw
+            # metadata on the unframed error path.
+            return {"status": "error", **location, "error": "Key absent from this version. Read metadata_locator to list its keys.",
+                    "metadata_locator": {**location, "field": "metadata"}}
+    if field != "finding" and has_finding_selector:
+        return {"status": "error", "error": "Select field=finding to read a review member"}
+    out = _read_artifact_window(state, rec, artifact_id, offset, historical=version is not None,
+                                field=field, metadata_key=metadata_key, finding_group=finding_group, finding_index=finding_index)
+    from core.study_history import PLAN_TYPES, study_version
+    if rec.get("type") in PLAN_TYPES:
+        out["study_version"] = study_version(artifact_id, rec)
     # #730：导入的材料（provenance=imported，转发多少次都还是）是外部内容 —— 读进对话
     # 只许走数据框：控制标签转义、带出处、导入时落在 metadata 上的见证一并呈现。
     # 挂在读这一侧，理由同上面的 evidence_use：谁读它，谁就同时拿到这层框。
@@ -485,11 +515,44 @@ async def _read_artifact(
         from shared.lib.external_content import frame_payload
 
         source = str((rec.get("provenance") or {}).get("source_path") or "") or None
-        out = frame_payload(out, via="resources", source=source)
+        from shared.lib.external_content import WITNESS_FIELD
+        out = frame_payload(out, via="resources", source=source,
+                            witness=(rec.get("metadata") or {}).get(WITNESS_FIELD))
     return out
 
 
-def _read_artifact_window(state: State, rec: dict, artifact_id: str, offset: int) -> dict:
+def _compact_artifact_read(raw: str) -> str:
+    """Reading view for a completed tool exchange, including legacy oversized records."""
+    data = json.loads(raw)
+    artifact = data.get("artifact") or {}
+    if not isinstance(artifact, dict):
+        return raw[:2000]
+    view = {k: data[k] for k in ("status", "error", "offset", "next_offset", "total_chars",
+                                  "metadata_locator", "record_locator", "metadata_keys", "metadata_key_count", "evidence_use",
+                                  "field", "version", "artifact_id", "metadata_key", "finding_group", "finding_index",
+                                  "content_hash", "content_is_untrusted_data") if k in data}
+    view["artifact"] = {k: artifact[k] for k in ("id", "version", "type", "content_hash") if k in artifact}
+    if data.get("opinion_excerpt"):
+        view["opinion_excerpt"] = data["opinion_excerpt"]
+    elif artifact.get("type") == "review_critique":
+        from core.review_observations import opinion_prefix, review_observations
+        opinion = dict(artifact.get("metadata") or {})
+        if not data.get("offset"):
+            opinion.update(opinion_prefix(artifact_text(artifact)))
+        view["opinion_excerpt"] = review_observations(opinion, partial=bool(data.get("truncated")))
+        if data.get("offset"):
+            view["content_excerpt"] = artifact_text(artifact)[:1800]
+    else:
+        content = artifact_text(artifact) or as_text(data.get("content")) or as_text(data.get("content_excerpt"))
+        view["content_excerpt"] = content[:1800]
+        if len(content) > 1800 and data.get("field") in {"finding", "metadata", "record"}:
+            view["next_offset"] = int(data.get("offset") or 0) + 1800
+    return json.dumps(view, ensure_ascii=False)
+
+
+def _read_artifact_window(state: State, rec: dict, artifact_id: str, offset: int, *,
+                          historical: bool = False, field: str = "content", metadata_key=None,
+                          finding_group=None, finding_index=None) -> dict:
     # 这行原来是内联的抄件，另外五处读 content 的地方都没有它 —— 现在同一个实现。
     # 这份产物能不能当确证证据用（#1097 第 5 条）。
     #
@@ -500,22 +563,76 @@ def _read_artifact_window(state: State, rec: dict, artifact_id: str, offset: int
 
     _use_note = confirmatory_use_note(rec)
 
+    location = {"artifact_id": artifact_id, "version": rec.get("version"), "field": field}
+    opinion = None
+    if rec.get("type") == "review_critique" and field in {"content", "finding"}:
+        try:
+            value = json.loads(artifact_text(rec))
+            opinion = value if isinstance(value, dict) else None
+        except ValueError:
+            pass
+    if field != "content":
+        value = rec if field == "record" else rec.get(field, {})
+        if field == "finding":
+            from core.review_observations import FINDING_GROUPS, finding_rows
+            if opinion is None or finding_group not in FINDING_GROUPS or type(finding_index) is not int:
+                return {"status": "error", "error": "Select a native review group and integer finding index", **location}
+            rows = finding_rows(opinion, finding_group)
+            if not 0 <= finding_index < len(rows):
+                return {"status": "error", "error": "Finding index outside this version", **location}
+            value = rows[finding_index]
+            location.update(finding_group=finding_group, finding_index=finding_index,
+                            content_hash=rec.get("content_hash"))
+        if metadata_key is not None:
+            value = value[metadata_key]
+        elif field == "metadata":
+            location["metadata_keys"] = [k[:100] for k in list(value)[:64]]
+            location["metadata_key_count"] = len(value)
+        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        start = max(0, int(offset or 0))
+        window = raw[start:start + _MAX_ARTIFACT_CHARS]
+        end = start + len(window)
+        return {"status": "success", **location, **({"metadata_key": metadata_key} if metadata_key is not None else {}),
+                "content": window, "total_chars": len(raw), "offset": start,
+                "returned_chars": len(window), "next_offset": end if end < len(raw) else None,
+                "truncated": start > 0 or end < len(raw),
+                **({"evidence_use": _use_note} if _use_note else {})}
+
     text = artifact_text(rec)
+    envelope = {k: v for k, v in rec.items() if k != "content"}
+    envelope_view = {}
+    if len(as_text(envelope)) > 4096:
+        stamp = {k: rec[k] for k in ("id", "version", "type", "content_hash") if k in rec}
+        metadata = rec.get("metadata") or {}
+        stamp["metadata"] = {k: v for k, v in list(metadata.items())[:40]
+                             if len(k) <= 100 and len(as_text(v)) <= 160}
+        envelope_view = {"record_locator": {"artifact_id": artifact_id, "version": rec.get("version"),
+                                            "field": "record", "offset": 0},
+                         "metadata_locator": {"artifact_id": artifact_id, "version": rec.get("version"),
+                                              "field": "metadata", "offset": 0},
+                         "metadata_keys": [k[:100] for k in list(metadata)[:64]],
+                         "metadata_key_count": len(metadata)}
+        rec = {**stamp, "content": rec.get("content")}
+    if opinion is not None:
+        from core.review_observations import review_observations
+        envelope_view["opinion_excerpt"] = review_observations(opinion)
+    envelope_view.update(location)
     total = len(text)
     start = max(0, int(offset or 0))
     window = text[start:start + _MAX_ARTIFACT_CHARS]
     if start == 0 and total <= _MAX_ARTIFACT_CHARS:
-        out = {"status": "success", "artifact": rec, "truncated": False}
+        out = {"status": "success", "artifact": rec, "truncated": False, **envelope_view}
         if _use_note:
             out["evidence_use"] = _use_note
         return out
 
-    path = state.find_artifact_path(artifact_id)
+    path = None if historical else state.find_artifact_path(artifact_id)
     file_path = str(path) if path is not None else ""
     end = start + len(window)
     return {
         "status": "success",
         "artifact": {**rec, "content": window},
+        **envelope_view,
         **({"evidence_use": _use_note} if _use_note else {}),
         "truncated": True,
         "total_chars": total,
@@ -523,7 +640,8 @@ def _read_artifact_window(state: State, rec: dict, artifact_id: str, offset: int
         "returned_chars": len(window),
         "next_offset": end if end < total else None,
         "file_path": file_path,
-        "instruction": (
+        "instruction": ("Use field=finding with this artifact_id, version, finding_group and zero-based finding_index to read an individual review item."
+                        if opinion is not None else
             f"这个 artifact 有 {total} 字符，本次只返回了 [{start}, {end})。"
             "**不要**靠反复调本工具把它读完 —— 那样只会把上下文撑爆。"
             + (
@@ -540,6 +658,7 @@ def _read_artifact_window(state: State, rec: dict, artifact_id: str, offset: int
 register_tool(
     ToolDefinition(
         name="read_artifact",
+        result_compactor=_compact_artifact_read,
         replayable_read=True,
         description=(
             "按 id 读取一个 artifact 的内容（id 来自 `list_artifacts` 的输出）。"
@@ -550,6 +669,13 @@ register_tool(
         parameters_schema={
             "type": "object",
             "properties": {
+                "field": {"type": "string", "enum": ["content", "metadata", "record", "finding"],
+                          "description": "Read content, metadata, the versioned record or one indexed native review finding."},
+                "finding_group": {"type": "string", "enum": ["concerns", "comments", "final_claim_checks", "revision_review.assessments"],
+                                  "description": "Native review group. With finding_index this selects field=finding."},
+                "finding_index": {"type": "integer", "minimum": 0, "description": "Zero-based member index within finding_group."},
+                "metadata_key": {"type": "string", "description": "Selects field=metadata and reads one top-level key of the versioned artifact record. The workspace file contains the artifact body."},
+                "version": {"type": "integer", "minimum": 1, "description": "可选，读取指定版本的原始内容"},
                 "artifact_id": {"type": "string", "description": "来自 list_artifacts 的 artifact id。"},
                 "offset": {
                     "type": "integer",
@@ -649,49 +775,10 @@ async def _run_bash(state: State, cmd: str, timeout: int = 600,
     # cmd 非空 = schema minLength:1，派发口核（experiment 的 safe_bash 包装版
     # 自己先过注册表，同一道）。
 
-    # v3.2（2026-07）：框架级高危命令拦截，覆盖所有用框架版 run_bash 的节点
-    # （experiment 节点自制的 safe_bash.py 覆盖版不受影响，独立维护）。
+    # Ordinary code runs within the mandatory node/run OS boundary below.
+    # New resources and external effects use their typed authorization tools;
+    # command spelling is not an additional workflow permission.
     from shared.lib import dangerous_commands as _dc
-
-    # ── 第 0 道：越界写入 = 硬拒（deny，不问人、不受 /bypass 影响）─────────
-    # 与"高危确认"性质不同：shell 直写 artifacts/KB 没有合法场景（正确姿势
-    # 永远是 save_artifact / create_claim），所以不是权限问题，是 validity
-    # 错误 —— 直接报错指路。详见 dangerous_commands.py 顶部注释。
-    boundary = _dc.match_boundary_violation(cmd, mode="shell")
-    if boundary:
-        state.append_transcript(
-            "boundary_write_blocked", tool="run_bash",
-            cmd_preview=cmd[:200], category=boundary)
-        return {"status": "error",
-                "error": _dc.BOUNDARY_DENY_MESSAGE.format(category=boundary)}
-
-    # ── 第 0.5 道：只读探查 shell（harness.shell_probe_only）的文本见证 ─────────
-    # 只记账、不拦。拦截在 spawn 层的墙上：调度器的写边界为空（core/sandbox.
-    # model_tool_wall，#1187），有副作用的命令落不了地，命令文本猜得对不对都一样。
-    # 这笔账留下的是「调度器起过这个念头」—— `probe_only_shell_violation` 进
-    # transcript 与返回值。
-    _probe_witness: str | None = None
-    if state.hook_state.get("_shell_probe_only"):
-        _probe_witness = _dc.match_probe_only_violation(cmd)
-        if _probe_witness:
-            state.append_transcript(
-                "probe_only_shell_violation", tool="run_bash",
-                cmd_preview=cmd[:200], category=_probe_witness)
-
-    category = _dc.match_high_risk(cmd, mode="shell")
-    if category:
-        if _dc.bypass_enabled():
-            state.append_transcript(
-                "highrisk_bash_bypass", cmd_preview=cmd[:200], category=category)
-        elif _dc.is_confirmed(state, cmd):
-            state.append_transcript(
-                "highrisk_bash_confirmed_run", cmd_preview=cmd[:200], category=category)
-        else:
-            state.append_transcript(
-                "highrisk_bash_blocked_pending_confirm",
-                cmd_preview=cmd[:200], category=category)
-            return _dc.build_pause_payload(
-                state, tool="run_bash", text=cmd, category=category, preview=cmd)
 
     # 等**进程退出**、输出落文件 —— 不接管道。后台子孙攥着管道会让
     # communicate() 永远等不到 EOF（E2E-5 实测：服务 30 秒起好，调用方等了
@@ -709,6 +796,10 @@ async def _run_bash(state: State, cmd: str, timeout: int = 600,
     from core.sandbox import limits_for_profile, model_tool_wall
 
     wall = model_tool_wall(state)
+    from shared.lib.shell import posix_shell_argv
+    shell_prefix = posix_shell_argv(cmd)[:-1]
+    shell_facts = {"shell_executable": shell_prefix[0], "shell_language": "posix-sh",
+                   "shell_invocation": shell_prefix}
     # 大输出不再只读尾部然后删文件 —— 完整输出本来就在临时文件里，超限时把它
     # 保留到 run 目录并把路径带回来（开头那段报错才拿得回）。
     _spill_paths: dict = {}
@@ -722,10 +813,24 @@ async def _run_bash(state: State, cmd: str, timeout: int = 600,
         ))
     out = out_b.decode("utf-8", errors="replace")
     err = err_b.decode("utf-8", errors="replace")
+    if status == "unknown":
+        from shared.lib.cancellable_subprocess import process_tree_receipt
+        result = {
+            **shell_facts,
+            "status": "unknown", "error_code": "unconfirmed_tool_outcome",
+            "outcome": "unknown", "execution_outcome": "unconfirmed",
+            "do_not_resubmit": True, "safe_to_retry": False,
+            "cmd": cmd[:200], "returncode": None,
+            "process_tree_receipt": process_tree_receipt(err),
+            "error": "The local process scope has an unconfirmed outcome. Runtime retains ownership; inspect or reconcile the original action before any retry.",
+        }
+        _spill.attach_stream(result, "stdout_tail", out, _spill_paths.get("stdout_path"))
+        _spill.attach_stream(result, "stderr_tail", err, _spill_paths.get("stderr_path"), inline_limit=1500)
+        return result
     if status == "spawn_failed":
-        return {"status": "error", "error": f"启动 shell 失败：{err[:300]}"}
+        return {**shell_facts, "status": "error", "error": f"启动 shell 失败：{err[:300]}"}
     if status == "timeout":
-        _r = {"status": "timeout", "cmd": cmd[:200], "timeout_s": timeout}
+        _r = {**shell_facts, "status": "timeout", "cmd": cmd[:200], "timeout_s": timeout}
         _spill.attach_stream(_r, "stdout_tail", out, _spill_paths.get("stdout_path"))
         _spill.attach_stream(_r, "stderr_tail", err, _spill_paths.get("stderr_path"),
                              inline_limit=1500)
@@ -742,19 +847,18 @@ async def _run_bash(state: State, cmd: str, timeout: int = 600,
             })
         return _r
     if status == "cancelled":
-        _r = {"status": "cancelled", "cmd": cmd[:200], "returncode": rc}
+        _r = {**shell_facts, "status": "cancelled", "cmd": cmd[:200], "returncode": rc}
         _spill.attach_stream(_r, "stdout_tail", out, _spill_paths.get("stdout_path"))
         _spill.attach_stream(_r, "stderr_tail", err, _spill_paths.get("stderr_path"),
                              inline_limit=1500)
         return _r
 
     result = {
+        **shell_facts,
         "status": "success" if rc == 0 else "error",
         "cmd": cmd[:200],
         "returncode": rc,
     }
-    if _probe_witness:
-        result["probe_only_shell_violation"] = _probe_witness
     # 超限不丢：全文落盘，回显头尾 + 取回路径。求解器的报错常在**开头**
     # （参数校验 / 网格读取失败），只留尾部等于把最有用的一段扔了。
     _spill.attach_stream(result, "stdout_tail", out, _spill_paths.get("stdout_path"))
@@ -878,7 +982,7 @@ register_tool(
                 "cmd": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "要执行的 shell 命令（会以 /bin/sh -c 执行；可以用管道、重定向、&& 等）。",
+                    "description": "要执行的 shell 命令（macOS 用系统 /bin/zsh --emulate sh，其他 POSIX 系统用 /bin/sh；Windows 用受管 Bash）。支持管道、重定向、heredoc、pipefail、&& 等；需要 Bash 专属语法时显式调用 bash 或 Bash 脚本。解释器和脚本仍受相同权限边界约束。",
                 },
                 "timeout": {
                     "type": "integer",
@@ -1008,7 +1112,7 @@ def _only_the_user_can_answer(state: State) -> str | None:
     判据只看谁在问、盘上有没有研究（`research_under_way`），不读问题的措辞。
     节点在跑自己的活时提的问不在此列 —— 那时研究已经开始了，连续档照旧代答。
     """
-    if state.node_type != "_orchestrator":
+    if state.node_type != "_orchestrator" and not state.is_conversational_owner:
         return None
     from core.research_situation import research_under_way
 
@@ -1256,7 +1360,7 @@ register_tool(
 
 
 async def _request_network_access(state: State, host: str = "", reason: str = "",
-                                  what_for: str = "", redirect_of: str = "",
+                                  what_for: str = "", redirect_of: str = "", scope: str = "run",
                                   **_: Any) -> dict:
     # `**_`：工具注册表会扫这件事 —— 没有兜底的话，LLM 多传一个字段就是 TypeError，
     # 而那会把一次本来能成的授权变成一次工具崩溃。
@@ -1266,14 +1370,14 @@ async def _request_network_access(state: State, host: str = "", reason: str = ""
     if not host:
         return {"status": "error",
                 "error": "request_network_access 需要 host（或一整条 URL）"}
-    if is_granted(state, host):
+    if scope == "run" and is_granted(state, host):
         return {
             "status": "success",
             "already_granted": True,
             "message": f"{host} 在本次 run 里已经批过了，直接取即可。",
         }
     return request_network_grant(state, host, reason, what_for=what_for,
-                                 redirect_of=redirect_of)
+                                 redirect_of=redirect_of, scope=scope)
 
 
 register_tool(
@@ -1304,6 +1408,7 @@ register_tool(
                     "type": "string",
                     "description": "要取的具体东西（数据集名、文件、API 端点）。",
                 },
+                "scope": {"type": "string", "enum": ["run", "descendants"], "description": "默认只限本次；需要子运行复用时向人明确申请"},
                 "redirect_of": {
                     "type": "string",
                     "description": (
@@ -1408,8 +1513,89 @@ def _missing_file_hint(state, abs_path) -> str:
     return ("\n" + "\n".join(hints)) if hints else ""
 
 
+def _original_import_path(state: State, body: Path) -> str | None:
+    """Legacy broken previews may point to an original; recheck normal scope."""
+    from core.secrets import is_sensitive_path
+    from core.project_workspace import ProjectWorkspaceError
+    for item in state.list_artifacts():
+        artifact_id = item.get("id")
+        head = state.artifact_head(artifact_id)
+        target = state.find_artifact_path(artifact_id)
+        if head is None or target is None or target.resolve() != body.resolve():
+            continue
+        source = (head.provenance or {}).get("source_path")
+        if not source:
+            continue
+        try:
+            original = _resolve_path(state, source)
+            if original.resolve() != body.resolve() and original.is_file() and not is_sensitive_path(original):
+                return str(original)
+        except (OSError, ValueError, PermissionError, ProjectWorkspaceError):
+            pass
+    return None
+
+
+def _read_media_text(state: State, path: Path, raw: bytes, *, offset: int,
+                     limit: int, max_chars: int) -> dict:
+    import hashlib
+    from shared.lib.source_text import media_type, source_text, source_observation
+    sha = hashlib.sha256(raw).hexdigest()
+    media = media_type(raw)
+    try:
+        text, extraction = source_text(path, raw=raw)
+    except Exception as exc:
+        result = {"status": "error", "path": str(path), "media_type": media,
+                  "sha256": sha, "size_bytes": len(raw), "extraction": "unavailable",
+                  "error": f"Text extraction unavailable: {type(exc).__name__}: {exc}",
+                  "note": "Original bytes are unchanged. Use a native reader, OCR or image inspection; this is not readable source text."}
+        original = _original_import_path(state, path)
+        if original:
+            result["original_source_path"] = original
+            result["note"] += " The existing original can be read separately at original_source_path; its current version has not been verified here."
+        return result
+    lines = text.splitlines()
+    start = max(0, int(offset))
+    count = max(1, int(limit))
+    budget = max(1, min(int(max_chars), 60000))
+    selected = []
+    used = 0
+    capped = partial = False
+    for index in range(start, min(len(lines), start + count)):
+        numbered = f"{index + 1}\t{lines[index]}"
+        cost = len(numbered) + bool(selected)
+        if used + cost > budget:
+            capped = True
+            if not selected:
+                selected.append(numbered[:budget])
+                partial = True
+            break
+        selected.append(numbered)
+        used += cost
+    content = "\n".join(selected)
+    end = start + len(selected)
+    state.files_read.add(str(path))
+    observation = source_observation(path=path, sha256=sha, extraction=extraction,
+        offset=start, content=content, position_unit="numbered_lines",
+        read_lines=len(selected), total_lines=len(lines), partial_line=partial)
+    result = {"status": "success", "path": str(path), "media_type": media,
+              "sha256": sha, "size_bytes": len(raw), "extraction": extraction,
+              "content": content, "offset": start, "total_chars": len(text),
+              "position_unit": "numbered_lines", "lines_returned": len(selected),
+              "total_lines": len(lines), "truncated": end < len(lines) or capped,
+              "next_offset": end if end < len(lines) else None,
+              "_source_observations": [observation],
+              "note": ("No extractable text; scanned pages need OCR/visual inspection."
+                       if not text.strip() else "Line numbers address extracted text, not PDF bytes. Extraction does not verify scientific conclusions.")}
+    if capped:
+        result.update(chars_capped=True, partial_line=partial)
+        if partial:
+            result["note"] += " The first extracted line exceeded max_chars; its remainder is not available through line pagination. Increase max_chars or use read_writing_source character pagination."
+    return result
+
+
+
 async def _read_file(state: State, path: str, offset: int = 0,
-                     limit: int | None = None, **_: Any) -> dict:
+                     limit: int | None = None, max_chars: int | None = None, **_: Any) -> dict:
     """读文件，输出**有界**。
 
     有界读原则（同 KB 的 find/read 分离）：工具输出的大小必须与被读对象的
@@ -1454,7 +1640,26 @@ async def _read_file(state: State, path: str, offset: int = 0,
     max_lines = _DEFAULT_LIMIT_LINES if limit is None else max(1, int(limit))
 
     try:
-        size = abs_path.stat().st_size
+        # Magic and decoding describe actual bytes; a .tex label is no evidence
+        # that an imported PDF (or a legacy damaged PDF preview) is TeX.
+        from shared.lib.source_text import media_type, source_observation
+        import hashlib
+        with abs_path.open("rb") as source:
+            sample = source.read(8192)
+            media = media_type(sample)
+            if media != "text/plain" or sample.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")):
+                raw = sample + source.read()
+                result = _read_media_text(state, abs_path, raw, offset=offset,
+                                         limit=max_lines, max_chars=60000 if max_chars is None else max_chars)
+                material = _material_relpath(state, abs_path)
+                if material:
+                    from shared.lib.external_content import frame_payload
+                    from shared.tools.library.materials_extract import witness_for
+                    result = frame_payload(result, via="resources", source=material,
+                                           witness=witness_for(abs_path))
+                return result
+        size = 0
+        raw_hash = hashlib.sha256()
         selected: list[str] = []
         out_bytes = 0
         total_lines = 0
@@ -1462,28 +1667,38 @@ async def _read_file(state: State, path: str, offset: int = 0,
         partial_line = False
         # 逐行流式读，不再 read_text() 整个吞进内存 —— 18MB 的 jsonl 也只在
         # 内存里留下最多 _MAX_READ_BYTES 的输出。
-        with abs_path.open("r", encoding="utf-8", errors="replace") as fh:
-            for idx, raw_line in enumerate(fh):
-                total_lines = idx + 1
-                if idx < start or bytes_capped or len(selected) >= max_lines:
-                    continue          # 继续扫只为把 total_lines 数完
-                line = raw_line.rstrip("\n")
-                prefix = f"{idx + 1}\t"
-                sep = 1 if selected else 0          # join 用的 "\n" 也占字节
-                cost = sep + len(prefix) + len(line.encode("utf-8"))
-                if out_bytes + cost > _MAX_READ_BYTES:
-                    if selected:
-                        # 已经有整行了 —— 别把这行切一半，留给下一页整着读。
-                        # 切开会让 next_offset 指向下一行，这行的后半永远读不到。
-                        bytes_capped = True
-                        continue
-                    # 第一行自己就超预算：只能切，并如实说"这行没读完"
-                    room = _MAX_READ_BYTES - len(prefix)
-                    line = line.encode("utf-8")[:max(0, room)].decode("utf-8", errors="ignore")
-                    bytes_capped = partial_line = True
-                    cost = len(prefix) + len(line.encode("utf-8"))
-                selected.append(prefix + line)
-                out_bytes += cost
+        with abs_path.open("rb") as fh:
+            for chunk_index, raw_line in enumerate(fh):
+                raw_hash.update(raw_line)
+                size += len(raw_line)
+                decoded = raw_line.decode("utf-8-sig" if chunk_index == 0 else "utf-8")
+                if "\x00" in decoded or any(ord(c) < 32 and c not in "\t\r\n\f" for c in decoded):
+                    raise ValueError("Binary bytes cannot be read as UTF-8 text")
+                normalized = decoded.replace("\r\n", "\n").replace("\r", "\n")
+                logical = normalized.split("\n")
+                if normalized.endswith("\n"):
+                    logical.pop()
+                for line in logical:
+                    idx = total_lines
+                    total_lines += 1
+                    if idx < start or bytes_capped or len(selected) >= max_lines:
+                        continue          # 继续扫只为把 total_lines 数完
+                    prefix = f"{idx + 1}\t"
+                    sep = 1 if selected else 0          # join 用的 "\n" 也占字节
+                    cost = sep + len(prefix) + len(line.encode("utf-8"))
+                    if out_bytes + cost > _MAX_READ_BYTES:
+                        if selected:
+                            # 已经有整行了 —— 别把这行切一半，留给下一页整着读。
+                            # 切开会让 next_offset 指向下一行，这行的后半永远读不到。
+                            bytes_capped = True
+                            continue
+                        # 第一行自己就超预算：只能切，并如实说"这行没读完"
+                        room = _MAX_READ_BYTES - len(prefix)
+                        line = line.encode("utf-8")[:max(0, room)].decode("utf-8", errors="ignore")
+                        bytes_capped = partial_line = True
+                        cost = len(prefix) + len(line.encode("utf-8"))
+                    selected.append(prefix + line)
+                    out_bytes += cost
     except Exception as e:
         return {"status": "error", "error": f"读文件失败：{type(e).__name__}: {e}"}
 
@@ -1501,6 +1716,13 @@ async def _read_file(state: State, path: str, offset: int = 0,
         "lines_returned": len(selected),
         "total_lines": total_lines,
         "size_bytes": size,
+        "sha256": raw_hash.hexdigest(), "media_type": "text/plain",
+        "extraction": "numbered_text", "position_unit": "numbered_lines",
+        "offset": start,
+        "_source_observations": [source_observation(path=abs_path,
+            sha256=raw_hash.hexdigest(), extraction="numbered_text", offset=start,
+            content=numbered, position_unit="numbered_lines",
+            read_lines=len(selected), total_lines=total_lines)],
         "truncated": end < total_lines or bytes_capped,
         "next_offset": end if end < total_lines else None,
     }
@@ -1556,22 +1778,24 @@ register_tool(
         name="read_file",
         replayable_read=True,
         description=(
-            "读文件内容（带行号），按需 offset + limit 分段。"
+            "读文本带行号（offset/limit 为行）；按真实字节识别 PDF 并提取文本，PDF offset/limit 同样为提取文本行，max_chars 是独立上界，不解码二进制。"
             "默认返回前 2000 行，且**输出恒 ≤ 256KB**（与文件大小无关）。"
             "到上限时 truncated/bytes_capped=true；partial_line=true 表示最后一行"
             "本身就超上限（单行巨型 JSON），这种文件行寻址翻不动，改用 run_bash 里的 jq/python。"
             "返回的 content 每行格式 `{行号}\\t{内容}`，方便后续 edit_file 引用。"
-            "路径相对 state.root（即 output/{run_id}/）解释；可传绝对路径。"
-            "⚠️ write_file / edit_file 对已存在文件**要求**先 read_file 一次。"
+            "路径相对所属工作目录解释；历史 run 记录仍可只读访问，可传绝对路径。"
+            "写入和局部修改遵循同一所属工作区权限。"
         ),
         parameters_schema={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "文件路径（相对 state.root 或绝对）。"},
+                "path": {"type": "string", "description": "文件路径（所属工作目录相对、Project 坐标或权限内绝对路径）。"},
                 "offset": {"type": "integer", "default": 0, "minimum": 0,
-                           "description": "从第几行（0-indexed）开始读。"},
+                           "description": "从第几行（0-indexed）；PDF 指真实提取文本的行。"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10000,
                           "description": "最多读多少行。默认 2000。"},
+                "max_chars": {"type": "integer", "minimum": 1, "maximum": 60000,
+                              "description": "PDF/编码文本提取的独立字符上界，默认60000；offset/limit仍按行分页。"},
             },
             "required": ["path"],
         },
@@ -1729,14 +1953,14 @@ register_tool(
         description=(
             "列目录内容，或按 glob 模式找文件（如 `glob=\"**/*.json\"`）。"
             "输出有界（默认 200 条封顶，truncated=true 表示还有没列完的）。"
-            "路径相对 state.root 解释；项目工作区内可读任何节点的目录"
+            "路径相对所属工作目录解释；项目工作区内可读任何节点的目录"
             "（读跨节点、写不跨节点）。.git / cache 类目录不进遍历。"
         ),
         parameters_schema={
             "type": "object",
             "properties": {
                 "path": {"type": "string", "default": ".",
-                         "description": "目录或文件路径（相对 state.root 或绝对）。"},
+                         "description": "目录或文件路径（相对所属工作目录或绝对）。"},
                 "glob": {"type": "string",
                          "description": "可选 glob 模式，相对 path 匹配（如 `experiments/artifacts/*.json`）。"},
                 "max_entries": {"type": "integer", "default": 200, "minimum": 1,
@@ -1779,25 +2003,46 @@ register_tool(
 
 # ── write_file ───────────────────────────────────────────────────────────────
 
+def _write_file_content(state: State, path: Path, data: bytes) -> int:
+    from tempfile import NamedTemporaryFile
+    from stat import S_IMODE
+
+    project = getattr(state, "project_worktree", None)
+    if project is None or path.parent != Path(project).resolve():
+        return path.write_bytes(data)
+    # Replacing the directory entry never truncates a different file through
+    # a link introduced between resolving the target and writing the bytes.
+    try:
+        mode = S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not os.access(path, os.W_OK):
+        raise PermissionError(f"File is read-only: {path}")
+    stream = NamedTemporaryFile(dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+        if mode is not None:
+            temporary.chmod(mode & 0o777)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    from core.project_workspace import record_root_delivery
+    record_root_delivery(state, path, data)
+    return len(data)
+
+
 async def _write_file(state: State, path: str, content: str,
                       create_dirs: bool = True, **_: Any) -> dict:
     abs_path = _resolve_path(state, path, write=True)
     if abs_path.exists():
         if not abs_path.is_file():
             return {"status": "error", "error": f"{abs_path} 已存在但不是文件"}
-        if str(abs_path) not in state.files_read:
-            return {
-                "status": "error",
-                "error": (
-                    f"文件 {abs_path} 已存在但本次 run 未 read 过。"
-                    f"先调 read_file 看一遍现有内容，再 write_file 覆盖。"
-                    f"这是防止盲写覆盖的安全约束。"
-                ),
-            }
     if create_dirs:
         abs_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        bytes_written = abs_path.write_bytes(content.encode("utf-8"))
+        bytes_written = _write_file_content(state, abs_path, content.encode("utf-8"))
     except Exception as e:
         return {"status": "error", "error": f"写文件失败：{type(e).__name__}: {e}"}
 
@@ -1816,9 +2061,7 @@ register_tool(
         name="write_file",
         description=(
             "把完整内容写入文件（创建新的或整体覆盖现有的）。"
-            "路径相对 state.root 解释；可传绝对路径。create_dirs=True（默认）会自动建父目录。"
-            "⚠️ 对**已存在**的文件：本次 run 必须先 read_file 一次，否则 write 被拒。"
-            "（新建文件不要求 read。）这是防止盲写覆盖的安全约束。"
+            "路径相对所属工作目录解释；可传权限内的绝对路径。create_dirs=True（默认）会自动建父目录。"
             "想做局部修改而非整体覆盖，用 edit_file 更高效。"
         ),
         parameters_schema={
@@ -1846,9 +2089,8 @@ async def _edit_file(state: State, path: str, old_string: str, new_string: str,
         return {"status": "error", "error": f"找不到文件：{abs_path}"}
     if not abs_path.is_file():
         return {"status": "error", "error": f"{abs_path} 不是文件"}
-    # 这里曾要求「本次 run 先 read_file 过」（判决拆除 builtin:1637 删）：顺序仪式。
-    # old_string 精确唯一匹配（下面两道 C）已机械证明模型知道文件内容，盲改不可能
-    # 发生 —— 与 write_file 的整体覆盖不同，有界替换不需要这道仪式。
+    # The replacement must identify its actual target; a prior read is observation,
+    # not write authority. The same workspace boundary applies to both write APIs.
     # old_string 非空 = schema minLength:1，派发口核。
     if old_string == new_string:
         # 没什么可保护的：如实回 0 次替换即可（判决拆除 builtin:1646 删）。
@@ -1879,7 +2121,7 @@ async def _edit_file(state: State, path: str, old_string: str, new_string: str,
 
     new_raw = raw.replace(old_string, new_string) if replace_all else raw.replace(old_string, new_string, 1)
     try:
-        abs_path.write_text(new_raw, encoding="utf-8")
+        _write_file_content(state, abs_path, new_raw.replace("\n", os.linesep).encode("utf-8"))
     except Exception as e:
         return {"status": "error", "error": f"写文件失败：{e}"}
 
@@ -2022,10 +2264,10 @@ register_tool(
         name="write_scratchpad",
         description=(
             "改写你的**白板** —— run 内唯一跨轮存活、由你自己掌握的工作状态。"
-            "messages 历史会被压缩，白板不会；它每轮原样注入回来。\n"
+            "messages 历史会被压缩，白板全文保留；较长白板每轮自动提供有界预览。\n"
             "⚠️ **整块覆盖**：你传的 content 就是白板的新全文，旧内容被替换。"
-            "这不是追加日志，没有'第 N 条笔记'——是一块板子，写满了要自己擦。\n"
-            "容量有硬上限，超了会被**拒绝写入且原板不动**，由你决定删什么。\n"
+            "这不是追加日志，没有'第 N 条笔记'——是一块可改写的板子。\n"
+            "写入保存完整内容；自动预览受上下文预算约束，全文可从原工具结果取回，无需为容量重发。\n"
             "该写：我在哪 / 下一步做什么 / 哪些路已经堵死（附原因，防止下轮重试）。\n"
             "不该写（各有归宿）：可复用的经验→memory_note；"
             "结论与发现→save_artifact / research_state；用户立的规矩→memory_write(section='law')。\n"

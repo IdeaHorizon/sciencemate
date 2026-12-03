@@ -29,6 +29,7 @@ export const ARTIFACT_KIND_LABEL: Record<string, Phrase> = {
   clean_results: { zh: "结果数据", en: "Clean results" },
   observation_results: { zh: "观测结果", en: "Observation results" },
   dataset_snapshot: { zh: "数据集快照", en: "Dataset snapshot" },
+  planned_task_proposal: { zh: "研究任务提案", en: "Proposed research tasks" },
   analysis_report: { zh: "分析报告", en: "Analysis report" },
   review_report: { zh: "审稿报告", en: "Review report" },
   figure: { zh: "图", en: "Figure" },

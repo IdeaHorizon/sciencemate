@@ -12,7 +12,6 @@ output/{run_id}/ 下。owner 可以直接 `cat` JSON 文件来检查。
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
@@ -23,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from core.cancellation import Execution
 from core import artifact_provenance as _provenance
 from core.paths import (
     org_root as _paths_org_root,
@@ -61,8 +61,8 @@ def _org_root() -> Path:
 # 哪些 entity 默认存在 org 层（跨项目共享）；其它默认项目层
 # 注：skill 不在 KB 里（独立系统，folder + SKILL.md），不放这里
 
-# Phase B (v0.3.2+)：vector index 懒初始化 flag —— 进程内单次 rebuild_if_needed
-# 用 dict 而不是 bool 以支持每 scope (org / project) 独立初始化
+# Legacy internal import compatibility only. Health is checked per scope on reads/writes;
+# this dictionary no longer authorizes bypassing index freshness checks.
 _SEMANTIC_INDEX_INITIALIZED: dict[str, bool] = {}
 
 
@@ -125,6 +125,7 @@ class State:
     project_root: Path | None = None           # 项目持久化目录（derived 自 project_id）
     tenant_id: str | None = None             # 平台运行身份；CLI/local 默认 None
     session_id: str | None = None            # 平台 Session；run-local 状态隔离键
+    is_conversational_owner: bool = False   # Session authority is independent of scientific role.
     # App Server freezes these before dispatch. Containers are disposable
     # materializations; child states inherit this capability unchanged.
     platform_attempt_id: str | None = None
@@ -161,11 +162,7 @@ class State:
     # Process-owner capabilities.  Node inputs and LLM tool arguments cannot
     # mutate this trust boundary.
     runtime_capabilities: frozenset[str] = field(default_factory=frozenset)
-    # cancel_node 的即时抢占信号（2026-07-14）：与 hook_state["kill_signal"] 并存——
-    # 后者供 agent_loop turn_start 边界检查；这个 Event 供正在阻塞等待子进程的
-    # run_bash 类工具立刻响应，不用等 timeout 参数到期。同一 State 对象引用贯穿
-    # pause/resume 全程（core/pause.py 注册表按引用存取），故跨暂停恢复依然有效。
-    kill_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+    execution: Execution = field(default_factory=Execution, repr=False, compare=False)
     # 白板：run 内跨轮工作状态。**覆盖语义** —— 一块板子，不是一本日志。
     # 语义、容量、渲染全在 core/whiteboard.py（唯一真相源）。
     # 类型从 list[str] 改成 str（2026-08-13）：旧的追加日志涨到 639 条 / 50KB，
@@ -320,7 +317,7 @@ class State:
             return None
         from core.ledger import workspace_store
 
-        return workspace_store(worktree, snapshot_dir=self.root / "versions")
+        return workspace_store(worktree, snapshot_dir=Path(worktree) / ".research/runtime/record-versions")
 
     def _stores(self) -> "list[RecordStore]":
         """读的顺序：工作区账本在前（协作总线），run 本地在后。"""
@@ -353,11 +350,15 @@ class State:
                 return head
         return None
 
+    from core.workspace_runtime import artifact_transaction
+
+    @artifact_transaction
     def save_artifact(self, artifact_type: str, name: str, content: str,
                       metadata: dict | None = None,
                       provenance: dict | None = None,
                       amendment_reason: str | None = None,
-                      _write_capability: object | None = None) -> dict:
+                      _write_capability: object | None = None,
+                      _body_format: str | None = None) -> dict:
         """provenance=None → 本 run 自己产的（默认，行为同以前）。
 
         转发/回填/导入的调用方**必须**传 —— 否则接收方会被记成产出方，
@@ -382,14 +383,11 @@ class State:
             artifact_type=artifact_type,
             capability=_write_capability,
             provenance=provenance,
+            metadata=metadata,
         )
 
-        # 图上印的数必须等于它声称的出处（#439）。挂在这里而不是冻结门或
-        # writing：research_runs/ 下真跑的 figure 记录 195 份、冻结过 0 份；
-        # 重建后的 writing 只读盘上的图文件。每张图都走、又归框架的只有落账
-        # 这一步（理由全文见 value_check_at_mint）。对不上 → 抛
-        # FigureContradictsItsSource，记录不落账，render_figure 把两个数原样
-        # 交回作者；没声明 → 缺席落进记录（annotated_values_check），不拦。
+        # 可选数值核对记录实际观察。缺失、定位失败和不同值均披露，
+        # 不成为保存许可，也不要求重跑已经完成的渲染。
         # 只核**本 run 新铸**的（provenance=None）：转发/导入是在搬一份既有记录，
         # 接收方 run 里未必读得到出处，那不是这份记录的矛盾。
         if (artifact_type == "figure" and provenance is None
@@ -401,27 +399,57 @@ class State:
 
         from core import ledger as _ledger
 
+        if _body_format is not None and not _provenance.is_imported({"provenance": provenance}):
+            raise ValueError("Explicit body format is only for host-imported source previews")
         artifact_id = f"{artifact_type}__{_slug(name)}"
         store, directory = self._store_for(artifact_type)
         existing = store.head(artifact_id)
+        _, body_target = store.write_target(artifact_id=artifact_id,
+            artifact_type=artifact_type, content=content, directory=directory,
+            body_format=_body_format)
+        # Runtime records remain host-owned. Explicit read-only mount facts
+        # still apply to their actual target, independently of quality/freeze.
+        if isinstance(self.sandbox_manifest, dict):
+            from core.sandbox import parse_manifest, _effective_mode
+            mounts = [(Path(path), mode) for path, mode in parse_manifest(self.sandbox_manifest).mounts]
+            protected_targets = [body_target]
+            if existing is not None and _body_format is not None:
+                protected_targets.append(store.abs_path(existing))
+            if any(_effective_mode(mounts, target) == "ro" for target in protected_targets):
+                raise PermissionError("Artifact body is inside an explicitly read-only path")
+        if self.project_worktree is not None and body_target.is_relative_to(Path(self.project_worktree).resolve()):
+            from core.side_effect_contract import promised_read_only, refuse_user_source_write
+            refuse_user_source_write(promised_read_only(self), body_target.relative_to(Path(self.project_worktree).resolve()).as_posix())
         if existing is not None:
             artifact_id = existing.artifact_id
+            from .artifact_delivery import SUBMISSION_FIELD
+            if SUBMISSION_FIELD in existing.metadata and SUBMISSION_FIELD not in metadata:
+                # A generic edit invalidates submission. Keep that fact even
+                # when this identity has an older frozen version; omitting the
+                # receipt must not revive the legacy delivery interpretation.
+                metadata = {**metadata, SUBMISSION_FIELD: None}
+        if existing is not None:
+            # Frozen history does not grant another node's directory. Revision
+            # intent/reason and actual write authority are independent facts.
+            owner_dir = store.abs_path(existing).parent.resolve()
+            if owner_dir != Path(directory).resolve():
+                raise StateContractError(
+                    f"artifact {artifact_id!r} 是别的节点的记录"
+                    f"（{existing.produced_by_node_type or '?'} 写在 {existing.path}），"
+                    f"本节点（{self.node_type}）不能覆盖别的节点目录里的记录。"
+                    f"要在它基础上改：由产出方修订；冻结版修订会保留版本、差异与修订者；"
+                    f"要另起一份自己的：换一个 name，它会落在本节点自己的目录里、"
+                    f"盖本节点的章。"
+                )
         amendment: dict | None = None
         preserved_provenance: dict | None = None
         if existing is not None and existing.frozen and existing.frozen_version == existing.version:
-            reason = (amendment_reason or "").strip()
-            if not reason:
-                # 冻结版的修订必须公开、带理由 —— 但必须**有路可走**。
-                # 旧文案同时禁止覆盖和换名，模型被逼换名，身份就碎了。
-                raise StateContractError(
-                    f"artifact {artifact_id!r} 的 v{existing.version} 已冻结。"
-                    f"要修订它：**带 amendment_reason 重发同一个调用**"
-                    f"（同 type 同 name）。框架会保留 v{existing.version}（git 历史里）、"
-                    f"记录逐字段差异，并把修订稿存为 v{existing.version + 1}（未冻结）；"
-                    f"新版本要治理新的实验，必须重新 freeze_artifact。不要换名另存 —— "
-                    f"那会制造一个平行身份，下游将无法判断哪份有效。"
-                )
+            reason = (amendment_reason or "").strip() or None
             old = store.record(artifact_id) or {}
+            if _ledger.sha256_text(old.get("content") or "") != existing.sha256:
+                old = next((r for r in store.versions(artifact_id) if r["version"] == existing.version), {})
+                if _ledger.sha256_text(old.get("content") or "") != existing.sha256:
+                    raise ValueError("Original pinned bytes are unavailable for an auditable amendment")
             diff = _ledger.compute_amendment_diff(old, content, metadata)
             # 修订**不是**产出：本 run 改了别人的证据，不等于本 run 产出了这份证据
             # （2026-09-01 实拍：一趟只修订上游账本的 run 把 experiment_log 的
@@ -440,28 +468,13 @@ class State:
                 self.append_transcript(
                     "artifact_amended", artifact_id=artifact_id,
                     from_version=existing.version, to_version=existing.version + 1,
-                    reason=reason[:300],
+                    reason=reason[:300] if reason else None,
                     changed_metadata_keys=diff.get("changed_metadata_keys"),
                     content_changed=diff.get("content_changed"),
                 )
             except OSError:
                 pass
         elif existing is not None:
-            # 写不跨节点：别的节点目录里的记录，本节点不能当成自己的覆盖掉
-            # （issue #621 的形状：协调者代笔一份同名 manuscript，此前落在它自己的
-            # 目录里成为平行身份；一个工作区一本账之后同 id 就是同一份记录，
-            # 覆盖等于改写 writing 的文件）。修订冻结版走上面的 amendment 通道，
-            # 那是公开、带理由、记修订者的动作；这里拒的是静默的普通覆盖。
-            owner_dir = store.abs_path(existing).parent.resolve()
-            if owner_dir != Path(directory).resolve():
-                raise StateContractError(
-                    f"artifact {artifact_id!r} 是别的节点的记录"
-                    f"（{existing.produced_by_node_type or '?'} 写在 {existing.path}），"
-                    f"本节点（{self.node_type}）不能覆盖别的节点目录里的记录。"
-                    f"要在它基础上改：由产出方修订，或对冻结版带 amendment_reason；"
-                    f"要另起一份自己的：换一个 name，它会落在本节点自己的目录里、"
-                    f"盖本节点的章。"
-                )
             # 普通覆盖：账本记版本，run 内快照留给 /undo（随 run 生灭）。
             self.hook_state["_last_artifact_overwrite"] = {
                 "artifact_id": artifact_id,
@@ -479,6 +492,7 @@ class State:
             created_at=self._next_artifact_timestamp(), provenance=prov,
             produced_by_node_type=_by_node, produced_by_run_id=_by_run,
             by_node=self.node_type, by_run=self.run_id, amendment=amendment,
+            body_format=_body_format,
         )
         head = store.head(artifact_id)
         path = store.abs_path(head) if head is not None else directory / artifact_id
@@ -486,7 +500,8 @@ class State:
                 "version": int(record.get("version") or 1)}
 
     def mark_frozen(self, artifact_id: str, metadata_patch: dict | None = None,
-                    *, frozen_at: str | None = None) -> dict:
+                    *, frozen_at: str | None = None, expected_version: int | None = None,
+                    expected_hash: str | None = None) -> dict:
         """冻结 head：账本一行，文件一个字节不动。返回冻结后的 record。
 
         文件哈希 = 正文哈希 = 账本钉死的那个哈希；此前冻结要原地改写文件，
@@ -497,7 +512,7 @@ class State:
             if store.head(artifact_id) is not None:
                 return store.freeze(artifact_id, metadata_patch=dict(metadata_patch or {}),
                                     by_node=self.node_type, by_run=self.run_id,
-                                    frozen_at=frozen_at)
+                                    frozen_at=frozen_at, expected_version=expected_version, expected_hash=expected_hash)
         raise KeyError(artifact_id)
 
     def retire_artifact(self, artifact_id: str, reason: str) -> bool:
@@ -524,8 +539,11 @@ class State:
         previous = next((v for v in versions if int(v.get("version") or 0) == wanted), None)
         if previous is None or previous.get("content") is None:
             return {"status": "error", "error": f"v{wanted} 的快照已不存在"}
+        restored_metadata = dict(previous.get("metadata") or {})
+        from .artifact_delivery import SUBMISSION_FIELD
+        restored_metadata.pop(SUBMISSION_FIELD, None)  # editing cannot revive a former submission
         restored = self.save_artifact(head.artifact_type, head.name, str(previous.get("content") or ""),
-                                      metadata=dict(previous.get("metadata") or {}))
+                                      metadata=restored_metadata)
         self.hook_state.pop("_last_artifact_overwrite", None)
         self.append_transcript("artifact_undo", artifact_id=artifact_id,
                                restored_version=wanted, as_version=restored.get("version"))
@@ -565,12 +583,32 @@ class State:
         except ValueError:
             return str(path)
 
+    def _artifact_head(self, reference: str):
+        stores = self._stores()
+        for store in stores:
+            head = store.head(reference)
+            if head is not None:
+                return store, head
+        # Exact registered file paths are another spelling of the same native
+        # object. An arbitrary file never becomes an artifact by this lookup.
+        from core.project_workspace import resolve_tool_path
+        try:
+            target = resolve_tool_path(self, reference, write=False).resolve()
+        except (ValueError, PermissionError, OSError, TypeError):
+            return None
+        candidates = [(store, head) for store in stores for head in store.heads().values()
+                      if store.abs_path(head).resolve() == target]
+        if len(candidates) > 1:
+            raise ValueError("The selected file has more than one native record identity")
+        return candidates[0] if candidates else None
+
+    def resolve_artifact_id(self, reference: str) -> str | None:
+        selected = self._artifact_head(reference)
+        return selected[1].artifact_id if selected else None
+
     def read_artifact(self, artifact_id: str) -> dict | None:
-        for store in self._stores():
-            record = store.record(artifact_id)
-            if record is not None:
-                return record
-        return None
+        selected = self._artifact_head(artifact_id)
+        return selected[0].record(selected[1].artifact_id) if selected else None
 
     def find_artifact_path(self, artifact_id: str) -> Path | None:
         """artifact 正文文件的落盘路径。
@@ -579,15 +617,12 @@ class State:
         算。搜索顺序与 `read_artifact` 完全一致："读到的是哪一份"和"路径指向
         哪一份"必须是同一个答案。
         """
-        for store in self._stores():
-            head = store.head(artifact_id)
-            if head is not None:
-                return store.abs_path(head)
-        return None
+        selected = self._artifact_head(artifact_id)
+        return selected[0].abs_path(selected[1]) if selected else None
 
     def list_artifacts(self, artifact_type: str | None = None,
                        own_only: bool = False) -> list[dict]:
-        """own_only=True 只看本节点自己的产出（按账本上的产出方，不按目录）。
+        """own_only=True 按账本上的节点类型和运行编号筛选本轮产出。
 
         跨节点读是给**协作**用的（下游取料、orchestrator 看全局）。但"本 run
         产出了什么"是**归属**问题 —— executor 的 produced_types、summary、
@@ -616,7 +651,8 @@ class State:
                     continue
                 if not artifact_type and is_run_local(head.artifact_type):
                     continue
-                if own_only and not same_node(head.produced_by_node_type, self.node_type):
+                if own_only and (not same_node(head.produced_by_node_type, self.node_type)
+                                 or head.produced_by_run_id != self.run_id):
                     continue
                 seen.add(head.artifact_id)
                 entry = {
@@ -859,24 +895,35 @@ class State:
         if not path.exists():
             return []
         out: list[dict] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+            except json.JSONDecodeError as exc:
+                raise StateContractError(f"Corrupt KB: {path.name}:{number}; repair before writing") from exc
+            if not isinstance(rec, dict):
+                raise StateContractError(f"Corrupt KB object: {path.name}:{number}")
             out.append(rec)
         return out
 
     def _write_kb_records(self, path: Path, records: list[dict]) -> None:
-        """原子写：先写 .tmp，再 rename。锁应该在调用前持有。"""
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            for r in records:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        tmp.replace(path)
+        """Commit revisions then replace the authoritative head, under its lock."""
+        from core.kb_history import atomic_write, prepare
+        previous = {r.get("id"): r for r in self._read_kb_records(path)}
+        for record in records:
+            if path.stem == "kb_claims":
+                old = previous.get(record.get("id")) or {}
+                pinned = {p.get("source_id"): p for p in old.get("evidence_links") or []}
+                from core.knowledge_retrieval import capture_evidence
+                # Preserve the citation's original version when re-writing the claim.
+                fresh = capture_evidence(self, {"sources": [s for s in record.get("sources") or [] if s not in pinned]})
+                fresh_by_id = {p["source_id"]: p for p in fresh}
+                record["evidence_links"] = [pinned.get(s) or fresh_by_id[s] for s in record.get("sources") or []]
+            prepare(path, previous.get(record.get("id")), record)
+        atomic_write(path, "".join(json.dumps(r, ensure_ascii=False) + "\n"
+                                   for r in records).encode())
 
     # ────────────────────────────────────────────────────────────────────────
     # KB v3 API：按 record.scope 路由
@@ -898,7 +945,10 @@ class State:
         if scope == "org":
             return _org_root() / f"kb_{entity}.jsonl"
         if scope == "project":
-            base = self.project_root if self.project_root else self.root
+            managed = self.project_worktree and (Path(self.project_worktree) / ".research/workspace.json").is_file()
+            base = (Path(self.project_worktree) / ".research/knowledge" if managed
+                    else self.project_root if self.project_root else self.root)
+            base.mkdir(parents=True, exist_ok=True)
             return base / f"kb_{entity}.jsonl"
         raise StateContractError(f"scope must be 'org' or 'project', got {scope!r}")
 
@@ -928,10 +978,8 @@ class State:
         校验失败 raise kb_schema.SchemaValidationError。
         返回 (final_record, created)。
 
-        Phase B (v0.3.2+)：写前对 claim / concept 做 semantic dedup check：
-          - cosine ≥ 0.95 + sources 真独立 → 自动 merge sources 到已有 entity（不写新）
-          - 0.80 ≤ cosine < 0.95 → 写新，但 record.derived.dedup_info 含 similar_candidates 警告
-          - cosine < 0.80 → 当成真新
+        相似度仅提示近邻，不删新观察，也不推断实验独立性。
+        同一科学身份才走精确 upsert；全部条件参与普通 claim 身份。
 
         `skip_semantic_dedup=True` 跳过（curator revert / 内部 helper 用）。
 
@@ -995,20 +1043,12 @@ class State:
             entity == "claims"
             and record.get("claim_type") == "hypothesis"
             and (record.get("hypothesis_id") or "").strip()
-            and (record.get("prereg_artifact_id") or "").strip()
+            and (record.get("prereg_artifact_id") or record.get("working_study_scope") or "").strip()
         )
         if not skip_semantic_dedup and entity in ("claims", "concepts") \
                 and not structural_claim:
             dedup_info = self._semantic_dedup_check(entity, record)
-            if dedup_info and dedup_info.get("action") == "merged":
-                # 命中高 sim + 真独立 → 不写新，merge 到已有
-                target_id = dedup_info["merged_into_id"]
-                merged = self._semantic_merge_into(
-                    entity, record, target_id, dedup_info, now=now,
-                    curator_run_id=curator_run_id,
-                )
-                return merged, False
-            # 0.80-0.95 / 无命中：继续正常写入；dedup_info 进 record.derived
+            # 相似提示附在 derived 中，不改变写入身份或证据。
             if dedup_info:
                 record.setdefault("derived", {})
                 record["derived"]["dedup_info"] = dedup_info
@@ -1028,10 +1068,19 @@ class State:
         created = False
         with _kb_file_lock(target_path):
             existing = self._read_kb_records(target_path)
+            # Preserve references to pre-migration IDs, but only when the full
+            # new identity (including every supplied condition) agrees.
+            for candidate in existing:
+                if compute_kb_id(entity, candidate) == kb_id:
+                    kb_id = candidate["id"]
+                    record["id"] = kb_id
+                    break
             existing_by_id = {r.get("id"): (idx, r) for idx, r in enumerate(existing)}
 
             if kb_id in existing_by_id:
                 idx, old = existing_by_id[kb_id]
+                if compute_kb_id(entity, old) != compute_kb_id(entity, record):
+                    raise StateContractError("KB ID collision: different scientific identities cannot be merged")
                 merged = merge_kb_record(entity, old, record, now=now)
                 # 见证只累积：同一条再写一遍不能把上次看到的东西洗掉。
                 _w = merge_witnesses(old.get(WITNESS_FIELD), record.get(WITNESS_FIELD))
@@ -1113,11 +1162,8 @@ class State:
     def _semantic_dedup_check(self, entity: str, record: dict) -> dict | None:
         """查 top-K 语义相似的同 entity_type record。
 
-        返 dict 描述结果：
-          {"action": "merged", "merged_into_id": "...", "cosine": 0.97,
-            "new_sources": [...]}  —— sim ≥ 0.95 + sources 独立
-          {"action": "warn_similar", "candidates": [(id, cosine), ...]}  —— 0.80-0.95
-          None —— 无足够近邻 / 索引未初始化 / embedding 失败 / 显式禁用
+        返回 warn_similar 候选或 None；所有非精确记录都照常保存。
+        相似分数不是同一断言、证据支持或独立复现的证明。
 
         env: HARNESS_DISABLE_SEMANTIC_DEDUP=1 → 测试 / CI 跳过 embed 模型加载。
         """
@@ -1143,12 +1189,9 @@ class State:
 
         # 懒初始化：首次调时确保索引跟当前 model/template signature 一致
         try:
-            scope_for_init = "project" if self.project_id else "org"
-            if not _SEMANTIC_INDEX_INITIALIZED.get(scope_for_init):
-                rebuild_if_needed("org", client=client)
-                if self.project_id:
-                    rebuild_if_needed("project", self.project_id, client=client)
-                _SEMANTIC_INDEX_INITIALIZED[scope_for_init] = True
+            rebuild_if_needed("org", client=client)
+            if self.project_id:
+                rebuild_if_needed("project", self.project_id, client=client)
         except Exception as e:
             import logging as _l
             _l.getLogger("state.kb").warning(
@@ -1197,30 +1240,12 @@ class State:
         #   完全无关主题 cosine = 0.85+（model base 整体偏高）
         # 所以纯 cosine 阈值不够 —— **必须配 scope / claim_type 严格 match check**
         # 防字面同 scope 不同误 merge。
-        MERGE_COSINE = 0.90      # 调低（0.95 太严，真同义 cos<0.95）
         WARN_COSINE = 0.85       # 走 warn 让 LLM 看
 
         top_id, top_cos, _scope = hits[0]
-        if top_cos >= MERGE_COSINE:
-            target = self.get_kb_record(entity, top_id)
-            if target is not None and self._safe_to_auto_merge(
-                entity, target, record,
-            ):
-                new_sources = self._compute_new_independent_sources(
-                    target.get("sources") or [],
-                    record.get("sources") or [],
-                )
-                return {
-                    "action": "merged",
-                    "merged_into_id": top_id,
-                    "cosine": top_cos,
-                    "new_sources": new_sources,
-                    "all_top_candidates": [
-                        {"id": h[0], "cosine": h[1], "scope": h[2]}
-                        for h in hits[:3]
-                    ],
-                }
-        # cosine ≥ WARN_COSINE 或 ≥ MERGE 但 scope/type 不 match → warn
+        # Similarity can nominate related knowledge, never authorize deleting
+        # a new observation, changing conditions or counting a replication.
+        # Exact identity still follows the validated upsert path.
         if top_cos >= WARN_COSINE:
             return {
                 "action": "warn_similar",
@@ -1280,7 +1305,7 @@ class State:
             # —— 都有则比较；只一方有则不匹配（信息不对称难判等价）
             tgt_dims = target.get("scope_dimensions") or {}
             new_dims = new_record.get("scope_dimensions") or {}
-            for key in ("dataset", "regime", "task", "split"):
+            for key in set(tgt_dims) | set(new_dims):
                 t_val = tgt_dims.get(key)
                 n_val = new_dims.get(key)
                 # 都有 → 必须严格相等
@@ -1318,67 +1343,6 @@ class State:
         existing_set = set(existing_sources)
         return [s for s in new_sources if s and s not in existing_set]
 
-    def _semantic_merge_into(
-        self, entity: str, new_record: dict, target_id: str,
-        dedup_info: dict, *, now: str, curator_run_id: str | None,
-    ) -> dict:
-        """sim ≥ 0.95 命中：把新 record 合并到 target；不写新 record。
-
-        claims：merge sources + bump independent_source_count，跨项目可加 replication_count
-        concepts：merge canonical_name (旧的) 进 aliases，merge aliases / description
-        """
-        target_path = self._find_path_for_kb_id(entity, target_id)
-        if target_path is None:
-            return new_record
-        with _kb_file_lock(target_path):
-            existing = self._read_kb_records(target_path)
-            for i, r in enumerate(existing):
-                if r.get("id") != target_id:
-                    continue
-                if entity == "claims":
-                    new_sources = dedup_info.get("new_sources") or []
-                    src_old = list(r.get("sources") or [])
-                    for s in new_sources:
-                        if s not in src_old:
-                            src_old.append(s)
-                    r["sources"] = src_old
-                    r["independent_source_count"] = len(src_old)
-                    if (new_record.get("scope") == "project"
-                            and self.project_id
-                            and new_sources):
-                        r["replication_count"] = int(r.get("replication_count") or 0) + 1
-                    sig_preview = (new_record.get("claim_text") or "")[:200]
-                else:   # concepts
-                    aliases = list(r.get("aliases") or [])
-                    new_name = new_record.get("canonical_name", "")
-                    if new_name and new_name != r.get("canonical_name") and new_name not in aliases:
-                        aliases.append(new_name)
-                    for a in (new_record.get("aliases") or []):
-                        if a not in aliases and a != r.get("canonical_name"):
-                            aliases.append(a)
-                    r["aliases"] = aliases
-                    # description 补充：若 target 空且 new 非空
-                    if not r.get("description") and new_record.get("description"):
-                        r["description"] = new_record["description"]
-                    sig_preview = new_name[:200]
-
-                r.setdefault("derived", {})
-                r["derived"]["last_semantic_merge_at"] = now
-                merge_log = r["derived"].setdefault("semantic_merge_log", [])
-                merge_log.append({
-                    "at": now,
-                    "from_record_signature": sig_preview,
-                    "cosine": dedup_info.get("cosine"),
-                    "new_sources_added": dedup_info.get("new_sources", []),
-                    "by_run_id": self.run_id,
-                    "by_curator_run_id": curator_run_id,
-                })
-                r["updated_at"] = now
-                existing[i] = r
-                self._write_kb_records(target_path, existing)
-                return r
-        return new_record
-
     def _append_embedding_to_index(self, entity: str, record: dict) -> None:
         """写 jsonl 成功后，把 embedding 加进 vector index。
 
@@ -1393,14 +1357,14 @@ class State:
             claim_to_embed_text,
             concept_to_embed_text,
         )
-        from core.kb_vector_index import append_one, should_rebuild
+        from core.kb_vector_index import append_one, should_rebuild, rebuild_scope, _source_fingerprints
 
         client = get_default_embedding_client()
         scope = "project" if record.get("scope") == "project" else "org"
         proj = self.project_id if scope == "project" else None
-        if should_rebuild(scope, proj, client=client):
-            # 索引还没初始化或 signature 过期 —— 跳过，等下次 rebuild_if_needed
-            return
+        if should_rebuild(scope, proj, client=client, check_source=False):
+            rebuild_scope(scope, proj, client=client)
+        generation = _source_fingerprints(scope, proj)
         if entity == "claims":
             text = claim_to_embed_text(
                 record,
@@ -1410,7 +1374,8 @@ class State:
         else:
             text = concept_to_embed_text(record)
         vec = client.embed([text])[0]
-        append_one(entity, record["id"], vec, scope, proj)
+        append_one(entity, record["id"], vec, scope, proj, embedding_text=text,
+                   expected_record=record, expected_source=generation)
 
     def list_kb(self, entity: str,
                     *, scope_filter: str | None = None) -> list[dict]:
@@ -1438,10 +1403,14 @@ class State:
                 out.append(r)
         return out
 
-    def get_kb_record(self, entity: str, kb_id: str) -> dict | None:
+    def get_kb_record(self, entity: str, kb_id: str, *, revision: int | None = None) -> dict | None:
         for r in self.list_kb(entity):
             if r.get("id") == kb_id:
-                return r
+                if revision is None:
+                    return r
+                from core.kb_history import read
+                path = self._find_path_for_kb_id(entity, kb_id)
+                return read(path, r, revision) if path else None
         return None
 
     def patch_derived(self, entity: str, kb_id: str, derived_patch: dict,
@@ -1528,6 +1497,14 @@ class State:
                 if r.get("id") != kb_id:
                     continue
 
+                expected_revision = (status_change or {}).get("expected_revision")
+                if expected_revision is not None:
+                    if type(expected_revision) is not int or expected_revision < 1:
+                        raise ValueError("expected_revision must be a positive integer")
+                    if r.get("revision") != expected_revision:
+                        raise ValueError(
+                            f"KB revision changed: expected {expected_revision}, current {r.get('revision')}"
+                        )
                 # v3.1 fix：confidence-only 更新（status_change 无 to_status）
                 # 以前也会走转换校验，can_transition(from, None) 恒 False → 100% 抛错。
                 to_s = (status_change or {}).get("to_status")
@@ -1566,6 +1543,8 @@ class State:
                     ev = (status_change or {}).get("evidence_ids")
                     if ev:
                         entry["evidence_ids"] = list(ev)
+                    if expected_revision is not None:
+                        entry["reviewed_revision"] = expected_revision
                     # RFC 2026-08-18：取代关系是 lifecycle 事实，随翻转一起落
                     successor = (status_change or {}).get("superseded_by_claim_id")
                     if successor:

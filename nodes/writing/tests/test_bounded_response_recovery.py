@@ -113,14 +113,13 @@ async def test_reasoning_recovery_stops_at_the_budget_cap(state, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_failed_referee_keeps_the_previous_review_round(state, monkeypatch):
+async def test_explicit_pdf_review_rejects_unbound_render_before_spending_a_review_round(state, monkeypatch):
     from nodes.writing.tools import w_referee
 
     paper = w_common.paper_dir(state)
     (paper / "pages.txt").write_text("existing rendered manuscript")
     (paper / "render_report.json").write_text('{"status":"success"}')
     state.hook_state["writing_referee_rounds"] = 1
-    backend(monkeypatch, [response()])
-    result = await w_referee._referee_review(state)
-    assert result["reason"] == "writing_empty_response"
+    result = await w_referee._referee_review(state, mode="pdf")
+    assert result["status"] == "error" and "版本指纹" in result["error"]
     assert state.hook_state["writing_referee_rounds"] == 1

@@ -1,30 +1,9 @@
-"""derivation_log 的冻结门：演绎纪律的机械层。
+"""Bind derivation verification to actual receipts and preserve quality findings.
 
-## 这道门查什么、不查什么
-
-查的全是**纪律的痕迹在不在**，不是推导做得好不好 —— 后者是语义判断，归
-reviewer。这条边界不许被"多加几个闸更严格"的直觉侵蚀：闸一旦开始查内容质量，
-就会重演"门要一个形式、模型就生产这个形式"。
-
-## 演绎模态的原罪
-
-experiment 防"伪造执行"、observation 防"摘樱桃"，两者的闸对推导一条也拦不住：
-一条 50 步的链每步都真跑过、引的定理也都真实存在，照样能在第 23 步偷换一个
-假设。推导的原罪是**无效步骤伪装成有效** —— 跳步、偷换假设、适用域静默扩大、
-近似不带误差控制。所以这道门的六条判据全都围着它转：
-
-1. **验证章只认工具落的**（`verification.tool` 必须是注册在案的验证工具）。
-   模型自己写 `status: verified` 进不来 —— 报告不是事实。
-2. **每一步要么有章，要么显式挂未验**。未验不是罪，装作验过才是。
-3. **结论的适用域由框架现算** = 沿链累积的活假设并集。模型手写一份必然漂移，
-   而"适用域静默扩大"正是最难人眼发现的一类错。
-4. **数值支持关不掉演绎命题**：主结果只有 numerically_supported 时，
-   credibility 必须如实标明。10^6 个点上全对不是证明 —— 历史上死过一打这样
-   的"定理"。
-5. **恒等式/不等式类结论要有反例搜索记录**：找不到反例是结论，没找过不是。
-   两者在结果上都表现为"没有反例"，只有过程记录能区分。
-6. **exploratory 不许勾账**：不能用生成猜想的那批数值实验去确证同一个猜想。
-   与 observation 的同条判据同源 —— anti-HARKing 在演绎侧的形态。
+A model may save partial, failed or unverified reasoning. Only a matching runtime
+verification receipt can supply a verified status. Numerical support is not a
+proof, and a receipt identifies what was checked rather than proving a prose step.
+Saving/freezing is independent of the scientific findings recorded alongside it.
 """
 from __future__ import annotations
 
@@ -221,7 +200,10 @@ def _audit_steps(steps: Any, ledger: dict[str, dict] | None = None,
             problems.append(
                 f"{step_id} 的 verification.status={status or '缺失'} 不合法。"
                 f"合法值：{'/'.join(KNOWN_STATUSES)}")
-        if method not in methods:
+        receipt = (ledger or {}).get(str(verification.get("probe") or ""))
+        if method == "runtime_receipt" and receipt and receipt.get("tool") == tool and receipt.get("status") == status:
+            advisories.append(f"{step_id}: method was not recorded by the execution ledger; result is bound to its real receipt")
+        elif method not in methods:
             problems.append(
                 f"{step_id} 的 verification.method={method or '缺失'} 不合法。"
                 f"本环境可用的：{'/'.join(methods)}"
@@ -734,14 +716,9 @@ def audit_record_shape(metadata: Any) -> dict[str, Any]:
             "reasons": reasons, "advisories": advisories}
 
 
-def audit_derivation_log(state: Any, artifact_id: str) -> dict[str, Any]:
-    """冻结前审计。返回 {passed, mode, missing, reasons, advisories, derived}。
-
-    reasons 拦冻结（B/C：mode 契约、anti-HARKing、伪造验证章、勾账键、
-    audit_target 指纹、rigor 承诺未申报）；advisories 不拦——照冻结，
-    未过项随 transcript 与 derived 如实入账（判决拆除批 3w derivation 节）。
-    """
-    record = state.read_artifact(artifact_id)
+def audit_derivation_log(state: Any, artifact_id: str, *, record: dict | None = None) -> dict[str, Any]:
+    """Observe actual concerns, missingness and derived facts without vetoing persistence."""
+    record = record if record is not None else state.read_artifact(artifact_id)
     if not isinstance(record, dict) or record.get("type") != _LOG_TYPE:
         return {"passed": False, "mode": None, "missing": [], "derived": {},
                 "advisories": {},
@@ -898,40 +875,22 @@ from shared.tools.library.artifacts_extra import (
 
 
 def _derivation_log_freeze_gate(state, artifact_id, record):
-    audit = audit_derivation_log(state, artifact_id)
-    state.append_transcript(
-        "derivation_pre_freeze_gate",
-        artifact_id=artifact_id, mode=audit["mode"], passed=audit["passed"],
-        missing=audit["missing"], reasons=audit["reasons"],
-        advisories=audit["advisories"],
-        derived=audit["derived"],
-    )
-    if audit["passed"]:
-        # 现算出来的几份账随冻结一起落盘 —— 它们是判决的输入，不是判决本身，
-        # 每次冻结重算，不会随规则演化而作废。advisories 已并入 derived。
-        return {"derived": audit["derived"]}
-    mode = audit["mode"]
-    expected = list(STRUCTURAL_REQUIRED_PATHS) + list(PRESENT_BUT_MAY_BE_EMPTY)
-    if mode == CONFIRMATORY:
-        expected += list(CONFIRMATORY_REQUIRED_PATHS)
-    elif mode == AUDIT:
-        expected += list(AUDIT_REQUIRED_PATHS)
-    return {
-        "failures": {"derivation_discipline": "; ".join(
-            f"{k}: {v}" for k, v in audit["reasons"].items())},
-        "missing": audit["missing"],
-        "mode": mode,
-        "reasons": audit["reasons"],
-        "advisories": audit["advisories"],
-        "hint": (
-            f"本 run 模式={mode or '未声明'}。metadata 建议含：" + "、".join(expected)
-            + "，外加 findings（缺项照冻结、如实记 advisory）。仍拦死的："
-            "mode 合法、验证章只认工具落的、勾账键逐字对上冻结 prereg、"
-            "audit 必须绑 audit_target 指纹、rigor 承诺兑现或在 metadata."
-            "concessions 里结构化如实降级。exploratory 模式不许写 "
-            "closure_discharges / measured_metrics。"
-        ),
-    }
+    from copy import deepcopy
+    snapshot = deepcopy(record)
+    result = _derivation_log_save_gate(state, snapshot)
+    if result.get("failures"):
+        return result
+    audit = audit_derivation_log(state, artifact_id, record=snapshot)
+    receipt_observations = snapshot["metadata"]["quality_observations"]
+    audit["passed"] = audit["passed"] and receipt_observations["passed"]
+    audit["receipt_observations"] = receipt_observations["receipt_observations"]
+    audit["optional_field_observations"] = receipt_observations.get("optional_field_observations") or {}
+    state.append_transcript("derivation_quality_observed", artifact_id=artifact_id,
+                            passed=audit["passed"], reasons=audit["reasons"],
+                            workflow_blocking=False)
+    # Freeze preserves an immutable result, including an honest negative or
+    # incomplete one. It does not certify scientific approval.
+    return {"derived": {**snapshot["metadata"], **audit["derived"], "quality_observations": {**audit, "workflow_blocking": False}}}
 
 
 _register_freeze_gate(_LOG_TYPE, _derivation_log_freeze_gate)
@@ -965,6 +924,102 @@ _register_freeze_gate(_LOG_TYPE, _derivation_log_freeze_gate)
 # 明写着它们只有 confirmatory 才欠。后果：一趟合法的 exploratory 推导
 # （找猜想找形式、按设计不勾账）**连产物都存不下来**，模型只能编一份裁决出来。
 # 契约的唯一声明权收回本模块，两道门共用同一批判据函数。
+def _bind_runtime_verifications(state, metadata: dict) -> dict[str, str]:
+    """Resolve a minimal receipt reference against actual local tool execution.
+
+    Preserve a model's claim separately; never treat copied status/method text as
+    execution evidence. This binds what was checked, not the truth of a prose step.
+    """
+    from shared.lib import derivation_ledger
+    table, readable = derivation_ledger.snapshot(state)
+    observations = {}
+    from copy import deepcopy
+    metadata["steps"] = deepcopy(metadata.get("steps") or [])
+    for index, step in enumerate(metadata["steps"]):
+        if not isinstance(step, dict):
+            continue
+        supplied = step.get("verification")
+        block = supplied if isinstance(supplied, dict) else {}
+        reference = str(step.get("verification_ref") or block.get("probe") or "").strip()
+        actual = table.get(reference) if reference else None
+        if actual is not None:
+            canonical = {key: actual.get(key) for key in ("tool", "status", "probe")}
+            # The old ledger records result identity/status but not method.
+            # Do not copy or invent the model's claimed verification backend.
+            canonical["method"] = "runtime_receipt"
+            canonical["checked_expression"] = {key: actual.get(key) for key in ("lhs", "rhs", "relation", "assumptions")}
+            if supplied and supplied != canonical:
+                step["claimed_verification"] = supplied
+            step["verification"] = canonical
+            step["verification_ref"] = reference
+            step["verification_state"] = canonical["status"]
+        else:
+            if supplied:
+                step["claimed_verification"] = supplied
+                step.pop("verification", None)
+            step["verification_state"] = "unverified"
+            if reference or supplied:
+                observations[str(step.get("id") or index)] = (
+                    "Verification receipt unavailable; not treated as verified."
+                    if not readable else "No matching executed verification receipt; retained as unverified.")
+    return observations
+
+
+def _bind_confirmatory_receipts(state, metadata: dict, table: dict) -> dict[str, str]:
+    """Preserve declarations without promoting missing/failed checks to fulfillment."""
+    from copy import deepcopy
+    from core.prereg_commitments import frozen_questions
+    try:
+        questions = frozen_questions(state)
+        closure_keys = {item.key for question in questions.values() for item in question.closure}
+        metric_keys = {metric for question in questions.values() for metric in question.metrics}
+    except Exception:
+        closure_keys, metric_keys = set(), set()
+    steps = {str(step.get("id")): step for step in metadata.get("steps", []) if isinstance(step, dict)}
+    claims = deepcopy(metadata.get("claimed_confirmatory_fields") or {})
+    claims = claims if isinstance(claims, dict) else {"previous_claimed_fields": claims}
+    observations = {}
+    bindings = {}
+    for field in ("closure_discharges", "discharged_closure_items", "measured_metrics", "metric_measurements"):
+        block = metadata.get(field)
+        if not isinstance(block, dict):
+            continue
+        accepted, unresolved = {}, {}
+        for key, entry in block.items():
+            path = f"{field}.{key}"
+            status = str(entry.get("status") or "") if isinstance(entry, dict) else str(entry)
+            if metadata.get("mode") == CONFIRMATORY and status not in ("discharged", "measured"):
+                accepted[key] = deepcopy(entry)
+                continue
+            reference = str(entry.get("verification_ref") or "") if isinstance(entry, dict) else ""
+            step_id = str(entry.get("step_id") or "") if isinstance(entry, dict) else ""
+            if not reference and step_id in steps:
+                reference = str(steps[step_id].get("verification_ref") or "")
+            actual = table.get(reference) if reference else None
+            legal = closure_keys if field in ("closure_discharges", "discharged_closure_items") else metric_keys
+            if (metadata.get("mode") != CONFIRMATORY or key not in legal or not actual
+                    or actual.get("status") != "verified" or actual.get("tool") not in trusted_verifiers()):
+                unresolved[key] = deepcopy(entry)
+                observations[path] = "Confirmation remains a claim: actual prospective identity and a specific executed verified receipt are required; failed, numerical and unverified checks do not discharge a proof."
+            else:
+                accepted[key] = deepcopy(entry)
+                bindings[path] = {k: actual.get(k) for k in ("probe", "tool", "status", "lhs", "rhs", "relation", "assumptions")}
+                bindings[path]["scope"] = "checked_expression_only"
+        if unresolved:
+            previous = claims.get(field)
+            if previous is not None and previous != unresolved:
+                history = metadata.get("confirmatory_claim_history", [])
+                history = history if isinstance(history, list) else [history]
+                history.append({field: previous})
+                metadata["confirmatory_claim_history"] = history
+            claims[field] = unresolved
+        metadata[field] = accepted
+    if claims:
+        metadata["claimed_confirmatory_fields"] = claims
+    metadata["confirmation_receipt_bindings"] = bindings
+    return observations
+
+
 def _record_advisories_on_draft(draft: dict, advisories: dict[str, str]) -> None:
     """降格项的机械落点：未过项写进**要落盘的那份** metadata（照存盘，如实可见）。
 
@@ -980,63 +1035,52 @@ def _record_advisories_on_draft(draft: dict, advisories: dict[str, str]) -> None
 
 
 def _derivation_log_save_gate(state, draft: dict) -> dict[str, Any]:
+    metadata = draft.setdefault("metadata", {})
+    if not isinstance(metadata, dict):
+        return {"failures": {"metadata": "metadata must be an object"}}
+    from shared.lib.optional_metadata import retain_unparsed
+    optional_observations = retain_unparsed(metadata, {"steps": list,
+        **{field: dict for field in ("closure_discharges", "discharged_closure_items",
+                                    "measured_metrics", "metric_measurements")}})
+    receipt_observations = _bind_runtime_verifications(state, metadata)
     from shared.lib import derivation_ledger as _ledger
-
-    metadata = draft.get("metadata") or {}
+    table, readable = _ledger.snapshot(state)
+    receipt_observations.update(_bind_confirmatory_receipts(state, metadata, table))
     shape = audit_record_shape(metadata)
-    failures = dict(shape["reasons"])
-    advisories = dict(shape["advisories"])
-
-    _table, _readable = _ledger.snapshot(state)     # 一次读盘，两个答案（#985）
-    problems, step_advisories, _unverified, _failed = _audit_steps(
-        _dig(metadata, "steps"), ledger=_table, ledger_readable=_readable)
-    if problems:
-        failures["steps_structure"] = "；".join(problems)
-    if step_advisories:
-        advisories["steps_structure"] = "；".join(step_advisories)
-
-    # 判决拆除批 3w（D-OB1：save gate 一律不再拒存盘——降格项照存盘，
-    # 未过项写进产物 metadata.advisories）。仍拦死的只有 B/C：mode 契约、
-    # anti-HARKing、伪造的验证章、类型错误。
-    _record_advisories_on_draft(draft, advisories)
-
-    if not failures:
-        return {}
-    return {
-        "failures": failures,
-        "missing": shape["missing"],
-        "mode": shape["mode"],
-        "advisories": advisories,
-        "hint": (
-            "**验证章要原样贴，不能手抄。** `check_step` 返回的 `verification` "
-            "是一个对象（带 tool / status / method / probe），把**整块**放进 "
-            "step.verification —— 只写一个 \"verified\" 字符串，等于把证据丢了"
-            "只留下自述，而自述正是这道门要挡的东西。\n"
-            "没验过的步骤是合法的：不带 verification 块会按 unverified 如实"
-            "入账（也可把 justification 标成 "
-            f"{'/'.join(JUSTIFICATIONS_WITHOUT_MECHANICAL_CHECK)} 之一）—— "
-            "**未验不是罪，装作验过才是**。"
-        ),
+    problems, advisories, unverified, failed = _audit_steps(metadata.get("steps"), table, readable)
+    recorded_advisories = dict(shape["advisories"])
+    if advisories:
+        recorded_advisories["steps_structure"] = "; ".join(advisories)
+    _record_advisories_on_draft(draft, recorded_advisories)
+    metadata["quality_observations"] = {
+        "passed": not (shape["reasons"] or problems or failed or unverified or receipt_observations or optional_observations), "workflow_blocking": False,
+        "scope": "derivation_record_and_runtime_receipts",
+        "scientific_support": "requires_scientific_evaluation",
+        "shape": shape, "step_problems": problems, "advisories": advisories,
+        "unverified_steps": unverified, "failed_steps": failed,
+        "receipt_observations": receipt_observations,
+        "optional_field_observations": optional_observations,
     }
+    return {}
 
 
 _register_save_gate(
     _LOG_TYPE, _derivation_log_save_gate,
     content_contract={
         "mode": (
-            f"{'/'.join(KNOWN_MODES)} 之一。exploratory=找猜想找形式，"
-            "⛔**不许**写 closure_discharges / measured_metrics；"
-            "confirmatory=对照冻结命题给验证链并裁决；audit=审别人的推导。"
+            "Optional scientific context: exploratory, confirmatory or audit. Confirmation "
+            "declarations need a real prospective identity and verification_ref or step_id "
+            "bound to an actual verified receipt. Others are preserved as claims, never "
+            "promoted to fulfillment. Saving and freezing remain available."
         ),
         "assumptions / findings": (
-            "**key 必须在，值可以为空**。`assumptions: []` 是合法取值 —— 纯代数"
-            "恒等式确实不需要额外假设，为了过门编一条出来才是这道闸要防的。"
-            "key 都不写则说明这一趟压根没做假设账这件事。"
+            "Record actual assumptions and findings where known. An empty assumption list "
+            "is legitimate; missing fields remain quality observations, never an invitation to invent them."
         ),
         "steps[].verification": (
             "调 check_step / find_counterexample / dimensional_check / limit_check "
-            "拿到的**整个 verification 对象**原样贴进来（含 probe 指纹）。"
-            "自己手写 status:verified 写不进去。没机械验过的步骤把 justification "
+            "后只需填 verification_ref=返回的probe；运行时从真实账本绑定结果，不复制整块。"
+            "自写status不会授予verified，缺少真实回执会如实保留为unverified。没机械验过的步骤把 justification "
             "标成 cited_theorem / prose / definition —— 未验不是罪，装作验过才是。"
         ),
         "steps[].justification": (
@@ -1045,9 +1089,8 @@ _register_save_gate(
             "（原反显然闸已拆：这是给你的提醒，不是墙——审阅的人看得见空话。）"
         ),
         "concessions": (
-            "结构化让步声明（可选）：[{check, reason, ...}]。兑现不了的义务"
-            "（如 rigor_promise 要求的档位、numeric_support 的交代）在这里"
-            "**结构化**申报——check 逐字点名义务名、reason 写为什么。散文里的"
-            "「已降级」不再被识别为出口。"
+            "Optional structured limitations [{check, reason, ...}]. Explain actual "
+            "uncertainty or reduced rigor in the delivered reasoning; no special escape syntax "
+            "is required to preserve partial work."
         ),
     })

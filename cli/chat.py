@@ -167,7 +167,7 @@ async def _run_repl() -> int:
 
     # 档位不在这里施加 —— 声明还在磁盘上（conversation load 之后才在手上），
     # 而开关是声明的投影，不能先于声明存在。施加点见下面 load 之后那一段。
-    harness = runtime.load_harness("_orchestrator")
+    harness = runtime.load_harness(state.node_type)
     llm = runtime.LLMClient()
 
     # 续连或冷启动
@@ -370,10 +370,6 @@ async def _run_repl() -> int:
     # header_shown —— 思考指示不算"回复已开始"，正文来了照样打 header。
     llm.stream_reasoning_display = terminal._reasoning_display
 
-    # R2-b：/stop 时流式 LLM 生成 chunk 级中止（不用等一次完整生成）
-    from core.llm import set_stream_abort_check
-
-    set_stream_abort_check(chat_state.panic.is_set)
 
     # Phase F: 检测 dreaming pending，启动时自动后台跑（不审批 / 显示进度）
     dreaming_task: asyncio.Task | None = None
@@ -511,7 +507,6 @@ async def _run_repl() -> int:
                         pass
 
             chat_state.turn_running.clear()
-            chat_state.panic.clear()  # /stop 只作用于刚结束的这一轮
             terminal._stream_end()  # 收束任何未收尾的流式段
 
             # 拿结果

@@ -2,20 +2,18 @@
 
 设计：所有 KB embedding 走这个抽象，provider 可换不动调用方。
 
-默认实现：SentenceTransformersClient (本地 offline)，model 默认
-`intfloat/multilingual-e5-small`（118MB, 384 dim, 中英多语 / 100+ 语言）。
-首次启动自动从 HuggingFace 下载到 `~/.cache/huggingface/`。
-
-替换 provider：写新 class 实现 EmbeddingClient 接口，env var
-`HARNESS_EMBEDDING_PROVIDER=maas|openai|local` 切换。
-
-性能：sentence-transformers CPU 每秒 ~50-200 短文本；GPU 每秒数千。dogfood
-阶段够用。10000 条 claim rebuild < 1 分钟。
+默认 ONNX CPU 后端（384 维），依赖随基础包安装。资产显式安装：
+`python -m core.embedding_assets`，约 487 MB。查询不下载模型。
+缺少资产时，调用方保留词项检索并返回降级状态。
+可显式选 sentence-transformers；模型/模板/修订变化使索引失效。
 """
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
 import os
+from pathlib import Path
 from abc import ABC, abstractmethod
 from functools import lru_cache
 from typing import Any
@@ -58,6 +56,9 @@ class EmbeddingClient(ABC):
     def embed_one(self, text: str) -> np.ndarray:
         """单条便捷方法。返 (dim,) 1-D 向量。"""
         return self.embed([text])[0]
+
+    def embed_query(self, text: str) -> np.ndarray:
+        return self.embed_one(text)
 
 
 # ── 默认：sentence-transformers 本地 ────────────────────────────────────────
@@ -139,8 +140,101 @@ class SentenceTransformersClient(EmbeddingClient):
         )
         return emb.astype(np.float32)
 
+    def embed_query(self, text):
+        self._ensure_loaded()
+        return self._model.encode([f"query: {text}"], show_progress_bar=False,
+                                  normalize_embeddings=True, convert_to_numpy=True)[0].astype(np.float32)
 
-# ── Stub providers（占位 —— 未来实现）─────────────────────────────────────
+
+class OnnxEmbeddingClient(EmbeddingClient):
+    """Local E5 inference without PyTorch; assets are installed explicitly.
+
+    Uses the official tokenizer, attention-mask mean pooling and L2
+    normalization. No model download or external data transfer during a query.
+    """
+    dim = 384
+
+    def __init__(self, model_dir: str | Path | None = None):
+        from core.paths import home
+
+        self.model_dir = Path(model_dir or os.getenv("HARNESS_EMBEDDING_ONNX_DIR")
+                              or home() / "models" / "multilingual-e5-small-onnx")
+        manifest = self.model_dir / "source.json"
+        self.source = json.loads(manifest.read_text()) if manifest.exists() else {}
+        revision = self.source.get("revision") or "uninstalled"
+        self.model_id = f"onnx:intfloat/multilingual-e5-small:{revision}"
+        self._session = self._tokenizer = None
+
+    def _load(self):
+        if self._session is not None:
+            return
+        if not self.model_dir.exists():
+            raise RuntimeError("Embedding assets missing; run python -m core.embedding_assets")
+        from shared.lib.filelock import exclusive
+        with exclusive(self.model_dir / ".install.lock"):
+            self._load_unlocked()
+
+    def _load_unlocked(self):
+        if self._session is not None:
+            return
+        if self.source.get("model") != "intfloat/multilingual-e5-small" or set(self.source.get("sha256", {})) != {"model.onnx", "tokenizer.json"}:
+            raise RuntimeError("Embedding asset manifest missing; run python -m core.embedding_assets")
+        try:
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+        except ImportError as exc:
+            raise RuntimeError("Local embeddings require onnxruntime and tokenizers; lexical retrieval remains available.") from exc
+        model = self.model_dir / "model.onnx"
+        tokenizer = self.model_dir / "tokenizer.json"
+        if not model.is_file() or not tokenizer.is_file():
+            raise RuntimeError("Local embedding assets missing; run python -m core.embedding_assets. Lexical retrieval remains available.")
+        for name, digest in self.source.get("sha256", {}).items():
+            if name not in {"model.onnx", "tokenizer.json"}:
+                continue
+            if hashlib.sha256((self.model_dir / name).read_bytes()).hexdigest() != digest:
+                raise RuntimeError("Embedding asset integrity mismatch; reinstall assets. Lexical retrieval remains available.")
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = max(1, min(8, int(os.getenv("HARNESS_EMBEDDING_THREADS", "2"))))
+        options.inter_op_num_threads = 1
+        session = ort.InferenceSession(str(model), sess_options=options, providers=["CPUExecutionProvider"])
+        encoder = Tokenizer.from_file(str(tokenizer))
+        encoder.enable_truncation(max_length=512)
+        encoder.enable_padding(pad_id=1, pad_token="<pad>")
+        self._session, self._tokenizer = session, encoder
+
+    def _encode(self, texts, prefix):
+        if not texts:
+            return np.empty((0, self.dim), dtype=np.float32)
+        self._load()
+        batches = []
+        names = {x.name for x in self._session.get_inputs()}
+        for start in range(0, len(texts), 16):
+            encodings = self._tokenizer.encode_batch([prefix + t for t in texts[start:start + 16]])
+            ids = np.asarray([e.ids for e in encodings], dtype=np.int64)
+            mask = np.asarray([e.attention_mask for e in encodings], dtype=np.int64)
+            inputs = {"input_ids": ids, "attention_mask": mask}
+            if "token_type_ids" in names:
+                inputs["token_type_ids"] = np.zeros_like(ids)
+            hidden = self._session.run(None, {k: v for k, v in inputs.items() if k in names})[0]
+            if hidden.ndim == 3:
+                weights = mask[..., None].astype(np.float32)
+                vectors = (hidden * weights).sum(axis=1) / np.maximum(weights.sum(axis=1), 1)
+            else:
+                vectors = hidden
+            if vectors.shape != (len(encodings), self.dim) or not np.isfinite(vectors).all():
+                raise ValueError("Invalid embedding model output")
+            vectors = vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+            batches.append(vectors.astype(np.float32))
+        return np.concatenate(batches)
+
+    def embed(self, texts):
+        return self._encode(texts, "passage: ")
+
+    def embed_query(self, text):
+        return self._encode([text], "query: ")[0]
+
+
+# ── Explicit external providers ───────────────────────────────────────────
 
 class MaasEmbeddingClient(EmbeddingClient):
     """团队 Maas embedding endpoint 占位。
@@ -169,7 +263,6 @@ class OpenAIEmbeddingClient(EmbeddingClient):
 
 # ── Factory ────────────────────────────────────────────────────────────────
 
-@lru_cache(maxsize=1)
 def get_default_embedding_client() -> EmbeddingClient:
     """全局单例 client。重 import 不重 load model。
 
@@ -177,9 +270,20 @@ def get_default_embedding_client() -> EmbeddingClient:
       HARNESS_EMBEDDING_PROVIDER env var → 'local' | 'maas' | 'openai'
       默认 'local'。
     """
-    provider = os.getenv("HARNESS_EMBEDDING_PROVIDER", "local").lower()
-    if provider == "local":
-        return SentenceTransformersClient()
+    from core.paths import home
+    directory = Path(os.getenv("HARNESS_EMBEDDING_ONNX_DIR") or home() / "models" / "multilingual-e5-small-onnx")
+    manifest = directory / "source.json"
+    generation = hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest.exists() else "uninstalled"
+    return _configured_client(os.getenv("HARNESS_EMBEDDING_PROVIDER", "local").lower(),
+        str(directory), os.getenv("HARNESS_EMBEDDING_MODEL", DEFAULT_MODEL), generation)
+
+
+@lru_cache(maxsize=4)
+def _configured_client(provider, directory, model, generation):
+    if provider in {"local", "onnx"}:
+        return OnnxEmbeddingClient(directory)
+    if provider in {"sentence-transformers", "st"}:
+        return SentenceTransformersClient(model)
     if provider == "maas":
         return MaasEmbeddingClient()
     if provider == "openai":

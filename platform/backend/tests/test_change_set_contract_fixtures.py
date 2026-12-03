@@ -102,9 +102,13 @@ async def test_a_session_with_changes_and_a_conflict_matches_its_fixture(runtime
     client, _factory = runtime_client
     token = await _token(client, "researcher@atrium.local")
     project_id = (await client.get("/api/v1/projects/", headers=_headers(token))).json()[0]["id"]
+    workspace = (await client.post(
+        f"/api/v1/projects/{project_id}/workspaces", headers=_headers(token),
+        json={"title": "Conflict fixture", "sourceWorkspaceId": "primary"},
+    )).json()
     session_id = (await client.post(
         f"/api/v1/projects/{project_id}/sessions", headers=_headers(token),
-        json={"title": "契约样本：有改动有冲突"},
+        json={"title": "契约样本：有改动有冲突", "researchWorkspaceId": workspace["id"]},
     )).json()["id"]
 
     repo = get_project_repository()

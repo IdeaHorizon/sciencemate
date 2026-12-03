@@ -734,7 +734,6 @@ async def _submit_intent(
             category = rm._managed_job_confirmation_category(
                 action="submit",
                 scheduler=SCHEDULER,
-                highrisk_category=None,
             )
             return dangerous_commands.build_pause_payload(
                 state,

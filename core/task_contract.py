@@ -221,7 +221,7 @@ def resolve_exact_prereg(
                               frozen_versions=frozen)
         if not _frozen(exact):
             raise _unresolved(
-                f"{aid} v{want_version} 没冻结过。未冻结的预注册不构成执行授权 —— "
+                f"{aid} v{want_version} 没冻结过。该版本尚未固定，不能作为本次精确选择的协议 —— "
                 "先冻结它，或改绑一个冻结版。", "version_not_frozen", frozen_versions=frozen)
         actual = _hash(exact)
         if given_hash and given_hash != actual:
@@ -274,9 +274,13 @@ class TaskContractRevision:
     reason: str = ""
     relation: str = ""
     at: str = ""
+    planned_task: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if self.planned_task is None:
+            payload.pop("planned_task", None)
+        return payload
 
     @property
     def assignment(self) -> PreregAssignment | None:
@@ -299,7 +303,8 @@ def _canonical(payload: dict[str, Any]) -> str:
 
 def compute_digest(payload: dict[str, Any]) -> str:
     """合同内容的身份。**不含 digest / at 自身** —— 否则它算的是别的东西。"""
-    body = {k: v for k, v in payload.items() if k not in {"digest", "at"}}
+    body = {k: v for k, v in payload.items()
+            if k not in {"digest", "at"} and not (k == "planned_task" and v is None)}
     return hashlib.sha256(_canonical(body).encode("utf-8")).hexdigest()
 
 
@@ -384,6 +389,7 @@ class TaskContractLog:
         parent_revision_digest: str = "",
         relation: str = "",
         allow_fork: bool = False,
+        planned_task: dict[str, Any] | None = None,
     ) -> TaskContractRevision:
         """追加一条合同 revision。返回它（`digest` 是它的身份）。
 
@@ -397,6 +403,18 @@ class TaskContractLog:
         if relation and relation not in RELATIONS:
             raise TaskContractError(
                 f"relation={relation!r} 不是合法值。合法值：{', '.join(RELATIONS)}")
+        selected = None
+        if planned_task is not None:
+            from core.planned_task_proposal import PlannedTaskSelection, ProposalPending
+            try:
+                selected = PlannedTaskSelection.from_dict(planned_task)
+            except ProposalPending as exc:
+                raise TaskContractError(exc.detail) from exc
+            expected = PreregAssignment.exact(selected.prereg.artifact_id,
+                version=selected.prereg.version, content_hash=selected.prereg.content_hash)
+            if (prereg_assignment != expected or objective != selected.task.objective
+                    or intended_use != selected.task.intended_use or target_node != selected.task.recommended_node):
+                raise TaskContractError("Accepted planned task conflicts with the exact contract fields")
         with self._lock():
             existing = self.revisions_for(uuid)
             parent = str(parent_revision_digest or "")
@@ -429,6 +447,8 @@ class TaskContractLog:
                 "reason": str(reason or ""),
                 "relation": str(relation or ("supersedes" if parent else "")),
             }
+            if selected is not None:
+                payload["planned_task"] = selected.as_dict()
             payload["digest"] = compute_digest(payload)
             payload["at"] = _now_iso()
             with self.path.open("a", encoding="utf-8") as fh:

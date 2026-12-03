@@ -127,7 +127,7 @@ def build_delta_view(state: Any) -> str:
             elif ob["kind"] == "task":
                 text = str(ob["text"])
                 excerpt = text[:160] + ("…" if len(text) > 160 else "")
-                parts.append(f"原任务要求（全文已保存）：{excerpt}；核验方法与证据由 finish verification 记录")
+                parts.append(f"原任务要求（全文已保存）：{excerpt}；直接如实交付，finish verification 仅记录可选核验观察")
             else:
                 parts.append(f"{ob['id']}：检查命令（finish 时框架跑）")
         if parts:

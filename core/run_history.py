@@ -51,6 +51,50 @@ from core.naming import same_node
 
 log = logging.getLogger(__name__)
 
+
+def producer_run_dir(state, run_id: str) -> Path | None:
+    """Locate one visible producer in this Project's actual Git worktrees.
+
+    No global project scan or new locator registry. Cross-Session access needs
+    a currently visible native record naming that exact producer. The caller
+    exposes execution facts, never another conversation's private messages.
+    """
+    if (not isinstance(run_id, str) or not run_id or run_id in {'.', '..'}
+            or any(character in run_id for character in '/\\:')):
+        raise ValueError('producer_run_id must be one native run ID')
+    sibling = state.root.parent / run_id
+    if sibling.is_dir() and sibling.resolve().parent == state.root.parent.resolve():
+        return sibling
+    workspace = getattr(state, 'project_worktree', None)
+    if workspace is None:
+        return None
+    from core.artifact_provenance import true_producer
+    if not any(true_producer(state.read_artifact(row['id']))[1] == run_id
+               for row in state.list_artifacts()):
+        return None
+    try:
+        relative = state.root.parent.resolve().relative_to(Path(workspace).resolve())
+    except ValueError:
+        return None
+    import subprocess
+    try:
+        result = subprocess.run(['git', '-C', str(workspace), 'worktree', 'list', '--porcelain', '-z'],
+                                capture_output=True, text=True, encoding='utf-8', timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    candidates = set()
+    for entry in result.stdout.split('\0'):
+        if entry.startswith('worktree '):
+            registered_root = Path(entry[len('worktree '):]).resolve()
+            candidate = registered_root / relative / run_id
+            if candidate.is_dir() and candidate.resolve().is_relative_to(registered_root):
+                candidates.add(candidate.resolve())
+    if len(candidates) > 1:
+        raise ValueError('More than one retained runtime has this producer identity')
+    return next(iter(candidates), None)
+
 _INFRA_FAILURE_KINDS = frozenset({
     "judge_invalid_json",
     "judge_provider_error",
@@ -93,7 +137,7 @@ EXTERNAL_FAILURE_CATEGORIES = frozenset({
 """失败成因在**节点之外**的 failure_category —— 不进节点的卡死统计。
 
 这是"这次失败算不算节点的账"这个问题的唯一真相源。消费方：
-`consecutive_failures`（默认剔除）、`run_node._repeated_failure_for`。
+`consecutive_failures`（默认剔除）。
 注意与"该不该机械重派"是**两个问题**：协议抽风是瞬态、值得重试；门禁拒绝
 是确定性的、原样重跑必然再撞（run_node._is_retryable_infra_failure 只含
 前者）。别把两个集合合成一个。
@@ -221,14 +265,8 @@ class RunRecord:
 
     @property
     def blocked_situation(self) -> dict | None:
-        """卡住的那一刻，上游局面长什么样（core/dispatch_gate.capture）。
-
-        老 run 没有这个字段 —— 消费方据此**放行**，不把"证据不在场"当成
-        "局面没变"。
-        """
-        from core.dispatch_gate import BLOCKED_SITUATION_KEY
-
-        value = self.raw.get(BLOCKED_SITUATION_KEY)
+        """Read historical metadata; it never determines dispatch eligibility."""
+        value = self.raw.get("blocked_situation")
         return value if isinstance(value, dict) else None
 
     @property
@@ -428,6 +466,18 @@ def load_runs(
 
     out.sort(key=lambda r: r.order_key, reverse=True)
     return out[:limit] if limit and limit > 0 else out
+
+
+def load_project_runs(state, *, limit: int = DEFAULT_SCAN_LIMIT,
+                      node_type: str | None = None) -> list[RunRecord]:
+    """Evidence spans chats; active execution control stays with its own chat."""
+    from core.paths import project_run_roots
+    records = {}
+    for root in project_run_roots(state):
+        for record in load_runs(root, project_id=state.project_id, node_type=node_type,
+                                exclude_run_id=state.run_id, limit=limit):
+            records[str(record.state_dir.resolve())] = record
+    return sorted(records.values(), key=lambda record: record.order_key, reverse=True)[:limit]
 
 
 def latest(runs: Iterable[RunRecord], *, node_type: str | None = None

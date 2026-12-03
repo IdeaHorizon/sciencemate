@@ -1360,28 +1360,30 @@ def _prepare_safe_bash_boundary(
     state: State,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> Path:
     from core import project_workspace
+    work = safe_bash.experiment_output_dir(state, "runtime", create=True)
 
     monkeypatch.setattr(
         safe_bash,
         "resolve_required_workdir",
-        lambda *_args, **_kwargs: (str(tmp_path), None),
+        lambda *_args, **_kwargs: (str(work), None),
     )
     monkeypatch.setattr(
         project_workspace,
         "validate_tool_cwd",
-        lambda *_args, **_kwargs: tmp_path,
+        lambda *_args, **_kwargs: work,
     )
     monkeypatch.setattr(safe_bash, "_frozen_attempt_capability_gap", lambda _state: None)
     monkeypatch.setattr(safe_bash, "_ensure_hardened_attempt_manifest", lambda _state: None)
+    return work
 
 
 def test_safe_bash_admission_persistence_failure_never_spawns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state = _state(tmp_path)
-    _prepare_safe_bash_boundary(state, tmp_path, monkeypatch)
+    work = _prepare_safe_bash_boundary(state, tmp_path, monkeypatch)
     original_append = state.append_transcript
 
     def fail_admission(event: str, **payload: object) -> None:
@@ -1401,8 +1403,8 @@ def test_safe_bash_admission_persistence_failure_never_spawns(
         safe_bash._exec_and_log(
             state,
             "printf test",
-            cwd=str(tmp_path),
-            sandbox_roots=([tmp_path], []),
+            cwd=str(work),
+            sandbox_roots=([work], [state.root]),
             execution_action={"tool": "safe_run_bash", "program": "printf"},
             execution_decision=_read_only_decision(),
         )
@@ -1416,7 +1418,7 @@ def test_safe_bash_spawn_failed_records_no_spawn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state = _state(tmp_path)
-    _prepare_safe_bash_boundary(state, tmp_path, monkeypatch)
+    work = _prepare_safe_bash_boundary(state, tmp_path, monkeypatch)
 
     async def spawn_failed(*_args: object, **_kwargs: object) -> tuple:
         return "spawn_failed", 127, b"", b"spawn rejected"
@@ -1426,8 +1428,8 @@ def test_safe_bash_spawn_failed_records_no_spawn(
         safe_bash._exec_and_log(
             state,
             "printf test",
-            cwd=str(tmp_path),
-            sandbox_roots=([tmp_path], []),
+            cwd=str(work),
+            sandbox_roots=([work], [state.root]),
             execution_action={"tool": "safe_run_bash", "program": "printf"},
             execution_decision=_read_only_decision(),
         )
@@ -1443,7 +1445,7 @@ def test_safe_bash_spawn_exception_records_unknown_and_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state = _state(tmp_path)
-    _prepare_safe_bash_boundary(state, tmp_path, monkeypatch)
+    work = _prepare_safe_bash_boundary(state, tmp_path, monkeypatch)
 
     async def spawn_raises(*_args: object, **_kwargs: object) -> tuple:
         raise RuntimeError("spawn boundary failed")
@@ -1453,8 +1455,8 @@ def test_safe_bash_spawn_exception_records_unknown_and_terminal(
         safe_bash._exec_and_log(
             state,
             "printf test",
-            cwd=str(tmp_path),
-            sandbox_roots=([tmp_path], []),
+            cwd=str(work),
+            sandbox_roots=([work], [state.root]),
             execution_action={"tool": "safe_run_bash", "program": "printf"},
             execution_decision=_read_only_decision(),
         )

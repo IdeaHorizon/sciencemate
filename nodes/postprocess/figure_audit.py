@@ -243,8 +243,9 @@ def read_sidecar(sidecar: Path) -> list[dict[str, Any]]:
 def _validate_image_file(path: Path) -> tuple[dict[str, Any], str | None]:
     """(facts, problem) —— facts 恒有，problem 仅在文件解析不开/空白时给。"""
     suffix = path.suffix.lower()
-    facts: dict[str, Any] = {"format": suffix.lstrip("."), "size_bytes": path.stat().st_size}
+    facts: dict[str, Any] = {"format": suffix.lstrip("."), "size_bytes": path.stat().st_size, "readable": None}
     if facts["size_bytes"] == 0:
+        facts["readable"] = False
         return facts, "file is empty (0 bytes)"
     if suffix in _RASTER_SUFFIXES:
         try:
@@ -252,6 +253,7 @@ def _validate_image_file(path: Path) -> tuple[dict[str, Any], str | None]:
 
             with Image.open(path) as image:
                 image.load()
+                facts["readable"] = True
                 facts["pixel_size"] = [int(image.width), int(image.height)]
                 extrema = image.convert("L").getextrema()
                 facts["luminance_extrema"] = [int(extrema[0]), int(extrema[1])]
@@ -260,18 +262,37 @@ def _validate_image_file(path: Path) -> tuple[dict[str, Any], str | None]:
         except ImportError:
             facts["pixel_validation"] = "unavailable (PIL not installed)"
         except Exception as exc:  # noqa: BLE001 —— 解析失败正是要报告的事实
+            facts["readable"] = False
             return facts, f"raster file failed to parse: {exc}"
     elif suffix == ".pdf":
         head = path.open("rb").read(5)
         if head != b"%PDF-":
+            facts["readable"] = False
             return facts, "file does not start with a PDF header"
+        try:
+            import pypdfium2
+            with pypdfium2.PdfDocument(str(path)) as document:
+                facts["page_count"] = len(document)
+                facts["readable"] = len(document) > 0
+            if not facts["readable"]:
+                return facts, "PDF has no readable pages"
+        except ImportError:
+            facts["content_validation"] = "unavailable (PDF parser not installed)"
+        except Exception as exc:
+            facts["readable"] = False
+            return facts, f"PDF file failed to parse: {exc}"
     elif suffix == ".svg":
-        head = path.open("rb").read(4096).lstrip()
-        if b"<svg" not in head and b"<?xml" not in head:
-            return facts, "file does not look like SVG/XML"
+        try:
+            from .svg_audit import parse_svg
+            parse_svg(path.read_text(encoding="utf-8"))
+            facts["readable"] = True
+        except Exception as exc:
+            facts["readable"] = False
+            return facts, f"SVG file failed to parse: {exc}"
     elif suffix == ".eps":
         head = path.open("rb").read(4)
         if head not in (b"%!PS", b"\xc5\xd0\xd3\xc6"):
+            facts["readable"] = False
             return facts, "file does not start with an EPS header"
     return facts, None
 

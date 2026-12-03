@@ -38,7 +38,7 @@ const WHERE_IT_CAME_FROM: Record<UpdateStatus["installed_from"], Phrase> = {
 
 export function AboutPanel() {
   const t = useT();
-  const { status, phase, problem, lastChecked, elapsedSeconds, check, install, restart } = useUpdate();
+  const { status, phase, problem, lastChecked, progress, check, install, restart } = useUpdate();
 
   const busy = phase === "checking" || phase === "installing" || phase === "restarting";
   // 装与重启的那十几秒：按钮变灰不算反馈（10-19「点一下什么反应没有」）—— 换成转圈和一句话。
@@ -74,13 +74,13 @@ export function AboutPanel() {
             <span>
               <strong>{t({ zh: "更新", en: "Updates" })}</strong>
               {updating
-                ? <small><UpdateProgress phase={phase} version={available ?? staged} elapsedSeconds={elapsedSeconds} /></small>
+                ? <small><UpdateProgress phase={phase} version={available ?? staged} progress={progress} /></small>
                 : <small>{sayWhatTheCheckFound(status, phase, lastChecked, t)}</small>}
             </span>
             <div className="about-update-actions">
-              {updating ? null : staged && !available ? (
+              {updating ? null : staged ? (
                 <button type="button" className="settings-primary-action" disabled={busy} onClick={() => void restart()}>
-                  {t({ zh: "立即重启", en: "Restart now" })}
+                  {t({ zh: "重启完成更新", en: "Restart to finish updating" })}
                 </button>
               ) : available && !needsReinstall ? (
                 <button type="button" className="settings-primary-action" disabled={busy}

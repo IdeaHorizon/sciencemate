@@ -1,0 +1,1276 @@
+"""Project-owned working state, explicit branches, and lossless legacy adoption.
+
+Git owns revisions. This catalogue only binds stable workspace identities and
+conversation runtimes to directories. Neither the current HEAD nor scientific
+approval is duplicated here. Legacy worktrees are retained, including ignored
+files and their original Git histories; immutable byte snapshots protect dirty
+work and make migration conflicts inspectable without rewriting evidence.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from app.services.project_repository import ResearchWorkspaceConflictError
+
+if TYPE_CHECKING:
+    from app.services.project_repository import GitProjectRepository
+
+PRIMARY = "primary"
+PUBLISHED_REF = "refs/research/published"
+WORKSPACE_FILE = ".research/workspace.json"
+LAYOUT_ALIASES = {
+    "hypothesis": "plan",
+    "experiment": "experiments",
+    "writing": "paper",
+    "postprocess": "figures",
+}
+
+
+def _atomic_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.touch(mode=0o600)
+        temporary.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2))
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _working_path(relative: str) -> bool:
+    """Conversation/process state is retained at its source, never merged as science."""
+    parts = Path(relative).parts
+    if Path(relative).suffix in {".tmp", ".swp", ".pyc"}:
+        return False
+    if any(
+        part in {".venv", "__pycache__", ".pytest_cache", "node_modules", "cache", "build"}
+        for part in parts
+    ) or Path(relative).name in {".DS_Store"}:
+        return False
+    return (
+        bool(parts)
+        and parts[0] != ".git"
+        and not relative.startswith(
+            (
+                ".research/runtime/",
+                ".research/cache/",
+                ".research/locks/",
+                ".research/orchestration/sessions/",
+                ".research/worktrees/",
+            )
+        )
+        and relative != WORKSPACE_FILE
+    )
+
+
+class WorkspaceCatalogue:
+    def __init__(self, repository: GitProjectRepository, project_id: str):
+        self.repository = repository
+        self.project_id = repository._safe_id(project_id, "project id")
+        self.root = repository.project_path(project_id)
+        self.git_dir = (self.root / ".git").resolve()
+        if not self.git_dir.is_dir():
+            raise ValueError("Project repository root is unavailable")
+        self.directory = self.git_dir / "research"
+        self.path = self.directory / "workspaces.json"
+
+    def read(self) -> dict:
+        if not self.path.exists():
+            return {}
+        data = json.loads(self.path.read_text())
+        if data.get("version") != 1 or not isinstance(data.get("workspaces"), dict):
+            raise ValueError(f"Invalid research workspace catalogue: {self.path}")
+        # Addresses belong to this installation. A supported app-data move
+        # rebases control paths; immutable research snapshots keep their original
+        # source addresses as historical evidence.
+        old_root = Path(data.get("project_root") or data["workspaces"][PRIMARY]["path"])
+        old_worktrees = Path(
+            data.get("worktree_root") or self.repository._project_worktrees(self.project_id)
+        )
+        current_worktrees = self.repository._project_worktrees(self.project_id)
+
+        def relocated(value):
+            path = Path(value)
+            for previous, current in [(old_root, self.root), (old_worktrees, current_worktrees)]:
+                if previous != current and path.is_relative_to(previous):
+                    return str(current / path.relative_to(previous))
+            return str(path)
+
+        for workspace in data["workspaces"].values():
+            workspace["path"] = relocated(workspace["path"])
+        for binding in data.get("sessions", {}).values():
+            binding["runtime_path"] = relocated(binding["runtime_path"])
+        data["preserved_runtime_paths"] = [
+            relocated(value) for value in data.get("preserved_runtime_paths", [])
+        ]
+        data["project_root"] = str(self.root)
+        data["worktree_root"] = str(current_worktrees)
+        return data
+
+    def refresh_locations(self) -> None:
+        if not self.path.is_file():
+            return
+        with self.repository._project_lock(self.project_id):
+            data = self.read()
+            _atomic_json(self.path, data)
+            for workspace in data["workspaces"].values():
+                if Path(workspace["path"]).is_dir():
+                    self.descriptor(workspace)
+
+    def descriptor(self, workspace: dict) -> None:
+        exclude = self.git_dir / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude.read_text() if exclude.exists() else ""
+        rules = [
+            "/" + WORKSPACE_FILE,
+            "/.research/runtime/",
+            "/.research/worktrees/",
+            "/.research/locks/",
+            "/.research/cache/",
+        ]
+        missing = [rule for rule in rules if rule not in existing.splitlines()]
+        if missing:
+            exclude.write_text(existing.rstrip() + "\n" + "\n".join(missing) + "\n")
+        _atomic_json(
+            Path(workspace["path"]) / WORKSPACE_FILE,
+            {
+                "version": 1,
+                "project_id": self.project_id,
+                "workspace_id": workspace["id"],
+                "branch": workspace["branch"],
+                "layout_aliases": LAYOUT_ALIASES,
+                "layout_version": 2,
+                "evidence_archive": str(self.directory / "archive/blobs"),
+                "project_runtime_path": str(self.root / ".research/runtime/project"),
+                "runtime_catalogue": str(self.path),
+            },
+        )
+
+    def ensure(self) -> dict:
+        data = self.read()
+        if data:
+            return data
+        with self.repository._project_lock(self.project_id):
+            data = self.read()
+            if data:
+                return data
+            head = self.repository._git(self.root, "rev-parse", "HEAD")
+            if not self.repository._git(
+                self.root, "rev-parse", "--verify", PUBLISHED_REF, check=False
+            ):
+                self.repository._git(self.root, "update-ref", PUBLISHED_REF, head)
+            primary = {
+                "id": PRIMARY,
+                "title": "Current research",
+                "path": str(self.root),
+                "branch": "main",
+                "base_commit": head,
+            }
+            data = {
+                "version": 1,
+                "project_id": self.project_id,
+                "project_root": str(self.root),
+                "worktree_root": str(self.repository._project_worktrees(self.project_id)),
+                "active": PRIMARY,
+                "workspaces": {PRIMARY: primary},
+                "sessions": {},
+                "profile": {},
+                "migration": {"sources": [], "conflicts": []},
+            }
+            with ExitStack() as stack:
+                # Old workers know only their conversation lock. Never import
+                # a directory while its process can still change the evidence.
+                from app.services.project_repository import _the_file_lock
+
+                filelock = _the_file_lock()
+                for _, source, _ in self._legacy_worktrees():
+                    for lock in self._legacy_runtime(source).glob("*/.chat.lock"):
+                        handle = stack.enter_context(lock.open("a+"))
+                        try:
+                            filelock.acquire(handle, blocking=False)
+                        except OSError as exc:
+                            raise ResearchWorkspaceConflictError(
+                                "Legacy research worker is still attached. "
+                                "Finish or stop the old "
+                                "agent before workspace migration; remote jobs are retained."
+                            ) from exc
+                        stack.callback(filelock.release, handle)
+                self._adopt_legacy(data)
+                self._adopt_knowledge(data)
+                self._adopt_jobs()
+                self._normalize_layout(data)
+            self.descriptor(primary)
+            _atomic_json(self.path, data)
+            return data
+
+    def _legacy_worktrees(self) -> list[tuple[str, Path, str]]:
+        entries = self.repository._git(self.root, "worktree", "list", "--porcelain").split("\n\n")
+        found = []
+        for entry in entries:
+            fields = dict(line.split(" ", 1) for line in entry.splitlines() if " " in line)
+            branch = fields.get("branch", "")
+            if branch.startswith("refs/heads/session/"):
+                source_id = branch.removeprefix("refs/heads/session/")
+            elif branch.startswith("refs/heads/lane/"):
+                # Child lanes are research sources, never conversation identities.
+                source_id = "lane-" + hashlib.sha256(branch.encode()).hexdigest()[:24]
+            else:
+                continue
+            found.append((source_id, Path(fields["worktree"]), branch.removeprefix("refs/heads/")))
+        return sorted(found)
+
+    def _snapshot(self, source: Path) -> dict:
+        files = {}
+        for directory, names, filenames in os.walk(source, followlinks=False):
+            # Nested worktrees and Git internals have their own retained roots.
+            names[:] = sorted(
+                name
+                for name in names
+                if name != ".git"
+                and not (
+                    name == "worktrees"
+                    and Path(directory).relative_to(source).as_posix() == ".research"
+                )
+            )
+            for name in sorted(
+                [*filenames, *(n for n in names if (Path(directory) / n).is_symlink())]
+            ):
+                path = Path(directory) / name
+                relative = path.relative_to(source).as_posix()
+                if path.is_symlink():
+                    files[relative] = {"symlink": os.readlink(path)}
+                elif path.is_file():
+                    digest = _hash_file(path)
+                    blob = self.directory / "archive" / "blobs" / digest[:2] / digest[2:]
+                    if not blob.exists():
+                        blob.parent.mkdir(parents=True, exist_ok=True)
+                        temporary = blob.with_name(f".{digest}.{uuid4().hex}.tmp")
+                        try:
+                            shutil.copyfile(path, temporary)
+                            temporary.chmod(0o600)
+                            if _hash_file(temporary) != digest or _hash_file(path) != digest:
+                                raise ValueError(
+                                    f"Legacy workspace changed while snapshotting: {path}"
+                                )
+                            temporary.replace(blob)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                    files[relative] = {"sha256": digest, "mode": path.stat().st_mode & 0o777}
+        return files
+
+    def _adopt_legacy(self, data: dict) -> None:
+        candidates: dict[str, list[dict]] = {}
+        repo = self.repository
+        if repo._git(self.root, "diff", "--cached", "--name-only"):
+            raise ValueError(
+                "Preserve or commit the project's staged changes before legacy workspace adoption"
+            )
+        native_sources = []
+        native_paths = set()
+        for session_id, source, branch in self._legacy_worktrees():
+            if not source.is_dir():
+                head = repo._git(self.root, "rev-parse", branch)
+                key = f"legacy-{session_id}"
+                repo._git(self.root, "update-ref", f"refs/research/archive/{session_id}/head", head)
+                data["workspaces"][key] = {
+                    "id": key,
+                    "title": f"Unavailable preserved workspace: {session_id}",
+                    "path": str(source),
+                    "branch": branch,
+                    "base_commit": head,
+                    "unavailable": True,
+                }
+                data["migration"]["sources"].append(
+                    {"workspace_id": key, "head": head, "unavailable": True}
+                )
+                self._register_legacy_runtime(data, session_id, source, branch, key)
+                data["migration"]["conflicts"].append(
+                    {
+                        "path": f"workspace:{session_id}",
+                        "current_hash": None,
+                        "candidates": [],
+                        "reason": (
+                            "Original workspace is missing; Git history is retained. Restore its "
+                            "location before adopting its research."
+                        ),
+                    }
+                )
+                continue
+            from app.services.project_repository import ledger_module
+
+            native = ledger_module().workspace_store(source)
+            native_sources.append((session_id, source, native))
+            native_paths.update(h.path for h in native.heads(include_retired=True).values())
+            files = self._snapshot(source)
+            head = repo._git(source, "rev-parse", "HEAD")
+            base = repo._git(self.root, "merge-base", "main", branch)
+            index_tree = repo._git(source, "write-tree")
+            index_commit = repo._git(
+                source,
+                "commit-tree",
+                index_tree,
+                "-p",
+                head,
+                "-m",
+                (
+                    f"research: preserve legacy index\n\nSession-ID: "
+                    f"{session_id}\nWorkspace-ID: legacy-{session_id}"
+                ),
+            )
+            repo._git(self.root, "update-ref", f"refs/research/archive/{session_id}/head", head)
+            repo._git(
+                self.root, "update-ref", f"refs/research/archive/{session_id}/index", index_commit
+            )
+            snapshot = {
+                "session_id": session_id,
+                "path": str(source),
+                "branch": branch,
+                "head": head,
+                "base": base,
+                "index_commit": index_commit,
+                "files": files,
+            }
+            snapshot_id = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+            _atomic_json(self.directory / "archive" / "snapshots" / f"{snapshot_id}.json", snapshot)
+            source_key = f"legacy-{session_id}"
+            data["workspaces"][source_key] = {
+                "id": source_key,
+                "title": f"Preserved research: {session_id}",
+                "path": str(source),
+                "branch": branch,
+                "base_commit": base,
+                "legacy_snapshot": snapshot_id,
+            }
+            data["migration"]["sources"].append(
+                {"workspace_id": source_key, "snapshot": snapshot_id}
+            )
+            self._register_legacy_runtime(data, session_id, source, branch, PRIMARY)
+            # Tracked deletions matter as much as newly written files.
+            tracked = set(
+                filter(
+                    None,
+                    repo._git(self.root, "ls-tree", "-r", "--name-only", "-z", base).split("\0"),
+                )
+            )
+            visible = set(
+                filter(
+                    None,
+                    repo._git(
+                        source, "ls-files", "--cached", "--others", "--exclude-standard", "-z"
+                    ).split("\0"),
+                )
+            )
+            for relative in sorted(tracked | files.keys()):
+                if (
+                    relative == ".research/ledger/records.jsonl"
+                    or relative in native_paths
+                    or not _working_path(relative)
+                ):
+                    continue
+                record = files.get(relative)
+                old = repo._git_blob_bytes(self.root, f"{base}:{relative}")
+                old_hash = hashlib.sha256(old).hexdigest() if old is not None else None
+                new_hash = (record or {}).get("sha256")
+                if new_hash == old_hash and not (record or {}).get("symlink"):
+                    continue
+                candidates.setdefault(relative, []).append(
+                    {
+                        "workspace_id": source_key,
+                        "record": record,
+                        "base_hash": old_hash,
+                        "ignored": relative not in visible and relative not in tracked,
+                    }
+                )
+        adopted = []
+        for relative, proposals in sorted(candidates.items()):
+            target = self.root / relative
+            current = _hash_file(target) if target.is_file() and not target.is_symlink() else None
+            variants = {json.dumps(p["record"], sort_keys=True) for p in proposals}
+            choice = proposals[0]
+            record = choice["record"]
+            wanted = (record or {}).get("sha256")
+            # No last-writer or session-order winner for divergent science.
+            safe = len(variants) == 1 and (
+                current == wanted or all(current == p["base_hash"] for p in proposals)
+            )
+            blocked = self._archive_only(relative, record)
+            if not blocked and all(proposal.get("ignored") for proposal in proposals):
+                blocked = (
+                    "ignored research file retained in source and immutable archive; "
+                    "continue in the preserved workspace or register external storage"
+                )
+            if (
+                not safe
+                or blocked
+                or (record or {}).get("symlink")
+                or target.is_symlink()
+                or target.is_dir()
+            ):
+                data["migration"]["conflicts"].append(
+                    {
+                        "path": relative,
+                        "current_hash": current,
+                        "candidates": proposals,
+                        "reason": blocked or "divergent versions",
+                    }
+                )
+                continue
+            if current == wanted:
+                committed = repo._git_blob_bytes(self.root, f"HEAD:{relative}")
+                committed_hash = (
+                    hashlib.sha256(committed).hexdigest() if committed is not None else None
+                )
+                if committed_hash != wanted:
+                    adopted.append(relative)
+                continue
+            self._materialize(relative, record)
+            adopted.append(relative)
+        adopted.extend(self._adopt_native(data, native_sources))
+        if adopted:
+            for chunk in (adopted[i : i + 100] for i in range(0, len(adopted), 100)):
+                repo._git(self.root, "add", "--all", "--", *chunk)
+            repo._git(
+                self.root,
+                "commit",
+                "-m",
+                "research: adopt preserved session work",
+                "-m",
+                "Workspace-ID: primary\nMigration: session-workspaces-v1",
+            )
+
+    def _register_legacy_runtime(self, data, source_id, source, branch, workspace_id):
+        runtime = str(self._legacy_runtime(source))
+        if branch.startswith("session/"):
+            data["sessions"][source_id] = {"workspace_id": workspace_id, "runtime_path": runtime}
+        else:
+            paths = data.setdefault("preserved_runtime_paths", [])
+            if runtime not in paths:
+                paths.append(runtime)
+
+    @staticmethod
+    def _legacy_runtime(source: Path) -> Path:
+        from app.services.session_runtime_paths import session_runs_root
+
+        current = session_runs_root(source)
+        previous = source / ".research/cache/runs"
+        return current if current.is_dir() or not previous.is_dir() else previous
+
+    def _adopt_knowledge(self, data: dict) -> None:
+        """Adopt per-user legacy projections into the same versioned evidence view."""
+        candidates: dict[str, list[dict]] = {}
+        paths = [
+            path
+            for home in self._legacy_project_homes()
+            for path in sorted(home.glob("kb_*.jsonl"))
+        ]
+        for path in paths:
+            digest = _hash_file(path)
+            blob = self.directory / "archive/blobs" / digest[:2] / digest[2:]
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            if not blob.exists():
+                shutil.copyfile(path, blob)
+            if _hash_file(blob) != digest:
+                raise ValueError(f"Legacy knowledge changed during adoption: {path}")
+            relative = ".research/knowledge/" + path.name
+            candidates.setdefault(relative, []).append(
+                {
+                    "workspace_id": "knowledge-"
+                    + hashlib.sha256(str(path.parent).encode()).hexdigest()[:12],
+                    "record": {"sha256": digest, "mode": 0o600},
+                    "source_path": str(path),
+                }
+            )
+        changed = []
+        for relative, proposals in candidates.items():
+            target = self.root / relative
+            hashes = {p["record"]["sha256"] for p in proposals}
+            current = _hash_file(target) if target.is_file() else None
+            if len(hashes) > 1 or (current and current not in hashes):
+                data["migration"]["conflicts"].append(
+                    {
+                        "path": relative,
+                        "current_hash": current,
+                        "candidates": proposals,
+                        "reason": "divergent legacy knowledge",
+                    }
+                )
+            elif current is None:
+                if self._archive_only(relative, proposals[0]["record"]):
+                    raise ValueError(
+                        f"Legacy knowledge requires private review before adoption: {relative}"
+                    )
+                self._materialize(relative, proposals[0]["record"])
+                changed.append(relative)
+        if changed:
+            self.repository._git(self.root, "add", "--", *changed)
+            self.repository._git(
+                self.root,
+                "commit",
+                "-m",
+                "research: preserve project knowledge",
+                "-m",
+                "Workspace-ID: primary\nMigration: knowledge-view-v1",
+            )
+
+    def _adopt_jobs(self) -> None:
+        target = self.root / ".research/runtime/project/jobs.jsonl"
+        if target.exists():
+            return
+        sources = [
+            home / "jobs.jsonl"
+            for home in self._legacy_project_homes()
+            if (home / "jobs.jsonl").exists()
+        ]
+        records, seen, origins = [], set(), {}
+        for source in sources:
+            raw = source.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            blob = self.directory / "archive/blobs" / digest[:2] / digest[2:]
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            if not blob.exists():
+                blob.write_bytes(raw)
+            for line in raw.decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                job_id = row.get("job_id")
+                if job_id:
+                    origins.setdefault(job_id, set()).add(str(source))
+                if line not in seen:
+                    records.append(row)
+                    seen.add(line)
+        # Multiple legacy journals cannot establish scheduler truth by order.
+        for job_id, paths in origins.items():
+            if len(paths) > 1:
+                records.append(
+                    {
+                        "_op": "update",
+                        "job_id": job_id,
+                        "status": "unknown",
+                        "note": (
+                            "Preserved from multiple legacy journals; verify live scheduler state"
+                            " before continuing"
+                        ),
+                    }
+                )
+        if records:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(f".jobs-{uuid4().hex}.tmp")
+            temporary.write_text(
+                "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
+            )
+            temporary.replace(target)
+
+    def _legacy_project_homes(self) -> list[Path]:
+        from app.config import data_root, the_projects_home
+
+        state = data_root("state")
+        return [
+            the_projects_home() / self.project_id,
+            *sorted((state / "users").glob(f"*/projects/{self.project_id}")),
+        ]
+
+    def _seed_legacy_knowledge(self, source: Path, target: Path, workspace_id: str) -> None:
+        """A legacy branch's KB lived outside Git. Preserve its recorded project view."""
+        allowed = {home.resolve() for home in self._legacy_project_homes() if home.is_dir()}
+        recorded = set()
+        for summary in self._legacy_runtime(source).glob("*/summary.json"):
+            data = json.loads(summary.read_text())
+            if data.get("project_id") == self.project_id and data.get("project_root"):
+                recorded.add(Path(data["project_root"]).resolve())
+        candidates = (recorded & allowed) if recorded else allowed
+        if len(candidates) != 1:
+            return  # Divergent journals remain in the explicit migration review.
+        home = candidates.pop()
+        touched = []
+        for path in sorted(home.glob("kb_*.jsonl")):
+            relative = ".research/knowledge/" + path.name
+            destination = target / relative
+            if destination.exists():
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, destination)
+            if _hash_file(destination) != _hash_file(path):
+                raise ValueError("Legacy knowledge changed while creating research branch")
+            touched.append(relative)
+        if touched:
+            self.repository._git(target, "add", "--", *touched)
+            self.repository._git(
+                target,
+                "commit",
+                "-m",
+                "research: retain legacy knowledge view",
+                "-m",
+                f"Workspace-ID: {workspace_id}",
+            )
+
+    def _archive_only(self, relative: str, record: dict | None) -> str | None:
+        if not record or "sha256" not in record:
+            return None
+        from app.config import settings
+
+        digest = record["sha256"]
+        blob = self.directory / "archive/blobs" / digest[:2] / digest[2:]
+        if blob.stat().st_size > settings.project_git_max_blob_bytes:
+            return (
+                "large file retained in immutable archive and original workspace; "
+                "external storage registration required"
+            )
+        with blob.open("rb") as stream:
+            if self.repository._secret_like(stream.read(1_000_000)):
+                return "credential retained privately at source; cannot adopt into research Git"
+        return None
+
+    def _normalize_layout(
+        self, data: dict, *, root: Path | None = None, workspace_id: str = PRIMARY
+    ) -> None:
+        import yaml
+
+        from app.services.project_repository import _node_write_rules
+
+        root = root or self.root
+        policy_path = root / "access/nodes.yaml"
+        policy = yaml.safe_load(policy_path.read_text()) or {}
+        required = yaml.safe_load("nodes:\n" + _node_write_rules())["nodes"]
+        required["knowledge"] = {"write": [".research/knowledge"]}
+        nodes = policy.setdefault("nodes", {})
+        changed = []
+        if any(nodes.get(key) != value for key, value in required.items()):
+            nodes.update(required)
+            policy_path.write_text(yaml.safe_dump(policy, sort_keys=False))
+            changed.append("access/nodes.yaml")
+        changed.extend(self._import_envelopes(root, data, workspace_id))
+        changed.extend(self._consolidate_research_state(root, data, workspace_id))
+        if changed:
+            for i in range(0, len(changed), 100):
+                self.repository._git(root, "add", "--all", "--", *changed[i : i + 100])
+            self.repository._git(
+                root,
+                "commit",
+                "-m",
+                "research: retain evidence in native records",
+                "-m",
+                f"Workspace-ID: {workspace_id}\nMigration: native-project-workspace",
+            )
+
+    def _adopt_native(self, data, sources):
+        from app.services.project_repository import ledger_module
+
+        ledger = ledger_module()
+        target = ledger.workspace_store(self.root)
+        candidates = {}
+        for session_id, source, store in sources:
+            for identity, head in store.heads(include_retired=True).items():
+                candidates.setdefault(identity, []).append((session_id, source, store, head))
+        changed = []
+        for identity, choices in candidates.items():
+            signatures = {
+                json.dumps(self.repository._record_signature(c[3]), sort_keys=True) for c in choices
+            }
+            session_id, source, store, head = choices[0]
+            current = target.head(identity)
+            existing = self.repository._record_signature(current)
+            accepted = self.repository._record_signature(head)
+            body = store.abs_path(head)
+            destination = self.root / self.repository._safe_relative_path(head.path)
+            content_ok = head.retired or (
+                body.is_file() and not body.is_symlink() and _hash_file(body) == head.sha256
+            )
+            can_adopt = (
+                len(signatures) == 1 and content_ok and (existing is None or existing == accepted)
+            )
+            if (
+                current is None
+                and destination.exists()
+                and (
+                    destination.is_symlink()
+                    or not destination.is_file()
+                    or _hash_file(destination) != head.sha256
+                )
+            ):
+                can_adopt = False
+            if not can_adopt:
+                data["migration"]["conflicts"].append(
+                    {
+                        "path": "record:" + identity,
+                        "reason": (
+                            "Native evidence identity differs; continue in its preserved workspace"
+                        ),
+                        "candidates": [{"workspace_id": "legacy-" + c[0]} for c in choices],
+                    }
+                )
+                continue
+            if not head.retired:
+                record = self._snapshot(source)[head.path]
+                self._materialize(head.path, record)
+                changed.append(head.path)
+            target.carry(
+                [r for r in store.rows() if r.get("id") == identity],
+                migration_source_workspace="legacy-" + session_id,
+            )
+            changed.append(".research/ledger/records.jsonl")
+        return list(dict.fromkeys(changed))
+
+    def _import_envelopes(self, root, data, workspace_id):
+        """Read September envelopes once; retain their identity/version/provenance.
+
+        The native ledger becomes the sole live record. Original JSON files,
+        version snapshots and freeze registers remain byte-for-byte evidence.
+        """
+        from app.services.project_repository import ledger_module
+
+        ledger = ledger_module()
+        from core.research_state_reader import metadata_of
+
+        target = ledger.workspace_store(root)
+        changed = []
+        for path in sorted(root.glob("*/artifacts/*.json")):
+            if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+                continue
+            try:
+                original = json.loads(path.read_text())
+            except (ValueError, OSError):
+                continue
+            if (
+                not isinstance(original, dict)
+                or not all(k in original for k in ("type", "name", "content"))
+                or not isinstance(original["content"], str)
+            ):
+                continue
+            identity = path.stem
+            if target.head(identity) is not None:
+                continue
+            self._snapshot(path.parent)
+            versions = []
+            for item in [*sorted((path.parent / ".versions").glob(path.stem + "@v*.json")), path]:
+                try:
+                    record = json.loads(item.read_text())
+                    if not isinstance(record, dict) or not isinstance(record.get("content"), str):
+                        continue
+                    versions.append(
+                        (
+                            int(record.get("version") or metadata_of(record).get("version") or 1),
+                            record,
+                            item,
+                        )
+                    )
+                except (OSError, ValueError, TypeError):
+                    continue
+            if not versions:
+                continue
+            versions = list(
+                {
+                    v: (v, record, item) for v, record, item in sorted(versions, key=lambda x: x[0])
+                }.values()
+            )
+            directory = root / LAYOUT_ALIASES.get(path.parts[-3], path.parts[-3])
+            relative, body = target.write_target(
+                artifact_id=identity,
+                artifact_type=original["type"],
+                content=original["content"],
+                directory=directory,
+            )
+            rows = []
+            for version, record, original_path in versions:
+                content = record["content"]
+                digest = hashlib.sha256(content.encode()).hexdigest()
+                blob = self.directory / "archive/blobs" / digest[:2] / digest[2:]
+                if not blob.exists():
+                    blob.parent.mkdir(parents=True, exist_ok=True)
+                    blob.write_bytes(content.encode())
+                    blob.chmod(0o600)
+                metadata = metadata_of(record)
+                provenance = metadata_of({"metadata": record.get("provenance")})
+                row = {
+                    "event": "save",
+                    "id": identity,
+                    "type": record["type"],
+                    "name": record["name"],
+                    "path": relative,
+                    "version": version,
+                    "sha256": digest,
+                    "created_at": record.get("created_at", ""),
+                    "provenance": provenance,
+                    "produced_by_node_type": record.get("produced_by_node_type")
+                    or provenance.get("by_node_type")
+                    or provenance.get("produced_by_node_type", ""),
+                    "produced_by_run_id": record.get("produced_by_run_id")
+                    or provenance.get("by_run_id")
+                    or provenance.get("produced_by_run_id", ""),
+                    "metadata": {
+                        k: v for k, v in metadata.items() if k not in ledger.FREEZE_OWNED_METADATA
+                    },
+                    "migration_source_path": str(original_path),
+                    "migration_source_sha256": _hash_file(original_path),
+                }
+                if record.get("amendment"):
+                    row["amendment"] = record["amendment"]
+                rows.append(row)
+                if metadata.get("frozen"):
+                    rows.append(
+                        {
+                            "event": "freeze",
+                            "id": identity,
+                            "path": relative,
+                            "version": version,
+                            "sha256": digest,
+                            "frozen_at": metadata.get("frozen_at", ""),
+                            "metadata_patch": metadata,
+                            "by_node": "workspace_migration",
+                            "by_run": "",
+                        }
+                    )
+            if body.exists() and body.read_text() != versions[-1][1]["content"]:
+                data["migration"]["conflicts"].append(
+                    {
+                        "path": "record:" + identity,
+                        "reason": (
+                            "Native body differs from legacy evidence; preserve both workspaces"
+                        ),
+                        "candidates": [],
+                    }
+                )
+                continue
+            body.parent.mkdir(parents=True, exist_ok=True)
+            body.write_text(versions[-1][1]["content"])
+            target.carry(rows, migration_source_workspace=workspace_id)
+            changed.extend([relative, ".research/ledger/records.jsonl"])
+        return list(dict.fromkeys(changed))
+
+    def _consolidate_research_state(self, root, data, workspace_id):
+        """Continue old vN identities through the single native research-state head.
+
+        Original identities and envelopes remain addressable. Canonical rows name
+        their exact source identity, ledger version and hash; semantic v25 becomes
+        canonical v25, so the next ordinary Analysis update produces v26.
+        """
+        from core.naming import canonical_node_type
+        from core.research_state_reader import HEAD_STEM, version_of
+
+        from app.services.project_repository import ledger_module
+
+        ledger = ledger_module()
+        store = ledger.workspace_store(root)
+        if store.head(HEAD_STEM) is not None:
+            return []
+        fragments = [
+            head
+            for head in store.heads().values()
+            if head.artifact_type == "research_state"
+            and head.artifact_id.startswith("research_state__v")
+            and canonical_node_type(head.produced_by_node_type) == "analysis"
+        ]
+        if not fragments:
+            return []
+        versions = {}
+        for head in fragments:
+            for record in store.versions(head.artifact_id):
+                version = version_of(record)
+                if version < 1:
+                    continue
+                previous = versions.get(version)
+                if previous and previous[1]["content_hash"] != record["content_hash"]:
+                    data["migration"]["conflicts"].append(
+                        {
+                            "path": "record:" + HEAD_STEM,
+                            "reason": (
+                                "Legacy research states disagree at the same version; preserved "
+                                "identities require review"
+                            ),
+                            "candidates": [
+                                {"workspace_id": workspace_id, "artifact_id": h.artifact_id}
+                                for h in fragments
+                            ],
+                        }
+                    )
+                    return []
+                if hashlib.sha256(record["content"].encode()).hexdigest() != record["content_hash"]:
+                    raise ValueError(
+                        f"Cannot retrieve legacy research state {head.artifact_id} v{version}"
+                    )
+                versions[version] = (head, record)
+        if not versions:
+            return []
+        newest = versions[max(versions)][1]
+        relative, body = store.write_target(
+            artifact_id=HEAD_STEM,
+            artifact_type="research_state",
+            content=newest["content"],
+            directory=root / "plan",
+        )
+        if body.exists() and body.read_text() != newest["content"]:
+            raise ValueError("Canonical research state body conflicts with preserved evidence")
+        rows = []
+        for version, (head, record) in sorted(versions.items()):
+            digest = record["content_hash"]
+            blob = self.directory / "archive/blobs" / digest[:2] / digest[2:]
+            if not blob.exists():
+                blob.parent.mkdir(parents=True, exist_ok=True)
+                blob.write_bytes(record["content"].encode())
+                blob.chmod(0o600)
+            source_version = record["version"]
+            row = next(
+                row
+                for row in store.rows()
+                if row.get("event") == "save"
+                and row.get("id") == head.artifact_id
+                and row.get("version") == source_version
+            )
+            lineage = {"artifact_id": head.artifact_id, "version": source_version, "sha256": digest}
+            rows.append(
+                {
+                    **row,
+                    "id": HEAD_STEM,
+                    "name": "research_state",
+                    "path": relative,
+                    "version": version,
+                    "metadata": {**row.get("metadata", {}), "version": version},
+                    "migration_source_record": lineage,
+                }
+            )
+            for freeze in store.rows():
+                if (
+                    freeze.get("event") == "freeze"
+                    and freeze.get("id") == head.artifact_id
+                    and freeze.get("version") == source_version
+                ):
+                    rows.append(
+                        {
+                            **freeze,
+                            "id": HEAD_STEM,
+                            "path": relative,
+                            "version": version,
+                            "migration_source_record": lineage,
+                        }
+                    )
+        body.parent.mkdir(parents=True, exist_ok=True)
+        body.write_text(newest["content"])
+        store.carry(rows, migration_source_workspace=workspace_id)
+        return [relative, ".research/ledger/records.jsonl"]
+
+    def _materialize(self, relative: str, record: dict | None, *, root: Path | None = None) -> None:
+        root = root or self.root
+        target = root / self.repository._safe_relative_path(relative)
+        if not target.resolve(strict=False).is_relative_to(root.resolve()):
+            raise ValueError(f"Workspace target escaped project: {relative}")
+        if record is None:
+            target.unlink(missing_ok=True)
+            return
+        if "sha256" not in record:
+            raise ValueError(f"Cannot materialize a symlink as a research file: {relative}")
+        digest = record["sha256"]
+        blob = self.directory / "archive" / "blobs" / digest[:2] / digest[2:]
+        if _hash_file(blob) != digest:
+            raise ValueError(f"Research archive blob failed verification: {digest}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+        try:
+            shutil.copyfile(blob, temporary)
+            temporary.chmod(record["mode"])
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def bind(self, session_id: str, workspace_id: str | None = None) -> dict:
+        data = self.ensure()
+        existing = data["sessions"].get(session_id)
+        if existing is not None and (
+            workspace_id is None or existing["workspace_id"] == workspace_id
+        ):
+            self.descriptor(data["workspaces"][existing["workspace_id"]])
+            return existing
+        with self.repository._project_lock(self.project_id):
+            data = self.read()
+            binding = data["sessions"].get(session_id)
+            if binding is not None and workspace_id is None:
+                return binding
+            key = workspace_id or data["active"]
+            if key not in data["workspaces"]:
+                raise ValueError(f"Unknown research workspace: {key}")
+            if data["workspaces"][key].get("unavailable"):
+                raise ResearchWorkspaceConflictError(
+                    "Restore the preserved workspace location before continuing its research"
+                )
+            binding = {
+                "workspace_id": key,
+                "runtime_path": (binding or {}).get("runtime_path")
+                or str(self.new_runtime_path(session_id)),
+            }
+            for actor, previous in data["sessions"].items():
+                if (
+                    actor != session_id
+                    and Path(previous["runtime_path"]).resolve()
+                    == Path(binding["runtime_path"]).resolve()
+                ):
+                    raise ResearchWorkspaceConflictError(
+                        "Conversation runtime already belongs to another session; refusing an"
+                        " identity collision"
+                    )
+            from app.services.harness_imports import harness_module
+
+            harness_module("shared.lib.private_files").mkdir_private(Path(binding["runtime_path"]))
+            self._normalize_layout(
+                data, root=Path(data["workspaces"][key]["path"]), workspace_id=key
+            )
+            if key.startswith("legacy-"):
+                source = Path(data["workspaces"][key]["path"])
+                self._seed_legacy_knowledge(source, source, key)
+            self.descriptor(data["workspaces"][key])
+            data["sessions"][session_id] = binding
+            _atomic_json(self.path, data)
+            return binding
+
+    def workspace(self, session_id: str) -> dict:
+        data = self.read()
+        if data:
+            key = data["sessions"].get(session_id, {}).get("workspace_id", data["active"])
+            return data["workspaces"][key]
+        # Git's worktree metadata is an address index. Reading it does not
+        # spawn Git or take a mutation lock on an API event-loop thread.
+        wanted = "ref: refs/heads/session/" + session_id
+        for metadata in (self.git_dir / "worktrees").glob("*"):
+            try:
+                if (metadata / "HEAD").read_text().strip() != wanted:
+                    continue
+                path = Path((metadata / "gitdir").read_text().strip()).parent
+                return {
+                    "id": "legacy-" + session_id,
+                    "path": str(path),
+                    "branch": "session/" + session_id,
+                    "base_commit": None,
+                }
+            except FileNotFoundError:
+                continue
+        return {"id": PRIMARY, "path": str(self.root), "branch": "main", "base_commit": None}
+
+    def runtime_path(self, session_id: str) -> Path:
+        data = self.read()
+        binding = data.get("sessions", {}).get(session_id)
+        if binding is not None:
+            return Path(binding["runtime_path"])
+        workspace = self.workspace(session_id)
+        if workspace["id"].startswith("legacy-"):
+            return self._legacy_runtime(Path(workspace["path"]))
+        return self.new_runtime_path(session_id)
+
+    def new_runtime_path(self, session_id: str) -> Path:
+        from app.services.project_repository import _worktree_dir_name
+
+        return (
+            self.repository._project_worktrees(self.project_id)
+            / "runtime"
+            / _worktree_dir_name(session_id)
+            / "runs"
+        )
+
+    def profile(self, initial: dict | None = None) -> dict:
+        data = self.ensure()
+        if initial is None:
+            return data["profile"]
+        with self.repository._project_lock(self.project_id):
+            data = self.read()
+            for key, value in initial.items():
+                data["profile"].setdefault(key, value)
+            _atomic_json(self.path, data)
+            return data["profile"]
+
+    def update_profile(self, changes: dict) -> dict:
+        self.ensure()
+        with self.repository._project_lock(self.project_id):
+            data = self.read()
+            data["profile"].update(changes)
+            _atomic_json(self.path, data)
+            return data["profile"]
+
+    def create(self, *, source_id: str, title: str) -> dict:
+        self.ensure()
+        with self.repository._project_lock(self.project_id), self.quiescent(source_id):
+            data = self.read()
+            source = data["workspaces"][source_id]
+            source_path = Path(source["path"])
+            self._assert_snapshot_safe(source_path)
+            versions = source_path / ".research/runtime/record-versions"
+            if versions.is_dir():
+                self._snapshot(versions)
+            base = self.repository._git(source_path, "rev-parse", "HEAD")
+            if self.repository._worktree_has_blocking_changes(source_path):
+                # Capture the actual working files with a private index. The
+                # source HEAD, index, staged edits and dirty files stay intact.
+                index = self.directory / f"branch-index-{uuid4().hex}"
+                env = {"GIT_INDEX_FILE": str(index)}
+                try:
+                    self.repository._git(source_path, "read-tree", "HEAD", env=env)
+                    self.repository._git(source_path, "add", "--all", "--", ".", env=env)
+                    tree = self.repository._git(source_path, "write-tree", env=env)
+                    base = self.repository._git(
+                        source_path,
+                        "commit-tree",
+                        tree,
+                        "-p",
+                        base,
+                        "-m",
+                        f"research: capture branch starting state\n\nWorkspace-ID: {source_id}",
+                    )
+                finally:
+                    index.unlink(missing_ok=True)
+            key = uuid4().hex
+            branch = f"workspace/{key}"
+            path = self.repository._project_worktrees(self.project_id) / "workspaces" / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.repository._git(self.root, "worktree", "add", "-b", branch, str(path), base)
+            self.repository._configure_identity(path)
+            workspace = {
+                "id": key,
+                "title": title,
+                "path": str(path),
+                "branch": branch,
+                "base_commit": base,
+                "source_workspace_id": source_id,
+            }
+            data["workspaces"][key] = workspace
+            source_descriptor = source_path / WORKSPACE_FILE
+            if not (
+                source_descriptor.exists()
+                and json.loads(source_descriptor.read_text()).get("layout_version") == 2
+            ):
+                self._normalize_layout(data, root=path, workspace_id=key)
+            if source_id.startswith("legacy-"):
+                self._seed_legacy_knowledge(source_path, path, key)
+            self.descriptor(workspace)
+            from app.services.project_repository import _materials_if_available
+
+            materials = _materials_if_available()
+            if materials is not None:
+                materials.materialize(path)
+            _atomic_json(self.path, data)
+            return workspace
+
+    def _assert_snapshot_safe(self, source: Path) -> None:
+        from app.config import settings
+
+        for relative in self.repository._git(
+            source, "ls-files", "--cached", "--others", "--exclude-standard", "-z"
+        ).split("\0"):
+            if not relative:
+                continue
+            path = source / relative
+            if path.is_symlink():
+                raise ValueError(f"Register or remove symbolic links before branching: {relative}")
+            if path.is_file():
+                if path.stat().st_size > settings.project_git_max_blob_bytes:
+                    raise ValueError(
+                        f"Register large files in external storage before branching: {relative}"
+                    )
+                with path.open("rb") as stream:
+                    if self.repository._secret_like(stream.read(1_000_000)):
+                        raise ValueError(
+                            f"Remove private credentials from research files before branching: "
+                            f"{relative}"
+                        )
+
+    @contextmanager
+    def quiescent(self, workspace_id: str):
+        """A short snapshot/publish transaction, never a long-running job lease."""
+        import yaml
+
+        from app.services.project_repository import _the_file_lock
+
+        data = self.read()
+        workspace = data["workspaces"][workspace_id]
+        root = Path(workspace["path"])
+        policy = yaml.safe_load((root / "access/nodes.yaml").read_text()) or {}
+        owners = {
+            str(path) for node in policy.get("nodes", {}).values() for path in node.get("write", [])
+        }
+        filelock = _the_file_lock()
+        with ExitStack() as stack:
+            from app.services.harness_imports import harness_module
+
+            locks = harness_module("core.workspace_runtime").locks_for(root)
+            locks.mkdir(parents=True, exist_ok=True)
+            gate = stack.enter_context((locks / ".workspace-gate").open("a+"))
+            try:
+                filelock.acquire(gate, blocking=False)
+            except OSError as exc:
+                raise ResearchWorkspaceConflictError(
+                    "Research is changing; retry the workspace snapshot"
+                ) from exc
+            stack.callback(filelock.release, gate)
+            paths = (
+                set(locks.glob("*.lock"))
+                | set((locks / "artifacts").glob("*.lock"))
+                | {
+                    locks / (hashlib.sha256(owner.encode()).hexdigest() + ".lock")
+                    for owner in owners
+                }
+            )
+            for path in sorted(paths):
+                handle = stack.enter_context(path.open("a+"))
+                try:
+                    filelock.acquire(handle, blocking=False)
+                except OSError as exc:
+                    raise ValueError(
+                        "Research files are being written; retry this workspace operation "
+                        "after the current tool finishes"
+                    ) from exc
+                stack.callback(filelock.release, handle)
+            yield
+
+    def activate(self, workspace_id: str) -> dict:
+        self.ensure()
+        with self.repository._project_lock(self.project_id):
+            data = self.read()
+            if workspace_id not in data["workspaces"]:
+                raise ValueError(f"Unknown research workspace: {workspace_id}")
+            data["active"] = workspace_id
+            _atomic_json(self.path, data)
+            return data["workspaces"][workspace_id]
+
+    def resolve_conflict(self, relative: str, source_id: str) -> dict:
+        self.ensure()
+        if "/artifacts/" in relative or relative.startswith(("record:", ".research/knowledge/")):
+            raise ResearchWorkspaceConflictError(
+                "Evidence bundle conflicts must be continued in their preserved "
+                "workspace. Select that workspace and create an independent branch; "
+                "artifact versions and freeze ledgers cannot be mixed file by file."
+            )
+        with self.repository._project_lock(self.project_id), self.quiescent(PRIMARY):
+            data = self.read()
+            conflict = next(c for c in data["migration"]["conflicts"] if c["path"] == relative)
+            choice = next(c for c in conflict["candidates"] if c["workspace_id"] == source_id)
+            blocked = self._archive_only(relative, choice["record"])
+            if blocked:
+                raise ValueError(blocked)
+            target = self.root / self.repository._safe_relative_path(relative)
+            current = _hash_file(target) if target.is_file() else None
+            if current != conflict["current_hash"]:
+                raise ValueError("Research changed since this migration conflict was recorded")
+            self._materialize(relative, choice["record"])
+            self.repository._git(self.root, "add", "--all", "--", relative)
+            self.repository._git(
+                self.root,
+                "commit",
+                "-m",
+                f"research: resolve preserved version of {relative}",
+                "-m",
+                f"Workspace-ID: primary\nSource-Workspace: {source_id}",
+            )
+            data["migration"]["conflicts"].remove(conflict)
+            _atomic_json(self.path, data)
+            return {"path": relative, "source_workspace_id": source_id}

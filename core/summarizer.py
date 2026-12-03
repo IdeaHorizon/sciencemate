@@ -204,6 +204,15 @@ def _state_int(state, key: str) -> int:
         return 0
 
 
+def configured_context_window(harness, state) -> int:
+    window = int(harness.max_context_tokens)
+    physical = _state_int(state, "_ctx_window")
+    if getattr(harness, "context_window_from_model", False):
+        from .harness import DEFAULT_MAX_CONTEXT_TOKENS
+        return physical or DEFAULT_MAX_CONTEXT_TOKENS
+    return min(window, physical) if physical > 0 else window
+
+
 def hard_cap_window(harness: NodeHarness, state) -> int:
     """provider 硬上限语义的窗口 = min(配置窗口, 400 观测硬上限)。
 
@@ -211,7 +220,7 @@ def hard_cap_window(harness: NodeHarness, state) -> int:
     这两处回答的都是"provider 收不收"，不掺解码退化观测 —— 退化是靠压缩
     收缩来治的，不是靠拒发。
     """
-    window = int(harness.max_context_tokens)
+    window = configured_context_window(harness, state)
     cap = _state_int(state, PROVIDER_HARD_CAP_KEY)
     return min(window, cap) if cap > 0 else window
 
@@ -260,11 +269,19 @@ def effective_calibration(state) -> float:
 def bind_context_model(state, llm) -> None:
     identity = (getattr(llm, "base_url", ""), getattr(llm, "model", ""))
     identity = list(identity)
-    if "_ctx_model" in state.hook_state and state.hook_state["_ctx_model"] != identity:
+    window = getattr(llm, "context_window_tokens", None)
+    window = window if type(window) is int and window > 0 else None
+    fingerprint = [getattr(llm, "backend_id", ""), *identity, window]
+    previous = state.hook_state.get("_ctx_binding")
+    changed = (previous != fingerprint if previous is not None else
+               "_ctx_model" in state.hook_state and state.hook_state["_ctx_model"] != identity)
+    if changed:
         for key in ("_ctx_prompt_samples", _OBSERVED_RATIO_KEY, OBSERVED_CEILING_KEY,
                     PROVIDER_HARD_CAP_KEY, "_context_projection_signature", "_context_compaction"):
             state.hook_state.pop(key, None)
+    state.hook_state["_ctx_binding"] = fingerprint
     state.hook_state["_ctx_model"] = identity
+    state.hook_state["_ctx_window"] = window
 
 
 def note_observed_prompt_tokens(state, *, local_estimate: int,
@@ -525,7 +542,7 @@ def context_window_report(harness: NodeHarness, state,
         "effective_tokens": eff,
         "calibration": round(calib, 3),
         "window": window,
-        "configured_window": int(harness.max_context_tokens),
+        "configured_window": configured_context_window(harness, state),
         "compress_at": compress_at,
         "emergency_at": emergency_at,
         "breakdown": breakdown,
@@ -927,9 +944,8 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
             f"## 新增 messages（共 {len(middle)} 条，估算 {estimate_tokens(middle)} tokens）\n"
             f"────────\n{raw_text}\n────────\n\n"
             f"输出**完整的新账本**（同样四个 section，≈ {target_tokens} tokens）。"
-            f"增量合并，不是重写：现有账本里未被新信息推翻的条目**原样保留**"
-            f"（措辞都不要动 —— 每改写一次就丢一点细节，几十轮后账本会退化成"
-            f"套话）；新信息只落到它所属的 section；被推翻的条目改写并注明。"
+            "保留仍影响当前决策的数值、条件和确切证据指针。合并指向同一成果的"
+            "条目；已完成的阶段可用成果与指针概括。保留未决冲突和改变决定的依据。"
         )
     else:
         user_content = (
@@ -966,7 +982,10 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
 
     # Two bounded attempts. Reasoning consumes output tokens too; a truncated
     # or reasoning-only response needs more budget, not a successful label.
-    budget = max(4096, min(16384, target_tokens + 2000))
+    minimum_budget = max(4096, min(16384, target_tokens + 2000))
+    # The validity check allows up to two target lengths of visible text.
+    # Reasoning shares the provider's output allowance with that visible text.
+    budget = min(16384, max(minimum_budget, 2 * target_tokens + 2000))
     attempt_messages = compression_messages
     summary_text = ""
     failure = None
@@ -975,6 +994,9 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
         # rather than borrowing the main loop's schema-inclusive allowance.
         cap = _state_int(ctx.state, PROVIDER_HARD_CAP_KEY) if getattr(ctx.state, "hook_state", None) else 0
         prompt = int(estimate_tokens(attempt_messages) * effective_calibration(ctx.state)) if cap else 0
+        if cap:
+            # Optional reasoning headroom must not displace a feasible request.
+            budget = min(budget, max(minimum_budget, cap - prompt - presend_margin(cap)))
         if cap and prompt + budget + presend_margin(cap) > cap:
             failure = "summary_input_exceeds_budget"
             if callable(getattr(ctx.state, "append_transcript", None)):
@@ -1000,8 +1022,14 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
                     if callable(getattr(ctx.state, "append_transcript", None)):
                         ctx.state.append_transcript("ledger_schema_invalid", turn=ctx.turn,
                                                     missing_sections=missing, attempt=attempt + 1)
-            if not failure and estimate_text_tokens(text) > target_tokens * 2:
-                failure = "oversized_ledger"
+            if not failure:
+                # The provider counts the whole completion, including any reasoning.
+                # It therefore bounds this sanitized excerpt even when a different
+                # local tokenizer (or its UTF-8 fallback) overestimates its length.
+                measured = usage.get("completion_tokens")
+                within_measured_limit = type(measured) is int and 0 < measured <= target_tokens * 2
+                if not within_measured_limit and estimate_text_tokens(text) > target_tokens * 2:
+                    failure = "oversized_ledger"
         except Exception as exc:
             text, failure, provider_error = "", type(exc).__name__, True
             provider_status = getattr(exc, "status", None)
@@ -1020,9 +1048,15 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
             reasoning = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
                             or usage.get("reasoning_tokens") or 0)
             budget = min(16384, max(budget * 2, reasoning + target_tokens + 2000))
+        retry_reason = {
+            "oversized_ledger": "上次账本超出长度；合并指向同一证据的已完成条目。",
+            "invalid_ledger": "上次账本缺少指定标题；补齐四节。",
+            "truncated": "上次输出被截断；压缩已完成事项，给未决问题与决策留出空间。",
+            "empty": "上次没有返回账本正文。",
+        }[failure]
         attempt_messages = [*compression_messages, LLMMessage(role="user", content=(
-            "重新输出完整工作账本，不要工具调用或开场白；只使用指定的四个标题，"
-            "每项已完成工作保留原始证据引用。上一次尝试未生成可用的完整账本。"))]
+            f"{retry_reason} 输出完整四节账本，目标约 {target_tokens} tokens。"
+            "保留当前工作所需的证据指针、精确数值和适用条件。"))]
     if not summary_text:
         ctx.summary_failure = failure
         return ctx.messages
@@ -1239,6 +1273,7 @@ def _render_messages_for_compression(messages: list[LLMMessage]) -> str:
             # 在摘要里把它标成 `[user]`，等于让下一轮把框架自己说的话当成用户诉求 ——
             # 摘要是会被反复喂回模型的，这个错标会一路传下去。
             tag = ("framework-notice" if is_framework_notice(m) else
+                   "parent delegation" if m.origin == "delegation" else
                    "legacy-unknown" if m.origin == "legacy_unknown" else "user")
             lines.append(f"[{tag}]: {m.content or ''}")
         elif role == "system":

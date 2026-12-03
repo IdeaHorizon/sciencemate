@@ -25,14 +25,11 @@ LLM_PROVIDERS_JSON、节点里的 reviewer/backend.yaml，以及把同一份默�
 "一个能干某件事的模型"。目录在 `shared/model_roles.yaml`，平台按 HARNESS_ROOT
 读同一份 —— 不是同步两份，是只有一份。
 
-**绑定（binding）** = 平台为某个角色解析出的具体后端。整个进程只有**一条**
-交付通道：`HARNESS_MODEL_ROLES`（JSON）。凭据随通道进来，进程启动时立刻搬进
-runtime_secrets 并把通道变量从 env 抹掉 —— 要擦什么是**从通道扫出来**的，
-不是另写一张名单。加一个角色不需要任何名单跟着改。
-
-`reasoning`（主推理模型）就是一个普通角色，没有特权。LLM_API_KEY/LLM_BASE_URL/
-LLM_MODEL 这组老环境变量只是 **CLI / 开发入口**的合成来源：没有通道时由它们
-合成出一个 reasoning 绑定。两个入口在这里汇成一份内存事实，下游只认这一份。
+**绑定（binding）** = 平台为某个角色解析出的具体后端。
+`HARNESS_MODEL_ROLES` 只负责启动。平台 worker 随后从已认证的配置源逐次刷新，
+每次请求复制一份完整绑定；在途请求和重试始终使用自己的快照。
+凭据只留在进程内，不进入工具子进程的环境或对话记录。
+CLI / 开发入口仍从 LLM_* 合成初始绑定。
 
 ## 失败方向（机制接缝五问过一遍）
 
@@ -55,6 +52,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -132,6 +130,7 @@ class RoleBinding:
     model: str
     base_url: str
     display_name: str = ""
+    backend_id: str = ""
     context_window_tokens: int | None = None
 
     @property
@@ -146,6 +145,7 @@ class RoleBinding:
         """给人/给模型看的形态。永远不含 key 本身。"""
         return {
             "role": self.role,
+            "backend_id": self.backend_id,
             "provider": self.provider,
             "model": self.model,
             "base_url": self.base_url,
@@ -267,6 +267,7 @@ def _parse_delivery(raw: str) -> tuple[dict[str, RoleBinding], dict[str, str], s
             model=model,
             base_url=base_url,
             display_name=str(item.get("display_name") or "").strip(),
+            backend_id=str(item.get("backend_id") or ""),
             context_window_tokens=int(window) if isinstance(window, int) and window > 0 else None,
         )
         bindings[role_id] = binding
@@ -316,8 +317,8 @@ def _synthesize_reasoning_from_env() -> tuple[dict[str, RoleBinding], dict[str, 
 
 _bindings: dict[str, RoleBinding] = {}
 _installed = False
-#: 通道来了没有。通道是**一次性**的（读完就把 env 抹掉），所以它一旦装上就是
-#: 这个进程的终局；而 LLM_* 合成没有这个性质，见 `_ensure_installed`。
+#: Environment delivery bootstraps a registry; an authenticated resolver replaces
+#: it at each request boundary. Credentials never return to the environment.
 _from_channel = False
 #: 上一次 LLM_* 合成读到的四元组，用来避免每次 resolve 都重装一遍 secret。
 _env_signature: tuple[str, ...] | None = None
@@ -356,6 +357,45 @@ def install_from_environment(*, force: bool = False) -> None:
     _installed = True
 
 
+_resolver: Callable[[], Awaitable[str]] | None = None
+_credential_history: set[str] = set()
+
+
+def set_resolver(resolver: Callable[[], Awaitable[str]] | None) -> None:
+    """Only the process owner installs the authenticated configuration source."""
+    global _resolver
+    _resolver = resolver
+
+
+async def refresh() -> None:
+    """Read committed configuration for a new request; never silently reuse stale bindings."""
+    global _delivery_error, _installed, _from_channel
+    if _resolver is None:
+        _ensure_installed()
+        return
+    bindings, secrets, error = _parse_delivery(await _resolver())
+    if error:
+        raise ModelRoleError(error)
+    if REASONING_ROLE not in bindings:
+        raise ModelRoleUnavailable(REASONING_ROLE, reason="当前会话选择的模型不可用")
+    # No awaits during installation. A caller copies endpoint/model/key together.
+    _credential_history.update(binding.api_key for binding in _bindings.values() if binding.api_key)
+    _credential_history.update(value for value in secrets.values() if value)
+    for binding in _bindings.values():
+        if binding.secret_name not in secrets:
+            _install_secret(binding.secret_name, "")
+    for name, value in secrets.items():
+        _install_secret(name, value)
+    _bindings.clear()
+    _bindings.update(bindings)
+    _delivery_error, _installed, _from_channel = None, True, True
+
+
+def credential_values() -> set[str]:
+    """Redaction includes retired keys while an earlier request may still be in flight."""
+    return _credential_history | {b.api_key for b in _bindings.values() if b.api_key}
+
+
 def _env_fingerprint() -> tuple[str, ...]:
     return tuple(
         os.getenv(name, "")
@@ -367,7 +407,7 @@ def _env_fingerprint() -> tuple[str, ...]:
 def _ensure_installed() -> None:
     """装一次；但 **LLM_* 合成那条路不冻结**。
 
-    通道是一次性的（读完 env 就抹掉），装上即终局 —— 那条路缓存是对的。
+    通道读完会被抹掉；平台后续通过 refresh() 读取已提交的配置。
     LLM_* 不是：它一直躺在 env 里，而"谁先碰到角色"决定了缓存内容。第一次
     触碰若发生在 `load_dotenv()` 之前（import 期的探活、CLI 起步顺序、测试
     进程里前一个用例），这个进程就永久记住"reasoning 没有后端"，而 .env 里

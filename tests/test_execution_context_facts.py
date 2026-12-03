@@ -90,3 +90,28 @@ def test_render_without_args_never_raises() -> None:
     text = ecf.render_section()
     assert text.startswith("## ⚙️ 这一轮的执行上下文")
     assert "- 系统：" in text and "- 模型 shell：" in text
+
+
+def test_default_shell_projection_distinguishes_generic_launcher_and_explicit_bash(monkeypatch):
+    from shared.lib import shell
+    monkeypatch.setattr(shell, "posix_shell_argv", lambda command: ["/bin/zsh", "--emulate", "sh", "-f", "-c", command])
+    monkeypatch.setattr(shell, "bash_shell", lambda: "/bin/bash")
+    facts = ecf.gather(snapshot={"backend": "darwin"})
+    assert facts["shell"] == "通用 POSIX: /bin/zsh --emulate sh -f -c；显式 Bash: /bin/bash"
+    assert facts["shell"] in ecf.render_section(facts)
+
+
+def test_explicit_shell_projection_is_not_replaced_by_the_local_default(monkeypatch):
+    from shared.lib import shell
+    def unexpected(_command):
+        raise AssertionError("an explicit projection must not discover a different shell")
+    monkeypatch.setattr(shell, "posix_shell_argv", unexpected)
+    facts = ecf.gather(snapshot={"backend": "darwin"}, shell="/injected/actual-shell")
+    assert facts["shell"] == "/injected/actual-shell"
+
+
+def test_real_execution_target_keeps_its_own_shell_projection():
+    facts = ecf.gather(snapshot={"backend": "wsl"}, shell="/host/override",
+                       target={"target": "wsl", "distro": "Ubuntu", "write_boundary": True})
+    assert facts["shell"] == "/bin/bash"
+    assert "Ubuntu" in facts["os"]

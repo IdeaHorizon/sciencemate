@@ -47,7 +47,7 @@ def test_five_xx_rides_out_more_than_a_couple_of_seconds() -> None:
     assert total >= 100, f"5xx 只能扛 {total:.0f}s，一次节点重启就死"
 
 
-def test_the_default_carries_the_policy_not_a_hidden_floor() -> None:
+def test_the_default_carries_the_policy_not_a_hidden_floor(monkeypatch) -> None:
     """"5xx 也要扛得久"由**默认值**表达，不由归一化函数偷偷抬高别人给的数。
 
     第一版我在 `_effective_max_retries` 里给 5xx 也加了下限，把 per-call
@@ -60,6 +60,7 @@ def test_the_default_carries_the_policy_not_a_hidden_floor() -> None:
     # 429 的既有放宽保持不变。
     assert llm._effective_max_retries(3, rate_limited=True) >= 5
     # 策略在默认值上：不传就给足够扛过一次重启的次数。
+    monkeypatch.delenv("LLM_MAX_RETRIES", raising=False)
     client = llm.LLMClient(api_key="k", model="m", base_url="http://x")
     assert client.max_retries >= 5
 

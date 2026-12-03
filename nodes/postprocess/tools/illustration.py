@@ -1,28 +1,7 @@
-"""SVG 轨工具：`render_illustration`（试渲染 + 铸造门）与 `enhance_figure`（可选美化）。
+"""SVG authoring and optional image enhancement.
 
-## 这条轨是什么（AutoFigure 移植，方案 A）
-
-纯文字描述的示意图请求（无上游数据、无机器可读 spec）走这里：agent 按
-`svg-illustration` skill 手写带 DOM 标记的 SVG（svg_vocab 词表），本工具是
-唯一的铸造门：
-
-1. **机械审计**（`svg_audit`：XML/标记/文字政策/字号下限/缺字形，矛盾级拒绝）；
-2. **合同 DOM 断言**（`evaluate_svg_dom_assertions`：声明的结构 vs DOM 实际
-   标记的结构，不一致拒绝 —— 与 render_figure 的对象模型对账同型同尺）；
-3. 渲染 PNG（`svg_render`，cairosvg，沙箱 requirements 装）；
-4. VLM 证人 + 出处绑定 + 三重 hash —— 与 render_figure 同一份机制。
-
-试渲染（trial=true）只跑 1+3 并返回轻量审计摘要，**不占渲染预算** ——
-mint 前的迭代都走它（方案 A 改进 C9/C10）。
-
-## 纪律
-
-- **不填 annotated_values**（补丁 4）：文字来源的标注数没有 artifact 出处，
-  声明了会被 value_check_at_mint 判「够不到出处」拒铸；不声明，缺席被如实
-  披露 —— 那是特性。
-- 渲染预算与 render_figure 共用同一本账（同一 request_id 合计 ≤3 次铸造）。
-- SVG 轨的图是**确定性矢量稿**（合同核过的手写 SVG 栅格化），不是生成式
-  像素 —— 不标 generative_content；enhancement 产物才是，走独立 asset。
+Parseable source and its raster preview are saved with provenance. Editorial and
+contract discrepancies are observations, never permission gates. Core owns pauses.
 """
 
 from __future__ import annotations
@@ -38,11 +17,9 @@ from ..contracts import (
     hash_bytes,
     hash_file,
     normalize_request,
-    presentation_defaults,
     slug,
 )
 from ..figure_contract import (
-    ILLUSTRATION_FAMILIES,
     check_result_diff,
     contract_diff,
     contract_strings,
@@ -50,12 +27,11 @@ from ..figure_contract import (
     failed_assertions,
 )
 from ..svg_audit import audit_svg
-from ..svg_render import RENDER_REQUIREMENTS, render_svg_png, trial_render
+from ..svg_render import RENDER_REQUIREMENTS, render_svg_png
 from .figure import (
     FIGURE_SCHEMA_VERSION,
     RENDERED_FIGURE_RECORD,
     _ALLOWED_NODES,
-    _attempts,
     _begin_attempt,
     _bound_policy,
     _contract_store,
@@ -63,7 +39,6 @@ from .figure import (
     _previous_figure_record,
     _render_budget,
     _request_findings,
-    _witness_review,
     figure_binding_hash,
     reject_verdict_fields,
 )
@@ -74,11 +49,6 @@ ENHANCE_MAX_VARIANTS = 3
 ENHANCE_CALL_TIMEOUT_S = 120.0
 _ENHANCE_ATTEMPTS_KEY = "_enhance_attempts"
 
-#: 环境性失败（栅格化步，按构造在全部内容门之后）不扣铸造预算 —— 预算防的是
-#: 内容迭代，环境事故没有迭代价值，图不替机器背锅（2026-10-16 用户拍板）。
-#: 但同一请求连续环境失败到上限即熔断：确定性故障重试无意义，停下来如实上报。
-_ENV_FAIL_STREAK_KEY = "_env_fail_streak"
-_ENV_FAIL_STREAK_LIMIT = 3
 
 
 def _frozen_svg_script(svg_text: str, png_relpath: str, width_px: int) -> str:
@@ -101,8 +71,8 @@ def _frozen_svg_script(svg_text: str, png_relpath: str, width_px: int) -> str:
 async def _render_illustration(
     state: Any,
     request_id: str,
-    contract_id: str,
     svg_text: str,
+    contract_id: str | None = None,
     output_name: str | None = None,
     caption: str = "",
     alt_text: str = "",
@@ -110,360 +80,162 @@ async def _render_illustration(
     timeout: int = 300,
     **_: Any,
 ) -> dict[str, Any]:
-    """SVG 轨铸造门（trial=true 时是试渲染：同一道审计，不铸记录不占预算）。"""
+    """Save a real SVG and optional raster preview, preserving all quality findings.
 
-    attempt: dict[str, Any] | None = None
+    The existing Core operation owns permission and resume. Preparation is frozen
+    before nested execution; a pause is returned unchanged, never a failed render.
+    """
+    from core.project_workspace import validate_tool_cwd
+    from ..figure_contract import normalize_contract, contract_hash
+    from ..svg_render import _render_script, render_width_px
+    from .render_operation import preparation, save_preparation
+
+    attempt = None
     try:
-        if not svg_text or "<svg" not in svg_text:
-            raise VisualContractError("svg_text must be a complete <svg> document")
-
-        policy, caller_request = _bound_policy(state, request_id)
-        contract_entry = _contract_store(state).get(contract_id)
-        if contract_entry is None:
-            raise VisualContractError(
-                f"contract_id {contract_id!r} was never declared in this run. "
-                f"Declared contracts: {sorted(_contract_store(state)) or '(none)'}. "
-                "Call declare_figure_contract first — the contract must exist before "
-                "the pixels do."
-            )
-        if contract_entry.get("request_id") != request_id:
-            raise VisualContractError(
-                f"contract {contract_id!r} was declared for request "
-                f"{contract_entry.get('request_id')!r}, not {request_id!r}: one contract "
-                "belongs to one caller request"
-            )
-        # ── 轨道一致性（方案 A §4.1 第 3 层）：锁定的轨道 vs 源码形态 ──────
-        if contract_entry.get("track") != "svg":
-            raise VisualContractError(
-                f"contract {contract_id!r} is locked to track "
-                f"{contract_entry.get('track')!r}, not 'svg': the track was fixed at "
-                "declare time from the request's input form. Hand-written SVG only "
-                "enters through an svg-track contract."
-            )
-        contract = contract_entry["contract"]
-        if contract["family"] not in ILLUSTRATION_FAMILIES:
-            raise VisualContractError(
-                f"contract {contract_id!r} is family {contract['family']!r}, not "
-                "illustration — SVG minting only accepts illustration contracts"
-            )
-
-        from core.project_workspace import validate_tool_cwd
-
-        workspace = validate_tool_cwd(state, None)
-        workspace.mkdir(parents=True, exist_ok=True)
-        name = slug(output_name or request_id or "illustration")
-        medium = contract.get("medium")
-        enforce_print = bool(contract_entry.get("enforce_print"))
-
-        # ── 试渲染：审计 + 栅格化 + 摘要，不占预算、不铸记录 ─────────────
-        if trial:
-            work = workspace / "figure_work"
-            work.mkdir(parents=True, exist_ok=True)
-            # SVG 先落盘再渲染：栅格化失败（环境性）时创作成果不跟着消失
-            # （2026-10-16 e2e 前两轮的教训：bwrap/PIL 事故后 SVG 只存在于
-            # transcript 工具参数里，工作区一张图都没有）。
-            trial_svg = work / f"{name}.trial.svg"
-            trial_svg.write_bytes(svg_text.encode("utf-8"))
-            report = await trial_render(
-                state,
-                svg_text,
-                work / f"{name}.trial.png",
-                contract=contract,
-                policy=policy,
-                medium=medium,
-                enforce_print=enforce_print,
-                timeout=timeout,
-            )
-            report["svg_path"] = str(trial_svg)
-            # 断言预览：mint 门会问的问题，试渲染先问一遍（不占预算的反馈）。
-            if report.get("status") == "success":
-                preview = evaluate_svg_dom_assertions(
-                    contract,
-                    dom_nodes=report["observed"]["nodes"],
-                    dom_edges=report["observed"]["edges"],
-                    dom_groups=report["observed"]["groups"],
-                )
-                preview_failures = failed_assertions(preview)
-                report["assertion_preview"] = preview
-                if preview_failures:
-                    report["assertion_failures"] = [
-                        f"{item['id']} expects {item['comparator']} {item['expected']} "
-                        f"but the DOM gives {item['actual']}"
-                        for item in preview_failures
-                    ]
-            return report
-
-        # ── 铸造：预算登记在真的花钱那一刻之前 ───────────────────────────
-        attempt = _begin_attempt(state, request_id, contract_id)
-
-        # 机械审计（矛盾级在这里抛 VisualContractError）
-        audit = audit_svg(
-            svg_text,
-            contract=contract,
-            policy=policy,
-            medium=medium,
-            enforce_print=enforce_print,
-        )
-        # 合同断言对 DOM 求值（与 render_figure 的对象模型对账同尺）
-        contract_checks = evaluate_svg_dom_assertions(
-            contract,
-            dom_nodes=audit["observed"]["nodes"],
-            dom_edges=audit["observed"]["edges"],
-            dom_groups=audit["observed"]["groups"],
-        )
-        failures = failed_assertions(contract_checks)
-        if failures:
-            raise VisualContractError(
-                "the SVG contradicts its own contract — assertions evaluated against "
-                "the SVG DOM markers: "
-                + "; ".join(
-                    f"{item['id']} expects {item['comparator']} {item['expected']} "
-                    f"but the DOM gives {item['actual']} "
-                    f"(from the request: {item['derived_from']!r})"
-                    for item in failures
-                )
-                + ". Fix the SVG markers or the contract, then re-render."
-            )
-
-        # 冻结渲染源（SVG 本体）在栅格化**之前**落盘：审计与断言都已通过，
-        # 这张图的"绘图结果"此刻已经成立。栅格化若失败（环境性事故），
-        # SVG 必须留在盘上、错误里带路径 —— 创作成果不该陪葬（2026-10-16
-        # e2e 前两轮：环境事故后工作区一张图都没有，SVG 只存在于 transcript）。
-        # 文件名带内容 hash（2026-10-20 审查修复）：同一 output_name 的下一版
-        # 不再覆写上一版的冻结证据与交付 PNG —— 旧记录的 replay 与
-        # content_hash 永远指得到自己那一份字节；内容相同的重铸幂等同名。
-        script_dir = workspace / "figure_src"
-        script_dir.mkdir(parents=True, exist_ok=True)
-        svg_tag = hash_bytes(svg_text.encode("utf-8"))[7:15]
-        frozen_svg = script_dir / f"{name}.{svg_tag}.svg"
+        operation_id, prepared = preparation(state)
+        if prepared is None:
+            if not svg_text or "<svg" not in svg_text:
+                raise VisualContractError("svg_text must be a complete <svg> document")
+            policy, caller_request = _bound_policy(state, request_id)
+            entry = _contract_store(state).get(contract_id) if contract_id else None
+            if contract_id and entry is None:
+                raise VisualContractError(f"Unknown contract_id {contract_id!r}")
+            if entry and entry.get("request_id") != request_id:
+                raise VisualContractError("The supplied contract belongs to another request")
+            contract = (entry or {}).get("contract") or normalize_contract({}, family="illustration")
+            medium = contract.get("medium") or policy.get("medium") or "double_column"
+            contract["medium"] = medium
+            entry = entry or {"contract": contract, "contract_hash": contract_hash(contract),
+                              "policy": policy, "enforce_print": False, "declared": False}
+            workspace = validate_tool_cwd(state, None)
+            from core.sandbox import model_path_is_writable
+            if not model_path_is_writable(state, workspace):
+                raise VisualContractError("Figure workspace is outside the model work scope")
+            workspace.mkdir(parents=True, exist_ok=True)
+            name = slug(output_name or request_id or "illustration")
+            tag = hash_bytes(svg_text.encode("utf-8"))[7:15]
+            frozen_svg = workspace / "figure_src" / f"{name}.{tag}.svg"
+            png_path = workspace / ("figure_work" if trial else "figures") / f"{name}.{tag}.png"
+            width_px = render_width_px(medium)
+            effective_code = _render_script(svg_text.encode("utf-8"), png_path, width_px)
+            prepared = {"entry": entry, "policy": policy, "caller_request": caller_request,
+                        "workspace": str(workspace), "name": name, "medium": medium,
+                        "frozen_svg": str(frozen_svg), "png_path": str(png_path),
+                        "svg_text": svg_text, "effective_code": effective_code,
+                        "width_px": width_px}
+            save_preparation(state, operation_id, prepared)
+        entry, policy = prepared["entry"], prepared["policy"]
+        caller_request, contract = prepared["caller_request"], entry["contract"]
+        workspace, name = Path(prepared["workspace"]), prepared["name"]
+        frozen_svg, png_path = Path(prepared["frozen_svg"]), Path(prepared["png_path"])
+        svg_text, medium = prepared["svg_text"], prepared["medium"]
+        from core.sandbox import model_path_is_writable
+        if not model_path_is_writable(state, frozen_svg):
+            raise VisualContractError("SVG output is outside the model work scope")
+        frozen_svg.parent.mkdir(parents=True, exist_ok=True)
         frozen_svg.write_bytes(svg_text.encode("utf-8"))
-
-        png_path = workspace / "figures" / f"{name}.{svg_tag}.png"
-        render = await render_svg_png(state, svg_text, png_path, medium=medium, timeout=timeout)
-        if render.get("status") == "success" and render.get("tofu"):
-            # 渲染器实测豆腐块（cairo 只取 font-family 第一个、无逐字回退）——
-            # 内容判决：作者得换字符或换字体。VisualContractError → 照扣预算。
-            raise VisualContractError(
-                "these characters render as tofu boxes with the fonts the renderer "
-                "actually resolves (cairo uses only the FIRST entry of each "
-                "font-family list, no per-glyph fallback): "
-                + "; ".join(f"{ch!r} via {where}" for ch, where in list(render["tofu"].items())[:8])
-                + ". Change the characters, or declare a first font that covers them."
-            )
-        if render.get("status") != "success":
-            # 栅格化在全部内容门（审计 + 断言）之后 —— 这里的失败按构造是环境性的
-            # （沙箱起不来 / 渲染器故障），不是图的问题。**不扣铸造预算**：把刚才
-            # 登记的尝试从账本撤回（2026-10-16 用户拍板：图不替机器背锅），返回里
-            # 机械标注 error_class/budget_charged 供 agent 如实转告调用方。
-            history = _attempts(state, request_id)
-            if history and history[-1] is attempt:
-                history.pop()
-            streaks = state.hook_state.setdefault(_ENV_FAIL_STREAK_KEY, {})
-            streak = int(streaks.get(request_id, 0)) + 1
-            streaks[request_id] = streak
-            if streak >= _ENV_FAIL_STREAK_LIMIT:
-                return {
-                    "status": "error",
-                    "error": (
-                        f"rasterization failed {streak} times in a row with an "
-                        f"environment-level error (latest: {render.get('error')}). "
-                        "Retrying a deterministic environment failure is waste — STOP "
-                        "re-rendering this request and report the environment problem "
-                        "to the caller as-is. The SVG draft is saved at svg_path; "
-                        "no render budget was charged."
-                    ),
-                    "error_class": "environment",
-                    "budget_charged": False,
-                    "circuit_breaker": "env_fail_streak",
-                    "svg_path": str(frozen_svg),
-                    "renders_left": _render_budget(state, request_id)[1],
-                }
-            return {
-                **render,
-                "error_class": "environment",
-                "budget_charged": False,
-                "svg_path": str(frozen_svg),
-                "note": (
-                    "SVG passed the mechanical audit and all contract assertions and "
-                    "is saved at svg_path — only rasterization failed (environment). "
-                    "No record was minted (the mint gate requires verifiable pixels) "
-                    "and no render budget was charged. Report the environment problem "
-                    "to the caller; do not try to fix the deployment yourself."
-                ),
-                "renders_left": _render_budget(state, request_id)[1],
-            }
-        # 环境失败熔断计数在成功后清零。
-        state.hook_state.get(_ENV_FAIL_STREAK_KEY, {}).pop(request_id, None)
-
-        # 冻结重放脚本（render_code 绑定后者，其字节内含 SVG → hash 同时钉住两者）。
-        frozen_script = script_dir / f"{name}.{svg_tag}_render.py"
-        png_relpath = paths.display_relpath(state, png_path)
-        script_text = _frozen_svg_script(svg_text, png_relpath, render["width_px"])
-        frozen_script.write_bytes(script_text.encode("utf-8"))
-        render_code_hash = hash_bytes(script_text.encode("utf-8"))
-
-        caption = str(caption or "").strip()
-        alt_text = str(alt_text or "").strip()
-        empty_text_fields = [
-            field for field, value in (("caption", caption), ("alt_text", alt_text)) if not value
-        ]
-
-        files = [
-            {
-                "format": "png",
-                "path": png_relpath,
-                "absolute_path": str(png_path),
-                "content_hash": hash_file(png_path),
-                "size_bytes": png_path.stat().st_size,
-            }
-        ]
-
-        # ── findings 装配（与 render_figure 同构）─────────────────────────
-        request_findings, _req = _request_findings(state, request_id)
-        findings: list[dict[str, Any]] = [*request_findings, *audit["findings"]]
-        findings.extend(
-            {"collector": "OB-CONTRACT-COVERAGE", **item}
-            if "collector" not in item else item
-            for item in contract_entry.get("coverage_findings") or []
-        )
-        if empty_text_fields:
-            findings.append(
-                {
-                    "collector": "OB-CAPTION",
-                    "message": (
-                        "figure text fields are empty: " + ", ".join(empty_text_fields)
-                        + "; recorded as-is (publication paths must supply them)"
-                    ),
-                    "empty_fields": empty_text_fields,
-                }
-            )
-        # SVG 轨按定义无上游数据 —— 出处缺席必须是可读事实，不是沉默。
-        findings.append(
-            {
-                "collector": "OB-PROVENANCE",
-                "message": (
-                    "no source artifacts bound: this illustration claims no upstream "
-                    "scientific data (expected for the svg track)"
-                ),
-            }
-        )
+        audit = audit_svg(svg_text, contract=contract, policy=policy, medium=medium,
+                          enforce_print=bool(entry.get("enforce_print")))
+        checks = evaluate_svg_dom_assertions(
+            contract, dom_nodes=audit["observed"]["nodes"],
+            dom_edges=audit["observed"]["edges"], dom_groups=audit["observed"]["groups"])
+        if not any(audit["observed"].values()):
+            checks = [{**item, "status": "unverified", "holds": None, "actual": None}
+                      for item in checks]
+        findings = list(audit["findings"])
+        if entry.get("declared") is False:
+            findings.append({"collector": "OB-NO-CONTRACT",
+                             "message": "No author-declared figure plan; structural comparisons are unverified"})
+        findings.extend({"collector": "OB-CONTRACT-DISCREPANCY", "check": item,
+                         "message": f"DOM assertion {item['id']} does not hold"}
+                        for item in failed_assertions(checks))
+        render = await render_svg_png(state, svg_text, png_path, medium=medium,
+                                      timeout=timeout, effective_code=prepared["effective_code"])
+        from core.conversation_store import tool_result_is_unconfirmed
+        if render.get("status") == "pause" or tool_result_is_unconfirmed(render):
+            return render
+        execution = render.get("execution") or {}
+        if execution.get("executed") is not False and (execution.get("executed") is True or isinstance(execution.get("returncode"), int)):
+            attempt = _begin_attempt(state, request_id, contract_id)
+        rasterized = render.get("status") == "success"
+        if not rasterized:
+            findings.append({"collector": "SVG-RASTERIZATION", "message": render.get("error"),
+                             "execution_status": execution.get("status", "unknown")})
+        if render.get("tofu"):
+            findings.append({"collector": "SVG-GLYPH", "message": "Renderer reported missing glyphs",
+                             "tofu": render["tofu"]})
+        if trial:
+            _note_attempt(attempt, "success" if rasterized else "error")
+            return {"status": "success", "svg_path": str(frozen_svg),
+                    "png_path": str(png_path) if rasterized else None,
+                    "rasterization_status": "success" if rasterized else "unavailable",
+                    "audit_findings": findings, "audit_summary": audit["summary"],
+                    "observed": audit["observed"], "assertion_preview": checks,
+                    "tofu": render.get("tofu", {}), "execution": execution}
+        request_findings, _ = _request_findings(state, request_id)
+        findings.extend(request_findings)
+        findings.extend(entry.get("coverage_findings") or [])
+        findings.append({"collector": "OB-PROVENANCE",
+                         "message": "No source data artifacts bound to this SVG illustration"})
+        caption, alt_text = str(caption or "").strip(), str(alt_text or "").strip()
+        if not caption or not alt_text:
+            findings.append({"collector": "OB-CAPTION", "message": "Caption or alt text is empty"})
+        files = []
+        # The SVG is a real, parseable deliverable even if a renderer is unavailable.
+        for path in ([png_path, frozen_svg] if rasterized else [frozen_svg]):
+            files.append({"format": path.suffix.lstrip("."), "path": paths.display_relpath(state, path),
+                          "absolute_path": str(path), "content_hash": hash_file(path),
+                          "size_bytes": path.stat().st_size})
+        script = frozen_svg.with_name(frozen_svg.stem + "_render.py")
+        script_text = _frozen_svg_script(svg_text, paths.display_relpath(state, png_path),
+                                         prepared["width_px"])
+        if not model_path_is_writable(state, script):
+            raise VisualContractError("SVG replay source is outside the model work scope")
+        script.write_bytes(script_text.encode("utf-8"))
+        script_rel = paths.display_relpath(state, script)
+        brief = caller_request or {"intent": caption or name}
+        review = {"ran": False, "reason": "not_requested" if rasterized else "no_png_output",
+                  "role": "visual_review"}
         previous = _previous_figure_record(state, request_id)
         findings.extend(contract_diff((previous or {}).get("contract"), contract))
-        findings.extend(
-            check_result_diff((previous or {}).get("contract_checks"), contract_checks)
-        )
-
-        brief = caller_request or {"intent": caption or name}
-        publication_grade, _exploratory = presentation_defaults(normalize_request(brief))
-
-        # ── VLM 证人（角色在场即跑，缺席如实记）──────────────────────────
-        witness_findings, vlm_review = await _witness_review(
-            png_path=png_path,
-            caption=caption,
-            asset_kind=str((caller_request or {}).get("asset_kind") or "generative_illustration"),
-            publication_grade=publication_grade,
-            contract=contract,
-        )
-        findings.extend(witness_findings)
-
-        script_relpath = paths.display_relpath(state, frozen_script)
-        metadata: dict[str, Any] = {
-            "schema_version": FIGURE_SCHEMA_VERSION,
-            "record": RENDERED_FIGURE_RECORD,
+        findings.extend(check_result_diff((previous or {}).get("contract_checks"), checks))
+        metadata = {
+            "schema_version": FIGURE_SCHEMA_VERSION, "record": RENDERED_FIGURE_RECORD,
             "request_id": request_id,
             "asset_kind": str((caller_request or {}).get("asset_kind") or "generative_illustration"),
             "purpose": normalize_request(brief).get("purpose"),
-            "source_artifact_ids": [],
-            "source_hashes": [],
-            "render_code": {
-                "path": script_relpath,
-                "content_hash": render_code_hash,
-                "interpreter": "python3",
-                "generator": "frozen-svg",
-            },
-            "contract": contract,
-            "contract_hash": contract_entry.get("contract_hash"),
-            "caller_policy": contract_entry.get("policy"),
-            "font_floor_pt": contract_entry.get("floor_pt"),
-            "layout": None,
-            "contract_checks": contract_checks,
-            "object_model": None,
-            "files": files,
-            "caption": caption,
-            "alt_text": alt_text,
-            "findings": findings,
-            # 审计账的形状与 render_figure 对齐：ran 必须真，消费端按它判断
-            # 「图像级机械审计跑没跑」（validate_figure_record 的充分性披露）。
-            "audit": {"ran": True, "engine": "svg_audit+cairosvg", **audit["summary"]},
-            "vlm_review": vlm_review,
-            "generative_content": None,
-            "replay": {
-                "command": ["python3", script_relpath],
-                "cwd": paths.display_relpath(state, workspace),
-                "requirements": list(RENDER_REQUIREMENTS),
-                "note": (
-                    "re-running the frozen script re-rasterizes the exact SVG that was "
-                    "minted (the SVG bytes are embedded in the script)"
-                ),
-            },
-            # 轨道与文体进 metadata（不进绑定核心 —— 绑定核心泛化，增量字段不碰它）
-            "track": "svg",
-            "genre": contract_entry.get("genre"),
+            "source_artifact_ids": [], "source_hashes": [],
+            "render_code": {"path": script_rel, "content_hash": hash_bytes(script_text.encode("utf-8")),
+                            "interpreter": "python3", "generator": "frozen-svg"},
+            "contract": contract, "contract_hash": entry.get("contract_hash"),
+            "caller_policy": policy, "font_floor_pt": entry.get("floor_pt"), "layout": None,
+            "contract_checks": checks, "object_model": None, "files": files,
+            "caption": caption, "alt_text": alt_text, "findings": findings,
+            "audit": {"ran": True, "engine": "svg_audit", **audit["summary"]},
+            "vlm_review": review, "generative_content": None,
+            "rasterization_status": "success" if rasterized else "unavailable",
+            "render_operation_id": operation_id,
+            "execution_binding_version": 1,
+            "execution_receipt": {"tool": "execute_python", "status": execution.get("status", "unknown"),
+                                  "executed": execution.get("executed", True if rasterized else None),
+                                  "returncode": execution.get("returncode")},
+            "replay": {"command": ["python3", script_rel],
+                       "cwd": paths.display_relpath(state, workspace),
+                       "requirements": list(RENDER_REQUIREMENTS)},
+            "track": "svg", "genre": entry.get("genre"),
         }
         metadata["figure_hash"] = figure_binding_hash(metadata)
         reject_verdict_fields(metadata)
-
-        content = f"![{alt_text}]({png_relpath})\n\nCaption: {caption}"
-        saved = state.save_artifact(
-            artifact_type="figure", name=name, content=content, metadata=metadata
-        )
-        _note_attempt(
-            attempt,
-            "success",
-            figure_id=saved["id"],
-            finding_collectors=sorted(
-                {str(item.get("collector") or "") for item in findings} - {""}
-            ),
-        )
-        return {
-            "status": "success",
-            "figure_id": saved["id"],
-            "renders_left": _render_budget(state, request_id)[1],
-            "figure_hash": metadata["figure_hash"],
-            "files": files,
-            "findings": findings,
-            "audit": metadata["audit"],
-            "vlm_review": vlm_review,
-            "contract_checks": contract_checks,
-            "replay": metadata["replay"],
-        }
+        saved = state.save_artifact(artifact_type="figure", name=name,
+            content=f"![{alt_text}]({files[0]['path']})\n\nCaption: {caption}", metadata=metadata)
+        _note_attempt(attempt, "success" if rasterized else "rasterization_unavailable", figure_id=saved["id"])
+        return {"status": "success", "figure_id": saved["id"], "figure_hash": metadata["figure_hash"],
+                "renders_left": None, "files": files, "findings": findings,
+                "audit": metadata["audit"], "vlm_review": review, "contract_checks": checks,
+                "rasterization_status": metadata["rasterization_status"], "replay": metadata["replay"]}
     except (VisualContractError, PermissionError, ValueError, OSError, RuntimeError) as exc:
         _note_attempt(attempt, "error", error=str(exc)[:400])
-        out: dict[str, Any] = {"status": "error", "error": str(exc)}
-        error_code = getattr(exc, "error_code", None)
-        if error_code:
-            out["error_code"] = error_code
-        if not isinstance(exc, VisualContractError):
-            # 非内容类失败（IO 事故 / 框架自身的错）：与环境失败同一原则 ——
-            # 撤回预算登记，不扣（预算防的是内容迭代；VisualContractError =
-            # 审计拒绝/断言不成立/政策闸，才是作者该付费的迭代）。
-            history = _attempts(state, request_id)
-            if history and history[-1] is attempt:
-                history.pop()
-            out["error_class"] = "internal"
-            out["budget_charged"] = False
-        if request_id:
-            out["renders_left"] = _render_budget(state, request_id)[1]
-        return out
-    except Exception:
-        # 框架 bug（KeyError 这类不在上面词表里的异常 —— 2026-10-16 e2e 实测：
-        # 证人问题生成撞组端点炸 mint，预算照扣、记录没铸）。撤回登记后原样
-        # 上抛：registry 的 tool_exception 通道带 traceback，调试信息不丢。
-        if attempt is not None:
-            history = _attempts(state, request_id)
-            if history and history[-1] is attempt:
-                history.pop()
-        raise
+        return {"status": "error", "error": str(exc), "error_code": getattr(exc, "error_code", None)}
 
 
 async def _enhance_figure(
@@ -482,6 +254,7 @@ async def _enhance_figure(
     不拖累本体。
     """
 
+    available: dict[str, Any] = {}
     try:
         record = state.read_artifact(figure_id)
         if not isinstance(record, dict):
@@ -504,9 +277,14 @@ async def _enhance_figure(
         request_id = str(metadata.get("request_id") or figure_id)
         store = state.hook_state.setdefault(_ENHANCE_ATTEMPTS_KEY, {})
         used = int(store.get(request_id) or 0)
+        available = {"available_figure_id": figure_id, "available_files": metadata.get("files") or []}
+        budget = {"kind": "external_image_generation", "used": used,
+                  "limit": ENHANCE_ATTEMPTS_PER_REQUEST,
+                  "remaining": max(0, ENHANCE_ATTEMPTS_PER_REQUEST - used)}
         if used >= ENHANCE_ATTEMPTS_PER_REQUEST:
             return {
-                "status": "error",
+                **available, "enhancement_budget": budget,
+                "status": "budget_exhausted",
                 "error_code": "enhance_budget_exhausted",
                 "error": (
                     f"this request has used its {ENHANCE_ATTEMPTS_PER_REQUEST} enhancement "
@@ -514,14 +292,13 @@ async def _enhance_figure(
                     "decoration, not a requirement."
                 ),
             }
-        store[request_id] = used + 1
 
         from .. import enhancer
 
         identity = enhancer.enhancement_identity()
         if identity is None:
             return {
-                "status": "not_configured",
+                "status": "not_configured", **available, "enhancement_budget": budget,
                 "reason": (
                     "no image-generation identity: neither model_roles 'image_generation' "
                     "nor enhancer_config.yaml + POSTPROCESS_ENHANCEMENT_API_KEY is present. "
@@ -574,6 +351,7 @@ async def _enhance_figure(
         attempts: list[dict[str, Any]] = []
         usage: dict[str, Any] = {}
         effective_modes: list[str] = []
+        store[request_id] = used + 1  # external generation starts here, not on schema/config lookup
         for index in range(count):
             result = await enhancer.enhance(
                 state,
@@ -606,7 +384,8 @@ async def _enhance_figure(
                     "error": result.get("error") or "enhancement failed",
                     "attempts": attempts,
                     "variants": variants,
-                    "note": "the minted figure stands as the deliverable; enhancement is optional",
+                    **available,
+                    "note": "the original figure remains deliverable; this is an optional upgrade execution failure",
                 }
             variants.extend(result.get("variants") or [])
 
@@ -664,22 +443,23 @@ async def _enhance_figure(
             "usage": usage,
             "findings": asset_metadata["findings"],
             "enhancements_left": ENHANCE_ATTEMPTS_PER_REQUEST - used - 1,
+            **available,
         }
     except (VisualContractError, PermissionError, ValueError, OSError, RuntimeError) as exc:
-        return {"status": "error", "error": str(exc)}
+        return {"status": "error", "error": str(exc), **available,
+                "note": "Optional enhancement failed; any listed original remains deliverable"}
+
 
 
 register_tool(
     ToolDefinition(
         name="render_illustration",
         description=(
-            "SVG 轨（illustration 家族）的试渲染与铸造门。trial=true：机械审计 + "
-            "cairosvg 栅格化 + 轻量审计摘要（文字出界/碰撞/缺字形/标记完整性/断言预览），"
-            "不占渲染预算、不铸记录 —— mint 前的迭代都走它。trial=false：同一道审计 + "
-            "合同断言对 SVG DOM 求值，过了才铸 figure 记录（与 render_figure 共用同一本"
-            "渲染预算：同一 request_id 合计最多 3 次铸造）。交付文件只挂 PNG；SVG 作为"
-            "冻结渲染源进 figure_src/（replay 可逐字节重放）。手绘 SVG 必须带 DOM 标记"
-            "（见 declare 返回的 render_guidance.marker_rule）。"
+            "Save a real SVG illustration and render a raster preview when available. "
+            "Contract and DOM markers are optional aids to structural comparison. "
+            "Quality discrepancies remain attached as findings; they do not block saving. "
+            "A missing renderer leaves the real vector draft deliverable with an explicit "
+            "unavailable rasterization status. Core owns pause and exact original-call resume."
         ),
         parameters_schema={
             "type": "object",
@@ -696,7 +476,7 @@ register_tool(
                 },
                 "timeout": {"type": "integer", "description": "沙箱渲染超时秒数"},
             },
-            "required": ["request_id", "contract_id", "svg_text"],
+            "required": ["request_id", "svg_text"],
         },
         allowed_node_types=list(_ALLOWED_NODES),
         risk_level="low",
@@ -712,7 +492,9 @@ register_tool(
             "用图像生成模型美化一张已铸的 **SVG 轨** figure（占位框→图标、文字精确保留）。"
             "产物是独立 asset（generative_content + evidence_bearing=false），原 figure 记录"
             "永远是机械核过的交付品。未配置图像模型时返回 not_configured（诚实缺席）。"
-            "成本闸：每 request_id 最多 2 次调用、每次最多 3 个变体。"
+            "外部生成成本上限：每 request_id 最多 2 次调用、每次最多 3 个变体；"
+            "用尽返回 budget_exhausted 与 available_figure_id/available_files，原图始终可交，"
+            "这不是原图质量失败。"
         ),
         parameters_schema={
             "type": "object",

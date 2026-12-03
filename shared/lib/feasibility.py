@@ -74,25 +74,16 @@ _DEFAULT_REDIRECT_TARGET = "analysis"
 
 
 def _target_that_can_take_the_handoff(declared: Any) -> str:
-    """把声明里那个目标收敛成一个**真能接住 REDIRECT** 的节点。
-
-    `redirect_target` 是**模型写在 artifact metadata 里**的值，所以它可以是任何
-    字符串 —— 包括一个服务节点（`post_run_flow: none`）。而 REDIRECT 给服务节点
-    的义务在账本上永远关不掉、也不被空转熔断看见（2026-09-17 实测空转 40 轮，
-    见 core/loader.node_owes_post_node_flow）。
-
-    这里不降级成 REVISE —— 那会把"任务不可执行、去上游改设计"变成"原样重跑一遍"，
-    正是 infeasible 这条路当初要避免的。回落到既有默认值，语义原样保留、且执行得了。
-    """
-    from core.loader import node_owes_post_node_flow
+    """Keep an existing repair target, including services; never infer its guilt."""
+    from core.loader import node_is_runnable
     from core.naming import canonical_node_type
 
     name = canonical_node_type(str(declared or "").strip())
-    if name and node_owes_post_node_flow(name):
+    if name and node_is_runnable(name):
         return name
     if name:
         log.warning(
-            "infeasible 声明的 redirect_target=%r 接不住 REDIRECT（服务/系统节点），"
+            "infeasible 声明的 redirect_target=%r 不存在，"
             "回落到 %r", name, _DEFAULT_REDIRECT_TARGET)
     return _DEFAULT_REDIRECT_TARGET
 

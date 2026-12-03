@@ -1,8 +1,7 @@
 """validate_analysis_outputs — analysis 节点内部成果自检。
 
 结果写入 `analysis_output_validation` artifact；framework
-`completion_criteria.quality_checks` 机械读取 metadata.passed，
-passed=false 或未跑验证 → 节点 status=incomplete（防假完成）。
+`completion_criteria.quality_checks` 机械读取 metadata.passed 保留观察结果，workflow_blocking=false；缺口不剥夺保存和结束当前工作的能力。
 """
 from __future__ import annotations
 
@@ -289,8 +288,20 @@ def _applicability(state: State) -> dict[str, str]:
     expects_hypotheses = _project_expects_hypotheses(state)
     mode = current_mode(state)
     skipped: dict[str, str] = {}
+    from core.study_history import assigned_protocol
+    from core.task_contract import assignment_for_state, ASSIGNMENT_EXACT
+    _, assignment_kind = assignment_for_state(state)
+    selected = assigned_protocol(state)
+    has_protocol = bool(selected or (authored and state.list_artifacts("pre_registration")))
     for name in _CHECK_NAMES:
-        if name == "definition_fidelity" and not resolve_locked_definitions(state):
+        if name == "prereg_frozen_and_registered" and assignment_kind != ASSIGNMENT_EXACT:
+            skipped[name] = "未选用需固定的协议。本地留存、外部登记及普通草案分别核对。"
+        elif not has_protocol and name in { "research_questions_declared",
+            "research_questions_covered_by_plan", "research_questions_not_restatement",
+            "research_questions_value_assessed", "threshold_grounding",
+        }:
+            skipped[name] = "没有待核对的事前方案；按实际研究任务分析材料。"
+        elif name == "definition_fidelity" and not resolve_locked_definitions(state):
             skipped[name] = "本次请求没有显式分类约束；自由文本候选或派生缓存不是定义权威"
         elif name in _HYPOTHESIS_ONLY_CHECKS and not expects_hypotheses:
             skipped[name] = (
@@ -300,7 +311,7 @@ def _applicability(state: State) -> dict[str, str]:
             )
         elif name in _AUTHORED_ONLY_CHECKS and not authored:
             skipped[name] = (
-                f"本轮（mode={mode}）没有新增科学承诺 —— 沿用已冻结的协议。"
+                f"本轮（mode={mode}）没有新增科学承诺。"
                 "这几条审的是「本轮新写下的假说」，重跑它们等于逼节点把整套"
                 "生成/打分/冻结再演一遍"
             )
@@ -332,28 +343,10 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
         reasoning = str(report["reason"])
 
     elif name == "prereg_frozen_and_registered":
-        # 判据对象是**项目现在有什么协议**，不是本轮说过什么话。
-        # 旧版三条都从 per-run transcript 取（freeze 调用、claim 写入），于是
-        # 第 2 轮开局必然全 fail —— 协议明明冻在盘上。
-        frozen = frozen_prereg_entries(state)
-        if not frozen:
-            reasoning = "没有已冻结的 pre_registration"
-        elif not _project_expects_hypotheses(state):
-            passed = True
-            reasoning = (
-                f"pre_registration 已冻结（{frozen[-1]['id']}）；"
-                "本项目未声明命题裁决型问题，无 hypothesis claim 需要关联"
-            )
-        else:
-            # 冻结即承诺完成。KB 侧的 hypothesis claim 由 _curator 在 Analysis
-            # 采纳后写入（create_claim 时 sources 里的 artifact 自动固化为
-            # chunk）。不再要求提案期就有 KB 关联 —— 那正是被关掉的绕道：
-            # 承诺进 KB 无修订语义，2026-08-19 五次修不掉的根源。
-            passed = True
-            reasoning = (
-                f"pre_registration 已冻结（{frozen[-1]['id']}）。"
-                "命题的 KB 写入发生在 curator 采纳时，不在提案期。"
-            )
+        from core.study_history import assigned_protocol
+        bound = assigned_protocol(state)
+        passed = bool(bound)
+        reasoning = "本任务选择的协议版本、内容摘要与留存字节一致" if bound else "未能还原本任务选择的协议"
 
     elif name == "structured_falsification_present":
         # 承诺 = 预注册 head 里的证伪判据（nodes.analysis.committed）。
@@ -646,7 +639,11 @@ async def _validate_analysis_outputs(
     **_: Any,
 ) -> dict[str, Any]:
     # check 名的合法集由 parameters_schema 的 items.enum 声明，派发口核取值。
-    names = list(checks) if checks else list(_CHECK_NAMES)
+    # Old score/format audits remain callable for historical reports, not part of
+    # a new research task's default observations.
+    names = list(checks) if checks else [name for name in _CHECK_NAMES if name not in {
+        "hypothesis_innovation_assessed", "hif_plausibility_gate", "research_questions_value_assessed",
+    }]
 
     mode = current_mode(state)
     authored = run_authored_commitments(state)
@@ -667,18 +664,15 @@ async def _validate_analysis_outputs(
         results.append(row)
 
     for r in results:
-        # research_questions_declared 曾按 authored 分档（新写 prereg 才
-        # blocking）——判决拆除批 3w 后整条入 _ADVISORY_CHECKS，分档不再需要。
-        advisory = r["name"] in _ADVISORY_CHECKS
-        r["tier"] = "advisory" if advisory else "blocking"
+        r["tier"] = "observation"
     failed = [r["name"] for r in results
-              if not r["passed"] and r["tier"] == "blocking"]
+              if not r["passed"]]
     advisory_failed = [r["name"] for r in results
-                       if not r["passed"] and r["tier"] == "advisory"]
+                       if not r["passed"] and r["name"] in _ADVISORY_CHECKS]
     passed_all = len(failed) == 0
 
     report_body = {
-        "passed": passed_all,
+        "passed": passed_all, "workflow_blocking": False,
         "mode": mode,
         "authored_new_commitments": authored,
         "n_checks": len(results),
@@ -695,10 +689,10 @@ async def _validate_analysis_outputs(
         lines = [
             "# Hypothesis Output Validation",
             "",
-            f"- **passed**（科学凭据层）: {passed_all}",
+            f"- **observations passed**（不阻止交付）: {passed_all}",
             f"- mode: `{mode}`（本轮{'有' if authored else '无'}新增科学承诺）",
             f"- checks: {len(results)}",
-            f"- blocking failed: {len(failed)}",
+            f"- observed failures: {len(failed)}",
             f"- not applicable: {len(skipped)}",
             f"- advisory failed: {len(advisory_failed)}"
             + ("（不拦完成；随本报告交 reviewer 作修订项）" if advisory_failed else ""),
@@ -709,7 +703,7 @@ async def _validate_analysis_outputs(
             if not r.get("applicable", True):
                 mark = "–"
             else:
-                mark = "✓" if r["passed"] else ("△" if r["tier"] == "advisory" else "✗")
+                mark = "✓" if r["passed"] else "✗"
             lines.append(f"- {mark} **{r['name']}** [{r['tier']}]: {r['reasoning']}")
         content = (
             "\n".join(lines)
@@ -727,7 +721,7 @@ async def _validate_analysis_outputs(
             "Output_Validation",
             content,
             metadata={
-                "passed": passed_all,
+                "passed": passed_all, "workflow_blocking": False,
                 "mode": mode,
                 "authored_new_commitments": authored,
                 "n_failed": len(failed),
@@ -746,8 +740,8 @@ async def _validate_analysis_outputs(
         )
     else:
         msg = (
-            f"⚠️ {len(failed)} 项**科学凭据**未通过（{', '.join(failed)}），"
-            "请修复后重新调用本工具再结束 run。"
+            f"⚠️ 观察到 {len(failed)} 项问题（{', '.join(failed)}）。"
+            "保留实际失败及其影响；可修复实质错误，或附具体局限交付，不要求为结束工作重跑。"
         )
     if advisory_failed:
         msg += (
@@ -758,7 +752,7 @@ async def _validate_analysis_outputs(
 
     return {
         "status": "success",
-        "passed": passed_all,
+        "passed": passed_all, "workflow_blocking": False,
         "mode": mode,
         "results": results,
         "failed_checks": failed,
@@ -773,19 +767,13 @@ register_tool(
     ToolDefinition(
         name="validate_analysis_outputs",
         description=(
-            "analysis 节点**内部成果自检**（纯代码）。\n\n"
-            "结果写入 `analysis_output_validation`；框架 quality_check "
-            "`analysis_output_validation_passed` 机械读 metadata.passed——"
-            "**passed=false 或未调用 → 节点 incomplete**（即使四类 required artifact 已齐）。\n\n"
-            "**Use when**（结束 run 前必调）：\n"
-            "  - pre_registration（承诺写在这里，已冻结）/ research_plan / HIF 都完成后\n"
-            "  - 想确认 prereg freeze、falsifier、scope、五件套、computational_workflow、"
-            "结论审核、**用户多支柱覆盖（防退化）**、**分类定义保真**、"
-            "**阈值依据（threshold_grounding）**、**跨任务比较协议**、"
-            "**资源可执行性（resource_feasibility）**、"
-            "**成本采集（cost_instrumentation）**是否齐全\n\n"
-            "**返回**：逐项 passed/failed + analysis_output_validation artifact。\n"
-            "passed=false → 按 failed_checks 修复后重跑，不要直接结束。"
+            "Observe the current analysis, plan and prospective commitments with code checks. "
+            "Returns actual passed/failed findings and optionally saves analysis_output_validation. "
+            "Checks include user-goal coverage, definition fidelity, threshold evidence, comparison "
+            "protocol and resource feasibility where applicable. Innovation scores and report quotas "
+            "are excluded from the default checks. Findings are workflow_blocking=false: preserve "
+            "failures and unknowns, repair consequential errors where useful, and deliver concrete "
+            "limitations. Calling this tool or obtaining passed=true is not permission to save or finish."
         ),
         parameters_schema={
             "type": "object",
@@ -794,7 +782,7 @@ register_tool(
                     "type": "array",
                     "items": {"type": "string", "enum": list(_CHECK_NAMES)},
                     "description": (
-                        "要跑的 check 名列表；留空跑全部"
+                        "选择与当前研究问题有关的诊断，留空使用默认诊断"
                         "（含 user_goal_coverage / definition_fidelity / "
                         "threshold_grounding / comparison_protocol_complete / "
                         "resource_feasibility / cost_instrumentation）"

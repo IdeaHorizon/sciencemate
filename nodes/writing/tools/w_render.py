@@ -1,16 +1,18 @@
-"""渲染：框架装配 main.tex、放图、编译、抽页文字、算硬线。模型第一次看见自己的成品。"""
+"""Compile the author's current TeX project and return factual diagnostics."""
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import subprocess
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 from core.tool_registry import ToolDefinition, register_tool
 from nodes.writing.renderers import render_template
 
-from .w_brief import load_brief, load_outline
+from .w_brief import load_brief, load_outline, mechanical_clauses
 from .w_common import (
     bib_keys,
     cite_keys,
@@ -21,8 +23,15 @@ from .w_common import (
     read_json,
     worktree_root,
     write_json,
+    checked_write_path,
+    ensure_directory,
+    write_text,
+    copy_file,
 )
 from .w_dossier import build_dossier
+from .w_project import (capture_compilation_inputs, compile_source_snapshot,
+                        project_bibliography_sources, project_source_paths,
+                        project_spec, project_tex_sources)
 
 _EMPTY_REF_PATTERNS = [
     (r"第\s+节", "第 节"), (r"第\s*节的", "第节的"), (r"(?<![图表])图\s+(?=[所与和、，。])", "图 所示"),
@@ -49,19 +58,56 @@ def _authors_block(brief: dict) -> str:
     return r" \and ".join(parts)
 
 
-def _convert_svg(src: Path, dst_pdf: Path) -> bool:
-    for cmd in (["rsvg-convert", "-f", "pdf", "-o", str(dst_pdf), str(src)],
-                ["inkscape", str(src), "--export-type=pdf", f"--export-filename={dst_pdf}"]):
-        try:
-            r = subprocess.run(cmd, capture_output=True, timeout=60)
-            if r.returncode == 0 and dst_pdf.is_file():
-                return True
-        except Exception:  # noqa: BLE001
+async def _convert_svg(state: Any, src: Path, dst_pdf: Path) -> dict:
+    """Fixed converters use the ordinary scoped process owner, never host exec."""
+    from core.sandbox import SandboxLimits
+    from shared.lib.cancellable_subprocess import spawn_and_wait, process_tree_receipt
+    from .w_claims import _resolve_source
+
+    source = _resolve_source(state, str(src))
+    destination = checked_write_path(state, dst_pdf)
+    ensure_directory(state, destination.parent)
+    from core.execution_target import current
+    source_arg, destination_arg = str(source), str(destination)
+    wsl = current().kind == "wsl"
+    if wsl:
+        from core.isolation import target_paths
+        source_arg = target_paths().to_linux(source)
+        destination_arg = target_paths().to_linux(destination)
+    commands = (("rsvg-convert", ["-f", "pdf", "-o", destination_arg, source_arg]),
+                ("inkscape", [source_arg, "--export-type=pdf", f"--export-filename={destination_arg}"]))
+    errors = []
+    for executable, arguments in commands:
+        program = executable if wsl else shutil.which(executable)
+        if not program:
             continue
-    return False
+        status, rc, stdout, stderr = await spawn_and_wait(
+            program, *arguments, state=state, timeout=60, cwd=str(destination.parent),
+            writable_roots=[destination.parent], readonly_roots=[Path(state.root).resolve()],
+            network_access=False, sandbox_home="own",
+            sandbox_limits=SandboxLimits(memory_bytes=1024**3, cpus=1, pids=32,
+                walltime_seconds=60, storage_bytes=256*1024**2, output_bytes=1024**2))
+        if status == "unknown":
+            return {"status": "unknown", "outcome": "unknown", "do_not_resubmit": True,
+                "safe_to_retry": False, "execution_outcome": "unconfirmed", "returncode": None,
+                "process_tree_receipt": process_tree_receipt(stderr), "conversion_path": str(destination),
+                "error": "SVG conversion process cleanup is unconfirmed; retain the original owner"}
+        if status == "cancelled":
+            return {"status": "cancelled", "returncode": rc, "conversion_path": str(destination),
+                    "error": "SVG conversion was cancelled"}
+        if status == "done" and rc == 0 and destination.is_file():
+            # Revalidate the real target before consuming its bytes. The argv and
+            # writable mount were already bound to the same canonical target.
+            checked_write_path(state, destination)
+            if destination.read_bytes().startswith(b"%PDF-"):
+                return {"status": "success", "path": str(destination), "converter": executable}
+        errors.append({"converter": executable, "status": status, "returncode": rc,
+                       "stderr": stderr.decode("utf-8", errors="replace")[-1500:]})
+    return {"status": "error", "error": "No scoped SVG converter produced a PDF", "attempts": errors}
 
 
-def _stage_figures(state: Any, outline: dict | None) -> dict:
+async def _stage_figures(state: Any, outline: dict | None, *, refresh_figures: bool = False,
+                   auto_layout: bool = False) -> dict:
     """把提纲里用到的图从卷宗位置复制到 manuscript/figures/（svg 转 pdf）。"""
     root = worktree_root(state)
     dossier = build_dossier(state)
@@ -70,7 +116,24 @@ def _stage_figures(state: Any, outline: dict | None) -> dict:
     for f in dossier.get("figures", []):
         by_name.setdefault(f["name"].rsplit(".", 1)[0], f)   # 不带后缀也认（优先 pdf，字典序）
     mdir = manuscript_dir(state)
-    staged, missing, converted = [], [], []
+    from .w_deliver import file_sha
+    cache_path = paper_dir(state) / "figure_staging.json"
+    cache = read_json(cache_path) or {}
+    source_paths = state.hook_state.setdefault("writing_figure_source_paths", [])
+    staged, missing, converted, preserved = [], [], [], []
+
+    def author_owns(source: Path, destination: Path, *, converted_svg: bool = False) -> bool:
+        if refresh_figures or not destination.is_file() or source.resolve() == destination.resolve():
+            return False
+        old = cache.get(str(destination)) or {}
+        current = file_sha(destination)
+        if old:
+            changed = current != old.get("staged_sha256")
+        else:
+            changed = converted_svg or current != file_sha(source)
+        if changed:
+            preserved.append(destination.name)
+        return changed
     wanted = []
     for f in (outline or {}).get("figures") or []:
         src = f.get("file") or f.get("source")
@@ -81,7 +144,7 @@ def _stage_figures(state: Any, outline: dict | None) -> dict:
         for g in re.findall(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]*)\}", p.read_text(encoding="utf-8")):
             wanted.append(g.split("/")[-1])
     for src in dict.fromkeys(wanted):
-        f = by_id.get(src) or by_name.get(src) or by_name.get(Path(src).name)
+        f = by_id.get(src) or by_name.get(src) or by_name.get(Path(src).name) or by_name.get(Path(src).stem)
         if not f or root is None:
             # 已在 figures/ 目录里的也算
             if (mdir / "figures" / Path(src).name).is_file():
@@ -90,33 +153,42 @@ def _stage_figures(state: Any, outline: dict | None) -> dict:
                 missing.append(src)
             continue
         s = root / f["path"]
+        if str(s.resolve()) not in source_paths:
+            source_paths.append(str(s.resolve()))
         if f["format"] == "svg":
             dst = mdir / "figures" / (Path(f["name"]).stem + ".pdf")
-            if not dst.is_file():
-                if _convert_svg(s, dst):
+            if author_owns(s, dst, converted_svg=True):
+                staged.append(dst.name)
+                continue
+            entry = cache.get(str(dst)) or {}
+            if (not dst.is_file() or entry.get("source_sha256") != file_sha(s)
+                    or entry.get("staged_sha256") != file_sha(dst)):
+                conversion = await _convert_svg(state, s, dst)
+                if conversion.get("status") in {"unknown", "cancelled", "pause"} or conversion.get("outcome") == "unknown":
+                    return conversion
+                if conversion.get("status") == "success":
                     converted.append(dst.name)
                 else:
                     missing.append(f"{src}（svg 转 pdf 失败）")
                     continue
+            cache[str(dst)] = {"source_sha256": file_sha(s), "staged_sha256": file_sha(dst)}
             staged.append(dst.name)
         else:
             dst = mdir / "figures" / f["name"]
-            if not dst.is_file():
-                shutil.copy2(s, dst)
+            if author_owns(s, dst):
+                staged.append(dst.name)
+                continue
+            if file_sha(s) != file_sha(dst):
+                copy_file(state, s, dst)
+            cache[str(dst)] = {"source_sha256": file_sha(s), "staged_sha256": file_sha(dst)}
             staged.append(dst.name)
-    # 机械修正：片段里引用的 .svg 一律改成转换后的 .pdf（LaTeX 装不了 svg，这不该让模型知道）；
-    # .png 若有同名 .pdf（图表服务通常两种都交），也换成 pdf：矢量印刷清晰，H9 才量得到字号
-    pdf_twins = {Path(f["name"]).stem for f in dossier.get("figures", []) if f["format"] == "pdf"}
-    for stem in pdf_twins:
-        f = by_name.get(stem + ".pdf")
-        if f and root is not None and not (mdir / "figures" / (stem + ".pdf")).is_file():
-            shutil.copy2(root / f["path"], mdir / "figures" / (stem + ".pdf"))
+    # SVG conversion has a concrete source. A same-stem PDF alone proves no
+    # relationship to a PNG selected by the author; preserve that explicit choice.
+    write_json(state, cache_path, cache)
     rewritten = []
     for p in (mdir / "sections").glob("*.tex"):
         t = p.read_text(encoding="utf-8")
         t2 = re.sub(r"(\\includegraphics(?:\[[^\]]*\])?\{[^}]*?)\.svg\}", r"\1.pdf}", t)
-        t2 = re.sub(r"(\\includegraphics(?:\[[^\]]*\])?\{(?:[^}]*/)?)([^}/]+)\.png\}",
-                    lambda m: f"{m.group(1)}{m.group(2)}.pdf}}" if m.group(2) in pdf_twins else m.group(0), t2)
         # 高度兜底：没写 height 的加 height=0.8\textheight,keepaspectratio（iter6 实测：竖长条图把图题挤出页面）
         def _cap_height(m: "re.Match[str]") -> str:
             opts = m.group(1) or ""
@@ -125,17 +197,20 @@ def _stage_figures(state: Any, outline: dict | None) -> dict:
             extra = "height=0.8\\textheight,keepaspectratio"
             opts = f"{opts},{extra}" if opts else extra
             return f"\\includegraphics[{opts}]{{{m.group(2)}}}"
-        t2 = re.sub(r"\\includegraphics(?:\[([^\]]*)\])?\{([^}]*)\}", _cap_height, t2)
+        if auto_layout:
+            t2 = re.sub(r"\\includegraphics(?:\[([^\]]*)\])?\{([^}]*)\}", _cap_height, t2)
         if t2 != t:
-            p.write_text(t2, encoding="utf-8")
+            write_text(state, p, t2)
             rewritten.append(p.name)
-    return {"staged": staged, "missing": missing, "converted": converted, "svg_rewritten_in": rewritten}
+    return {"staged": staged, "missing": missing, "converted": converted,
+            "svg_rewritten_in": rewritten, "preserved_author_figures": preserved,
+            "auto_layout": auto_layout}
 
 
 _TABULAR_RE = re.compile(r"(\\begin\{tabular\}.*?\\end\{tabular\})", re.S)
 
 
-def _fit_tables(mdir: Path) -> int:
+def _fit_tables(state: Any, mdir: Path) -> int:
     """表格超出版心是排版问题，不是作者的问题：所有 tabular 机械包进 adjustbox 限宽（幂等）。"""
     n = 0
     for p in (mdir / "sections").glob("*.tex"):
@@ -144,28 +219,36 @@ def _fit_tables(mdir: Path) -> int:
             continue
         t2, k = _TABULAR_RE.subn(r"\\begin{adjustbox}{max width=\\linewidth}\1\\end{adjustbox}", t)
         if k:
-            p.write_text(t2, encoding="utf-8")
+            write_text(state, p, t2)
             n += k
     return n
 
 
-def _assemble(state: Any, brief: dict, genre: dict) -> Path:
+def _assemble(state: Any, brief: dict, genre: dict, *, rebuild_main: bool = False,
+              auto_layout: bool = False) -> Path:
     mdir = manuscript_dir(state)
-    _fit_tables(mdir)
+    if auto_layout:
+        _fit_tables(state, mdir)
     renderer = (genre["structure"].get("renderer") or "zh_article")
     variants = genre["structure"].get("variants") or {}
-    parts = variants.get(brief.get("structure_variant") or "", {}).get("parts") or genre["structure"].get("required_parts") or []
+    parts = (variants.get(brief.get("structure_variant") or "", {}).get("parts")
+             or genre["structure"].get("default_parts") or genre["structure"].get("required_parts") or [])
+    planned = (load_outline(state) or {}).get("parts") or []
+    if planned:
+        parts = [str(p.get("id") or "") if isinstance(p, dict) else str(p) for p in planned]
+    if len(parts) != len(set(parts)) or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,79}", p) for p in parts):
+        raise ValueError("outline.parts 包含重复或不安全的部件 id")
     includes = []
     for pid in parts:
-        if pid == "abstract":
+        if pid in {"abstract", "appendix"}:
             continue
         if (mdir / "sections" / f"{pid}.tex").is_file():
             includes.append(rf"\input{{sections/{pid}}}")
     appendix = r"\appendix" + "\n" + r"\input{sections/appendix}" if (mdir / "sections" / "appendix.tex").is_file() else ""
     if not (mdir / "sections" / "abstract.tex").is_file():
-        (mdir / "sections" / "abstract.tex").write_text("", encoding="utf-8")
+        write_text(state, mdir / "sections" / "abstract.tex", "")
     if not (mdir / "refs.bib").is_file():
-        (mdir / "refs.bib").write_text("", encoding="utf-8")
+        write_text(state, mdir / "refs.bib", "")
     # A genre selects structure; the brief owns the manuscript language.
     # Keep one template instead of forking the complete article scaffold by locale.
     language = (brief.get("language") or {}).get("body") or (
@@ -175,22 +258,200 @@ def _assemble(state: Any, brief: dict, genre: dict) -> Path:
             .replace("<<AUTHORS>>", _authors_block(brief))
             .replace("<<SECTIONS>>", "\n".join(includes))
             .replace("<<APPENDIX>>", appendix))
-    (mdir / "main.tex").write_text(main, encoding="utf-8")
-    return mdir / "main.tex"
+    path = mdir / "main.tex"
+    previous = read_json(paper_dir(state) / "render_report.json") or {}
+    generated = (state.hook_state.get("writing_generated_main_sha256")
+                 or previous.get("generated_main_sha256"))
+    current = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    template_sha = hashlib.sha256(main.encode("utf-8")).hexdigest()
+    if path.is_file() and not rebuild_main and current not in {generated, template_sha}:
+        state.hook_state["writing_main_source_mode"] = "author"
+        state.hook_state["writing_generated_main_sha256"] = generated
+        return path
+    write_text(state, path, main)
+    state.hook_state["writing_main_source_mode"] = "generated"
+    state.hook_state["writing_generated_main_sha256"] = template_sha
+    return path
+
+
+def pdf_page_boundary_text(pdf):
+    """Locate printed text objects outside the PDF page box, independently of a vision opinion."""
+    examined, findings = [], []
+    remaining = 250000
+    try:
+        import pypdfium2 as pdfium
+        with pdfium.PdfDocument(str(pdf)) as document:
+            total = len(document)
+            for number in range(1, min(total, 160) + 1):
+                page = document[number - 1]
+                textpage = None
+                try:
+                    left, bottom, right, top = page.get_bbox()
+                    textpage = page.get_textpage()
+                    count = textpage.count_chars()
+                    if count > remaining:
+                        break
+                    remaining -= count
+                    outside, sample = 0, []
+                    for index in range(count):
+                        x0, y0, x1, y1 = textpage.get_charbox(index)
+                        if x0 <= right + 1 and x1 >= left - 1 and y0 <= top + 1 and y1 >= bottom - 1:
+                            continue
+                        char = textpage.get_text_range(index, 1)
+                        if not char.strip():
+                            continue
+                        outside += 1
+                        if len(sample) < 80:
+                            sample.append(char)
+                    examined.append(number)
+                    if outside:
+                        findings.append({"page": number, "outside_characters": outside,
+                            "sample": "".join(sample), "page_box": [left, bottom, right, top]})
+                finally:
+                    if textpage is not None:
+                        textpage.close()
+                    page.close()
+        return {"pages_examined": examined, "total_pages": total, "findings": findings,
+                "note": "These text objects are wholly outside the page box. Compare their source with the actual image; intentionally cropped artwork may contain off-page labels. In-page clipping and image-only text are not measured."}
+    except Exception as exc:
+        return {"pages_examined": examined, "findings": findings, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _printed_key(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+
+def omitted_percentage_prose(sources, pages: list[str]) -> list[dict]:
+    """Locate a printed prefix whose apparent percentage comments out the rest of its TeX line."""
+    printed = [_printed_key(page) for page in pages]
+    findings = []
+    for name, text in sources:
+        if "%" not in text:
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            # Only the first TeX comment on a line affects the output. An
+            # escaped percent and a double backslash before % differ in TeX.
+            comment = re.search(r"(?<!\\)(?:\\\\)*%", line)
+            if not comment:
+                continue
+            pos = comment.end() - 1
+            if not pos or not line[pos - 1].isdigit():
+                continue
+            before = line[max(0, pos - 180):pos]
+            after = re.match(r"\s*([^\W\d_][^\\{}%$]*)", line[pos + 1:pos + 181])
+            if not after:
+                continue
+            # Arithmetic and TeX markup can precede the percent. Preserve
+            # context across punctuation such as the '=' in a printed fraction.
+            key = _printed_key(before)[-36:]
+            suffix = _printed_key(after[1])[:24]
+            if len(key) < 6 or len(suffix) < 8:
+                continue
+            for length in (36, 20, 12, 8, 6):
+                prefix = key[-length:]
+                matches = [idx for idx, page in enumerate(printed) if prefix in page]
+                if matches:
+                    break
+            if len(matches) != 1:
+                continue  # An ambiguous prefix cannot identify the printed location.
+            idx = matches[0]
+            continuation = printed[idx] + (printed[idx + 1][:80] if idx + 1 < len(printed) else "")
+            if printed[idx].count(prefix) != 1 or prefix + suffix in continuation:
+                continue
+            # Only the first comment has a physical page location. Further
+            # apparent numeric percentages on the swallowed line may become
+            # the next cutoff when that first one is repaired.
+            columns = [pos + 1] + [
+                m.start() + 1 for m in re.finditer(r"(?<=\d)%", line)
+                if m.start() > pos]
+            findings.append({"path": name, "line": number, "column": pos + 1, "page": idx + 1,
+                             "printed_prefix": before.strip()[-80:], "source_after_percent": after[1].strip()[:105],
+                             "numeric_percent_columns_to_inspect": columns[:32],
+                             "source_line_ending": line[pos + 1:].strip()[-120:],
+                             "note": "The first indicated % begins a TeX comment and the following source prose is absent from the page. Inspect the entire source line for intended literal percentages and verify its closing words in the recompiled PDF."})
+            if len(findings) >= 16:
+                return findings
+    return findings
+
+
+def _compiled_contents(root: Path, manifest: dict, suffix: str):
+    for entry in manifest.get("files", []):
+        name = entry["path"]
+        if not name.lower().endswith(suffix):
+            continue
+        path = (root / name).resolve()
+        if not path.is_relative_to(root):
+            continue
+        try:
+            if suffix == ".pdf" and path.stat().st_size > 8_000_000:
+                continue
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if "sha256:" + hashlib.sha256(raw).hexdigest() == entry.get("sha256"):
+            yield name, raw
+
+
+def _compiled_arithmetic_locations(root: Path, manifest: dict, tex: list, arithmetic: dict):
+    """Locate literal printed expressions in the compiled TeX or embedded PDF artwork."""
+    rows = arithmetic["findings"] + arithmetic["denominator_questions"]
+    if not rows:
+        return
+    def compact(value):
+        return re.sub(r"\s+", "", value.translate(str.maketrans({"∶": ":", "：": ":"})))
+
+    locations = {compact(row["expression"]): [] for row in rows}
+    literals = "|".join(re.escape(key) for key in sorted(locations, key=len, reverse=True))
+    pattern = re.compile(r"(?<![\d.])(?:" + literals + r")(?!\d|\.\d|%)")
+
+    def locate(text, location):
+        for match in pattern.finditer(compact(text)):
+            hits = locations[match[0]]
+            if location not in hits and len(hits) < 8:
+                hits.append(location)
+
+    for name, source in tex:
+        for number, line in enumerate(source.splitlines(), 1):
+            line = re.split(r"(?<!\\)(?:\\\\)*%", line, maxsplit=1)[0]
+            if "=" in line:
+                locate(line.replace(r"\%", "%").replace("$", "").replace("{:}", ":"),
+                       {"path": name, "line": number})
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        pdfium = None
+    if pdfium is not None:
+        from itertools import islice
+        for name, raw in islice(_compiled_contents(root, manifest, ".pdf"), 24):
+            try:
+                with pdfium.PdfDocument(raw) as doc:
+                    for idx in range(min(len(doc), 4)):
+                        page = doc[idx]
+                        text_page = page.get_textpage()
+                        locate(text_page.get_text_bounded(), {"path": name, "asset_page": idx + 1})
+                        text_page.close()
+                        page.close()
+            except (OSError, ValueError, pdfium.PdfiumError):
+                continue
+    for row in rows:
+        if hits := locations[compact(row["expression"])]:
+            row["matching_compiled_locations"] = hits
 
 
 def _pdf_pages(pdf: Path) -> list[str]:
     try:
         r = subprocess.run(["pdftotext", "-layout", str(pdf), "-"], capture_output=True, text=True, timeout=120)
-        if r.returncode == 0 and r.stdout.strip():
+        if r.returncode == 0 and r.stdout:
             pages = r.stdout.split("\f")
-            return [p for p in pages if p.strip()]
+            if len(pages) > 1 and not pages[-1].strip():
+                pages.pop()  # Poppler terminates the last physical page with a form feed.
+            return pages
     except Exception:  # noqa: BLE001
         pass
     try:
         import pypdfium2 as pdfium
-        doc = pdfium.PdfDocument(str(pdf))
-        return [doc[i].get_textpage().get_text_range() for i in range(len(doc))]
+        with pdfium.PdfDocument(str(pdf)) as doc:
+            return [doc[i].get_textpage().get_text_range() for i in range(len(doc))]
     except Exception:  # noqa: BLE001
         return []
 
@@ -211,6 +472,7 @@ def _log_text(state: Any, output_name: str) -> str:
 def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | None = None) -> dict:
     brief = load_brief(state) or {}
     mdir = manuscript_dir(state)
+    source_files = project_tex_sources(state)
     whole = "\n".join(pages)
     norm = re.sub(r"\s+", "", whole)
     out: dict[str, Any] = {}
@@ -223,8 +485,17 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
             break
         before_abs.append(l)
     title_norm = re.sub(r"\s+", "", brief.get("title") or "")
-    out["H1_title_block"] = {"passed": bool(before_abs) and (not title_norm or title_norm[:12] in norm[:600]),
+    # Restrict this observation to a complete sample byline in the printed header.
+    # An anonymous journal byline and discussion of authorship in the body are legitimate.
+    sample_name = r"(?:author (?:one|two|three|name)|(?:first|second|third) author)"
+    sample_list = rf"\[?{sample_name}(?:\]?\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)\[?{sample_name})*\]?[.*†‡]?"
+    placeholders = [line for line in before_abs[:20] if re.fullmatch(sample_list, line, re.I)]
+    out["H1_title_block"] = {"passed": bool(before_abs) and not placeholders
+                            and (not title_norm or title_norm[:12] in norm[:600]),
                             "first_lines": lines[:3]}
+    if placeholders:
+        out["H1_title_block"].update(sample_byline=placeholders, page=1,
+            hint="Confirm the author identities from the supplied material. If unavailable, keep missing attribution in the delivery notes and use the target's appropriate review byline.")
     # H2 is semantic review of unfinished work, not a vocabulary verdict.
     # H3 空引用 + 编译警告
     empty = []
@@ -249,7 +520,7 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
     # 把位置送到写手手里：每个未定义的 label / key 在哪个部件里被引用（iter9 实测写手改错了两次部件）
     def _where(pattern: str) -> list[str]:
         hits = []
-        for p_ in sorted((mdir / "sections").glob("*.tex")):
+        for p_ in source_files:
             if re.search(pattern, p_.read_text(encoding="utf-8")):
                 hits.append(p_.stem)
         return hits
@@ -263,7 +534,7 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
                                      "undefined_cites": sorted(set(undefined_cites))[:20],
                                      "undefined_cites_in_parts": undefined_cite_where,
                                      "literal_section_out_of_range": bad_literal[:10],
-                                     "hint": "按 *_in_parts 指的部件 revise_section；label 被拆/改名后要把所有引用它的部件都改掉。"}
+                                     "hint": "用 edit_file 修改 *_in_parts 指向的实际稿件；label 被拆/改名后同步修改所有引用位置。"}
     # H4 图表编号连续且被引用
     def _seq(label: str) -> dict:
         nums = sorted({int(n) for n in re.findall(rf"{label}\s*(\d{{1,2}})(?![\d.])", whole)})
@@ -281,33 +552,43 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
                                           and not tabs["unreferenced"] and not figs["no_caption"] and not tabs["no_caption"],
                                 "figures": figs, "tables": tabs}
     # H5 参考文献：每篇被引用、每个 cite 都在 bib 里、bad 为空
-    bib = (mdir / "refs.bib").read_text(encoding="utf-8") if (mdir / "refs.bib").is_file() else ""
+    bib = "\n".join(path.read_text(encoding="utf-8") for path in project_bibliography_sources(state))
     keys = set(bib_keys(bib))
+    for source in project_source_paths(state, suffixes={".tex", ".bbl"}):
+        keys.update(re.findall(r"\\bibitem(?:\[[^\]]*\])?\s*\{([^}]+)\}", source.read_text(encoding="utf-8")))
     used: set[str] = set()
-    for p in (mdir / "sections").glob("*.tex"):
+    for p in source_files:
         used |= set(cite_keys(p.read_text(encoding="utf-8")))
-    check = read_json(mdir / "bib_check.json") or {}
-    from .w_bib import bibliography_issues
+    from .w_bib import bibliography_issues, current_bibliography_check
+    check = current_bibliography_check(state)
     bad_keys, unchecked_keys = bibliography_issues(check, keys)
     bad, unchecked = set(bad_keys), set(unchecked_keys)
-    out["H5_bibliography"] = {"passed": bool(keys) and not (used - keys) and not (keys - used) and not (bad & used),
+    ref_policy = (load_genre(brief["genre"])["structure"].get("references") or {}) if brief.get("genre") else {}
+    min_refs = max(0, int(ref_policy.get("min_count") or 0))
+    out["H5_bibliography"] = {"passed": len(keys) >= min_refs and not (used - keys) and not (keys - used) and not (bad & used),
+                              "minimum_entries": min_refs,
                               "n_entries": len(keys), "n_cited": len(used & keys), "unknown_cites": sorted(used - keys)[:20],
                               "uncited": sorted(keys - used)[:20], "unresolvable_cited": sorted(bad & used)[:20],
                               "unchecked_cited": sorted(unchecked & used)[:20]}
     # H6 简报硬性要求（机械项）。验收按交付的 PDF 算：forbid 在正文、图题、矢量图内文字里命中都是命中
     # （iter5 实测：用户原图 svg 带 case6 标签被原样搬进稿子，正文干净、成品违约）。detail 指出命中在哪，
     # 在图里就得带 rename 约束重派图表服务。
-    body_tex = "\n".join(p.read_text(encoding="utf-8") for p in sorted((mdir / "sections").glob("*.tex")))
+    body_tex = "\n".join(p.read_text(encoding="utf-8") for p in source_files)
     body_visible = re.sub(r"%[^\n]*", "", body_tex)
     body_visible = re.sub(r"\\(?:includegraphics|label|ref|cite|input)\{[^}]*\}", " ", body_visible)
     mh_results = []
     for m in brief.get("must_haves") or []:
         if str(m.get("check")) != "mechanical":
             continue
-        rule = str(m.get("rule") or "")
+        rule = m.get("rule")
+        clauses = mechanical_clauses(rule)
+        if not clauses:
+            mh_results.append({"id": m.get("id"), "rule": rule, "passed": None,
+                               "detail": "No supported mechanical check was supplied for this requirement."})
+            continue
         ok, details = True, []
         # 复合规则：用 ; 分隔多条；require= 里用 , 分隔多个都必须出现的片段
-        for clause in [c.strip() for c in rule.split(";") if c.strip()]:
+        for clause in clauses:
             if clause.startswith("refs>="):
                 n = int(re.sub(r"\D", "", clause) or 0)
                 c_ok = len(used & keys) >= n
@@ -337,12 +618,11 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
                         missing.append(pat)
                 c_ok = not missing
                 details.append("require: all present" if c_ok else f"require missing: {missing}")
-            else:
-                c_ok = True
-                details.append(f"unknown clause {clause!r} (referee)")
             ok = ok and c_ok
         mh_results.append({"id": m.get("id"), "rule": rule, "passed": ok, "detail": "; ".join(details)})
-    out["H6_must_haves"] = {"passed": all(r["passed"] for r in mh_results), "results": mh_results}
+    observations = [r["passed"] for r in mh_results]
+    passed = False if False in observations else (None if None in observations else True)
+    out["H6_must_haves"] = {"passed": passed, "results": mh_results}
     # H7 版面：超出版心的行（表格超宽是常见形态）不得超过 15pt
     overs = [float(x) for x in re.findall(r"Overfull \\hbox \((\d+(?:\.\d+)?)pt too wide", log_text)]
     bad_overs = [x for x in overs if x > 15.0]
@@ -361,7 +641,7 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
         root = worktree_root(state)
         # 只查稿子里实际 \includegraphics 的文件（暂存目录里会留下换掉的旧图，iter7 实测被旧图误判）
         used_stems = set()
-        for p_ in (mdir / "sections").glob("*.tex"):
+        for p_ in source_files:
             for g in re.findall(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]*)\}", p_.read_text(encoding="utf-8")):
                 used_stems.add(Path(g).stem)
         for f in sorted((mdir / "figures").glob("*")):
@@ -392,7 +672,7 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
     fig_leg: list[dict] = []
     incl: dict[str, float] = {}
     incl_h: dict[str, float] = {}   # height=X\textheight 的上限（keepaspectratio 时实际缩放取小的那个）
-    for p in (mdir / "sections").glob("*.tex"):
+    for p in source_files:
         for m in re.finditer(r"\\includegraphics(?:\[([^\]]*)\])?\{([^}]*)\}", p.read_text(encoding="utf-8")):
             opts, path = m.group(1) or "", Path(m.group(2)).name
             frac = 1.0
@@ -449,7 +729,7 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
     # 不拿 pdftotext 的 U+FFFD 判（iter6 实测：规范的 $T_B$ 数学斜体也会被抽成 U+FFFD，假阳性）；
     # 日志里的 Missing character 才是字体真缺字。
     moji = []
-    for p in sorted((mdir / "sections").glob("*.tex")):
+    for p in source_files:
         t = p.read_text(encoding="utf-8")
         for m in re.finditer(r"[\U0001D400-\U0001D7FF\ufffd\ue000-\uf8ff]", t):
             moji.append({"part": p.stem, "char": m.group(0), "codepoint": f"U+{ord(m.group(0)):04X}",
@@ -472,7 +752,7 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
             by_key[str(f.get("key"))] = Path(id_to_name.get(src, src)).stem
     fig_issues: list[dict] = []
     seen_files: dict[str, str] = {}
-    for p in sorted((mdir / "sections").glob("*.tex")):
+    for p in source_files:
         t = p.read_text(encoding="utf-8")
         for env in re.finditer(r"\\begin\{figure\*?\}(.*?)\\end\{figure\*?\}", t, re.S):
             body = env.group(1)
@@ -509,27 +789,178 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
     out["H12_print_size"] = {"passed": not small_pages, "pages": small_pages[:10],
                              "hint": "两种来源：超宽的表被整体缩小（减列、缩位数、长文字列用 p{}、拆表，表格字号不得低于 7pt）；"
                                      "或矢量图里的小字（看 H9 同页的图，拆面板/加大字号后重派）。"}
-    out["passed"] = all(v.get("passed") for k, v in out.items() if k.startswith("H"))
+    # Structural facts and explicit user constraints can block ready. The other
+    # checks are observations for the actual author/reviewer, not independent
+    # scientific or visual verdicts. Preserve their measurements and locations.
+    blocking = {
+        "H3_references_resolved": bool(undefined_refs or undefined_cites),
+        "H6_must_haves": out["H6_must_haves"]["passed"] is False,
+        "H10_no_mojibake": bool(missing_chars),
+    }
+    for key, value in out.items():
+        if not key.startswith("H"):
+            continue
+        value["blocking"] = blocking.get(key, False)
+        value["enforcement"] = ("user_requirement" if key == "H6_must_haves" else
+                                "structural" if key in blocking else "advisory")
+        value["assessment"] = "pass" if value.get("passed") else "finding"
+    # Extra unused bibliography entries and genre quotas are harmless to the
+    # citation graph. Availability/identity observations remain visible.
+    h5 = out["H5_bibliography"]
+    h5["passed"] = not h5["unknown_cites"] and not h5["unresolvable_cited"]
+    h5["assessment"] = "pass" if h5["passed"] else "finding"
+    h5["note"] = "Extra uncited entries and a genre reference quota do not invalidate a manuscript; actual citation support requires source review."
+    out["H8_figure_text_language"]["hint"] = "Extracted CJK is a language observation. Check whether it is a required source label or an actual violation; do not redraw automatically."
+    out["H9_figure_legibility"]["hint"] = "Vector text sizes use a generic page-size proxy. Raster or unmeasurable figures need actual image inspection; no automatic asset substitution."
+    out["H11_figure_files_match_outline"]["hint"] = "Check actual caption/content correspondence; reuse for a crop, inset or comparison can be valid. Outline mismatch is not itself proof of a wrong figure."
+    out["H12_print_size"]["hint"] = "PDF word-box height is not the printed font size; examine actual page images before changing mathematics or layout."
+    out["blocking_failures"] = [key for key, value in out.items()
+                                if key.startswith("H") and value.get("blocking")]
+    out["advisory_findings"] = [key for key, value in out.items()
+                               if key.startswith("H") and not value.get("blocking") and not value.get("passed")]
+    out["passed"] = not out["blocking_failures"]
     return out
 
 
-async def _render_manuscript(state: Any, **_: Any) -> dict:
-    brief = load_brief(state)
-    if not brief:
-        return {"status": "error", "error": "先 write_brief"}
-    genre = load_genre(brief["genre"])
+def printed_workflow_observations(pages):
+    """Locate visible implementation bookkeeping for the author's editorial judgment."""
+    private_path = re.compile(r"(?i)(?:/(?:Users|home)/[^\s/]+/|\.research/(?:ledger|runtime)/|"
+                              r"\.harness-framework/project-worktrees/|[a-z]:\\Users\\[^\s\\]+\\)")
+    record_file = re.compile(r"(?i)\b[\w.-]*(?:audit|ledger|checkpoint|dispatch)[\w.-]*\.(?:jsonl?|ya?ml|log)\b")
+    # TeX often prints the underscores in machine identifiers as spaces or line breaks.
+    # Require a bookkeeping keyword and a file extension within a short identifier.
+    spaced_record = re.compile(r"\b(?:ledger|audit|checkpoint|dispatch)(?:[ _-]+[\w-]+){1,4}\.(?:jsonl?|ya?ml|log)\b", re.I)
+    status_counts = re.compile(r"\b\d+\s+(?:VERIFIABLE|PARTIAL|EVIDENCE[ _-]ABSENT)\s*[,;/]\s*"
+                               r"(?:and\s+)?\d+\s+(?:VERIFIABLE|PARTIAL|EVIDENCE[ _-]ABSENT)\b")
+    internals = re.compile(r"(?i)\b(?:worktrees?|run[_ -]ids?|runtime metadata|dispatch records?)\b")
+    accounting = re.compile(r"(?i)\b(?:ledger|framework|self-check|checkpoint)\b")
+    findings = []
+    for number, text in enumerate(pages, 1):
+        for paragraph in re.split(r"\n\s*\n", text):
+            words = " ".join(paragraph.split())
+            match = (private_path.search(words) or record_file.search(words) or spaced_record.search(words)
+                     or status_counts.search(words))
+            if not match and accounting.search(words):
+                match = internals.search(words)
+            if match:
+                findings.append({"page": number, "passage": words[max(0, match.start()-65):match.end()+85]})
+                break
+    return findings
+
+
+def printed_editorial_placeholders(pages):
+    """Locate explicit author instructions visible in the manuscript itself."""
+    pattern = re.compile(r"\[(?:[^\[\]]{0,110}?\bplaceholder\s*:|"
+                         r"(?:insert|supply|enter)\s+(?:author|affiliation|funding|grant|repository|licen[cs]e)\b)"
+                         r"[^\[\]]{0,260}\]", re.I)
+    return [{"page": page, "text": match.group()} for page, text in enumerate(pages, 1)
+            for match in pattern.finditer(" ".join(text.split()))]
+
+
+async def _checkpoint_author_render(state, report):
+    segment = state.hook_state.get("_node_work_segment") or {}
+    stage = str(segment.get("stage", "")).partition(":")[0]
+    if stage not in {"author_draft", "author_revision", "layout_revision", "author_followup", "final_repair"} or report.get("status") != "success":
+        return
+    from .w_deliver import _submit_manuscript, read_report_observation, read_native_critique
+
+    previous = read_report_observation(paper_dir(state) / "delivery_report.json")
+    same_pair = (previous.get("artifact_id") and previous.get("source_revision") == report["source_revision"]
+                 and previous.get("pdf_sha256") == report["pdf_sha256"])
+    if not same_pair:
+        delivery = await _submit_manuscript(state,
+            reason="Saved the complete author’s compiled working manuscript. Scientific and visual observations apply to their checked versions.")
+        if stage == "author_draft":
+            report["draft_capture"] = delivery
+        else:
+            report["revision_delivery"] = {key: delivery.get(key) for key in
+                ("status", "pdf_path", "source_bundle_path", "error")}
+            report["revision_delivery"]["artifact_id"] = (delivery.get("artifact") or {}).get("id")
+    if stage == "author_draft":
+        return
+
+    review = read_report_observation(paper_dir(state) / "referee_report.json")
+    critique_id, subject_id = review.get("critique_artifact_id"), review.get("subject_artifact_id")
+    if not (critique_id and subject_id and review.get("reviewer_run_id")):
+        return
+    subject = (state.read_artifact(subject_id) or {}).get("metadata") or {}
+    if subject.get("snapshot_for_run_id") != state.run_id:
+        return
+    actual = await read_native_critique(state, review["reviewer_run_id"], critique_id, subject_id)
+    if actual.get("status") == "success":
+        from .w_claims import build_final_claim_targets, revision_claim_readback
+        report["revision_claim_readback"] = revision_claim_readback(
+            build_final_claim_targets(state, render=report), subject.get("final_claim_targets") or [],
+            actual["native"].get("final_claim_checks") or [])
+        report["revision_claim_readback"]["prior_critique_id"] = critique_id
+
+
+
+async def _render_manuscript(state: Any, rebuild_main: bool = False, auto_layout: bool = False,
+                             refresh_figures: bool = False, main_tex_source: str = "", finalize: bool = False,
+                             analysis: dict | None = None, **_: Any) -> dict:
+    brief = load_brief(state) or {}
+    genre = load_genre(brief["genre"]) if brief.get("genre") else {}
     outline = load_outline(state)
     mdir = manuscript_dir(state)
-    if not list((mdir / "sections").glob("*.tex")):
-        return {"status": "error", "error": "还没有任何部件，先 draft_section"}
-    fig = _stage_figures(state, outline)
-    _assemble(state, brief, genre)
+    project = project_spec(state)
+    native = project["mode"] == "native"
+    if main_tex_source:
+        from .w_common import checked_write_path, ensure_directory
+        if native or rebuild_main:
+            return {"status": "error", "error": "Edit the selected actual manuscript entry before rendering it."}
+        path = checked_write_path(state, mdir / project["main_tex"])
+        ensure_directory(state, path.parent)
+        try:
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(main_tex_source)
+        except FileExistsError:
+            if path.read_text(encoding="utf-8") != main_tex_source:
+                return {"status": "error", "error": "An editable entry already exists. Edit its current bytes and render."}
+    if native and (rebuild_main or auto_layout or refresh_figures):
+        return {"status": "error", "error": "Scaffold rewrite options do not apply to a selected native project. Edit its actual source/assets, then render without these flags."}
+    if native and not (mdir / project["main_tex"]).is_file():
+        return {"status": "error", "error": "The selected manuscript main_tex no longer exists", "manuscript_project": project}
+    existing_entry = (mdir / project["main_tex"]).is_file()
+    if not native and not existing_entry and not brief:
+        return {"status": "error", "error": "No actual main_tex to compile. Select an existing project entry or continue editing/exporting the source draft."}
+    if not native and not existing_entry and not list((mdir / "sections").glob("*.tex")):
+        return {"status": "error", "error": "No actual manuscript source to compile"}
+    if analysis is not None:
+        from .w_measurements import _run_measurements
+        if not isinstance(analysis, dict) or not analysis.get("group"):
+            return {"status": "error", "error": "Specify a measured group, its original inputs and its producer."}
+        measured = await _run_measurements(state, group=analysis["group"], inputs=analysis.get("inputs"),
+                                           source=analysis.get("source"), program=analysis.get("program"), dependencies=analysis.get("dependencies"))
+        if measured.get("status") != "success":
+            return {**measured, "render_started": False, "editable_entry_exists": existing_entry}
+    preserve_entry = native or bool(main_tex_source) or (existing_entry and not brief)
+    fig = ({"mode": project["mode"], "assets_preserved": True, "staged": [], "missing": []} if preserve_entry else
+           await _stage_figures(state, outline, refresh_figures=refresh_figures, auto_layout=auto_layout))
+    if fig.get("status") in {"unknown", "cancelled", "pause"} or fig.get("outcome") == "unknown":
+        return fig
+    try:
+        if not preserve_entry:
+            _assemble(state, brief, genre, rebuild_main=rebuild_main, auto_layout=auto_layout)
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
+    from .w_deliver import capture_render_binding
+    before_snapshot = compile_source_snapshot(state)
     from shared.tools.library.latex import _compile_latex, tex_errors
     output_name = "manuscript"
-    res = await _compile_latex(state, source_dir="manuscript", main_tex="main.tex",
-                               output_name=output_name, engine="xelatex", timeout=420)
-    log_text = _log_text(state, output_name)
-    report: dict[str, Any] = {"figures": fig, "compile_status": res.get("status")}
+    res = await _compile_latex(state, source_dir=str(mdir), main_tex=project["main_tex"],
+                               output_name=output_name, engine=project["engine"], timeout=420,
+                               project_cwd=project["project_cwd"], record_dependencies=True)
+    if (res.get("status") in {"unknown", "cancelled", "pause"}
+            or res.get("outcome") == "unknown" or res.get("do_not_resubmit")):
+        return res
+    returned_log = Path(res["log_path"]) if res.get("log_path") else None
+    log_text = (returned_log.read_text(encoding="utf-8", errors="replace")
+                if returned_log and returned_log.is_file() else _log_text(state, output_name))
+    report: dict[str, Any] = {"figures": fig, "compile_status": res.get("status"),
+        "main_source_mode": "native" if native else state.hook_state.get("writing_main_source_mode"),
+        "manuscript_project": project,
+        "generated_main_sha256": state.hook_state.get("writing_generated_main_sha256")}
     if res.get("status") != "success":
         # 是稿子的错还是这台机器的事，由编译那一层定（_compile_latex 的失败归属：没有 TeX
         # 报错时它会拿已知能编过的样本在同一条路上重编）。这里只转述，不另下判断 ——
@@ -541,61 +972,232 @@ async def _render_manuscript(state: Any, **_: Any) -> dict:
                        "hint": res.get("recovery") or (
                            "编译超时：稿件太大，或第一次编译取宏包太慢；稍后再 render_manuscript。"
                            if res.get("status") == "timeout" else "看 log_tail 找原因。")})
-        for key in ("error_code", "toolchain"):
+        for key in ("error_code", "toolchain", "failure_kind", "missing_dependencies", "stderr_tail", "log_path"):
             if res.get(key):
                 report[key] = res[key]
-        write_json(paper_dir(state) / "render_report.json", report)
+        write_json(state, paper_dir(state) / "render_report.json", report)
         state.append_transcript("writing_render", ok=False, errors=errs[:4])
         return report
     pdf = Path(res.get("pdf_path") or "")
+    if not pdf.is_file():
+        report.update(status="error", error="编译器没有返回实际 PDF 文件")
+        write_json(state, paper_dir(state) / "render_report.json", report)
+        return report
+    compilation = capture_compilation_inputs(state, res, before_snapshot)
     pages = _pdf_pages(pdf) if pdf.is_file() else []
-    (paper_dir(state) / "pages.txt").write_text("\f".join(pages), encoding="utf-8")
-    hl = hard_lines(state, pages, log_text, pdf if pdf.is_file() else None)
+    write_text(state, paper_dir(state) / "pages.txt", "\f".join(pages))
+    try:
+        hl = hard_lines(state, pages, log_text, pdf if pdf.is_file() else None)
+    except Exception as exc:
+        hl = {"passed": None, "assessment": "unavailable", "blocking_failures": [],
+              "observation_error": f"{type(exc).__name__}: {exc}"}
     # 交付物副本：paper/manuscript.pdf
     final_pdf = paper_dir(state) / "manuscript.pdf"
     try:
-        shutil.copy2(pdf, final_pdf)
+        copy_file(state, pdf, final_pdf)
     except Exception:  # noqa: BLE001
         final_pdf = pdf
     overfull = len(re.findall(r"Overfull \\hbox", log_text))
+    from .w_arithmetic import printed_arithmetic_observations, printed_outcome_count_questions
+    from .w_study_claims import study_passages
+    arithmetic = printed_arithmetic_observations(pages)
     report.update({
         "status": "success", "pdf_path": str(final_pdf), "pages": len(pages), "overfull_hboxes": overfull,
+        "render_run_id": state.run_id,
+        "source_path": str((mdir / project["main_tex"]).resolve()),
+        "source_sha256": "sha256:" + hashlib.sha256((mdir / project["main_tex"]).read_bytes()).hexdigest(),
         "hard_lines": hl,
+        "structural_checks": {"passed": bool(hl.get("passed")),
+                              "blocking_failures": hl.get("blocking_failures") or [],
+                              "scope": "Compiler/reference/font facts and explicit mechanical user constraints; not a scientific or visual verdict"},
+        "diagnostics": [{"check": key, **value} for key, value in hl.items()
+                        if key.startswith("H") and isinstance(value, dict) and not value.get("blocking")
+                        and not value.get("passed")],
         "page_1": clip(pages[0] if pages else "", 3500),
         "page_2": clip(pages[1] if len(pages) > 1 else "", 1500),
         "layout_audit": (res.get("layout_audit") or {}),
-        "next": ("硬线全过 → self-review 后 referee_review。" if hl.get("passed")
-                 else "硬线没过：按 hard_lines 里的位置改对应部件，再 render_manuscript。"),
+        "printed_arithmetic": arithmetic,
+        "printed_outcome_count_questions": printed_outcome_count_questions(pages),
+        "study_passages": study_passages(pages),
+        "page_boundary_text": pdf_page_boundary_text(final_pdf),
+        "printed_workflow_passages": printed_workflow_observations(pages),
+        "printed_editorial_placeholders": printed_editorial_placeholders(pages),
+        "next": "当前 PDF 已生成。依据真实科学与版面问题继续修订、核查或导出；检查缺口如实保留，不需为拿文件补表、评分或作者备注。",
     })
-    write_json(paper_dir(state) / "render_report.json", report)
-    state.append_transcript("writing_render", ok=True, pages=len(pages), hard_lines_passed=hl.get("passed"),
-                            failed=[k for k, v in hl.items() if k.startswith("H") and not v.get("passed")])
+    if arithmetic["findings"]:
+        report["diagnostics"].append({"check": "literal_numerical_equalities", "blocking": False,
+                                      "findings": arithmetic["findings"], "scope": arithmetic["scope"]})
+    # Stage and assembly normalize author inputs. Fingerprint those final bytes,
+    # and reject edits that raced the asynchronous compiler rather than bless a
+    # PDF compiled from an unknown earlier revision.
+    report.update(capture_render_binding(state, final_pdf))
+    format_observation = report.get("format_resource_comparison") or {}
+    changed_assets = [asset["path"] for asset in format_observation.get("observed_local_assets", [])
+                      if asset["status"] == "differs_from_release"]
+    if changed_assets:
+        report.setdefault("diagnostics", []).append({
+            "check": "format_resource_bytes", "blocking": False, "paths": changed_assets,
+            "reference": format_observation["release_source"],
+            "observation": "These local files differ from the selected bundled version. If the target requires an unmodified publisher file, compare the exact upstream bytes. Preserve an intentionally supplied custom template."})
+    report["compilation_input_errors"] = compilation["compilation_input_errors"]
+    if compilation["compilation_input_errors"] or report["source_revision"] != compilation["source_revision"]:
+        report.update(status="error", error="Actual compilation inputs changed while compiling; render the current project again.")
+    elif pages:
+        root = (worktree_root(state) or paper_dir(state).parent).resolve()
+        manifest = report["source_manifest"]
+        tex = [(name, raw.decode("utf-8", errors="replace"))
+               for name, raw in _compiled_contents(root, manifest, ".tex")]
+        _compiled_arithmetic_locations(root, manifest, tex, arithmetic)
+        from .w_result_tables import range_count_questions, result_table_observations
+        report["table_threshold_questions"] = range_count_questions(tex)
+        table_differences = result_table_observations(state, tex)
+        if table_differences:
+            report["result_table_observations"] = table_differences
+            report["diagnostics"].append({"check": "manuscript_table_against_results", "blocking": False,
+                "scope": "Compiled TeX rows compared at printed precision with candidate project results. Verify the dataset, conditions and estimand before revising the manuscript.",
+                "tables": len(table_differences)})
+        omissions = omitted_percentage_prose(tex, pages)
+        if omissions:
+            report["source_prose_omissions"] = omissions
+            report["diagnostics"].append({"check": "source_prose_omissions", "blocking": False, "findings": omissions})
+    if report["status"] == "success" and worktree_root(state) is not None:
+        from .w_measurements import manuscript_measurement_trace
+        report["measurement_trace"] = manuscript_measurement_trace(state, report)
+        intervals = report["measurement_trace"].get("literal_interval_differences")
+        if intervals:
+            report["diagnostics"].append({"check": "printed_estimate_intervals", "blocking": False,
+                "findings": intervals, "scope": "A literal range beside this measured value differs from its saved "
+                "endpoints at the printed precision. Check the interval definition, its direction and the calculation."})
+    try:
+        write_json(state, paper_dir(state) / "render_report.json", report)
+    except Exception as exc:
+        report.setdefault("recording_observations", []).append(f"{type(exc).__name__}: {exc}")
+    try:
+        state.append_transcript("writing_render", ok=report["status"] == "success", render_run_id=state.run_id,
+                                pdf_path=report["pdf_path"], pdf_sha256=report["pdf_sha256"],
+                                source_path=report["source_path"], source_sha256=report["source_sha256"],
+                                source_revision=report["source_revision"],
+                                pages=len(pages), hard_lines_passed=hl.get("passed"),
+                                failed=[k for k, v in hl.items() if k.startswith("H") and not v.get("passed")])
+        await _checkpoint_author_render(state, report)
+    except Exception as exc:
+        # Return the real files even when an optional report/observation cannot
+        # be persisted. Core's actual tool result remains the execution owner.
+        report.setdefault("recording_observations", []).append(f"{type(exc).__name__}: {exc}")
+    if state.node_type == "research" and report.get("status") == "success":
+        # A build produces a useful version, not a transition to a scientific
+        # stage. Preserve that exact pair immediately; later edits/reviews never
+        # relabel it. Missing quality checks remain visible draft observations.
+        try:
+            from .w_deliver import _submit_manuscript
+            report["draft_capture"] = await _submit_manuscript(state, quality_status="draft",
+                reason="Automatic snapshot of the actual successful render; no scientific approval implied")
+        except Exception as exc:
+            report["draft_capture"] = {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}",
+                                       "working_build_remains_available": True}
+    if finalize and report.get("status") == "success":
+        from .w_deliver import _inspect_and_submit
+        delivery = await _inspect_and_submit(state, reason="Explicit final build and submission")
+        if delivery.get("status") in {"unknown", "cancelled", "pause"} or delivery.get("do_not_resubmit"):
+            return delivery
+        report["final_submission"] = delivery
     return report
 
 
-async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int = 20000, **_: Any) -> dict:
-    p = paper_dir(state) / "pages.txt"
-    if not p.is_file():
-        return {"status": "error", "error": "还没渲染，先 render_manuscript"}
-    all_pages = p.read_text(encoding="utf-8").split("\f")
+def _printed_matches(all_pages, want, phrases):
+    from unicodedata import normalize
+    def normalized(text):
+        return " ".join(normalize("NFKC", text).casefold().split())
+    terms = {phrase: normalized(phrase) for phrase in phrases}
+    if not terms or len(terms) > 12 or any(not value or len(value) > 240 for value in terms.values()):
+        raise ValueError("Select 1–12 nonempty printed expressions of at most 240 characters each.")
+    matches = []
+    for page in want:
+        if 1 <= page <= len(all_pages):
+            text = normalized(all_pages[page - 1])
+            for phrase, term in terms.items():
+                offset = text.find(term)
+                if offset >= 0:
+                    matches.append({"page": page, "phrase": phrase, "occurrences": text.count(term),
+                                    "excerpt": text[max(0, offset-65):offset+len(term)+65]})
+    return matches
+
+
+async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int = 20000,
+                      phrases: list[str] | None = None, **_: Any) -> dict:
+    from .w_deliver import file_sha, physical_page_count, render_freshness
+    if getattr(state, "node_type", None) in {"_reviewer", "analysis"}:
+        from .w_visual import _subject
+        try:
+            render = _subject(state)
+            all_pages = _pdf_pages(Path(render["pdf_path"]))
+            if len(all_pages) != render["pages"]:
+                return {"status": "error", "error": "Could not recover the physical pages of the selected manuscript PDF."}
+        except (OSError, ValueError, TypeError) as exc:
+            return {"status": "error", "error": str(exc)}
+    else:
+        p = paper_dir(state) / "pages.txt"
+        if not p.is_file():
+            return {"status": "error", "error": "还没渲染，先 render_manuscript"}
+        render = read_json(paper_dir(state) / "render_report.json") or {}
+        stale = render_freshness(state, render)
+        if stale:
+            return {"status": "error", "error": "不能把旧稿当作当前稿：" + "；".join(stale)}
+        all_pages = p.read_text(encoding="utf-8").split("\f")
+        count = physical_page_count(render.get("pdf_path"))
+        if phrases is not None or (count and count != len(all_pages)):
+            all_pages = _pdf_pages(Path(render["pdf_path"]))
+            if not all_pages or (count and len(all_pages) != count):
+                return {"status": "error", "error": "Saved page text cannot be aligned to the physical PDF."}
+    if file_sha(render["pdf_path"]) != render["pdf_sha256"]:
+        return {"status": "error", "error": "The manuscript PDF changed while its pages were read."}
     want = pages or list(range(1, len(all_pages) + 1))
-    out = []
-    for n in want:
-        if 1 <= n <= len(all_pages):
-            out.append(f"===== 第 {n} 页 =====\n{all_pages[n-1]}")
-    return {"status": "success", "n_pages": len(all_pages), "text": clip("\n".join(out), max(2000, min(int(max_chars), 60000)))}
+    result = {"status": "success", "n_pages": len(all_pages), "source_revision": render["source_revision"],
+              "pdf_path": render["pdf_path"], "pdf_sha256": render["pdf_sha256"], "visual_review": "unverified"}
+    if phrases is not None:
+        if not isinstance(phrases, list) or not all(isinstance(s, str) for s in phrases):
+            return {"status": "error", "error": "phrases must be an array of strings"}
+        try:
+            matches = _printed_matches(all_pages, want, phrases)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
+        excerpt_limit = max(1, min(80, int(max_chars) // 280))
+        result.update(matches=matches[:excerpt_limit], total_matching_page_terms=len(matches),
+                      matching_pages=sorted({match["page"] for match in matches}),
+                      pages_searched=[n for n in want if 1 <= n <= len(all_pages)],
+                      note="Matches in extracted PDF text include selectable plot labels. Paraphrases and rasterized labels need reading the actual pages.")
+    else:
+        out = [f"===== 第 {n} 页 =====\n{all_pages[n-1]}" for n in want if 1 <= n <= len(all_pages)]
+        result["text"] = clip("\n".join(out), max(2000, min(int(max_chars), 60000)))
+    return result
 
 
 register_tool(
     ToolDefinition(
         name="render_manuscript",
         description=(
-            "装配并编译成品：框架用体裁的渲染器生成 main.tex（标题块、摘要环境、部件顺序、参考文献），"
-            "把提纲与正文引用的图放进 figures/，用 xelatex+biber 编译，抽出每页文字，算六条硬线"
-            "（标题块、空引用、图表编号与引用、参考文献闭合、简报机械项）。返回首页文字与硬线结果。"
+            "Build your actual paper now: optionally supply its full LaTeX, analysis producer and original data paths together. "
+            "The tool runs that calculation, creates the linked values/figures, then compiles the article. "
+            "编译当前稿件。首次生成 main.tex；保持作者已改的主文件，rebuild_main=true才显式重建模板。"
+            "已configure_manuscript_project时直接编译所选工程根和真实主文件，不装配sections、不改作者图。"
+            "把提纲与正文引用的图放进 figures/，用 xelatex+biber 编译，抽出每页文字，"
+            "保留作者所选PNG及本地改图；refresh_figures=true才覆盖本地改图，auto_layout=true才自动改写表格/图高度。"
+            "检查标题、引用闭合、图表编号、书目、简报要求、布局与图文件等机械项；"
+            "绑定实际编译输入与PDF，笔记/无关分析不自动使PDF过期；编译实际失败或字节错版如实返回。"
+            "质量、格式与用户要求的检查供判断和修订，不作为拿到已有文件的许可。文字抽取不代表视觉审读。"
         ),
-        parameters_schema={"type": "object", "properties": {}},
-        allowed_node_types=["writing"],
+        parameters_schema={"type": "object", "properties": {
+            "rebuild_main": {"type": "boolean"}, "auto_layout": {"type": "boolean"},
+            "refresh_figures": {"type": "boolean"},
+            "main_tex_source": {"type": "string", "description": "Actual complete LaTeX for a NEW article, written and compiled in this call. Keep existing projects and edit their real source."},
+            "analysis": {"type": "object", "description": "Optional measured build. With group alone, reopen and rerun a saved calculation even in a new author run. Python producer gets original input paths in argv[1:-1], empty output directory in argv[-1]. Write results.json as {key:{value,unit,population,definition}} and any figures. In LaTeX input measured/GROUP/values.tex and use StudyValue{GROUP.key}.",
+                         "properties": {"group": {"type": "string"}, "inputs": {"type": "array", "items": {"type": "string"}},
+                                        "source": {"type": "string", "description": "Complete inline Python producer source."},
+                                        "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Additional data and local modules read from their project paths."},
+                                        "program": {"type": "string", "description": "Path of an existing producer under paper/analysis."}},
+                         "required": ["group"]},
+            "finalize": {"type": "boolean", "description": "On a successful final research build, inspect remaining actual pages and submit the paired files."}}},
+        allowed_node_types=["writing", "research"],
     ),
     _render_manuscript,
 )
@@ -603,12 +1205,13 @@ register_tool(
 register_tool(
     ToolDefinition(
         name="read_pages",
-        description="读上一次渲染出的 PDF 逐页文字（自审用）。pages 不填则全读。",
+        description="Read actual PDF text by physical page. Reviewers read the assigned frozen PDF. Optional phrases locate repeated wording and selectable plot labels across all pages.",
         parameters_schema={
             "type": "object",
-            "properties": {"pages": {"type": "array", "items": {"type": "integer"}}, "max_chars": {"type": "integer"}},
+            "properties": {"pages": {"type": "array", "items": {"type": "integer"}}, "max_chars": {"type": "integer"},
+                           "phrases": {"type": "array", "items": {"type": "string"}, "maxItems": 12}},
         },
-        allowed_node_types=["writing", "_reviewer"],
+        allowed_node_types=["writing", "research", "analysis", "_reviewer"],
         replayable_read=True,
     ),
     _read_pages,

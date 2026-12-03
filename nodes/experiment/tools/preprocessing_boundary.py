@@ -150,9 +150,9 @@ def _run_accounting(state: Any) -> list[str]:
     reasons: list[str] = []
     try:
         try:
-            from .input_delivery import active_input_delivery_entries
+            from .input_delivery import EXPERIMENT_DATA_CONTINUATION, active_input_delivery_entries
         except ImportError:
-            from tools.input_delivery import active_input_delivery_entries
+            from tools.input_delivery import EXPERIMENT_DATA_CONTINUATION, active_input_delivery_entries
         deliveries = {
             spec_id: entry.get("delivery") or {}
             for spec_id, entry in active_input_delivery_entries(state).items()
@@ -168,6 +168,8 @@ def _run_accounting(state: Any) -> list[str]:
             if item.get("provider") == "experiment_fallback":
                 if item.get("fallback_authorized") is True:
                     reasons.append("verified_experiment_fallback")
+            elif item.get("provider") == EXPERIMENT_DATA_CONTINUATION:
+                reasons.append("verified_experiment_data_continuation")
             else:
                 reasons.append("verified_data_delivery")
     try:

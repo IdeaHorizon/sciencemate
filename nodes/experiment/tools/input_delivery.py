@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 LEDGER_SCHEMA_VERSION = "experiment.input_delivery.v1"
+EXPERIMENT_DATA_CONTINUATION = "experiment_data_continuation"
 _LEDGER_ARTIFACT_TYPE = "input_delivery_ledger"
 _ACTIVE = "active"
 _SUPERSEDED = "superseded"

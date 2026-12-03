@@ -71,6 +71,7 @@ async def test_the_status_says_it_even_offline_and_the_window_can_dismiss_it(run
     monkeypatch.setattr(settings, "update_source", "http://127.0.0.1:9/nowhere/repo")   # 够不着
     _stage(tmp_path, "0.5.7", from_version="0.5.6")
     su.apply_staged_at_launch(tmp_path)
+    monkeypatch.setattr(settings, "harness_root", str(su.active_payload_dir(tmp_path) / "harness"))
     client, _ = runtime_client
     token = await _token(client, "researcher@atrium.local")
 

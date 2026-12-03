@@ -103,14 +103,17 @@ def test_snapshots_are_invisible_to_list_artifacts(state: State) -> None:
 
 # ── 冻结与修订 ──────────────────────────────────────────────────────────────
 
-def test_a_frozen_version_cannot_be_silently_overwritten(state: State) -> None:
+def test_a_frozen_revision_without_a_reason_is_recorded_not_silently_overwritten(state: State) -> None:
     r1 = state.save_artifact("pre_registration", "s", "v1", metadata={})
     _freeze(state, r1["id"])
-    with pytest.raises(ValueError) as exc:
-        state.save_artifact("pre_registration", "s", "v2", metadata={})
-    msg = str(exc.value)
-    assert "amendment_reason" in msg, "报错必须给出合法路径，不能只说不许"
-    assert "不要换名另存" in msg, "必须堵住换名碎裂那条老路"
+    r2 = state.save_artifact("pre_registration", "s", "v2", metadata={})
+    assert r2["version"] == 2 and r2["path"] == r1["path"]
+    record = state.read_artifact(r1["id"])
+    assert record["amendment"]["reason"] is None
+    assert record["amendment"]["diff"]["content_changed"] is True
+    assert record["amendment"]["by_run_id"] == state.run_id
+    assert not record["metadata"].get("frozen")
+    assert state.latest_frozen_artifact(r1["id"])["content"] == "v1"
 
 
 def test_amend_keeps_the_frozen_snapshot_and_logs_the_diff(state: State) -> None:

@@ -20,7 +20,12 @@ from . import cost_instrumentation  # noqa: F401 —— audit_cost_instrumentati
 from . import paper_reader  # noqa: F401 —— read_reference_paper
 from . import research_goal  # noqa: F401 —— get_research_goal（含 dialogue grounding）
 from . import research_state  # noqa: F401 —— update/read_research_state（Analysis 版本化研究状态）
+from . import scientific_assessment  # noqa: F401 —— scoped scientific answers, not approval
 from . import dialogue_context  # noqa: F401 —— user prompt / 对话上下文辅助
 from . import workflow_audit  # noqa: F401 —— audit_computational_workflow
 from . import research_questions  # noqa: F401 —— 研究问题视图（解析权在 core.prereg_commitments）
 from . import analysis_mode  # noqa: F401 —— plan / revise 模式解析（无工具，供 hook 与 validator 用）
+
+from nodes.writing.tools import w_crosscheck  # noqa: F401 -- raw-input recalculation
+
+from . import planned_tasks  # noqa: F401 -- explicitly selected protocol tasks

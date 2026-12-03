@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useLanguage } from "@/shared/i18n";
 
-import { api, type UpdateStatus } from "@/lib/api";
+import { api, type UpdateStatus, type UpdateDownloadProgress } from "@/lib/api";
 
 /**
  * 自更新的那三步 —— 查、装、重启 —— **一份**。
@@ -40,17 +40,7 @@ export function useUpdate(options?: { checkOnMount?: boolean }) {
   const [problem, setProblem] = useState<string | null>(null);
   /** 这个页面上一次问后端是什么时候。`status.checked_at` 是后端那一刻，这个是这一次。 */
   const [lastChecked, setLastChecked] = useState<Date | null>(null);
-  /** 这一次安装从什么时候开始 —— 下载校验要十几秒，界面得说出「还在动」。 */
-  const [startedAt, setStartedAt] = useState<number | null>(null);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
-
-  useEffect(() => {
-    if (phase !== "installing" || startedAt === null) return;
-    const tick = () => setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
-    tick();
-    const timer = setInterval(tick, 1000);
-    return () => clearInterval(timer);
-  }, [phase, startedAt]);
+  const [progress, setProgress] = useState<UpdateDownloadProgress | null>(null);
 
   const check = useCallback(async (): Promise<UpdateStatus | null> => {
     setPhase("checking");
@@ -82,11 +72,10 @@ export function useUpdate(options?: { checkOnMount?: boolean }) {
   /** 下载、验证、暂存，然后重启。装完才重启，顺序反过来就是重启到同一个旧版本。 */
   const install = useCallback(async (fallbackMessage: string) => {
     setPhase("installing");
-    setStartedAt(Date.now());
-    setElapsedSeconds(0);
+    setProgress(null);
     setProblem(null);
     try {
-      const staged = await api.installUpdate();
+      const staged = await api.installUpdate(setProgress);
       setStatus(staged);
       if (!staged.staged_version) {
         setPhase("failed");
@@ -107,6 +96,7 @@ export function useUpdate(options?: { checkOnMount?: boolean }) {
     setStatus((current) => (current ? { ...current, just_updated: null } : current));
     try {
       await api.acknowledgeUpdate();
+      setStatus(await api.getUpdateStatus());
     } catch {
       // 记不下也不要紧：最坏是下次打开再提示一次。
     }
@@ -124,5 +114,5 @@ export function useUpdate(options?: { checkOnMount?: boolean }) {
     }
   }, []);
 
-  return { status, phase, problem, lastChecked, elapsedSeconds, check, install, restart, acknowledge };
+  return { status, phase, problem, lastChecked, progress, check, install, restart, acknowledge };
 }

@@ -36,7 +36,7 @@ import pytest
 from core.bootstrap import bootstrap
 from core.state import State
 from core.tool_registry import execute
-from nodes.postprocess.figure_contract import DATA_PALETTE, MAX_PANELS, MEDIA
+from nodes.postprocess.figure_contract import DATA_PALETTE, MEDIA
 
 bootstrap()
 
@@ -164,23 +164,16 @@ def _h9(pdf: Path, width_pt: float = 455.0, height_pt: float = 560.0) -> dict:
 # ══ A. 编译渲染按印刷尺寸出图 ══════════════════════════════════════════════
 
 
-def test_the_iter11_arrangement_is_rejected_at_declaration_with_a_measured_remedy(tmp_path):
-    """模型在 iter11 声明的就是这份合同（2 组一行、3 行）：170mm 下被高度压到 0.72、
-    副标题 5.75pt。过去它收到 success 然后渲了 7 次；现在声明这一刻就拒，拒绝信里是
-    **算过的**改法：3 组一行 → 7.0pt。"""
-
+def test_print_fit_problem_is_saved_with_measured_remedy(tmp_path):
     if not _tex_and_poppler():
-        pytest.skip("TeX (latexmk / tectonic) or dot not on PATH")
+        pytest.skip("TeX or dot not on PATH")
     state = _state(tmp_path)
     result = _declare(state, SIX_TOPOLOGIES)
-    assert result["status"] == "error", result
-    text = result["error"]
-    assert "does not print legibly at double_column" in text
-    assert "bound by height" in text
-    assert "3 per row" in text and "(fits)" in text, text
-    assert "['group:g1', 'group:g2', 'group:g3']" in text
-    # 拒绝不烧渲染预算
-    assert state.hook_state.get("figure_render_attempts") in (None, {})
+    assert result["status"] == "success", result
+    assert not result["print_fit"]["fits"]
+    fit = next(item for item in result["coverage_findings"] if item.get("collector") == "OB-PRINT-FIT")
+    assert "does not print legibly" in fit["message"]
+    assert fit["remedies"]
 
 
 def test_three_per_row_is_accepted_and_the_record_carries_the_print_facts(tmp_path):
@@ -190,14 +183,14 @@ def test_three_per_row_is_accepted_and_the_record_carries_the_print_facts(tmp_pa
     result = _declare(state, _three_per_row(SIX_TOPOLOGIES))
     assert result["status"] == "success", result.get("error")
     fit = result["print_fit"]
-    assert fit["medium"] == "double_column" and fit["fits"] and fit["enforced"]
+    assert fit["medium"] == "double_column" and fit["fits"] and not fit["enforced"], (fit["canvas_mm"], fit["final_smallest_pt"], fit["floor_pt"])
     assert fit["final_smallest_pt"] >= fit["floor_pt"] == 7.0
     assert fit["smallest_tier"] == "sub"          # 读者要读的 ×8 / ×16 / ×32
     assert result["bound"] == {
         "asset_kind": "schematic", "medium": "double_column", "medium_source": "caller",
         "text_language": "en", "font_floor_pt": 7.0,
     }
-    assert result["renders_left"] == 3
+    assert result["renders_left"] is None
 
 
 def test_the_overview_reads_at_the_writing_side_s_ruler(tmp_path):
@@ -213,7 +206,7 @@ def test_the_overview_reads_at_the_writing_side_s_ruler(tmp_path):
         output_files=["topology_overview.pdf", "topology_overview.png"],
     )
     assert rendered["status"] == "success", rendered.get("error")
-    assert rendered["renders_left"] == 2
+    assert rendered["renders_left"] is None
     pdf = next(Path(tmp_path).glob("*/outputs/postprocess/topology_overview.pdf"))
     ruler = _h9(pdf)
     assert ruler["median"] >= 7.0, ruler
@@ -221,7 +214,8 @@ def test_the_overview_reads_at_the_writing_side_s_ruler(tmp_path):
     assert ruler["cjk"] == 0 and ruler["words"] > 30, ruler
     # 记录里写明按哪个版心、多大缩放、最小的字几 pt
     record = state.read_artifact(rendered["figure_id"])["metadata"]
-    assert record["layout"]["metrics"]["print_fit"]["fits"]
+    fit = record["layout"]["metrics"]["print_fit"]
+    assert fit["fits"], (fit["canvas_mm"], fit["final_smallest_pt"], fit["floor_pt"])
     assert record["caller_policy"]["medium"] == "double_column"
     assert record["font_floor_pt"] == 7.0
 
@@ -274,49 +268,44 @@ def test_a_derived_medium_reports_the_fit_but_does_not_reject(tmp_path):
     assert result["status"] == "success", result.get("error")
     fit = result["print_fit"]
     assert fit["medium"] == "double_column" and not fit["fits"] and not fit["enforced"]
-    assert "没有拒绝" in result["next_step"]
+    assert "do not block" in result["next_step"]
 
 
-def test_an_author_declared_medium_is_enforced(tmp_path):
-    """作者自己写了 single_column，那就是他的合同：印不下就拒。"""
-
+def test_author_medium_print_fit_is_feedback(tmp_path):
     if not _tex_and_poppler():
-        pytest.skip("TeX (latexmk / tectonic) or dot not on PATH")
-    request = {"request_id": OVERVIEW_ID, "asset_kind": "schematic", "preferred_form": "compiled", "intent": "六拓扑"}
+        pytest.skip("TeX or dot not on PATH")
+    request = {"request_id": OVERVIEW_ID, "asset_kind": "schematic", "preferred_form": "compiled", "intent": "topology"}
     state = _state(tmp_path, requests=[request])
     result = _declare(state, {**_three_per_row(SIX_TOPOLOGIES), "medium": "single_column"})
-    assert result["status"] == "error"
-    assert "single_column" in result["error"] and "below the 7pt floor" in result["error"]
+    assert result["status"] == "success", result
+    assert any(item.get("collector") == "OB-PRINT-FIT" for item in result["coverage_findings"])
 
 
-def test_chinese_figure_text_is_rejected_when_the_caller_wants_english(tmp_path):
-    """写作侧发了 text_language=en；iter11 之前这边一个字没读，七张示意图画成中文。"""
-
+def test_language_mismatch_at_declaration_is_preserved_feedback(tmp_path):
     state = _state(tmp_path)
     contract = _three_per_row(SIX_TOPOLOGIES)
     contract["groups"][0]["label"] = "拓扑 1"
-    contract["nodes"][0]["sublabel"] = "两颗"
     result = _declare(state, contract)
-    assert result["status"] == "error"
-    assert "English" in result["error"] and "'拓扑 1'" in result["error"] and "'两颗'" in result["error"]
+    assert result["status"] == "success", result
+    assert any("English" in item.get("message", "") for item in result["coverage_findings"])
 
 
-def test_forbidden_words_from_the_caller_are_rejected_in_the_contract(tmp_path):
+def test_requested_word_preference_is_diagnostic(tmp_path):
     requests = _iter11_requests()
     requests[0]["constraints"]["forbid_text"] = [r"case[1-6]"]
     state = _state(tmp_path, requests=requests)
     contract = _three_per_row(SIX_TOPOLOGIES)
     contract["groups"][2]["label"] = "case3"
     result = _declare(state, contract)
-    assert result["status"] == "error"
-    assert "/case[1-6]/" in result["error"] and "'case3'" in result["error"]
+    assert result["status"] == "success", result
+    assert any("case3" in item.get("message", "") for item in result["coverage_findings"])
 
 
-def test_the_caller_s_medium_overrides_a_conflicting_author_medium(tmp_path):
+def test_caller_medium_supplies_a_default_without_refusing_the_plan(tmp_path):
     state = _state(tmp_path)
     result = _declare(state, {**_three_per_row(SIX_TOPOLOGIES), "medium": "poster"})
-    assert result["status"] == "error"
-    assert "pins this figure to medium='double_column'" in result["error"]
+    assert result["status"] == "success", result
+    assert result["bound"]["medium"] == "double_column"
 
 
 # ══ B. 数据图的设计合同 ═══════════════════════════════════════════════════════
@@ -430,28 +419,23 @@ def _render_panorama(state, contract_id, code):
     )
 
 
-def test_the_iter11_panorama_contract_is_rejected_for_axes_without_labels_or_units(tmp_path):
+def test_missing_axis_semantics_are_observations(tmp_path):
     state = _quant_state(tmp_path)
     result = _declare_panorama(state, _panorama_contract(axes=False))
-    assert result["status"] == "error"
-    assert "axes.x must declare a label" in result["error"]
-    # 合同写了 label 没写 unit：单位缺席也要明说
+    assert result["status"] == "success", result
+    assert any("axis" in item.get("message", "") for item in result["coverage_findings"])
     contract = _panorama_contract()
     del contract["panels"][0]["axes"]["y"]["unit"]
     result = _declare_panorama(state, contract)
-    assert result["status"] == "error" and "must declare a unit" in result["error"]
-    # 旧写法（裸刻度名）指路到新写法
-    contract = _panorama_contract()
-    contract["panels"][0]["axes"]["y"] = "linear"
-    result = _declare_panorama(state, contract)
-    assert result["status"] == "error" and "not the bare scale name 'linear'" in result["error"]
+    assert result["status"] == "success", result
+    assert any("unit" in item.get("message", "") for item in result["coverage_findings"])
 
 
-def test_more_than_four_panels_is_rejected_at_declaration(tmp_path):
+def test_eight_panels_do_not_trigger_a_global_panel_cap(tmp_path):
     state = _quant_state(tmp_path)
     result = _declare_panorama(state, _panorama_contract(panels=8))
-    assert result["status"] == "error"
-    assert f"at most {MAX_PANELS}" in result["error"] and "Split into several figures" in result["error"]
+    assert result["status"] == "success", result
+    assert len(state.hook_state["figure_contracts"][result["contract_id"]]["contract"]["panels"]) == 8
 
 
 def test_a_compliant_declaration_hands_back_the_render_guidance(tmp_path):
@@ -465,27 +449,24 @@ def test_a_compliant_declaration_hands_back_the_render_guidance(tmp_path):
     assert guide["palette"] == list(DATA_PALETTE)
 
 
-def test_the_iter11_code_is_rejected_for_every_design_reason_at_once(tmp_path):
-    """模型定稿的那段代码：没 label（→ 192 个 container 而不是 2 条序列）、没图例、
-    没轴标题、10 英寸宽而刻度 8pt（170mm 下 5.3pt）、写死的 #DD8452。一次报全。"""
-
+def test_design_defects_remain_on_deliverable_with_truthful_failed_assertion(tmp_path):
     state = _quant_state(tmp_path)
     declared = _declare_panorama(state, _panorama_contract())
     result = _render_panorama(state, declared["contract_id"], MODEL_CODE)
-    assert result["status"] == "error", result
-    text = result["error"]
-    assert "two-series expects equals 2 but the rendering gives 192" in text
-    assert "has no legend" in text
-    assert "'Wall time (ms)'" in text and "'TP/EP strategy'" in text and "not on the page" in text
-    assert "prints at" in text and "below the 7pt floor" in text and "figsize" in text
-    assert "#dd8452" in text and "not in the node's palette" in text
-    assert result["renders_left"] == 2   # 花了一次
+    assert result["status"] == "success", result
+    text = " ".join(item.get("message", "") for item in result["findings"])
+    assert "has no legend" in text and "not on the page" in text
+    assert "below the 7pt floor" in text and "not in the node's palette" in text
+    assert any(item["holds"] is False for item in result["contract_checks"])
+    from shared.lib.publication_figures import validate_figure_record
+    validate_figure_record(state.read_artifact(result["figure_id"]))
 
 
 def test_a_compliant_render_passes_and_series_are_counted_by_legend_entries(tmp_path):
     state = _quant_state(tmp_path)
     declared = _declare_panorama(state, _panorama_contract())
-    result = _render_panorama(state, declared["contract_id"], _compliant_code())
+    authored = _compliant_code(colours=(DATA_PALETTE[0], DATA_PALETTE[1]))
+    result = _render_panorama(state, declared["contract_id"], authored)
     assert result["status"] == "success", result.get("error")
     checks = {item["id"]: item for item in result["contract_checks"]}
     assert checks["two-series"]["holds"] and checks["two-series"]["actual"] == 2
@@ -496,10 +477,10 @@ def test_a_compliant_render_passes_and_series_are_counted_by_legend_entries(tmp_
     assert set(model["series_colors"]) <= {c.lower() for c in DATA_PALETTE}
     assert model["min_font_pt"] >= 7.0
     assert not [f for f in result["findings"] if f.get("collector") == "OB-RESOLUTION"], "savefig(dpi=300) 不该被报 100 DPI"
-    # 样式前言进了冻结脚本：referee 重跑得到同一张图（文件名带内容 hash，
-    # 同名再铸不覆写旧版证据 —— 2026-10-20 M6）
+    # Author-selected styles are preserved exactly; declaration cannot inject defaults.
     script = next(Path(tmp_path).rglob("panorama_*_render.py"))
-    assert "axes.prop_cycle" in script.read_text(encoding="utf-8")
+    assert script.read_text(encoding="utf-8") == authored
+    assert "axes.prop_cycle" not in script.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -513,28 +494,21 @@ def test_a_compliant_render_passes_and_series_are_counted_by_legend_entries(tmp_
         ({"legend_outside": True}, "outside the canvas"),
     ],
 )
-def test_each_design_obligation_is_checked_on_the_rendered_object_model(tmp_path, variant, needle):
+def test_design_observations_do_not_prevent_delivery(tmp_path, variant, needle):
     state = _quant_state(tmp_path)
     declared = _declare_panorama(state, _panorama_contract())
     result = _render_panorama(state, declared["contract_id"], _compliant_code(**variant))
-    assert result["status"] == "error", result
-    assert needle in result["error"], result["error"]
+    assert result["status"] == "success", result
+    assert any(needle in item.get("message", "") for item in result["findings"]), result["findings"]
 
 
 # ══ C. 家族 / 版心 / 语言绑定调用方；渲染上限 ══════════════════════════════════
 
 
-def test_a_schematic_request_cannot_be_relabelled_to_draw_with_code(tmp_path):
-    """iter7/iter11：同一 request_id 从 schematic 改标 composite，用 code 画手写坐标。"""
-
+def test_authored_code_is_available_for_schematic_requests(tmp_path):
     state = _state(tmp_path)
-    declared = _declare(state, {"title": "t", "panels": [{"id": "p", "axes": {}}], "series": [], "assertions": []},
-                        asset_kind="composite")
-    assert declared["status"] == "error" and "is a schematic request" in declared["error"]
-    rendered = _render(state, asset_kind="composite", code="print('x')")
-    assert rendered["status"] == "error" and "is a schematic request" in rendered["error"]
-    rendered = _render(state, asset_kind="schematic", code="print('x')")
-    assert rendered["status"] == "error" and "rendered from a declared contract" in rendered["error"]
+    result = _render(state, asset_kind="schematic", code="import matplotlib.pyplot as plt; plt.plot([1,2]); plt.savefig('fig.png')")
+    assert result["status"] == "success", result
 
 
 def test_an_unknown_request_id_is_rejected_at_declaration_listing_the_legal_ids(tmp_path):
@@ -544,29 +518,15 @@ def test_an_unknown_request_id_is_rejected_at_declaration_listing_the_legal_ids(
     assert OVERVIEW_ID in result["error"] and PANORAMA_IDS[0] in result["error"]
 
 
-def test_the_render_budget_is_three_per_request_and_the_fourth_hands_the_decision_back(tmp_path):
+def test_repeated_renders_are_observed_without_local_eligibility_limit(tmp_path):
     state = _quant_state(tmp_path)
     declared = _declare_panorama(state, _panorama_contract())
-    assert declared["renders_left"] == 3
-    first = _render_panorama(state, declared["contract_id"], MODEL_CODE)          # 失败也算一次
-    assert first["status"] == "error" and first["renders_left"] == 2
-    second = _render_panorama(state, declared["contract_id"], _compliant_code())
-    assert second["status"] == "success" and second["renders_left"] == 1
-    third = _render_panorama(state, declared["contract_id"], _compliant_code())
-    assert third["status"] == "success" and third["renders_left"] == 0
-    fourth = _render_panorama(state, declared["contract_id"], _compliant_code())
-    assert fourth["status"] == "error" and fourth["error_code"] == "render_budget_exhausted"
-    text = fourth["error"]
-    assert "这张图我画不出合同要求的样子" in text
-    assert "#1" in text and "192" in text                       # 每次的原因都在
-    assert f"record {third['figure_id']} stands" in text        # 交付物是最后一次成功的记录
-    assert "the caller decides" in text
-    # 再声明也不会重置预算
+    for _ in range(4):
+        result = _render_panorama(state, declared["contract_id"], _compliant_code())
+        assert result["status"] == "success", result
+        assert result["renders_left"] is None
     again = _declare_panorama(state, _panorama_contract())
-    assert again["status"] == "success" and again["renders_left"] == 0
-    # 参数写错被拒的不算一次
-    bad = _render(state, request_id=PANORAMA_ID, asset_kind="quantitative", contract_id="contract__nope", code="x")
-    assert bad["status"] == "error" and "never declared" in bad["error"]
+    assert again["renders_used"] == 4 and again["renders_left"] is None
 
 
 def test_a_contract_belongs_to_the_request_it_was_declared_for(tmp_path):
@@ -587,7 +547,7 @@ def test_the_briefing_tells_the_node_what_is_bound(tmp_path):
     text = messages[0].content
     assert f"`{OVERVIEW_ID}`" in text and "asset_kind=schematic" in text
     assert "width=double_column" in text and "text_language=en" in text and "min_font_pt=7" in text
-    assert "最多渲染 3 次" in text
+    assert "runtime" in text and "不阻止保存" in text
 
 
 def test_the_caller_policy_vocabulary_is_in_the_request_schema():
@@ -611,7 +571,8 @@ def test_replaying_the_five_iter11_requests_mints_five_records_within_budget(tmp
     state = _state(tmp_path)
     renders = 0
     declared = _declare(state, SIX_TOPOLOGIES)                         # 模型会先这么声明：拒，带改法
-    assert declared["status"] == "error"
+    assert declared["status"] == "success"
+    assert not declared["print_fit"]["fits"]
     declared = _declare(state, _three_per_row(SIX_TOPOLOGIES))
     assert declared["status"] == "success", declared.get("error")
     result = _render(state, contract_id=declared["contract_id"], output_name="topology_overview",
@@ -637,7 +598,7 @@ def test_replaying_the_five_iter11_requests_mints_five_records_within_budget(tmp
     assert renders == 5 and all(len(v) <= 3 for v in state.hook_state["figure_render_attempts"].values())
     for record in records:
         if record["asset_kind"] == "quantitative":
-            assert len(record["contract"]["panels"]) <= MAX_PANELS
+            assert len(record["contract"]["panels"]) == 4
             assert record["object_model"]["legends"] and record["object_model"]["legends"][0]["inside"]
 
 

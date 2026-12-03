@@ -21,6 +21,7 @@
 """
 
 import argparse
+import json
 import asyncio
 import shutil
 import subprocess
@@ -31,7 +32,7 @@ from sqlalchemy import text
 
 from app.database import get_session_factory
 from app.services.project_locations import ProjectLocations
-from app.services.project_repository import get_project_repository
+from app.services.project_repository import get_project_repository, GitProjectRepository
 
 LAYOUT = (("project-repositories", "repositories"), ("project-worktrees", "worktrees"))
 
@@ -175,6 +176,13 @@ async def main() -> None:
         mark = "（已是目标）" if root == str(target_root / "project-worktrees") else ""
         print(f"  {count:>4} 个会话  {root} {mark}")
 
+    current_repository = get_project_repository()
+    modern = {}
+    for _, project_id, _ in recorded:
+        source = current_repository.project_path(project_id) / ".git/research/workspaces.json"
+        copied = target_root / "project-repositories" / project_id / ".git/research/workspaces.json"
+        if source.is_file() or copied.is_file():
+            modern[project_id] = json.loads((source if source.is_file() else copied).read_text())
     projects = sorted({project_id for _, project_id, _ in recorded} - custom_roots.keys())
     mode = "执行中" if args.apply else "（dry-run，加 --apply 才动手）"
     print(f"\n涉及 {len(projects)} 个 Project。{mode}")
@@ -184,6 +192,31 @@ async def main() -> None:
             str(Path(p).parent.parent) for _, pid, p in recorded if pid == project_id
         }
         print(f"  {project_id}")
+        if project_id in modern:
+            data = modern[project_id]
+            old_repository = Path(data["project_root"])
+            old_worktrees = Path(data["worktree_root"])
+            if not args.copied:
+                for directory, source in [("project-repositories", old_repository), ("project-worktrees", old_worktrees)]:
+                    line = _move_project(directory, source.name, source.parent, target_root / directory, args.apply)
+                    if line:
+                        print(line)
+            if args.apply:
+                repository = target_root / "project-repositories" / old_repository.name
+                result = _run("git", "-C", str(repository), "worktree", "list", "--porcelain")
+                for row in result.stdout.splitlines():
+                    if not row.startswith("worktree "):
+                        continue
+                    old = Path(row.removeprefix("worktree "))
+                    if old.is_relative_to(old_worktrees):
+                        moved = target_root / "project-worktrees" / old_worktrees.name / old.relative_to(old_worktrees)
+                        if moved.is_dir():
+                            repaired = _run("git", "-C", str(repository), "worktree", "repair", str(moved))
+                            if repaired.returncode:
+                                raise SystemExit(repaired.stderr)
+                relocated = GitProjectRepository(target_root / "project-repositories", target_root / "project-worktrees")
+                relocated.workspace_catalogue(project_id).refresh_locations()
+            continue
         for source_worktree_root in sorted(source_roots):
             if args.copied:
                 print(f"    已抄到位（--copied），不搬：{source_worktree_root} → {target_root / 'project-worktrees'}")
@@ -217,7 +250,9 @@ async def main() -> None:
         return
 
     mapping = {
-        session_id: path if project_id in custom_roots else str(_relocated(target_root, path))
+        session_id: (path if project_id in custom_roots else
+                     str(GitProjectRepository(target_root / "project-repositories", target_root / "project-worktrees").session_path(project_id, session_id))
+                     if project_id in modern else str(_relocated(target_root, path)))
         for session_id, project_id, path in recorded
     }
     changed = await _rewrite(mapping)

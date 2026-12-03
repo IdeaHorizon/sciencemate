@@ -161,7 +161,6 @@ def test_every_request_carries_the_current_authorization() -> None:
     # 的地方。
     session = _ProjectHarnessSession(
         project_id="p", session_id="s", owner_user_id="u",
-        backend_id="b", backend_fingerprint="f",
         platform_context_hash=None,
         process=_Process(), stderr_task=None, provider_secrets=("secret",),
     )

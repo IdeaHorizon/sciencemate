@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import pytest
 
+from tests.test_runtime_drives_the_post_node_flow import dispatcher
+
 
 class _State:
     def __init__(self):
@@ -124,18 +126,18 @@ async def test_the_rerun_carries_the_original_task_not_only_the_feedback(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_the_producing_run_registers_its_inputs_on_the_flow_entry():
-    """原任务要在**登记 flow entry 那一刻**被记下来，不是派发时去别处捞。
+async def test_normal_child_keeps_original_inputs_and_readable_outputs_without_creating_a_flow(dispatcher):
+    from core.tool_registry import execute
 
-    没有这一条，上面那条只证明"如果有人填了这个键，派发会用它"。
-    """
-    import inspect
+    state, calls, _ = dispatcher
+    original = {"research_question": "Write from these exact original measurements.",
+                "rewrite_spec": "Preserve the original data and disclose its limits."}
+    result = await execute("run_node", state, node_type="writing", node_inputs=original)
 
-    import shared.tools.run_node as run_node_mod
-
-    src = inspect.getsource(run_node_mod)
-    head = src.index('flow_entry = {')
-    body = src[head:head + 1500]
-    assert '"producing_node_inputs"' in body, (
-        "flow entry 没带上这一轮的 node_inputs —— 运行时重跑时就没有任务可带"
-    )
+    assert result["status"] == "success" and calls == ["writing"]
+    child_inputs = state._test_dispatch_requests[-1]["node_inputs"]
+    assert all(child_inputs[key] == value for key, value in original.items())
+    assert result["review_status"] == "not_requested"
+    assert not state.hook_state.get("pending_post_node_flow")
+    artifact = result["all_child_artifacts"][0]
+    assert state.read_artifact(artifact["id"])["content"] == "actual child result"

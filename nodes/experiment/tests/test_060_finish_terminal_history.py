@@ -167,17 +167,17 @@ def test_terminal_history_and_zero_open_jobs_are_not_positive_task_evidence(actu
 
 @pytest.mark.parametrize("phase",["intent","submitted","unknown"])
 @pytest.mark.parametrize("outcome",["success","partial","failed","blocked","cancelled"])
-def test_live_or_unknown_ownership_still_blocks_every_terminal_outcome(actual_module,prepared,phase,outcome):
+def test_report_preserves_open_scheduler_ownership_for_every_claim(actual_module,prepared,phase,outcome):
     state,led,target,runs=prepared()
     led.append("intent",nonce="open-work",scheduler="slurm",output_root="fixture-output")
     if phase=="submitted":led.append("job_bound",nonce="open-work",external_id="fixture-open")
     if phase=="unknown":led.append("job_unknown",nonce="open-work",reason="lost acknowledgement")
     result=complete(actual_module._finish(state,outcome=outcome,summary="Attempt closure.",
         **({"blocker":{"summary":"Need authoritative settlement."}} if outcome=="blocked" else {})))
-    assert result["status"]=="live_external_effect",result
-    assert result["error_code"]=="terminal_closure_with_live_or_unknown_effect"
-    assert result["live_jobs"][0]["state"]==phase
-    assert not [r for r in led.records() if r.get("kind")=="finish"]
+    assert result["status"] == "success", result
+    assert result["outcome"] == ("partial" if outcome in {"success", "cancelled"} else outcome)
+    assert any(row["state"] == phase for row in result["delivery"]["external_job_refs"])
+    assert any(r["kind"] == "finish" for r in led.records())
 
 
 @pytest.mark.parametrize("outcome",["partial","failed","blocked","cancelled"])
@@ -237,6 +237,8 @@ def test_failed_terminal_history_does_not_allow_abandoning_open_action(actual_mo
                effect_class="experiment", command="fixture-only no process launched")
     result = complete(actual_module._finish(state, outcome=outcome, summary="Try honest closure.",
                       **({"blocker": {"summary": "Open action needs settlement."}} if outcome == "blocked" else {})))
-    assert result["status"] == "live_external_effect", result
-    assert any(row.get("action_id") == "still-running-action" for row in result["open_actions"]), result
-    assert_unsealed(state, led)
+    assert result["status"] == "success", result
+    assert result["outcome"] == ("partial" if outcome in {"success", "cancelled"} else outcome)
+    assert any(row.get("action") == "still-running-action" for row in result["contradictions"])
+    assert any(a["action_id"] == "still-running-action" and a["state"] == "started"
+               for a in led.project_actions())

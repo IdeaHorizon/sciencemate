@@ -133,14 +133,17 @@ def test_directory_permission_context_keeps_executor_and_writer_boundaries(tmp_p
     assert "后续不再逐条询问" not in context
 
 
-def test_raw_highrisk_key_context_does_not_promise_cwd_binding(tmp_path):
+def test_command_words_do_not_remove_target_and_cwd_binding(tmp_path):
     state, request, _ = _pending(tmp_path)
     # Parsed only.  No shell or executor receives this illustrative command.
     request["cmd"] = "rm -rf ./approval-probe-scratch"
     allowed, payload = safe_bash._scope_guard_authorization(state, **request)
     assert allowed is False
     event = payload["pause_event"]
-    assert event["metadata"]["authorization_key"] == request["cmd"]
+    expected = safe_bash._scope_authorization_text(
+        kind=request["kind"], cmd=request["cmd"], cwd=request["cwd"],
+        target=request["target"], scope=request["scope"], op=request["op"])
+    assert event["metadata"]["authorization_key"] == expected
     context = event["context"]
     assert "框架续执行原调用" in context
     assert "绑定完整参数、工作目录和执行目标" in context

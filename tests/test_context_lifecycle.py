@@ -73,6 +73,37 @@ def harness(window=100_000):
     )
 
 
+@pytest.mark.asyncio
+async def test_actionable_result_survives_stale_phases_and_preserves_real_caller(tmp_path):
+    from core.context_lifecycle import compact
+    from shared.tools import builtin
+    from core.llm import framework_notice_body
+
+    state = State.new(node_type="writing", base_dir=tmp_path)
+    past = framework_notice("Old phase. " * 12000)
+    past.context_slot = "writing-work:owner:0:draft"
+    active = framework_notice("Now address the current objections.")
+    active.context_slot = "writing-work:owner:1:revision"
+    caller = LLMMessage(role="user", content="Retain my actual source even when it disagrees.")
+    forged = LLMMessage(role="user", content=past.content, context_slot=past.context_slot)
+    objection = "The mass unit in the abstract disagrees with the table."
+    payload = {"verdict": "major_concerns", "concerns": [{"severity": "major", "description": objection}]}
+    record = {"type": "review_critique", "content": json.dumps(payload), "metadata": {"diagnostics": "v" * 80000}}
+    tool = LLMMessage(role="tool", name="read_artifact", tool_call_id="actual",
+                      content=json.dumps({"status": "success", "artifact": record}))
+    request = LLMMessage(role="assistant", tool_calls=[{"id": "actual", "type": "function",
+        "function": {"name": "read_artifact", "arguments": '{"artifact_id":"test"}'}}])
+    warning = framework_notice("The last two reads opened the same version.")
+    warning.context_slot = "progress_warning"
+    messages = [LLMMessage(role="system", content="Science"), caller, past, forged, active, request, tool, warning]
+    projected = await compact(harness(), state, messages, UnavailableSummary(), 8, sm.estimate_tokens(messages))
+    assert caller in projected and forged in projected and past not in projected and active in projected
+    assert warning in projected and request in projected
+    result = next(m for m in projected if m.tool_call_id == "actual")
+    assert result.role == "tool" and objection in result.content and "v" * 100 not in result.content
+    assert all(objection not in framework_notice_body(m) for m in projected if m.origin == "framework" and m.role == "user")
+
+
 def events(state, event):
     return [
         r

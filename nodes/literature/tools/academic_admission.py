@@ -6,6 +6,9 @@ same search plan. Each concept has equal weight regardless of language/word coun
 import html
 import re
 
+_TITLE_STOPWORDS = {"the", "and", "for", "with", "from", "into"}
+_NEGATING_PREFIXES = {"anti", "dis", "im", "in", "ir", "non", "pseudo", "un"}
+
 
 def _text(value):
     value = re.sub(r"<[^>]+>", " ", html.unescape(str(value or ""))).lower()
@@ -57,7 +60,7 @@ def _distinct_title_cues(groups, title):
     if len(groups) < 2:
         return False
     words = [set(t for phrase in group for t in _terms(phrase)
-                 if len(t) > 2 and t not in {'the', 'and', 'for', 'with', 'from', 'into'})
+                 if len(t) > 2 and t not in _TITLE_STOPWORDS)
              for group in groups]
     for i, own in enumerate(words):
         other = set().union(*(w for j, w in enumerate(words) if j != i))
@@ -66,6 +69,35 @@ def _distinct_title_cues(groups, title):
         if not any(_contains(t, title) for t in distinct):
             return False
     return True
+
+
+def _corroborated_title_alias(group, title, abstract):
+    """Require two intact title cues and a shorter planned alias in the abstract."""
+    aliases = [phrase.lower() for phrase in group
+               if re.fullmatch(r"[A-Za-z]+(?: [A-Za-z]+)+", phrase)]
+    for alias in aliases:
+        words = alias.split()
+        absent = [word for word in words if not _contains(word, title)]
+        cues = {w for w in words if len(w) >= 4 and w not in absent and w not in _TITLE_STOPWORDS}
+        if len(absent) != 1 or len(absent[0]) < 4 or len(cues) < 2:
+            continue
+        term = absent[0]
+        # The full phrase must appear in order; only this word may carry a prefix.
+        title_pattern = r"\s+".join(r"([a-z]+)" + w if w == term else w for w in words)
+        hit = re.search(r"\b" + title_pattern + r"\b", title)
+        if not hit or hit[1] in _NEGATING_PREFIXES:
+            continue
+        # Only examine passages outside repetitions of the expanded title word.
+        # Other compounds can supply a whole word at an explicit CamelCase boundary.
+        compound = hit[1] + term
+        passages = re.split(r"\b" + compound + r"\b", abstract, flags=re.I)
+        evidence = [_text(re.sub(r"(?<=[a-z])(?=[A-Z][a-z])", " ", p)) for p in passages]
+        for short in aliases:
+            if short != alias and term in short.split() and re.search(r"\b" + short + r"\b", alias):
+                abstract_pattern = r"\b" + r"\s+".join(short.split()) + r"\b"
+                if any(re.search(abstract_pattern, passage) for passage in evidence):
+                    return True
+    return False
 
 
 def assess_concepts(paper, strategy, minimum_relevance=.4):
@@ -96,6 +128,13 @@ def assess_concepts(paper, strategy, minimum_relevance=.4):
                    for concept in strategy.get("exclude_concepts", []))
     reason = ("explicit_exclusion" if excluded else "relevance" if relevance < minimum_relevance
               else "anchor" if not title_count and not distributed_title_anchor else "facets" if missing else None)
+    corroborated = False
+    if reason == "anchor" and len(groups) > 1 and len(missing) <= 1 and abstract:
+        corroborated = any(_corroborated_title_alias(english[i], title, str(get("abstract")))
+                           for i in missing or range(len(groups)))
+        if corroborated:
+            missing.clear()
+            reason = None
     background = (reason == "facets" and len(optional) == 1 and missing <= optional
                   and len(groups) - len(optional) >= 2
                   and any(item[2] for i, item in enumerate(evidence) if i not in optional))
@@ -113,7 +152,7 @@ def assess_concepts(paper, strategy, minimum_relevance=.4):
     if topic_background and not distributed_title_anchor and any(_title_support(group, title) < .5 for group in groups):
         topic_background = False
         reason = "anchor"
-    background = background or topic_background
+    background = background or topic_background or (corroborated and reason is None)
     tier = "background" if background else "direct" if reason is None else "excluded"
     return {
         "tier": tier, "relevance": round(relevance, 4),
@@ -123,7 +162,8 @@ def assess_concepts(paper, strategy, minimum_relevance=.4):
         "missing_concepts": [label for i, label in enumerate(labels) if i in missing],
         "matched_aspects": matched_aspects,
         "exclusion_reason": None if background else reason,
-        "detail": ("背景参考：已匹配核心主题，题录尚未体现具体研究方面" if topic_background else
+        "detail": ("背景参考：标题词形与摘要中的检索别称相互印证" if corroborated and reason is None else
+                   "背景参考：已匹配核心主题，题录尚未体现具体研究方面" if topic_background else
                    "背景参考：未覆盖情境“" + "、".join(labels[i] for i in sorted(missing))
                    + "”，已匹配其余核心研究条件" if background else
                    "直接相关：" + "、".join(matched_aspects) if reason is None and matched_aspects else

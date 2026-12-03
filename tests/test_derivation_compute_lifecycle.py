@@ -1,5 +1,7 @@
 """Heavy symbolic work cannot own the parent event loop or outlive cancellation."""
 
+from core import cancellation as _test_cancellation
+
 import asyncio
 from types import SimpleNamespace
 
@@ -43,7 +45,7 @@ async def test_cancel_interrupts_computation_without_recording_a_verdict(monkeyp
     )
     task = asyncio.create_task(derivation_check._check_step(state, "factorial(1000000000)", "0"))
     await asyncio.sleep(0.5)
-    state.kill_event.set()
+    _test_cancellation.execution_for(state).interrupt({"reason": "test stop", "requested_by": "test"})
     result = await asyncio.wait_for(task, timeout=5)
     assert result["error_code"] == "computation_cancelled", result
     assert result["verification"]["status"] == "inconclusive"

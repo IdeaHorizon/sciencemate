@@ -106,6 +106,10 @@ async def test_infeasible_forces_redirect_over_proceed(tmp_path: Path):
         provenance=_review_provenance(state),
     )
 
+    state.hook_state["pending_post_node_flow"] = [{
+        "producing_node": "experiment", "producing_run_id": "r_d2",
+        "review_state": "done", "review_critique_artifact_id": art["id"],
+        "decision_state": "awaiting_human"}]
     res = await execute_tool(
         "present_decision_package", state,
         source_node_type="experiment", producing_run_id="r_d2",
@@ -129,6 +133,9 @@ async def test_infeasible_fires_even_when_review_failed(tmp_path: Path):
     log = state.save_artifact("experiment_log", "blocked2", "…",
                                metadata={"infeasible": True,
                                          "redirect_target": "analysis"})
+    state.hook_state["pending_post_node_flow"] = [{
+        "producing_node": "experiment", "producing_run_id": "r_d3",
+        "review_state": "failed_awaiting_human", "decision_state": "awaiting_human"}]
     res = await execute_tool(
         "present_decision_package", state,
         source_node_type="experiment", producing_run_id="r_d3",
@@ -175,8 +182,8 @@ async def test_normal_run_unaffected(tmp_path: Path):
         source_node_type="experiment", producing_run_id="r_d4",
         artifact_ids_produced=[log["id"]],
         review_critique_artifact_id=art["id"])
-    assert res["status"] == "success" and res["deferred_to"] == "analysis"
-    assert res["recommended_action"] == "proceed"
+    assert res["status"] == "success" and "deferred_to" not in res
+    assert res.get("decision_required") is True
     entry = state.hook_state["pending_post_node_flow"][0]
     assert entry["decision_recommended_action"] == "proceed"
 
@@ -315,10 +322,9 @@ def test_a_declared_target_that_cannot_take_the_handoff_falls_back(tmp_path: Pat
                               metadata={"infeasible": True, "redirect_target": "data"})
     decl = find_infeasibility_declaration(state, [art["id"]])
     assert decl is not None
-    assert decl["redirect_target"] == "analysis"
-    assert node_owes_post_node_flow(decl["redirect_target"]), (
-        "回落值自己也得接得住 REDIRECT"
-    )
+    assert decl["redirect_target"] == "data"
+    from core.loader import node_is_runnable
+    assert node_is_runnable(decl["redirect_target"])
 
 
 def test_a_declared_target_that_can_take_it_is_kept(tmp_path: Path):

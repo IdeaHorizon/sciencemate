@@ -281,6 +281,7 @@ def load_harness(node_type: str, nodes_dir: Path | None = None) -> NodeHarness:
         max_context_tokens=(raw.get("context_config") or {}).get(
             "max_context_tokens", _default_context_window()
         ),
+        context_window_from_model="max_context_tokens" not in (raw.get("context_config") or {}),
         max_output_tokens=(raw.get("context_config") or {}).get("max_output_tokens", 16384),
         temperature=(raw.get("context_config") or {}).get("temperature", 0.7),
         # required_outputs 和 required_output_artifact_types 互为别名。
@@ -331,21 +332,6 @@ def load_harness(node_type: str, nodes_dir: Path | None = None) -> NodeHarness:
     owner_cfg = load_owner_config(node_dir(node_type, nodes_dir))
     apply_owner_config(harness, owner_cfg)
 
-    # ── expected_outputs 的每个 key 都是"要产出的 artifact type" ──────────────
-    # context_engine 把这一栏原样渲染成「## 你必须产出这些 artifact」。往里写一个
-    # 汇报字段（不是 artifact）＝ 框架当面告诉模型去 freeze 一个不存在的东西。
-    # _curator 曾挂了个 kb_writes_summary，三个不同 run 各撞一次「找不到 artifact」。
-    # 判据取最机械的那条：一个 artifact 都不产的节点，不可能"必须产出这些 artifact"。
-    if harness.expected_outputs and not (
-        harness.required_outputs or harness.required_output_artifact_types
-    ):
-        raise ValueError(
-            f"节点 {harness.node_type!r} 没有声明任何 required output artifact type，"
-            f"却在 expected_outputs 里列了 {sorted(harness.expected_outputs)}。"
-            "expected_outputs 会被渲染成「你必须产出这些 artifact」，"
-            "非 artifact 的汇报字段请写进 rules / handoff_policy，不要写这里。"
-        )
-
     _refuse_if_declared_tools_are_not_granted(harness)
 
     return harness
@@ -359,62 +345,15 @@ def list_harnesses(nodes_dir: Path | None = None) -> list[str]:
     return sorted(p.name for p in base.iterdir() if p.is_dir() and (p / "harness.yaml").exists())
 
 
-# ── 「这个节点跑完欠不欠 post-node flow」的唯一真相源 ────────────────────────
-#
-# 这个谓词原先私有在 shared/tools/run_node.py 里（`_owes_post_node_flow`），
-# 于是**下决定的那一端问不到它**：present_decision_package 授权一个
-# redirect_upstream 目标时，只能校验"目标非空"，校验不了"目标跑起来能不能把这条
-# flow 关掉"。2026-09-17 yuankk 那条会话就死在这个缝里 —— reviewer 把根因指向
-# postprocess（服务节点），授权通过，而 run_node 里的绑定/计数/闭合三件事全都挂在
-# 这个谓词上，于是义务既关不掉、也不被空转熔断看见，空转 40 轮。
-#
-# 搬到这里：它是**节点契约的属性**，不是调度器的内部细节，两端读同一份实现。
-
-
 def node_owes_post_node_flow(node_type: str) -> bool:
-    """这个节点跑完欠不欠 reviewer/决策包那条链。
+    """Deprecated reader. New dispatches never acquire a post-node permit."""
+    return False
 
-    这同时是「一条 post-node flow 能不能被**这个节点**关掉」的判据：run_node
-    只在本谓词为真时把 flow entry 绑成 action_in_progress，而闭合与空转计数都
-    只认 action_in_progress。谓词为假 ⇒ 起它一万次，flow 一动不动。
 
-    三段判定，顺序不能换：
-
-    1. **系统节点（`_` 前缀）永远 False**。它们不是被审查的对象，恰恰是**执行
-       审查的人** —— _reviewer / _curator 正是用来把 pending entry 推进的。
-       （系统节点 harness 也默认 post_run_flow=full，少了这条，推进审查链的节点
-       会被审查链自己卡住。）
-    2. 权威是 harness 自己的 `post_run_flow` 声明。
-    3. **harness 读不出来 = 这个节点跑不起来** → False。
-
-    ## 第 3 条原来是一张手写名单，而名单会烂
-
-    原文写的是"读不到 harness（测试假节点 / yaml 损坏）就回退 PRODUCING_NODE_TYPES，
-    回退偏保守：宁可多要一次审查"。那张名单里躺着 `literature`、`data`（两个都已
-    改成服务），还有早已删除的节点名 —— 于是
-
-        node_owes_post_node_flow("literature") → True
-
-    也就是说 reviewer 点名一个**服务节点**（它跑完不产出需要审查的东西），三道
-    redirect 闸会一致放行它，flow 却永远关不掉；点名一个已删节点时则直到 run_node
-    起的时候才炸。这正是本轮刚修完的那个病的同一个形状
-    （[[feedback_guardrails_must_scan_not_list]]）：护栏内部藏着一张需要有人记得更新的名单。
-
-    ## 为什么正解是 False 而不是"换一张新名单"
-
-    `run_node` 起子节点前有一道 **harness 存在性预检**（`load_harness(node_type)`，
-    FileNotFoundError 直接返回错误）。所以 harness 读不出来的节点**根本跑不起来**：
-
-      · 它不会跑完，也就不会产出需要审查的东西 → 没有"欠不欠审查"可言；
-      · 它更不可能把任何 flow 关掉 —— 闭合要求它先跑成功。
-
-    两个问题的答案在这一档是同一个 False。"偏保守"当初想防的是"把科学节点误当服务
-    放行"，可那要求节点能跑；跑不起来的节点谈不上放行谁。名单因此不只是烂了，
-    它从一开始就在回答一个不存在的局面。
-    """
-    if str(node_type or "").startswith("_"):
-        return False
+def node_is_runnable(node_type: str) -> bool:
+    """Whether a named implementation exists; permissions are checked at dispatch."""
     try:
-        return load_harness(node_type).owes_post_node_flow
+        load_harness(node_type)
+        return True
     except Exception:
         return False

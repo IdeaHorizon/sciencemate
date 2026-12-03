@@ -130,21 +130,12 @@ def test_broken_runtime_reaches_the_user_with_its_real_identity():
     assert described.retryable is False
 
 
-def test_changing_bindings_during_a_turn_is_not_an_error_at_all():
-    """在飞的 turn 换绑定 —— **不再是一个错误**（RFC D10 删除清单，08-23）。
+def test_worker_context_changes_wait_without_interrupting_active_work():
+    """Project context is immutable during work; models are resolved per request."""
+    from app.services.harness_sessions import worker_context_decision
 
-    这条测试原来叫 `..._speaks_as_session_busy`，验的是那句拒绝措辞对不对
-    （8-21 之前它是一句无 code 的散文，掉进兜底变成「平台内部错误」）。
-
-    可那次修的是"话说得对不对"，而这件事**根本不该是一句拒绝**：用户换了
-    模型、又说了句话，两个动作都完全合法。现在的答案是 `defer` —— 这一轮用
-    旧绑定跑完，下一轮自然换代。所以判据也换了：不是"错误措辞对不对"，
-    是"它压根不产生错误"。
-    """
-    from app.services.harness_sessions import worker_reuse_decision
-
-    assert worker_reuse_decision(
-        same_bindings=False, conversation_in_flight=True
+    assert worker_context_decision(
+        same_context=False, conversation_in_flight=True
     ) == "defer"
 
 

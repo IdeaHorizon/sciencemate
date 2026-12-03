@@ -50,7 +50,7 @@ def test_report_error_and_required_computation_are_judged_separately(tmp_path, s
     assert computation.get("returncode") == stage_exit, computation
     report_command = _command(
         "from pathlib import Path; Path('report.json').write_text('{\"result\":49}')"
-    ) + "; ls missing-report-directory"
+    ) + "; " + _command("raise SystemExit(2)")
     reported = asyncio.run(run(report_command))
     assert reported.get("returncode") == 2, reported
     report = runtime / "report.json"

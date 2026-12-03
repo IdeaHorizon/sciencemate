@@ -38,11 +38,11 @@ register_tool(
     ToolDefinition(
         name="build_scientific_preprocessing_package",
         description=(
-            "Generate approved cross-discipline preprocessing assets in executor-owned staging. "
+            "Generate cross-discipline preprocessing assets from the caller's actual parameters. "
             "Solver-deck adapters can write complete input files around dependency meshes using the bound "
             "material, section, boundary and load controls; changing these controls does not remesh "
             "or edit dependency geometry. Repair those assets at their upstream producers. "
-            "Review, manifest finalization, and publication are performed only by the plan executor."
+            "Preserve real files and findings; use deliver_data for the ordinary service handoff."
         ),
         parameters_schema={
             "type": "object",
@@ -78,7 +78,7 @@ register_tool(
     ToolDefinition(
         name="data_web_search",
         description=(
-            "Approved public discovery for a missing scientific reference or asset. Returns leads only; "
+            "Public discovery for a missing scientific reference or asset. Returns leads only; "
             "materialization requires a separate data_web_download step."
         ),
         parameters_schema={

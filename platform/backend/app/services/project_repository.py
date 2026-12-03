@@ -2,9 +2,8 @@
 
 The repository is the durable content authority.  Database rows remain useful
 query projections, but a Project revision is not publishable unless it is
-backed by a Git commit.  Session worktrees isolate proposed changes; publishing
-replays approved paths onto ``main`` as one linear commit instead of asking an
-agent to resolve an arbitrary Git merge.
+backed by a Git commit.  Conversations attach to the current project workspace. Independent research
+branches are explicit; publication records approved paths separately from drafts.
 """
 
 from __future__ import annotations
@@ -21,9 +20,9 @@ import subprocess
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
-from app.services.harness_imports import HarnessNotImportable, ensure_harness_importable
+from app.services.harness_imports import HarnessNotImportable, ensure_harness_importable, harness_module
 from pathlib import Path, PurePosixPath
 from typing import IO
 
@@ -37,7 +36,6 @@ from app.services.harness_contract import (
     materials_module,
 )
 from app.services.say import SaidToAPerson
-from app.services.session_runtime_paths import session_runs_root
 
 
 log = logging.getLogger(__name__)
@@ -268,6 +266,7 @@ NODE_WORKSPACES: dict[str, str] = {
     # 它是 producing 节点，产 derivation_log —— 有产物就要有自己的目录。
     "derivation": "derivation",
     "postprocess": "figures",
+    "research": "paper",
     "writing": "paper",
 }
 #: 架构节点：审稿人写 reviews/；调度器写 notes/（用户看得见的研究记录，
@@ -306,7 +305,7 @@ def _nodes_yaml() -> str:
         "schema_version: 1\ndefault_read: true\ndefault_write: false\n"
         "nodes:\n"
         + _node_write_rules()
-        + "  memory_curator: {write: [MEMORY.md]}\n"
+        + "  memory_curator: {write: [MEMORY.md]}\n  knowledge: {write: [.research/knowledge]}\n"
         "extensions:\n"
         "  root: runs/extensions\n"
         "  isolation: node_and_run\n"
@@ -488,6 +487,10 @@ class ProjectRepositoryError(RuntimeError):
     """
 
 
+class ResearchWorkspaceConflictError(ProjectRepositoryError):
+    """Preserved research requires an explicit version choice."""
+
+
 class ProjectFileTooLargeError(SaidToAPerson, ProjectRepositoryError):
     """The file exists but is too big to hand to a browser in one response.
 
@@ -551,23 +554,11 @@ class SessionWorkspace:
     ahead_by: int
     behind_by: int
     clean: bool
+    workspace_id: str = "primary"
 
 
-@dataclass(frozen=True, slots=True)
-class SessionRecovery:
-    """一次会话恢复的结果：新会话的工作区 + 这次恢复的事实记录（#1186）。
-
-    `record` 原样写进新会话的 manifest（`recovery:`）和事件流（`session.recovered`），
-    恢复提交的 trailer 是它的摘要 —— 同一份事实：从哪儿接着跑、为什么、原会话冻结的
-    每一件落到了哪里。
-    """
-
-    workspace: SessionWorkspace
-    record: dict
 
 
-class RecoveryBaselineMissing(ProjectRepositoryError):
-    """要退回原会话的 base 开分支，而那个 base 在仓库里不存在 —— 无从接起。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -809,16 +800,105 @@ class GitProjectRepository:
         custom = self.locations.custom_root(project_id)
         if custom:
             return custom / ".research" / "worktrees"
+        catalogue = self.project_path(project_id) / ".git/research/workspaces.json"
+        if catalogue.is_file():
+            data = json.loads(catalogue.read_text())
+            previous = data.get("worktree_root")
+            if previous:
+                previous = Path(previous)
+                if not previous.is_absolute():
+                    raise ProjectRepositoryError("Invalid project runtime address")
+                # Existing project addresses do not change with installation
+                # defaults. An explicit project relocation changes their owner
+                # root and rebases the physical directory without renaming it.
+                if Path(data.get("project_root") or self.project_path(project_id)).resolve() == self.project_path(project_id).resolve():
+                    return previous
+                return self.worktree_root / previous.name
         return self.worktree_root / _worktree_dir_name(project_id)
 
+    def adopt_project_location(self, project_id: str, recorded_paths: Sequence[str]) -> set[str]:
+        """Recognize a legacy project-local root without manufacturing an empty repo.
+
+        Only Git-verified `<project>/.research/worktrees/<session>` locations
+        may establish an external binding. A misconfigured global data root
+        still fails the existing startup guard.
+        """
+        project_id = self._safe_id(project_id, "project id")
+        roots = set()
+        verified = set()
+        for recorded in recorded_paths:
+            path = Path(recorded).resolve()
+            if not path.is_dir() or not (path / ".git").exists():
+                continue
+            try:
+                raw = Path(self._git(path, "rev-parse", "--git-common-dir"))
+            except ProjectRepositoryError:
+                continue
+            common = raw if raw.is_absolute() else (path / raw).resolve()
+            canonical = common.parent.resolve()
+            metadata_path = canonical / "project.yaml"
+            metadata = yaml.safe_load(metadata_path.read_text()) if metadata_path.is_file() else {}
+            if isinstance(metadata, dict) and metadata.get("project_id") not in {None, project_id}:
+                raise ProjectRepositoryError("Recorded workspace belongs to another project")
+            bound = self.project_path(project_id).resolve()
+            project_local = path.parent == canonical / ".research/worktrees"
+            if not project_local and canonical != bound:
+                continue
+            roots.add(canonical)
+            verified.add(str(path))
+        if len(roots) > 1:
+            raise ProjectRepositoryError("Recorded sessions refer to different project repositories; preserve and review both roots")
+        if roots:
+            root = roots.pop()
+            configured = self.project_path(project_id)
+            if root != configured.resolve():
+                if (configured / ".git").exists():
+                    raise ProjectRepositoryError("Existing project root and preserved research root diverge; neither was overwritten")
+                with self._project_lock(project_id):
+                    self.locations.register(project_id, root)
+        return verified
+
+
     def session_path(self, project_id: str, session_id: str) -> Path:
-        return (
-            self._project_worktrees(project_id)
-            / _worktree_dir_name(self._safe_id(session_id, "session id"))
+        """Resolve a conversation's workspace; creating a chat never forks files."""
+        project_id = self._safe_id(project_id, "project id")
+        session_id = self._safe_id(session_id, "session id")
+        if not (self.project_path(project_id) / ".git").exists():
+            legacy = self.worktree_root / project_id / session_id
+            return legacy if legacy.is_dir() else self.project_path(project_id)
+        return Path(self.workspace_catalogue(project_id).workspace(session_id)["path"])
+
+
+    def workspace_catalogue(self, project_id: str):
+        from app.services.research_workspaces import WorkspaceCatalogue
+        return WorkspaceCatalogue(self, project_id)
+
+
+    def session_runtime_path(self, project_id: str, session_id: str) -> Path:
+        if not (self.project_path(project_id) / ".git").exists():
+            from app.services.research_workspaces import WorkspaceCatalogue
+            legacy = self.worktree_root / self._safe_id(project_id, "project id") / self._safe_id(session_id, "session id")
+            if legacy.is_dir():
+                return WorkspaceCatalogue._legacy_runtime(legacy)
+            return self._project_worktrees(project_id) / "runtime" / _worktree_dir_name(session_id) / "runs"
+        return self.workspace_catalogue(project_id).runtime_path(
+            self._safe_id(session_id, "session id")
         )
 
-    def session_branch(self, session_id: str) -> str:
-        return f"session/{self._safe_id(session_id, 'session id')}"
+
+    def _require_conversation_workspace(self, project_id: str, session_id: str) -> None:
+        catalogue = self.workspace_catalogue(project_id)
+        data = catalogue.read()
+        if session_id in data.get("sessions", {}):
+            return
+        if not data and catalogue.workspace(session_id)["id"].startswith("legacy-"):
+            return
+        raise ProjectRepositoryError("Session is not attached to a research workspace")
+
+
+    def session_branch(self, project_id: str, session_id: str) -> str:
+        return str(self.workspace_catalogue(project_id).workspace(session_id)["branch"])
+
 
     # ── 子 lane（RFC 异步运行时 D4 / D5）────────────────────────────────────
     #
@@ -863,7 +943,7 @@ class GitProjectRepository:
               f"{_worktree_dir_name(self._safe_id(lane_id, 'lane id'))}"
         )
 
-    def open_child_lanes(self, project_id: str, session_id: str) -> tuple[ChildLane, ...]:
+    def open_child_lanes(self, project_id: str, session_id: str, *, shared_workspace: bool = False) -> tuple[ChildLane, ...]:
         """这个 session 此刻开着哪些 lane —— **从 Git 现算**。"""
         repo = self.project_path(project_id)
         prefix = f"lane/{self._safe_id(session_id, 'session id')}/"
@@ -876,24 +956,28 @@ class GitProjectRepository:
             elif line.startswith("branch "):
                 ref = line[len("branch "):].strip()
                 branch = ref.removeprefix("refs/heads/")
-                if not branch.startswith(prefix):
+                lane_parts = branch.split("/")
+                same_workspace = (shared_workspace and len(lane_parts) == 3 and lane_parts[0] == "lane"
+                    and self.session_path(project_id, lane_parts[1]) == self.session_path(project_id, session_id))
+                if not branch.startswith(prefix) and not same_workspace:
                     continue
-                lane_id = branch[len(prefix):]
+                lane_session, lane_id = lane_parts[1:]
                 lanes.append(
                     ChildLane(
                         project_id=project_id,
-                        session_id=session_id,
+                        session_id=lane_session,
                         lane_id=lane_id,
                         node_type=self._lane_node_type(Path(path), branch),
                         branch=branch,
                         path=path,
                         base_commit=self._git(
-                            repo, "merge-base", self.session_branch(session_id), branch,
+                            repo, "merge-base", self.session_branch(project_id, session_id), branch,
                             check=False,
                         ),
                     )
                 )
         return tuple(lanes)
+
 
     def _lane_node_type(self, path: Path, branch: str) -> str:
         """lane 是给哪个节点开的 —— 记在**开 lane 那条提交**的 trailer 里。
@@ -936,7 +1020,7 @@ class GitProjectRepository:
         path = self.lane_path(project_id, session_id, lane_id)
         with self._project_lock(project_id):
             session = self.session_status(project_id, session_id)
-            for existing in self.open_child_lanes(project_id, session_id):
+            for existing in self.open_child_lanes(project_id, session_id, shared_workspace=True):
                 if existing.lane_id == lane_id:
                     if existing.node_type != node:
                         raise ProjectRepositoryError(
@@ -957,6 +1041,7 @@ class GitProjectRepository:
             path.parent.mkdir(parents=True, exist_ok=True)
             self._git(repo, "worktree", "add", "-b", branch, str(path), base)
             self._configure_identity(path)
+            self.workspace_catalogue(project_id).descriptor({"id": session.workspace_id, "path": str(path), "branch": branch})
             # 开 lane 本身留一条提交：它带着 `Lane-Node-Type` trailer，于是
             # "这条 lane 是给谁开的"与分支同生共死，不需要第二份记录。
             self._write(
@@ -1183,6 +1268,7 @@ class GitProjectRepository:
         owner_id: str,
         lang: str = "zh",
         root_folder: str | None = None,
+        recorded_paths: Sequence[str] = (),
     ) -> RepositoryStatus:
         """Create the fixed Project schema and its genesis commit, idempotently.
 
@@ -1190,6 +1276,10 @@ class GitProjectRepository:
         第一眼看到的就是这两份文件。没说（补建旧项目的仓库）就按界面的默认语言。
         """
         project_id = self._safe_id(project_id, "project id")
+        if recorded_paths:
+            self.adopt_project_location(project_id, recorded_paths)
+            if not (self.project_path(project_id) / ".git").exists():
+                raise ProjectRepositoryError("Previous research is unreachable; restore its recorded location before continuing")
         with self._project_lock(project_id):
             destination = self.locations.prepare(project_id, root_folder)
             if (destination / ".git").is_dir():
@@ -1417,6 +1507,8 @@ class GitProjectRepository:
         返回值里的 `totalFiles` 是整个工作区的文件总数 —— 界面要能回答"这个
         项目一共有多少文件"，那个问题不该靠把它们全列一遍来回答。
         """
+        if session_id:
+            self._require_conversation_workspace(project_id, session_id)
         root = (
             Path(self.session_status(project_id, session_id).path)
             if session_id
@@ -1564,6 +1656,8 @@ class GitProjectRepository:
         文本读取和字节读取共用这一处：路径穿越的判据只有一份，两条读取路径
         不会各自演化出一份略有不同的检查（两份副本里迟早只有一份被加固）。
         """
+        if session_id:
+            self._require_conversation_workspace(project_id, session_id)
         root = (
             Path(self.session_status(project_id, session_id).path)
             if session_id
@@ -1627,415 +1721,49 @@ class GitProjectRepository:
         return safe, candidate.read_bytes()
 
     def ensure_session_workspace(
-        self,
-        *,
-        project_id: str,
-        session_id: str,
-        base_commit: str | None,
-        title: str,
-        created_by: str,
+        self, *, project_id: str, session_id: str, base_commit: str | None,
+        title: str, created_by: str, workspace_id: str | None = None,
     ) -> SessionWorkspace:
-        project_id = self._safe_id(project_id, "project id")
-        session_id = self._safe_id(session_id, "session id")
-        with self._project_lock(project_id):
-            return self._ensure_session_workspace_locked(
-                project_id=project_id,
-                session_id=session_id,
-                base_commit=base_commit,
-                title=title,
-                created_by=created_by,
-            )
+        """Attach a conversation to stable project research; no implicit branch."""
+        catalogue = self.workspace_catalogue(project_id)
+        catalogue.bind(self._safe_id(session_id, "session id"), workspace_id)
+        workspace = self.session_status(project_id, session_id)
+        materials = _materials_if_available()
+        if materials is not None:
+            materials.materialize(Path(workspace.path))
+        return workspace
 
-    def _ensure_session_workspace_locked(
-        self,
-        *,
-        project_id: str,
-        session_id: str,
-        base_commit: str | None,
-        title: str,
-        created_by: str,
-    ) -> SessionWorkspace:
-        """`ensure_session_workspace` 的本体 —— 调用方**已经**持有项目锁。
 
-        拆出来是给会话恢复用的：它要在同一把锁里先核账、再开分支、再把冻结件带过来。
-        锁是 `flock`，同一进程里再开一个 handle 去拿会自己等自己，所以不能嵌套调用
-        公开的那个入口。
-        """
-        repo = self.project_path(project_id)
-        path = self.session_path(project_id, session_id)
-        branch = self.session_branch(session_id)
-        if not (repo / ".git").is_dir():
-            raise ProjectRepositoryError(f"Project repository is not initialized: {project_id}")
-        base = base_commit or self._git(repo, "rev-parse", DEFAULT_BRANCH)
-        self._git(repo, "cat-file", "-e", f"{base}^{{commit}}")
-        if path.exists():
-            # 目录名是身份的**短名**（见 `_worktree_dir_name`）。短名会撞是
-            # 天文数字级的小概率，但撞了必须**当场说出来**：这里已经是别人的
-            # 工作树，接着用就是两个会话共写一棵树，而两边都不会报错。
-            # 判据取分支（身份的真正载体），不新造记号文件。
-            here = self._git(path, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
-            if here and here != branch:
-                raise ProjectRepositoryError(
-                    f"Session worktree directory {path} already belongs to "
-                    f"branch {here!r}, not {branch!r} — refusing to share it."
-                )
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            branch_exists = bool(
-                self._git(repo, "show-ref", "--verify", f"refs/heads/{branch}", check=False)
-            )
-            args = (
-                ("worktree", "add", str(path), branch)
-                if branch_exists
-                else ("worktree", "add", "-b", branch, str(path), base)
-            )
-            self._git(repo, *args)
-            self._configure_identity(path)
-            self._write(
-                path,
-                f".research/orchestration/sessions/{session_id}.yaml",
-                _yaml_mapping(
-                    {
-                        "schema_version": 2,
-                        "session_id": session_id,
-                        "title": title,
-                        "created_by": created_by,
-                        "base_commit": base,
-                        "branch": branch,
-                    }
-                ),
-            )
-            self._git(
-                path,
-                "add",
-                f".research/orchestration/sessions/{session_id}.yaml",
-            )
-            self._git(
-                path,
-                "commit",
-                "-m",
-                f"session: initialize {session_id}",
-                "-m",
-                f"Session-ID: {session_id}\nBase-Commit: {base}",
-            )
-        # 用户交来的文件：`.ref` 指针随 Git 分支过来，字节不会（它们在池里
-        # 按内容寻址，不进版本）。这一步把字节接回来 —— 少了它，新会话的
-        # agent 看到的是一个指针文件旁边缺了实体，也就是"传过的文件读不到"。
-        # 幂等：实体已在就什么都不做。
-        _materials = _materials_if_available()
-        if _materials is not None:
-            _materials.materialize(path)
-        return self.session_status(project_id, session_id, base_commit=base)
+
 
     def session_status(
         self, project_id: str, session_id: str, *, base_commit: str | None = None
     ) -> SessionWorkspace:
-        repo = self.project_path(project_id)
-        path = self.session_path(project_id, session_id)
-        branch = self.session_branch(session_id)
-        if not path.is_dir():
-            raise ProjectRepositoryError(f"Session worktree is not initialized: {session_id}")
-        base = base_commit or self._git(repo, "merge-base", DEFAULT_BRANCH, branch)
-        counts = self._git(
-            repo, "rev-list", "--left-right", "--count", f"{DEFAULT_BRANCH}...{branch}"
-        )
+        """A view of the attached workspace, independent of chat creation time."""
+        from app.services.research_workspaces import PRIMARY, PUBLISHED_REF
+        workspace = self.workspace_catalogue(project_id).workspace(session_id)
+        root = Path(workspace["path"])
+        if not root.is_dir():
+            raise ProjectRepositoryError(f"Research workspace is unavailable: {root}")
+        published_ref = (PUBLISHED_REF if workspace["id"] == PRIMARY else
+                         f"refs/research/workspaces/{workspace['id']}/published")
+        fallback = workspace["base_commit"]
+        if fallback is None:
+            fallback = (self._git(root, "merge-base", DEFAULT_BRANCH, "HEAD")
+                        if workspace["id"].startswith("legacy-") else "HEAD")
+        reference = (published_ref if self._git(root, "show-ref", "--verify", published_ref, check=False)
+                     else str(fallback))
+        head = self._git(root, "rev-parse", "HEAD")
+        base = self._git(root, "rev-parse", reference)
+        counts = self._git(root, "rev-list", "--left-right", "--count", f"{base}...{head}")
         behind, ahead = (int(value) for value in counts.split())
         return SessionWorkspace(
-            project_id=project_id,
-            session_id=session_id,
-            branch=branch,
-            base_commit=base,
-            head_commit=self._git(path, "rev-parse", "HEAD"),
-            path=str(path),
-            ahead_by=ahead,
-            behind_by=behind,
-            clean=not bool(self._git(path, "status", "--porcelain")),
+            project_id=project_id, session_id=session_id, workspace_id=workspace["id"],
+            branch=workspace["branch"], base_commit=base, head_commit=head,
+            path=str(root), ahead_by=ahead, behind_by=behind,
+            clean=not self._worktree_has_blocking_changes(root),
         )
 
-    # ── 会话恢复：从哪儿接着跑，原会话冻结的东西跟不跟过来（#1186）──────────────
-    #
-    # wangd 2026-10-21 裁决：从**原会话分支头**续接；续接前核一遍分支头与账本是否
-    # 一致（worker 被杀后可能半截），不一致就退回「从原会话的 base 新开，并把原会话
-    # 已冻结的产物显式带过来」。
-    #
-    # ## 账本不在分支上 —— 光从分支头开出来，新会话一条记录都看不到
-    #
-    # 冻结的事实只记在工作区账本 `.research/ledger/records.jsonl`（core/ledger）。
-    # 这本账**从不进会话分支**：checkpoint 只提交节点自己目录下的路径，账本一直是
-    # 原会话 worktree 里的未跟踪文件（2026-11-04 用真 git 核过：冻结 + checkpoint 之后
-    # `git status` 里它是 `??`）。新会话的 State 只读自己 worktree 的账
-    # （`State._stores()`），所以 08-10 起「从死会话的 head 开分支」只把正文带了过来：
-    # 新会话看得到 `plan/pre_registration__Q1.md` 这个文件，却不知道它是谁产的、
-    # 冻没冻 —— 可以被当成一份新稿随手覆盖。账本必须由恢复这一步显式搬过来。
-    #
-    # ## 「一致」的机械定义
-    #
-    # 账本 = 原会话 worktree 盘上那本（只追加，worker 被杀前写下的每一行都在）。
-    # 冻结 = 账本钉死的 head（`RecordStore.pinned_heads`，与 commit 闸同一判据：
-    # 冻结且尚未修订；修订过的冻结版已解除钉死，冻结的字节留在 git 历史里）。
-    # 一致 ⇔ 每一件冻结件在分支头的提交里**存在**，且字节的 sha256 等于账本钉的那个。
-    # 典型的不一致：冻结落了账、还没等到 checkpoint 就被杀 —— 分支头上没有这份正文。
-
-    def recover_session_workspace(
-        self,
-        *,
-        project_id: str,
-        source_session_id: str,
-        source_base_commit: str | None,
-        source_head_commit: str | None,
-        session_id: str,
-        title: str,
-        created_by: str,
-    ) -> SessionRecovery:
-        """为丢了运行时的会话开一个接续工作区，并把原会话冻结的产物交到它手上。
-
-        - 分支头与账本一致 → 从分支头开，账本原样接过来（链不断：这就是同一份工作的账）。
-        - 没有分支头，或分支头与账本不一致 → 从原会话的 **base** 开（不是项目当前的
-          main —— 那是别人后来的工作），冻结件逐件按账本钉的哈希找回字节：原会话
-          worktree 盘上 → 分支头 → run 内快照 → 仓库任一引用的历史；找到就写回原路径、
-          连同它的账（save / freeze 行，出处不改）一起接进新账本。
-        - 哪儿都找不回的冻结件**照样记账**（承诺还在，新会话改它得走公开修订），并在
-          记录里写成 `unrecoverable` —— 不许悄悄少一件。
-
-        事实记录写进新会话的 manifest（`recovery:`），随一条平台提交入库；源分支一个
-        字节不动（它是证据）。
-        """
-        project_id = self._safe_id(project_id, "project id")
-        source_session_id = self._safe_id(source_session_id, "session id")
-        session_id = self._safe_id(session_id, "session id")
-        repo = self.project_path(project_id)
-        source_root = self.session_path(project_id, source_session_id)
-        try:
-            ledger = ledger_module()
-        except HarnessContractUnavailable as exc:
-            raise ProjectRepositoryError(
-                "Session recovery needs the harness record ledger (HARNESS_ROOT)"
-            ) from exc
-        with self._project_lock(project_id):
-            if not (repo / ".git").is_dir():
-                raise ProjectRepositoryError(f"Project repository is not initialized: {project_id}")
-            # 分支头以 Git 里的分支为准；DB 里那条 git_head_commit_sha 只是提示 ——
-            # 平台的提交落地之后 DB 可能没记住（见 `_commits_not_made_by_platform`）。
-            head = self._commit_or_none(
-                repo, f"refs/heads/{self.session_branch(source_session_id)}"
-            ) or self._commit_or_none(repo, source_head_commit)
-            source_ledger = source_root / ledger.LEDGER_RELATIVE
-            source_store = ledger.RecordStore(source_root, source_ledger)
-            try:
-                source_rows = source_store.rows()
-                frozen = source_store.pinned_heads()
-            except OSError as exc:
-                # 账本**读不了**不是"没有冻结件"：当成空账就是在猜。
-                raise ProjectRepositoryError(
-                    "The source Session's record ledger is unreadable"
-                ) from exc
-
-            disagreements: list[dict] = []
-            if head:
-                for item in frozen:
-                    blob = self._git_blob_bytes(repo, f"{head}:{item.path}")
-                    if blob is None or hashlib.sha256(blob).hexdigest() != item.sha256:
-                        disagreements.append({
-                            **self._frozen_identity(item),
-                            "onHead": "missing" if blob is None else "differs",
-                        })
-            if head and not disagreements:
-                start, started_from, why = head, "source_head", "head_matches_ledger"
-            else:
-                start = self._commit_or_none(repo, source_base_commit)
-                if start is None:
-                    raise RecoveryBaselineMissing(
-                        f"The source Session's base commit is not in the repository: "
-                        f"{source_base_commit or '<none>'}"
-                    )
-                started_from = "source_base"
-                why = "head_disagrees_with_ledger" if head else "no_source_head"
-
-            workspace = self._ensure_session_workspace_locked(
-                project_id=project_id,
-                session_id=session_id,
-                base_commit=start,
-                title=title,
-                created_by=created_by,
-            )
-            root = Path(workspace.path)
-            target_ledger = root / ledger.LEDGER_RELATIVE
-            commit_paths: list[str] = []
-            outcomes: list[dict] = []
-            if started_from == "source_head":
-                if source_ledger.is_file():
-                    target_ledger.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(source_ledger, target_ledger)
-                outcomes = [{**self._frozen_identity(item), "outcome": "on_head"} for item in frozen]
-            else:
-                for item in frozen:
-                    outcome = self._restore_frozen_bytes(
-                        repo=repo, root=root, source_root=source_root, head=head,
-                        item=item, ledger=ledger,
-                    )
-                    outcomes.append(outcome)
-                    if outcome.get("committed"):
-                        commit_paths.append(item.path)
-                carried = {item.artifact_id for item in frozen}
-                ledger.workspace_store(root).carry(
-                    [row for row in source_rows if str(row.get("id") or "").strip() in carried],
-                    recovered_from_session=source_session_id,
-                )
-            # 账本平时是未跟踪文件；万一起点的提交里跟踪着它，改了就得一起提交，
-            # 否则新工作区一开张就带着一处脏的跟踪文件。
-            if target_ledger.is_file() and self._git(
-                root, "ls-files", "--", ledger.LEDGER_RELATIVE
-            ):
-                commit_paths.append(ledger.LEDGER_RELATIVE)
-
-            record = {
-                "sourceSessionId": source_session_id,
-                "startedFrom": started_from,
-                "why": why,
-                "startCommit": start,
-                "sourceHead": head,
-                "sourceBase": source_base_commit or None,
-                "ledger": "source_worktree" if source_ledger.is_file() else "missing",
-                "disagreements": disagreements,
-                "frozen": outcomes,
-            }
-            manifest = f".research/orchestration/sessions/{session_id}.yaml"
-            manifest_path = root / manifest
-            kept = (
-                [line for line in manifest_path.read_text(encoding="utf-8").splitlines()
-                 if not line.startswith("recovery:")]
-                if manifest_path.is_file() else []
-            )
-            manifest_path.write_text(
-                "".join(f"{line}\n" for line in kept) + _yaml_mapping({"recovery": record}),
-                encoding="utf-8",
-            )
-            trailers = [
-                f"Recovered-From-Session: {source_session_id}",
-                f"Recovery-Start: {started_from} {start}",
-                f"Recovery-Reason: {why}",
-            ]
-            for outcome in outcomes:
-                if outcome["outcome"] == "carried_over":
-                    trailers.append(
-                        f"Frozen-Carried-Over: {outcome['id']}@v{outcome['version']} "
-                        f"from {outcome['from']}"
-                    )
-                elif outcome["outcome"] == "unrecoverable":
-                    trailers.append(
-                        f"Frozen-Unrecoverable: {outcome['id']}@v{outcome['version']} "
-                        f"{outcome['sha256']}"
-                    )
-            self._commit_platform_write(
-                root,
-                session_id=session_id,
-                actor_id=created_by,
-                paths=[manifest, *commit_paths],
-                subject=f"session: recover from {source_session_id}",
-                trailers=trailers,
-            )
-            return SessionRecovery(
-                workspace=self.session_status(project_id, session_id, base_commit=start),
-                record=record,
-            )
-
-    def _commit_or_none(self, repo: Path, spec: str | None) -> str | None:
-        """`spec` 指向仓库里的一个提交就给出它的 sha，否则 None（不抛）。"""
-        spec = (spec or "").strip()
-        if not spec:
-            return None
-        found = self._git(
-            repo, "rev-parse", "--verify", "--quiet", f"{spec}^{{commit}}", check=False
-        )
-        return found or None
-
-    @staticmethod
-    def _frozen_identity(item) -> dict:
-        """账本钉住一件冻结件用的身份：id、版本、路径、正文 sha256。"""
-        return {
-            "id": item.artifact_id,
-            "version": item.version,
-            "path": item.path,
-            "sha256": item.sha256,
-        }
-
-    def _restore_frozen_bytes(
-        self, *, repo: Path, root: Path, source_root: Path, head: str | None, item, ledger
-    ) -> dict:
-        """把一件冻结件的正文按账本钉的哈希找回来、写到新工作区的原路径上。
-
-        每个来源都按 sha256 核过才用 —— 来源只决定先问谁，不决定信谁。超过 Git 单文件
-        上限的照写不提交（checkpoint 本来也不收它，原会话里它同样只在盘上）。
-        """
-        identity = self._frozen_identity(item)
-        try:
-            relative = self._safe_relative_path(item.path)
-        except ProjectRepositoryError:
-            return {**identity, "outcome": "unrecoverable"}
-        target = root / relative
-
-        def pinned(data: bytes | None) -> bool:
-            return data is not None and hashlib.sha256(data).hexdigest() == item.sha256
-
-        try:
-            if target.is_file() and not target.is_symlink() and pinned(target.read_bytes()):
-                # 起点的提交里本来就有这一版（例如它早先发布进了 main）。
-                return {**identity, "outcome": "carried_over", "from": "source_base",
-                        "committed": True}
-        except OSError:
-            pass
-        for origin, data in self._frozen_byte_sources(
-            repo=repo, source_root=source_root, head=head, relative=relative,
-            item=item, ledger=ledger,
-        ):
-            if not pinned(data):
-                continue
-            assert data is not None
-            if target.is_symlink():
-                target.unlink()
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-            return {
-                **identity,
-                "outcome": "carried_over",
-                "from": origin,
-                "committed": len(data) <= settings.project_git_max_blob_bytes,
-            }
-        return {**identity, "outcome": "unrecoverable"}
-
-    def _frozen_byte_sources(
-        self, *, repo: Path, source_root: Path, head: str | None, relative: str, item, ledger
-    ) -> Iterator[tuple[str, bytes | None]]:
-        """一件冻结件的正文可能还在的地方，按"最可能在"排序、按需取（不先扫全历史）。"""
-        # 1) 原会话 worktree 盘上 —— 最常见：冻结落了账，还没等到 checkpoint 就被杀。
-        candidate = source_root / relative
-        try:
-            resolved = candidate.resolve(strict=True)
-            if (not candidate.is_symlink() and resolved.is_file()
-                    and source_root.resolve() in resolved.parents):
-                yield "source_worktree", resolved.read_bytes()
-        except OSError:
-            pass
-        # 2) 原会话分支头（不一致的可能只是别的件）。
-        if head:
-            yield "source_head", self._git_blob_bytes(repo, f"{head}:{relative}")
-        # 3) run 内撤销快照：账本自己存旧版的地方，命名由 RecordStore.snapshot_path 定。
-        runs = session_runs_root(source_root)
-        if runs.is_dir():
-            for versions in sorted(runs.glob("*/versions")):
-                snapshot = ledger.RecordStore(
-                    source_root, source_root / ledger.LEDGER_RELATIVE, snapshot_dir=versions
-                ).snapshot_path(item)
-                try:
-                    if snapshot is not None and snapshot.is_file() and not snapshot.is_symlink():
-                        yield "run_snapshot", snapshot.read_bytes()
-                except OSError:
-                    continue
-        # 4) 仓库里任一引用的历史 —— 账本找旧版正文走的也是这条路（`_git_content`）。
-        for commit in self._git(
-            repo, "log", "--all", "--format=%H", "--", relative, check=False
-        ).split():
-            yield "git_history", self._git_blob_bytes(repo, f"{commit}:{relative}")
 
     @staticmethod
     def artifact_paths(artifact_id: str, artifact_type: str, mime_type: str) -> tuple[str, str]:
@@ -2377,11 +2105,12 @@ class GitProjectRepository:
             f".research/orchestration/sessions/{self._safe_id(session_id, 'session_id')}.yaml"
         )
         selected_pathspecs = safe_paths or [".", f":(exclude){session_record}"]
+        comparison = self.session_status(project_id, session_id).base_commit
         tracked = sorted(
             {
                 self._safe_relative_path(path)
                 for path in self._git(
-                    source, "diff", "--name-only", "-z", DEFAULT_BRANCH, "--", *selected_pathspecs,
+                    source, "diff", "--name-only", "--no-renames", "-z", comparison, "--", *selected_pathspecs,
                 ).split("\0")
                 if path
             }
@@ -2418,7 +2147,7 @@ class GitProjectRepository:
                 )
             else:
                 text = (
-                    self._git(source, *git_diff, DEFAULT_BRANCH, "--", relative)
+                    self._git(source, *git_diff, comparison, "--", relative)
                     if is_tracked
                     else self._git(
                         source, *git_diff, "--no-index", "--", "/dev/null", relative, check=False
@@ -2443,6 +2172,7 @@ class GitProjectRepository:
         files_changed = sum(1 for line in lines if line.startswith("diff --git "))
         return RepositoryDiff(raw, additions, deletions, files_changed, truncated)
 
+
     def commit_with_trailer(self, project_id: str, trailer: str, value: str) -> str | None:
         """main 上有没有带这条 trailer 的提交 —— 有就返回它的 sha。
 
@@ -2456,11 +2186,20 @@ class GitProjectRepository:
         这里只是把交付这条路也搬到同一把尺子上。
         """
         repo = self.project_path(project_id)
+        publication_filter = (["--all-match", "--grep=^Research-Publication: true$"]
+                              if trailer == "Change-Set-ID" else [])
         found = self._git(
-            repo, "log", DEFAULT_BRANCH, "--format=%H", "--grep",
+            repo, "log", DEFAULT_BRANCH, "--format=%H", *publication_filter, "--grep",
             f"^{trailer}: {value}$", "-n", "1", check=False,
         )
+        if not found and trailer == "Change-Set-ID":
+            data = self.workspace_catalogue(project_id).read()
+            anchor = data.get("workspaces", {}).get("primary", {}).get("base_commit")
+            if anchor:
+                found = self._git(repo, "log", anchor, "--format=%H", "--grep",
+                                  f"^{trailer}: {value}$", "-n", "1", check=False)
         return found.splitlines()[0] if found else None
+
 
     def paths_differing_from_main(self, project_id: str, session_id: str) -> list[str]:
         """此刻会话与 main **内容确实不一样**的文件（两点 diff）。
@@ -2478,11 +2217,58 @@ class GitProjectRepository:
             {
                 self._safe_relative_path(path)
                 for path in self._git(
-                    root, "diff", "--name-only", DEFAULT_BRANCH, "HEAD"
-                ).splitlines()
+                    root, "diff", "--name-only", "--no-renames", "-z", DEFAULT_BRANCH, "HEAD"
+                ).split("\0")
                 if path.strip()
             }
         )
+
+
+    def _published_session_source(
+        self, repo: Path, session_id: str, session_head: str, main_head: str,
+    ) -> tuple[str, str] | None:
+        """Find a graph-bound publication, never infer authority from a label.
+
+        The source may remain off main after a linear publish. Both the actual
+        source ancestry and the actual publication ancestry must still hold.
+        """
+        candidates = self._git(
+            repo, "log", main_head, "--topo-order", "--format=%H", "--all-match",
+            "--fixed-strings", f"--grep=Session-ID: {session_id}",
+            "--grep=Session-Source-Commit:",
+        ).splitlines()
+        for publication in candidates:
+            fields: dict[str, list[str]] = {}
+            for line in self._git(
+                repo, "show", "-s", "--format=%(trailers:only,unfold)", publication,
+            ).splitlines():
+                key, separator, value = line.partition(":")
+                if separator:
+                    fields.setdefault(key, []).append(value.strip())
+            sources = fields.get("Session-Source-Commit", [])
+            if (fields.get("Session-ID") != [session_id]
+                    or len(sources) != 1
+                    or len(fields.get("Change-Set-ID", [])) != 1
+                    or not fields["Change-Set-ID"][0]):
+                continue
+            source = sources[0]
+            if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source):
+                continue
+            if self._git(repo, "cat-file", "-t", source, check=False) != "commit":
+                continue
+            source_ancestor, _ = self._git_exit_code(
+                repo, "merge-base", "--is-ancestor", source, session_head,
+            )
+            publication_ancestor, _ = self._git_exit_code(
+                repo, "merge-base", "--is-ancestor", publication, main_head,
+            )
+            if source_ancestor == 0 and publication_ancestor == 0:
+                return source, publication
+        return None
+
+    def session_change_paths(self, project_id: str, session_id: str) -> tuple[list[str], list[str]]:
+        return (self.changed_paths(project_id, session_id),
+                self.paths_changed_on_main_since(project_id, session_id))
 
     def paths_changed_on_main_since(self, project_id: str, session_id: str) -> list[str]:
         """从这个会话分出去之后，main 上又改了哪些文件。
@@ -2492,17 +2278,17 @@ class GitProjectRepository:
         resource_key 的版本对不上」，那是在 git 之上又建了一套资源级的版本模型。
         """
         repo = self.project_path(project_id)
-        branch = self.session_branch(session_id)
-        base = self._git(repo, "merge-base", DEFAULT_BRANCH, branch)
+        base = self.session_status(project_id, session_id).base_commit
         return sorted(
             {
                 self._safe_relative_path(path)
                 for path in self._git(
-                    repo, "diff", "--name-only", f"{base}..{DEFAULT_BRANCH}"
-                ).splitlines()
+                    repo, "diff", "--name-only", "--no-renames", "-z", f"{base}..{DEFAULT_BRANCH}"
+                ).split("\0")
                 if path.strip()
             }
         )
+
 
     def take_main_version(self, project_id: str, session_id: str, path: str) -> str:
         """把 main 上那一版取回会话工作区并提交 —— 「用项目那一版」的实现。
@@ -2536,15 +2322,15 @@ class GitProjectRepository:
                 for path in self._git(
                     root,
                     "diff",
-                    "--name-only",
-                    "-z",
-                    f"{DEFAULT_BRANCH}...HEAD",
+                    "--name-only", "--no-renames", "-z",
+                    f"{workspace.base_commit}..HEAD",
                     "--",
                     ".",
                 ).split("\0")
-                if path and path != session_record
+                if path.strip() and path != session_record
             }
         )
+
 
     @staticmethod
     def _secret_like(content: bytes) -> bool:
@@ -2579,6 +2365,11 @@ class GitProjectRepository:
         }.get(node_type, node_type)
         policies = policy.get("nodes") or {}
         node_policy = policies.get(policy_node)
+        if node_policy is None and policy_node == "research" and "research" not in policies:
+            # Older projects predate the research owner. Share only the already
+            # granted manuscript root; keep explicit local policy authoritative.
+            author_paths = (policies.get("writing") or {}).get("write") or []
+            node_policy = {"write": [p for p in author_paths if p == NODE_WORKSPACES["research"]]}
         if node_policy is None:
             node_policy = next((policies[old] for old, new in NODE_TYPE_ALIASES.items()
                                 if new == policy_node and old in policies), {})
@@ -2611,11 +2402,13 @@ class GitProjectRepository:
             if len(relative.encode("utf-8")) > 1_000:
                 raise ProjectRepositoryError("Node workspace checkpoint path is too long")
             parsed = PurePosixPath(relative)
-            if not any(parsed.is_relative_to(prefix) for prefix in prefixes):
-                raise ProjectRepositoryError(
-                    f"Node workspace change escaped its owned Project directory: {relative}"
-                )
             candidate = root / relative
+            if not any(parsed.is_relative_to(prefix) for prefix in prefixes):
+                if not (policy_node == "orchestrator" and len(parsed.parts) == 1
+                        and candidate.is_file() and harness_module("core.project_workspace").ordinary_project_root_file(root, candidate)):
+                    raise ProjectRepositoryError(
+                        f"Node workspace change escaped its owned Project directory: {relative}"
+                    )
             if candidate.is_symlink():
                 raise ProjectRepositoryError(
                     f"Node workspace checkpoint cannot contain a symlink: {relative}"
@@ -2706,7 +2499,7 @@ class GitProjectRepository:
             changed = [
                 path
                 for path in self._git(
-                    root, "diff", "--name-only", "-z", f"{head}~1", head
+                    root, "diff", "--name-only", "--no-renames", "-z", f"{head}~1", head
                 ).split("\0")
                 if path
             ]
@@ -2811,10 +2604,16 @@ class GitProjectRepository:
                 foreign.append(record[:12] + " (unreadable)")
                 continue
             sha, committer_email, body = parts[0], parts[1], parts[2]
-            platform_made = (
-                committer_email == self.PLATFORM_COMMITTER_EMAIL
-                and f"Session-ID: {session_id}" in body
-            )
+            descriptor = root / ".research/workspace.json"
+            attributed = f"Session-ID: {session_id}" in body
+            if descriptor.is_file():
+                workspace_id = json.loads(descriptor.read_text())["workspace_id"]
+                catalogue_path = json.loads(descriptor.read_text()).get("runtime_catalogue")
+                bindings = json.loads(Path(catalogue_path).read_text()).get("sessions", {}) if catalogue_path else {}
+                attributed = (f"Workspace-ID: {workspace_id}" in body or any(
+                    f"Session-ID: {actor}" in body and binding["workspace_id"] == workspace_id
+                    for actor, binding in bindings.items()))
+            platform_made = committer_email == self.PLATFORM_COMMITTER_EMAIL and attributed
             if not platform_made:
                 foreign.append(f"{sha[:12]} by {committer_email or '<unknown>'}")
         return foreign
@@ -2843,6 +2642,7 @@ class GitProjectRepository:
         workspace_prefix: str,
         paths: list[str],
         expected_head_commit: str,
+        root_file_hashes: dict[str, str] | None = None,
     ) -> WorkspaceCheckpoint:
         """Commit one node outcome through the Platform-owned Git boundary.
 
@@ -2863,6 +2663,7 @@ class GitProjectRepository:
             workspace_prefix=workspace_prefix,
             paths=paths,
             expected_head_commit=expected_head_commit,
+            root_file_hashes=root_file_hashes,
         )
 
     def checkpoint_child_lane(
@@ -2906,7 +2707,7 @@ class GitProjectRepository:
             workspace_prefix=workspace_prefix,
             paths=paths,
             expected_head_commit=self._git(
-                repo, "merge-base", self.session_branch(session_id), branch
+                repo, "merge-base", self.session_branch(project_id, session_id), branch
             ),
         )
 
@@ -2923,6 +2724,7 @@ class GitProjectRepository:
         workspace_prefix: str,
         paths: list[str],
         expected_head_commit: str,
+        root_file_hashes: dict[str, str] | None = None,
     ) -> WorkspaceCheckpoint:
         safe_run_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(run_id)).strip("-.")[:128]
         safe_node = re.sub(r"[^A-Za-z0-9._-]+", "-", str(node_type)).strip("-.")[:128]
@@ -2957,12 +2759,30 @@ class GitProjectRepository:
                 workspace_prefix=workspace_prefix,
                 paths=paths,
             )
-            safe_paths = selection.paths
+            safe_paths = list(selection.paths)
+            root_blobs = {}
+            if node_type in {"orchestrator", "_orchestrator"}:
+                for name in selection.paths:
+                    if name == workspace_prefix or len(PurePosixPath(name).parts) != 1:
+                        continue
+                    blob = self._root_delivery_blob(root, name, (root_file_hashes or {}).get(name))
+                    if blob:
+                        root_blobs[name] = blob
+                    else:
+                        safe_paths.remove(name)
+            # Native bodies and their existing identity ledger are one output.
+            # This is host-owned bookkeeping, not a model-writable extra scope.
+            if (root / self._LEDGER_RELATIVE).is_file():
+                ledger = ledger_module()
+                history_paths = [ledger.study_blob_path(row["study_blob"]) for row in
+                                 ledger.workspace_store(root).rows() if row.get("study_blob") == row.get("sha256")
+                                 and row.get("study_blob")]
+                safe_paths = list(dict.fromkeys([*safe_paths, self._LEDGER_RELATIVE, *history_paths]))
             dirty: set[str] = set()
             for chunk in _chunk_paths_for_argv(safe_paths):
                 dirty.update(
                     self._git(
-                        root,
+                        root, "--literal-pathspecs",
                         "status",
                         "--porcelain=v1",
                         "--untracked-files=all",
@@ -2985,12 +2805,14 @@ class GitProjectRepository:
             message = f"node({safe_node}): checkpoint {safe_run_id}"
             trailers = (
                 f"Node-Type: {safe_node}\nRun-ID: {safe_run_id}\n"
-                f"Session-ID: {session_id}\nRun-Status: {run_status}"
+                f"Workspace-ID: {self.workspace_catalogue(project_id).workspace(session_id)['id']}\nSession-ID: {session_id}\nRun-Status: {run_status}"
             )
             if self._git(root, "diff", "--cached", "--name-only"):
                 raise ProjectRepositoryError("Session worktree has unrelated staged changes")
-            for chunk in _chunk_paths_for_argv(safe_paths):
-                self._git(root, "add", "--all", "--", *chunk)
+            for chunk in _chunk_paths_for_argv([path for path in safe_paths if path not in root_blobs]):
+                self._git(root, "--literal-pathspecs", "add", "--all", "--", *chunk)
+            for name, (mode, oid) in root_blobs.items():
+                self._git(root, "update-index", "--add", "--cacheinfo", f"{mode},{oid},{name}")
             frozen_violations = self._enforce_frozen_register(root)
             if not self._git(root, "diff", "--cached", "--name-only"):
                 return WorkspaceCheckpoint(
@@ -3072,13 +2894,29 @@ class GitProjectRepository:
                 violations.append((rel, "refused"))
         return tuple(violations)
 
+    def _root_delivery_blob(self, root: Path, name: str, expected_digest: str | None) -> tuple[str, str] | None:
+        """Stage the bytes the file tool delivered, even if the user edits the worktree concurrently."""
+        if not expected_digest:
+            return None
+        target = root / name
+        with target.open("rb") as stream:
+            mode = "100755" if os.fstat(stream.fileno()).st_mode & 0o100 else "100644"
+            data = stream.read(settings.project_git_max_blob_bytes + 1)
+        if len(data) > settings.project_git_max_blob_bytes or hashlib.sha256(data).hexdigest() != expected_digest:
+            return None
+        if self._secret_like(data[:1_000_000]):
+            return None
+        blob = self._git_binary(root, "hash-object", "-w", f"--path={name}", "--stdin", data=data)
+        blob.check_returncode()
+        return mode, blob.stdout.decode("ascii").strip()
+
+    def _git_binary(self, cwd: Path, *args: str, data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([self.git, *args], cwd=cwd, input=data, capture_output=True, timeout=60, check=False)
+
     def _git_blob_bytes(self, cwd: Path, spec: str) -> bytes | None:
-        """按字节取一个 blob（`_git` 是文本模式且 strip，算内容 hash 会失真）。"""
+        """Read the exact blob bytes without decoding them as Git command output."""
         try:
-            result = subprocess.run(
-                [self.git, "cat-file", "-p", spec],
-                cwd=cwd, capture_output=True, timeout=60, check=False,
-            )
+            result = self._git_binary(cwd, "cat-file", "-p", spec)
         except (OSError, subprocess.TimeoutExpired):
             return None
         return result.stdout if result.returncode == 0 else None
@@ -3150,52 +2988,132 @@ class GitProjectRepository:
         message: str,
         change_set_id: str,
         actor_id: str,
+        expected_session_commit: str | None = None,
     ) -> str:
         """Replay approved Session paths onto main and create one linear commit."""
+        self._require_conversation_workspace(project_id, session_id)
         repo = self.project_path(project_id)
         workspace = self.session_status(project_id, session_id)
         source = Path(workspace.path)
+        if expected_session_commit and expected_session_commit != workspace.head_commit:
+            raise ProjectRepositoryError("Session Git head changed; refresh before publishing")
         safe_paths = [self._safe_relative_path(path) for path in paths]
         if not safe_paths:
             raise ProjectRepositoryError("Cannot publish an empty path set")
-        with self._project_lock(project_id):
-            existing = self._git(
-                repo,
-                "log",
-                DEFAULT_BRANCH,
-                "--format=%H",
-                "--grep",
-                f"^Change-Set-ID: {change_set_id}$",
-                "-n",
-                "1",
-                check=False,
-            )
+        catalogue = self.workspace_catalogue(project_id)
+        with self._project_lock(project_id), catalogue.quiescent(workspace.workspace_id):
+            existing = self.commit_with_trailer(project_id, "Change-Set-ID", change_set_id)
             if existing:
-                return existing.splitlines()[0]
+                return existing
             head = self._git(repo, "rev-parse", DEFAULT_BRANCH)
             if head != expected_main_commit:
                 raise ProjectRepositoryError("Project Git head changed; refresh before publishing")
-            if self._git(repo, "status", "--porcelain"):
-                raise ProjectRepositoryError("Canonical Project worktree is not clean")
-            try:
-                return self._stage_and_commit_change_set(
-                    repo=repo,
-                    source=source,
-                    safe_paths=safe_paths,
-                    session_id=session_id,
-                    change_set_id=change_set_id,
-                    actor_id=actor_id,
-                    message=message,
-                    workspace=workspace,
-                )
-            except Exception:
-                # 发布必须原子。此前任何一步失败都把已拷进来的文件留在 canonical
-                # 里，于是**后续每一次 publish 都撞 "not clean"，永久堵死**
-                # （E2E v19 实测：一条失效 pathspec 让整个项目再也发不出去）。
-                # 复位到 HEAD —— 这个仓由平台独占，没有别人的在制品会被误伤。
-                self._git(repo, "reset", "--hard", "HEAD", check=False)
-                self._git(repo, "clean", "-fd", check=False)
-                raise
+            if source.resolve() == repo.resolve():
+                # Research checkpoints already advance current project work.
+                # Publication is a separate durable marker, never a replay of
+                # one conversation's files over another conversation's work.
+                from app.services.research_workspaces import PUBLISHED_REF
+                return self._mark_publication(repo, PUBLISHED_REF, workspace.base_commit, safe_paths,
+                    message, f"Workspace-ID: primary\nSession-ID: {session_id}\n"
+                    f"Change-Set-ID: {change_set_id}\nActor-ID: {actor_id}")
+            conflicts = (set(safe_paths) & set(self.paths_changed_on_main_since(project_id, session_id))
+                         & set(self.paths_differing_from_main(project_id, session_id)))
+            conflicts.discard(self._LEDGER_RELATIVE)
+            if conflicts:
+                raise ProjectRepositoryError("Resolve research workspace conflicts before adoption: " + ", ".join(sorted(conflicts)))
+            # Primary writers cannot race the short candidate adoption.
+            with catalogue.quiescent("primary"):
+                if self._worktree_has_blocking_changes(repo):
+                    raise ProjectRepositoryError("Checkpoint current research before adopting branch files")
+                before = self._git(repo, "rev-parse", "HEAD")
+                rollback_paths = list(dict.fromkeys([*safe_paths, self._LEDGER_RELATIVE,
+                    f".research/orchestration/sessions/{session_id}.yaml"]))
+                tracked = set(filter(None, self._git(repo, "ls-tree", "-r", "--name-only", "-z", before).split("\0")))
+                try:
+                    self._stage_and_commit_change_set(
+                        repo=repo, source=source, safe_paths=safe_paths, session_id=session_id,
+                        change_set_id=change_set_id, actor_id=actor_id, message=message, workspace=workspace)
+                except BaseException:
+                    if self._git(repo, "rev-parse", "HEAD") == before:
+                        for path in rollback_paths:
+                            if path in tracked:
+                                self._git(repo, "--literal-pathspecs", "restore", f"--source={before}", "--staged", "--worktree", "--", path)
+                            else:
+                                self._git(repo, "--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "--", path, check=False)
+                                candidate = repo / path
+                                if candidate.is_file() or candidate.is_symlink():
+                                    candidate.unlink()
+                    raise
+                from app.services.research_workspaces import PUBLISHED_REF
+                published = self._mark_publication(repo, PUBLISHED_REF,
+                    self._git(repo, "rev-parse", PUBLISHED_REF), safe_paths, message,
+                    f"Workspace-ID: primary\nSession-ID: {session_id}\nChange-Set-ID: {change_set_id}\nActor-ID: {actor_id}")
+                self._mark_publication(source, f"refs/research/workspaces/{workspace.workspace_id}/published",
+                    workspace.base_commit, safe_paths, message, f"Workspace-ID: {workspace.workspace_id}\nPublished-In: {published}", advance_head=False)
+                return published
+
+
+    def _mark_publication(self, root: Path, reference: str, base: str, paths: list[str],
+                          message: str, trailers: str, *, advance_head: bool = True) -> str:
+        """Publish exactly reviewed paths, retaining every other draft in HEAD.
+
+        The reviewed tree has its own Git ref. A merge marker links it into
+        research history without checking out or overwriting working files.
+        """
+        import tempfile
+        self._configure_identity(root)
+        trailers += "\nResearch-Publication: true"
+        head = self._git(root, "rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory(prefix="research-publication-") as directory:
+            env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+            self._git(root, "read-tree", base, env=env)
+            tracked = set(filter(None, self._git(root, "ls-tree", "-r", "--name-only", "-z", base).split("\0")))
+            accepted = set(filter(None, self._git(root, "ls-tree", "-r", "--name-only", "-z", head).split("\0")))
+            meaningful = [path for path in paths if path in accepted or path in tracked]
+            for chunk in _chunk_paths_for_argv(meaningful):
+                self._git(root, "--literal-pathspecs", "restore", f"--source={head}", "--staged", "--", *chunk, env=env)
+            # Native bodies and their selected identities are one reviewed
+            # result. Unselected draft rows never enter the publication tree.
+            from app.services.harness_contract import ledger_module
+            ledger = ledger_module()
+            baseline_rows = self._native_record_rows_at(root, base)
+            accepted_rows = self._native_record_rows_at(root, head)
+            if baseline_rows or accepted_rows:
+                scratch = Path(directory) / "records"
+                store = ledger.RecordStore(scratch, scratch / "records.jsonl")
+                store.carry(baseline_rows)
+                baseline_heads = store.heads(include_retired=True)
+                accepted_heads = store.heads(include_retired=True, rows=accepted_rows)
+                selected = {identity for identity, item in accepted_heads.items()
+                    if self._record_signature(item) != self._record_signature(baseline_heads.get(identity))
+                    and (item.path in paths or self._LEDGER_RELATIVE in paths)}
+                store.carry([row for row in accepted_rows if row.get("id") in selected],
+                            published_from_commit=head)
+                if store.ledger_path.is_file():
+                    blob = self._git_binary(root, "hash-object", "-w", "--stdin", data=store.ledger_path.read_bytes())
+                    if blob.returncode:
+                        raise ProjectRepositoryError("Could not store reviewed native evidence")
+                    oid = blob.stdout.decode().strip()
+                    self._git(root, "update-index", "--add", "--cacheinfo", f"100644,{oid},{self._LEDGER_RELATIVE}", env=env)
+            tree = self._git(root, "write-tree", env=env)
+        reviewed = self._git(root, "commit-tree", tree, "-p", base, "-m", message,
+                             "-m", trailers)
+        if not advance_head:
+            self._git(root, "update-ref", reference, reviewed)
+            return reviewed
+        current_tree = self._git(root, "rev-parse", "HEAD^{tree}")
+        # If all draft files are reviewed, one ordinary marker is sufficient.
+        if tree == current_tree:
+            marker = self._git(root, "commit-tree", current_tree, "-p", head, "-m", message, "-m", trailers)
+            self._git(root, "update-ref", "HEAD", marker, head)
+            self._git(root, "update-ref", reference, marker)
+        else:
+            marker = self._git(root, "commit-tree", current_tree, "-p", head, "-p", reviewed,
+                               "-m", message, "-m", trailers)
+            self._git(root, "update-ref", "HEAD", marker, head)
+            self._git(root, "update-ref", reference, reviewed)
+        return marker
+
 
     def _stage_and_commit_change_set(
         self,
@@ -3209,61 +3127,156 @@ class GitProjectRepository:
         message: str,
         workspace: Any,
     ) -> str:
-            # 只对**真的动过**的路径 add。change set 里可能有既不在 Session
-            # 也不在 canonical 的路径（产物建了又删、从未发布过 —— E2E v19 实测：
-            # 模型误造的重复 experiment_log 被清掉后，那条路径两边都没有）。
-            # 拿这种 pathspec 调 git add 会 `fatal: did not match any files`，
-            # 整个 publish 死掉；而它在语义上是 no-op，本就不该进 add 列表。
-            touched: list[str] = []
-            for relative in safe_paths:
-                source_path = source / relative
-                target_path = repo / relative
-                if not source_path.is_file() and self._git(
-                    source, "ls-tree", "-z", workspace.head_commit, "--", relative
-                ):
-                    raise ProjectRepositoryError(
-                        f"Committed Session file is missing or unreadable: {relative}"
-                    )
-                if source_path.is_file():
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source_path, target_path)
-                    touched.append(relative)
-                elif target_path.exists():
-                    target_path.unlink()
-                    touched.append(relative)
-            session_manifest = f".research/orchestration/sessions/{session_id}.yaml"
-            source_manifest = source / session_manifest
-            if source_manifest.is_file():
-                target_manifest = repo / session_manifest
-                target_manifest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source_manifest, target_manifest)
-                touched.append(session_manifest)
-            if not touched:
-                raise ProjectRepositoryError("Approved Session paths produced no canonical change")
-            self._git(repo, "add", "--all", "--", *touched)
-            if not self._git(repo, "diff", "--cached", "--name-only"):
-                raise ProjectRepositoryError("Approved Session paths produced no canonical change")
+        # Only exact selected file objects are replayed. An absent path on both
+        # trees is a no-op; a path absent in the accepted tree is a deletion.
+        # Git restore preserves executable/symlink mode without following a live
+        # Session symlink, and literal pathspecs keep names such as [1] literal.
+        touched: list[str] = []
+        session_manifest = f".research/orchestration/sessions/{session_id}.yaml"
+        selected = list(dict.fromkeys([*[p for p in safe_paths if p != self._LEDGER_RELATIVE], session_manifest]))
+        trees: dict[str, dict[str, str]] = {}
+        for revision in (workspace.head_commit, "HEAD"):
+            entries: dict[str, str] = {}
+            for chunk in _chunk_paths_for_argv(selected):
+                listing = self._git(
+                    repo, "--literal-pathspecs", "ls-tree", "-z", revision, "--", *chunk,
+                )
+                for entry in listing.split("\0"):
+                    metadata, separator, relative = entry.partition("\t")
+                    if separator:
+                        entries[relative] = metadata
+            trees[revision] = entries
+        for relative in selected:
+            metadata = trees[workspace.head_commit].get(relative)
+            if metadata is None:
+                # The Session manifest is auxiliary, not an implicit deletion.
+                if relative == session_manifest:
+                    continue
+                metadata = trees["HEAD"].get(relative)
+                if metadata is None:
+                    continue
+            if metadata.split()[:2] not in (
+                ["100644", "blob"], ["100755", "blob"], ["120000", "blob"],
+            ):
+                raise ProjectRepositoryError(f"Cannot publish a non-file Git path: {relative}")
+            touched.append(relative)
+        for chunk in _chunk_paths_for_argv(touched):
             self._git(
-                repo,
-                "commit",
-                "-m",
-                message[:500],
-                "-m",
-                f"Change-Set-ID: {change_set_id}\nSession-ID: {session_id}\nActor-ID: {actor_id}",
+                repo, "--literal-pathspecs", "restore", f"--source={workspace.head_commit}",
+                "--staged", "--worktree", "--", *chunk,
             )
-            published_commit = self._git(repo, "rev-parse", "HEAD")
-            # Preserve every Session edit under an audit ref, then align the
-            # reusable Session worktree with canonical main.  No commit becomes
-            # unreachable, while subsequent ChangeSets start from the new CAS base.
-            audit_ref = f"refs/audit/sessions/{session_id}/{workspace.head_commit}"
-            self._git(repo, "update-ref", audit_ref, workspace.head_commit)
-            self._git(source, "reset", "--hard", published_commit)
-            # 发布把指针带上了 main；canonical 主干自己也要拿到字节，否则
-            # "项目还没有会话"时界面读这份材料会 404。幂等、只补缺的。
-            _materials = _materials_if_available()
-            if _materials is not None:
-                _materials.materialize(repo)
-            return published_commit
+        self._carry_published_records(repo=repo, workspace=workspace, session_id=session_id,
+                                      selected_paths=set(safe_paths))
+        if not self._git(repo, "diff", "--cached", "--name-only"):
+            return self._git(repo, "rev-parse", "HEAD")
+        self._git(
+            repo,
+            "commit",
+            "-m",
+            message[:500],
+            "-m",
+            f"Change-Set-ID: {change_set_id}\nSession-ID: {session_id}\n"
+            f"Session-Source-Commit: {workspace.head_commit}\nActor-ID: {actor_id}",
+        )
+        published_commit = self._git(repo, "rev-parse", "HEAD")
+        audit_ref = f"refs/audit/sessions/{session_id}/{workspace.head_commit}"
+        self._git(repo, "update-ref", audit_ref, workspace.head_commit)
+        _materials = _materials_if_available()
+        if _materials is not None:
+            _materials.materialize(repo)
+        return published_commit
+
+    def _native_record_rows_at(self, repo: Path, revision: str) -> list[dict]:
+        blob = self._git_blob_bytes(repo, f"{revision}:{self._LEDGER_RELATIVE}")
+        if blob is None:
+            return []
+        try:
+            rows = [json.loads(line) for line in blob.decode('utf-8').splitlines() if line.strip()]
+            if not all(isinstance(row, dict) for row in rows):
+                raise ValueError('ledger rows must be objects')
+            return rows
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ProjectRepositoryError('The accepted native record ledger is unreadable') from exc
+
+    @staticmethod
+    def _record_signature(head) -> dict | None:
+        if head is None:
+            return None
+        value = asdict(head)
+        value.pop('saves', None)  # transport stamps do not alter a native head
+        return value
+
+    def _carry_published_records(self, *, repo: Path, workspace, session_id: str,
+                                 selected_paths: set[str]) -> None:
+        """Merge actual accepted native histories, never infer identity from files.
+
+        Independent Sessions may append to their ledger without creating a
+        shared-log merge ceremony. Only selected bodies or changed metadata on
+        the exact same body are carried. Concurrent edits of one identity remain
+        real conflicts; unrelated records retain their producers and versions.
+        """
+        rows = self._native_record_rows_at(repo, workspace.head_commit)
+        if not rows:
+            return
+        ledger = ledger_module()
+        target = ledger.workspace_store(repo)
+        source = target.heads(include_retired=True, rows=rows)
+        base_revision = self._git(repo, 'merge-base', 'HEAD', workspace.head_commit)
+        baseline = target.heads(include_retired=True, rows=self._native_record_rows_at(repo, base_revision))
+        current = target.heads(include_retired=True)
+        publication = self._published_session_source(repo, session_id, workspace.head_commit,
+                                                     self._git(repo, 'rev-parse', 'HEAD'))
+        if publication:
+            prior_source, prior_publication = publication
+            prior = target.heads(include_retired=True, rows=self._native_record_rows_at(repo, prior_source))
+            incorporated = target.heads(include_retired=True, rows=self._native_record_rows_at(repo, prior_publication))
+            for identity, head in prior.items():
+                if self._record_signature(head) == self._record_signature(incorporated.get(identity)):
+                    baseline[identity] = head
+        carry = set()
+        for identity, head in source.items():
+            before = self._record_signature(baseline.get(identity))
+            accepted = self._record_signature(head)
+            if accepted == before:
+                continue
+            if head.path not in selected_paths and self._LEDGER_RELATIVE not in selected_paths:
+                continue
+            existing = self._record_signature(current.get(identity))
+            if existing == accepted:
+                continue
+            if existing != before:
+                raise ProjectRepositoryError(f'Concurrent native record changes for {identity} ({head.path}); preserve both versions and resolve this actual record conflict')
+            path = repo / self._safe_relative_path(head.path)
+            if head.retired and not path.exists():
+                carry.add(identity)
+            elif (path.is_file() and not path.is_symlink()
+                  and ledger.sha256_text(path.read_text(encoding='utf-8')) == head.sha256):
+                carry.add(identity)
+            elif head.path in selected_paths:
+                raise ProjectRepositoryError(f'Native record bytes do not match the accepted identity: {head.path}')
+        if not carry:
+            return
+        selected_rows = [row for row in rows if row.get("id") in carry]
+        history_paths = []
+        for row in selected_rows:
+            digest = row.get("study_blob")
+            if not digest:
+                continue
+            path = ledger.study_blob_path(digest)
+            body = self._git_blob_bytes(repo, f"{workspace.head_commit}:{path}")
+            if body is None or digest != row.get("sha256") or hashlib.sha256(body).hexdigest() != digest:
+                raise ProjectRepositoryError(f"Accepted study history bytes cannot be verified: {path}")
+            output = repo / path
+            if not output.resolve().is_relative_to(repo.resolve()):
+                raise ProjectRepositoryError("Study history path escapes project")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(body)
+            history_paths.append(path)
+        for chunk in _chunk_paths_for_argv(history_paths):
+            self._git(repo, "add", "--", *chunk)
+        target.carry(selected_rows,
+                     published_from_commit=workspace.head_commit)
+        self._git(repo, 'add', '--', self._LEDGER_RELATIVE)
 
     # ── 用户交来的文件（材料）────────────────────────────────────────────
     #
@@ -3293,6 +3306,7 @@ class GitProjectRepository:
         """
         # 这一步是本职工作，取不到模块就硬失败 —— 默默不做等于回执说"存好了"
         # 而盘上什么都没有。
+        self._require_conversation_workspace(project_id, session_id)
         materials = materials_module()
         workspace = self.session_status(project_id, session_id)
         root = Path(workspace.path)

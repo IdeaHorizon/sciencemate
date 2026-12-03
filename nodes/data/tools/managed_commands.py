@@ -26,9 +26,7 @@ async def run_data_command(
     check: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run one adapter command. There is no host or background-thread fallback."""
-    if cancellation.signal_for(state) or (
-        state.kill_event is not None and state.kill_event.is_set()
-    ):
+    if cancellation.signal_for(state):
         raise asyncio.CancelledError
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("adapter timeout must be a positive finite number")

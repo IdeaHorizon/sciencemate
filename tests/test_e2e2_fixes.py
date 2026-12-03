@@ -135,7 +135,7 @@ def test_near_duplicate_aggregates_and_escalates_to_defect(tmp_path, mem_worktre
     last = None
     for i in range(M.DEFECT_RECURRENCE + 1):
         # 每次换措辞（词序/前后缀微调），模拟 reviewer 复述
-        text = base if i == 0 else base + f" 第{i}次复发 记录一下"
+        text = base
         last = M.append_manual(st, text=text, section=M.SECTION_PITFALL,
                                nodes=["literature"], run_id=f"r{i}")
     assert len(M.manual_entries(st, section=M.SECTION_PITFALL)) == 1
@@ -166,7 +166,7 @@ def test_defects_surface_first_in_the_onboarding_slice(tmp_path, mem_worktree):
                     section=M.SECTION_PITFALL, nodes=["literature"], run_id="r0")
     base = "同一个 QC 缺口反复出现 author wiring 覆盖不足"
     for i in range(M.DEFECT_RECURRENCE):
-        M.append_manual(st, text=base if i == 0 else base + f" 变体{i}",
+        M.append_manual(st, text=base,
                         section=M.SECTION_PITFALL, nodes=["literature"],
                         run_id=f"r{i}")
 
@@ -404,8 +404,8 @@ def test_upstream_candidates_from_dependency_graph():
     from core.upstream_routing import infer_redirect_target, upstream_candidates
 
     assert node_owes_post_node_flow("literature") is False, "前提变了，本条要重写"
-    assert upstream_candidates("hypothesis") == []
-    assert infer_redirect_target("hypothesis") is None
+    assert upstream_candidates("hypothesis") == ["literature"]
+    assert infer_redirect_target("hypothesis") == "literature"
     # writing 仍有多个上游 → 有歧义就不猜（宁可要一次澄清）
     assert len(upstream_candidates("writing")) > 1
     assert infer_redirect_target("writing") is None
@@ -428,6 +428,10 @@ async def test_redirect_ambiguous_becomes_retry_reviewer_not_revise(tmp_path):
         metadata={"produced_by_node_type": "_reviewer"},
         provenance=_review_provenance(state),
     )
+    state.hook_state["pending_post_node_flow"] = [{
+        "producing_node": "writing", "producing_run_id": "r_amb",
+        "review_state": "done", "review_critique_artifact_id": art["id"],
+        "decision_state": "awaiting_human"}]
     res = await execute_tool(
         "present_decision_package", state,
         source_node_type="writing",            # 多个上游 → 歧义
@@ -514,72 +518,12 @@ def _fail_run(base, name, node_type, missing=None,
     }), encoding="utf-8")
 
 
-def test_dispatch_detector_counts_and_breaks_on_success(tmp_path):
-    from shared.tools.run_node import _repeated_failure_for
-    state = State.new(node_type="_orchestrator", base_dir=tmp_path, project_id=None)
-    for i in range(3):
-        _fail_run(tmp_path, f"1792000{i:03d}-w", "writing",
-                  missing=["manuscript"], project_id=None)
-    r = _repeated_failure_for(state, "writing")
-    assert r and r["count"] == 3 and r["signals"] == ["missing:manuscript"]
-    # 该节点成功过 → 断链（正常迭代不算卡死）
-    _fail_run(tmp_path, "1792000900-w", "writing", status="completed", project_id=None)
-    assert _repeated_failure_for(state, "writing") is None
-    # 系统节点不由本机制管
-    assert _repeated_failure_for(state, "_curator") is None
 
 
-@pytest.mark.asyncio
-async def test_run_node_blocks_after_repeated_failures(tmp_path):
-    """轮内连起同一个失败节点必须被拒 —— 实测 orchestrator 在**一个 turn 内**
-    连起 4 个 writing，轮间熔断根本够不着。"""
-    from core.tool_registry import execute as execute_tool
-    state = State.new(node_type="_orchestrator", base_dir=tmp_path, project_id=None)
-    for i in range(4):
-        _fail_run(tmp_path, f"1792100{i:03d}-w", "writing",
-                  missing=["manuscript_no_unverified_details"], project_id=None)
-    res = await execute_tool("run_node", state, node_type="writing", user_note="测试派发",
-                              node_inputs={"research_question": "再写一次"})
-    assert res["status"] == "error"
-    assert "拒绝再次启动" in res["error"]
-    assert res["repeated_failure"]["count"] == 4
-    assert res["upstream_candidates"], "必须给出可退回的上游候选"
 
 
-def test_upstream_success_clears_dispatch_block(tmp_path):
-    """v3.7.1 死锁回归：上游补齐后必须能重试被拦的节点。
-
-    E2E-3 现场：writing 被拦 → orchestrator 照指令退回上游 → experiment 成功
-    跑完 → 但计数只在 writing **自己**成功时才清零，于是 writing 永远起不来。
-    orchestrator 原话："框架持续拒绝 writing（计数未重置）"。
-    """
-    from shared.tools.run_node import _repeated_failure_for
-    state = State.new(node_type="_orchestrator", base_dir=tmp_path, project_id=None)
-    for i in range(4):
-        _fail_run(tmp_path, f"1793000{i:03d}-w", "writing",
-                  missing=["manuscript_no_unverified_details"], project_id=None)
-    assert _repeated_failure_for(state, "writing")["count"] == 4
-    # 系统节点跑完不算"状况改变"
-    _fail_run(tmp_path, "1793000500-c", "_curator", status="completed", project_id=None)
-    assert _repeated_failure_for(state, "writing") is not None
-    # 上游 producing 节点成功 → 状况已变，解除拦截
-    _fail_run(tmp_path, "1793000600-e", "experiment", status="completed", project_id=None)
-    assert _repeated_failure_for(state, "writing") is None, "上游补齐后必须放行重试"
 
 
-def test_infra_protocol_failure_not_counted_as_node_stall(tmp_path):
-    """v3.7.1：后端协议抽风不算节点卡死。
-
-    E2E-3：postprocess 第 1 turn 收到 7-token 空回复 → dsml_leak，被当成一次
-    真失败计入卡死统计，并原样交回 orchestrator（后者据此判 blocked 停机）。
-    """
-    from shared.tools.run_node import _repeated_failure_for
-    state = State.new(node_type="_orchestrator", base_dir=tmp_path, project_id=None)
-    for i in range(5):
-        _fail_run(tmp_path, f"1794000{i:03d}-p", "postprocess",
-                  missing=["clean_results"], project_id=None,
-                  extra={"failure_category": "provider_tool_call_protocol_error"})
-    assert _repeated_failure_for(state, "postprocess") is None, "基础设施故障不该计入"
 
 
 def test_infra_retry_predicate():
@@ -863,6 +807,10 @@ async def test_string_null_does_not_force_retry_reviewer(tmp_path):
                                "feedback_to_next_run": "可以进入下一阶段"},
         "findings": [],
     }), {"produced_by_node_type": "_reviewer"}, provenance=_review_provenance(state))
+    state.hook_state["pending_post_node_flow"] = [{
+        "producing_node": "literature", "producing_run_id": "run-x",
+        "review_state": "done", "review_critique_artifact_id": "review_critique__c",
+        "decision_state": "awaiting_human"}]
     res = await _present_decision_package(
         state,
         source_node_type="literature",

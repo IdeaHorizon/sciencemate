@@ -286,6 +286,7 @@ async def _audit_user_goal_alignment(
 register_tool(
     ToolDefinition(
         name="audit_user_goal_alignment",
+        internal_only=True,
         description=(
             "审计最终产物是否**覆盖用户多支柱诉求**，防止复杂任务退化成单一小点。\n\n"
             "**Use when**：\n"

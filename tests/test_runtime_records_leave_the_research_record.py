@@ -17,7 +17,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from core import catalog, dispatch_gate
+from core import catalog
 from core.state import State
 from shared.lib import artifact_policy
 
@@ -97,7 +97,7 @@ def test_runtime_records_are_only_visible_when_asked_for_by_type(tmp_path: Path)
     assert state.read_artifact("compression_log__compression_turn_3")["content"] == "压缩摘要"
 
 
-def test_the_catalog_and_the_dispatch_fingerprint_do_not_see_runtime_records(tmp_path: Path) -> None:
+def test_the_catalog_does_not_see_runtime_records(tmp_path: Path) -> None:
     """目录页列的是研究记录；派发闸的上游指纹只该随上游**产出**变。
 
     此前每次上下文压缩都往 experiment/artifacts/ 落一份 → 指纹变了 →
@@ -106,17 +106,15 @@ def test_the_catalog_and_the_dispatch_fingerprint_do_not_see_runtime_records(tmp
     root = _worktree(tmp_path)
     state = _bound_state(root)
     state.save_artifact("experiment_log", "run1", "# 实验记录")
-    before = dispatch_gate.upstream_fingerprint(root, "hypothesis")
 
     state.save_artifact("compression_log", "compression_turn_3", "压缩摘要")
     state.save_artifact("resource_profile", "probe", "{}")
 
-    assert dispatch_gate.upstream_fingerprint(root, "hypothesis") == before
     assert {e.kind for e in catalog.build(root)} == {"experiment_log"}
 
     # 对照：真产出变了，指纹要变。
     state.save_artifact("experiment_log", "run2", "# 第二份")
-    assert dispatch_gate.upstream_fingerprint(root, "hypothesis") != before
+    assert len(catalog.build(root)) == 2
 
 
 def test_undo_restores_a_runtime_record_where_it_lives(tmp_path: Path) -> None:
@@ -166,17 +164,11 @@ def test_every_run_local_type_has_a_writer() -> None:
         assert pattern.search(corpus), f"{artifact_type} 在策略表里，但仓里没有任何写者"
 
 
-def test_run_manifest_stays_in_the_record_because_a_later_run_reads_it() -> None:
-    """framework_internal 答的是"谁写的"，run_local 答的是"要不要活过这个 run"。
-
-    run_manifest 两问答案不同：框架在节点背后写它，但 core/obligations 按它判
-    requires_hypothesis_verdict —— 它必须留在研究记录（工作区账本）里。
-    """
-    obligations = (ROOT / "core" / "obligations.py").read_text(encoding="utf-8")
-    # 读者按类型从账本取全部 head（每个 run 一份身份），不 glob 文件名。
-    assert 'iter_heads(worktree, artifact_type="run_manifest")' in obligations
-    assert 'glob("run_manifest' not in obligations
+def test_run_manifest_stays_in_the_record_because_a_later_run_reads_it(tmp_path: Path) -> None:
+    root = _worktree(tmp_path)
+    producer = _bound_state(root)
+    saved = producer.save_artifact("run_manifest", producer.run_id, "original experimental inputs")
+    reader = _bound_state(root, "analysis")
     assert artifact_policy.is_framework_internal("run_manifest")
     assert not artifact_policy.is_run_local("run_manifest")
-    # 早已删除的 .history 不该再被任何读者 glob（注释里提一嘴不算）。
-    assert '".history"' not in obligations
+    assert reader.read_artifact(saved["id"])["content"] == "original experimental inputs"

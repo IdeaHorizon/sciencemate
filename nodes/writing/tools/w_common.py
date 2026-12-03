@@ -1,10 +1,7 @@
-"""writing 重建 —— 各工具共用的底座：目录、体裁包、技艺文本、有界 LLM 调用。
+"""Shared author files, selected TeX project, genre guidance and legacy helpers.
 
-原则（docs/WRITING_NODE_REBUILD_PLAN_20260918.md）：
-- 模型只写 `paper/manuscript/sections/*.tex` 与几份小的声明文件；导言区、装配、
-  编译、抽取、机械检查全归框架。
-- 需要理解的事做成一次**有界**的 LLM 调用（起草一节、审读一遍），主循环的上下文
-  只装收据，不装正文。
+The normal author edits the complete real manuscript. Legacy bounded chapter
+helpers remain for old callers, outside the production author tool surface.
 """
 from __future__ import annotations
 
@@ -16,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from core.paths import node_output_dir
 from core.project_workspace import working_directory
 
 NODE_DIR = Path(__file__).resolve().parents[1]
@@ -26,15 +24,22 @@ RENDERERS_DIR = NODE_DIR / "renderers"
 # ── 目录 ────────────────────────────────────────────────────────────────────
 
 def paper_dir(state: Any) -> Path:
-    """writing 节点的作用域目录（项目模式下是 <worktree>/paper/）。"""
-    return working_directory(state)
+    """Locate the author's manuscript when a project analyst reads it from plan/."""
+    if getattr(state, "node_type", None) == "analysis" and worktree_root(state) is not None:
+        paper = node_output_dir(state, "writing").absolute()
+        if paper.resolve() != paper:
+            raise ValueError("The project manuscript workspace was redirected")
+        return paper
+    return working_directory(state, create=False)
 
 
 def manuscript_dir(state: Any) -> Path:
-    d = paper_dir(state) / "manuscript"
-    (d / "sections").mkdir(parents=True, exist_ok=True)
-    (d / "figures").mkdir(exist_ok=True)
-    return d
+    from .w_project import configured_project
+    project = configured_project(state)
+    if project:
+        # Reading or rendering a native project must not create scaffold dirs.
+        return Path(project["root"])
+    return (paper_dir(state) / "manuscript").resolve()
 
 
 def worktree_root(state: Any) -> Path | None:
@@ -50,9 +55,49 @@ def read_yaml(path: Path) -> Any:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def write_yaml(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+def checked_write_path(state: Any, path: Path | str, *, publish_manuscript: bool = False) -> Path:
+    """Resolve host-tool output through the same positive Core model boundary."""
+    from core.project_workspace import resolve_tool_path
+    from nodes.experiment.tools.path_roles import matching_path_roles, IMMUTABLE_ROLES
+
+    target = resolve_tool_path(state, str(path), write=True, publish_manuscript=publish_manuscript)
+    if any(not role.writable or role.container_only or role.role in IMMUTABLE_ROLES
+           for role in matching_path_roles(target, state)):
+        raise PermissionError("Writing output is inside an explicitly protected path role")
+    return target
+
+
+def ensure_directory(state: Any, path: Path | str, *, publish_manuscript: bool = False) -> Path:
+    target = checked_write_path(state, path, publish_manuscript=publish_manuscript)
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def write_text(state: Any, path: Path | str, text: str, *, encoding: str = "utf-8") -> Path:
+    target = checked_write_path(state, path)
+    # Validate the complete resolved destination before creating any parent.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding=encoding)
+    return target
+
+
+def write_bytes(state: Any, path: Path | str, data: bytes) -> Path:
+    target = checked_write_path(state, path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return target
+
+
+def copy_file(state: Any, source: Path | str, destination: Path | str) -> Path:
+    import shutil
+    target = checked_write_path(state, destination)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    return target
+
+
+def write_yaml(state: Any, path: Path, data: Any) -> None:
+    write_text(state, path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
 
 def read_json(path: Path) -> Any:
@@ -61,9 +106,8 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+def write_json(state: Any, path: Path, data: Any) -> None:
+    write_text(state, path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def clip(text: str, n: int, marker: str = "\n…[截断]") -> str:
@@ -112,20 +156,15 @@ def genre_brief_summary(genre: dict[str, Any], variant: str | None = None) -> st
     """给主循环看的体裁摘要：部件、动作、预算。不给全文，全文在起草调用里用。"""
     s = genre["structure"]
     variants = s.get("variants") or {}
-    v = variant if variant in variants else next(iter(variants), None)
-    parts = variants.get(v, {}).get("parts") if v else s.get("required_parts")
-    lines = [f"体裁 {genre['id']}（骨架变体 {v}）；部件顺序：{', '.join(parts or [])}"]
+    v = variant if variant in variants else None
+    parts = variants.get(v, {}).get("parts") if v else []
+    lines = [f"写作指导 {genre['id']}；结构选择：{v or '按实际研究与论证确定'}。期刊规范、语言、引用样式和排版工程分别选择。"]
     for pid in parts or []:
         spec = (s.get("parts") or {}).get(pid) or {}
         moves = spec.get("moves") or []
         chars = spec.get("chars")
         lines.append(f"- {pid}（{spec.get('heading') or '无标题'}，{chars or '长度不限'} 字）：" + "；".join(m for m in moves[:5]))
-    budget = s.get("budget") or {}
-    if budget:
-        lines.append(f"预算：正文 {budget.get('total_chars')} 字，图 ≤{budget.get('figures_max')}，表 ≤{budget.get('tables_max')}")
-    refs = s.get("references") or {}
-    if refs:
-        lines.append(f"参考文献：≥{refs.get('min_count')} 篇，{refs.get('style')}，每篇被引用且可解析")
+    lines.append("篇幅、图表和引文数量由论证与明确投稿要求决定；引用身份与对论断的支持需要分别核查。")
     return "\n".join(lines)
 
 
@@ -186,7 +225,7 @@ async def bounded_llm(state: Any, *, phase: str, system: str, user: str,
         try:
             cost_ledger.record(
                 project_root=getattr(state, "project_root", None),
-                run_id=getattr(state, "run_id", None), node_type="writing",
+                run_id=getattr(state, "run_id", None), node_type=getattr(state, "node_type", "writing"),
                 provider=cost_ledger.provider_label(getattr(client, "base_url", None)),
                 model=getattr(client, "model", None), usage=usage,
                 extra={"bounded_phase": phase, "attempt": attempt + 1},
@@ -306,13 +345,13 @@ def fragment_problems(tex: str) -> list[str]:
 
 def cite_keys(tex: str) -> list[str]:
     keys: list[str] = []
-    for m in re.finditer(r"\\(?:cite|citep|citet|supercite|parencite|textcite)\{([^}]*)\}", tex):
+    for m in re.finditer(r"\\(?:cite[pt]?|supercite|parencite|textcite|autocite|footcite)\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}", tex):
         keys.extend(k.strip() for k in m.group(1).split(",") if k.strip())
     return keys
 
 
 def graphics_files(tex: str) -> list[str]:
-    return [m.group(1).strip() for m in re.finditer(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]*)\}", tex)]
+    return [m.group(1).strip() for m in re.finditer(r"\\includegraphics\*?\s*(?:\[[^\]]*\]\s*)?\{([^}]*)\}", tex)]
 
 
 def bib_keys(bib_text: str) -> dict[str, str]:

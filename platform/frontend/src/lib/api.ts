@@ -9,6 +9,8 @@ import type { ChatRequest } from "./generated/chat-request";
 import type { RemoteServer, RemoteServerInput, RuntimeOperation, RemoteAvailability } from "./remote-runtime";
 import { say, type Phrase } from "../shared/i18n/language.ts";
 import type { PublicationCategory } from "@/lib/publication-categories";
+import { readUpdateStream, type UpdateDownloadProgress } from "./update-stream.ts";
+export type { UpdateDownloadProgress } from "./update-stream.ts";
 
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "/api/v1";
@@ -262,8 +264,14 @@ export class ApiClient {
     });
   }
 
-  async installUpdate() {
-    return this.request<UpdateStatus & { staged_version: string | null }>("/update/install", { method: "POST" });
+  async installUpdate(onProgress?: (progress: UpdateDownloadProgress) => void) {
+    const response = await this.fetchWithAuth(`${API_BASE}/update/install`, {
+      method: "POST", headers: { Accept: "text/event-stream" },
+    }, {});
+    if (!response.ok) throw ApiError.fromBody(await response.json().catch(() => ({})), response.status);
+    return readUpdateStream(response, onProgress ?? (() => {}), this.said({
+      zh: "更新进度连接已中断，请检查更新状态。", en: "The update connection was interrupted. Please check the update status.",
+    }));
   }
 
   async acknowledgeUpdate() {
@@ -1493,7 +1501,7 @@ export interface UpdateStatus {
   reachable: boolean;
   /** 后端的诊断原文（中文）。界面先按 `error_kind` 用看的人的语言说头一句。 */
   error: string | null;
-  error_kind: "unreachable" | "nothing_published" | "rejected" | "source_checkout" | null;
+  error_kind: "unreachable" | "nothing_published" | "rejected" | "source_checkout" | "developer_mode" | null;
   /** unreachable 时的异常原文（`ConnectError: …`），不带中文前缀。 */
   error_cause: string | null;
   apply_error: string | null;
@@ -2013,6 +2021,11 @@ export interface CatalogEntry {
   createdAt: string;
   frozenAt: string;
   producedByRunId: string;
+  /** Producer submission and legacy freezing are distinct delivery lifecycles. */
+  deliveryBasis?: string;
+  qualityStatus?: string;
+  deliveryErrors?: string[];
+  workingCopyMatches?: boolean | null;
 }
 
 export interface ProjectCatalogPayload {

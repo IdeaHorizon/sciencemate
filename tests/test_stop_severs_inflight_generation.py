@@ -23,7 +23,7 @@ import pytest
 from core import cancellation
 from core import llm as llm_mod
 from core.cancellation import RunCancelled
-from core.llm import LLMClient, LLMMessage, set_stream_abort_check
+from core.llm import LLMClient, LLMMessage
 from core.state import State
 
 #: 判"立刻"的上界：信号落下后 0.5s 节拍 + 调度余量。真实上界是
@@ -75,11 +75,6 @@ def _state() -> State:
     return State.new(node_type="literature", base_dir=Path(tempfile.mkdtemp()))
 
 
-@pytest.fixture(autouse=True)
-def _clean_abort_check():
-    set_stream_abort_check(None)
-    yield
-    set_stream_abort_check(None)
 
 
 @pytest.mark.asyncio
@@ -100,31 +95,14 @@ async def test_hung_stream_severed_by_kill_signal(monkeypatch):
     task = asyncio.ensure_future(_run())
     await asyncio.sleep(0.3)
     assert not task.done(), "信号未发前生成不该自己结束"
-    state.hook_state["kill_signal"] = {"reason": "stop", "requested_by": "user"}
+    cancellation.request(state, reason='stop', requested_by='user')
     t0 = time.monotonic()
-    resp = await asyncio.wait_for(task, timeout=_PROMPT_SECONDS + 2)
+    with pytest.raises(cancellation.RunCancelled):
+        await asyncio.wait_for(task, timeout=_PROMPT_SECONDS + 2)
     assert time.monotonic() - t0 < _PROMPT_SECONDS, \
         "停止时延必须由轮询节拍决定，不由对端吐字节奏决定"
-    assert resp.content is None
-    assert resp.tool_calls == []
 
 
-@pytest.mark.asyncio
-async def test_hung_stream_severed_by_panic_callback(monkeypatch):
-    """同一挂死流，CLI panic 回调路径（set_stream_abort_check）也要能切断。"""
-    monkeypatch.setenv("LLM_STREAM", "1")
-    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", _HungClient)
-    flag = {"stop": False}
-    set_stream_abort_check(lambda: flag["stop"])
-
-    task = asyncio.ensure_future(
-        _client().chat([LLMMessage(role="user", content="?")]))
-    await asyncio.sleep(0.3)
-    flag["stop"] = True
-    t0 = time.monotonic()
-    resp = await asyncio.wait_for(task, timeout=_PROMPT_SECONDS + 2)
-    assert time.monotonic() - t0 < _PROMPT_SECONDS
-    assert resp.content is None
 
 
 @pytest.mark.asyncio
@@ -174,7 +152,7 @@ async def test_inflight_nonstream_post_severed_by_kill_signal(monkeypatch):
 
     task = asyncio.ensure_future(_run())
     await asyncio.sleep(0.3)
-    state.hook_state["kill_signal"] = {"reason": "stop", "requested_by": "user"}
+    cancellation.request(state, reason='stop', requested_by='user')
     t0 = time.monotonic()
     with pytest.raises(RunCancelled):
         await asyncio.wait_for(task, timeout=_PROMPT_SECONDS + 2)
@@ -184,14 +162,14 @@ async def test_inflight_nonstream_post_severed_by_kill_signal(monkeypatch):
 @pytest.mark.asyncio
 async def test_retry_backoff_sleep_is_abortable():
     """几十秒的 backoff 睡眠不许把停止拖到睡完：睡眠中命中信号立刻收口。"""
-    from core.llm import _sleep_or_abort
+    from core.llm import _retry_sleep
 
     state = _state()
     with cancellation.bind_run(state):
-        state.hook_state["kill_signal"] = {"reason": "stop"}
+        cancellation.request(state, reason='stop', requested_by='test')
         t0 = time.monotonic()
         with pytest.raises(RunCancelled):
-            await _sleep_or_abort(30.0, "test_backoff")
+            await _retry_sleep(30.0, "test_backoff")
         assert time.monotonic() - t0 < _PROMPT_SECONDS
 
 

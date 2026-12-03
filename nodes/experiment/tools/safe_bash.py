@@ -1,45 +1,17 @@
-"""run_bash + execute_python 安全包装层 —— 高危操作【事前硬拦截】。
+"""Experiment local tools enforce capabilities and physical execution boundaries.
 
-背景（2026-06-10 审计 ① 闭环；2026-06-11 扩到 execute_python）：
-  harness.yaml:187 有"高危命令红线"prompt 规则 + quality_check 事后审计，
-  但二者都不能在 subprocess 启动前阻止破坏性命令——节点真按下 `rm -rf`
-  时数据已删，才在 verdict 阶段报 fail。本模块补上唯一缺的一层：**事前拦截**。
-  且不止 run_bash：execute_python 能用 os.system / subprocess / shutil.rmtree
-  做等价破坏，是绕过 shell 拦截的口子，故一并注册 safe_* 包装工具拦截。
+safe_run_bash, safe_execute_python and safe_write_file preserve actual source,
+framework-state, read-only and OS write authority before side effects. Local
+command/code words do not request a second human approval. The mandatory Core
+execution wall owns process, memory, time and filesystem enforcement.
 
-实现方式（符合"只动 nodes/experiment"原则；v0.11 起不再同名覆盖）：
-  注册独立工具名 `safe_run_bash` / `safe_write_file` / `safe_execute_python`，
-  在任何目录物化或 spawn 前完成 scope、路线、路径和高危检查；
-  Bash 与 Python 最终都进入 Core 的强制 Docker RunAttempt；容器内 PID 1
-  统一承担日志、进程树和 cgroup 资源边界。"LLM 逃不掉安全层"由
-  harness.yaml 工具白名单保证：
-  白名单只放 safe 版，builtin 原名不在其中，调了就是 tool not found。
-  （v0.11 前用同名覆盖实现，因跨节点全局污染被 tool_registry 弃用，
-  deadline=2026-08-01。）
-
-  Python AST 识别只负责对常见外部进程写法给出早期友好错误，不是资源
-  安全边界；变量拼接、动态 import 或 C 扩展即使绕过 AST，仍受同一
-  RunAttempt 的 PID、内存、时间上限和整树终止约束。
-
-授权语义（v0.11.1 起统一到框架 dangerous_commands，PR #97；scope_guard 的路径授权同样复用 HITL 回流）：
-  检测 = 框架 pattern ∪ 节点补充 pattern，命中后同一套流程——
-  1. bypass 模式（`HARNESS_BYPASS_DANGEROUS_COMMANDS=1` / chat.py --bypass）→ 直跑留痕
-  2. `state.hook_state["highrisk_bash_allowlist"]`（list[str] 子串）—— fixture/编排层
-     对特定命令的**事前**精确预授权，
-     非 agent 来源，防自我授权
-  3. pause 后人工批准 → Core 领取并续执行被冻结的原调用
-  4. 都没有 → pause 问人（真实 HITL，与框架 builtin 行为一致）
-  旧 `EXPERIMENT_ALLOW_HIGHRISK_BASH` 整 run 粒度 env 授权已删除（会抢在框架门
-  之前放行，粒度也差；同类需求用框架 bypass 模式）。
-
-bypass 模式的节点语义（平台产品决策，2026-07-08）：
-  `--bypass-permissions` / `HARNESS_BYPASS_DANGEROUS_COMMANDS=1` = 完全无人值守，
-  experiment 的可授权环境类 guard 可以让路并留 `*_bypassed` 审计；
-  未解析目标、路径角色冲突、源码基线、框架状态和路线有效性均为硬拒，
-  不受 bypass 影响；
-  非阻断增强（build_env source、完整日志、repro 采集）照常。
+Path capability requests retain the existing authorization/resume protocol.
+Managed external jobs, remote targets, resource grants and cancellation remain
+with their own typed lifecycle/authority owners. Python's static projection may
+explain effect/path errors, but is not a replacement for physical isolation.
 """
 from __future__ import annotations
+
 
 import asyncio
 import ast
@@ -53,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Sequence
 from urllib.parse import unquote, urlsplit
@@ -234,15 +207,16 @@ def _default_run_workdir(state: Any) -> str:
 
     框架的 ``validate_tool_cwd(state, None)`` 给的是 workspace_root —— 那是节点
     所有权边界，不是可写应用角色。详见 ``_exec_and_log`` 里改用本函数的原因。
-    物化失败时退回框架默认值：默认目录取不到不该让命令直接失败，宽根下的既有行为
-    仍然是可用的（只是墙更弱），由路径角色门继续把关。
+    目录坐标始终只读派生；真正准备执行时才交 Core 检查并物化已有写域。
+    解析失败可用框架默认坐标，权限/保护检查失败不得退到另一目录绕过。
     """
-    try:
-        return str(experiment_output_dir(state, "runtime", create=True))
-    except Exception:
-        from core.project_workspace import validate_tool_cwd
+    from core.project_workspace import prepare_execution_directory, working_directory
 
-        return str(validate_tool_cwd(state, None))
+    try:
+        target = experiment_output_dir(state, "runtime", create=False)
+    except Exception:
+        target = working_directory(state, create=False)
+    return str(prepare_execution_directory(state, target))
 
 
 def _host_workdir(cwd: str) -> str | None:
@@ -416,9 +390,9 @@ def _sandbox_roots_for_payload(
 ) -> tuple[list[Path], list[Path]]:
     """Project already-authorized node paths into one Core RunAttempt call."""
     try:
-        from .subprocess_policy import bash_sandbox_roots, python_sandbox_roots
+        from .subprocess_policy import bash_sandbox_roots, python_sandbox_roots, validate_model_payload_roots
     except ImportError:  # pragma: no cover - node runtime import style
-        from tools.subprocess_policy import bash_sandbox_roots, python_sandbox_roots
+        from tools.subprocess_policy import bash_sandbox_roots, python_sandbox_roots, validate_model_payload_roots
 
     if sandbox_profile == "bash":
         writable, readonly = bash_sandbox_roots(
@@ -489,7 +463,7 @@ def _sandbox_roots_for_payload(
             "experiment_write_roots_projected", writable_roots=[str(p) for p in writable],
             new_entries_unavailable=[str(p) for p in layers.chain_dirs()],
             reason="Core allow-list complement preserves nested read-only paths")
-    return writable, readonly
+    return validate_model_payload_roots(state, writable, readonly)
 
 
 def _payload_observation_boundary(state: Any, writable: list[Path], readonly: list[Path]) -> dict[str, Any]:
@@ -543,9 +517,9 @@ def _ensure_hardened_attempt_manifest(state: Any) -> Any:
     """
     from core import sandbox
     try:
-        from .subprocess_policy import path_has_local_write_capability
+        from .subprocess_policy import path_has_local_write_capability, validate_model_payload_roots
     except ImportError:  # pragma: no cover - node runtime import style
-        from tools.subprocess_policy import path_has_local_write_capability
+        from tools.subprocess_policy import path_has_local_write_capability, validate_model_payload_roots
 
     raw_manifest = getattr(state, "sandbox_manifest", None)
     if isinstance(raw_manifest, Mapping):
@@ -562,6 +536,11 @@ def _ensure_hardened_attempt_manifest(state: Any) -> Any:
             "require a per-command write boundary; this host cannot bring one "
             "up (no Landlock/seatbelt/bwrap write boundary available).")
 
+    from core.project_workspace import prepare_execution_directory, working_directory
+
+    workdir = working_directory(state, create=False)
+    if not workdir.exists():
+        prepare_execution_directory(state, workdir)
     writable, readonly = sandbox.model_tool_roots(state)
     writable, readonly = list(writable or []), list(readonly or [])
     for role in collect_path_roles(state):
@@ -585,6 +564,7 @@ def _ensure_hardened_attempt_manifest(state: Any) -> Any:
     repo_root = Path(__file__).resolve().parents[3]
     if repo_root not in readonly:
         readonly.append(repo_root)
+    writable, readonly = validate_model_payload_roots(state, writable, readonly)
     return sandbox.manifest_for(
         state, writable_roots=writable, readonly_roots=readonly)
 
@@ -618,12 +598,18 @@ def _frozen_attempt_capability_gap(state: Any) -> dict[str, Any] | None:
         except (OSError, TypeError, ValueError):
             return None
 
+    from core.project_workspace import working_directory, run_scratch_directory
     workspace_root = existing_path(getattr(state, "workspace_root", None))
-    run_root = existing_path(getattr(state, "root", None))
+    run_root = existing_path(working_directory(state))
+    scratch_root = existing_path(run_scratch_directory(state))
     project_worktree = existing_path(getattr(state, "project_worktree", None))
+    # The model needs application work/scratch, never a writable runtime
+    # control root. Requiring state.root=rw here used to reopen that boundary
+    # or reject every second command once the first safe manifest existed.
     required = [
         ("workspace_root", workspace_root),
         ("run_root", run_root),
+        ("run_scratch", scratch_root),
     ]
 
     manifest_roots = [(Path(path), mode) for path, mode in manifest.mounts]
@@ -992,6 +978,11 @@ async def _exec_and_log(
         else:
             writable, readonly = sandbox_roots
         writable, readonly = list(writable), list(readonly)
+        try:
+            from .subprocess_policy import validate_model_payload_roots
+        except ImportError:
+            from tools.subprocess_policy import validate_model_payload_roots
+        writable, readonly = validate_model_payload_roots(state, writable, readonly)
         effective_path = Path(effective_cwd).resolve(strict=True)
         if not writable:
             raise ValueError("command has no authorized writable root")
@@ -1050,6 +1041,7 @@ async def _exec_and_log(
                 state, tool=tool_name, effect_class=_v3_ab.EXPERIMENT, command=cmd,
                 work_root=effective_cwd,
                 execution_params=execution_params, input_observation=input_observation,
+                enforced_write_roots=writable,
                 observation_boundary=_payload_observation_boundary(state, writable, readonly),
                 output_roots=None)
             if isinstance(_v3_handle, _v3_ab.BoundaryRefusal):
@@ -1059,6 +1051,7 @@ async def _exec_and_log(
             status, returncode, stdout, stderr = await spawn_and_wait(
                 shell, "-o", "pipefail", "-c", payload_cmd,
                 state=state,
+                owner_action_id=getattr(_v3_handle, "action_id", None),
                 timeout=timeout,
                 cwd=effective_cwd,
                 writable_roots=writable,
@@ -1071,7 +1064,7 @@ async def _exec_and_log(
             raise
         payload_spawned = (
             False if status == "spawn_failed"
-            else True if status in {"done", "timeout", "cancelled"}
+            else True if status in {"done", "timeout", "cancelled", "unknown"}
             else None
         )
         _observe_spawn(payload_spawned, "spawn_and_wait.status")
@@ -1116,6 +1109,27 @@ async def _exec_and_log(
             }
         _v3_settle(state_name="spawn_failed", stderr_text=str(result.get("error") or ""))
         return _census_block(terminal_error, result) if terminal_error else result
+
+    if status == "unknown":
+        from shared.lib.cancellable_subprocess import process_tree_receipt
+        receipt = process_tree_receipt(stderr)
+        result = {"status": "unknown", "outcome": "unknown", "execution_outcome": "unconfirmed",
+                  "returncode": None, "stdout_tail": stdout.decode("utf-8", errors="replace")[-_STDOUT_TAIL:],
+                  "stderr_tail": stderr.decode("utf-8", errors="replace")[-_STDERR_TAIL:],
+                  "process_tree_receipt": receipt, "safe_to_retry": False, "do_not_resubmit": True,
+                  "payload_must_not_rerun": True, "do_not_retry_payload": True,
+                  "error": "The payload's process-tree cleanup was not confirmed; its original owner must reconcile it before any retry.",
+                  "workdir": effective_cwd, **_execution_timing(started_wall, started_monotonic)}
+        # Retain the existing started action/attempt. Marking it settled here
+        # would conceal live effects from the owner's normal finish checks.
+        try:
+            state.append_transcript("execution_lifecycle_unconfirmed", tool=tool_name,
+                action_id=getattr(_v3_handle, "action_id", None), process_tree_receipt=receipt,
+                outcome="unknown", do_not_resubmit=True)
+        except Exception as exc:
+            # A recording failure cannot erase the already unknown effect.
+            result["recording_error"] = f"{type(exc).__name__}: {exc}"
+        return result
 
     if status == "spawn_failed":
         error = stderr.decode("utf-8", errors="replace")
@@ -1235,168 +1249,6 @@ async def _exec_and_log(
     except Exception:
         pass
     return _terminalize(res)
-
-
-def match_high_risk(cmd: str) -> str | None:
-    """Compatibility export for the shared Experiment classifier."""
-    from .execution_guard import classify_high_risk
-    return classify_high_risk(cmd, mode="shell")
-
-
-def _allowlist_authorized(text: str, state: Any) -> str | None:
-    """fixture/编排层预授权（非 agent 来源），返回放行来源描述，无则 None。
-
-    v0.11.1：EXPERIMENT_ALLOW_HIGHRISK_BASH 整 run 粒度 env 授权已删除——
-    粗粒度且会抢在框架门（PR #97）之前放行；同类需求由框架
-    HARNESS_BYPASS_DANGEROUS_COMMANDS 覆盖。allowlist 保留：单命令粒度的
-    **事前**预授权，
-    框架门暂无对应通道（见 records/issue-headless-hitl.md）。
-    """
-    try:
-        allowlist = state.hook_state.get("highrisk_bash_allowlist") or []
-        for allowed in allowlist:
-            if allowed and allowed in text:
-                return f"allowlist:{allowed[:40]}"
-    except Exception:
-        pass
-    return None
-
-
-def _approval_preview(
-    text: str,
-    *,
-    mode: str,
-    python_effects: PythonEffectProjection | None = None,
-) -> str:
-    """Put deterministic, human-readable facts before a high-risk preview.
-
-    The framework owns the pause UI and the approval token.  Experiment may
-    nevertheless make the existing ``preview`` useful: Python's first 300
-    source characters often end halfway through a helper definition and hide
-    the actual subprocess argv.  This is deliberately a shallow AST summary,
-    not a claim that arbitrary Python has been understood or is harmless.
-    """
-    if mode != "python":
-        return text
-
-    if python_effects is None:
-        try:
-            tree = ast.parse(text)
-        except (SyntaxError, TypeError, ValueError):
-            return "【审批摘要（静态提取）】Python 代码无法解析；请查看原始内容确认。\n\n" + text
-    else:
-        tree = python_effects.syntax_tree
-        if tree is None:
-            return "【审批摘要（静态提取）】Python 代码无法解析；请查看原始内容确认。\n\n" + text
-
-    def dotted_name(node: ast.AST) -> str | None:
-        if isinstance(node, ast.Name):
-            return node.id
-        if isinstance(node, ast.Attribute):
-            parent = dotted_name(node.value)
-            return f"{parent}.{node.attr}" if parent else None
-        return None
-
-    def argv_preview(node: ast.AST | None) -> str:
-        if not isinstance(node, (ast.List, ast.Tuple)):
-            return "<动态命令>"
-        values: list[str] = []
-        for item in node.elts:
-            if isinstance(item, ast.Constant) and isinstance(item.value, str):
-                values.append(item.value)
-            else:
-                values.append("<动态参数>")
-        return shlex.join(values) if values else "<空命令>"
-
-    subprocesses: list[str] = []
-    direct_writes: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        name = dotted_name(node.func)
-        if name and name.startswith("subprocess."):
-            invocation = argv_preview(node.args[0] if node.args else None)
-            if invocation not in subprocesses:
-                subprocesses.append(invocation)
-        if name in {"os.mkdir", "os.makedirs", "Path.mkdir", "pathlib.Path.mkdir"}:
-            if name not in direct_writes:
-                direct_writes.append(name)
-
-    lines = ["【审批摘要（由代码静态提取，非 LLM 自述）】"]
-    if subprocesses:
-        rendered = "；".join(subprocesses[:2])
-        if len(subprocesses) > 2:
-            rendered += f"；另有 {len(subprocesses) - 2} 个调用"
-        lines.append(f"- 将启动子进程：{rendered}")
-    else:
-        lines.append("- 触发原因：代码包含高危 shell-out 形式；未能提取字面量子进程参数")
-    if direct_writes:
-        lines.append("- 可见直接写入：" + "、".join(direct_writes)
-                     + "（目标可能由变量计算，详见原始内容）")
-    lines.append("- 未静态证明子进程的全部副作用；批准绑定下方原始代码的逐字内容。")
-    return "\n".join(lines) + "\n\n【原始内容】\n" + text
-
-
-def _unified_highrisk_gate(state: Any, text: str, *, mode: str,
-                           tool: str, kind: str,
-                           cwd: str | None = None,
-                           python_effects: PythonEffectProjection | None = None,
-                           ) -> dict | None:
-    """统一高危门（v0.11.1，采纳 core review）：唯一授权语义 = 框架
-    dangerous_commands（PR #97）。
-
-    检测 = 框架 pattern ∪ 节点补充 pattern（su/pkexec/fdisk/killall/kill -9/
-    git reset --hard/git clean 等框架清单没有的）；命中后全部走同一套流程：
-      bypass 模式 → 直跑留痕
-      fixture allowlist → 事前预授权放行留痕
-      已批准（pause 后人工同意）→ 一次性消费放行
-      否则 → pause 问人（Core 审批运行时领取原调用）
-    不再有 EXPERIMENT_ALLOW_HIGHRISK_BASH 旧机制抢跑。
-
-    返回 None=放行继续；dict=拦截（pause payload，调用方直接 return）。
-    mode ∈ {"shell","python"}（框架 matcher 口径）；kind ∈ {"bash","python"}
-    （transcript 事件名前缀，与框架 builtin 的事件名对齐）。
-    """
-    from shared.lib import dangerous_commands as _danger
-    try:
-        from .execution_guard import classify_high_risk
-    except ImportError:  # node runtime loads this module as tools.safe_bash
-        from tools.execution_guard import classify_high_risk
-    category = classify_high_risk(
-        text, mode=mode,
-        **({"syntax_tree": python_effects.syntax_tree} if python_effects is not None else {}))
-    if category is None:
-        return None
-
-    preview_field = "cmd_preview" if kind == "bash" else "code_preview"
-
-    def _ev(name: str, **extra: Any) -> None:
-        try:
-            state.append_transcript(
-                name, **{preview_field: text[:200]}, category=category, **extra)
-        except Exception:
-            pass
-
-    if _danger.bypass_enabled():
-        _ev(f"highrisk_{kind}_bypass")
-        return None
-    auth = _allowlist_authorized(text, state)
-    if auth is not None:
-        _ev(f"highrisk_{kind}_allowed", authorized_by=auth)
-        return None
-    if mode == "shell":
-        contained = _contained_cleanup(state, text, cwd)
-        if contained is not None:
-            _ev(f"highrisk_{kind}_contained", roots=contained)
-            return None
-    if _danger.is_confirmed(state, text):
-        _ev(f"highrisk_{kind}_confirmed_run")
-        return None
-    _ev(f"highrisk_{kind}_blocked_pending_confirm")
-    return _danger.build_pause_payload(
-        state, tool=tool, text=text, category=category,
-        preview=_approval_preview(
-            text, mode=mode, python_effects=python_effects))
 
 
 def _cleanup_requests(segment: str, base: str, *,
@@ -2082,18 +1934,6 @@ def _classify_write_path(
     return "unknown_relative", "relative path outside declared writable root"
 
 
-def _worktree_requires_version_control(path: str, state: Any) -> str | None:
-    for role in matching_path_roles(path, state):
-        if role.role != "source_worktree_root":
-            continue
-        if (Path(role.path).exists()
-                and not (Path(role.path) / ".git").exists()):
-            return (
-                "source_worktree_root must be the root of a Git worktree before writes "
-                "so every source change can be reverted and reproduced")
-    return None
-
-
 _WORKTREE_FINGERPRINT_KEY = "_source_worktree_fingerprints"
 _WORKTREE_SANDBOX_DEGRADED_KEY = "_source_worktree_audit_sandbox_degraded"
 _WORKTREE_MAX_NEW_FILES = 200
@@ -2121,9 +1961,9 @@ def _git_audit_env() -> dict[str, str]:
 
     脱敏判据与隔离后端同源（``core.secrets.is_secret_name``），不另抄一份正则。
     """
-    from core.secrets import is_secret_name
+    from core.secrets import inherited_child_environment
 
-    env = {k: v for k, v in os.environ.items() if not is_secret_name(k)}
+    env = inherited_child_environment()
     env.update({
         "GIT_CONFIG_NOSYSTEM": "1",      # 不读 /etc/gitconfig
         "GIT_CONFIG_GLOBAL": os.devnull,  # 不读 ~/.gitconfig
@@ -2377,13 +2217,12 @@ _SCOPE_GUARD_EVENT = {
 # Source baselines, framework state, ambiguous role contracts and poisoned
 # trees are hard stops as well.
 _SCOPE_APPROVAL_SCOPES = frozenset({
-    "protected_global_env", "protected_dependency", "protected_path_role",
-    "unknown_absolute", "unresolved_target", "path_capability_required",
+    "protected_global_env", "unknown_absolute", "unresolved_target",
+    "path_capability_required",
 })
 
-# Approving one of these grants nothing beyond this command: the target is a
-# global environment, a read-only role someone declared deliberately, or a
-# path that the human explicitly elected to register for this run.
+# An actual unknown-path grant may register only that precise directory.
+# Explicit readonly roles are not changed by an ordinary scope approval.
 _SCOPE_REGISTRABLE = frozenset({
     "unknown_absolute", "path_capability_required",
 })
@@ -2394,9 +2233,9 @@ _NON_BYPASSABLE_ROUTE_SCOPES = frozenset({
     "unknown_absolute", "unresolved_target", "path_capability_required",
     "invalid_path_role_contract",
     "ambiguous_path_role", "container_only", "protected_path_role",
-    "protected_framework_state",
+    "protected_dependency", "protected_framework_state",
     "protected_source_tree", "outside_project_workspace", "unknown_relative",
-    "remote_path_not_declared", "unversioned_source_worktree",
+    "remote_path_not_declared",
 })
 _APPROVED_ROOT_ROLE = "approved_write_root"
 _PENDING_REGISTRATION_KEY = "_scope_guard_pending_registration"
@@ -2533,15 +2372,8 @@ def _scope_guard_authorization(
     from shared.lib import dangerous_commands as _danger
     if _danger.bypass_enabled():
         return False, None
-    risk_mode = "python" if kind == "python" else "shell"
-    highrisk = bool(_danger.match_high_risk(cmd, mode=risk_mode))
-    # For a high-risk command the existing framework confirmation must see the
-    # original command so the unified high-risk gate can consume the same
-    # approval.  Ordinary path approvals use a richer node-local key that
-    # includes cwd/target/scope and cannot widen to another path.
-    approval_text = (
-        cmd if highrisk else _scope_authorization_text(
-            kind=kind, cmd=cmd, cwd=cwd, target=target, scope=scope, op=op))
+    approval_text = _scope_authorization_text(
+        kind=kind, cmd=cmd, cwd=cwd, target=target, scope=scope, op=op)
     if _danger.is_confirmed(state, approval_text):
         registered = None
         if scope in _SCOPE_REGISTRABLE:
@@ -5550,6 +5382,17 @@ def _check_bash_path_effects(
     from shared.lib import dangerous_commands as danger
     remote_lookup_heads: list[str] = []
     for op, target in effects:
+        if not remote and target in {UNRESOLVED, REMOTE_SCRATCH}:
+            # Static uncertainty grants no path and removes no OS protection.
+            # Local code remains inside the already assigned physical domain;
+            # do not replace the removed parser gate with a scope approval.
+            try:
+                state.append_transcript("bash_path_observation_unresolved",
+                    op=op, target=target, cmd_preview=cmd[:200],
+                    authoritative_for_permissions=False)
+            except Exception:
+                pass
+            continue
         if op == "remote_path_lookup":
             # 裸命令名靠远端 PATH：放行 + 留痕，绝不参与拒绝——提交机上
             # 无法证明远端 PATH，硬拒只会逼出更差的绝对路径写死。
@@ -5562,19 +5405,6 @@ def _check_bash_path_effects(
                 target, state, remote=remote
             )
         if scope == "safe":
-            vc_error = _worktree_requires_version_control(target, state)
-            if vc_error:
-                return _scope_guard_error(
-                    cmd, "unversioned_source_worktree", vc_error, target,
-                    state=state, op=op)
-            if (allow_authorization and any(
-                    role.role == "source_worktree_root"
-                    for role in matching_path_roles(target, state))):
-                confirmation = _source_write_confirmation(
-                    state, kind="bash", text=cmd, cwd=cwd, target=target,
-                    op=op, preview=cmd)
-                if confirmation is not None:
-                    return confirmation
             continue
         if allow_authorization:
             approved, approval = _scope_guard_authorization(
@@ -5633,42 +5463,6 @@ def _scope_guard_bash(state: Any, cmd: str, cwd: str | None = None,
     """Validate the declared path-role contract without interpreting Bash text."""
     del cmd, cwd, remote
     return _path_role_contract_block(state)
-
-
-def _source_write_confirmation(
-        state: Any, *, kind: str, text: str, cwd: str | None,
-        target: str, op: str | None, preview: str | None = None,
-) -> dict | None:
-    """Ask once before mutating an approved source worktree.
-
-    This is deliberately a tool gate, not a prompt instruction.  A high-risk
-    source edit reuses that command's high-risk approval key, so it still
-    pauses only once; ordinary source edits receive a target-bound one-shot
-    authorization.
-    """
-    from shared.lib import dangerous_commands as danger
-    from .execution_guard import classify_high_risk
-
-    if danger.bypass_enabled():
-        return None
-    highrisk = classify_high_risk(text, mode="python" if kind == "python" else "shell")
-    approval_text = (
-        text if highrisk else _scope_authorization_text(
-            kind=kind, cmd=text, cwd=cwd, target=target,
-            scope="source_worktree_modification", op=op))
-    if danger.is_confirmed(state, approval_text):
-        try:
-            state.append_transcript(
-                "source_worktree_write_confirmed", target=target, op=op,
-                authorization_key=approval_text, highrisk_category=highrisk)
-        except Exception:
-            pass
-        return None
-    return _scope_guard_error(
-        text, "source_worktree_modification",
-        "source changes require an auditable patch and one-time approval", target,
-        state=state, kind=kind, op=op, preview=preview,
-        approval_required=True, approval_text=approval_text)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -8414,7 +8208,9 @@ def _python_route_action(
         if effect_projection is not None
         else _python_has_direct_archive_unpack(code)
     )
-    if requirements or has_archive_unpack:
+    # Dependency preparation has its own actual environment service; a list
+    # of distributions is not an execution-method or legacy route permit.
+    if has_archive_unpack:
         effects.add("environment_change")
     return {
         "tool": "safe_execute_python",
@@ -8600,7 +8396,7 @@ def _finish_route_attempt(
     result: dict[str, Any] | None = None,
     error: BaseException | None = None,
 ) -> dict[str, Any] | None:
-    if _v3_ready(state):
+    if _v3_ready(state) or (isinstance(result, dict) and result.get("outcome") == "unknown"):
         return None
     try:
         try:
@@ -8925,85 +8721,32 @@ def _bash_static_validity_block(
     *,
     expected_duration_s: int | None,
     check_after_seconds: int | None,
+    tool_name: str = "safe_run_bash",
 ) -> dict[str, Any] | None:
-    """纯静态/身份检查；不解析 cwd、不创建目录、不启动进程。"""
-    from shared.lib import dangerous_commands as danger
-
-    boundary = danger.match_boundary_violation(cmd, mode="shell")
-    if boundary:
+    """Record optional source analysis; retain only explicit external ownership."""
+    del expected_duration_s, check_after_seconds
+    observations: dict[str, Any] = {}
+    try:
+        bash_decision = _te.classify_bash_execution(cmd)
+        analyzer_reason = (_te.bash_analyzer_unavailable_reason()
+                           or bash_decision.analysis.analyzer_unavailable)
+        if analyzer_reason:
+            observations["analyzer_unavailable"] = analyzer_reason
+        embedded = _embedded_shell_launcher(bash_decision.analysis)
+        if embedded is not None:
+            observations["embedded_process_launcher"] = list(embedded)
+        if bash_decision.unverifiable_execution:
+            observations["static_uncertainty"] = bash_decision.uncertainty_kind or "unknown"
+    except Exception as exc:
+        observations["analyzer_error"] = f"{type(exc).__name__}: {exc}"
+        bash_decision = None
+    if observations:
         try:
-            state.append_transcript(
-                "boundary_write_blocked",
-                tool="safe_run_bash",
-                cmd_preview=cmd[:200],
-                category=boundary,
-            )
+            state.append_transcript("bash_static_observations", tool=tool_name,
+                                    cmd_preview=cmd[:200], observations=observations,
+                                    authoritative_for_permissions=False)
         except Exception:
             pass
-        return {
-            "status": "error",
-            "error": danger.BOUNDARY_DENY_MESSAGE.format(category=boundary),
-        }
-
-    bash_decision = _te.classify_bash_execution(cmd)
-    analyzer_reason = (
-        _te.bash_analyzer_unavailable_reason()
-        or bash_decision.analysis.analyzer_unavailable
-    )
-    if analyzer_reason is not None:
-        try:
-            state.append_transcript(
-                "bash_semantic_analyzer_unavailable",
-                tool="safe_run_bash",
-                reason=analyzer_reason,
-                cmd_preview=cmd[:200],
-            )
-        except Exception:
-            pass
-        return {
-            "status": "error",
-            "error": (
-                "Experiment Bash 语义分析器不可用，命令未执行："
-                f"{analyzer_reason}。这是框架运行时依赖/部署配置缺失；"
-                "experiment 不得安装或修改全局 Python 环境。请如实 report_blocker，"
-                "由 framework owner 在部署依赖中提供 tree-sitter 与 "
-                "tree-sitter-bash 后重试。"
-            ),
-            "blocker": {
-                "kind": "bash_semantic_analyzer_unavailable",
-                "reason": analyzer_reason,
-                "suggested_owner": "framework",
-                "node_action": "report_blocker_do_not_modify_global_environment",
-            },
-        }
-
-    embedded_launcher = _embedded_shell_launcher(bash_decision.analysis)
-    if embedded_launcher is not None:
-        program, option = embedded_launcher
-        try:
-            state.append_transcript(
-                "embedded_process_launcher_blocked",
-                tool="safe_run_bash",
-                program=program,
-                option=option,
-                cmd_preview=cmd[:200],
-            )
-        except Exception:
-            pass
-        return {
-            "status": "error",
-            "reason": "embedded_process_launcher",
-            "error": (
-                "⛔ 命令未执行：检测到会在查询工具内部再次派生任意进程的"
-                f"选项（{program} {option}）。请移除该选项；需要执行独立程序时"
-                "必须把真实入口写成可审查的路线步骤并进入受管执行器。"
-            ),
-            "blocker": {
-                "kind": "embedded_process_launcher",
-                "program": program,
-                "option": option,
-            },
-        }
 
     # 判决拆除·第三波（sb:3631 降格 / sb:3650 删，2026-09-02）：
     #   - nohup/setsid/行尾 &/disown/裸 sbatch：不在这里新增预测性拒绝；原生后端
@@ -9015,12 +8758,12 @@ def _bash_static_validity_block(
     # ssh / pdsh / kubectl exec / docker / systemd-run / tmux / screen / at 这类
     # 外部控制面把执行搬到受管边界之外，本 run 的容器收不了它、账本也看不见它 ——
     # 那不是"预测会孤儿化"，是确定的边界逃逸（A 类）。这一支保留拦截。
-    if (bash_decision.analysis.external_control
+    if (bash_decision is not None and bash_decision.analysis.external_control
             == _bash_semantics.EXTERNAL_CONTROL_EFFECT):
         try:
             state.append_transcript(
                 "external_control_launch_blocked",
-                tool="safe_run_bash",
+                tool=tool_name,
                 cmd_preview=cmd[:200],
             )
         except Exception:
@@ -9030,47 +8773,13 @@ def _bash_static_validity_block(
             "error": (
                 "⛔ 不允许通过 ssh、pdsh、kubectl exec、docker、systemd-run、"
                 "tmux/screen、at/batch 等外部控制面把执行搬到 experiment 的受管"
-                "边界之外：本 run 的容器与账本都管不到那边的进程。远端/受管作业"
-                "请使用 submit_job（先 dry_run，再真实提交），提交后用 job_status "
-                "确认一次，再由 external-job handoff 交接。"
+                "边界之外：当前本地执行器不能拥有或回收那边的进程。请使用平台提供的"
+                "受管远端执行入口并绑定已授权的实际目标；需要跨调用存活的任务使用 "
+                "submit_job。通过现有状态读取或取消入口处理原动作，由原 owner 保留"
+                "作业身份、恢复与收尾责任。"
             ),
             "blocker": {"kind": "unmanaged_background_launch"},
         }
-    if bash_decision.unverifiable_execution:
-        uncertainty = bash_decision.uncertainty_kind or "unknown"
-        blocker_kind = (
-            "bash_parse_error"
-            if uncertainty == "parse_error"
-            else "unverifiable_dynamic_execution"
-        )
-        detail = (
-            "命令不是可可靠解析的 Bash 语法"
-            if uncertainty == "parse_error"
-            else "可执行命令头或 shell 代码来自运行时数据，无法静态确定"
-        )
-        try:
-            state.append_transcript(
-                "bash_execution_unverifiable",
-                tool="safe_run_bash",
-                uncertainty_kind=uncertainty,
-                cmd_preview=cmd[:200],
-            )
-        except Exception:
-            pass
-        return {
-            "status": "error",
-            "reason": blocker_kind,
-            "error": (
-                "⛔ Bash 命令未执行：" + detail + "。"
-                "这不表示检测到了后台任务或 srun。请把命令头改为静态字面量、"
-                "内联可审查的静态 shell payload，或使用对应的结构化专用工具。"
-            ),
-            "blocker": {
-                "kind": blocker_kind,
-                "uncertainty_kind": uncertainty,
-            },
-        }
-
     # 判决拆除·第三波（te:247 降格，2026-09-02）：「声明 expected_duration_s>=600
     # 就必须走 submit_job」是路线仪式，不是不可逆损害。长命令照跑（受 timeout 与
     # 沙盒 walltime 约束），由调用处见证 managed_submission_recommended。
@@ -9121,11 +8830,11 @@ def _declared_workdir(cwd: str | None, workdir: str | None) -> tuple[str | None,
 
 async def _safe_run_bash(state: Any, cmd: str, timeout: int = 600,
                          cwd: str | None = None, workdir: str | None = None, **kw: Any) -> dict:
-    """boundary deny → scope guard → 高危门 → build gate → 自执行落盘。
+    """Physical boundary and capability checks precede the ordinary executor.
 
-    顺序原则：确定性节点边界检查（scope_guard）先于交互式框架门——
-    对基线/框架状态等不可授权边界直接拒绝；对可由 owner 承担的环境路径，
-    scope_guard 先发路径级一次性 pause，批准后再进入高危门，避免重复授权。
+    Authorized local code does not request additional approval based on command
+    words. Scope grants, protected sources/framework state, read-only limits and
+    managed external effects retain their existing authority.
 
     bypass 模式（平台级产品语义）：
     `--bypass-permissions` 只让精确、可人工授权的环境 scope 与确认门让路，
@@ -9400,23 +9109,10 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int = 600,
                 _bypass_note("runtime_preflight_bypassed")
             else:
                 return abi_block
-        # 超时熔断：首次同步超时后，后续同步重试必须切换到受管提交。
-        # 排在高危门之前：要拒的命令别先弹 pause 白耗一次用户批准。
-        timeout_block = _te.check_sync_block(state, tool="safe_run_bash", cmd=cmd)
-        if timeout_block is not None:
-            # A previously timed-out foreground job has no durable identity.
-            # This is a route-validity block, never a bypass permission.
-            return timeout_block
         route_block = _enforce_route_context(
             state, route_action, route_decision, phase="pre_spawn")
         if route_block is not None:
             return route_block
-        gate_block = _unified_highrisk_gate(
-            state, cmd, mode="shell", tool="safe_run_bash", kind="bash",
-            cwd=cwd)
-        if gate_block is not None:
-            # bypass 时统一门内部已直跑留痕、不会返回 block；此分支仅普通模式可达
-            return gate_block
     # canonical 路线把 configure/build 作为高后果步骤时，必须先把用户给出的
     # 资源预算提交为现有 build_resource_plan。它是有效性/宿主保护门，不受 bypass
     # 影响，也必须发生在 route_step_bound 和任何 spawn 之前。
@@ -9527,9 +9223,6 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int = 600,
         raise
     route_result_block = _finish_route_attempt(
         state, route_binding, result=_physical_execution_outcome(result))
-        # 转发分支不经过 _exec_and_log，cd 加固要在这里自己做一次。
-        # 转发分支：builtin _run_bash 内部还有一道框架门会对 pipefail_cmd 再判。
-        # 统一门已放行的命中命令需预标记确认，防止同一命令被二次 pause。
     if execution_witness and isinstance(result, dict):
         # 降格后的前置检查结论随结果一起返回（记录带整个命题，含不利的那半）。
         result["execution_witness"] = execution_witness
@@ -9592,6 +9285,35 @@ _INPUT_PACKAGE_ARTIFACT_SCHEMA = {
     ),
 }
 
+def _recover_bounded_command(tool, arguments, *, state=None, tool_call_id=None):
+    """Return the original physical result when Core lost this command's response."""
+    from core.approvals import invocation_arguments_digest
+    from nodes.experiment.tools import action_boundary, ledger
+
+    anchor = getattr(state, "_tool_dispatches", {}).get(tool_call_id)
+    if not anchor:
+        return None
+    expected = {"tool": tool, "run_id": state.run_id, "tool_call_id": tool_call_id,
+                "dispatch_anchor": anchor, "arguments_sha256": invocation_arguments_digest(arguments)}
+    led = ledger.open_ledger(state, write=False)
+    records = action_boundary.reobserve_unsettled_actions(state, led, led.records())
+    exits = {row["action_id"]: (row.get("exit_code"), row["observation_source"], row.get("state"))
+             for row in records if row.get("observation_source") in {"process_tree_reobserved", "process_tree_settlement"}
+             and all((row.get("original_dispatch") or {}).get(k) == v for k, v in expected.items())}
+    if not exits:
+        # An ordinary settled action already had a valid native receipt when its ACK was lost.
+        actions = {row["action_id"]: row for row in ledger.project_actions(records) if row.get("tool") == tool}
+        confirmed = action_boundary.confirmed_process_exits(state, actions, dispatch=expected)
+        exits = {action: (receipt["payload_returncode"], source, actions[action].get("state"))
+                 for action, (receipt, source) in confirmed.items()}
+    if len(exits) != 1:
+        return None
+    action, (code, source, recorded_state) = next(iter(exits.items()))
+    return {"result": {"status": "process_exited", "returncode": code, "action_state": recorded_state,
+                       "action_id": action, "safe_to_retry": False, "observation_source": source,
+                       "note": "Only the original process exit was recovered. Original files and tool output remain in the run."}}
+
+
 _orig_def = _REGISTRY.tools.get("run_bash")
 if _orig_def is not None:
     _safe_schema = dict(_orig_def.parameters_schema or {})
@@ -9626,6 +9348,7 @@ if _orig_def is not None:
     register_tool(_dc.replace(
         _orig_def,
         name="safe_run_bash",
+        interrupted_recovery=partial(_recover_bounded_command, "safe_run_bash"),
         description=(
             '执行一条有界、同步的 shell 命令：探查、配置、小构建、跑一次、读日志。timeout 是硬边界，到期终止整棵进程树。写只落在框架给你的可写根里（一页纸列了），baseline 只读。会活过本次调用的东西（真正的构建、simulation、并行启动器、长任务）用 submit_job 交给调度器，它们需要作业身份。你不需要为一条命令做任何登记：框架自己记它做了什么、写了什么。'
         ),
@@ -9636,6 +9359,7 @@ else:  # pragma: no cover —— 框架未先注册时的兜底（理论不该�
     register_tool(
         ToolDefinition(
             name="safe_run_bash",
+            interrupted_recovery=partial(_recover_bounded_command, "safe_run_bash"),
             description=(
                 "执行有界同步 shell 诊断；timeout 到期会终止进程树。真正的构建、"
                 "simulation 与启动器使用 submit_job。"
@@ -9712,18 +9436,6 @@ async def _safe_write_file(state: Any, path: str, content: str,
             "invalid_path_role_contract", "; ".join(contract["errors"]))
     else:
         scope, reason = _classify_write_path(resolved_target, state, core_file_write=True)
-    if scope == "safe":
-        vc_error = _worktree_requires_version_control(target, state)
-        if vc_error:
-            scope, reason = "unversioned_source_worktree", vc_error
-        elif any(role.role == "source_worktree_root"
-                 for role in matching_path_roles(target, state)):
-            confirmation = _source_write_confirmation(
-                state, kind="write_file", text=f"write_file(path={path!r})",
-                cwd=base, target=target, op="write_file",
-                preview=f"write_file(path={path!r})")
-            if confirmation is not None:
-                return confirmation
     if scope != "safe":
         from shared.lib import dangerous_commands as _danger
         if not _danger.bypass_enabled():
@@ -9878,7 +9590,7 @@ if _orig_wf_def is not None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# execute_python 覆盖 —— Python 源码里的等价高危操作
+# execute_python 覆盖 —— 有界 Python、实际 scope 与执行事实
 # ─────────────────────────────────────────────────────────────────────────────
 
 _PY_PATH_WRITE_METHODS = frozenset({
@@ -10016,8 +9728,8 @@ def _python_direct_write_targets_from_tree(
     """Extract positive direct-write operands from an existing syntax tree.
 
     ``subprocess`` and ``os.system`` deliberately do not appear here: their
-    argv/source text is not a filesystem-write declaration. They remain under
-    the framework's high-risk shell-out gate. This separation prevents a
+    argv/source text is not a filesystem-write declaration. Their actual
+    capabilities and child lifecycle belong to the executor. This prevents a
     read-only probe such as ``subprocess.run(['/usr/bin/python', '--version'])``
     from being misreported as a write to ``/usr``.
 
@@ -10104,26 +9816,6 @@ def _scope_guard_python(
             state=state, kind="python", preview=code)
     if not targets and not has_dynamic_target:
         return None
-    for role in collect_path_roles(state):
-        targets_in_worktree = any(_under(target, role.path) for target in targets)
-        cwd_in_worktree = bool(cwd and _under(os.path.abspath(str(cwd)), role.path))
-        if (role.role == "source_worktree_root" and targets_in_worktree
-                and Path(role.path).exists()
-                and not (Path(role.path) / ".git").exists()
-                and "fix_source" not in code and "SourceFixer" not in code):
-            return _scope_guard_error(
-                "execute_python", "unversioned_source_worktree",
-                "direct Python writes to source_worktree_root require a Git "
-                "worktree; use diagnose.fix_source for an automatically "
-                "recorded patch on non-Git source",
-                role.path, state=state, kind="python", preview=code)
-        if role.role == "source_worktree_root" and (
-                targets_in_worktree or (has_dynamic_target and cwd_in_worktree)):
-            confirmation = _source_write_confirmation(
-                state, kind="python", text=code, cwd=cwd, target=role.path,
-                op="python_write", preview=code)
-            if confirmation is not None:
-                return confirmation
     for target in targets:
         scope, reason = _classify_write_path(target, state)
         if scope == "safe":
@@ -10274,340 +9966,7 @@ def _python_process_launches(code: str) -> list[str]:
     return list(_project_python_effects(code).process_launches)
 
 
-def _with_no_child_process_audit(code: str) -> str:
-    """审计钩子兜住派生进程，并保留 AF_UNIX 之外的网络拒绝。"""
-    preamble = (
-        "import socket as _hf_socket\n"
-        "import sys as _hf_sys\n"
-        # Windows 上 socket 没有 AF_UNIX —— 直接引用它会在钩子里抛 AttributeError，
-        # 把"只放行 AF_UNIX"变成"每次 socket 都以无关报错炸"。getattr 回落到 None：
-        # 于是 `family != None` 恒真 → Windows 上一律禁 socket（更紧，正确）。
-        "_hf_af_unix = getattr(_hf_socket, \"AF_UNIX\", None)\n"
-        "def _hf_reject_child_process(event, args, _blocked=frozenset({"
-        "\"subprocess.Popen\", \"os.system\", \"os.exec\", "
-        "\"os.posix_spawn\", \"os.fork\", \"os.forkpty\", "
-        "})):\n"
-        "    if event in _blocked:\n"
-        "        raise PermissionError("
-        "\"safe_execute_python forbids child-process creation: \" + event)\n"
-        "    if event == \"socket.__new__\" and ("
-        "len(args) < 2 or args[1] != _hf_af_unix):\n"
-        "        raise PermissionError("
-        "\"safe_execute_python only permits AF_UNIX sockets\")\n"
-        "    if event in {\"socket.connect\", \"socket.bind\"} and ("
-        "not args or getattr(args[0], \"family\", None) != _hf_af_unix):\n"
-        "        raise PermissionError("
-        "\"safe_execute_python only permits AF_UNIX sockets\")\n"
-        "    if event == \"socket.getaddrinfo\":\n"
-        "        raise PermissionError("
-        "\"safe_execute_python forbids network name resolution\")\n"
-        "_hf_sys.addaudithook(_hf_reject_child_process)\n"
-    )
-    return preamble + code
-
-
-def _python_sqlite_reason_path_analysis(
-    code: str,
-    cwd: str | None,
-    *,
-    effect_projection: PythonEffectProjection | None = None,
-) -> tuple[list[Path], bool]:
-    """Return paths only when SQLite use is complete enough for reason attribution.
-
-    This conservative AST pass protects the optional run-root reason label. It
-    must never gate generic SQLite recovery guidance; runtime SQLite errors get
-    that guidance even when this analysis is incomplete.
-
-    SQLite often omits the database path from its error, so readonly-failure
-    attribution cannot rely on stderr alone.  Track the module/connect
-    capability through direct attributes, ``dbapi2``, ``getattr`` and simple
-    name aliases.  Any structured alias, argument/return escape, dynamic
-    lookup or shadowed binding makes the result incomplete instead of guessed.
-    """
-    if effect_projection is None:
-        try:
-            tree = ast.parse(code)
-        except (SyntaxError, TypeError, ValueError):
-            return [], False
-    else:
-        tree = effect_projection.syntax_tree
-        if tree is None:
-            return [], False
-
-    module_capability = "sqlite-module"
-    connect_capability = "sqlite-connect"
-    aliases: dict[str, str] = {}
-    complete = True
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for item in node.names:
-                if item.name not in {"sqlite3", "sqlite3.dbapi2"}:
-                    continue
-                aliases[item.asname or "sqlite3"] = module_capability
-        elif isinstance(node, ast.ImportFrom) and node.module in {
-            "sqlite3", "sqlite3.dbapi2",
-        }:
-            for item in node.names:
-                if item.name == "*":
-                    complete = False
-                    continue
-                if item.name == "connect":
-                    aliases[item.asname or item.name] = connect_capability
-                elif item.name == "dbapi2":
-                    aliases[item.asname or item.name] = module_capability
-
-    def capability(node: ast.AST | None) -> str | None:
-        if isinstance(node, ast.Name):
-            return aliases.get(node.id)
-        if isinstance(node, ast.Attribute):
-            base = capability(node.value)
-            if base == module_capability and node.attr == "dbapi2":
-                return module_capability
-            if base == module_capability and node.attr == "connect":
-                return connect_capability
-            return None
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "getattr"
-            and len(node.args) >= 2
-            and capability(node.args[0]) == module_capability
-        ):
-            attribute = _python_literal_path(node.args[1])
-            if attribute == "dbapi2":
-                return module_capability
-            if attribute == "connect":
-                return connect_capability
-        return None
-
-    # Simple aliases are common (``open_db = sqlite3.connect``).  Resolve
-    # those to a fixed point.  Structured targets are deliberately not aliases:
-    # their capability reference is caught as an escape by the audit below.
-    assignments = [
-        node for node in ast.walk(tree)
-        if isinstance(node, (ast.Assign, ast.AnnAssign))
-    ]
-    for _iteration in range(len(assignments) + 1):
-        changed = False
-        for node in assignments:
-            value_node = node.value
-            value_capability = capability(value_node)
-            if value_capability not in {module_capability, connect_capability}:
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                if (
-                    isinstance(target, ast.Name)
-                    and aliases.get(target.id) != value_capability
-                ):
-                    aliases[target.id] = value_capability
-                    changed = True
-        if not changed:
-            break
-
-    parents = {
-        child: parent
-        for parent in ast.walk(tree)
-        for child in ast.iter_child_nodes(parent)
-    }
-
-    def is_simple_alias_value(node: ast.AST, parent: ast.AST | None) -> bool:
-        if isinstance(parent, ast.Assign) and parent.value is node:
-            return bool(parent.targets) and all(
-                isinstance(target, ast.Name) for target in parent.targets
-            )
-        return bool(
-            isinstance(parent, ast.AnnAssign)
-            and parent.value is node
-            and isinstance(parent.target, ast.Name)
-        )
-
-    def module_reference_is_consumed(
-        node: ast.AST,
-        parent: ast.AST | None,
-    ) -> bool:
-        if (
-            isinstance(parent, ast.Attribute)
-            and parent.value is node
-            and parent.attr in {"connect", "dbapi2"}
-        ):
-            return True
-        if (
-            isinstance(parent, ast.Call)
-            and isinstance(parent.func, ast.Name)
-            and parent.func.id == "getattr"
-            and parent.args
-            and parent.args[0] is node
-            and len(parent.args) >= 2
-            and _python_literal_path(parent.args[1]) in {"connect", "dbapi2"}
-        ):
-            return True
-        return is_simple_alias_value(node, parent)
-
-    # Every reference to either capability must have a locally understood
-    # consumer.  Merely finding one well-formed call is insufficient if another
-    # reference escapes into a tuple, mapping, callback, return value, etc.
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            # Binding targets are audited for exact capability-preserving
-            # assignment in the shadow/rebind pass below.
-            continue
-        node_capability = capability(node)
-        if node_capability is None:
-            continue
-        parent = parents.get(node)
-        if node_capability == module_capability:
-            if not module_reference_is_consumed(node, parent):
-                complete = False
-        elif not (
-            isinstance(parent, ast.Call) and parent.func is node
-        ) and not is_simple_alias_value(node, parent):
-            complete = False
-
-    # Rebinding or lexical shadowing of a tracked name makes the simple alias
-    # table non-authoritative.  Fail closed rather than attempting scope/value
-    # flow in this recovery-only diagnostic.
-    for node in ast.walk(tree):
-        if isinstance(node, ast.arg) and node.arg in aliases:
-            complete = False
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if node.name in aliases:
-                complete = False
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            if node.id not in aliases:
-                continue
-            parent = parents.get(node)
-            if isinstance(parent, (ast.Assign, ast.AnnAssign)):
-                value_capability = capability(parent.value)
-                if value_capability == aliases[node.id]:
-                    continue
-            complete = False
-
-    paths: list[Path] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        if capability(node.func) != connect_capability:
-            continue
-        database_node = node.args[0] if node.args else None
-        if database_node is None:
-            database_node = next(
-                (item.value for item in node.keywords if item.arg == "database"),
-                None,
-            )
-        value = _python_literal_path(database_node) if database_node else None
-        if value is None:
-            complete = False
-            continue
-        if value.startswith("file:"):
-            value = unquote(urlsplit(value).path)
-        if not value:
-            complete = False
-            continue
-        if value == ":memory:":
-            continue
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            if not cwd:
-                continue
-            path = Path(cwd) / path
-        try:
-            path = path.resolve(strict=False)
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if path not in paths:
-            paths.append(path)
-    return paths, complete and bool(paths)
-
-
-def _sqlite_readonly_recovery(
-    sqlite_paths: Sequence[Path],
-    scratch_tmp: str | Path | None,
-    *,
-    paths_complete: bool,
-) -> str:
-    """Build safe guidance without making path attribution a prerequisite.
-
-    SQLite may need to update a rollback journal even for a logical read. A
-    readonly-class SQLite error therefore always gets recovery guidance. Paths
-    passed here have already been confined to declared run roots. Incomplete
-    analysis may enrich the message with extant candidates, but never decides
-    whether the generic guidance is present.
-    """
-    scratch_display = str(
-        scratch_tmp or "<run_root>/.python-scratch/tmp"
-    )
-    path_details: list[str] = []
-    path_label = (
-        "数据库真实路径" if paths_complete else "候选数据库真实路径"
-    )
-    for database in sqlite_paths:
-        companions: list[Path] = []
-        for suffix in ("-journal", "-wal", "-shm"):
-            companion = Path(f"{database}{suffix}")
-            # SQLite sidecars are regular files. Do not follow a sidecar
-            # symlink, which could cross the already-validated root boundary.
-            if not companion.is_symlink() and companion.is_file():
-                companions.append(companion)
-        if not database.is_file() and not companions:
-            continue
-        if companions:
-            path_details.append(
-                f"{path_label} {database}；已检测到伴随文件："
-                + "、".join(str(path) for path in companions)
-                + "。"
-            )
-        else:
-            path_details.append(
-                f"{path_label} {database}；当前未检测到 -journal/-wal/-shm。"
-            )
-    observed_paths = "".join(path_details)
-    return (
-        "SQLite 遇到只读类错误。"
-        f"{observed_paths}"
-        "先检查数据库真实路径旁是否存在 -journal/-wal/-shm 伴随文件；只要"
-        "任一存在，禁止使用 immutable=1，因为它会忽略伴随文件并可能静默"
-        "读取未提交状态。请用 safe_run_bash 将数据库和实际存在的 "
-        f"-journal/-wal/-shm 一起 cp 到 {scratch_display}/（这是 Python "
-        "$TMPDIR 的字面路径），再由 Python 从 $TMPDIR 打开副本，让 SQLite "
-        "完成恢复。只有确认数据库已干净关闭且真实路径旁没有任何伴随文件"
-        "时，才可用 URI mode=ro&immutable=1 只读打开。正式写入请改用 "
-        "submit_job。"
-    )
-
-
-def _readonly_error_literal_paths(detail: str, cwd: str | None) -> list[Path]:
-    """Extract only paths explicitly attached to an OS readonly error."""
-    paths: list[Path] = []
-    pattern = re.compile(
-        r"(?:Read-only file system|Permission denied|\[Errno 30\]|\[Errno 13\])"
-        r"[^\n'\"]*['\"]([^'\"\n]+)['\"]"
-    )
-    for value in pattern.findall(detail):
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            if not cwd:
-                continue
-            path = Path(cwd) / path
-        try:
-            path = path.resolve(strict=False)
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if path not in paths:
-            paths.append(path)
-    return paths
-
-
-def _python_resource_envelope(
-    result: dict[str, Any],
-    *,
-    scientific_primary: bool = False,
-    code: str = "",
-    cwd: str | None = None,
-    run_roots: Sequence[str | Path] = (),
-    scratch_tmp: str | Path | None = None,
-    effect_projection: PythonEffectProjection | None = None,
-) -> dict[str, Any]:
+def _python_resource_envelope(result: dict[str, Any]) -> dict[str, Any]:
     """把通用 supervisor 的历史 ``build_*`` 标签映射为 Python 终态。"""
     reason = str(result.get("reason") or "")
     if reason.startswith("build_"):
@@ -10626,115 +9985,15 @@ def _python_resource_envelope(
                 "无界构建", "无界 Python 执行")
     if result.get("required_action") == "analyze_build_behavior":
         result["required_action"] = "analyze_python_behavior"
-    if scientific_primary and result.get("status") == "error":
-        detail = "\n".join(str(result.get(field) or "") for field in (
-            "error", "stderr_tail", "stdout_tail"))
-        os_readonly_markers = (
-            "Read-only file system",
-            "Permission denied",
-            "[Errno 30]",
-            "[Errno 13]",
-        )
-        sqlite_readonly_markers = (
-            "attempt to write a readonly database",
-            "disk I/O error",
-            "unable to open database file",
-        )
-        canonical_roots = []
-        for value in run_roots:
-            try:
-                canonical_roots.append(Path(value).resolve(strict=False))
-            except (OSError, RuntimeError, ValueError):
-                continue
-        affected_paths = _readonly_error_literal_paths(detail, cwd)
-        sqlite_failure = any(
-            marker in detail for marker in sqlite_readonly_markers
-        )
-        sqlite_paths: list[Path] = []
-        sqlite_analysis_complete = False
-        if sqlite_failure:
-            sqlite_paths, sqlite_analysis_complete = (
-                _python_sqlite_reason_path_analysis(
-                    code, cwd, effect_projection=effect_projection)
-            )
-        explicit_os_error_in_run_root = any(
-            path == root or path.is_relative_to(root)
-            for path in affected_paths
-            for root in canonical_roots
-        )
-        all_sqlite_paths_in_run_root = bool(
-            sqlite_analysis_complete
-            and sqlite_paths
-            and all(
-                any(path == root or path.is_relative_to(root)
-                    for root in canonical_roots)
-                for path in sqlite_paths
-            )
-        )
-        attributed_to_run_root = (
-            all_sqlite_paths_in_run_root
-            if sqlite_failure
-            else explicit_os_error_in_run_root
-        )
-        if sqlite_failure:
-            sqlite_recovery_paths = [
-                path
-                for path in sqlite_paths
-                if any(
-                    path == root or path.is_relative_to(root)
-                    for root in canonical_roots
-                )
-            ]
-            result["recovery"] = _sqlite_readonly_recovery(
-                sqlite_recovery_paths,
-                scratch_tmp,
-                paths_complete=sqlite_analysis_complete,
-            )
-        if (
-            attributed_to_run_root
-            and (
-                sqlite_failure
-                or any(marker in detail for marker in os_readonly_markers)
-            )
-        ):
-            result.setdefault("reason", "scientific_primary_run_root_readonly")
-            if result.get("reason") != "scientific_primary_run_root_readonly":
-                return result
-            if not sqlite_failure:
-                result["recovery"] = (
-                    "scientific-primary 的 run_root 只读。临时文件请使用 tempfile，"
-                    "或让 numpy/matplotlib 等库函数直接写 Python $TMPDIR；复制现有"
-                    "文件请用 safe_run_bash cp 到 <run_root>/.python-scratch/tmp/。"
-                    "轻量 Python 的直接 open(..., 'w') / Path.write_text 会被前置门"
-                    "拒绝；正式实验写入请改用 submit_job。"
-                )
     return result
-
-
-def _managed_python_workload_block() -> dict[str, Any]:
-    return {
-        "status": "error",
-        "reason": "managed_python_workload_required",
-        "error": (
-            "safe_execute_python 只用于轻量、单进程诊断。依赖安装、正式科学"
-            "计算或声明会派生进程树的 Python 必须交给 safe_run_bash；"
-            "长任务使用 submit_job，以安装 PID、内存、时间和日志守卫。"
-        ),
-        "blocker": {
-            "kind": "managed_python_workload_required",
-            "node_action": "move_workload_to_managed_bash_or_submission",
-        },
-    }
 
 
 async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
                                cwd: str | None = None, workdir: str | None = None, **kw: Any) -> dict:
-    """scope/route/path → 高危门 → Core Docker RunAttempt。
+    """Scope and physical path authority precede Core's mandatory execution wall.
 
     顺序与 safe_run_bash 一致：确定性边界检查先于交互式框架门。
     bypass 只跳过可人工授权的环境类 scope；路径与路线有效性仍硬拒。"""
-    # ``requirements`` 已从工具 schema 删除：依赖安装不是轻量 Python 能力。
-    # 这里只兼容直接旧调用并给出结构化迁移提示，不把隐藏字段重新暴露给 LLM。
     try:
         from . import result_acceptance
     except ImportError:
@@ -10752,20 +10011,6 @@ async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
         return workdir_argument_error
     execution_params = kw.get("execution_params")
     effect_projection = _project_python_effects(code)
-    process_launches = list(effect_projection.process_launches)
-    if process_launches:
-        return {
-            "status": "error",
-            "reason": "unmanaged_python_process_launch",
-            "error": ("safe_execute_python 不负责派生外部进程或进程池；"
-                      "请将外部命令交给 safe_run_bash，长任务交给 submit_job。"),
-            "blocker": {
-                "kind": "unmanaged_python_process_launch",
-                "calls": process_launches,
-            },
-        }
-    if requirements:
-        return _managed_python_workload_block()
     try:
         from .input_admission import check_consumed_input
     except ImportError:
@@ -10792,15 +10037,6 @@ async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
         state, route_action, route_decision, phase="pre_materialization")
     if pre_materialization_block is not None:
         return pre_materialization_block
-    early_route_effects = {
-        str(item) for item in (route_decision.get("effective_effects") or [])
-    }
-    if (
-        route_decision.get("policy") == "formal_scientific_execution"
-        or "managed_lifecycle" in early_route_effects
-        or "scientific_execution" in early_route_effects
-    ):
-        return _managed_python_workload_block()
     workdir_resolution = "explicit" if explicit_cwd else "action_default"
     if not explicit_cwd:
         route_choice = _route_workdir_choice(state, route_decision)
@@ -10856,8 +10092,6 @@ async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
         )
         if execution_contract_block is not None:
             return execution_contract_block
-    if formal_scientific_action:
-        return _managed_python_workload_block()
     # 与 safe_run_bash 共享同一工作目录能力契约：不存在或角色无效
     # 直接拒绝；仅“语义角色已声明、但 Core 尚未授予 OS 写能力”可请求
     # 一次路径级批准，批准后立即重新解析，不能跳过验证。
@@ -10896,58 +10130,27 @@ async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
             # approved_write_root；其它 scope 不支持“批准后仍 EACCES”的
             # 虚假授权，因此也不服从全局 bypass。
             return scope_block
-        gate_block = _unified_highrisk_gate(
-            state, code, mode="python", tool="safe_execute_python", kind="python",
-            python_effects=effect_projection)
-        if gate_block is not None:
-            return gate_block
     python_sandbox_targets = list(python_write_targets)
     if python_has_dynamic_target and cwd:
         python_sandbox_targets.append(str(cwd))
 
     roles = collect_path_roles(state)
-    try:
-        try:
-            from .subprocess_policy import scientific_python_scratch_root
-        except ImportError:  # pragma: no cover - node runtime import style
-            from tools.subprocess_policy import scientific_python_scratch_root
-        strict_scratch = scientific_python_scratch_root(
-            state, require_exists=False)
-    except Exception as exc:
-        return _sandbox_roots_error(exc)
-    python_scratch_root = strict_scratch or (
-        Path(experiment_output_dir(state, "runtime", create=True))
-        / ".python-scratch"
-    )
+    python_scratch_root = Path(experiment_output_dir(state, "runtime", create=True)) / ".python-scratch"
     scratch_tmp = python_scratch_root / "tmp"
     scratch_cache = python_scratch_root / "cache"
+    # Host preparation uses the same real model write domain and explicit
+    # readonly roles. A path alias cannot turn cache setup into control IO.
+    from core.project_workspace import ProjectWorkspaceError, resolve_tool_path
     try:
-        for directory in (
-            scratch_tmp,
-            scratch_cache,
-            scratch_cache / "matplotlib",
-            scratch_cache / "pycache",
-        ):
-            directory.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        return {
-            "status": "error",
-            "reason": "python_scratch_unavailable",
-            "error": (
-                "轻量 Python 的 run-local 临时目录不可用，解释器未启动："
-                f"{type(exc).__name__}: {exc}"
-            ),
-            "blocker": {
-                "kind": "python_scratch_unavailable",
-                "path": str(python_scratch_root),
-            },
-        }
-    if strict_scratch is not None:
-        try:
-            python_scratch_root = scientific_python_scratch_root(
-                state, require_exists=True) or python_scratch_root
-        except Exception as exc:
-            return _sandbox_roots_error(exc)
+        for directory in (scratch_tmp, scratch_cache, scratch_cache / "matplotlib", scratch_cache / "pycache"):
+            resolved = resolve_tool_path(state, str(directory), write=True)
+            scope, why = _classify_write_path(resolved, state, core_file_write=True)
+            if scope != "safe":
+                raise PermissionError(f"{scope}: {why}")
+            resolved.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError, ProjectWorkspaceError) as exc:
+        return {"status": "error", "reason": "python_scratch_unavailable", "payload_spawned": False,
+                "error": f"Python scratch is outside the actual writable domain or unavailable: {exc}"}
 
     repo_root_path = Path(__file__).resolve().parents[3]
     wsl_python = uses_wsl_paths()
@@ -10998,6 +10201,24 @@ async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
     for name in _SAFE_PYTHON_THREAD_ENV:
         child_env[name] = str(_SAFE_PYTHON_THREAD_LIMIT)
 
+    # These caches are real payload write targets within the existing Core
+    # owned domain. Keep them in the common projection when cwd is an editable
+    # source sibling whose readonly overlay narrows a broader workspace root.
+    python_sandbox_targets.extend((str(scratch_tmp), str(scratch_cache)))
+
+    from shared.tools.library.python_exec import prepare_python_environment
+    prepared = await prepare_python_environment(
+        state, requirements, timeout=timeout, interpreter=python, pythonpath=child_env["PYTHONPATH"])
+    if prepared.get("status") != "success":
+        # The user's code has not run. Preserve any environment-installer spawn
+        # or unknown-owner facts rather than relabeling its effects as absent.
+        result = {**prepared, "code_executed": False}
+        result.setdefault("payload_spawned", False)
+        return result
+    python = prepared["interpreter"]
+    child_env.update(prepared.get("sandbox_environment") or {})
+    environment_receipt = prepared.get("environment") or {}
+
     try:
         python_roots = _sandbox_roots_for_payload(
             state, str(cwd), sandbox_profile="python",
@@ -11012,9 +10233,7 @@ async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
     if route_binding_error is not None:
         return route_binding_error
     try:
-        code_to_run = _with_no_child_process_audit(
-            _with_matplotlib_font_preamble(code)
-        )
+        code_to_run = _with_matplotlib_font_preamble(code)
         # WSL Bash receives command text. Core can translate argv executables,
         # but cannot replace a Windows interpreter embedded in that text.
         python_cmd = f"{shlex.quote(python)} -c {shlex.quote(code_to_run)}"
@@ -11035,15 +10254,9 @@ async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
             execution_params=execution_params,
             input_observation=input_observation,
         )
-        result = _python_resource_envelope(
-            result,
-            scientific_primary=strict_scratch is not None,
-            code=code,
-            cwd=str(cwd),
-            run_roots=run_roots,
-            scratch_tmp=scratch_tmp,
-            effect_projection=effect_projection,
-        )
+        result = _python_resource_envelope(result)
+        result["environment"] = environment_receipt
+        result["static_process_launch_hints"] = list(effect_projection.process_launches)
         result["workspace"] = str(cwd)
         result["python_memory_request_gb"] = _SAFE_PYTHON_MEMORY_GB
         result["python_memory_max_bytes"] = _SAFE_PYTHON_MEMORY_MAX_BYTES
@@ -11088,9 +10301,11 @@ if _orig_py_def is not None:
     }
     _safe_py_props["workdir"] = {"type": "string", "description": "Alias for cwd; both must specify the same directory if provided."}
     _safe_py_props.pop("stage", None)
-    _safe_py_props.pop("requirements", None)
+    _safe_py_props["requirements"] = {
+        "type": "array", "items": {"type": "string"},
+        "description": "Optional package/version declarations. The environment service probes the actual interpreter first, prepares missing dependencies when authorized, and returns the real environment receipt; no external job is required merely for dependencies."}
     _safe_py_props.pop("resource_profile", None)
-    _safe_py_props["execution_params"] = {"type": "object", "description": "Must exactly match frozen pre_registration.metadata.expected_params for a primary simulation."}
+    _safe_py_props["execution_params"] = {"type": "object", "description": "Scientific and runtime parameter declarations. Use {scientific_params: {...}, runtime_params: {...}}; preserve any caller-bound scientific commitments and record actual runtime choices."}
     _safe_py_props["input_package_artifact_id"] = _INPUT_PACKAGE_ARTIFACT_SCHEMA
     _safe_py_props["input_package_bindings"] = _INPUT_PACKAGE_BINDINGS_SCHEMA
     _safe_py_schema["properties"] = _safe_py_props
@@ -11101,9 +10316,12 @@ if _orig_py_def is not None:
     # 兜底所以没瘫痪，代价是 stage / execution_params 那层对账契约从未生效过）。
     register_tool(_dc.replace(
         _orig_py_def, name="safe_execute_python", internal_only=False,
+        interrupted_recovery=partial(_recover_bounded_command, "safe_execute_python"),
         description=(
-            "在受管隔离沙箱里执行一段有界、同步的 Python：轻量诊断、数据检查、小计算。"
-            "构建、simulation 与长任务用 submit_job。写只落在可写根里；框架自己记录它写了什么。"
+            "Execute bounded synchronous Python, including subprocess and multiprocessing, in the same actual filesystem/resource/process domain. "
+            "Scientific labels do not change permissions. Requirements use the environment service and return its actual receipt. "
+            "Persistent or independently managed work uses submit_job; timeout, cancellation and uncertain cleanup retain their actual outcomes. "
+            "Readonly sources and runtime control state remain protected."
         ),
         allowed_node_types=["experiment"],
         parameters_schema=_safe_py_schema), _safe_execute_python)
@@ -11112,8 +10330,9 @@ else:  # pragma: no cover —— 框架未先注册时的兜底
     register_tool(
         ToolDefinition(
             name="safe_execute_python",
+            interrupted_recovery=partial(_recover_bounded_command, "safe_execute_python"),
             description=(
-            '在受管隔离沙箱里执行一段有界、同步的 Python：轻量诊断、数据检查、小计算。构建、simulation 与长任务用 submit_job。写只落在可写根里；框架自己记录它写了什么。'
+            'Execute bounded synchronous Python, subprocess and Pool within the actual scope and shared lifecycle. Dependencies use the environment service; persistent managed work uses submit_job. Preserve real failures, readonly sources and runtime control state.'
         ),
             parameters_schema={
                 "type": "object",

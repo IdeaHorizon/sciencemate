@@ -43,13 +43,13 @@ def test_service_is_not_blocked_by_the_pending_flow_gate():
     from core.loader import node_owes_post_node_flow as _owes_post_node_flow
 
     assert _owes_post_node_flow("postprocess") is False
-    assert _owes_post_node_flow("writing") is True, "科学节点照旧欠审查"
+    assert _owes_post_node_flow("writing") is False, "作者也不欠自动审查许可"
     assert _owes_post_node_flow("_reviewer") is False, "系统节点从来不欠"
 
 
-def test_required_output_is_the_figure_record(figsvc):
-    """B 刀：唯一完成契约 = render_figure 铸出的 figure 记录。"""
-    assert figsvc.required_output_artifact_types == ["figure"]
+def test_figure_records_are_optional_navigation_not_a_file_delivery_license(figsvc):
+    assert figsvc.required_output_artifact_types == []
+    assert {"figure", "workspace_files"} <= set(figsvc.expected_outputs)
 
 
 def test_service_budget_is_not_a_science_budget(figsvc):
@@ -171,17 +171,21 @@ def test_figure_family_skills_are_on_the_shelf():
         assert (skills_root / family / "SKILL.md").is_file(), f"缺图型家族 skill：{family}"
 
 
-# ── writing 侧：从"自己画"改成"提需求" ───────────────────────────────────────
+# ── writing 侧：作者可委派研究与审读，图表仍有专业服务 ──────────────────────
 
 
-def test_writing_dispatches_instead_of_drawing(writing):
+def test_writing_has_figure_service_and_normal_research_dispatch(writing):
     names = {t.name for t in list_tools_for_node("writing", writing.tools, state=None)}
     assert [n for n in names if n.startswith("autoplot")] == [], (
         "画图工具已收回 —— 需求方提需求，不自己画"
     )
-    assert "request_figures" in names, "唯一派图口：框架按简报灌政策再转给图表服务"
-    assert "run_node" not in names, "不许绕过 request_figures 直接派（iter11：直接 run_node 的请求没带语言政策）"
-    assert writing.callable_nodes == ["postprocess"], "writing 只能派图表服务，不能派别的"
+    assert "request_figures" in names, "图表请求仍可由框架带上简报与版式要求"
+    assert "run_node" in names, "作者需要正常委派补证据、研究和独立审读"
+    assert "execute_python" in names, "作者必须能核对实际文件和复算已有数据"
+    assert {"postprocess", "literature", "analysis", "derivation", "experiment", "_reviewer"}.issubset(
+        writing.callable_nodes
+    )
+    assert "*" not in writing.callable_nodes, "可委派研究不等于任意角色授权"
 
 
 def test_writing_prompt_teaches_the_new_path(writing):
@@ -189,5 +193,5 @@ def test_writing_prompt_teaches_the_new_path(writing):
     assert "request_figures" in p, "要教它怎么提需求"
     craft = Path("nodes/writing/craft/figures.md").read_text(encoding="utf-8")
     assert '"asset_kind": "schematic"' in craft and '"spec"' in craft, "示意图是常见 Figure 1，结构 spec 必须教"
-    assert "你不画图" in craft, "图型与像素是服务的专业，需求方只说要让读者看出什么"
+    assert "Existing valid figures may be reused" in craft, "复用有效原图，不因旧角色口令强制全部重画"
     assert "figure_package" not in p and "figure_package" not in craft, "figure_package 已死，prompt 不许再教它"

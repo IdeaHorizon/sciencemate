@@ -1,7 +1,7 @@
 """打一个 Windows 便携应用：一个目录，双击 `ScienceMate.exe` 起后端 + 开界面。
 
 蓝本是 `build_mac_app.py`（同一套装配逻辑），换掉平台相关的几件：
-- 没有 `.app` bundle / plist / 签名 / dmg —— Windows 出一个**便携目录**
+- Windows 出一个**便携目录**，用 Authenticode 签名
   `dist/ScienceMate/`，整个拷走即用（免管理员，正是这一版要的）：
 
     ScienceMate/
@@ -27,11 +27,10 @@ backend.json，装完自检＝独立 python 跑 `doctor`（harness/pdf/git/sandb
 + 壳起后端 `/health/ready` 200。
 **做**（`--with-ui`）：连前端 static_ui 一起 build（Next.js 静态导出）→ 界面看得见。
 默认不带 `--with-ui`（API-only），要界面加它。
-**暂缺（各自一轮跟进）**：
-- 最终压成单文件自解压/安装器。
+加 `--installer` 出单文件自解压安装器。正式构建要求可信的代码签名证书，覆盖全部内部原生依赖。
 
 用法（在目标 Windows 机上，构建机要有 uv）：
-    uv run --python 3.12 python scripts/package/build_windows_app.py
+    uv run --python 3.12 python scripts/package/build_windows_app.py --sign-with-thumbprint <证书指纹>
 """
 from __future__ import annotations
 
@@ -559,196 +558,21 @@ def build_the_shell(app: Path) -> None:
         raise SystemExit("壳没编出来")
 
 
-#: 默认时间戳服务。签名要盖时间戳，否则证书一到期，**已经发出去的每一份**的签名
-#: 同时失效 —— 盖了戳的签名证明「签的时候证书是有效的」，之后证书过期也不影响。
-DEFAULT_TIMESTAMP_URL = "http://timestamp.digicert.com"
-
-#: 用 in-box PowerShell 签，不用 signtool。
-#:
-#: signtool 属于 Windows SDK —— 装它要管理员，而这条线从第一天起的约束就是
-#: **构建机与目标机都没有管理员**（RFC #848 §11）。`Set-AuthenticodeSignature` 是
-#: PowerShell 自带的，零安装，产出的是同一个 Authenticode 结构。
-#:
-#: 证书和密码走**环境变量**，不进命令行：这台机器上任何进程都读得到别人的命令行
-#: （`Get-CimInstance Win32_Process` 就能看见），密码不该出现在那儿。
-_SIGN_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-if ($env:AFS_SIGN_THUMBPRINT) {
-    $cert = Get-Item ('Cert:\CurrentUser\My\' + $env:AFS_SIGN_THUMBPRINT)
-} else {
-    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
-        $env:AFS_SIGN_PFX, $env:AFS_SIGN_PASSWORD)
-}
-$null = Set-AuthenticodeSignature -FilePath $env:AFS_SIGN_TARGET -Certificate $cert `
-    -HashAlgorithm SHA256 -TimestampServer $env:AFS_SIGN_TIMESTAMP
-$check = Get-AuthenticodeSignature -FilePath $env:AFS_SIGN_TARGET
-$stamped = if ($check.TimeStamperCertificate) { 'stamped' } else { 'unstamped' }
-Write-Output ($check.Status.ToString() + "`t" + $check.SignerCertificate.Thumbprint + "`t" +
-              $stamped + "`t" + $check.StatusMessage)
-"""
-
-
-class SigningCertificate:
-    """签名要用的那张证书 —— 以及它从哪来。"""
-
-    def __init__(self, *, pfx=None, thumbprint: str = "",
-                 password: str = "", timestamp: str = DEFAULT_TIMESTAMP_URL):
-        self.pfx = pfx
-        self.thumbprint = thumbprint
-        self.password = password
-        self.timestamp = timestamp
-
-    def describe(self) -> str:
-        return f"CurrentUser\\My 里的 {self.thumbprint}" if self.thumbprint else f"{self.pfx}"
-
-    def env(self, target: Path) -> dict:
-        return {**os.environ,
-                "AFS_SIGN_TARGET": str(target),
-                "AFS_SIGN_PFX": str(self.pfx or ""),
-                "AFS_SIGN_PASSWORD": self.password,
-                "AFS_SIGN_THUMBPRINT": self.thumbprint,
-                "AFS_SIGN_TIMESTAMP": self.timestamp}
-
-
-def the_signing_certificate(pfx: str, thumbprint: str) -> "SigningCertificate | None":
-    """这次构建用哪张证书签；一张都没有就 None（**不签**，而且会说出来）。
-
-    命令行压过环境变量：CI 把证书放环境变量，手里拿着一张 pfx 时命令行说了算。
-    """
-    pfx = (pfx or os.environ.get("WINDOWS_SIGNING_PFX") or "").strip()
-    thumbprint = (thumbprint or os.environ.get("WINDOWS_SIGNING_THUMBPRINT") or "").strip()
-    stamp = os.environ.get("WINDOWS_SIGNING_TIMESTAMP") or DEFAULT_TIMESTAMP_URL
-    if thumbprint:
-        return SigningCertificate(thumbprint=thumbprint, timestamp=stamp)
-    if not pfx:
-        return None
-    path = Path(pfx).expanduser().resolve()
-    if not path.is_file():
-        raise SystemExit(f"❌ 签名证书不在：{path}")
-    return SigningCertificate(pfx=path, password=os.environ.get("WINDOWS_SIGNING_PASSWORD", ""),
-                              timestamp=stamp)
-
-
-def sign_the_binary(target: Path, certificate: SigningCertificate) -> None:
-    r"""给一个 exe 盖上 Authenticode 签名，并**当场核**它真盖上了。
-
-    ## 判据为什么是指纹，不是 `Status -eq 'Valid'`
-
-    `Status` 回答的是「这台机器信不信这张证书」，而这里要问的是「签上了没有」。
-    两者在一种正当情况下会分开：证书的根不在信任库里（自签名证书、企业内部 CA），
-    那时签名结构完全正确、`SignerCertificate.Thumbprint` 就是我们那张，而 `Status`
-    是 `UnknownError`。拿 Status 当判据，会把一次成功的签名报成失败。
-
-    反过来，Status 不是 Valid 也不能一声不吭 —— 那意味着**用户机器上仍会被拦**。
-    所以：指纹对不上＝失败；指纹对上但根不受信＝成功，并把这句话说出来。
-
-    ## 时间戳不给降级
-
-    没盖时间戳的签名会在证书到期那天，**连同已经发出去的每一份**一起失效。网络不通
-    就当场失败 —— 别静默签一个几个月后会自己变坏的包发出去。
-    """
-    proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _SIGN_SCRIPT],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          env=certificate.env(target), timeout=300)
-    if proc.returncode != 0:
-        raise SystemExit(f"❌ 签 {target.name} 失败：{(proc.stderr or proc.stdout or '').strip()[:800]}")
-    fields = (proc.stdout or "").strip().split("\t")
-    if len(fields) < 3:
-        raise SystemExit(f"❌ 签 {target.name} 之后读不懂签名状态：{proc.stdout!r}")
-    status, thumbprint, stamped = fields[0], fields[1].strip(), fields[2]
-    message = fields[3] if len(fields) > 3 else ""
-    if not thumbprint:
-        raise SystemExit(f"❌ {target.name} 签完之后没有签名者证书（status={status}）")
-    if certificate.thumbprint and thumbprint.upper() != certificate.thumbprint.upper():
-        raise SystemExit(f"❌ {target.name} 签上的是 {thumbprint}，不是要用的 {certificate.thumbprint}")
-    if stamped != "stamped":
-        raise SystemExit(
-            f"❌ {target.name} 的签名没有时间戳（{certificate.timestamp} 没盖上）。\n"
-            "   没时间戳的签名会在证书到期那天，连同已经发出去的每一份一起失效 —— 不发这样的包。")
-    print(f"  {target.name} 已签名（{thumbprint}，已盖时间戳）")
-    if status != "Valid":
-        print(f"  ⚠️ 这张证书在这台机器上是 {status}：{message.strip()}")
-        print("     签名结构是好的，但根不受信任（自签名 / 内部 CA）—— 用户机器上 SmartScreen 仍会拦。")
-
-
-def sign_what_the_user_double_clicks(app: Path, certificate: "SigningCertificate | None") -> None:
-    r"""签壳和卸载器 —— 在它们被打进 payload **之前**。
-
-    ## 顺序是这件事的全部
-
-    `Setup.exe = stub ‖ payload.zip ‖ 对齐 ‖ footer`，而 Authenticode 是把证书表
-    **追加在文件末尾**的。所以只有一个顺序成立：
-
-      ① 签 `ScienceMate.exe` / `Uninstall.exe`  →  ② 打 payload.zip  →
-      ③ 拼 Setup.exe  →  ④ 签 Setup.exe
-
-    反过来（先拼后签壳）就得拆包重打；而 ④ 之后再动 Setup.exe 一个字节，签名就废了。
-
-    装在用户机器上的那两个 exe 也要签：SmartScreen 拦的是「用户双击的东西」，
-    而用户双击的不只是安装器 —— 桌面图标点的是 `ScienceMate.exe`，「应用和功能」
-    里点卸载启动的是 `Uninstall.exe`。只签安装器，等于只把第一道门修好。
-    """
-    if certificate is None:
-        return
-    step("签壳与卸载器")
-    for name in ("ScienceMate.exe", "Uninstall.exe"):
-        binary = app / name
-        if not binary.is_file():
-            raise SystemExit(f"❌ 要签的 {binary} 不在 —— 顺序错了（壳和卸载器得先编出来）")
-        sign_the_binary(binary, certificate)
-
-
-_READ_SIGNATURE_SCRIPT = r"""
-$sig = Get-AuthenticodeSignature -FilePath $env:AFS_SIGN_TARGET
-$thumb = if ($sig.SignerCertificate) { $sig.SignerCertificate.Thumbprint } else { '' }
-$stamped = if ($sig.TimeStamperCertificate) { 'stamped' } else { 'unstamped' }
-Write-Output ($sig.Status.ToString() + "`t" + $thumb + "`t" + $stamped)
-"""
-
-
-def read_the_signature(target: Path) -> tuple[str, str, str]:
-    """(status, 指纹, stamped/unstamped)；没签过的返回 ("NotSigned", "", "unstamped")。"""
-    proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _READ_SIGNATURE_SCRIPT],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          env={**os.environ, "AFS_SIGN_TARGET": str(target)}, timeout=120)
-    if proc.returncode != 0:
-        raise SystemExit(f"❌ 读不出 {target} 的签名：{(proc.stderr or '').strip()[:400]}")
-    fields = (proc.stdout or "").strip().split("\t")
-    while len(fields) < 3:
-        fields.append("")
-    return fields[0], fields[1].strip(), fields[2]
+# The same verifier covers the portable tree, exported shell, and installed tree.
+windows_signing = _sibling("windows_signing")
+SigningCertificate = windows_signing.SigningCertificate
+the_signing_certificate = windows_signing.the_signing_certificate
+sign_the_binary = windows_signing.sign_the_binary
 
 
 def prove_the_signature_survived_the_payload(setup: Path, certificate: "SigningCertificate | None") -> None:
-    r"""签过名的安装器**仍然装得上**，而且它装出来的两个 exe 也是签过的。
-
-    ## 为什么这条闸非有不可
-
-    `Setup.exe` 是 `stub ‖ payload.zip ‖ 对齐 ‖ footer`，而 Authenticode 把证书表
-    **追加在文件末尾** —— 签完之后 EOF 就不再是 footer 的位置。桩为此专门去读 PE
-    的证书表目录（`InstallerStub.cs` 的 `PayloadEnd`），拿证书表起点当「载荷末尾」。
-
-    那段代码从写下来那天起就**没有一个签过名的文件跑过它** —— 从来没有证书，也就
-    从来没有证书表。它是一段纯推演，而推演和事实之间隔着一次真跑。这条闸就是那一次：
-    先签，再让 `prove_the_installer_works` 在**签过的**那一份上把安装从头走一遍。
-
-    ## 还验「装出来的东西也签了」
-
-    SmartScreen 拦的是「用户双击的东西」，而用户双击的不只是安装器：桌面图标点的是
-    `ScienceMate.exe`，「应用和功能」里点卸载启动的是 `Uninstall.exe`。只签安装器
-    等于只修好第一道门，所以这里把包解出来，逐个核。
-    """
+    """Verify the signed installer and every native dependency it installs."""
     if certificate is None:
         return
-    step("签名自检")
-    status, thumbprint, stamped = read_the_signature(setup)
-    if not thumbprint:
-        raise SystemExit(f"❌ {setup.name} 上没有签名了 —— 装完自检动过这个文件？（status={status}）")
-    if stamped != "stamped":
-        raise SystemExit(f"❌ {setup.name} 的签名没有时间戳")
-    print(f"  ✅ {setup.name} 在跑完整条装完自检之后，签名依然在（{status}，已盖时间戳）")
+    step("签名自检：最终安装器和全部内部依赖")
+    windows_signing.verify_installer(setup, certificate)
 
-    # 解一份出来核里面那两个。不起壳、不建快捷方式 —— 这一条只问签名。
+    # 不起壳、不建快捷方式；验证真实安装结果里的每一个 PE 和签名清单。
     check_root = Path(tempfile.mkdtemp(prefix="sciencemate-signature-check-",
                                        dir=os.environ.get("LOCALAPPDATA") or None))
     try:
@@ -758,15 +582,7 @@ def prove_the_signature_survived_the_payload(setup: Path, certificate: "SigningC
         if proc.returncode != 0:
             raise SystemExit(f"❌ 签过名的 Setup.exe 装不上了（rc={proc.returncode}）：{proc.stderr.strip()[:600]}\n"
                              "   多半是证书表把 footer 挤到了桩找不到的地方 —— 看 InstallerStub.cs `PayloadEnd`。")
-        for name in ("ScienceMate.exe", "Uninstall.exe"):
-            inner_status, inner_thumb, inner_stamp = read_the_signature(install_dir / name)
-            if not inner_thumb:
-                raise SystemExit(f"❌ 装出来的 {name} 没有签名 —— 用户双击它一样会被 SmartScreen 拦")
-            if certificate.thumbprint and inner_thumb.upper() != certificate.thumbprint.upper():
-                raise SystemExit(f"❌ 装出来的 {name} 签的是 {inner_thumb}，不是这次用的证书")
-            if inner_stamp != "stamped":
-                raise SystemExit(f"❌ 装出来的 {name} 的签名没有时间戳")
-            print(f"  ✅ 装出来的 {name} 带签名（{inner_status}，已盖时间戳）")
+        windows_signing.verify_package(io_path(install_dir))
     finally:
         shutil.rmtree(io_path(check_root), ignore_errors=True)
 
@@ -774,11 +590,11 @@ def prove_the_signature_survived_the_payload(setup: Path, certificate: "SigningC
 def say_it_is_unsigned(setup: Path) -> None:
     """没签名这件事必须**说在看得见的地方**。"""
     print(f"\n⚠️ {setup.name} 没有签名。")
-    print("   用户下载后 Windows 会先拦一道「Windows 已保护你的电脑 · 未知发布者」，")
-    print("   得点「更多信息 → 仍要运行」才装得上。")
+    print("   这是 --allow-unsigned 开发包，不可作为正式发行。")
+    print("   Windows 应用程序控制可能阻止安装器或内部依赖；不能让用户靠关闭安全设置使用。")
     print("   要签：--sign-with <证书.pfx>（密码放环境变量 WINDOWS_SIGNING_PASSWORD），")
     print("   或 --sign-with-thumbprint <指纹>（证书已在 CurrentUser\\My）。")
-    print("   买哪种证书、多少钱、多久生效：docs/WINDOWS_CODE_SIGNING.md")
+    print("   证书配置和验收要求：docs/WINDOWS_CODE_SIGNING.md")
 
 
 def build_the_uninstaller(app: Path) -> None:
@@ -1009,6 +825,8 @@ def make_the_installer(app: Path, edition: str = "personal",
     先补齐到 8 的倍数 —— 签名前后 footer 的位置才是同一个。
     """
     step("拼单文件安装器（自解压 Setup.exe）")
+    if certificate is not None:
+        windows_signing.verify_package(io_path(app))
     payload = DIST / "payload.zip"
     payload.unlink(missing_ok=True)
     # 走 `\\?\` 扩展路径遍历：超过 MAX_PATH 的成员普通 rglob 会静默跳过（N38）。
@@ -1789,11 +1607,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--update-source", default="",
                         help="烧进包里的自更新源（仓库网址）。专业版必给；个人版留空 = 出厂值")
     parser.add_argument("--sign-with", default="", metavar="证书.pfx",
-                        help="用这张 pfx 给壳/卸载器/安装器签名（密码放环境变量 "
+                        help="用这张 pfx 给包内全部原生依赖与安装器签名（密码放环境变量 "
                              "WINDOWS_SIGNING_PASSWORD）。也可用环境变量 WINDOWS_SIGNING_PFX")
     parser.add_argument("--sign-with-thumbprint", default="", metavar="指纹",
                         help="用 CurrentUser\\My 里这个指纹的证书签。也可用环境变量 "
                              "WINDOWS_SIGNING_THUMBPRINT")
+    parser.add_argument("--allow-unsigned", action="store_true",
+                        help="仅供开发：允许构建未签名包，不可作为正式发行")
     parser.add_argument("--upgrade-fixture", default="", metavar="夹具目录",
                         help="上一版真跑过课题的数据根夹具（scripts/acceptance/upgrade_rehearsal.py capture 抄的）。"
                              "给了就在装完自检里把新版装到它上面跑一轮；发布闸要那张收据")
@@ -1803,12 +1623,21 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("这个脚本只打 Windows 包。")
     # 个人版是开源发行：只从导出的公开树打（见 payload_release 里那条的来历）。
     payload_release.the_personal_edition_is_built_from_the_public_tree(REPO, args.edition)
-    UV = find_uv()
     # 证书**在动手之前**就解析好：pfx 路径打错了要在这一秒说，不是等 40 分钟打完包
     # 才发现签不了。
     certificate = the_signing_certificate(args.sign_with, args.sign_with_thumbprint)
+    if certificate is None and not args.allow_unsigned:
+        raise SystemExit("正式 Windows 包必须提供可信的代码签名证书：--sign-with / "
+                         "--sign-with-thumbprint（或 WINDOWS_SIGNING_PFX / "
+                         "WINDOWS_SIGNING_THUMBPRINT）。开发调试才可用 --allow-unsigned。")
+    if certificate is not None and args.allow_unsigned:
+        parser.error("--allow-unsigned 不能和签名证书同时使用")
     if certificate is not None:
         print(f"▶ 这次构建会签名：{certificate.describe()}")
+        windows_signing.preflight_certificate(certificate)
+    else:
+        print("⚠️ 开发构建：包内依赖未签名，不可作为正式发行。")
+    UV = find_uv()
 
     DIST.mkdir(exist_ok=True)
     app = DIST / APP_DIR_NAME
@@ -1845,23 +1674,28 @@ def main(argv: list[str] | None = None) -> int:
     place_the_webview2_sdk(app)
     build_the_shell(app)
     build_the_uninstaller(app)
-    # 签在**导出壳之前**：`dist/shell-windows/` 那一份会被打进自更新载荷，
-    # 换到用户机器上就是他们双击的那个 exe —— 导出一份没签的等于自更新把签名撤了。
-    sign_what_the_user_double_clicks(app, certificate)
-    export_the_shell_for_the_payload(app)
     write_the_backend_json(app, python)
     # 发行写在 Resources/（python 的上一层）：launcher 那个解释器的 sys.prefix.parent。
     payload_release.write_the_edition(resources, args.edition, args.update_source)
+    # 全部依赖就位后签，再导出壳、打 ZIP：更新载荷与安装包带同一份签过的字节。
+    if certificate is not None:
+        step("签全部 Windows 原生依赖（EXE / DLL / PYD / 其他 PE）")
+        windows_signing.sign_package(io_path(app), certificate)
+    export_the_shell_for_the_payload(app)
 
     print(f"\n\u2705 {app}（{megabytes_on_disk(app)} MB）")
     if not args.skip_check:
         prove_the_package_works(app, python, with_ui=args.with_ui, edition=args.edition)
+    if certificate is not None:
+        # 功能自检即使改动了二进制，也不能让它混进最终安装器。
+        windows_signing.verify_package(io_path(app))
 
     if args.installer:
         setup = make_the_installer(app, args.edition, certificate)
         if not args.skip_check:
             prove_the_installer_works(setup, Path(args.upgrade_fixture) if args.upgrade_fixture else None)
-            prove_the_signature_survived_the_payload(setup, certificate)
+        # 签名验收不能被 --skip-check 绕过。
+        prove_the_signature_survived_the_payload(setup, certificate)
         if certificate is None:
             say_it_is_unsigned(setup)
         print(f"\n\u2705 单文件安装器：{setup}"

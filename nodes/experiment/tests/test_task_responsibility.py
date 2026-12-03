@@ -51,7 +51,8 @@ def test_foreign_product_and_blocked_handoff_use_registered_owner(state, product
     state.hook_state["node_inputs"] = {"experiment_spec": summary,
                                       "required_outputs": [{"artifact_type": product}]}
     established = asyncio.run(run_bootstrap.establish(state))
-    assert f"`{product}` 由 {owner}" in run_bootstrap.one_page(state, established)
+    producers = "research / writing" if product == "manuscript" else owner
+    assert f"`{product}` 由 {producers} 产出" in run_bootstrap.one_page(state, established)
     args = dict(summary=summary, category="missing_capability", suggested_owner=owner,
                 requested_action=f"Send the original assignment and references to {owner}.")
     receipt = call(state, "report_blocker", **args)["blocker"]
@@ -64,6 +65,37 @@ def test_foreign_product_and_blocked_handoff_use_registered_owner(state, product
     assert state.hook_state["node_task_outcome"]["outcome"] == "blocked"
     assert all(state.artifact_head(a).frozen for a in closure["artifact_ids"].values())
     assert not any(a["type"] == product for a in state.list_artifacts())
+
+
+@pytest.mark.parametrize(("summary", "owner"), [
+    ("Turn the frozen measurements into a publication figure with journal layout.",
+     "postprocess"),
+    ("Stage existing PNG files in paper/manuscript/figures for the manuscript.",
+     "writing"),
+])
+def test_visual_task_can_finish_blocked_without_running_checks(
+        state, monkeypatch, summary, owner):
+    """Record the unmet work and its owner without making a substitute figure.
+
+    This exercises the available handoff, not the model's decision to choose it.
+    """
+    def unexpected_execution(*args, **kwargs):
+        pytest.fail("Returning a foreign task must not run a verification command")
+
+    monkeypatch.setattr("nodes.experiment.tools.finish._check_runner", unexpected_execution)
+    state.hook_state["node_inputs"] = {"experiment_spec": summary}
+    asyncio.run(run_bootstrap.establish(state))
+    receipt = call(state, "report_blocker", summary=summary,
+                   category="missing_capability", suggested_owner=owner,
+                   requested_action="Reuse the frozen results with the responsible node.")['blocker']
+    result = call(state, "finish", outcome="blocked", summary=summary,
+                  blocker={"blocker_id": receipt["blocker_id"]},
+                  next_step=receipt['requested_action'])
+    assert result.get('outcome') == 'blocked', result
+    assert receipt['suggested_owner'] == owner
+    assert state.hook_state['blockers'] == [receipt]
+    assert {a['type'] for a in state.list_artifacts()} <= {
+        'raw_results', 'clean_results', 'experiment_log', 'run_manifest'}
 
 
 def test_mixed_requirements_keep_local_work_and_docs_tools(state):

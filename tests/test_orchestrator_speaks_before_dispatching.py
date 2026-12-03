@@ -145,4 +145,4 @@ def test_an_invalid_delivery_path_never_announces_a_dispatch(tmp_path):
 
 def test_structured_research_goal_remains_a_task_input():
     assert load_harness("hypothesis").task_input_fields == ["research_goal", "research_question"]
-    assert load_harness("writing").task_input_fields == ["research_question", "rewrite_spec"]
+    assert load_harness("writing").task_input_fields == ["task", "research_question", "rewrite_spec", "writing_work"]

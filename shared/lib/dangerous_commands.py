@@ -1,14 +1,12 @@
-"""框架级危险命令拦截：run_bash / execute_python 通用。
+"""Legacy/effect-adapter risk classification and framework-state boundaries.
 
-设计：两个模式，二选一，全局切换：
-  - **普通模式（默认）**：命中高危模式 → 走真实 HITL pause（复用
-    request_human_input 同款 pause_event 契约），等人明确批准才放行；
-    批准、原调用续执行与回执由 core.approvals 在派发边界完成。
-  - **bypass 模式**：跳过交互确认并写审计 transcript，但绝不跳过强制 Docker
-    沙盒、路径挂载或资源限制。
+Ordinary run_bash/execute_python use mandatory OS scope, not a lexical approval
+layer. These classifiers remain for existing effect adapters; matching a symbol
+does not grant or enlarge any filesystem, host, network or resource capability.
 
-不改 nodes/*/tools/（各节点自制的安全层如 experiment 的 safe_bash.py 继续独立
-存在、独立维护，不受这里影响）。
+Effect adapters may still consult explicit preauthorization or legacy category
+settings. Those settings are not a substitute for actual execution boundaries.
+Experiment's external-job lifecycle and resource authorization remain separate.
 """
 from __future__ import annotations
 
@@ -122,7 +120,10 @@ _SHELL_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
 _PYTHON_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r"\bshutil\.rmtree\s*\("), "递归删除 (shutil.rmtree)"),
     (re.compile(r"\bos\.removedirs?\s*\("), "递归删除 (os.remove/removedirs)"),
-    (re.compile(r"\bos\.system\s*\(|\bsubprocess\.\w+\s*\("), "shell-out（可能间接跑高危命令）"),
+    # A local subprocess is an execution mechanism, not a request for a new
+    # resource or authority. Model code and its children still enter the same
+    # mandatory OS boundary. Do not pause scientific work merely for using it.
+    (re.compile(r"\bos\.system\s*\("), "shell execution (os.system)"),
     (re.compile(r"\bos\.popen\s*\("), "shell-out (os.popen)"),
 )
 
@@ -314,7 +315,7 @@ FILE_PATH_DENY_MESSAGE = (
 )
 
 
-def match_protected_file_path(rel_path: str) -> str | None:
+def match_protected_file_path(rel_path: str, *, ignore_case: bool = False) -> str | None:
     """文件工具版的越界判据：与 shell/python 共用同一份 _PROTECTED_SIG。
 
     write_file/edit_file 是同一条不变量（"框架管理的状态只由生命周期工具写"）
@@ -324,7 +325,8 @@ def match_protected_file_path(rel_path: str) -> str | None:
     """
     if not rel_path:
         return None
-    m = _PROTECTED_PATH_RE.search(rel_path)
+    pattern = re.compile(_PROTECTED_PATH_RE.pattern, re.IGNORECASE) if ignore_case else _PROTECTED_PATH_RE
+    m = pattern.search(rel_path)
     return m.group(0).lstrip("/") if m else None
 
 
@@ -410,57 +412,8 @@ BOUNDARY_DENY_MESSAGE = _BoundaryDenyMessage(boundary_deny_message("{category}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 只读探查 shell（harness.shell_probe_only；今天只有调度器）
-#
-# 实测起因（v3.3，2026-07-09）：orchestrator（"协调者不做研究"）被 write_file 白名单
-# 弹回后，直接绕道 run_bash heredoc 替 producing 节点写代码跑实验。
-#
-# **墙在 core/sandbox.model_tool_wall**（#1187，wangd 10-21 裁决）：run_bash /
-# execute_python 的写边界为空、无网络、后台进程随命令结束收掉 —— 有副作用的命令
-# 做不成，由操作系统说了算。本段只管两件「说」的事：
-#   ① 见证：按命令文本认出写文件 / 内联解释器 / 装软件的形状，记
-#      `probe_only_shell_violation` 进 transcript 与返回值。只记账、从不拦 ——
-#      v3.3 曾按这份名单硬拒，判决拆除第三波降成见证；如今墙在 spawn 层，文本猜测
-#      不承担任何拦截职责，它留下的是「调度器起过这个念头」这笔账。
-#   ② 撞墙之后怎么说：输出里有操作系统拒绝的说法 → 说清这条 shell 为什么写不进、
-#      该派谁（read_only_shell_refusal）。
-# ─────────────────────────────────────────────────────────────────────────────
-
-_PROBE_ONLY_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
-    # 包管理安装放最前：`pip install` 里的 "install" 会被下面文件写 pattern
-    # 误标签（都拦，但报错要指对原因）
-    (re.compile(r"\b(pip[0-9.]*|pip3)\s+install\b|\bconda\s+install\b"
-                r"|\bapt(-get)?\s+install\b|\bbrew\s+install\b"),
-     "安装软件（环境变更）"),
-    # ① 文件系统写
-    (re.compile(r"(?<!\d)>{1,2}(?!&)\s*(?!/dev/null\b)\S"),
-     "重定向写文件"),
-    (re.compile(r"\btee\b"), "tee 写文件"),
-    (re.compile(r"\b(cp|mv|rsync|install|dd)\b"), "复制/移动/写盘"),
-    (re.compile(r"\b(rm|unlink|truncate|shred)\b"), "删除/截断文件"),
-    (re.compile(r"\b(touch|mkdir|ln)\b"), "创建文件/目录/链接"),
-    (re.compile(r"\bsed\s+(-[a-zA-Z]+\s+)*-i\b"), "sed -i 原地改写"),
-    (re.compile(r"\b(chmod|chown)\b"), "改权限"),
-    # ② 内联解释器 / 环境变更
-    (re.compile(r"<<-?\s*['\"]?\w"), "heredoc 内联脚本"),
-    (re.compile(r"\bpython[0-9.]*\s+(-\w+\s+)*-c\b"), "python -c 内联执行"),
-    (re.compile(r"\bpython[0-9.]*\s+-(\s|$)"), "python 读 stdin 执行"),
-    (re.compile(r"\b(bash|sh|zsh)\s+-c\b"), "shell -c 内联执行"),
-    (re.compile(r"\b(perl|node|ruby)\s+-e\b"), "解释器内联执行"),
-    (re.compile(r"\bwget\b|\bcurl\b[^|;&\n]*(\s-[a-zA-Z]*[oO]\b|--output\b|--remote-name\b)"),
-     "下载写盘"),
-)
-
-
-def match_probe_only_violation(text: str) -> str | None:
-    """shell_probe_only 模式下检查命令。返回命中类别；纯探查返 None。"""
-    if not text:
-        return None
-    for pat, label in _PROBE_ONLY_PATTERNS:
-        if pat.search(text):
-            return label
-    return None
-
+# Read-only process diagnostics. Command spelling grants or denies no authority;
+# the OS boundary determines whether an actual operation can read or write.
 
 #: 操作系统拒绝一次写时，程序转述的那句话 —— 按后端各一种（全小写比对）。
 _WALL_REFUSAL_SHAPES = (
@@ -491,18 +444,13 @@ _HIDDEN_PARENT_FORMS: tuple[tuple[re.Pattern, bool], ...] = (
 
 #: 调度器的 shell 能做什么、不能做什么、不能做的归谁 —— 撞墙时原样交给模型。
 READ_ONLY_SHELL_MESSAGE = (
-    "⛔ 这条 shell 是只读探查（调度器，#1187）：写边界为空 —— 项目、你的 notes/、"
-    "run 目录、缓存都写不进；唯一能写的是 $TMPDIR，命令一结束就删。没有网络；"
-    "后台进程随命令结束整组收掉。\n"
-    "这不代表 SSH 执行通道不可用：连接服务器用 `resource(action='connect')`，"
-    "远程操作用 `remote_exec` / `remote_job`。以这些工具的返回值判断连接，"
-    "不要从本机 shell 的 EPERM 推断整个平台无网络。\n"
-    "想留下东西的一步（写文件、装软件、起作业、落盘数据）就是科学执行，不归这条 shell：\n"
-    "  · 计算 / 模拟 / 装软件 / 起作业 / 取外部资源 → `run_node` 派 experiment\n"
-    "  · 数据清洗、转换、整理成数据集 → `run_node` 派 data\n"
-    "  把要做的事、输入路径和验收要求写进 node_inputs —— 它们带着契约和证据链做。\n"
-    "只读的事照常：查环境、看目录、读文件、算个数打到 stdout。"
-    "要交给用户的文字用 `write_file(project/notes/<文件>)`。"
+    "执行进程报告了操作系统权限拒绝，具体操作与路径见原始输出。"
+    "这条执行通道的持久文件范围为只读：项目、notes、run 和外部目录不能写入；"
+    "每条命令的临时目录可写并在结束后清理。网络关闭，子进程由 runtime 收尾。\n"
+    "Python -c、heredoc、CLI 和子进程都可用于读取材料、解析 PDF 和只读重算，"
+    "命令写法本身不构成违规或拒绝依据。stdout 结果照常返回。"
+    "如任务已获准使用远端资源，用 resource(action='connect') 连接，再通过 remote_exec 或 remote_job 执行。需要本地持久写入时使用具备写权的工具；"
+    "此处的权限拒绝不证明解释器不可用、宿主断网或科学任务失败。"
 )
 
 
@@ -511,7 +459,6 @@ def read_only_shell_facts() -> dict:
     return {
         "read_only_shell": True,
         "write_boundary": "none",
-        "recommended_nodes": ["experiment", "data"],
     }
 
 

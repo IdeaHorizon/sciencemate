@@ -13,8 +13,24 @@ from shared.lib import shell
 def test_posix_returns_the_literals_unchanged():
     if sys.platform == "win32":
         pytest.skip("POSIX 断言")
-    assert shell.posix_shell() == "/bin/sh"
+    assert shell.posix_shell() == ("/bin/zsh" if sys.platform == "darwin" else "/bin/sh")
     assert shell.bash_shell() == "/bin/bash"
+
+
+def test_darwin_uses_the_system_posix_shell_without_changing_explicit_bash(monkeypatch):
+    monkeypatch.setattr(shell, "_WINDOWS", False)
+    monkeypatch.setattr(shell.sys, "platform", "darwin")
+    assert shell.posix_shell() == "/bin/zsh"
+    assert shell.posix_shell_argv("echo hi", "arg0", "arg1") == [
+        "/bin/zsh", "--emulate", "sh", "-f", "-c", "echo hi", "arg0", "arg1"]
+    assert shell.bash_shell() == "/bin/bash"
+
+
+def test_other_posix_platforms_keep_their_system_sh(monkeypatch):
+    monkeypatch.setattr(shell, "_WINDOWS", False)
+    monkeypatch.setattr(shell.sys, "platform", "linux")
+    assert shell.posix_shell() == "/bin/sh"
+    assert shell.posix_shell_argv("echo hi") == ["/bin/sh", "-c", "echo hi"]
 
 
 def test_windows_uses_msys_bash(monkeypatch):
@@ -24,6 +40,7 @@ def test_windows_uses_msys_bash(monkeypatch):
     assert shell.bash_shell() == r"C:\Program Files\Git\usr\bin\bash.exe"
     # posix 包裹在 Windows 上是同一个 MSYS bash（bash 是 sh 的超集）。
     assert shell.posix_shell() == r"C:\Program Files\Git\usr\bin\bash.exe"
+    assert shell.posix_shell_argv("echo hi") == [shell.posix_shell(), "-c", "echo hi"]
 
 
 def test_windows_prefers_the_bundled_git_bash(monkeypatch, tmp_path):

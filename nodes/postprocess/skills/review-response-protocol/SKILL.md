@@ -1,18 +1,14 @@
 ---
 name: review-response-protocol
-description: Convert mechanical validation and VLM-visible observations into deterministic revision actions without granting the VLM authority over scientific truth.
+description: Use mechanical facts and optional visual observations to decide useful revisions while preserving scientific uncertainty.
 ---
 
 # Review Response Protocol
 
-## Review sequence
+1. Observe actual files, hashes, dimensions, source bindings and panel lineage.
+2. When a specific visual uncertainty warrants it, call `inspect_figure` for the relevant image. Configuring a visual role does not request an inspection; ordinary rendering does not call that model.
+3. Ask about visible regions and phenomena. Do not ask a VLM to grant approval or decide scientific correctness.
+4. Preserve observations and their actual target hashes. Decide whether a revision is useful for this task; do not revise merely to clear all findings.
+5. After a useful revision, retain the new bytes and execution identity. Repeat visual inspection only when the question requires it. Do not retry a model on byte-identical images without new information.
 
-1. Run deterministic checks first: files, hashes, dimensions, formats, source bindings, plan binding, and panel lineage.
-2. In `standard`, visually review the composed asset. In `publication`, review each panel; add a whole-figure composition review only for a true multi-panel or composite asset.
-3. Ask the VLM only for a visible region and visible phenomenon. Do not ask it to decide scientific correctness, severity, or approval.
-4. Map observations to rubric, severity, and action with deterministic policy.
-5. Re-render after actionable defects. Require the review PNG content hash to change, then repeat both validation and review against the new plan, figure, and image hashes.
-
-## Fail-closed behavior
-
-Unavailable, malformed, timed-out, or stale required review means the quality gate is not satisfied. A revised plan that produces a byte-identical review PNG is an ineffective revision: do not call the VLM again and do not upgrade the package. `quick` mode may intentionally omit VLM review, but it must still pass mechanical validation.
+Unavailable, malformed, timed-out, stale or unrequested inspection remains unobserved or unverified. It does not certify quality and does not veto saving, delivering or finishing. There are no standard/publication/quick review licenses to satisfy. Preserve historical observations beside the current file instead of requiring a re-render or repairing an old hash.

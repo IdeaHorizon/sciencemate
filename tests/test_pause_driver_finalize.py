@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from core import cancellation
+
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -103,8 +105,7 @@ async def test_pause_driver_handles_cancellation_during_resume(tmp_path: Path):
     """resume 过程中 LLM 没调工具但外部已经写 kill_signal → status=cancelled，
     finalize_fn 写出 cancelled summary，drive_pause_chain 优雅返回。"""
     state = State.new(node_type="literature", base_dir=tmp_path)
-    state.hook_state["kill_signal"] = {"reason": "cancel mid-resume",
-                                          "requested_by": "test"}
+    cancellation.request(state, reason='cancel mid-resume', requested_by='test')
     harness = NodeHarness(
         node_type="literature", system_prompt="t", tools=[], max_turns=5,
     )

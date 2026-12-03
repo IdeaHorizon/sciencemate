@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from app.services.project_repository import GitProjectRepository, ProjectRepositoryError
+from app.services.project_repository import GitProjectRepository
 
 
 def _session(tmp_path):
@@ -16,12 +16,13 @@ def _session(tmp_path):
         research_domain=None,
         owner_id="owner",
     )
+    branch = repo.workspace_catalogue("unicode").create(source_id="primary", title="Independent experiment")
     session = repo.ensure_session_workspace(
         project_id="unicode",
         session_id="session",
         base_commit=project.head_commit,
         title="Write",
-        created_by="owner",
+        created_by="owner", workspace_id=branch["id"],
     )
     return repo, project, Path(session.path)
 
@@ -65,8 +66,8 @@ def test_unicode_and_space_paths_survive_checkpoint_publish_and_reset(tmp_path):
     checkpoint = _checkpoint(repo, list(contents))
     paths = repo.changed_paths("unicode", "session")
     assert paths == sorted(contents)
-    published = _publish(repo, project, paths)
-    assert repo.session_status("unicode", "session").head_commit == published
+    _publish(repo, project, paths)
+    assert repo.session_status("unicode", "session").head_commit == checkpoint.commit_sha
     for name, data in contents.items():
         assert (root / name).read_bytes() == data
         assert (Path(project.path) / name).read_bytes() == data
@@ -78,16 +79,19 @@ def test_unicode_and_space_paths_survive_checkpoint_publish_and_reset(tmp_path):
     )
 
 
-def test_publish_refuses_missing_file_that_is_still_in_session_commit(tmp_path):
+def test_publish_preserves_pending_deletion_and_uses_accepted_file_bytes(tmp_path):
     repo, project, root = _session(tmp_path)
     name = "experiments/结果.txt"
     (root / name).write_text("evidence", encoding="utf-8")
     checkpoint = _checkpoint(repo, [name])
     (root / name).unlink()
-    with pytest.raises(ProjectRepositoryError, match="missing|Missing"):
-        _publish(repo, project, repo.changed_paths("unicode", "session"))
+    published = _publish(repo, project, repo.changed_paths("unicode", "session"))
+    assert (Path(project.path) / name).read_bytes() == b"evidence"
+    assert repo._git(Path(project.path), "ls-tree", published, "--", name).startswith("100644 blob ")
+    assert not (root / name).exists()
     assert repo.session_status("unicode", "session").head_commit == checkpoint.commit_sha
-    assert repo.status("unicode").head_commit == project.head_commit
+    assert not repo.session_status("unicode", "session").clean
+    assert repo.status("unicode").head_commit == published
 
 
 @pytest.mark.parametrize(

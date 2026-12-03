@@ -36,9 +36,7 @@ def test_natural_task_freezes_exact_text_with_source_without_a_declaring_tool(tm
         "id": "task_text", "kind": "task", "text": text,
         "source": f"node_inputs.{key}", "required": True,
     }
-    assert [row["artifact_type"] for row in result["obligations"][1:]] == [
-        "raw_results", "clean_results", "experiment_log",
-    ]
+    assert len(result["obligations"]) == 1  # No invented report bundle.
     assert obligations.task_source(state) == result["task_source"]
     assert [row["kind"] for row in ledger.open_ledger(state).records()] == ["obligations_frozen"]
 
@@ -71,7 +69,7 @@ def test_structured_requirements_remain_authoritative_and_keep_the_task_source(t
         **requirement, "required": True, "source": "node_inputs.required_outputs", "non_empty": True,
     }
     assert not any(row["kind"] == "task" for row in result["obligations"])
-    assert len(result["obligations"]) == 4
+    assert len(result["obligations"]) == 1
 
 
 def test_only_the_declared_prose_keys_are_sources_and_canonical_takes_precedence(tmp_path):

@@ -121,9 +121,10 @@ def test_every_loop_exit_carries_it() -> None:
     """循环里每个 `LoopResult(` 构造点都要带 —— 漏一个就是一条静默失效的出口。"""
     import ast
     import inspect
+    import textwrap
 
-    tree = ast.parse(inspect.getsource(agent_loop))
-    constructions = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+    body = ast.parse(textwrap.dedent(inspect.getsource(agent_loop._run_loop_body)))
+    constructions = [node for node in ast.walk(body) if isinstance(node, ast.Call)
                      and isinstance(node.func, ast.Name) and node.func.id == "LoopResult"]
     assert constructions
     assert all(any(keyword.arg == "max_turns" for keyword in node.keywords)

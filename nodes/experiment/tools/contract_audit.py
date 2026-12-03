@@ -27,6 +27,7 @@ try:
     from . import ledger as _ledger
     from .dataset_checks import inspect_dataset_package
     from .input_delivery import (
+        EXPERIMENT_DATA_CONTINUATION,
         InputDeliveryLedgerError,
         active_input_delivery_entries,
         load_input_delivery_ledger,
@@ -48,6 +49,7 @@ except ImportError:  # loaded as top-level ``tools.contract_audit`` by node runt
     from tools import ledger as _ledger  # type: ignore
     from tools.dataset_checks import inspect_dataset_package
     from tools.input_delivery import (
+        EXPERIMENT_DATA_CONTINUATION,
         InputDeliveryLedgerError,
         active_input_delivery_entries,
         load_input_delivery_ledger,
@@ -1743,6 +1745,7 @@ def _compose_data_request_payload(request: dict[str, Any]) -> str:
 
 
 _DATA_DISPATCH_RECEIPT_SCHEMA = "experiment.data_dispatch.v1"
+_TERMINAL_DATA_STATUSES = frozenset({"completed", "incomplete", "failed", "blocked", "cancelled", "error"})
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
 _ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$")
 
@@ -2201,6 +2204,11 @@ async def _verify_dataset_consumption(state: Any, dataset_artifact_id: str, spec
         delivery = entry["delivery"]
         delivery.update({"provider": "data", "verified": True, "input_package_artifact_id": dataset_artifact_id,
                          "package_dir": result["package_dir"], "manifest_path": result["manifest_path"]})
+        if result.get("inspection_kind") == "data_file_identity":
+            # This legacy ledger flag acknowledges consumption, never science.
+            delivery.update(verification_kind="file_identity_and_requested_names",
+                            scientific_verification="not_performed", quality_status="unverified",
+                            file_bindings=result["file_bindings"])
         try:
             committed = save_input_delivery_ledger(state, ledger)
         except Exception as exc:
@@ -2303,10 +2311,12 @@ def _child_run_terminal_summary(state: Any, run_id: str) -> dict[str, Any] | Non
             elif event.get("event") == "run_end":
                 candidate = str(event.get("status") or "").strip()
                 terminal_status = candidate if candidate and candidate != "paused" else None
-        if not terminal_status:
+        if terminal_status not in _TERMINAL_DATA_STATUSES:
             return None
         payload = json.loads(summary.read_text(encoding="utf-8", errors="replace"))
         if not isinstance(payload, dict):
+            return None
+        if payload.get("run_id", run_id) != run_id or payload.get("node_type", "data") != "data":
             return None
         if str(payload.get("status") or "").strip() != terminal_status:
             return None
@@ -2581,6 +2591,66 @@ def _direct_child_terminal_dataset_ids(state: Any, child_run_id: str) -> list[st
     return matches
 
 
+def _describe_data_handoff(state: Any, child_run_id: str,
+                           terminal: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
+    """Project facts from this child's terminal artifacts without accepting an input."""
+    datasets = {}
+    guidance_ids = []
+    blocker_ids = []
+    for aid in _child_artifact_ids(terminal.get("artifacts")):
+        try:
+            record = _read_child_run_artifact(state, child_run_id, aid)
+        except (OSError, ValueError):
+            continue
+        if record is None:
+            continue
+        if record.get("type") == "preprocessing_document":
+            guidance_ids.append(aid)
+        if record.get("type") == "preprocessing_blocked_report":
+            blocker_ids.append(aid)
+        if record.get("type") == "dataset":
+            try:
+                checked = inspect_dataset_package(record, required_assets=request["required_assets"])
+            except (OSError, ValueError) as exc:
+                datasets[aid] = {"mechanical_check_passed": False, "inspection_error": type(exc).__name__}
+                continue
+            datasets[aid] = {
+                "mechanical_check_passed": checked["passed"],
+                "file_bindings": checked.get("file_bindings", {}),
+                "missing_assets": checked.get("missing_requested_assets", []),
+                "ambiguous_assets": checked.get("ambiguous_requested_assets", []),
+                "findings": checked.get("findings", []),
+            }
+    outcome = terminal.get("node_task_outcome") or {}
+    preview = terminal.get("final_text_preview")
+    can_complete = _continuation_policy_allows(load_run_contract(state))
+    return {
+        "child_status": terminal["status"],
+        "reported_outcome": outcome.get("outcome") if isinstance(outcome, dict) else None,
+        "datasets": datasets,
+        "guidance_artifact_ids": guidance_ids,
+        "blocker_artifact_ids": blocker_ids,
+        "guidance_preview": preview[:500] if isinstance(preview, str) else "",
+        "experiment_completion_allowed_by_policy": can_complete,
+        "next_step": (
+            "Verify a complete usable dataset against this spec. A report or final text is guidance, "
+            "not a dataset. Retain usable partial files. "
+            + ("Experiment can fill gaps within the original requirements and permissions; "
+               "formal verification needs a pinned digest or an exact managed source receipt. "
+               if can_complete else "The bound policy requires the existing Data delivery path. ")
+            + "Report missing credentials and other prerequisites. Retry Data only after conditions change."
+        ),
+    }
+
+
+def _matched_data_terminal(state: Any, receipt: dict[str, Any]) -> dict[str, Any] | None:
+    terminal = _child_run_terminal_summary(state, receipt["child_run_id"])
+    if (terminal and terminal["status"] == receipt["child_status"]
+            and _child_artifact_ids(terminal["artifacts"]) == receipt["child_artifact_ids"]):
+        return terminal
+    return None
+
+
 def _managed_data_dispatch_receipt_errors(
     state: Any,
     spec_id: str,
@@ -2784,7 +2854,7 @@ async def _reconcile_data_dispatch(
                 ),
                 recorded_by="reconcile_data_dispatch",
             )
-            return {
+            result = {
                 "status": "success",
                 "spec_id": requested_spec_id,
                 "data_run_id": child_run_id,
@@ -2793,6 +2863,12 @@ async def _reconcile_data_dispatch(
                 "receipt_event_recorded": True,
                 "already_returned": True,
             }
+            terminal = _matched_data_terminal(state, receipt)
+            if terminal is not None:
+                result["data_handoff"] = _describe_data_handoff(
+                    state, child_run_id, terminal, entry["request"],
+                )
+            return result
         return {
             "status": "error",
             "error": "managed Data dispatch is not waiting for pause reconciliation",
@@ -2814,12 +2890,21 @@ async def _reconcile_data_dispatch(
     terminal_artifact_ids = _child_artifact_ids(terminal_artifacts)
     dataset_ids = _direct_child_terminal_dataset_ids(state, child_run_id)
     blocker_ids = _direct_child_terminal_blocker_ids(state, child_run_id)
+    handoff = _describe_data_handoff(state, child_run_id, terminal_summary, entry["request"])
     if len(dataset_ids) == 1 and not blocker_ids:
         terminal_kind = "dataset"
         terminal_artifact_id = dataset_ids[0]
     elif len(blocker_ids) == 1 and not dataset_ids:
         terminal_kind = "blocked"
         terminal_artifact_id = blocker_ids[0]
+    elif len(dataset_ids) == 1 and len(blocker_ids) == 1:
+        terminal_kind = "partial"
+        terminal_artifact_id = dataset_ids[0]
+    elif not dataset_ids and not blocker_ids and (
+        handoff["guidance_artifact_ids"] or handoff["guidance_preview"]
+    ):
+        terminal_kind = "guidance"
+        terminal_artifact_id = None
     else:
         return {
             "status": "error",
@@ -2895,12 +2980,13 @@ async def _reconcile_data_dispatch(
         "child_status": terminal_status,
         "terminal_outcome": terminal_kind,
         "all_child_artifacts": terminal_artifacts,
+        "data_handoff": handoff,
         "input_delivery_ledger_artifact_id": ledger_artifact_id,
     }
-    if terminal_kind == "dataset":
+    if terminal_kind in {"dataset", "partial"}:
         result["dataset_artifact_id"] = terminal_artifact_id
-    else:
-        result["blocked_report_id"] = terminal_artifact_id
+    if terminal_kind in {"blocked", "partial"}:
+        result["blocked_report_id"] = blocker_ids[0]
     if already_reconciled:
         result["already_reconciled"] = True
     # A paused dispatch may have committed its ledger without its event. Preserve
@@ -2948,10 +3034,10 @@ async def _dispatch_data_request(
     delivery = entry["delivery"]
     if delivery.get("verified"):
         return {"status": "error", "error": "validated Data delivery already exists for this spec_id"}
-    if delivery.get("data_terminally_blocked") or delivery.get("fallback_authorized"):
+    if delivery.get("data_terminally_blocked"):
         return {
             "status": "error",
-            "error": "Data dispatch is closed for this spec_id after a terminal blocker or fallback authorization",
+            "error": "Data dispatch is closed for this spec_id after a terminal blocker",
         }
     previous = delivery.get("data_dispatch_receipt")
     if isinstance(previous, dict):
@@ -2979,7 +3065,7 @@ async def _dispatch_data_request(
             not errors and report is not None and recoverable
             and child_id in (delivery.get("data_recoverable_runs") or [])
             and isinstance(terminal, dict)
-            and terminal.get("status") in {"completed", "incomplete", "failed", "blocked", "cancelled"}
+            and terminal.get("status") in _TERMINAL_DATA_STATUSES
             and (terminal.get("node_task_outcome") or {}).get("outcome") != "success"
             and not _direct_child_terminal_dataset_ids(state, child_id)
         )
@@ -3248,6 +3334,10 @@ async def _dispatch_data_request(
                 "arguments": {"spec_id": spec_id},
             },
         }
+    if not paused:
+        terminal = _matched_data_terminal(state, receipt)
+        if terminal is not None:
+            result["data_handoff"] = _describe_data_handoff(state, child_run_id, terminal, request)
     return result
 
 
@@ -3405,7 +3495,8 @@ async def _record_data_delivery_outcome(
             "blocked_report_source": report_source, "detail": detail,
             "next_step": DATA_RECOVERABLE_OUTCOMES.get(report_status, (
                 "这是 Data 内部失败且缺少资产级获取证据，不是数据不可得。"
-                "先诊断原因，再用同一个 spec_id 重新 dispatch_data_request；"
+                "先核对可用文件和方法，评估 Experiment 能否按同一请求补齐；"
+                "确实修好了 Data 受阻的条件再用同一个 spec_id 调 dispatch_data_request；"
                 "不要据此要求用户手工提供数据或改动数据源。")),
             "note": "补齐条件后才重派；同一原因无进展时停止盲目重试并诚实报告受阻。"
                     "次数不证明数据不可得，也不授权 fallback；修改冻结请求须走原修订机制。",
@@ -3577,6 +3668,104 @@ def _fallback_delivery_receipt_errors(
     return errors
 
 
+def _continuation_policy_allows(contract: dict[str, Any]) -> bool:
+    policy = contract.get("input_delivery_policy")
+    if policy is None:
+        return True
+    return (
+        isinstance(policy, dict)
+        and policy.get("mode") in (None, "", "experiment_data_fallback")
+        and policy.get("experiment_fallback_permitted") is not False
+    )
+
+
+def _continuation_receipt_errors(
+    state: Any, spec_id: str, spec: dict[str, Any],
+    delivery: dict[str, Any], contract: dict[str, Any],
+) -> list[str]:
+    """A change of executor still needs the original request and a settled child."""
+    errors, _ = _managed_data_dispatch_receipt_errors(
+        state, spec_id, spec, delivery, require_blocked_report=False,
+    )
+    if not _continuation_policy_allows(contract):
+        errors.append("input_delivery_policy_does_not_allow_experiment_completion")
+    intent = _data_family_intent_binding(state)
+    if not intent.get("passed"):
+        errors.append("upstream_intent_binding_unavailable")
+    if spec.get("request_kind") == "formal_input_preparation":
+        errors.extend(_fallback_request_contract_errors(spec, contract))
+        if not isinstance(intent.get("prereg_binding"), dict) or intent["prereg_binding"] != {
+            "artifact_id": contract.get("prereg_artifact_id"),
+            "version": contract.get("prereg_version"),
+            "content_hash": contract.get("prereg_content_hash"),
+        }:
+            errors.append("original_frozen_prereg_binding_unavailable")
+    if errors:
+        return errors
+    receipt = delivery["data_dispatch_receipt"]
+    if receipt.get("dispatch_state") == "paused_pending_result":
+        return ["data_dispatch_pending_reconciliation"]
+    if _matched_data_terminal(state, receipt) is None:
+        return ["data_child_terminal_receipt_unconfirmed"]
+    return []
+
+
+def _continuation_asset_evidence(
+    state: Any, spec: dict[str, Any], delivery: dict[str, Any],
+) -> tuple[dict[str, set[str]], list[dict[str, Any]]]:
+    """Read usable Data bytes and this run's recorded file fetches, not model claims."""
+    receipt = delivery["data_dispatch_receipt"]
+    child_id = receipt["child_run_id"]
+    required_assets = spec["required_assets"]
+    verified: dict[str, set[str]] = {}
+    for aid in receipt["child_artifact_ids"]:
+        dataset = _read_child_run_artifact(state, child_id, aid)
+        if dataset is None or dataset.get("type") != "dataset":
+            continue
+        try:
+            checked = inspect_dataset_package(dataset, required_assets=required_assets)
+        except (OSError, ValueError):
+            continue
+        usable_files = {
+            row["path"]: row["actual_sha256"]
+            for row in checked.get("files", [])
+            if row.get("hash_matches")
+        }
+        for name, path in checked.get("file_bindings", {}).items():
+            if path in usable_files:
+                verified.setdefault(name, set()).add(usable_files[path])
+    fetches = [
+        event for event in _events(state)
+        if event.get("event") == "resource_acquisition_completed"
+        and event.get("status") == "success" and event.get("kind") == "file"
+    ]
+    return verified, fetches
+
+
+def _continuation_source_matches(
+    asset: dict[str, Any], digest: str, existing_digests: set[str],
+    fetches: list[dict[str, Any]],
+) -> bool:
+    reference = asset.get("acquisition_reference") or {}
+    expected_hash = reference.get("expected_sha256")
+    if expected_hash:
+        return digest == expected_hash
+    source = reference.get("source_locator")
+    if reference.get("expected_revision"):
+        return False
+    if not source:
+        # A same-named file can preserve the child's bytes, but it cannot prove
+        # an independently specified source or resolve conflicting candidates.
+        return existing_digests == {digest}
+    if existing_digests and existing_digests != {digest}:
+        return False
+    # The public receipt omits query, credentials and port. An exact plain URL
+    # match is safe; other URL forms need independently pinned bytes.
+    return any(fetch.get("public_urls_exact") is True
+               and fetch.get("url") == source == fetch.get("final_url")
+               and fetch.get("sha256") == digest for fetch in fetches)
+
+
 async def _authorize_experiment_fallback(state: Any, spec_id: str, **_: Any) -> dict[str, Any]:
     # 结构取本分支（ledger 持久化 + 受管派发回执绑定），判决语义取 origin/main：
     #  · ca:1269 降格：data 未记 terminal blocker 不再拒绝授权，corroborated:false 进账
@@ -3657,25 +3846,37 @@ def _validate_experiment_fallback_inputs(
     contract: dict[str, Any],
 ) -> tuple[list[str], dict[str, Any]]:
     """Pure validation used both at verification and immediately before execution."""
-    errors = _fallback_delivery_receipt_errors(
-        state, spec_id, spec, delivery, contract,
-    )
     record = state.read_artifact(fallback_artifact_id)
     if not isinstance(record, dict) or record.get("type") != "experiment_fallback_inputs":
-        return [*errors, "fallback_artifact_id_invalid"], {}
+        return ["fallback_artifact_id_invalid"], {}
     if str(record.get("produced_by_run_id") or "") != str(getattr(state, "run_id", "") or ""):
-        return [*errors, "fallback_artifact_not_current_run"], {}
+        return ["fallback_artifact_not_current_run"], {}
     try:
         content = json.loads(record.get("content") or "{}")
     except (TypeError, json.JSONDecodeError):
         content = {}
     if not isinstance(content, dict):
         content = {}
+    generation_mode = content.get("generation_mode")
+    continuation = generation_mode == EXPERIMENT_DATA_CONTINUATION
+    if continuation:
+        errors = _continuation_receipt_errors(state, spec_id, spec, delivery, contract)
+        if errors:
+            return errors, {}
+        if content.get("data_run_id") != delivery["data_dispatch_receipt"]["child_run_id"]:
+            return ["continuation_data_run_mismatch"], {}
+        if content.get("spec_id") != spec_id:
+            return ["continuation_spec_mismatch"], {}
+    else:
+        errors = _fallback_delivery_receipt_errors(state, spec_id, spec, delivery, contract)
+        allowed, reason, _ = _fallback_allowed(state)
+        if not allowed:
+            errors.append(reason)
     package_text = str(content.get("package_dir") or "").strip()
     manifest_text = str(content.get("manifest_path") or "").strip()
     package_dir = Path(package_text).expanduser() if package_text else None
     manifest_path = Path(manifest_text).expanduser() if manifest_text else None
-    if content.get("generation_mode") != "experiment_fallback_after_data_failure":
+    if not continuation and generation_mode != "experiment_fallback_after_data_failure":
         errors.append("generation_mode_invalid")
     if content.get("source_prereg_artifact_id") != spec.get("source_prereg_artifact_id"):
         errors.append("source_prereg_artifact_id_mismatch")
@@ -3684,11 +3885,22 @@ def _validate_experiment_fallback_inputs(
     if str(content.get("source_prereg_content_hash") or "").lower() != str(spec.get("source_prereg_content_hash") or "").lower():
         errors.append("source_prereg_content_hash_mismatch")
     report_ids = content.get("data_blocked_report_ids")
-    if not isinstance(report_ids, list) or delivery.get("blocked_report_id") not in report_ids:
+    if not continuation and (
+        not isinstance(report_ids, list) or delivery.get("blocked_report_id") not in report_ids
+    ):
         errors.append("data_blocked_report_not_linked")
     expected = contract.get("expected_params")
+    if continuation and spec.get("request_kind") == "preprocessing_service_request":
+        expected = {}
     if not isinstance(expected, dict) or content.get("scientific_params") != expected:
         errors.append("scientific_params_mismatch")
+    if continuation:
+        from core.paths import within_run_scope
+
+        if (package_dir is None or manifest_path is None
+                or not within_run_scope(state, package_dir)
+                or not within_run_scope(state, manifest_path)):
+            return [*errors, "continuation_package_outside_run_scope"], {}
     if package_dir is None or not package_dir.is_dir():
         errors.append("package_path_not_found_or_not_directory")
     manifest: dict[str, Any] = {}
@@ -3724,12 +3936,20 @@ def _validate_experiment_fallback_inputs(
     if not isinstance(required_assets, list):
         errors.append("required_assets_invalid")
         required_assets = []
+    if continuation:
+        data_digests, fetches = _continuation_asset_evidence(state, spec, delivery)
     for asset in required_assets:
         if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
             errors.append("required_asset_invalid")
             continue
         asset_name = asset["name"]
         target = package_dir / asset_name if package_dir is not None else None
+        if continuation and target is not None and (
+            not target.resolve().is_relative_to(package_dir.resolve())
+            or not within_run_scope(state, target)
+        ):
+            errors.append("continuation_asset_outside_package:" + asset_name)
+            continue
         if target is None or not target.is_file():
             errors.append("missing_requested_asset:" + asset_name)
             continue
@@ -3747,9 +3967,14 @@ def _validate_experiment_fallback_inputs(
             errors.append("manifest_hash_missing:" + asset_name)
         elif declared != actual_hash:
             errors.append("manifest_hash_mismatch:" + asset_name)
+        if continuation and not _continuation_source_matches(
+            asset, actual_hash, data_digests.get(asset_name, set()), fetches,
+        ):
+            errors.append("continuation_asset_source_unverified:" + asset_name)
     return errors, {
         "package_dir": str(package_dir.resolve()) if package_dir is not None and package_dir.is_dir() else None,
         "manifest_path": str(manifest_path.resolve()) if manifest_path is not None and manifest_path.is_file() else None,
+        "generation_mode": generation_mode,
     }
 
 
@@ -3759,20 +3984,19 @@ async def _verify_experiment_fallback_inputs(state: Any, fallback_artifact_id: s
         return context_error
     spec = entry["request"]
     delivery = entry["delivery"]
-    # 判决拆除（ca:1285 删，2026-08-31）：「未事先授权不许校验」是顺序仪式 ——
-    # ca:1272 降格后授权步骤无独立内容，校验本身照做。`if not allowed` 是同一
-    # 判决在 verify 侧的等价复活（authorize 侧已降格，这里再拒等于把降格作废），
-    # 一并拆除。两个事实如实进账，成功即记一条执行前提见证（效应跟着
-    # 「用了」这个事实走，不跟仪式走 —— 下方既有代码首次真正生效）。
+    # Recording legacy fallback intent does not qualify the package. This call
+    # and action admission use the same checks, with no separate permission step.
     fallback_pre_authorized = bool(delivery.get("fallback_authorized"))
     allowed, reason, contract = _fallback_allowed(state)
     errors, details = _validate_experiment_fallback_inputs(
         state, fallback_artifact_id, spec_id, spec, delivery, contract,
     )
     passed = not errors
+    continuation = details.get("generation_mode") == EXPERIMENT_DATA_CONTINUATION
+    provider = EXPERIMENT_DATA_CONTINUATION if continuation else "experiment_fallback"
     if passed:
         delivery.update({
-            "provider": "experiment_fallback",
+            "provider": provider,
             "verified": True,
             "input_package_artifact_id": fallback_artifact_id,
             "package_dir": details["package_dir"],
@@ -3780,13 +4004,14 @@ async def _verify_experiment_fallback_inputs(state: Any, fallback_artifact_id: s
         })
         # 使用 fallback 即机械降（O1/呈裁③）：即使跳过了 authorize 步骤，
         # 效应也跟着「用了」这个事实走，不跟仪式走。
-        try:
-            from .run_contract import record_execution_precondition_witness
-        except ImportError:
-            from tools.run_contract import record_execution_precondition_witness
-        record_execution_precondition_witness(
-            state, "verify_experiment_fallback_inputs",
-            "experiment fallback inputs replace the formal Data delivery")
+        if not continuation:
+            try:
+                from .run_contract import record_execution_precondition_witness
+            except ImportError:
+                from tools.run_contract import record_execution_precondition_witness
+            record_execution_precondition_witness(
+                state, "verify_experiment_fallback_inputs",
+                "experiment fallback inputs replace the formal Data delivery")
     result = {
         "status": "success" if passed else "error",
         "passed": passed,
@@ -3794,11 +4019,12 @@ async def _verify_experiment_fallback_inputs(state: Any, fallback_artifact_id: s
         "fallback_artifact_id": fallback_artifact_id,
         "errors": errors,
         # 效应而非许可：验收通过即意味着用了 fallback，已记一条执行前提见证
-        "execution_precondition_unmet": True,
+        "execution_precondition_unmet": not continuation,
+        "provider": provider,
         "fallback_policy_mode": delivery.get("fallback_policy_mode"),
         "fallback_pre_authorized": fallback_pre_authorized,
-        "fallback_permitted_by_contract": allowed,
-        **({} if allowed else {"contract_restriction_recorded": reason}),
+        **({} if continuation else {"fallback_permitted_by_contract": allowed}),
+        **({} if allowed or continuation else {"contract_restriction_recorded": reason}),
     }
     if passed:
         try:
@@ -4058,24 +4284,30 @@ def audit_input_delivery_for_execution(
             "formal_request_errors": formal_request_errors,
         }
     fallback_receipt_errors: dict[str, list[str]] = {}
-    fallback_ids = [sid for sid, item in active if item.get("provider") == "experiment_fallback"]
+    fallback_ids = [
+        sid for sid, item in active
+        if item.get("provider") in {"experiment_fallback", EXPERIMENT_DATA_CONTINUATION}
+    ]
     if fallback_ids:
-        allowed, reason, contract = _fallback_allowed(state)
+        contract = load_run_contract(state)
         for sid in fallback_ids:
             entry = entries.get(sid) or {}
             spec = entry.get("request") if isinstance(entry, dict) else None
             delivery = entry.get("delivery") if isinstance(entry, dict) else None
             errors: list[str] = []
-            if not allowed:
-                errors.append(reason)
-            elif not isinstance(spec, dict) or not isinstance(delivery, dict):
+            if not isinstance(spec, dict) or not isinstance(delivery, dict):
                 errors.append("fallback_ledger_entry_invalid")
             else:
                 artifact_id = str(delivery.get("input_package_artifact_id") or "").strip()
-                artifact_errors, _ = _validate_experiment_fallback_inputs(
+                artifact_errors, details = _validate_experiment_fallback_inputs(
                     state, artifact_id, sid, spec, delivery, contract,
                 )
                 errors.extend(artifact_errors)
+                if not artifact_errors and (
+                    (details.get("generation_mode") == EXPERIMENT_DATA_CONTINUATION)
+                    != (delivery.get("provider") == EXPERIMENT_DATA_CONTINUATION)
+                ):
+                    errors.append("verified_input_generation_mode_changed")
             if errors:
                 fallback_receipt_errors[sid] = errors
     if fallback_receipt_errors:
@@ -4105,16 +4337,50 @@ def audit_input_delivery_for_execution(
             "package_checks": package_checks,
             "blocking_reasons": ["selected_dataset_revalidation_failed"] if invalid_packages else [],
             "invalid_spec_ids": invalid_packages,
+            **({"verification_kind": "file_identity_and_requested_names",
+                "scientific_verification": "not_performed", "quality_status": "unverified"}
+               if any(item.get("inspection_kind") == "data_file_identity"
+                      for item in package_checks.values()) else {}),
         } if package_checks else {}),
     }
+
+
+async def _recover_data_dispatch(arguments: dict, *, state: Any, tool_call_id: str) -> dict | None:
+    """Reconcile this exact managed request; never dispatch Data or authorize fallback."""
+    from core import child_dispatch
+
+    spec_id = str(arguments.get("spec_id") or "").strip()
+    if not spec_id:
+        return None
+    _, entry, error = _active_data_spec_context(state, spec_id)
+    if error:
+        return {"result": error}
+    receipt = entry["delivery"].get("data_dispatch_receipt") or {}
+    records = [record for record in child_dispatch.load(state, tool_call_id)
+               if record.get("node_type") == "data"
+               and record.get("child_run_id") == receipt.get("child_run_id")]
+    if len(records) != 1:
+        return None
+    material = _data_dispatch_material(spec_id, entry["request"])
+    original = (records[0].get("execution") or {}).get("node_inputs") or {}
+    if any(original.get(key) != value for key, value in material["node_inputs"].items()):
+        return None
+    _, summary = child_dispatch.child_facts(state, records[0])
+    if summary is None:
+        return None
+    result = await _reconcile_data_dispatch(state, spec_id=spec_id)
+    if result.get("status") == "success":
+        current = load_input_delivery_ledger(state)["specs"][spec_id]["delivery"]
+        result = {**result, "data_dispatch_receipt": current["data_dispatch_receipt"]}
+    return {"result": {**result, "child_run_id": records[0]["child_run_id"]}}
 
 
 register_tool(ToolDefinition(
     name="reconcile_data_dispatch",
     description=(
         "After a managed Data child pauses and later resumes, recover its complete direct-child "
-        "terminal artifact receipt from the durable input-delivery ledger. A unique dataset can "
-        "continue to consumption verification; a unique blocker can be recorded for fallback. "
+        "terminal artifact receipt from the durable input-delivery ledger. Use data_handoff to "
+        "review datasets, partial files, guidance and blockers before deciding the next step. "
         "With exactly one pending request, spec_id may be omitted; ambiguity fails closed."
     ),
     parameters_schema={
@@ -4136,6 +4402,7 @@ register_tool(ToolDefinition(
         "required": ["spec_id", "user_note"],
     },
     allowed_node_types=["experiment"], risk_level="low",
+    interrupted_recovery=_recover_data_dispatch,
 ), _dispatch_data_request)
 register_tool(ToolDefinition(
     name="record_data_delivery_outcome",
@@ -4155,8 +4422,8 @@ register_tool(ToolDefinition(
                    "enum": ["blocked", "incomplete", "needs_input", "externally_blocked", "fatal"]},
     }, "required": ["spec_id", "blocked_report_id"]},
     allowed_node_types=["experiment"], risk_level="low"), _record_data_delivery_outcome)
-register_tool(ToolDefinition(name="authorize_experiment_fallback", description="Authorize a frozen Experiment data fallback after Data blocks.", parameters_schema={"type": "object", "properties": {"spec_id": {"type": "string"}}, "required": ["spec_id"]}, allowed_node_types=["experiment"], risk_level="low"), _authorize_experiment_fallback)
-register_tool(ToolDefinition(name="verify_experiment_fallback_inputs", description="Verify fallback package files, manifest, Data blocker linkage, and frozen scientific parameters.", parameters_schema={"type": "object", "properties": {"fallback_artifact_id": {"type": "string"}, "spec_id": {"type": "string"}}, "required": ["fallback_artifact_id", "spec_id"]}, allowed_node_types=["experiment"], risk_level="low"), _verify_experiment_fallback_inputs)
+register_tool(ToolDefinition(name="authorize_experiment_fallback", description="Record intent for the legacy preregistered Data fallback. This does not verify a package or grant permissions. Same-source continuation does not need this tool.", parameters_schema={"type": "object", "properties": {"spec_id": {"type": "string"}}, "required": ["spec_id"]}, allowed_node_types=["experiment"], risk_level="low"), _authorize_experiment_fallback)
+register_tool(ToolDefinition(name="verify_experiment_fallback_inputs", description="Verify a same-source continuation or legacy fallback package against its original Data request, file evidence and applicable frozen contract. Follow the formal-input-recovery skill. Same-source continuation needs a settled managed child, not a separate authorization call.", parameters_schema={"type": "object", "properties": {"fallback_artifact_id": {"type": "string"}, "spec_id": {"type": "string"}}, "required": ["fallback_artifact_id", "spec_id"]}, allowed_node_types=["experiment"], risk_level="low"), _verify_experiment_fallback_inputs)
 
 def audit_result_evidence(state: Any) -> dict[str, Any]:
     """Require the two frozen result artifacts before Experiment closes its evidence contract.

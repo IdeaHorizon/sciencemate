@@ -700,6 +700,23 @@ class TranscriptAdapter:
                 },
                 at,
             )
+        if raw_event in {"research_measurements_built", "writing_submitted"}:
+            # Use host-written output identities. Re-running a tool, reading input or
+            # re-exporting the same manuscript revision does not establish new work.
+            if raw_event == "research_measurements_built":
+                group = raw.get("group")
+                files = raw.get("files")
+                if not isinstance(files, dict) or not isinstance(group, str):
+                    return None
+                digest = files.get(f"paper/analysis/measurements/{group}/results.json")
+                product = "measurements"
+            else:
+                digest = raw.get("source_revision")
+                product = "manuscript"
+            if not isinstance(digest, str) or not re.fullmatch(r"(?:sha256:)?[a-f0-9]{64}", digest):
+                return None
+            return EventDraft("research.checkpoint", EventVisibility.TRACE,
+                              {"product": product, "sha256": digest.removeprefix("sha256:")}, at)
         if raw_event == "artifact_created":
             return EventDraft(
                 "artifact.created",
@@ -1014,6 +1031,10 @@ class TranscriptAdapter:
                 {"message": str(raw.get("message") or raw.get("signal") or "Instruction updated")},
                 at,
             )
+        if raw_event == "execution_interrupt_requested":
+            return EventDraft("run.interrupt_requested", EventVisibility.SUMMARY,
+                              {"reason": str(raw.get("reason") or "interrupted"),
+                               "requestedAt": at.isoformat()}, at)
         if raw_event == "loop_cancelled":
             return EventDraft(
                 "run.cancelled",
@@ -1089,6 +1110,30 @@ class TranscriptAdapter:
                 },
                 at,
             )
+        if raw_event in {"runtime_phase_prepared", "runtime_phase_finished",
+                         "runtime_visual_phase_prepared", "runtime_visual_phase_finished"}:
+            phase = raw.get("phase_key")
+            if raw.get("origin") != "runtime_phase" or not isinstance(phase, str) or not phase:
+                return None
+            visual = raw_event.startswith("runtime_visual_")
+            family = "document_pixels" if visual else "scientific_read"
+            owner = adapter_state.get("dispatchKey") or adapter_state.get("childRunId") or "root"
+            step_id = "step_" + _hash_parts(context.run_id, owner, family, phase)[:24]
+            payload = {"stepId": step_id, "origin": "runtime_phase", "phaseKey": phase,
+                       "workKind": family}
+            if raw_event.endswith("_prepared"):
+                payload["title"] = "Inspecting manuscript pages" if visual else "Independent scientific read"
+                return EventDraft("step.started", EventVisibility.STANDARD, payload, at)
+            status = str(raw.get("status") or raw.get("child_status") or "unknown")
+            payload.update(status="completed" if status in {"success", "completed"} else "completed_with_warning",
+                           observationStatus=status)
+            if visual:
+                payload.update(pagesObserved=raw.get("pages_observed") or [],
+                               pagesUnobserved=raw.get("pages_unobserved") or [],
+                               subjectUnchanged=raw.get("subject_unchanged"))
+            if raw.get("child_run_id"):
+                payload["childRunId"] = str(raw["child_run_id"])
+            return EventDraft("step.completed", EventVisibility.STANDARD, payload, at)
         if raw_event in {"node_dispatched", "node_dispatch_announced"}:
             # Old workers can still send announcements containing private task
             # inputs. Both versions become the same text-free runtime fact.
@@ -1309,6 +1354,8 @@ class TranscriptAdapter:
             "cost": _json_cost_number(cost),
             "coverage": coverage if coverage in {"complete", "partial"} else "partial",
         }
+        if isinstance(raw.get("model_binding"), dict):
+            payload["modelBinding"] = dict(raw["model_binding"])
         if usage.get("currency"):
             payload["currency"] = str(usage["currency"])
         return payload
@@ -2564,6 +2611,18 @@ class ExecutionIngestService:
         context: IngestContext,
     ) -> None:
         now = event.occurred_at
+        binding = event.payload.get("modelBinding")
+        if event.kind == "usage.updated" and isinstance(binding, dict):
+            backend_id = str(binding.get("backend_id") or "")
+            if backend_id:
+                summary = dict(run.summary or {})
+                ids = list(summary.get("modelBackendIds") or [])
+                if backend_id not in ids:
+                    ids.append(backend_id)
+                summary.setdefault("initialModelBackendId", ids[0])
+                summary["modelBackendIds"] = ids
+                summary["modelBackendId"] = ids[0] if len(ids) == 1 else None
+                run.summary = summary
         status_by_kind = {
             "run.queued": RunStatus.QUEUED,
             "run.started": RunStatus.RUNNING,
@@ -2584,6 +2643,10 @@ class ExecutionIngestService:
         # attempt，否则 post-node 决策后就再也恢复不了。
         # 旧事件没有 owningRun 字段 → 默认 True，保持历史行为。
         owning_run = bool(event.payload.get("owningRun", True))
+        if owning_run and event.kind == "run.interrupt_requested":
+            run.summary = {**(run.summary or {}),
+                           "interruptionRequestedAt": event.payload.get("requestedAt")}
+
         lifecycle_kinds = {
             "run.queued", "run.started", "run.resumed", "run.retrying",
             "run.completed", "run.incomplete", "run.failed", "run.cancelled",
@@ -2640,10 +2703,16 @@ class ExecutionIngestService:
             # 把它打回 waiting_permission，UI 于是重放一张早就批准过的权限卡；
             # 服务端日志里那句 "a terminal was stamped too early" 正是这一刻。
             #
-            # 只挡"终态 → 非终态"这一种。终态之间的改写（completed → failed）
-            # 照旧放行并留痕：那是另一个问题，压在一起会把它一起藏掉。
+            # A cancelled operation cannot be promoted by a late wrapper's
+            # generic success. Preserve that event as evidence, but retain the
+            # cancellation/attempt end. Other real terminal corrections, such
+            # as completed -> failed, remain possible.
             _was_terminal = run.status in {s.value for s in TERMINAL_RUN_STATUSES}
-            if _was_terminal and projected not in TERMINAL_RUN_STATUSES:
+            _cancelled_to_success = (
+                run.status == RunStatus.CANCELLED.value
+                and projected in {RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_WARNING}
+            )
+            if (_was_terminal and projected not in TERMINAL_RUN_STATUSES) or _cancelled_to_success:
                 log.warning(
                     "Run %s is %s; refusing to project %s from %s (seq=%s)",
                     run.id, run.status, projected.value, event.kind, event.sequence,
@@ -2676,7 +2745,7 @@ class ExecutionIngestService:
             run.summary = {**(run.summary or {}), "completion": dict(event.payload)}
         if event.kind == "run.resumed" and event.payload.get("runtimeRunId"):
             run.summary = {**(run.summary or {}), "completion": None}
-        if event.kind == "run.started":
+        if event.kind == "run.started" and projected is not None:
             run.node_type = event.payload.get("nodeType") or run.node_type
             run.started_at = run.started_at or now
             await self._ensure_attempt(db, run=run, context=context, started_at=now)
@@ -2684,7 +2753,8 @@ class ExecutionIngestService:
             # owning 事件代表"这条命令自己开跑了"。子节点开跑不该顶掉任何轮次。
             if owning_run:
                 await self._supersede_previous_turns(db, run=run, event=event)
-        if event.kind in {"run.completed", "run.incomplete", "run.failed", "run.cancelled"}:
+        if (event.kind in {"run.completed", "run.incomplete", "run.failed", "run.cancelled"}
+                and projected is not None):
             run.ended_at = now
             await self._close_attempt(db, run=run, context=context, event=event)
         if event.kind in {"run.retrying", "tool.retrying"}:

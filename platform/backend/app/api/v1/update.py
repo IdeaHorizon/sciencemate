@@ -6,10 +6,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
+import time
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from app.services.sse import sse_response
 from pydantic import BaseModel
 
 from app import assembly
@@ -21,6 +25,9 @@ from app.services import self_update as su
 from app.services.user_interface import Language, language_on_screen, say
 
 router = APIRouter()
+_install_lock = threading.Lock()
+# Keep an install alive if the window closes during its progress stream.
+_install_tasks: set[asyncio.Task] = set()
 
 
 def _harness_dir() -> Path | None:
@@ -35,10 +42,13 @@ def _may_install(user) -> bool:
 
 
 def _check(lang: Language):
+    from app import launcher
+
     # 更新源由装配层回答（显式配置 > 包里烧的发行 > 出厂值）：专业版的更新在
     # 私有仓库，这里若直读 settings 就永远只认公开仓库。
     return su.check_for_update(the_data_root(), _harness_dir(), assembly.update_source(),
-                               release_feed.get_json, release_feed.get_bytes, lang=lang)
+                               release_feed.get_json, release_feed.get_bytes, lang=lang,
+                               developer_mode=launcher.RUNNING_DECLARED_CHECKOUT)
 
 
 @router.get("/version")
@@ -77,16 +87,40 @@ async def set_update_connection(body: UpdateConnectionWrite, user=Depends(get_cu
 
 
 @router.post("/update/install")
-async def install_update(user=Depends(get_current_user),
-                         lang: Language = Depends(language_on_screen)) -> dict:
+async def install_update(request: Request, user=Depends(get_current_user),
+                         lang: Language = Depends(language_on_screen)):
     if not _may_install(user):
         raise HTTPException(status_code=403, detail=say(
             {"zh": "只有组织管理员可以安装更新。",
              "en": "Only an organisation administrator can install updates."},
             lang))
 
-    def _install():
+    if not _install_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail=say(
+            {"zh": "更新正在进行，请等待完成。", "en": "An update is already in progress. Please wait."}, lang))
+
+    loop = asyncio.get_running_loop()
+    events: asyncio.Queue[dict] = asyncio.Queue()
+    streaming = "text/event-stream" in request.headers.get("accept", "")
+    last_stage, last_sent, last_bytes = "", 0.0, 0
+
+    def progress(event: dict) -> None:
+        nonlocal last_stage, last_sent, last_bytes
+        if not streaming:
+            return
+        now = time.monotonic()
+        first_bytes = last_bytes == 0 and event.get("downloaded_bytes", 0) > 0
+        complete = event.get("downloaded_bytes") == event.get("total_bytes")
+        if event["stage"] == last_stage and now - last_sent < 0.1 and not first_bytes and not complete:
+            return
+        last_stage, last_sent, last_bytes = event["stage"], now, event.get("downloaded_bytes", 0)
+        loop.call_soon_threadsafe(events.put_nowait, {"type": "progress", **event})
+
+    def _install_body():
+        progress({"stage": "checking", "downloaded_bytes": 0, "total_bytes": None, "bytes_per_second": 0})
         status, manifest, source, assets = _check(lang)
+        if status.staged_version and status.self_updatable:
+            return status, status.staged_version
         if status.error:
             # status.error 已经是这一屏的语言了，两边写同一句。
             raise su.UpdateError(status.error, en=status.error)
@@ -97,15 +131,49 @@ async def install_update(user=Depends(get_current_user),
         extras_url = (source.archive_url_for(manifest["extras"]["archive"], assets)
                       if manifest.get("extras") else None)
         su.download_and_stage(the_data_root(), manifest, archive_url, release_feed.stream, extras_url=extras_url,
-                              from_version=status.installed_version, notes_url=source.page_url)
+                              from_version=status.installed_version, notes_url=source.page_url, on_progress=progress)
         return status, manifest["version"]
 
-    try:
-        status, staged = await asyncio.to_thread(_install)
-    except su.UpdateError as exc:
-        raise HTTPException(status_code=409, detail=exc.said_in(lang)) from exc
-    return {**status.as_dict(), "staged_version": staged or status.staged_version,
-            "restart_exit_code": su.RESTART_EXIT_CODE}
+    def _install():
+        try:
+            status, staged = _install_body()
+            return {**status.as_dict(), "staged_version": staged or status.staged_version,
+                    "restart_exit_code": su.RESTART_EXIT_CODE}
+        finally:
+            _install_lock.release()
+
+    if not streaming:
+        # Older installed clients still expect one JSON response.
+        try:
+            return await asyncio.to_thread(_install)
+        except su.UpdateError as exc:
+            raise HTTPException(status_code=409, detail=exc.said_in(lang)) from exc
+
+    async def run():
+        try:
+            result = await asyncio.to_thread(_install)
+            await events.put({"type": "done", "status": result})
+        except Exception as exc:
+            message = exc.said_in(lang) if isinstance(exc, su.UpdateError) else say(
+                {"zh": f"更新失败：{exc}", "en": f"Update failed: {exc}"}, lang)
+            await events.put({"type": "error", "message": message})
+
+    task = asyncio.create_task(run())
+    _install_tasks.add(task)
+    task.add_done_callback(_install_tasks.discard)
+
+    async def stream():
+        while True:
+            try:
+                event = await asyncio.wait_for(events.get(), timeout=10)
+            except TimeoutError:
+                yield ": keep-alive\n\n"
+                continue
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            if event["type"] in ("done", "error"):
+                break
+
+    return sse_response(stream(), release=None)
 
 
 @router.post("/update/acknowledge")
@@ -122,13 +190,22 @@ async def restart_for_update(user=Depends(get_current_user),
             {"zh": "只有组织管理员可以重启服务器。", "en": "Only an organisation administrator can restart the server."},
             lang))
     staged = su.staged_version(the_data_root())
-    # 两种「重启才生效」：暂存的更新，和开发者模式的声明改了（设了 / 撤了 / 换了目录）。
-    if staged is None and not _describe(lang)["restart_needed"]:
-        raise HTTPException(status_code=409, detail=say(
-            {"zh": "目前不需要重启：没有待安装的更新，开发者模式也没有改动。",
-             "en": "No restart is needed: there is no pending update and developer mode has not changed."},
-            lang))
-    su.schedule_restart()
+    # Maintenance restart is useful even at the same version/source (for
+    # example after a failed diagnostic). Authentication/administrator policy
+    # and the existing desktop owner-preserving restart path still apply.
+    from app.services import diagnostics_process
+    try:
+        await diagnostics_process.prepare_restart()
+    except diagnostics_process.DiagnosticsUnavailable as exc:
+        raise HTTPException(status_code=503, detail={"code": exc.code, "message": say({
+            "zh": "尚未确认诊断进程清理，暂未安排重启。",
+            "en": "Diagnostics cleanup is unconfirmed; restart was not scheduled."}, lang)},
+            headers={"Retry-After": "30"}) from None
+    try:
+        su.schedule_restart()
+    except Exception:
+        diagnostics_process.cancel_restart()
+        raise
     return {"restarting": True, "staged_version": staged, "exit_code": su.RESTART_EXIT_CODE}
 
 

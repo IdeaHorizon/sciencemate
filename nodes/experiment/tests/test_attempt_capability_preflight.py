@@ -70,7 +70,7 @@ def test_inherited_parent_manifest_is_terminal_core_blocker_before_payload(
 
     monkeypatch.setattr(sb, "spawn_and_wait", must_not_spawn)
     result = asyncio.run(sb._exec_and_log(
-        state, "printf should-not-run", sandbox_roots=([state.root], []),
+        state, "printf should-not-run", sandbox_roots=([Path(state.workspace_root)], [state.root]),
     ))
 
     assert spawned == []
@@ -92,7 +92,8 @@ def test_child_scoped_manifest_has_no_capability_gap(tmp_path: Path):
         (
             (str(project_root), "ro"),
             (str(workspace), "rw"),
-            (str(state.root), "rw"),
+            (str(state.root), "ro"),
+            (str(state.root / "scratch"), "rw"),
         ),
         key=lambda item: (len(Path(item[0]).parts), item[0]),
     ))

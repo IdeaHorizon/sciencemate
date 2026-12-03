@@ -20,8 +20,8 @@ retention —— 它是科学诚信属性。而**同一层级的另外三个属�
 写名单"那条教训的形状。
 
 对照组就在隔壁：`shared/tools/builtin._producing_output_owners()` 遍历所有
-harness 的 `required_output_artifact_types` 推导所有权，从不硬编码 —— 新节点
-一声明就自动受保护。本模块把同一个模式补给类型属性。
+harness 的可用输出 catalog（兼容旧 required 声明）推导所有权，从不因
+取消必交包就丢失生产者身份。本模块把同一个模式补给类型属性。
 
 3 类 retention：
 
@@ -48,6 +48,7 @@ class ArtifactPolicy(TypedDict, total=False):
 
     # ── 科学证据面 ────────────────────────────────────────────────────────
     # 三个属性各自回答一个机制的问题，都只在这里声明一次。
+    study_plan: bool
     evidence_record: bool
     """一次研究执行的**权威冻结记录** —— 带裁决理由与可信度评估的那一份。
 
@@ -160,11 +161,12 @@ POLICY: dict[str, ArtifactPolicy] = {
     # 证据、下游 Analysis 会引用 —— 必须是永久交付物。
     "literature_evidence_package":
                          {"retention": "permanent"},
-    "research_plan":     {"retention": "permanent", "singleton": True, "exemplar_candidate": True},
+    "planned_task_proposal": {"retention": "permanent"},
+    "research_plan":     {"study_plan": True, "retention": "permanent", "singleton": True, "exemplar_candidate": True},
     "analysis_research_overview":  {"retention": "transient", "singleton": True},
     "hypothesis_innovation_report":  {"retention": "transient", "singleton": True},
     "analysis_output_validation":  {"retention": "transient", "singleton": True},
-    "pre_registration":  {"retention": "permanent", "exemplar_candidate": True},
+    "pre_registration":  {"study_plan": True, "retention": "permanent", "exemplar_candidate": True},
     # 检索协议对取样，等同预注册对假设：冻结后必须能核验没被改过，否则"协议
     # 先于取证"这条纪律就只是约定。
     "search_protocol":   {"retention": "permanent"},
