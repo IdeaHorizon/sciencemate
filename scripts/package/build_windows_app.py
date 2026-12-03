@@ -587,10 +587,13 @@ def prove_the_signature_survived_the_payload(setup: Path, certificate: "SigningC
         shutil.rmtree(io_path(check_root), ignore_errors=True)
 
 
-def say_it_is_unsigned(setup: Path) -> None:
+def say_it_is_unsigned(setup: Path, *, personal_release: bool = False) -> None:
     """没签名这件事必须**说在看得见的地方**。"""
     print(f"\n⚠️ {setup.name} 没有签名。")
-    print("   这是 --allow-unsigned 开发包，不可作为正式发行。")
+    if personal_release:
+        print("   公开个人版安装器未附 Authenticode 发布者签名。请在下载页及发布说明中标明。")
+    else:
+        print("   这是 --allow-unsigned 开发包，不可作为正式发行。")
     print("   Windows 应用程序控制可能阻止安装器或内部依赖；不能让用户靠关闭安全设置使用。")
     print("   要签：--sign-with <证书.pfx>（密码放环境变量 WINDOWS_SIGNING_PASSWORD），")
     print("   或 --sign-with-thumbprint <指纹>（证书已在 CurrentUser\\My）。")
@@ -1612,7 +1615,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sign-with-thumbprint", default="", metavar="指纹",
                         help="用 CurrentUser\\My 里这个指纹的证书签。也可用环境变量 "
                              "WINDOWS_SIGNING_THUMBPRINT")
-    parser.add_argument("--allow-unsigned", action="store_true",
+    unsigned = parser.add_mutually_exclusive_group()
+    unsigned.add_argument("--unsigned-personal-release", action="store_true",
+                          help="以无 Authenticode 发布者签名的方式发行公开个人版，并在下载页说明")
+    unsigned.add_argument("--allow-unsigned", action="store_true",
                         help="仅供开发：允许构建未签名包，不可作为正式发行")
     parser.add_argument("--upgrade-fixture", default="", metavar="夹具目录",
                         help="上一版真跑过课题的数据根夹具（scripts/acceptance/upgrade_rehearsal.py capture 抄的）。"
@@ -1626,15 +1632,22 @@ def main(argv: list[str] | None = None) -> int:
     # 证书**在动手之前**就解析好：pfx 路径打错了要在这一秒说，不是等 40 分钟打完包
     # 才发现签不了。
     certificate = the_signing_certificate(args.sign_with, args.sign_with_thumbprint)
-    if certificate is None and not args.allow_unsigned:
+    if args.unsigned_personal_release and args.edition != "personal":
+        parser.error("--unsigned-personal-release 仅适用于公开个人版")
+    if args.unsigned_personal_release and args.skip_check:
+        parser.error("--unsigned-personal-release 需要运行安装包验收")
+    unsigned_requested = args.allow_unsigned or args.unsigned_personal_release
+    if certificate is None and not unsigned_requested:
         raise SystemExit("正式 Windows 包必须提供可信的代码签名证书：--sign-with / "
                          "--sign-with-thumbprint（或 WINDOWS_SIGNING_PFX / "
-                         "WINDOWS_SIGNING_THUMBPRINT）。开发调试才可用 --allow-unsigned。")
-    if certificate is not None and args.allow_unsigned:
-        parser.error("--allow-unsigned 不能和签名证书同时使用")
+                         "WINDOWS_SIGNING_THUMBPRINT）。公开个人版可显式选 --unsigned-personal-release；开发调试可用 --allow-unsigned。")
+    if certificate is not None and unsigned_requested:
+        parser.error("签名凭据与无签名构建选项冲突")
     if certificate is not None:
         print(f"▶ 这次构建会签名：{certificate.describe()}")
         windows_signing.preflight_certificate(certificate)
+    elif args.unsigned_personal_release:
+        print("公开个人版构建：安装器未附 Authenticode 发布者签名。")
     else:
         print("⚠️ 开发构建：包内依赖未签名，不可作为正式发行。")
     UV = find_uv()
@@ -1697,7 +1710,7 @@ def main(argv: list[str] | None = None) -> int:
         # 签名验收不能被 --skip-check 绕过。
         prove_the_signature_survived_the_payload(setup, certificate)
         if certificate is None:
-            say_it_is_unsigned(setup)
+            say_it_is_unsigned(setup, personal_release=args.unsigned_personal_release)
         print(f"\n\u2705 单文件安装器：{setup}"
               "（双击出安装向导：选位置、桌面/开始菜单快捷方式，装完可直接运行）")
 
