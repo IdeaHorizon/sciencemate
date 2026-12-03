@@ -22,10 +22,10 @@ async def writing_delivery_observations(state: Any) -> dict:
     available_files = []
     output_root = paper.resolve()
     rejected_output = False
-    from .tools.w_project import manuscript_main, project_argument_sources
+    from .tools.w_project import manuscript_main, project_tex_sources
     try:
         main = manuscript_main(state)
-        sources = [main] if main.is_file() else project_argument_sources(state)
+        sources = [main] if main.is_file() else project_tex_sources(state)
     except (ValueError, OSError, KeyError) as exc:
         sources = []
         observations.append(f"Source navigation unavailable: {type(exc).__name__}: {exc}")
@@ -142,8 +142,6 @@ async def writing_delivery_observations(state: Any) -> dict:
         "quality_status": receipt.get("quality_status"), "quality_status_basis": "author_declared",
         "registration": registration, "observations": observations,
         "review_observations": review_observations, "review_binding_errors": binding_errors,
-        "measured_passage_coverage": (((record.get("metadata") or {}).get("measurement_trace") or {}).get("passage_coverage")
-                                     if record and (registration or {}).get("registered") else None),
         "visual_review": submitted_metadata.get("visual_review", "unverified") if observed_pdf else "unverified",
         "visual_pages_seen": submitted_metadata.get("visual_pages_seen", []) if observed_pdf else [],
         "review_subject_visual_review": referee.get("visual_review", "unverified"),

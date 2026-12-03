@@ -8,7 +8,6 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 from core.context_view import get as context_view
@@ -74,50 +73,15 @@ def _sha(value):
     return value if len(value) == 64 and all(c in "0123456789abcdef" for c in value) else None
 
 
-def _member_key(row):
-    member = row.get("member")
-    return tuple(member) if isinstance(member, list) else member
-
-
-def _stream(row):
-    return (row["path"], row["source_sha256"], _member_key(row), row["role"],
-            row.get("extraction"), row.get("position_unit", "characters"))
-
-
-def _span(row):
-    return (*_stream(row), row["offset"], row["read_chars"])
-
-
-def _member_identity(item):
-    return {"member": item["member"], "member_sha256": item["member_sha256"]} if "member" in item else {}
-
-
 def remember_source_reads(ctx):
     """Observe actual tool/result pairs after dispatch; never invoke a read/tool."""
     state = ctx.state
-    if state.node_type not in {"writing", "research", "_reviewer"}:
+    if state.node_type not in {"writing", "_reviewer"}:
         return
     view = context_view(state)
     if view is None:
         return
-    from .tools.w_common import paper_dir
-    analysis_root = (paper_dir(state) / "analysis").resolve()
-
-    def calculation_role(path, role):
-        # Reads return canonical paths. A saved producer and its computed outputs
-        # retain their scientific role whichever reader opened them.
-        target = Path(path)
-        if role == "consulted_source" and target.is_relative_to(analysis_root):
-            relative = target.relative_to(analysis_root)
-            if (target.suffix == ".py" or
-                    (len(relative.parts) == 3 and relative.parts[0] in {"measurements", "crosschecks"}
-                     and target.suffix == ".json")):
-                return "derived_calculation"
-        return role
-
     rows = list(state.hook_state.get(_INDEX) or [])
-    for row in rows:
-        row["role"] = calculation_role(row["path"], row["role"])
     seen = set(state.hook_state.get("writing_source_processed_refs") or [])
     added = 0
     for message in ctx.messages:
@@ -143,10 +107,10 @@ def remember_source_reads(ctx):
             path = str(item["path"])
             # A source selector does not turn the author's argument/current text
             # into independent evidence. Keep manuscript reads explicitly named.
+            from .tools.w_common import paper_dir
             from .tools.w_claims import _resolve_source
             try:
                 resolved = _resolve_source(state, path)
-                role = calculation_role(resolved, role)
                 if resolved == (paper_dir(state) / "argument.md").resolve():
                     continue
                 if resolved.is_relative_to((paper_dir(state) / "deliveries").resolve()):
@@ -157,7 +121,7 @@ def remember_source_reads(ctx):
                         role = "manuscript_read"
             except (ValueError, OSError):
                 pass  # A changed/now-unreadable source is historical, not absent science.
-            row = {"path": path, "source_sha256": digest, "role": role, **_member_identity(item),
+            row = {"path": path, "source_sha256": digest, "role": role,
                    "extraction": item.get("extraction"), "offset": int(item.get("offset") or 0),
                    "position_unit": item.get("position_unit", "characters"),
                    "read_lines": item.get("read_lines"), "total_lines": item.get("total_lines"),
@@ -165,7 +129,8 @@ def remember_source_reads(ctx):
                    "next_offset": item.get("next_offset"), "result_ref": reference,
                    "tool": message.name, "collection": group, "item_index": index,
                    "turn": receipt.get("turn")}
-            if any(_span(old) == _span(row) for old in rows):
+            identity = (path, digest, role, row["extraction"], row["position_unit"], row["offset"], row["read_chars"])
+            if any((r["path"], r["source_sha256"], r["role"], r.get("extraction"), r.get("position_unit", "characters"), r["offset"], r["read_chars"]) == identity for r in rows):
                 continue
             rows.append(row)
             added += 1
@@ -193,7 +158,7 @@ def _priority_rows(state, rows):
             pass
     anchors, streams = [], set()
     for row in rows:
-        stream = (row["path"], _member_key(row), row["role"])
+        stream = (row["path"], row["role"])
         if stream not in streams:
             streams.add(stream)
             anchors.append(row)
@@ -211,7 +176,7 @@ def _priority_rows(state, rows):
     candidates = [*anchors, *[row for row in reversed(rows) if row["path"] in selected], *spread, *reversed(rows)]
     seen, chosen = set(), []
     for row in candidates:
-        key = _span(row)
+        key = (row["path"], row["source_sha256"], row["role"], row.get("extraction"), row.get("position_unit", "characters"), row["offset"], row["read_chars"])
         if key not in seen:
             seen.add(key)
             chosen.append(row)
@@ -226,54 +191,10 @@ def _actual_item(payload, row):
     return payload[row["collection"]][row["item_index"]]
 
 
-def _checked_item(payload, row):
-    item = _actual_item(payload, row)
-    if (item.get("path") != row["path"] or _sha(item.get("sha256")) != row["source_sha256"]
-            or _member_identity(row) != _member_identity(item)
-            or int(item.get("offset") or 0) != row["offset"] or len(item["content"]) != row["read_chars"]):
-        raise ValueError("Historical source observation does not match its tool result")
-    return item
-
-
-def cited_source_reads(state, paths):
-    """Recover prior passages of explicitly cited project files from the author's actual result receipts."""
-    if not paths or not state.project_worktree:
-        return []
-    root = Path(state.project_worktree).resolve()
-    by_path = {(root / name).resolve() for name in paths}
-    view = context_view(state)
-    attached = []
-    extra_members = []
-    sources = set()
-    selections = set()
-    if view is None:
-        return attached
-    for row in reversed(state.hook_state.get(_INDEX) or []):
-        path = (root / row["path"]).resolve()
-        selection = (path, _member_key(row))
-        if (path not in by_path or not path.is_relative_to(root) or not row["read_chars"]
-                or selection in selections or row.get("extraction") in {"zip_index", "tar_index"}):
-            continue
-        try:
-            item = _checked_item(_read_result(view, row["result_ref"]), row)
-        except (ValueError, OSError, KeyError, IndexError, TypeError):
-            continue
-        selections.add(selection)
-        dest = extra_members if path in sources else attached
-        sources.add(path)
-        dest.append({"path": path.relative_to(root).as_posix(), "sha256": row["source_sha256"], **_member_identity(row),
-                         "role": row["role"], "result_ref": row["result_ref"], "offset": row["offset"],
-                         "position_unit": row.get("position_unit", "characters"), "read_chars": row["read_chars"],
-                         "excerpt": item["content"][:480]})
-        if len(attached) == 4:
-            break
-    return (attached + extra_members)[:4]
-
-
 def project_source_context(ctx):
     """A replacement named snapshot; compaction retains it without paraphrase."""
     state = ctx.state
-    if state.node_type not in {"writing", "research", "_reviewer"}:
+    if state.node_type not in {"writing", "_reviewer"}:
         return None
     remember_source_reads(ctx)
     rows = list(state.hook_state.get(_INDEX) or [])
@@ -296,15 +217,18 @@ def project_source_context(ctx):
         try:
             if reference not in loaded:
                 loaded[reference] = _read_result(view, reference)
-            item = _checked_item(loaded[reference], row)
+            item = _actual_item(loaded[reference], row)
             text = item["content"]
+            if (item.get("path") != row["path"] or _sha(item.get("sha256")) != row["source_sha256"]
+                    or int(item.get("offset") or 0) != row["offset"] or len(text) != row["read_chars"]):
+                raise ValueError("Historical source observation does not match its tool result")
         except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
             errors.append({"path": row["path"][:320], "result_ref": reference,
                            "observation": "unknown", "reason": str(exc)[:200]})
             continue
         # Do not duplicate overlapping source characters. Any omitted ranges
         # remain exactly recoverable from the original hash-bound result_ref.
-        key = _stream(row)
+        key = (row["path"], row["source_sha256"], row["role"], row.get("extraction"), row.get("position_unit", "characters"))
         start, stop = row["offset"], row["offset"] + len(text)
         parts = [(start, stop)]
         if row.get("position_unit", "characters") == "characters":
@@ -330,7 +254,7 @@ def project_source_context(ctx):
         for begin, end in parts:
             if begin >= end or len(excerpts) >= display_limit:
                 continue
-            excerpt = {"path": row["path"][:320], **_member_identity(row), "path_truncated": len(row["path"]) > 320,
+            excerpt = {"path": row["path"][:320], "path_truncated": len(row["path"]) > 320,
                              "role": row["role"], "source_sha256": row["source_sha256"],
                              "source_revision": revision, "current_source_sha256": current_sha,
                              "current_observation_note": reason, "scientific_status": "not_verified",
@@ -408,7 +332,7 @@ def project_live_source_duplicates(ctx, slot):
     leaves the whole slot full, including on the first request after compaction.
     This reads existing receipts only; it never repairs or re-executes a tool.
     """
-    if ctx.state.node_type not in {"writing", "research", "_reviewer"}:
+    if ctx.state.node_type not in {"writing", "_reviewer"}:
         return None
     view = ctx.state.hook_state.get("_context_view")
     if view is None:
@@ -480,8 +404,7 @@ def project_live_source_duplicates(ctx, slot):
                     or _sha(item.get("sha256")) != row["source_sha256"]
                     or item.get("extraction") != row.get("extraction")
                     or item.get("position_unit", "characters") != unit
-                    or _member_identity(row) != _member_identity(item)
-            or int(item.get("offset") or 0) != row["offset"]
+                    or int(item.get("offset") or 0) != row["offset"]
                     or len(original_text) != row["read_chars"]):
                 continue
             begin = excerpt.get("offset")

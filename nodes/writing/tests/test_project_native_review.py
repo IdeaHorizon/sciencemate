@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import pytest
 import json
 import subprocess
 from pathlib import Path
@@ -18,7 +17,7 @@ from nodes.writing.tools import w_deliver, w_referee
 from nodes.writing.tools.w_common import manuscript_dir
 
 
-def _bound_author(tmp_path, node_type="writing"):
+def _bound_author(tmp_path):
     from core.bootstrap import bootstrap
     bootstrap()
     fixture = _state(tmp_path)
@@ -27,10 +26,10 @@ def _bound_author(tmp_path, node_type="writing"):
                  ("config", "user.email", "writing@example.test"), ("add", "--all"),
                  ("commit", "-q", "-m", "Real paper fixture")):
         subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
-    author = State.new(node_type, tmp_path / "runs", project_id="native-review-test", project_worktree=project)
+    author = State.new("writing", tmp_path / "runs", project_id="native-review-test", project_worktree=project)
     # The writer's ordinary run_loop supplies this dispatch capability. The
     # author provider is not exercised here; the complete reviewer path is.
-    author.hook_state["_callable_nodes"] = list(load_harness(node_type).callable_nodes)
+    author.hook_state["_callable_nodes"] = list(load_harness("writing").callable_nodes)
     return author
 
 
@@ -55,11 +54,6 @@ class _NativeReviewerScript:
             "function": {"name": tool_name, "arguments": json.dumps(arguments)}}], finish_reason="tool_calls", usage={"total_tokens": 1})
 
     async def chat(self, messages, **kwargs):
-        if not kwargs.get("tools"):
-            # Core compaction uses the configured provider too. A summarizer
-            # call must not consume the scripted reviewer's next tool action.
-            return LLMResponse(content="Lifecycle fixture summary; original source and native review identity remain available.",
-                               tool_calls=[], finish_reason="stop", usage={"total_tokens":1})
         self.seen_tools.update((tool.get("function") or {}).get("name") for tool in kwargs.get("tools") or [])
         if self.subject_id is None:
             self.subject_id = self.author.hook_state["writing_active_review"]["subject_artifact_id"]
@@ -90,7 +84,7 @@ class _NativeReviewerScript:
             {"action": "set_scores", "scores": {key: 4 for key in w_deliver.SCORE_DIMENSIONS}},
             *_fixture_scoped_review_actions(self.subject_id, self.subject_before),
             {"action": "set_recommended_action", "recommended_action": "proceed"},
-            {"action": "finalize", "name": "shared_project_review", "artifact_under_review": self.subject_id, "source_node_type": self.author.node_type},
+            {"action": "finalize", "name": "shared_project_review", "artifact_under_review": self.subject_id, "source_node_type": "writing"},
         ]
         if self.compose_step < len(actions):
             action = actions[self.compose_step]
@@ -99,9 +93,8 @@ class _NativeReviewerScript:
         return LLMResponse(content="Review recorded.", tool_calls=[], finish_reason="stop", usage={"total_tokens": 1})
 
 
-@pytest.mark.parametrize("node_type", ["writing", "research"])
-def test_actual_reviewer_dispatch_reads_shared_snapshot_without_copy_or_truncating_its_binding(tmp_path, monkeypatch, node_type):
-    author = _bound_author(tmp_path, node_type)
+def test_actual_reviewer_dispatch_reads_shared_snapshot_without_copy_or_truncating_its_binding(tmp_path, monkeypatch):
+    author = _bound_author(tmp_path)
     section = manuscript_dir(author) / "sections" / "results.tex"
     section.write_text(section.read_text() + "\n" + "source-body " * 3000 + "\nEND_OF_FULL_SOURCE\n")
     with section.open("a") as source:

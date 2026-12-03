@@ -265,7 +265,7 @@ register_tool(
             "properties": {"part": {"type": "string"}, "notes": {"type": "string", "description": "给这一节的作者附注（可选）"}},
             "required": ["part"],
         },
-        allowed_node_types=["writing", "research"],
+        allowed_node_types=["writing"],
     ),
     _draft_section,
 )
@@ -279,7 +279,7 @@ register_tool(
             "properties": {"part": {"type": "string"}, "instructions": {"type": "string"}},
             "required": ["part", "instructions"],
         },
-        allowed_node_types=["writing", "research"],
+        allowed_node_types=["writing"],
     ),
     _revise_section,
 )

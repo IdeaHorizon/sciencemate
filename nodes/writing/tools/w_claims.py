@@ -169,26 +169,6 @@ def _figure_inputs(text: str, compiled: set[str]):
             yield figure.start(), figure.end(), re.findall(r"\\label\s*\{([^{}]+)\}", figure[2]), paths
 
 
-_RESULT_COMMAND = re.compile(r"\\([A-Za-z]+)\s*\{([A-Za-z0-9_.-]+)\}")
-_RESULT_ALIAS = re.compile(
-    r"\\newcommand\*?\s*\{\\([A-Za-z]+)\}\s*\[1\]\s*\{\s*"
-    r"\\(?:StudyValue|StudyComparison|StudyUnit|StudyInterval)\s*\{([A-Za-z0-9_.-]*)#1\}\s*\}"
-)
-
-
-def _result_commands(masked):
-    # Recognize simple file-local preamble wrappers. More complex TeX is for the reviewer.
-    commands = {"StudyValue": "", "StudyComparison": "", "StudyUnit": "", "StudyInterval": ""}
-    preamble, separator, _ = masked.partition(r"\begin{document}")
-    if separator:
-        for name, prefix in _RESULT_ALIAS.findall(preamble):
-            definitions = re.findall(r"\\(?:newcommand|renewcommand|providecommand)\*?\s*\{?\s*\\"
-                                     + re.escape(name) + r"(?![A-Za-z])", masked)
-            if name not in commands and len(definitions) == 1:
-                commands[name] = prefix
-    return commands
-
-
 def build_final_claim_targets(state: Any, *, render: dict | None = None) -> list[dict]:
     """Locations in the current actual compilation sources, for native review.
 
@@ -196,7 +176,7 @@ def build_final_claim_targets(state: Any, *, render: dict | None = None) -> list
     contradictions require the real PDF/evidence and scientific judgment.
     """
     from .w_study_claims import topics
-    from .w_project import compilation_manifest, project_argument_sources
+    from .w_project import compilation_manifest, project_tex_sources
 
     root = (worktree_root(state) or paper_dir(state).parent).resolve()
     compiled_graphics = set()
@@ -207,7 +187,7 @@ def build_final_claim_targets(state: Any, *, render: dict | None = None) -> list
             compiled_graphics.add(path.relative_to(root).as_posix())
     label_inputs = {}
     targets = []
-    for path in project_argument_sources(state, render={"source_manifest": manifest}):
+    for path in project_tex_sources(state, render={"source_manifest": manifest}):
         path = Path(path).resolve()
         if not path.is_relative_to(root) or not path.is_file():
             continue
@@ -221,8 +201,6 @@ def build_final_claim_targets(state: Any, *, render: dict | None = None) -> list
         for _, _, labels, inputs in figures:
             for label in labels:
                 label_inputs.setdefault(label, set()).update(inputs)
-        masked = _mask_comments(text)
-        commands = _result_commands(masked)
         for kind, start, end in _target_spans(path, text):
             for begin, stop in _chunks(text, start, end):
                 excerpt = text[begin:stop]
@@ -235,8 +213,6 @@ def build_final_claim_targets(state: Any, *, render: dict | None = None) -> list
                                  "start_char": begin, "end_char": stop, "kind": kind},
                     "study_topics": topics(excerpt),
                     "text": excerpt, "sha256": _digest(excerpt.encode()),
-                    "quantity_keys": sorted({commands[name] + arg for name, arg in
-                                             _RESULT_COMMAND.findall(masked[begin:stop]) if name in commands}),
                     "source_sha256": _digest(raw),
                 })
                 if kind == "caption":
@@ -285,7 +261,7 @@ def revision_claim_readback(current_targets: list[dict], previous_targets: list[
             "scope": "Exact earlier wording in the compiled inputs. A rebuttal or new evidence can support unchanged text; changed wording alone does not resolve an issue."}
 
 
-def _resolve_source(state: Any, raw: str, *, allow_directory=False) -> Path:
+def _resolve_source(state: Any, raw: str) -> Path:
     from shared.tools.builtin import _resolve_path
     from core.secrets import is_sensitive_path
     from core.project_workspace import ProjectWorkspaceError
@@ -302,8 +278,6 @@ def _resolve_source(state: Any, raw: str, *, allow_directory=False) -> Path:
         raise ValueError(denied)
     if not ((root is not None and path.is_relative_to(root.resolve())) or path.is_relative_to(papers)):
         raise ValueError("Read a file inside this research project or the Core-authorized read-only paper library")
-    if allow_directory and path.is_dir():
-        return path
     if not path.is_file():
         raise ValueError(f"Source file not found: {raw}")
     if path.stat().st_size > 64 * 1024 * 1024:
@@ -317,12 +291,12 @@ def _source_label(state: Any, path: Path) -> str:
 
 
 def _read_selector(state: Any, selector: dict | str, role: str) -> dict:
-    from shared.lib.source_text import project_source_view, tabular_observation
+    from .w_author import source_text
 
     selector = {"path": selector} if isinstance(selector, str) else dict(selector)
     path = _resolve_source(state, selector["path"])
     raw = path.read_bytes()
-    text, extraction, origin = project_source_view(path, raw, selector.get("member"))
+    text, extraction = source_text(path, raw=raw)
     start = max(0, int(selector.get("offset") or 0))
     if selector.get("start_line") is not None:
         lines = text.splitlines(keepends=True)
@@ -343,19 +317,13 @@ def _read_selector(state: Any, selector: dict | str, role: str) -> dict:
         consulted = state.hook_state.setdefault(key, [])
         if relative not in consulted:
             consulted.append(relative)
-    item = {"path": relative, "role": role, "sha256": _digest(raw), "extraction": extraction, **origin,
+    item = {"path": relative, "role": role, "sha256": _digest(raw), "extraction": extraction,
             "content": text[start:end], "offset": start, "total_chars": len(text),
             "next_offset": end if end < requested_end else None, "truncated": end < requested_end,
             "source_kind": "unclassified_source" if role == "evidence" else role,
             "note": "An excerpt/previous calculation is input for checking, not independent verification."}
-    if start == 0 and extraction == "text":
-        member = origin.get("member")
-        selected = Path(member[-1] if isinstance(member, list) else member) if member else path
-        table = tabular_observation(selected, text)
-        if table:
-            item["recorded_table"] = table
     from shared.lib.source_text import source_observation
-    item["_source_observations"] = [{**origin, **source_observation(path=path,
+    item["_source_observations"] = [{**source_observation(path=path,
         sha256=hashlib.sha256(raw).hexdigest(), extraction=extraction,
         offset=start, content=text[start:end], total_chars=len(text)), "role": role}]
     return item
@@ -363,87 +331,23 @@ def _read_selector(state: Any, selector: dict | str, role: str) -> dict:
 
 def read_claim_context(state: Any, *, question: str = "", targets: list | None = None,
                        evidence: list | None = None, calculations: list | None = None,
-                       include_argument: bool = True, issue_key: str = "") -> dict:
+                       include_argument: bool = True) -> dict:
     """Return real current prose beside its real sources and saved results."""
     from shared.lib.external_content import frame_payload
-
-    from core.measurement_records import calculation_index
 
     selected = {"targets": targets or [], "evidence": evidence or [], "calculations": calculations or []}
     if sum(map(len, selected.values())) > 18:
         return {"status": "error", "error": "Read at most 18 selected files per call; continue with the next group."}
     result = {"status": "success", "question": question, "targets": [], "evidence": [], "calculations": [],
-              "reading_errors": [], "context_budget_chars": 140000, "project_calculations": calculation_index(state)}
+              "reading_errors": [], "context_budget_chars": 140000}
     remaining = 140000
-    reviewer = getattr(state, "node_type", None) == "_reviewer"
-    if issue_key:
-        if reviewer:
-            return {"status": "error", "error": "Read the original assigned review subject and its source references."}
-        from core.research_workspace import read_issue
-        try:
-            issue = read_issue(state, issue_key)
-        except (ValueError, OSError) as exc:
-            return {"status": "error", "error": str(exc)}
-        result["issue"] = issue
-        from core.review_revision import cited_pixel_readings
-        prior_readings = cited_pixel_readings(state, issue)
-        if prior_readings:
-            result["reviewer_pixel_readings"] = prior_readings
-            result["pixel_reading_scope"] = ("These are the observations returned to the reviewer on the cited pixels. "
-                                             "Compare them with the reviewer's interpretation and the producing calculation. "
-                                             "Each inspection is available in the identified critique version.")
-            remaining -= sum(len(row["observation"]) for row in prior_readings)
-        if issue["quantity_keys"]:
-            from .w_measurements import affected_passages, measurement_status
-            try:
-                trace = measurement_status(state, targets=True)
-                result["affected_passages"] = [
-                    {"target": p["target"], "location": p["location"], "measured_figures": p["measured_figures"]}
-                    for p in affected_passages(trace["passages"], issue["quantity_keys"])]
-                affected = {p["target"] for p in result["affected_passages"]}
-                nearby = [d for d in trace.get("literal_interval_differences", []) if d["target"] in affected]
-                if nearby:
-                    result["literal_interval_differences"] = nearby
-            except (ValueError, KeyError, OSError) as exc:
-                result["reading_errors"].append({"collection": "measured passages", "error": str(exc)})
-        if evidence is None:
-            for ref in issue["references"]:
-                if ref["sha256"] != ref["current_sha256"]:
-                    continue
-                path = ref["path"]
-                if Path(path).suffix.lower() in {".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".svg"}:
-                    result.setdefault("visual_sources", []).append(ref)
-                    continue
-                selector = {"path": path}
-                lines = re.fullmatch(r"lines?\s+(\d+)(?:\s*[-–]\s*(\d+))?", ref.get("location", ""), re.I)
-                if lines:
-                    selector.update(start_line=int(lines[1]), end_line=int(lines[2] or lines[1]))
-                if selector not in selected["evidence"]:
-                    if sum(map(len, selected.values())) >= 18:
-                        result.setdefault("remaining_selectors", []).append({"collection": "evidence", "selector": selector})
-                    else:
-                        selected["evidence"].append(selector)
-    rows = []
     if not targets:
-        if reviewer:
-            from core.review_revision import _record
-
-            identifier = (state.hook_state.get("node_inputs") or {}).get("artifact_id")
-            if identifier:
-                try:
-                    subject = _record(state, identifier)
-                    rows = (subject.get("metadata") or {}).get("final_claim_targets") or []
-                    result["review_subject"] = {"artifact_id": identifier, "version": subject["version"],
-                                                "content_hash": subject["content_hash"]}
-                    if not rows:
-                        result["target_note"] = "Use read_argument_context for the complete assigned artifact. No indexed passages were saved."
-                except (ValueError, OSError) as exc:
-                    result["reading_errors"].append({"collection": "targets", "error": str(exc)})
-        else:
-            rows = build_final_claim_targets(state)
-            if result.get("affected_passages"):
-                related = {p["target"] for p in result["affected_passages"]}
-                rows.sort(key=lambda target: target["id"] not in related)
+        for target in build_final_claim_targets(state):
+            if len(target["text"]) > remaining:
+                result.setdefault("remaining_target_ids", []).append(target["id"])
+                continue
+            result["targets"].append(target)
+            remaining -= len(target["text"])
     for collection, role in (("targets", "manuscript"), ("evidence", "evidence"), ("calculations", "calculation")):
         for selector in selected[collection]:
             if remaining < 1000:
@@ -453,33 +357,24 @@ def read_claim_context(state: Any, *, question: str = "", targets: list | None =
                 choice = {"path": selector} if isinstance(selector, str) else dict(selector)
                 choice["max_chars"] = min(int(choice.get("max_chars") or 18000), remaining)
                 item = _read_selector(state, choice, role)
-                if reviewer and collection == "targets":
-                    item["selection"] = "explicit_project_file"
                 remaining -= len(item["content"])
                 result[collection].append(item)
             except (ValueError, KeyError, TypeError, OSError, UnicodeError) as exc:
                 result["reading_errors"].append({"collection": collection, "selector": selector,
                                                  "error": f"{type(exc).__name__}: {exc}"})
-    # Allocate room to explicitly requested records before surrounding manuscript prose.
-    for target in rows:
-        if len(target["text"]) > remaining:
-            result.setdefault("remaining_target_ids", []).append(target["id"])
-            continue
-        result["targets"].append(target)
-        remaining -= len(target["text"])
     argument = paper_dir(state) / "argument.md"
-    if include_argument and not reviewer and argument.is_file() and remaining >= 1000:
+    if include_argument and argument.is_file() and remaining >= 1000:
         try:
             result["working_argument"] = _read_selector(state, {"path": str(argument),
                                                          "max_chars": min(18000, remaining)}, "working_memory")
         except (ValueError, OSError, UnicodeError) as exc:
             result["reading_errors"].append({"path": str(argument), "error": str(exc)})
     state.hook_state["writing_active_claim_context"] = {
-        "question": question, "selectors": {**selected, **({"issue_key": issue_key, "evidence": evidence} if issue_key else {})},
+        "question": question, "selectors": selected,
         "target_ids": [item.get("id") for item in result["targets"] if item.get("id")],
         "target_locations": [item["location"] for item in result["targets"] if item.get("location")],
         "files": [{"path": item["path"], "sha256": item.get("sha256"), "role": item.get("role"),
-                   "offset": item.get("offset", 0), **({"member": item["member"]} if "member" in item else {})}
+                   "offset": item.get("offset", 0)}
                   for group in ("targets", "evidence", "calculations") for item in result[group] if "path" in item],
     }
     state.append_transcript("writing_claim_context_read", question=question,

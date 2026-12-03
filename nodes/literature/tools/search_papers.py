@@ -514,7 +514,7 @@ register_tool(
             },
             "required": ["query"],
         },
-        allowed_node_types=["literature", "research"],
+        allowed_node_types=["literature"],
         risk_level="low",
         interrupted_recovery=_recover_interrupted_search,
     ),
@@ -536,5 +536,5 @@ register_tool(ToolDefinition(
         "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
         "refresh_sources": {"type": "boolean", "default": False},
     }, "required": ["search_id"]},
-    allowed_node_types=["literature", "research"], risk_level="low",
+    allowed_node_types=["literature"], risk_level="low",
 ), _read_literature_candidates)

@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core import execution_target
+
 LOCK_DIR = "gpu-locks"
 #: 作业刚登记、还没起来（record 里没有 pid）时，给它多久算活着。
 _JOB_STARTUP_GRACE_S = 300.0
@@ -40,13 +42,14 @@ class GpuLease:
 
     indices: tuple[int, ...]
     run_id: str
+    target: str = "local"
 
     def env(self) -> dict[str, str]:
         return {"CUDA_VISIBLE_DEVICES": ",".join(str(i) for i in self.indices),
                 "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
 
     def as_dict(self) -> dict[str, Any]:
-        return {"indices": list(self.indices), "run_id": self.run_id}
+        return {"indices": list(self.indices), "run_id": self.run_id, "target": self.target}
 
 
 #: 没拿到授权的 run：一张卡都不给看。值是 ``-1`` 不是空串：CUDA 遇到第一个不存在的编号
@@ -59,21 +62,36 @@ HIDDEN = {"CUDA_VISIBLE_DEVICES": "-1"}
 
 def visible_indices() -> list[int] | None:
     """``nvidia-smi`` 看得见的卡的 index。查不出来（没有 nvidia-smi / 跑不通）→ None，不是空。"""
-    exe = shutil.which("nvidia-smi")
-    if not exe:
-        return None
     try:
-        out = subprocess.run([exe, "--query-gpu=index", "--format=csv,noheader"],
-                             capture_output=True, text=True, timeout=15, check=False)
-    except (OSError, subprocess.SubprocessError):
+        target = execution_target.current()
+    except execution_target.ExecutionTargetError:
         return None
-    if out.returncode != 0:
+    if target.kind == "wsl":
+        from core.isolation import wsl_gpu_probe
+
+        out = wsl_gpu_probe()
+        if out is None or out.returncode != 0:
+            return None
+        text = out.stdout.decode("utf-8", errors="replace")
+    elif target.is_local:
+        exe = shutil.which("nvidia-smi")
+        if not exe:
+            return None
+        try:
+            out = subprocess.run([exe, "--query-gpu=index", "--format=csv,noheader"],
+                                 capture_output=True, text=True, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if out.returncode != 0:
+            return None
+        text = out.stdout
+    else:
         return None
     found: list[int] = []
-    for line in out.stdout.splitlines():
-        text = line.strip()
-        if text.isdigit():
-            found.append(int(text))
+    for line in text.splitlines():
+        index = line.strip()
+        if index.isdecimal():
+            found.append(int(index))
     return found
 
 
@@ -145,7 +163,7 @@ def ledger(visible: list[int] | None = None) -> list[dict[str, Any]]:
         live = _live_holders(data)
         if live and data is not None:
             out.append({"index": data.get("index"), "run_id": data.get("run_id"),
-                        "holders": live})
+                        "target": data.get("target", "local"), "holders": live})
     if visible is not None:
         out = [row for row in out if row.get("index") in visible]
     return out
@@ -155,7 +173,13 @@ def free_indices(visible: list[int] | None = None) -> list[int]:
     seen = visible_indices() if visible is None else visible
     if not seen:
         return []
-    taken = {row["index"] for row in ledger()}
+    target = execution_target.current().spec
+    holders = ledger()
+    # Index numbers belong to the target's driver. Until the two drivers can
+    # prove that their indices refer to different cards, serialize across targets.
+    if any(row["target"] != target for row in holders):
+        return []
+    taken = {row["index"] for row in holders}
     return [i for i in seen if i not in taken]
 
 
@@ -165,9 +189,10 @@ def acquire(run_id: str, count: int, *, visible: list[int] | None = None) -> Gpu
 
     if count <= 0:
         return None
+    target = execution_target.current().spec
     with _mutex():
         seen = visible_indices() if visible is None else visible
-        free = free_indices(seen)
+        free = free_indices(seen or [])
         if len(free) < count:
             return None
         chosen = tuple(free[:count])
@@ -177,8 +202,8 @@ def acquire(run_id: str, count: int, *, visible: list[int] | None = None) -> Gpu
         for index in chosen:
             _write(_locks_dir() / f"{index}.json",
                    {"index": index, "run_id": run_id, "acquired_at": time.time(),
-                    "holders": [holder]})
-    return GpuLease(chosen, run_id)
+                    "target": target, "holders": [holder]})
+    return GpuLease(chosen, run_id, target)
 
 
 def attach_job(lease: GpuLease, control_dir: Path | str) -> None:
@@ -186,7 +211,8 @@ def attach_job(lease: GpuLease, control_dir: Path | str) -> None:
     with _mutex():
         for index in lease.indices:
             path = _locks_dir() / f"{index}.json"
-            data = _read(path) or {"index": index, "run_id": lease.run_id, "holders": []}
+            data = _read(path) or {"index": index, "run_id": lease.run_id,
+                                   "target": lease.target, "holders": []}
             holders = [h for h in data.get("holders") or [] if isinstance(h, dict)]
             holders.append({"role": "job", "control_dir": str(control_dir),
                             "run_id": lease.run_id})

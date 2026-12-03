@@ -126,13 +126,6 @@ async def _same_review_observation(state, render, identity, invocation):
             return None
     except (OSError, ValueError, TypeError, KeyError):
         return None
-    if worktree_root(state) is not None and "research_issue_keys" not in report:
-        from core.research_workspace import observe_review
-        read = await read_native_critique(state, report["reviewer_run_id"], report["critique_artifact_id"],
-                                         report["subject_artifact_id"])
-        if read.get("status") == "success":
-            report["research_issue_keys"] = observe_review(state, report["critique_artifact_id"],
-                read["artifact"]["content_hash"], read["native"])
     state.append_transcript("writing_referee_reused", subject_artifact_id=report["subject_artifact_id"],
                             critique_artifact_id=report["critique_artifact_id"],
                             request_identity=identity, new_model_call=False)
@@ -296,23 +289,6 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
         revision_context = prepare_revision_context(state, scope=manuscript_scope, snapshot_dir=snapshot_dir,
             previous_critique_id=previous_critique_id, response_path=response_path,
             inherited_report=read_report_observation(paper_dir(state) / "referee_report.json"))
-        # Freeze the exact build's cited estimator definitions beside the PDF for independent reading.
-        trace = render.get("measurement_trace") or {}
-        estimates = trace.get("cited_estimates") or {}
-        estimates_path = None
-        if (estimates or trace.get("recalculations")) and not source_only:
-            cited_groups = {key.partition(".")[0] for key in estimates}
-            evidence_index = {"estimates": estimates,
-                              "builds": {g: trace["groups"][g] for g in sorted(cited_groups)}}
-            if trace.get("recalculations"):
-                evidence_index["recalculations"] = trace["recalculations"]
-            if trace.get("literal_interval_differences"):
-                evidence_index["literal_interval_differences"] = trace["literal_interval_differences"]
-            if trace.get("changes_since_review"):
-                evidence_index["changes_since_review"] = trace["changes_since_review"]
-            raw = json.dumps(evidence_index, sort_keys=True).encode()
-            estimates_path = snapshot_dir / ("estimates-" + hashlib.sha256(raw).hexdigest() + ".json")
-            _write_once(state, estimates_path, raw)
         final_targets = build_final_claim_targets(state, render=render)
         evidence_manifest = review_evidence_manifest(state)
         protocol_snapshots = []
@@ -397,9 +373,6 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
         subject_hint += ("evidence_manifest.analysis_file_sources links the Analysis answer to its input and output files. "
                          "For a disputed decision, check which rule the original source actually specifies, the population "
                          "it covers, and what was measured. If several interpretations fit, report the conditional outcomes. ")
-    if estimates_path:
-        subject_hint += (f"本次实际编译引用的统计量、总体、单位、比较分母及对应原文位置可读 {estimates_path}。"
-                         "如有 changes_since_review，优先从原件独立重算影响结论的新比较或改动；对照图、摘要和旧意见确认分母与定义。")
     hint = (review_request_hint(review_request) + argument_hint + subject_hint +
             "忠实抄对原稿不是科学验证，不能因原件写passed就照认。缺原始数据也不免除与本题相关、可由已有定义推导的基础核查。"
             "先 read_artifact 读取当前源码快照及 metadata；evidence_manifest定位本轮科学来源/计算；直接检查相关原件、代码、图文件与书目。禁止只根据摘要打分。"
@@ -430,9 +403,11 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
         hint += ("这是首稿的科学审读。只为决定承重科学问题查看相关图页；排版和全部页面由修稿后的专门步骤处理。"
                  "先保存足以指导修稿的独立意见。问答表、逐条摘录、全篇视觉和分数均非提交条件。")
         metadata.update(runtime_phase=runtime_phase, runtime_rubric_hint=hint)
-    from core.immutable_artifacts import save_snapshot
-    snapshot = save_snapshot(state, "manuscript", "runtime_review" if runtime_phase else "review_snapshot",
-                             content, metadata=metadata)
+        suffix = hashlib.sha256(runtime_phase["phase_key"].encode()).hexdigest()[:16]
+        name = f"runtime_review_{runtime_phase['owner_digest'][:16]}_{suffix}"
+    else:
+        name = f"review_snapshot_{state.run_id}_{rounds}"
+    snapshot = state.save_artifact("manuscript", name, content, metadata=metadata)
     state.append_transcript("writing_referee_started", round=rounds, subject_artifact_id=snapshot["id"],
                             source_revision=render["source_revision"], pdf_sha256=render.get("pdf_sha256"),
                             review_subject_mode="source_only" if source_only else "pdf")
@@ -441,10 +416,8 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
                "evidence_manifest": evidence_manifest,
                **({"runtime_phase": runtime_phase} if runtime_phase else {}),
                "tool_call_id": call_id, "node_inputs": {
-        "artifact_id": snapshot["id"], "source_node_type": state.node_type, "producer_run_id": state.run_id,
+        "artifact_id": snapshot["id"], "source_node_type": "writing", "producer_run_id": state.run_id,
         "rubric_hint": hint}}
-    if estimates_path:
-        attempt["reviewed_estimates"] = estimates_path.relative_to(paper_dir(state)).as_posix()
     state.hook_state["writing_active_review"] = attempt
     return await _dispatch_review_attempt(state, attempt)
 
@@ -542,12 +515,6 @@ async def _record_review(state: Any, attempt: dict, result: dict) -> dict:
                               "If a consequential question remains, focus any follow-up on that question and its evidence.")
             if partials or result.get("child_status") in {"completed", "incomplete"}:
                 report["status"] = "partial"
-        if result.get("failure_category") == "provider_unavailable":
-            report.pop("error", None)
-            report.update(status="partial", review_incomplete=True,
-                unverified_reason=result.get("failure_human") or "The model service interrupted the reviewer.",
-                reviewer_checkpoint_available=bool(child_id and result.get("has_checkpoint")),
-                note="No complete verdict is available. Inspect the saved work and actual evidence. A service outage does not require new experiments or another full read of an unchanged paper.")
         write_json(state, paper_dir(state) / "referee_report.json", report)
         state.hook_state.pop("writing_active_review", None)
         return report
@@ -590,20 +557,11 @@ async def _record_review(state: Any, attempt: dict, result: dict) -> dict:
     if errors:
         report.update(status="error", error="审读未绑定当前版本：" + "；".join(errors))
     report["review_observations"] = review_consistency(report) + errors
-    if published:
-        report["published_findings"] = published
-    if worktree_root(state) is not None and report["status"] == "success":
-        from core.research_workspace import observe_review
-        report["research_issue_keys"] = observe_review(state, critique_id, critique["content_hash"], native)
     write_json(state, paper_dir(state) / "referee_report.json", report)
     state.hook_state.pop("writing_active_review", None)
     state.append_transcript("writing_referee", round=rounds, verdict=report["native_verdict"],
                             subject_artifact_id=snapshot["id"], critique_artifact_id=critique_id,
                             source_revision=render["source_revision"], review_findings=len(report["review_observations"]))
-    if report["status"] == "success" and read.get("status") == "success":
-        state.hook_state["last_reviewed_estimates"] = {
-            "path": attempt.get("reviewed_estimates"), "critique": critique_id,
-            "reviewed_pdf": render.get("pdf_sha256")}
     return _review_receipt(report)
 
 
@@ -640,7 +598,7 @@ async def _recover_referee_review(arguments: dict, *, state: Any, tool_call_id: 
     record = records[0]
     inputs = (record.get("execution") or {}).get("node_inputs") or {}
     subject_id = inputs.get("artifact_id")
-    if inputs.get("producer_run_id") != state.run_id or inputs.get("source_node_type") != state.node_type:
+    if inputs.get("producer_run_id") != state.run_id or inputs.get("source_node_type") != "writing":
         return None
     snapshot = state.read_artifact(subject_id) or {}
     metadata = snapshot.get("metadata") or {}
@@ -701,4 +659,4 @@ register_tool(ToolDefinition(name="referee_review", result_compactor=_compact_re
         "target_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional existing final_claim_targets IDs. Unmatched selectors are reported; other relevant targets may still be checked."},
         "previous_critique_id": {"type": "string", "description": "Optional actual native critique ID, especially for an inherited manuscript; cannot replace this session's newer review."},
         "response_path": {"type": "string", "description": "Project-local author response file. Identify each concern, proposed correction/rebuttal/narrowing and actual evidence/calculation locations. Its original bytes are frozen; it is not an approval credential."}}},
-    allowed_node_types=["writing", "research"], interrupted_recovery=_recover_referee_review), _referee_review)
+    allowed_node_types=["writing"], interrupted_recovery=_recover_referee_review), _referee_review)

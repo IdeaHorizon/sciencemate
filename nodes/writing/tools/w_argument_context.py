@@ -14,15 +14,19 @@ from core.tool_registry import ToolDefinition, register_tool
 from shared.lib.external_content import frame_payload
 from shared.lib.source_text import source_observation
 from .w_common import worktree_root
-from .w_project import project_spec, project_argument_sources
+from .w_project import project_spec, project_tex_sources
 
 ARGUMENT_QUESTION = (
-    "Reconstruct the central inference. What did the apparatus or code measure, with what units and "
-    "controls? Follow the claimed mechanism to its implementation or primary description. Could a "
-    "different calibration, comparison or explanation fit the same observations and change the conclusion? "
-    "Test the strongest such objection against actual evidence, including objections from reviewers. "
-    "Distinguish identities, numerical agreement and empirical discrimination. Trace the outcome across "
-    "title, abstract, methods, results, figures and conclusion."
+    "Reconstruct the paper's central inference in your own words: what question or construct "
+    "is promised, what quantity is actually defined/measured, which result connects them, "
+    "and under what assumptions does it support the conclusion? Try to break that connection "
+    "using a concrete counterexample, a basic admissibility constraint, a limit, a matched "
+    "comparison or an alternative explanation derived from the actual methods. A source "
+    "draft's status/interpretation is a claim to test, not validation. Distinguish an exact "
+    "identity, numerical consistency and evidence of a physical/causal mechanism. Missing "
+    "raw data does not excuse contradictions derivable from the supplied definitions. "
+    "Do not invent missing premises; narrow or remove an unsupported assertion across "
+    "title, abstract, methods, results, figures and conclusions."
 )
 
 
@@ -76,9 +80,10 @@ def _parts(state):
             subject["revision_context_locator"] = {"artifact_id": identifier, "version": record["version"],
                                                    "metadata_key": "revision_context"}
         return [(path, record["content"], raw)], subject
-    paths = project_argument_sources(state)
+    paths = project_tex_sources(state)
     spec = project_spec(state)
     entry = (Path(spec["root"]) / spec["main_tex"]).resolve()
+    paths = sorted(paths, key=lambda path: (path.resolve() != entry, str(path)))
     parts = []
     for path in paths:
         raw = path.read_bytes()
@@ -147,4 +152,4 @@ register_tool(ToolDefinition(
         "offset": {"type": "integer", "minimum": 0},
         "expected_revision": {"type": "string", "description": "Pass the previous result's revision when following next_offset, to avoid mixing edited manuscript versions."},
         "max_chars": {"type": "integer", "minimum": 1000, "maximum": 60000}}},
-    allowed_node_types=["writing", "research", "analysis", "_reviewer"], risk_level="low"), _read_argument_context)
+    allowed_node_types=["writing", "_reviewer"], risk_level="low"), _read_argument_context)

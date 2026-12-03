@@ -51,8 +51,7 @@ def test_foreign_product_and_blocked_handoff_use_registered_owner(state, product
     state.hook_state["node_inputs"] = {"experiment_spec": summary,
                                       "required_outputs": [{"artifact_type": product}]}
     established = asyncio.run(run_bootstrap.establish(state))
-    producers = "research / writing" if product == "manuscript" else owner
-    assert f"`{product}` 由 {producers} 产出" in run_bootstrap.one_page(state, established)
+    assert f"`{product}` 由 {owner} 产出" in run_bootstrap.one_page(state, established)
     args = dict(summary=summary, category="missing_capability", suggested_owner=owner,
                 requested_action=f"Send the original assignment and references to {owner}.")
     receipt = call(state, "report_blocker", **args)["blocker"]

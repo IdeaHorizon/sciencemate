@@ -97,6 +97,18 @@ class WslBackend:
                               capture_output=True, timeout=timeout, check=False,
                               stdin=subprocess.DEVNULL, **background_spawn_kwargs())
 
+    def gpu_probe(self) -> subprocess.CompletedProcess | None:
+        """Read the distro's own NVIDIA inventory without launching a managed job."""
+        options = ["--query-gpu=index", "--format=csv,noheader"]
+        try:
+            result = self._exec(["nvidia-smi", *options], timeout=15)
+            if result.returncode != 0:
+                # WSL's driver tools are sometimes installed outside the distro PATH.
+                result = self._exec(["/usr/lib/wsl/lib/nvidia-smi", *options], timeout=15)
+            return result
+        except (OSError, subprocess.SubprocessError):
+            return None
+
     def _probe(self) -> None:
         if self._probed:
             return

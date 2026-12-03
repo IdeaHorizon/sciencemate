@@ -132,4 +132,4 @@ async def _inspect_manuscript_structure(state, **_):
 
 register_tool(ToolDefinition(name="inspect_manuscript_structure", replayable_read=True,
     description="Read the selected real TeX entry/includes, chapter order, missing files, literal labels/citation keys and possible template residue. Use alongside full manuscript reading; no fixed chapter names, word quota, scientific score or export gate. It does not establish citation support, formula validity or prose completeness.",
-    parameters_schema={"type": "object", "properties": {}}, allowed_node_types=["writing", "research"], risk_level="low"), _inspect_manuscript_structure)
+    parameters_schema={"type": "object", "properties": {}}, allowed_node_types=["writing"], risk_level="low"), _inspect_manuscript_structure)

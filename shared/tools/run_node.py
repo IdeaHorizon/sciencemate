@@ -827,14 +827,6 @@ async def _execute_with_infra_retry(state: State, node_type: str, exec_kwargs: d
     return await _execute_with_infra_retry_inner(state, node_type, exec_kwargs, execute_node)
 
 
-def _has_bound_provider_checkpoint(state, run_id, summary):
-    return bool(
-        run_id and Path(run_id).name == run_id and summary and summary.get("run_id") == run_id
-        and summary.get("status") == "error" and summary.get("failure_category") == "provider_unavailable"
-        and summary.get("has_checkpoint") is True and (state.root.parent / run_id / "messages_checkpoint.json").is_file()
-    )
-
-
 async def _execute_one(state: State, node_type: str, exec_kwargs: dict,
                        execute_node, attempt: int) -> dict:
     """跑一次子节点。provider 断流会**抛异常**而不是返回 summary —— 接住它。
@@ -859,8 +851,8 @@ async def _execute_one(state: State, node_type: str, exec_kwargs: dict,
     try:
         return await execute_node(**exec_kwargs)
     except Exception as exc:                        # noqa: BLE001
-        if not is_transient_provider_error(exc):
-            raise
+        if not is_transient_provider_error(exc) or attempt >= _INFRA_RETRY_MAX:
+            raise                                   # 非 provider 故障 / 重试用尽：行为不变
         state.append_transcript(
             "run_node_provider_unavailable",
             node_type=node_type,
@@ -872,8 +864,6 @@ async def _execute_one(state: State, node_type: str, exec_kwargs: dict,
             summary = json.loads((state.root.parent / run_id / "summary.json").read_text(encoding="utf-8")) if run_id else None
         except (OSError, ValueError):
             summary = None
-        if attempt >= _INFRA_RETRY_MAX and not _has_bound_provider_checkpoint(state, run_id, summary):
-            raise
         if summary is not None:
             return summary
         # 读不回来（summary 也没写成）→ 最小等价件。**不写 produced_artifact_types**：
@@ -916,11 +906,7 @@ async def _execute_with_infra_retry_inner(
     summary = await _execute_one(state, node_type, exec_kwargs, execute_node, 0)
     for attempt in range(1, _INFRA_RETRY_MAX + 1):
         resume_author = attempt == 1 and _resumable_writing_generation(state, node_type, exec_kwargs, summary)
-        # The zero-output rule applies to starting over. A provider error with
-        # a bound child and its persisted checkpoint can continue that same
-        # operation, including research and reviewer work already performed.
-        exact_checkpoint = _has_bound_provider_checkpoint(state, exec_kwargs.get("resume_run_id"), summary)
-        if not resume_author and not exact_checkpoint and not _is_retryable_infra_failure(summary):
+        if not resume_author and not _is_retryable_infra_failure(summary):
             break
         # A host-owned read that already performed real operations and exhausted
         # the agent loop's blank-response retries has an observed terminal result.
@@ -941,7 +927,6 @@ async def _execute_with_infra_retry_inner(
             failed_run_id=summary.get("run_id"),
             continued_settled_writing_turn=resume_author,
             failure_subcategory=summary.get("failure_subcategory"),
-            resuming_original_checkpoint=exact_checkpoint,
         )
         await asyncio.sleep(min(2**attempt, 8))
         summary = await _execute_one(state, node_type, exec_kwargs, execute_node, attempt)
@@ -2228,7 +2213,7 @@ def _finish_child(
     # 失败原因三元组过投影。这张"给 LLM 看的精简返回"是按名点收的 ——
     # 不点名，summary 里写得再清楚的 failure_category/failure_human 也到不了
     # 调度器嘴边，它就只能自己造句（实测造出"被框架错误打断"）。
-    for key in ("failure_category", "failure_subcategory", "failure_human", "has_checkpoint"):
+    for key in ("failure_category", "failure_subcategory", "failure_human"):
         if summary.get(key):
             out[key] = summary[key]
     # #1081：请求了续跑但没续上 —— 必须说出来。不说的话，调用方拿到的是一份

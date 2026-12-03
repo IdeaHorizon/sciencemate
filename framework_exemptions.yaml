@@ -331,11 +331,6 @@ subprocess_call_sites:
     reason: "git 只读查询"
 
   # ── nodes/writing（owner qinp）──
-  - file: nodes/writing/replay_measurement.py
-    sites: [main]
-    argv_source: framework
-    owner: qinp
-    reason: "Standalone reproducibility program invoked by the reader. Runs the verified archived Python producer and ordered inputs in a temporary directory, outside the model tool loop."
   - file: nodes/writing/tools/w_render.py
     sites: [_pdf_pages, hard_lines, hard_lines, hard_lines, hard_lines]
     argv_source: framework

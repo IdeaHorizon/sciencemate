@@ -46,7 +46,7 @@ def native_critique(state: Any, artifact_id: str, version: int | None = None) ->
     metadata = record.get("metadata") or {}
     subject = payload.get("review_subject") or {}
     if (payload.get("_composed_by") != "compose_review_critique"
-            or metadata.get("source_node_type") not in {"writing", "research"}
+            or metadata.get("source_node_type") != "writing"
             or metadata.get("review_subject") != subject
             or metadata.get("artifact_under_review") != subject.get("artifact_id")
             or metadata.get("manuscript_scope") != payload.get("manuscript_scope")):
@@ -55,51 +55,6 @@ def native_critique(state: Any, artifact_id: str, version: int | None = None) ->
     if previous_subject.get("type") != "manuscript" or previous_subject["content_hash"] != subject.get("content_hash"):
         raise ValueError("Previous review subject does not match its immutable content binding")
     return record, payload
-
-
-def cited_pixel_readings(state, issue: dict, *, max_chars: int = 16000) -> list[dict]:
-    """Recover the referee's actual readings of an issue's cited image bytes."""
-    if not issue["key"].startswith("review:"):
-        return []
-    from core.research_workspace import _review_sources
-
-    root = Path(state.project_worktree).resolve()
-    sources = {(r["path"], r["sha256"]): r for r in issue["references"]}
-    if not any(Path(path).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".svg", ".pdf"}
-               for path, _ in sources):
-        return []
-    try:
-        account = json.loads(issue["account"])
-        identifier, digest = account["critique_id"], account["content_hash"]
-        if not issue["key"].startswith(f"review:{identifier}:{digest}:"):
-            return []
-        record = state.read_artifact(identifier) or {}
-        if record.get("content_hash") != digest:
-            record = next((r for r in state.artifact_versions(identifier) if r.get("content_hash") == digest), {})
-        if not record:
-            return []
-        verified, native = native_critique(state, identifier, record["version"])
-        if verified["content_hash"] != digest:
-            return []
-    except (ValueError, KeyError, TypeError, OSError):
-        return []
-
-    readings = []
-    for row in native.get("visual_inspections") or []:
-        if not row.get("completed") or row.get("visual_status") != "observed" or not row.get("observations"):
-            continue
-        refs = _review_sources(root, [{"path": row.get("source_path"), "sha256": row.get("source_sha256")}])
-        if not refs or (refs[0]["path"], refs[0]["sha256"]) not in sources:
-            continue
-        ref = sources[(refs[0]["path"], refs[0]["sha256"])]
-        observation = row["observations"][:max_chars]
-        max_chars -= len(observation)
-        readings.append({"critique_id": identifier, "critique_version": verified["version"],
-                         "inspection_id": row["inspection_id"], "source": ref,
-                         "images": [{k: image.get(k) for k in ("page", "crop", "pixel_sha256")}
-                                    for image in row.get("images") or []],
-                         "observation": observation, "total_chars": len(row["observations"])})
-    return readings
 
 
 def concern_rows(payload: dict) -> list[dict]:
@@ -237,21 +192,12 @@ def _project_path(state: Any, raw: str, *, allow_library: bool = False) -> Path:
     return path
 
 
-def capture_references(state: Any, references: list[dict] | str | None) -> list[dict]:
+def capture_references(state: Any, references: list[dict] | None) -> list[dict]:
     """Bind real source bytes, not an author's or reviewer's verification label."""
     from core.review_reuse import _file_hash
 
-    if references is None:
-        return []
-    if isinstance(references, str):
-        try:
-            references = json.loads(references)
-        except json.JSONDecodeError as exc:
-            raise ValueError('Supply an array of review references, for example [{"path":"…","location":"…"}]') from exc
-    if not isinstance(references, list):
-        raise ValueError("Supply an array of review references with path or artifact_id and location")
     checked = []
-    for reference in references:
+    for reference in references or []:
         if not isinstance(reference, dict) or bool(reference.get("path")) == bool(reference.get("artifact_id")):
             raise ValueError("Each review reference needs exactly one project path or artifact_id")
         location = str(reference.get("location") or "").strip()
@@ -312,7 +258,7 @@ def latest_native_critique_id(state: Any, scope: dict) -> str | None:
             versions = state.artifact_versions(identifier)
             current = versions[-1] if versions else None
         metadata = (current or {}).get("metadata") or {}
-        if metadata.get("source_node_type") in {"writing", "research"} and metadata.get("manuscript_scope") == scope:
+        if metadata.get("source_node_type") == "writing" and metadata.get("manuscript_scope") == scope:
             candidates.append(identifier)
     return next((identifier for identifier in reversed(candidates) if identifier), None)
 
@@ -472,45 +418,24 @@ def assessment_summary(state: Any, subject_id: str, assessments: list[dict], che
     return revision, coverage
 
 
-def current_concern_references(concern, context, assessments):
-    """A carried objection can repeat an older source after its author revised it."""
-    refs = concern.get("references") or []
-    origin = concern.get("revision_origin") or {}
-    if not origin or origin.get("prior_critique") != context.get("prior_critique"):
-        return refs
-    identifier, digest = origin.get("prior_concern_id"), origin.get("prior_concern_hash")
-    previous = next((row for row in context.get("prior_concerns") or []
-                     if row.get("concern_id") == identifier and row.get("concern_hash") == digest), None)
-    if previous is None or refs != previous.get("references", []):
-        return refs
-    actual = next((row for row in assessments if row.get("prior_concern_id") == identifier
-                   and row.get("prior_concern_hash") == digest
-                   and row.get("disposition") == concern.get("revision_disposition")), None)
-    if actual:
-        return actual.get("references") or []
-    return [] if concern.get("unassessed_in_current_review") else refs
-
-
 def validate_review_references(state: Any, native: dict) -> list[str]:
     """Recheck declared current evidence at delivery; historical critique is not approval."""
     from core.review_reuse import _file_hash
 
     errors = []
-    context = {}
     try:
         # Finalizing a critique must not end the immutable dialogue's lifetime.
         # The author's editable response may change for a later round, while
         # the exact response/prior snapshots actually reviewed remain bound
         # through submission and completion by this shared admission path.
-        _, context = subject_context(state, (native.get("review_subject") or {}).get("artifact_id") or "")
+        subject_context(state, (native.get("review_subject") or {}).get("artifact_id") or "")
     except (ValueError, OSError, TypeError) as exc:
         errors.append(f"Review subject or frozen revision dialogue is no longer valid: {exc}")
-    assessments = (native.get("revision_review") or {}).get("assessments") or []
-    references = [row.get("references") or [] for row in assessments + (native.get("final_claim_checks") or [])]
-    references.extend(current_concern_references(row, context, assessments)
-                      for row in native.get("concerns") or [] if isinstance(row, dict))
-    for group in references:
-        for reference in group:
+    rows = (((native.get("revision_review") or {}).get("assessments") or [])
+            + (native.get("final_claim_checks") or [])
+            + [row for row in native.get("concerns") or [] if isinstance(row, dict)])
+    for row in rows:
+        for reference in row.get("references") or []:
             if not isinstance(reference, dict):
                 errors.append("Evidence referenced by the native reviewer is malformed")
                 continue

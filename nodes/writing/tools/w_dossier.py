@@ -378,7 +378,7 @@ register_tool(
             },
             "required": ["part"],
         },
-        allowed_node_types=["writing", "research"],
+        allowed_node_types=["writing"],
         replayable_read=True,
     ),
     _read_dossier,

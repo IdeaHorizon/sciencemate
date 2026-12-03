@@ -267,10 +267,6 @@ async def _install_requirements(requirements: list[str], state: State, target: P
     }
 
 
-def run_package_directory(state: State) -> Path:
-    return Path(state.root) / ".harness" / "python-packages"
-
-
 async def prepare_python_environment(
     state: State, requirements: list[str] | None = None, *, timeout: int = 300,
     interpreter: str | None = None, pythonpath: str | None = None,
@@ -283,7 +279,7 @@ async def prepare_python_environment(
     must use this same binding for their subsequent execution.
     """
     requested = [] if requirements is None else requirements
-    dependency_root = run_package_directory(state)
+    dependency_root = Path(state.root) / ".harness" / "python-packages"
     environment = {"status": "unavailable", "dependency_root": str(dependency_root),
                    "requirements": requested,
                    "verification": "declared_distribution_versions" if requested else "not_requested",
@@ -571,9 +567,6 @@ async def _execute_python(
     # 抬到 envelope 顶层，让写这段画图代码的 agent 当场看见、当场改，而不是等到
     # 论文里才发现。#651 已把默认 CJK 字体栈补上，这里管的是残留（某字形连 CJK
     # 字体也没有 / 部署机没装字体）。
-    if state.node_type == "research" and result["status"] == "success":
-        from core.research_continuation import observe_calculation
-        result["calculation"] = observe_calculation(state, code, code_to_run, workspace, out_b, err_b)
     _tofu = _missing_glyph_summary(out + "\n" + err)
     if _tofu:
         result["figure_glyph_warning"] = _tofu
@@ -647,7 +640,7 @@ register_tool(
         # Writing can inspect/recompute manuscript inputs in its owned scope.
         # Reviewer recomputation retains shell_probe_only: no persistent model
         # writes, package installation or network.
-        allowed_node_types=["analysis", "postprocess", "observation", "derivation", "writing", "research", "_reviewer",
+        allowed_node_types=["analysis", "postprocess", "observation", "derivation", "writing", "_reviewer",
                             "_orchestrator", "orchestrator"],
         internal_only=False,
         risk_level="high",         # Python 进程访问系统 = 高风险

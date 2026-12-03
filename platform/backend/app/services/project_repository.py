@@ -266,7 +266,6 @@ NODE_WORKSPACES: dict[str, str] = {
     # 它是 producing 节点，产 derivation_log —— 有产物就要有自己的目录。
     "derivation": "derivation",
     "postprocess": "figures",
-    "research": "paper",
     "writing": "paper",
 }
 #: 架构节点：审稿人写 reviews/；调度器写 notes/（用户看得见的研究记录，
@@ -2365,11 +2364,6 @@ class GitProjectRepository:
         }.get(node_type, node_type)
         policies = policy.get("nodes") or {}
         node_policy = policies.get(policy_node)
-        if node_policy is None and policy_node == "research" and "research" not in policies:
-            # Older projects predate the research owner. Share only the already
-            # granted manuscript root; keep explicit local policy authoritative.
-            author_paths = (policies.get("writing") or {}).get("write") or []
-            node_policy = {"write": [p for p in author_paths if p == NODE_WORKSPACES["research"]]}
         if node_policy is None:
             node_policy = next((policies[old] for old, new in NODE_TYPE_ALIASES.items()
                                 if new == policy_node and old in policies), {})

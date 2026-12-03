@@ -3,7 +3,6 @@ import asyncio
 import copy
 import hashlib
 import json
-from pathlib import Path
 
 import pytest
 
@@ -86,101 +85,6 @@ def test_one_submission_binds_host_identity_pdf_and_concern_references_without_s
     assert validate_review_references(reviewer, native)
 
 
-def test_reassessing_revised_evidence_keeps_historical_and_current_citations_separate(tmp_path):
-    from core.research_workspace import observe_review, read_issue
-    from nodes.writing.tests.test_rebuttable_review import _call, _finish
-    author, peer, _ = _task(tmp_path)
-    source = author.project_worktree / "sources" / "calculation.py"
-    source.write_text("scale = 2")
-    first = asyncio.run(execute("submit_scientific_review", peer, review={
-        "summary": "Recheck the scale", "verdict": "major_concerns",
-        "concerns": [{"severity": "major", "title": "Scale", "description": "Inspect the conversion",
-                      "references": [{"path": str(source), "location": "line 1"}]}]}))
-    context = _context(author, first["artifact_id"])
-    original = context["prior_concerns"][0]["references"]
-    source.write_text("scale = 3")
-    subject = _subject(author, "updated_manuscript", context=context)
-    reader = _reviewer(author)
-    assessed = _call(reader, "record_revision_assessments", artifact_under_review=subject["id"],
-        revision_assessments=[{"prior_concern_id": "C1", "disposition": "maintained",
-            "rationale": "The scale changed but still disagrees with the measurement definition",
-            "references": [{"path": str(source), "location": "line 1"}]}])
-    assert assessed["status"] == "success", assessed
-    critique_id, record, native = _finish(reader, subject)
-    current = native["revision_review"]["assessments"][0]["references"]
-    assert native["concerns"][0]["references"] == current != original
-    assert not validate_review_references(author, native)
-    # Actual old builders copied the prior file identity beside the new judgment.
-    legacy = copy.deepcopy(native)
-    legacy["concerns"][0]["references"] = original
-    assert not validate_review_references(author, legacy)
-    keys = observe_review(author, critique_id, record["content_hash"], legacy)
-    ref, = read_issue(author, next(iter(keys.values())))["references"]
-    assert ref["current_sha256"] == ref["sha256"] == current[0]["sha256"]
-    damaged = copy.deepcopy(legacy)
-    damaged["concerns"][0]["revision_origin"]["prior_concern_hash"] = "wrong"
-    assert validate_review_references(author, damaged)
-    source.write_text("scale = 4")
-    assert validate_review_references(author, legacy)
-
-
-def test_analysis_can_read_referees_pixel_observation_beside_a_conflicting_opinion(tmp_path):
-    from core.research_workspace import observe_review
-    from nodes.writing.tools.w_claims import read_claim_context
-    author, reviewer, _ = _task(tmp_path)
-    source = author.project_worktree / "sources" / "plot.png"
-    source.write_bytes(b"archived plot bytes")
-    file_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-    observed = {"inspection_id": "pixel-1", "visual_status": "observed", "completed": True,
-                "source_path": str(source), "source_sha256": file_hash, "observations": "Markers are near 0.1.",
-                "images": [{"page": None, "crop": [0, 0, 1, 0.5], "pixel_sha256": "observed crop"}]}
-    reviewer.hook_state["visual_source_inspections"] = [observed, {**observed, "completed": False},
-                                                        {**observed, "source_sha256": "a" * 64}]
-    reply = asyncio.run(execute("submit_scientific_review", reviewer, review={
-        "summary": "Interpretation of the plot", "verdict": "major_concerns", "concerns": [
-            {"title": "Markers are near 1.1.", "severity": "major",
-             "references": [{"path": str(source), "location": "panel a"}]}]}))
-    identifier = reply["artifact_id"]
-    record = reviewer.read_artifact(identifier)
-    keys = observe_review(author, identifier, record["content_hash"], json.loads(record["content"]))
-    author.node_type = "analysis"
-    key = next(iter(keys.values()))
-    result = read_claim_context(author, issue_key=key)
-    reading, = result["reviewer_pixel_readings"]
-    assert "1.1" in result["issue"]["account"] and reading["observation"] == "Markers are near 0.1."
-    assert reading["critique_version"] == record["version"] and reading["images"][0]["crop"] == [0, 0, 1, 0.5]
-    source.write_bytes(b"new plotted version")
-    historical, = read_claim_context(author, issue_key=key)["reviewer_pixel_readings"]
-    assert historical["source"]["current_sha256"] != historical["source"]["sha256"] == file_hash
-
-
-def test_unresolvable_citation_preserves_other_sources_and_scientific_objections(tmp_path):
-    _, reviewer, subject = _task(tmp_path)
-    source = Path(reviewer.project_worktree) / "observation.txt"
-    source.write_text("Two actual observations.\n")
-    missing = {"path": "missing-measurements.tsv", "location": "rows 3–5"}
-    directory = {"path": str(source.parent), "location": "study folder"}
-    valid = {"path": str(source), "location": "line 1"}
-    review = {"summary": "The population and interpretation both need revision.",
-              "verdict": "major_concerns", "concerns": [
-                  {"title": "Population", "severity": "major", "references": [missing, valid, directory]},
-                  {"title": "Interpretation", "severity": "major", "references": [valid]}]}
-    reply = asyncio.run(execute("submit_scientific_review", reviewer, review=review))
-    assert reply["status"] == "success", reply
-    native = json.loads(reviewer.read_artifact(reply["artifact_id"])["content"])
-    assert [c["title"] for c in native["concerns"]] == ["Population", "Interpretation"]
-    assert native["review_subject"]["artifact_id"] == subject["id"]
-    assert [c["references"] for c in native["concerns"]] == [[{
-        **valid, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}]] * 2
-    observations = native["unbound_observations"]
-    assert [(r["concern_id"], r["requested_observation"]) for r in observations] == [
-        (native["concerns"][0]["concern_id"], missing), (native["concerns"][0]["concern_id"], directory)]
-    assert all(r["status"] == "unverified" for r in observations)
-    assert not validate_review_references(reviewer, native)
-    source.write_text("Changed evidence.\n")
-    assert validate_review_references(reviewer, native)
-
-
 def test_default_model_surface_is_complete_review_while_old_checkpoint_api_still_executes(tmp_path):
     _, reviewer, _ = _task(tmp_path)
     harness = load_harness("_reviewer")
@@ -188,48 +92,6 @@ def test_default_model_surface_is_complete_review_while_old_checkpoint_api_still
     assert "submit_scientific_review" in visible and "compose_review_critique" not in visible
     old = asyncio.run(execute("compose_review_critique", reviewer, action="add_strength", text="A real saved compatibility observation."))
     assert old["status"] == "success"
-
-
-@pytest.mark.parametrize("mode", ["prose", "encoded", "damaged_after_summary"])
-def test_original_wire_review_preserves_opinion_and_recovery_without_guessing_decisions(tmp_path, mode):
-    _, reviewer, subject = _task(tmp_path)
-    reviewer._tool_dispatches = {"complete-review-call": "original-native-dispatch"}
-    summary = 'The displayed line for panel "b" uses different units from the original observations.'
-    structured = {"summary": summary, "verdict": "major_concerns", "recommended_action": {"action": "revise"}}
-    encoded = json.dumps(structured)
-    argument = {"prose": summary, "encoded": encoded, "damaged_after_summary": encoded[:-1]}[mode]
-    reply = asyncio.run(execute("submit_scientific_review", reviewer, review=argument))
-    assert reply["status"] == "success", reply
-    record = reviewer.read_artifact(reply["artifact_id"])
-    opinion = json.loads(record["content"])
-    assert opinion["summary"] == summary and opinion["review_subject"]["artifact_id"] == subject["id"]
-    assert opinion["verdict"] == ("major_concerns" if mode == "encoded" else None)
-    if mode == "damaged_after_summary":
-        assert reply["saved_scope"] == "opening_summary"
-        assert not opinion["recommended_action"]
-        assert opinion["unbound_observations"][0]["requested_observation"] == argument
-    recovered = asyncio.run(_recover_submission({"review": argument}, state=reviewer, tool_call_id="complete-review-call"))
-    assert recovered["result"]["artifact_id"] == reply["artifact_id"]
-    # Semantically similar typed data are not the original wire operation.
-    assert asyncio.run(_recover_submission({"review": structured}, state=reviewer, tool_call_id="complete-review-call")) is None
-
-
-def test_incomplete_summary_cannot_be_promoted_to_a_scientific_opinion(tmp_path):
-    _, reviewer, _ = _task(tmp_path)
-    reply = asyncio.run(execute("submit_scientific_review", reviewer, review='{"summary": "The opening words'))
-    assert reply["status"] == "error" and not reviewer.list_artifacts("review_critique", own_only=True)
-
-
-def test_serialized_native_reference_list_still_requires_actual_project_sources(tmp_path):
-    from core.review_revision import capture_references
-    author, reviewer, _ = _task(tmp_path)
-    source = author.project_worktree / "sources" / "raw.txt"
-    source.write_text("time, displacement\n1, 2\n")
-    references = [{"path": str(source), "location": "row 2"}]
-    assert capture_references(reviewer, json.dumps(references)) == capture_references(reviewer, references)
-    source.unlink()
-    with pytest.raises(ValueError, match="missing"):
-        capture_references(reviewer, json.dumps(references))
 
 
 def test_unknown_optional_claim_does_not_roll_back_the_complete_opinion(tmp_path):

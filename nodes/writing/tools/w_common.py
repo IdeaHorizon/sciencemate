@@ -13,7 +13,6 @@ from typing import Any
 
 import yaml
 
-from core.paths import node_output_dir
 from core.project_workspace import working_directory
 
 NODE_DIR = Path(__file__).resolve().parents[1]
@@ -24,12 +23,7 @@ RENDERERS_DIR = NODE_DIR / "renderers"
 # ── 目录 ────────────────────────────────────────────────────────────────────
 
 def paper_dir(state: Any) -> Path:
-    """Locate the author's manuscript when a project analyst reads it from plan/."""
-    if getattr(state, "node_type", None) == "analysis" and worktree_root(state) is not None:
-        paper = node_output_dir(state, "writing").absolute()
-        if paper.resolve() != paper:
-            raise ValueError("The project manuscript workspace was redirected")
-        return paper
+    """writing 节点的作用域目录（项目模式下是 <worktree>/paper/）。"""
     return working_directory(state, create=False)
 
 
@@ -225,7 +219,7 @@ async def bounded_llm(state: Any, *, phase: str, system: str, user: str,
         try:
             cost_ledger.record(
                 project_root=getattr(state, "project_root", None),
-                run_id=getattr(state, "run_id", None), node_type=getattr(state, "node_type", "writing"),
+                run_id=getattr(state, "run_id", None), node_type="writing",
                 provider=cost_ledger.provider_label(getattr(client, "base_url", None)),
                 model=getattr(client, "model", None), usage=usage,
                 extra={"bounded_phase": phase, "attempt": attempt + 1},

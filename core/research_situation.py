@@ -283,12 +283,6 @@ def research_under_way(state: Any) -> bool:
     项目，不该因为一次读盘失败把正在跑的研究停下来。
     """
     try:
-        # A direct research owner can produce the actual work itself. Requiring
-        # a non-system child here silently disables native autonomous follow-up
-        # for exactly that architecture. Idle roots/greetings still do not count.
-        from core.research_continuation import has_actual_owner_work
-        if has_actual_owner_work(state):
-            return True
         if (getattr(state, "hook_state", None) or {}).get("pending_post_node_flow"):
             return True
         root = getattr(state, "root", None)

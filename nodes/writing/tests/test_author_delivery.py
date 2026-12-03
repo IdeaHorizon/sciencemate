@@ -106,22 +106,6 @@ def _completion(st):
     return asyncio.run(writing_delivery_observations(st))
 
 
-def test_reviewer_page_evidence_stays_bound_to_its_own_pdf(tmp_path, monkeypatch):
-    st = _state(tmp_path)
-    render = _rendered(st)
-    _native_reviewer(st, monkeypatch)
-    asyncio.run(w_referee._referee_review(st))
-    report = read_json(paper_dir(st) / "referee_report.json")
-    assert report["visual_review"] == "completed"
-    later = {**render, "pdf_sha256": "sha256:" + "a" * 64, "pages": 3}
-    errors = asyncio.run(w_deliver.review_binding_errors(st, report, later))
-    assert any("另一版 PDF" in error for error in errors)
-    assert not any("页图记录" in error for error in errors)
-    report["visual_pages_seen"] = [1, 2, 3]
-    errors = asyncio.run(w_deliver.review_binding_errors(st, report, later))
-    assert any("页图记录" in error for error in errors)
-
-
 def test_english_author_notes_do_not_block_a_genuinely_reviewed_submission(tmp_path, monkeypatch):
     st = _state(tmp_path)
     _rendered(st)
@@ -435,11 +419,9 @@ def test_assembly_preserves_declared_order_and_custom_parts(tmp_path):
 
 
 @pytest.mark.parametrize("edit_during_compile", [False, True])
-@pytest.mark.parametrize("node_type", ["writing", "research"])
-def test_render_binds_normalized_sources_and_rejects_compile_races(tmp_path, monkeypatch, edit_during_compile, node_type):
+def test_render_binds_normalized_sources_and_rejects_compile_races(tmp_path, monkeypatch, edit_during_compile):
     from shared.tools.library import latex
     st = _state(tmp_path)
-    st.node_type = node_type
 
     async def compile_pdf(state, **kwargs):
         assert (paper_dir(state) / "manuscript" / "main.tex").is_file()
@@ -461,13 +443,7 @@ def test_render_binds_normalized_sources_and_rejects_compile_races(tmp_path, mon
         assert not w_deliver.render_freshness(st, result)
         assert result["render_run_id"] == st.run_id
         observed = _completion(st)
-        if node_type == "writing":
-            assert observed["registration"] is None
-        else:
-            assert result["draft_capture"]["status"] == "success", result["draft_capture"]
-            assert observed["registration"] is not None
-            record = st.read_artifact(result["draft_capture"]["artifact"]["id"])
-            assert record["metadata"]["quality_status"] == "draft"
+        assert observed["registration"] is None  # no submit operation was needed
         assert any(item["kind"] == "source" for item in observed["available_files"])
         assert any(item["kind"] == "pdf" and item["basis"] == "current_render"
                    and item["sha256"] == result["pdf_sha256"] for item in observed["available_files"])

@@ -50,5 +50,3 @@ from .library import memory_tools             # noqa: F401  memory_write / memor
 from .library import remote_resources         # noqa: F401  Project Resources / SSH / durable remote jobs
 from .library import tool_results             # noqa: F401  read-only historical tool receipts
 from .library import visual_source            # noqa: F401  actual source images/PDF pages via the vision role
-
-from . import research  # noqa: F401

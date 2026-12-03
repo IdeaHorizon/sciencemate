@@ -25,53 +25,6 @@ def _reviewer(author):
                      session_id=author.session_id, project_worktree=author.project_worktree)
 
 
-def test_author_can_answer_a_published_finding_when_the_reviewer_never_finishes(tmp_path):
-    from core.loader import load_harness
-    from core.research_workspace import address_issue, read_workspace
-    from core.tool_registry import execute
-    from nodes.writing.tools.w_referee import _record_review
-    author = _bound_author(tmp_path)
-    subject = _subject(author, "reviewed")
-    peer = _reviewer(author)
-    peer.hook_state["node_inputs"] = {"artifact_id": subject["id"]}
-    assert "remember_research" in load_harness("_reviewer").tools
-    raw = author.project_worktree / "sources" / "series.txt"
-    raw.parent.mkdir(exist_ok=True)
-    raw.write_text("2 8 4\n")
-    caption = author.project_worktree / "caption.tex"
-    caption.write_text("Maximum record")
-    peer.scratchpad = "PRIVATE_REVIEW_WORK"
-    peer.hook_state["_current_tool_call_id_being_executed"] = "publish"
-    peer._tool_dispatches = {"publish": "original-dispatch"}
-    args = dict(key="extremum", kind="issue", text="Figure 2 claims the maximum is 4; the second record is 8.",
-                evidence_paths=[str(raw)], manuscript_paths=[str(caption)])
-    finding = asyncio.run(execute("remember_research", peer, **args))
-    assert finding["status"] == "success", finding
-    from core.review_findings import receive, recover
-    assert recover(args, state=peer, tool_call_id="publish") == {"result": finding}
-    peer._tool_dispatches["publish"] = "different-dispatch"
-    assert recover(args, state=peer, tool_call_id="publish") is None
-    assert not read_workspace(author)["records"]
-    attempt = {"round": 1, "subject_artifact_id": subject["id"], "render": _rendered(author)}
-    failure = {"status": "error", "child_run_id": peer.run_id, "failure_category": "provider_unavailable"}
-    result = asyncio.run(_record_review(author, attempt, failure))
-    assert result["status"] == "partial" and not result.get("native_verdict")
-    published, = result["published_findings"]
-    assert published["subject"]["artifact_id"] == subject["id"] and "PRIVATE_REVIEW_WORK" not in str(published)
-    issue = published["issue_key"]
-    workspace = read_workspace(author)
-    assert workspace["issue_states"][issue] == "open"
-    assert workspace["records"][issue]["evidence"][0]["sha256"] == hashlib.sha256(raw.read_bytes()).hexdigest()
-    assert workspace["records"][issue]["manuscript_paths"] == ["caption.tex"]
-    assert len(workspace["records"][issue]["evidence"]) == 1
-    caption.write_text("Last record")
-    address_issue(author, issue_key=issue, disposition="rebutted", reasoning="Figure 2 reports the last record, not the maximum.",
-                  evidence_paths=[str(raw)])
-    asyncio.run(_record_review(author, attempt, failure))
-    assert read_workspace(author)["issue_states"][issue] == "addressed_opinion"
-    assert receive(author, peer.run_id, _subject(author, "different")["id"]) == []
-
-
 def _subject(author, name, *, scope=None, context=None, targets=None):
     render = _rendered(author)
     return author.save_artifact("manuscript", name, "Current complete fixture manuscript", metadata={

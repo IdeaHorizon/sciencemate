@@ -112,18 +112,6 @@ entries:
   - file: shared/tools/library/kb.py
     class: B
     why: 创建假设型知识条目时需要可回引的假设编号。
-  - file: shared/tools/research.py
-    class: C
-    why: 已有执行中的研究会话所有者时返回其运行标识，防止同一工作被重复执行。
-  - file: shared/tools/research.py
-    class: B
-    why: 研究备忘或审读发现写入失败时保留实际错误。
-  - file: shared/tools/research.py
-    class: B
-    why: 工作状态的写入失败时不能声称该动作已完成。
-  - file: shared/tools/research.py
-    class: B
-    why: 对审读意见的修订依据无法定位时保留原意见。
   - file: nodes/analysis/tools/research_state.py
     class: B
     why: 所选协议必须对应引用的任务、版本和原始字节。
@@ -136,21 +124,9 @@ entries:
   - file: nodes/writing/tools/w_claims.py
     class: B
     why: 读取原论断来源失败时报告原始错误。
-  - file: nodes/writing/tools/w_crosscheck.py
-    class: B
-    why: 复算须定位到项目中真实存在的测量组。
-  - file: nodes/writing/tools/w_crosscheck.py
-    class: C
-    why: 无法准备或运行复算时保留错误和现有分析。
   - file: nodes/writing/tools/w_deliver.py
     class: B
     why: 未完成的独立审读可读，不能据其出具完整审读收据。
-  - file: nodes/writing/tools/w_measurements.py
-    class: C
-    why: 执行测量需要可定位的项目和稳定的组标识。
-  - file: nodes/writing/tools/w_measurements.py
-    class: C
-    why: 测量执行无法完成时返回实际错误，不能代写数值。
   - file: nodes/writing/tools/w_render.py
     class: B
     why: 已有原生工程时保留其实际可编辑入口。
@@ -2558,6 +2534,9 @@ entries:
   - file: shared/tools/library/latex.py
     class: C
     why: "Missing compiler packages are reported by the toolchain that attempted the build."
+  - file: shared/tools/library/latex.py
+    class: C
+    why: "Report failure to find or launch TeX on the selected WSL target. Install or repair the toolchain on that target and retry the same manuscript."
   - file: shared/tools/library/python_exec.py
     class: C
     why: "A failed dependency probe cannot establish the installed environment."
@@ -2621,6 +2600,9 @@ entries:
   - file: nodes/_reviewer/tools/critique_builder.py
     class: B
     why: "A failed subject or record write cannot be reported as a saved review."
+  - file: nodes/_reviewer/tools/submit_review.py
+    class: B
+    why: "A partial manuscript finding needs the assigned artifact identity before it can be published to its author."
   - file: nodes/_reviewer/tools/submit_review.py
     class: C
     why: "A single-call opinion must be an object or its JSON representation."

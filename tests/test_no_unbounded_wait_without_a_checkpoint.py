@@ -40,7 +40,7 @@ from tests.test_platform_runtime import _FakeLLM
 #: 空转，而空转的绿看起来和真的一模一样。
 from core.project_workspace import _NODE_WORKSPACES as _WORKSPACES
 
-_SESSION_WORKSPACE = _WORKSPACES["research"]
+_ORCHESTRATOR_WORKSPACE = _WORKSPACES["_orchestrator"]
 
 
 def _asks(question: str) -> LLMResponse:
@@ -85,7 +85,7 @@ async def _turn_that_pauses(tmp_path: Path) -> list[dict]:
         subprocess.run(command, cwd=worktree, check=True)
     # 让 orchestrator 的工作区**真的脏**：没有脏路径就没有 checkpoint 可请求
     # （`workspace_snapshot` 如实返回 None），那样这些断言测的是空气。
-    owned = worktree / _SESSION_WORKSPACE
+    owned = worktree / _ORCHESTRATOR_WORKSPACE
     owned.mkdir(parents=True, exist_ok=True)
     (owned / "in-flight.md").write_text("干到一半的活\n", encoding="utf-8")
 

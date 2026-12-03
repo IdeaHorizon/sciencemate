@@ -1,8 +1,0 @@
-node_inputs:
-  task: Compare the readings, explain the difference in their original units, and report what these observations can establish.
-upstream_artifacts:
-  - type: data_report
-    name: paired_readings
-    content: |
-      Three paired readings (ms), taken on one instrument in consecutive trials.
-      Setup A: 10, 12, 11. Setup B: 15, 14, 16.

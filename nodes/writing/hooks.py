@@ -45,7 +45,7 @@ def _observe_author_output(ctx, response):
 
 def _current_working_context(ctx: HookContext):
     state = ctx.state
-    if state.node_type not in {"writing", "research"}:
+    if state.node_type != "writing":
         return None
     paper = paper_dir(state)
     brief = load_brief(state) or {}
@@ -149,15 +149,6 @@ def _current_working_context(ctx: HookContext):
                               "wherever the same item is printed, then inspect the resulting PDF. For workflow passages, "
                               "preserve reproducibility information relevant to readers and move private production "
                               "bookkeeping to author notes when it is incidental to the research."}
-        changes = (render.get("measurement_trace") or {}).get("changes_since_review") or {}
-        if not stale and any(changes.get(k) for k in ("changed", "newly_cited", "no_longer_cited")):
-            edited = changes["changed"]
-            snapshot["render_navigation"]["changes_since_referee"] = {
-                "values": {key: [row["reviewed"]["result"]["value"], row["current"]["result"]["value"]]
-                           for key, row in list(edited.items())[:8]},
-                "newly_cited": changes["newly_cited"][:8], "no_longer_cited": changes["no_longer_cited"][:8],
-                "counts": {k: len(changes[k]) for k in ("changed", "newly_cited", "no_longer_cited")},
-                "source": "paper/render_report.json, measurement_trace.changes_since_review. Read definitions and manuscript locations; test new comparisons against the original calculation."}
         if visual:
             recorded = visual.get("recorded_subject") or {}
             snapshot["final_visual_navigation"]["matches_current_working_revision"] = (
@@ -229,7 +220,7 @@ def _current_working_context(ctx: HookContext):
     if report:
         from core.review_observations import concern_index
         snapshot["review_navigation"] = {
-            key: report.get(key) for key in ("status", "round", "reviewer_run_id", "critique_artifact_id", "critique_version", "source_revision",
+            key: report.get(key) for key in ("round", "reviewer_run_id", "critique_artifact_id", "critique_version", "source_revision",
                                              "pdf_sha256", "review_incomplete", "review_observations") if key in report}
         snapshot["review_navigation"]["concern_index"] = concern_index(report)
         snapshot["review_navigation"]["published_findings"] = _bounded_navigation(
@@ -238,11 +229,6 @@ def _current_working_context(ctx: HookContext):
                        if isinstance(row, dict) and row.get("status") in {"contradicted", "unverified"}]
         snapshot["review_navigation"]["open_claim_checks"] = _bounded_navigation(open_checks)
         snapshot["review_navigation"]["open_claim_count"] = len(open_checks)
-        if report.get("partial_opinions"):
-            snapshot["review_navigation"]["unfinished_work"] = {
-                "path": str(paper / "referee_report.json"),
-                "count": len(report["partial_opinions"]),
-                "meaning": "Actual attributed unfinished notes, not a complete scientific opinion or approval. Read and assess before deciding whether further review would help."}
         snapshot["review_navigation"]["concerns"] = [
             _bounded_navigation({key: row.get(key) for key in ("concern_id", "id", "title", "severity", "concern", "description", "rationale", "location", "unassessed_in_current_review", "revision_disposition") if key in row})
             for row in (report.get("concerns") or [])[:8] if isinstance(row, dict)]

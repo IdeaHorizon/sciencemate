@@ -167,7 +167,7 @@ async def _run_repl() -> int:
 
     # 档位不在这里施加 —— 声明还在磁盘上（conversation load 之后才在手上），
     # 而开关是声明的投影，不能先于声明存在。施加点见下面 load 之后那一段。
-    harness = runtime.load_harness(state.node_type)
+    harness = runtime.load_harness("_orchestrator")
     llm = runtime.LLMClient()
 
     # 续连或冷启动

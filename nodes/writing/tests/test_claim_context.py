@@ -94,33 +94,6 @@ def test_targets_are_current_source_locations_not_a_fact_ledger(tmp_path):
     assert old & new  # Unchanged target identities remain stable.
 
 
-def test_author_and_analysis_read_cited_revision_and_can_choose_independent_evidence(tmp_path):
-    from core.research_workspace import observe_review
-    state, paper, _ = _state(tmp_path)
-    raw = state.project_worktree / "sources/records.csv"
-    fig = paper / "figure.png"
-    fig.write_bytes(b"figure referenced for visual inspection only")
-    def reference(path, location):
-        return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "location": location}
-    refs = [reference(raw, "lines 2-3"), reference(fig, "panel B")]
-    keys = observe_review(state, "receipt", "version", {"concerns": [{"concern_id": "A", "references": refs}]})
-    for role in ("research", "analysis"):
-        state.node_type = role
-        result = read_claim_context(state, issue_key=keys["A"])
-        assert result["status"] == "success" and result["targets"] and not result["reading_errors"]
-        assert result["evidence"][0]["content"] == "A,7\nB,11\n"
-        assert result["visual_sources"][0]["location"] == "panel B"
-        independent = read_claim_context(state, issue_key=keys["A"], evidence=[str(paper / "analysis/result.txt")])
-        assert [row["path"] for row in independent["evidence"]] == ["paper/analysis/result.txt"]
-    raw.write_text("A changed version\n")
-    changed = read_claim_context(state, issue_key=keys["A"])
-    assert not changed["evidence"]
-    original = changed["issue"]["references"][0]
-    assert original["sha256"] == refs[0]["sha256"] and original["current_sha256"] != original["sha256"]
-    state.node_type = "_reviewer"
-    assert read_claim_context(state, issue_key=keys["A"])["status"] == "error"
-
-
 def test_current_prose_sources_and_calculations_are_read_together(tmp_path):
     state, paper, _ = _state(tmp_path)
     source = state.project_worktree / "sources" / "records.csv"
@@ -351,65 +324,3 @@ def test_saved_table_from_author_calculation_is_addressable_without_claiming_it_
     assert review_evidence_manifest(state, evidence) == evidence
     table.write_text("group,count\nA,4\nB,7\n")
     assert review_evidence_manifest(state, evidence)["revision"] != evidence["revision"]
-def test_archive_member_reader_rejects_ambiguous_or_absent_source(tmp_path):
-    import pytest
-    state, _, _ = _state(tmp_path)
-    archive = state.project_worktree / "sources/study.zip"
-    with zipfile.ZipFile(archive, "w") as stream:
-        stream.writestr("result", "first")
-        with pytest.warns(UserWarning):
-            stream.writestr("result", "second")
-        stream.writestr("config/.env", "value")
-    for member in ("missing", "result", "config/.env"):
-        result = read_claim_context(state, evidence=[{"path": str(archive), "member": member}])
-        assert result["reading_errors"] and not result["evidence"]
-    result = asyncio.run(w_author._read_writing_source(state, str(archive), member="missing"))
-    assert result["status"] == "error"
-
-
-def test_nested_raw_file_and_index_are_read_without_extracting_or_following_links(tmp_path):
-    import hashlib
-    import io
-    import tarfile
-    state, _, _ = _state(tmp_path)
-    archive = state.project_worktree / "sources/campaign.zip"
-    inner = io.BytesIO()
-    body = b"bias,current\n0,0\n1,0.01\n"
-    with tarfile.open(fileobj=inner, mode="w") as writer:
-        csv = tarfile.TarInfo("run/measurements.csv")
-        csv.size = len(body)
-        writer.addfile(csv, io.BytesIO(body))
-        link = tarfile.TarInfo("link")
-        link.type = tarfile.SYMTYPE
-        link.linkname = "/outside"
-        writer.addfile(link)
-    with zipfile.ZipFile(archive, "w") as writer:
-        writer.writestr("curves.tar", inner.getvalue())
-    listing = asyncio.run(w_author._read_writing_source(state, str(archive), member="curves.tar"))
-    assert listing["extraction"] == "tar_index" and json.loads(listing["content"]) == "run/measurements.csv"
-    chain = ["curves.tar", "run/measurements.csv"]
-    item = read_claim_context(state, evidence=[{"path": str(archive), "member": chain, "start_line": 3}])["evidence"][0]
-    assert item["member"] == chain and item["content"] == "1,0.01\n"
-    assert item["member_sha256"] == hashlib.sha256(body).hexdigest()
-    assert item["_source_observations"][0]["member"] == chain
-    assert not (archive.parent / "curves.tar").exists()
-    assert not read_claim_context(state, evidence=[{"path": str(archive), "member": ["curves.tar", "link"]}])["evidence"]
-
-
-def test_small_archived_table_observation_covers_records_beyond_text_excerpt(tmp_path):
-    from pathlib import Path
-    from shared.lib.source_text import tabular_observation
-
-    state, _, _ = _state(tmp_path)
-    src = state.project_worktree / "sources/records.zip"
-    data = 'design,setting,comment\r\n' + 'A,1,"a,b"\r\n'*150 + 'A,1.0,\r\n'
-    with zipfile.ZipFile(src, 'w') as z:
-        z.writestr('setup.csv', data)
-    result = asyncio.run(w_author._read_writing_source(state, str(src), member='setup.csv', max_chars=1000))
-    assert result['truncated']
-    table = result['recorded_table']
-    assert table['data_records'] == 151
-    assert [f['distinct_nonempty_strings'] for f in table['fields']] == [1, 2, 1]
-    assert table['fields'][-1]['empty'] == 1
-    assert tabular_observation(Path("bad.csv"), 'a,b\n1\n') is None
-    assert tabular_observation(Path("t.tsv"), 'x\ty\n1\t"a\nb"\n')['data_records'] == 1

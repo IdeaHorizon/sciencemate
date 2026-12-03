@@ -235,11 +235,6 @@ guidelines:
   - "Communicate in the user's language; manuscript language is an explicit brief field."
 
 tools:
-  - crosscheck_measurements
-  - dimensional_check
-  - run_measurements
-  - research_workspace
-  - address_research_issue
   - read_artifact
   - read_file
   - list_files

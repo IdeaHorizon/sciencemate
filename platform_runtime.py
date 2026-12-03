@@ -3304,7 +3304,7 @@ async def run_platform_request(
 
         bootstrap()
         state = chat._make_or_load_orchestrator_state(project_id, base_dir)
-        harness = load_harness(state.node_type)
+        harness = load_harness("_orchestrator")
         client = llm if llm is not None else LLMClient()
 
         existing = chat._load_conversation(state)
@@ -3635,7 +3635,7 @@ class PlatformSession:
                                "en": "This turn starts empty: the previous conversation and run records cannot be read back"},),
                 fallback=self._state_fallback,
             )
-            self.harness = load_harness(self.state.node_type)
+            self.harness = load_harness("_orchestrator")
             self.client = self.injected_llm or LLMClient()
 
             def stream_display(delta: str | None) -> None:
@@ -3935,7 +3935,6 @@ class PlatformSession:
             "platform_session_start",
             request_id=self.request_id,
             project_id=self.project_id,
-            node_type=self.state.node_type,
         )
 
     async def _wait_for_background(self) -> None:

@@ -160,15 +160,13 @@ def _make_or_load_orchestrator_state(
     root.mkdir(parents=True, exist_ok=True)
     (root / "artifacts").mkdir(exist_ok=True)
     project_root = _project_root(project_id)
-    from core.session_entry import session_node_type
     state = State(
         run_id=run_id,
-        node_type=session_node_type(root, project_workspace_present=project_worktree is not None),
+        node_type="_orchestrator",
         root=root,
         tenant_id=tenant_id,
         project_id=project_id,
         session_id=session_id,
-        is_conversational_owner=True,
         project_root=project_root,
     )
     # v3.2 fix：orchestrator 顶层 state 绕开了 State.new()，之前从未应用
@@ -498,11 +496,6 @@ def _continuous_progress_fingerprint(state: State, *,
             for x in pending if isinstance(x, dict)
         ],
     }
-    if state.is_conversational_owner:
-        fingerprint_data["owner_workspace_activity"] = state.hook_state.get("workspace_activity_fingerprint")
-        calculation = state.hook_state.get("last_local_calculation") or {}
-        if calculation.get("owner_run_id") == state.run_id:
-            fingerprint_data["local_calculation"] = calculation.get("execution_digest")
     if include_children:
         # 子节点正在写 transcript = 真进展（见 docstring 的 E2E-3 误杀）
         act = run_history.child_activity(
@@ -850,24 +843,14 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
                                 reason="no_research_yet", trigger=reason)
         return None, 0.0
 
-    from core import research_continuation
-    research_owner = research_continuation.is_direct_research_owner(state)
     status = _continuous_status(reply)
-    completion_feedback = (research_continuation.completion_feedback(state)
-                           if research_owner and status == "complete" else "")
-    if completion_feedback:
-        status = "continue"
-    runnable_steps = [] if research_owner else _continuous_project_actions(state)
+    runnable_steps = _continuous_project_actions(state)
     # 「编排出去的工作闭环了没」的唯一权威推导（core/closure.py）。run status 侧的
     # #221 判据（core/executor.compute_orchestration_closure）读的是同一个模块、
     # 同一份实现，只换口径参数 —— 两条路径的差异都写在 ClosureScope 上，不再各自
     # 实现一遍再各自漂移。义务账也在这一次里收齐（下面的终态门禁与 recovery 渲染
     # 共用，省掉同一轮里第二次全盘扫 run 历史）。
-    # The legacy DAG describes departmental obligations, not a research owner's
-    # scientific authority. Native pauses, uncertain effects and child waits
-    # remain enforced in the shared session driver before reaching this policy.
-    open_work = (_closure.OpenWork(scope=_closure.CONTINUOUS_TERMINAL) if research_owner
-                 else _closure.open_work(state, _closure.CONTINUOUS_TERMINAL))
+    open_work = _closure.open_work(state, _closure.CONTINUOUS_TERMINAL)
     unresolved_producers = _continuous_unresolved_terminal_producers(
         state, open_work)
     pending_flows = _continuous_pending_post_node_flows(state, open_work)
@@ -987,10 +970,10 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
     state.hook_state["continuous_last_reply_hash"] = _reply_hash
     # 只看正常轮：turn_error 的"重复"是端点故障的产物（同一个错误文案），
     # 归错误熔断管；这里管的是模型在正常轮里原地打转。
-    if (reason != "turn_error" and not completion_feedback and _reply_stripped
+    if (reason != "turn_error" and _reply_stripped
             and _prev_hash == _reply_hash and stalls >= 1
             and not _has_inflight_child(state)):
-        _delta = None if research_owner else _latest_failed_producing_delta(state)
+        _delta = _latest_failed_producing_delta(state)
         _delta_key = _delta["run_id"] if _delta else None
         if (_delta_key
                 and state.hook_state.get("continuous_delta_injected_for") != _delta_key):
@@ -1028,16 +1011,15 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
     # turn_error 累积（一次正常轮就清零），故阈值命中 = 真正卡死而非偶发抖动。
     abort_reason = None
     stop_key = None
-    _sys_streak = 0 if research_owner else _system_node_streak(state)
-    _prod_fail = None if research_owner else _repeated_producing_failure(state)
+    _sys_streak = _system_node_streak(state)
+    _prod_fail = _repeated_producing_failure(state)
     if _CONTINUOUS_MAX_CONSECUTIVE_ERRORS > 0 and errors >= _CONTINUOUS_MAX_CONSECUTIVE_ERRORS:
         stop_key = "repeated_turn_errors"
         abort_reason = (
             f"连续 {errors} 轮 turn_error（端点故障 / context 超窗 / 协议错误）自动续轮"
             f"已停机，避免空转烧算力。排查根因后用 /continuous on 恢复。"
         )
-    elif (_CONTINUOUS_MAX_STALLS > 0 and stalls >= _CONTINUOUS_MAX_STALLS
-          and not completion_feedback):
+    elif _CONTINUOUS_MAX_STALLS > 0 and stalls >= _CONTINUOUS_MAX_STALLS:
         stop_key = "stall_livelock"
         abort_reason = (
             f"连续 {stalls} 轮无 run/artifact/ledger 进展（livelock）自动续轮已停机。"
@@ -1074,13 +1056,11 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
 
     recovery = ""
     if stalls >= 6:
-        recovery = ("\n连续多轮没有可观测工作变化。诊断是否存在真正未完成且可推进的任务，"
-                    "更换有效行动或如实说明阻塞；不要重复声明、审读或无效编辑。"
-                    if research_owner else (
+        recovery = (
             "\n检测到连续多轮没有新的 run/artifact/ledger 进展。禁止原样重复。"
             "先诊断停滞根因，改用不同工具或恢复路径；检查 reviewer 的 "
             "actionable_next_steps、pending_post_node_flow、失败 summary 和实际工具注册。"
-        ))
+        )
     elif stalls >= 3:
         recovery = (
             "\n检测到多轮没有持久化进展。下一轮必须从说明转向可验证动作，或明确"
@@ -1173,11 +1153,6 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
    check_in 是"最长别叫我"，不是"必须睡够"。
 没有状态行或只在普通正文里询问用户，框架会默认继续。{resume_hint}{action_hint}{recovery}
 """
-    if research_owner:
-        prompt = (f"{_CONTINUOUS_INTERNAL_PREFIX}\n"
-                  f"原生自主续轮 reason={reason}, no_progress_turns={stalls}, errors={errors}。\n"
-                  + research_continuation.instructions(missing_status=(reason == "completed" and status is None and bool(reply.strip())))
-                  + resume_hint + recovery + completion_feedback)
     # 端点错误/持续空转时退避，避免故障期间高速烧请求；有进展时仅让事件循环喘息。
     delay = _followup_backoff_s(max(stalls, errors))
     state.append_transcript(

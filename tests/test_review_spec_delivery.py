@@ -231,15 +231,3 @@ def _offer_for_test(action="proceed", *, review_failed=False, target=None):
         decision_id="r_test:ptest", source_node_type="hypothesis",
         action_ids=ids, recommended_action=action, redirect_target_node=target,
     )
-
-
-def test_continuous_research_owner_uses_the_manuscript_review_spec():
-    from types import SimpleNamespace
-    from pathlib import Path
-    from core.loader import node_dir
-    state = SimpleNamespace(hook_state={})
-    injected = _owner_review_spec_section(_reviewer_harness(), {"source_node_type": "research"}, state)
-    receipt = state.hook_state["_owner_review_spec_delivery"]
-    assert receipt["source_node_type"] == "research" and receipt["owner_spec_loaded"]
-    assert Path(receipt["owner_spec_path"]) == Path(node_dir("writing")) / "review_spec.md"
-    assert "Check every central quantitative statement" in injected

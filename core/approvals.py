@@ -201,6 +201,8 @@ def _challenge(payload):
     key = meta.get("authorization_key")
     if meta.get("type") == "capability_grant":
         capability = {k: meta.get(k) for k in ("capability", "host", "gpus")}
+        if meta.get("execution_target") is not None:
+            capability["execution_target"] = meta["execution_target"]
         # Keep old run-only decisions valid within their original scope.
         if meta.get("scope", "run") != "run":
             capability["scope"] = meta["scope"]
@@ -475,7 +477,8 @@ def apply_capability_decision(state, record):
     approved = record.get("decision") == "approve"
     if approved and meta.get("capability") == grants.GPU_CAPABILITY:
         granted = grants.grant_gpu_from_answer(
-            state, int(meta.get("gpus") or 1), "approve", reason=str(meta.get("reason") or "")
+            state, int(meta.get("gpus") or 1), "approve", reason=str(meta.get("reason") or ""),
+            target=str(meta.get("execution_target") or "local"),
         )
         granted = bool(granted and grants.gpu_lease(state) is not None)
     elif approved:

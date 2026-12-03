@@ -260,7 +260,7 @@ def child_run_identity(raw: dict) -> ChildRunIdentity | None:
 
     身份只在每份 transcript 的**第一条** `run_start` 里：
 
-        node_type / depth / sub_run_id / parent_run_id
+        node_type / depth / runtime_run_id / parent_run_id
 
     后续事件只带 tenant/session —— 所以要按文件记一次，见
     `remember_child_identity`。
@@ -270,7 +270,10 @@ def child_run_identity(raw: dict) -> ChildRunIdentity | None:
     """
     if raw.get("event") != "run_start":
         return None
-    run_id = str(raw.get("sub_run_id") or "").strip()
+    # Older runtimes only emitted the structural position.
+    run_id = str(raw.get("runtime_run_id") or "").strip()
+    if not run_id:
+        run_id = str(raw.get("sub_run_id") or "").strip()
     parent = str(raw.get("parent_run_id") or "").strip()
     try:
         depth = int(raw.get("depth") or 0)
@@ -700,23 +703,6 @@ class TranscriptAdapter:
                 },
                 at,
             )
-        if raw_event in {"research_measurements_built", "writing_submitted"}:
-            # Use host-written output identities. Re-running a tool, reading input or
-            # re-exporting the same manuscript revision does not establish new work.
-            if raw_event == "research_measurements_built":
-                group = raw.get("group")
-                files = raw.get("files")
-                if not isinstance(files, dict) or not isinstance(group, str):
-                    return None
-                digest = files.get(f"paper/analysis/measurements/{group}/results.json")
-                product = "measurements"
-            else:
-                digest = raw.get("source_revision")
-                product = "manuscript"
-            if not isinstance(digest, str) or not re.fullmatch(r"(?:sha256:)?[a-f0-9]{64}", digest):
-                return None
-            return EventDraft("research.checkpoint", EventVisibility.TRACE,
-                              {"product": product, "sha256": digest.removeprefix("sha256:")}, at)
         if raw_event == "artifact_created":
             return EventDraft(
                 "artifact.created",
@@ -1741,32 +1727,14 @@ class ExecutionIngestService:
         # 字节偏移接着读，那条 run_start 不会被重读，只能从库里取回来（#947）。
         child = remember_child_identity(adapter_state, raw)
         child_run_id = (
-            child.run_id if child is not None
-            else adapter_state.get(RECOVERED_CHILD_RUN_KEY)
+            adapter_state.get(RECOVERED_CHILD_RUN_KEY)
+            or (child.run_id if child is not None else None)
         )
         if child_run_id and child_run_id != context.run_id:
             context = replace(
                 context,
-                # harness 的 `sub_run_id`（`_orchestrator->_curator@d1`）是它在
-                # **本次调用树里的位置**，只在一个会话内唯一。平台的 `Run.id`
-                # 要求全局唯一 —— 直接拿来用，换个会话再跑一次 curator 就撞上
-                # 老会话那一行：
-                #
-                #     IngestError: Run identity conflicts with existing tenant scope
-                #
-                # 而这恰好发生在**恢复**路径上：会话被打断 → recover 开新会话 →
-                # 重跑同一批节点 → 第一条 run 当场失败。恢复机制形同虚设。
-                #
-                # 用平台侧那个全局唯一的父 id 限定它。父子关系顺带写在 id 里，
-                # 看一眼就知道谁派的。
-                # 分隔符是 `::` 不是 `/`：这个 id 要在 URL 里旅行
-                # （`GET /api/v1/runs/{run_id}`），而 `/` 是**路径分隔符** ——
-                # 用它当限定符，路由会把 id 切成两段，取详情永远 404，
-                # UI 上就是「Execution record unavailable」（2026-08-12 实测，
-                # 百分号编码也救不回来）。
-                #
-                # 「保证唯一性的分隔符」和「URL 的路径分隔符」是两件事，
-                # 用同一个字符就等于让它们互相破坏。
+                # Scope the runtime's child ID to the public parent. Keep the
+                # established URL-safe format for already published child IDs.
                 run_id=f"{context.run_id}::{child_run_id}",
                 # 父 run 一律取**平台**这一侧的 run id，不用 transcript 里那个。
                 #

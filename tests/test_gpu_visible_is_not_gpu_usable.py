@@ -107,3 +107,50 @@ def test_zero_gpus_still_goes_through(tmp_path):
     launch = sandbox.prepare_launch(
         ["true"], cwd=tmp_path, writable_roots=[tmp_path], gpus=0)
     assert launch is not None
+
+
+def test_wsl_gpu_approval_uses_target_inventory_and_tracks_target_exclusivity(
+    tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+    from core import capability_grants, execution_target, gpu, isolation
+
+    monkeypatch.setenv("HARNESS_JOBS_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setattr(execution_target, "_declared", execution_target.parse("wsl:Ubuntu"))
+    monkeypatch.setattr(gpu.shutil, "which", lambda _: None)
+    monkeypatch.setattr(isolation, "wsl_gpu_probe",
+                        lambda: SimpleNamespace(returncode=0, stdout=b"0\n1\n"))
+    monkeypatch.setattr(sandbox, "_gpu_backend", lambda: ("wsl:Ubuntu", ""))
+    first = SimpleNamespace(run_id="first")
+    second = SimpleNamespace(run_id="second")
+
+    assert gpu_capability().visible == 2
+    assert gpu_capability().schedulable
+    assert capability_grants.gpu_lease(first) is None
+    assert not capability_grants.grant_gpu_from_answer(first, 1, "approve", target="local")
+    assert capability_grants.grant_gpu_from_answer(first, 1, "approve", target="wsl:Ubuntu")
+    lease = capability_grants.gpu_lease(first)
+    assert lease.indices == (0,) and lease.target == "wsl:Ubuntu"
+    assert gpu.free_indices() == [1]
+
+    execution_target.declare("local")
+    assert capability_grants.gpu_lease(first) is None
+    assert gpu.acquire(second.run_id, 1, visible=[7]) is None
+    assert capability_grants.release_gpu(first) == [0]
+    assert gpu.acquire(second.run_id, 1, visible=[7]).indices == (7,)
+
+
+def test_wsl_gpu_absence_never_uses_host_inventory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from core import execution_target, gpu, isolation
+
+    monkeypatch.setenv("HARNESS_JOBS_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setattr(execution_target, "_declared", execution_target.parse("wsl:Ubuntu"))
+    monkeypatch.setattr(gpu.shutil, "which",
+                        lambda _: pytest.fail("WSL probed the Windows PATH"))
+    monkeypatch.setattr(isolation, "wsl_gpu_probe",
+                        lambda: SimpleNamespace(returncode=0, stdout=b""))
+
+    cap = gpu_capability()
+    assert cap.visible == 0 and not cap.schedulable
+    assert "wsl:Ubuntu" in cap.reason

@@ -479,7 +479,7 @@ register_tool(
                            "bib_path": {"type": "string"}},
             "required": ["bibtex"],
         },
-        allowed_node_types=["writing", "research"],
+        allowed_node_types=["writing"],
     ),
     _write_bibliography,
 )
@@ -490,7 +490,7 @@ register_tool(
         description="读当前书目。显式传 verify_keys 可联网核对已存在条目的身份，不改写用户的 BibTeX 文件。是否支持论断还须读对应论文。",
         parameters_schema={"type": "object", "properties": {"bib_path": {"type": "string"},
             "verify_keys": {"type": "array", "items": {"type": "string"}}}},
-        allowed_node_types=["writing", "research"],
+        allowed_node_types=["writing"],
         replayable_read=True,
     ),
     _read_bibliography,

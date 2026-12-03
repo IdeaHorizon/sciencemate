@@ -450,8 +450,8 @@ def _pdf_pages(pdf: Path) -> list[str]:
         pass
     try:
         import pypdfium2 as pdfium
-        with pdfium.PdfDocument(str(pdf)) as doc:
-            return [doc[i].get_textpage().get_text_range() for i in range(len(doc))]
+        doc = pdfium.PdfDocument(str(pdf))
+        return [doc[i].get_textpage().get_text_range() for i in range(len(doc))]
     except Exception:  # noqa: BLE001
         return []
 
@@ -897,26 +897,13 @@ async def _checkpoint_author_render(state, report):
 
 
 async def _render_manuscript(state: Any, rebuild_main: bool = False, auto_layout: bool = False,
-                             refresh_figures: bool = False, main_tex_source: str = "", finalize: bool = False,
-                             analysis: dict | None = None, **_: Any) -> dict:
+                             refresh_figures: bool = False, **_: Any) -> dict:
     brief = load_brief(state) or {}
     genre = load_genre(brief["genre"]) if brief.get("genre") else {}
     outline = load_outline(state)
     mdir = manuscript_dir(state)
     project = project_spec(state)
     native = project["mode"] == "native"
-    if main_tex_source:
-        from .w_common import checked_write_path, ensure_directory
-        if native or rebuild_main:
-            return {"status": "error", "error": "Edit the selected actual manuscript entry before rendering it."}
-        path = checked_write_path(state, mdir / project["main_tex"])
-        ensure_directory(state, path.parent)
-        try:
-            with path.open("x", encoding="utf-8") as stream:
-                stream.write(main_tex_source)
-        except FileExistsError:
-            if path.read_text(encoding="utf-8") != main_tex_source:
-                return {"status": "error", "error": "An editable entry already exists. Edit its current bytes and render."}
     if native and (rebuild_main or auto_layout or refresh_figures):
         return {"status": "error", "error": "Scaffold rewrite options do not apply to a selected native project. Edit its actual source/assets, then render without these flags."}
     if native and not (mdir / project["main_tex"]).is_file():
@@ -926,15 +913,7 @@ async def _render_manuscript(state: Any, rebuild_main: bool = False, auto_layout
         return {"status": "error", "error": "No actual main_tex to compile. Select an existing project entry or continue editing/exporting the source draft."}
     if not native and not existing_entry and not list((mdir / "sections").glob("*.tex")):
         return {"status": "error", "error": "No actual manuscript source to compile"}
-    if analysis is not None:
-        from .w_measurements import _run_measurements
-        if not isinstance(analysis, dict) or not analysis.get("group"):
-            return {"status": "error", "error": "Specify a measured group, its original inputs and its producer."}
-        measured = await _run_measurements(state, group=analysis["group"], inputs=analysis.get("inputs"),
-                                           source=analysis.get("source"), program=analysis.get("program"), dependencies=analysis.get("dependencies"))
-        if measured.get("status") != "success":
-            return {**measured, "render_started": False, "editable_entry_exists": existing_entry}
-    preserve_entry = native or bool(main_tex_source) or (existing_entry and not brief)
+    preserve_entry = native or (existing_entry and not brief)
     fig = ({"mode": project["mode"], "assets_preserved": True, "staged": [], "missing": []} if preserve_entry else
            await _stage_figures(state, outline, refresh_figures=refresh_figures, auto_layout=auto_layout))
     if fig.get("status") in {"unknown", "cancelled", "pause"} or fig.get("outcome") == "unknown":
@@ -1060,14 +1039,6 @@ async def _render_manuscript(state: Any, rebuild_main: bool = False, auto_layout
         if omissions:
             report["source_prose_omissions"] = omissions
             report["diagnostics"].append({"check": "source_prose_omissions", "blocking": False, "findings": omissions})
-    if report["status"] == "success" and worktree_root(state) is not None:
-        from .w_measurements import manuscript_measurement_trace
-        report["measurement_trace"] = manuscript_measurement_trace(state, report)
-        intervals = report["measurement_trace"].get("literal_interval_differences")
-        if intervals:
-            report["diagnostics"].append({"check": "printed_estimate_intervals", "blocking": False,
-                "findings": intervals, "scope": "A literal range beside this measured value differs from its saved "
-                "endpoints at the printed precision. Check the interval definition, its direction and the calculation."})
     try:
         write_json(state, paper_dir(state) / "render_report.json", report)
     except Exception as exc:
@@ -1084,100 +1055,33 @@ async def _render_manuscript(state: Any, rebuild_main: bool = False, auto_layout
         # Return the real files even when an optional report/observation cannot
         # be persisted. Core's actual tool result remains the execution owner.
         report.setdefault("recording_observations", []).append(f"{type(exc).__name__}: {exc}")
-    if state.node_type == "research" and report.get("status") == "success":
-        # A build produces a useful version, not a transition to a scientific
-        # stage. Preserve that exact pair immediately; later edits/reviews never
-        # relabel it. Missing quality checks remain visible draft observations.
-        try:
-            from .w_deliver import _submit_manuscript
-            report["draft_capture"] = await _submit_manuscript(state, quality_status="draft",
-                reason="Automatic snapshot of the actual successful render; no scientific approval implied")
-        except Exception as exc:
-            report["draft_capture"] = {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}",
-                                       "working_build_remains_available": True}
-    if finalize and report.get("status") == "success":
-        from .w_deliver import _inspect_and_submit
-        delivery = await _inspect_and_submit(state, reason="Explicit final build and submission")
-        if delivery.get("status") in {"unknown", "cancelled", "pause"} or delivery.get("do_not_resubmit"):
-            return delivery
-        report["final_submission"] = delivery
     return report
 
 
-def _printed_matches(all_pages, want, phrases):
-    from unicodedata import normalize
-    def normalized(text):
-        return " ".join(normalize("NFKC", text).casefold().split())
-    terms = {phrase: normalized(phrase) for phrase in phrases}
-    if not terms or len(terms) > 12 or any(not value or len(value) > 240 for value in terms.values()):
-        raise ValueError("Select 1–12 nonempty printed expressions of at most 240 characters each.")
-    matches = []
-    for page in want:
-        if 1 <= page <= len(all_pages):
-            text = normalized(all_pages[page - 1])
-            for phrase, term in terms.items():
-                offset = text.find(term)
-                if offset >= 0:
-                    matches.append({"page": page, "phrase": phrase, "occurrences": text.count(term),
-                                    "excerpt": text[max(0, offset-65):offset+len(term)+65]})
-    return matches
-
-
-async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int = 20000,
-                      phrases: list[str] | None = None, **_: Any) -> dict:
-    from .w_deliver import file_sha, physical_page_count, render_freshness
-    if getattr(state, "node_type", None) in {"_reviewer", "analysis"}:
-        from .w_visual import _subject
-        try:
-            render = _subject(state)
-            all_pages = _pdf_pages(Path(render["pdf_path"]))
-            if len(all_pages) != render["pages"]:
-                return {"status": "error", "error": "Could not recover the physical pages of the selected manuscript PDF."}
-        except (OSError, ValueError, TypeError) as exc:
-            return {"status": "error", "error": str(exc)}
-    else:
-        p = paper_dir(state) / "pages.txt"
-        if not p.is_file():
-            return {"status": "error", "error": "还没渲染，先 render_manuscript"}
-        render = read_json(paper_dir(state) / "render_report.json") or {}
-        stale = render_freshness(state, render)
-        if stale:
-            return {"status": "error", "error": "不能把旧稿当作当前稿：" + "；".join(stale)}
-        all_pages = p.read_text(encoding="utf-8").split("\f")
-        count = physical_page_count(render.get("pdf_path"))
-        if phrases is not None or (count and count != len(all_pages)):
-            all_pages = _pdf_pages(Path(render["pdf_path"]))
-            if not all_pages or (count and len(all_pages) != count):
-                return {"status": "error", "error": "Saved page text cannot be aligned to the physical PDF."}
-    if file_sha(render["pdf_path"]) != render["pdf_sha256"]:
-        return {"status": "error", "error": "The manuscript PDF changed while its pages were read."}
+async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int = 20000, **_: Any) -> dict:
+    p = paper_dir(state) / "pages.txt"
+    if not p.is_file():
+        return {"status": "error", "error": "还没渲染，先 render_manuscript"}
+    from .w_deliver import render_freshness
+    render = read_json(paper_dir(state) / "render_report.json") or {}
+    stale = render_freshness(state, render)
+    if stale:
+        return {"status": "error", "error": "不能把旧稿当作当前稿：" + "；".join(stale)}
+    all_pages = p.read_text(encoding="utf-8").split("\f")
     want = pages or list(range(1, len(all_pages) + 1))
-    result = {"status": "success", "n_pages": len(all_pages), "source_revision": render["source_revision"],
-              "pdf_path": render["pdf_path"], "pdf_sha256": render["pdf_sha256"], "visual_review": "unverified"}
-    if phrases is not None:
-        if not isinstance(phrases, list) or not all(isinstance(s, str) for s in phrases):
-            return {"status": "error", "error": "phrases must be an array of strings"}
-        try:
-            matches = _printed_matches(all_pages, want, phrases)
-        except ValueError as exc:
-            return {"status": "error", "error": str(exc)}
-        excerpt_limit = max(1, min(80, int(max_chars) // 280))
-        result.update(matches=matches[:excerpt_limit], total_matching_page_terms=len(matches),
-                      matching_pages=sorted({match["page"] for match in matches}),
-                      pages_searched=[n for n in want if 1 <= n <= len(all_pages)],
-                      note="Matches in extracted PDF text include selectable plot labels. Paraphrases and rasterized labels need reading the actual pages.")
-    else:
-        out = [f"===== 第 {n} 页 =====\n{all_pages[n-1]}" for n in want if 1 <= n <= len(all_pages)]
-        result["text"] = clip("\n".join(out), max(2000, min(int(max_chars), 60000)))
-    return result
+    out = []
+    for n in want:
+        if 1 <= n <= len(all_pages):
+            out.append(f"===== 第 {n} 页 =====\n{all_pages[n-1]}")
+    return {"status": "success", "n_pages": len(all_pages), "source_revision": render["source_revision"],
+            "pdf_sha256": render["pdf_sha256"], "visual_review": "unverified",
+            "text": clip("\n".join(out), max(2000, min(int(max_chars), 60000)))}
 
 
 register_tool(
     ToolDefinition(
         name="render_manuscript",
         description=(
-            "Build your actual paper now: optionally supply its full LaTeX, analysis producer and original data paths together. "
-            "The tool runs that calculation, creates the linked values/figures, then compiles the article. "
             "编译当前稿件。首次生成 main.tex；保持作者已改的主文件，rebuild_main=true才显式重建模板。"
             "已configure_manuscript_project时直接编译所选工程根和真实主文件，不装配sections、不改作者图。"
             "把提纲与正文引用的图放进 figures/，用 xelatex+biber 编译，抽出每页文字，"
@@ -1188,16 +1092,8 @@ register_tool(
         ),
         parameters_schema={"type": "object", "properties": {
             "rebuild_main": {"type": "boolean"}, "auto_layout": {"type": "boolean"},
-            "refresh_figures": {"type": "boolean"},
-            "main_tex_source": {"type": "string", "description": "Actual complete LaTeX for a NEW article, written and compiled in this call. Keep existing projects and edit their real source."},
-            "analysis": {"type": "object", "description": "Optional measured build. With group alone, reopen and rerun a saved calculation even in a new author run. Python producer gets original input paths in argv[1:-1], empty output directory in argv[-1]. Write results.json as {key:{value,unit,population,definition}} and any figures. In LaTeX input measured/GROUP/values.tex and use StudyValue{GROUP.key}.",
-                         "properties": {"group": {"type": "string"}, "inputs": {"type": "array", "items": {"type": "string"}},
-                                        "source": {"type": "string", "description": "Complete inline Python producer source."},
-                                        "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Additional data and local modules read from their project paths."},
-                                        "program": {"type": "string", "description": "Path of an existing producer under paper/analysis."}},
-                         "required": ["group"]},
-            "finalize": {"type": "boolean", "description": "On a successful final research build, inspect remaining actual pages and submit the paired files."}}},
-        allowed_node_types=["writing", "research"],
+            "refresh_figures": {"type": "boolean"}}},
+        allowed_node_types=["writing"],
     ),
     _render_manuscript,
 )
@@ -1205,13 +1101,12 @@ register_tool(
 register_tool(
     ToolDefinition(
         name="read_pages",
-        description="Read actual PDF text by physical page. Reviewers read the assigned frozen PDF. Optional phrases locate repeated wording and selectable plot labels across all pages.",
+        description="读上一次渲染出的 PDF 逐页文字（自审用）。pages 不填则全读。",
         parameters_schema={
             "type": "object",
-            "properties": {"pages": {"type": "array", "items": {"type": "integer"}}, "max_chars": {"type": "integer"},
-                           "phrases": {"type": "array", "items": {"type": "string"}, "maxItems": 12}},
+            "properties": {"pages": {"type": "array", "items": {"type": "integer"}}, "max_chars": {"type": "integer"}},
         },
-        allowed_node_types=["writing", "research", "analysis", "_reviewer"],
+        allowed_node_types=["writing", "_reviewer"],
         replayable_read=True,
     ),
     _read_pages,

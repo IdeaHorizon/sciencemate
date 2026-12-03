@@ -1112,7 +1112,7 @@ def _only_the_user_can_answer(state: State) -> str | None:
     判据只看谁在问、盘上有没有研究（`research_under_way`），不读问题的措辞。
     节点在跑自己的活时提的问不在此列 —— 那时研究已经开始了，连续档照旧代答。
     """
-    if state.node_type != "_orchestrator" and not state.is_conversational_owner:
+    if state.node_type != "_orchestrator":
         return None
     from core.research_situation import research_under_way
 

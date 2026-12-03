@@ -8,7 +8,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import re
 
 from core.tool_registry import ToolDefinition, get_tool, register_tool
 from core import review_findings
@@ -231,7 +230,7 @@ def _subject_id(state, explicit=""):
     resolver = getattr(state, "resolve_artifact_id", None)
     resolved = (resolver(reference) or reference) if resolver and reference else reference
     assigned = inputs.get("artifact_id") or inputs.get("review_target")
-    if explicit and assigned and inputs.get("source_node_type") in {"writing", "research"}:
+    if explicit and assigned and inputs.get("source_node_type") == "writing":
         expected = (resolver(assigned) or assigned) if resolver else assigned
         if expected != resolved:
             return None
@@ -308,34 +307,6 @@ async def _recover_submission(arguments, *, state, tool_call_id):
     return {"result": result} if result else None
 
 
-def _read_review_argument(value):
-    """Read reviewer-authored words without assigning decisions to a broken envelope."""
-    if not isinstance(value, str):
-        return value, []
-    text = value.lstrip()
-    if text.startswith(("[", '"')):
-        raise ValueError("A structured scientific opinion must be a JSON object with a summary")
-    if not text.startswith("{"):
-        return {"summary": value}, []
-    try:
-        return json.loads(text), []
-    except json.JSONDecodeError as exc:
-        # Some native providers send a complete scientific summary followed by
-        # malformed optional fields. Only a fully delimited first summary is
-        # unambiguous. Keep the exact input and leave the verdict unchecked.
-        first = re.match(r'^\{\s*"summary"\s*:\s*', text)
-        if first:
-            try:
-                summary, end = json.JSONDecoder().raw_decode(text, first.end())
-            except json.JSONDecodeError:
-                summary, end = None, len(text)
-            if isinstance(summary, str) and text[end:].lstrip().startswith((",", "}")):
-                return {"summary": summary}, [{"field": "review", "status": "unverified",
-                    "reason": f"The first complete summary was saved. The structured opinion is invalid JSON at character {exc.pos}; its decisions and references are unverified.",
-                    "requested_observation": value}]
-        raise ValueError(f"Invalid structured review at character {exc.pos}. Send the scientific opinion as plain text in review, or a complete object with summary.") from exc
-
-
 async def _submit_scientific_review(state, review: dict | str, artifact_under_review: str = "", **_):
     call_id = state.hook_state.get("_current_tool_call_id_being_executed")
     # Identity belongs to original raw arguments, before auxiliary data are
@@ -344,12 +315,15 @@ async def _submit_scientific_review(state, review: dict | str, artifact_under_re
     existing = _saved_result(state, invocation)
     if existing:
         return existing
-    try:
-        original_review, transport_observations = _read_review_argument(review)
-    except ValueError as exc:
-        return {"status": "error", "error": str(exc)}
-    review, auxiliary = _separate_auxiliary(_CANONICAL_REVIEW, original_review)
-    auxiliary.extend(transport_observations)
+    if isinstance(review, str):
+        try:
+            review = json.loads(review)
+        except (ValueError, RecursionError):
+            return {"status": "error", "error": "review must be an object containing the actual summary, or a JSON-encoded object."}
+        if not isinstance(review, dict):
+            return {"status": "error", "error": "review JSON must decode to an object containing the actual summary."}
+    original_review = review
+    review, auxiliary = _separate_auxiliary(_CANONICAL_REVIEW, review)
     if isinstance(review, dict):
         review, invalid_optional = _separate_invalid_optional(review, original_review)
         auxiliary.extend(invalid_optional)
@@ -447,9 +421,6 @@ async def _submit_scientific_review(state, review: dict | str, artifact_under_re
             return existing
         state.hook_state[_DRAFT_KEY] = before
         raise
-    if transport_observations:
-        return {**result, "composition_mode": "single_submission", "saved_scope": "opening_summary",
-                "note": "Saved the reviewer's complete opening summary. The remainder of the malformed input is preserved as unverified. Supply an additional opinion only if its decisions or evidence would change the science."}
     return {**result, "composition_mode": "single_submission",
             "hint": "完整科学意见已保存。可选附加数据和未绑定批注已原样保留为未核实；不需要为补字段、去除advisory或得到更好标签重投。仅在实际科学问题需要时继续审读。",
             "note": "Saved one scientific opinion with host-bound identities. Optional auxiliary data remain explicitly unverified and require no formatting resubmission. Missing scientific checks/old concerns remain visible; optional scores were not required or manufactured."}

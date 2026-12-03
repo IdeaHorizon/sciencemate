@@ -555,6 +555,14 @@ def target_paths() -> TargetPaths:
     return TargetPaths(selected.spec, backend.to_windows, backend.to_linux)
 
 
+def wsl_gpu_probe():
+    """Run the fixed GPU inventory probe on the selected WSL target."""
+    backend = _target_backend()
+    if backend is None:
+        return None
+    return backend.gpu_probe()
+
+
 def target_facts() -> dict[str, Any] | None:
     """执行目标不是本机时，那一边是什么样（给开局说明）；本机 → None。只读，不起载荷。
 

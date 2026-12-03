@@ -1,5 +1,4 @@
 """Public scientific objections from a real reviewer, independently of a final opinion."""
-import hashlib
 import json
 
 from core.ledger import sha256_text
@@ -15,9 +14,9 @@ def _subject(state, identifier):
             "pdf_sha256": (record.get("metadata") or {}).get("pdf_sha256")}
 
 
-def publish(state, subject_id=None, *, key: str, text: str, evidence_paths=(), manuscript_paths=(), kind="issue", **other):
+def publish(state, subject_id, key: str, text: str, evidence_paths=(), manuscript_paths=()):
     from core.approvals import current_operation
-    if kind != "issue" or any(other.values()) or not key.strip() or not text.strip():
+    if not key.strip() or not text.strip():
         raise ValueError("A reviewer can publish an issue with its evidence and affected passages. The author adjudicates it.")
     inputs = state.hook_state.get("node_inputs") or {}
     assigned = inputs.get("artifact_id") or inputs.get("review_target")
@@ -76,14 +75,4 @@ def receive(state, child_id, subject_id):
         if (finding.get("subject") == expected and finding.get("reviewer_run_id") == child_id
                 and finding.get("key") and finding.get("text")):
             latest[finding["key"]] = finding
-    from core.research_workspace import import_review_issue
-    if not latest:
-        return []
-    received = []
-    for name, finding in latest.items():
-        digest = hashlib.sha256(json.dumps([child_id, expected, name], sort_keys=True).encode()).hexdigest()
-        issue = "review-finding:" + digest
-        text = json.dumps(finding, ensure_ascii=False, sort_keys=True)
-        import_review_issue(state, issue, text, finding["evidence"], finding["manuscript"], replace=True)
-        received.append({"issue_key": issue, **finding, "complete_review": False})
-    return received
+    return [{**finding, "complete_review": False} for finding in latest.values()]
