@@ -290,12 +290,35 @@ def _source_label(state: Any, path: Path) -> str:
     return path.relative_to(root.resolve()).as_posix() if root is not None and path.is_relative_to(root.resolve()) else str(path)
 
 
-def _read_selector(state: Any, selector: dict | str, role: str) -> dict:
+def _review_source(state, requested, metadata):
+    """Map the original file name to the bytes captured for this opinion."""
+    root = worktree_root(state)
+    captured_root = metadata.get("frozen_inputs_root")
+    entries = ((metadata.get("source_manifest") or {}).get("files", []) if captured_root
+               else metadata.get("source_snapshots", []))
+    for row in entries:
+        relative = Path(row["path"])
+        captured = Path(captured_root) / relative if captured_root else Path(row["snapshot_path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        candidates = (relative, captured, root / relative) if root else (relative, captured)
+        if Path(requested) in candidates:
+            return _resolve_source(state, str(captured)), row["sha256"]
+    raise ValueError("No such source in the assigned snapshot; use read_argument_context for its text")
+
+
+def _read_selector(state: Any, selector: dict | str, role: str, *, review_metadata=None) -> dict:
     from .w_author import source_text
 
     selector = {"path": selector} if isinstance(selector, str) else dict(selector)
-    path = _resolve_source(state, selector["path"])
+    if review_metadata is None:
+        path, expected = _resolve_source(state, selector["path"]), None
+    else:
+        path, expected = _review_source(state, selector["path"], review_metadata)
     raw = path.read_bytes()
+    digest = _digest(raw)
+    if review_metadata is not None and digest != expected:
+        raise ValueError("Archived source does not match the assigned review snapshot")
     text, extraction = source_text(path, raw=raw)
     start = max(0, int(selector.get("offset") or 0))
     if selector.get("start_line") is not None:
@@ -317,7 +340,7 @@ def _read_selector(state: Any, selector: dict | str, role: str) -> dict:
         consulted = state.hook_state.setdefault(key, [])
         if relative not in consulted:
             consulted.append(relative)
-    item = {"path": relative, "role": role, "sha256": _digest(raw), "extraction": extraction,
+    item = {"path": relative, "role": role, "sha256": digest, "extraction": extraction,
             "content": text[start:end], "offset": start, "total_chars": len(text),
             "next_offset": end if end < requested_end else None, "truncated": end < requested_end,
             "source_kind": "unclassified_source" if role == "evidence" else role,
@@ -341,14 +364,42 @@ def read_claim_context(state: Any, *, question: str = "", targets: list | None =
     result = {"status": "success", "question": question, "targets": [], "evidence": [], "calculations": [],
               "reading_errors": [], "context_budget_chars": 140000}
     remaining = 140000
-    if not targets:
-        for target in build_final_claim_targets(state):
-            if len(target["text"]) > remaining:
-                result.setdefault("remaining_target_ids", []).append(target["id"])
-                continue
-            result["targets"].append(target)
-            remaining -= len(target["text"])
+    reviewer = state.node_type == "_reviewer"
+    record = None
+    default_targets = []
+    if reviewer:
+        from .w_argument_context import frozen_review_subject
+
+        try:
+            record, _, _, result["subject"] = frozen_review_subject(state)
+            if not targets:
+                metadata = record.get("metadata") or {}
+                request = metadata.get("review_request") or {}
+                assigned = set(request.get("requested_target_ids") or [])
+                text = record["content"].replace("\r\n", "\n")
+                for row in metadata.get("final_claim_targets", []):
+                    if request.get("kind") == "focused" and row["id"] not in assigned:
+                        continue
+                    passage = row["text"]
+                    if (passage and _digest(passage.encode()) == row.get("sha256")
+                            and passage.replace("\r\n", "\n") in text):
+                        default_targets.append(row)
+                    else:
+                        result["reading_errors"].append({"collection": "targets", "target_id": row["id"],
+                            "error": "Indexed passage does not match the frozen manuscript"})
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            result["reading_errors"].append({"collection": "targets", "error": str(exc)})
+    elif not targets:
+        default_targets = build_final_claim_targets(state)
+    for target in default_targets:
+        if len(target["text"]) > remaining:
+            result.setdefault("remaining_target_ids", []).append(target["id"])
+            continue
+        result["targets"].append(target)
+        remaining -= len(target["text"])
     for collection, role in (("targets", "manuscript"), ("evidence", "evidence"), ("calculations", "calculation")):
+        if reviewer and role == "manuscript" and record is None:
+            continue
         for selector in selected[collection]:
             if remaining < 1000:
                 result.setdefault("remaining_selectors", []).append({"collection": collection, "selector": selector})
@@ -356,14 +407,15 @@ def read_claim_context(state: Any, *, question: str = "", targets: list | None =
             try:
                 choice = {"path": selector} if isinstance(selector, str) else dict(selector)
                 choice["max_chars"] = min(int(choice.get("max_chars") or 18000), remaining)
-                item = _read_selector(state, choice, role)
+                review_metadata = (record.get("metadata") or {}) if reviewer and role == "manuscript" else None
+                item = _read_selector(state, choice, role, review_metadata=review_metadata)
                 remaining -= len(item["content"])
                 result[collection].append(item)
             except (ValueError, KeyError, TypeError, OSError, UnicodeError) as exc:
                 result["reading_errors"].append({"collection": collection, "selector": selector,
                                                  "error": f"{type(exc).__name__}: {exc}"})
     argument = paper_dir(state) / "argument.md"
-    if include_argument and argument.is_file() and remaining >= 1000:
+    if not reviewer and include_argument and argument.is_file() and remaining >= 1000:
         try:
             result["working_argument"] = _read_selector(state, {"path": str(argument),
                                                          "max_chars": min(18000, remaining)}, "working_memory")

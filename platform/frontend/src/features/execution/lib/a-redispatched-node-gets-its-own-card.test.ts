@@ -9,6 +9,7 @@ import { projectRunActivity as projectRunActivityRaw } from "./run-activity-deta
 const projectRunActivity = (events: readonly ExecutionEvent[], parentInterruptedHint?: boolean) =>
   projectRunActivityRaw(events, parentInterruptedHint, "en");
 import {
+  buildChildTimeline,
   buildRunTimeline,
   conversationOnly,
   withoutMessageAnchoredSaids,
@@ -59,7 +60,7 @@ test("同一节点被重派两次 → 两张卡，各戴各的结局（真实事
   const cards = activity.steps.filter((s) => s.kind === "child" && s.runId === EXPERIMENT);
   assert.deepEqual(
     cards.map((c) => [c.dispatch, c.status]),
-    [[1, "completed"], [2, "failed"]],
+    [[1, "incomplete"], [2, "failed"]],
     "首派的结局是 incomplete（收工），重派才是 failed —— 不能一张卡两句话都戴'失败'",
   );
   assert.ok(cards[0].tools.length > 0 && cards[1].tools.length > 0, "动作按派发段分到各自的卡上");
@@ -69,7 +70,7 @@ test("同一节点被重派两次 → 两张卡，各戴各的结局（真实事
     item.kind === "said" && item.said.aboutNodeType === "experiment" ? [item] : []);
   assert.deepEqual(
     lines.map((line) => [line.sequence, line.child?.dispatch, line.child?.status]),
-    [[1440, 1, "completed"], [2140, 2, "failed"]],
+    [[1440, 1, "incomplete"], [2140, 2, "failed"]],
   );
   assert.equal(timeline.filter((item) => item.kind === "child").length, 0, "子卡都该折进派发语，不该游离");
 });
@@ -90,24 +91,30 @@ test("续跑不切卡：run.started 紧跟 run.resumed 仍是同一件事", () =
   const child = "run_root::_orchestrator->literature@d1";
   const events = [
     event({ kind: "run.started", runId: "run_root", payload: { nodeType: "project_chat", owningRun: true } }),
-    event({ kind: "run.started", runId: child, parentRunId: "run_root", payload: { nodeType: "literature" } }),
+    event({ kind: "node.dispatched", runId: "run_root", payload: { nodeType: "literature", dispatchId: "first" } }),
+    event({ kind: "run.started", runId: child, parentRunId: "run_root", payload: { nodeType: "literature", parentDispatchId: "first" } }),
     event({ kind: "step.started", runId: child, parentRunId: "run_root", payload: { stepId: "st-1", title: "literature activity" } }),
     event({ kind: "tool.started", runId: child, parentRunId: "run_root", payload: { stepId: "st-1", toolCallId: "t1", tool: "search_papers" } }),
     event({ kind: "tool.completed", runId: child, parentRunId: "run_root", payload: { stepId: "st-1", toolCallId: "t1" } }),
     // 死亡续跑：库里的形状（如 seq 3620/3621）—— started 紧跟 resumed
-    event({ kind: "run.started", runId: child, parentRunId: "run_root", payload: { nodeType: "literature" } }),
+    event({ kind: "node.dispatched", runId: "run_root", payload: { nodeType: "literature", dispatchId: "resume" } }),
+    event({ kind: "run.started", runId: child, parentRunId: "run_root", payload: { nodeType: "literature", parentDispatchId: "resume" } }),
     event({ kind: "run.resumed", runId: child, parentRunId: "run_root", payload: {} }),
     event({ kind: "step.started", runId: child, parentRunId: "run_root", payload: { stepId: "st-2", title: "literature activity" } }),
     event({ kind: "tool.started", runId: child, parentRunId: "run_root", payload: { stepId: "st-2", toolCallId: "t2", tool: "search_papers" } }),
     event({ kind: "tool.completed", runId: child, parentRunId: "run_root", payload: { stepId: "st-2", toolCallId: "t2" } }),
     event({ kind: "run.completed", runId: child, parentRunId: "run_root", payload: { status: "completed" } }),
   ];
-  const cards = projectRunActivity(events).steps.filter((s) => s.kind === "child");
+  const activity = projectRunActivity(events);
+  const cards = activity.steps.filter((s) => s.kind === "child");
   assert.equal(cards.length, 1, "续跑被切成了两张卡（08-18 的归并被破坏）");
   assert.equal(cards[0].tools.length, 2);
   assert.equal(cards[0].status, "completed");
   assert.equal(cards[0].dispatch, 1);
   assert.equal(cards[0].resumed, true);
+  const timeline = buildRunTimeline(activity, "run_root");
+  assert.equal(timeline.length, 1);
+  assert.equal(timeline[0].kind === "said" && timeline[0].child?.id, cards[0].id);
 });
 
 test("重派把旧派发顶掉、旧段又没收终态 → 已中断，不是进行中", () => {
@@ -126,4 +133,37 @@ test("重派把旧派发顶掉、旧段又没收终态 → 已中断，不是进
   ];
   const cards = projectRunActivity(events).steps.filter((s) => s.kind === "child");
   assert.deepEqual(cards.map((c) => [c.dispatch, c.status]), [[1, "interrupted"], [2, "running"]]);
+});
+
+test("dispatch identity survives out-of-order ingestion and keeps live work in its own card", () => {
+  seq = 0;
+  const fromRoot = { runId: ROOT };
+  const fromChild = { runId: EXPERIMENT, parentRunId: ROOT };
+  const events = [
+    event({ ...fromRoot, kind: "run.started" }),
+    event({ ...fromChild, kind: "run.started", payload: { nodeType: "experiment", parentDispatchId: "first" } }),
+    event({ ...fromChild, kind: "step.started", payload: { stepId: "first-step" } }),
+    event({ ...fromChild, kind: "agent.message", payload: { text: "First dispatch note" } }),
+    event({ ...fromChild, kind: "run.completed" }),
+    event({ ...fromRoot, kind: "node.dispatched", payload: { nodeType: "experiment", dispatchId: "second" } }),
+    event({ ...fromRoot, kind: "node.dispatched", payload: { nodeType: "experiment", dispatchId: "first" } }),
+    event({ ...fromChild, kind: "run.started", payload: { nodeType: "experiment", parentDispatchId: "second" } }),
+    event({ ...fromChild, kind: "step.started", payload: { stepId: "second-step" } }),
+    event({ ...fromChild, kind: "agent.message", payload: { text: "Second dispatch note" } }),
+    event({ ...fromChild, kind: "tool.started", payload: {
+      stepId: "second-step", toolCallId: "read-data", toolName: "read_file", arguments: { path: "results.csv" },
+    } }),
+    event({ ...fromRoot, kind: "node.dispatched", payload: { nodeType: "experiment", dispatchId: "third" } }),
+  ];
+  const { activity, timeline } = asTheChatSeesIt(events);
+  const [first, second] = activity.steps;
+  const lines = timeline.filter((item) => item.kind === "said");
+  assert.deepEqual(lines.map((item) => item.child?.id), [second.id, first.id, undefined]);
+  assert.match(second.currentStatus ?? "", /Reading.*results\.csv/);
+  assert.equal(first.currentStatus, undefined);
+  assert.equal(activity.currentStatus, "Thinking", "child completion and tools do not override the parent status");
+  assert.deepEqual(
+    buildChildTimeline(first, activity.narration).map((item) => item.kind === "narration" && item.narration.text),
+    ["First dispatch note"],
+  );
 });

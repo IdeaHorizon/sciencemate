@@ -413,6 +413,12 @@ async def project_chat_stream(
         assert_conversation_runtime_available,
         harness_session_manager as _hsm,
     )
+    if conversation is not None:
+        await require_drive_access(db, user=user, project=project, session_id=conversation.session_id)
+        worker = (str(project.id), str(conversation.session_id))
+        # Resolve the original worker before deciding where to send the answer.
+        if not _hsm.has_live_runtime(*worker):
+            await _hsm.adopt_live_worker(*worker, owner_user_id=user.id)
 
     # ── 先按「这次提交是什么」分派，再看别的 ───────────────────────────────
     #
@@ -482,10 +488,9 @@ async def project_chat_stream(
                     summary=None,
                     model_backend_id=None,
                 )
+                await require_drive_access(db, user=user, project=project, session_id=conversation.session_id)
         case _:  # pragma: no cover - 穷举由类型检查保证
             assert_never(data.answer)
-    await require_drive_access(db, user=user, project=project, session_id=conversation.session_id)
-
     active_run = await db.scalar(
         select(Run)
         .where(
@@ -690,9 +695,16 @@ async def project_chat_stream(
             conversation_id=str(conversation.session_id),
             user_id=user.id,
         )
-    except HarnessSessionStaleError:
-        from app.services.sessions import resume_stale_session
+    except HarnessSessionStaleError as error:
+        from app.services.sessions import PAUSE_RECOVERY_MESSAGE, resume_stale_session
 
+        recovery = error.details.get("pauseRecovery")
+        if recovery and recovery["recorded"]:
+            raise HTTPException(409, detail={
+                "code": "pause_recovery_required",
+                "message": _say(PAUSE_RECOVERY_MESSAGE, lang),
+                "sessionId": conversation.session_id,
+            }) from error
         _, abandoned = await resume_stale_session(
             db, user=user, project=project, session_id=str(conversation.session_id)
         )

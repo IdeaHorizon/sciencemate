@@ -469,6 +469,59 @@ def _log_text(state: Any, output_name: str) -> str:
         return ""
 
 
+def _printed_vector_labels(pdf):
+    """Measure embedded PDF form text after all placement/rotation matrices, in page points."""
+    if not pdf or not Path(pdf).is_file():
+        return []
+    import ctypes
+    from math import hypot, isfinite
+    try:
+        import pypdfium2 as pdfium
+        from pypdfium2 import raw
+
+        def collect(obj, basis, sizes, budget, depth=0):
+            budget[0] -= 1
+            if budget[0] < 0 or depth > 16:
+                raise ValueError("Complex embedded artwork: use visual inspection")
+            matrix = raw.FS_MATRIX()
+            if not raw.FPDFPageObj_GetMatrix(obj, ctypes.byref(matrix)):
+                return
+            a, b, c, d = basis
+            v = (a*matrix.a + c*matrix.b, b*matrix.a + d*matrix.b,
+                 a*matrix.c + c*matrix.d, b*matrix.c + d*matrix.d)
+            kind = raw.FPDFPageObj_GetType(obj)
+            if kind == raw.FPDF_PAGEOBJ_TEXT:
+                size = ctypes.c_float()
+                if raw.FPDFTextObj_GetFontSize(obj, ctypes.byref(size)):
+                    pt = size.value * hypot(v[2], v[3])
+                    if isfinite(pt) and pt > 0:
+                        sizes.append(pt)
+            elif kind == raw.FPDF_PAGEOBJ_FORM:
+                for i in range(raw.FPDFFormObj_CountObjects(obj)):
+                    collect(raw.FPDFFormObj_GetObject(obj, i), v, sizes, budget, depth+1)
+
+        result = []
+        with pdfium.PdfDocument(str(pdf)) as doc:
+            for n in range(len(doc)):
+                page = doc[n]
+                try:
+                    for form in page.get_objects(filter=[raw.FPDF_PAGEOBJ_FORM], max_depth=1):
+                        sizes = []
+                        collect(form, (1, 0, 0, 1), sizes, [20000])
+                        if sizes:
+                            sizes.sort()
+                            median = sizes[len(sizes)//2]
+                            result.append({"page": n+1, "bounds_pdf_pt": list(form.get_bounds()),
+                                           "median_text_pt": round(median, 2),
+                                           "p10_text_pt": round(sizes[len(sizes)//10], 2),
+                                           "measured": True, "passed": median >= 7})
+                finally:
+                    page.close()
+        return result
+    except (ImportError, AttributeError, OSError, ValueError, RuntimeError):
+        return []  # Neither missing PDF support nor text converted to paths is proof of legibility.
+
+
 def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | None = None) -> dict:
     brief = load_brief(state) or {}
     mdir = manuscript_dir(state)
@@ -664,67 +717,24 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
     out["H8_figure_text_language"] = {"passed": not fig_lang_hits, "policy": lang_fig or "unspecified",
                                       "hits": fig_lang_hits[:10],
                                       "hint": "图内文字要英文：带着具体文件与中文片段重派图表服务。"}
-    # H9 图内文字在印刷尺寸下可读：按 \includegraphics 的实际宽度缩放，取矢量文字高度的分布
-    # （iter2 实测：六拓扑合成图中位数 6.1pt/最小 4.4pt 看不清；干净柱状图 9.7pt）
-    TEXT_WIDTH_PT = 455.0
-    TEXT_HEIGHT_PT = 700.0   # A4、2.5cm 边距
-    raster_outline = (load_outline(state) or {}).get("figures") or []
-    fig_leg: list[dict] = []
-    incl: dict[str, float] = {}
-    incl_h: dict[str, float] = {}   # height=X\textheight 的上限（keepaspectratio 时实际缩放取小的那个）
-    for p in source_files:
-        for m in re.finditer(r"\\includegraphics(?:\[([^\]]*)\])?\{([^}]*)\}", p.read_text(encoding="utf-8")):
-            opts, path = m.group(1) or "", Path(m.group(2)).name
-            frac = 1.0
-            mw = re.search(r"width\s*=\s*([\d.]*)\s*\\(?:line|text|column)width", opts)
-            if mw:
-                frac = float(mw.group(1) or 1.0)
-            else:
-                mcm = re.search(r"width\s*=\s*([\d.]+)\s*(cm|mm|pt|in)", opts)
-                if mcm:
-                    val, unit = float(mcm.group(1)), mcm.group(2)
-                    pts = val * {"cm": 28.45, "mm": 2.845, "pt": 1.0, "in": 72.27}[unit]
-                    frac = pts / TEXT_WIDTH_PT
-            incl[path] = frac
-            mh = re.search(r"height\s*=\s*([\d.]*)\s*\\textheight", opts)
-            if mh:
-                incl_h[path] = float(mh.group(1) or 1.0)
-    for name, frac in incl.items():
-        fig_pdf = mdir / "figures" / (Path(name).stem + ".pdf")
-        if not fig_pdf.is_file():
-            # 位图量不到字号也查不了语言：只有提纲在这张图上写了 raster_ok（照片/截图这类必须用位图的）才放行
-            ok_raster = any(bool(f.get("raster_ok")) and Path(str(f.get("file") or f.get("source") or "")).stem == Path(name).stem
-                            for f in raster_outline)
-            fig_leg.append({"file": name, "measured": False, "passed": ok_raster,
-                            "note": ("位图，提纲标了 raster_ok" if ok_raster else
-                                     "位图：字号与图内语言都核不了。数据图/示意图让图表服务重画并交 pdf（同名 pdf 会自动优先）；"
-                                     "照片/截图这类必须用位图的，在提纲该图上写 raster_ok: true 并在 message 里说明")})
-            continue
-        try:
-            info = subprocess.run(["pdfinfo", str(fig_pdf)], capture_output=True, text=True, timeout=30).stdout
-            m = re.search(r"Page size:\s+([\d.]+) x ([\d.]+)", info)
-            native_w = float(m.group(1)) if m else None
-            native_h = float(m.group(2)) if m else None
-            bbox = subprocess.run(["pdftotext", "-bbox", str(fig_pdf), "-"], capture_output=True, text=True, timeout=60).stdout
-            hs = [float(b) - float(a) for a, b in re.findall(r'yMin="([\d.]+)" xMax="[\d.]+" yMax="([\d.]+)"', bbox)]
-            hs = sorted(x for x in hs if x > 0.5)
-        except Exception:  # noqa: BLE001
-            continue
-        if not native_w or not hs:
-            fig_leg.append({"file": name, "measured": False, "note": "图里没有矢量文字（可能是位图或无文字）"})
-            continue
-        scale = frac * TEXT_WIDTH_PT / native_w
-        if name in incl_h and native_h:
-            scale = min(scale, incl_h[name] * TEXT_HEIGHT_PT / native_h)   # 竖长条图由高度决定缩放
-        median = hs[len(hs) // 2] * scale
-        p10 = hs[len(hs) // 10] * scale
-        ok = median >= 7.0 and p10 >= 6.0   # 审读官实测 p10=5.4 的合成图里 GPU 编号已不可读
-        fig_leg.append({"file": name, "measured": True, "width_frac": round(frac, 2), "scale": round(scale, 3),
-                        "median_text_pt": round(median, 1),
-                        "p10_text_pt": round(p10, 1), "passed": ok})
-    out["H9_figure_legibility"] = {"passed": all(x.get("passed", True) for x in fig_leg), "figures": fig_leg,
-                                   "hint": "中位数<7pt 的图在印刷尺寸下看不清：拆面板、加大字号、或缩小合成规模后重派；"
-                                           "位图没法核，用图表服务重画交 pdf。"}
+    # A vector's native font and \linewidth do not tell us its size on a two-column page.
+    referenced = {Path(name).name for source in source_files for name in re.findall(
+        r"\\includegraphics(?:\[[^\]]*\])?\{([^}]*)\}", source.read_text(encoding="utf-8"))}
+    fig_leg = _printed_vector_labels(main_pdf) if referenced else []
+    raster_ok = {Path(str(f.get("file") or f.get("source") or "")).stem
+                 for f in (load_outline(state) or {}).get("figures") or [] if f.get("raster_ok")}
+    for name in sorted(referenced):
+        if Path(name).suffix.lower() in {".png", ".jpg", ".jpeg"}:
+            fig_leg.append({"file": name, "measured": False, "passed": Path(name).stem in raster_ok,
+                            "note": "Raster artwork needs actual image inspection."})
+    measured = [f for f in fig_leg if f.get("measured")]
+    unknown = bool(referenced) and not measured and not all(
+        Path(n).suffix.lower() in {".png", ".jpg", ".jpeg"} for n in referenced)
+    out["H9_figure_legibility"] = {
+        "passed": False if any(f.get("passed") is False for f in fig_leg) else None if unknown else True,
+        "figures": fig_leg, "scope": "Printed vector text. The 7 pt median is advisory, not publisher compliance.",
+        "hint": "Compare the printed sizes with the requested minimum. Place wide artwork across columns if allowed; "
+                "if it must fit one column, request artwork designed for that width. Do not shrink labels to fit."}
     # H10 作者源码里没有字体渲染不了的字：Unicode 数学字母（𝑇、𝐴）、U+FFFD、私用区。
     # 不拿 pdftotext 的 U+FFFD 判（iter6 实测：规范的 $T_B$ 数学斜体也会被抽成 U+FFFD，假阳性）；
     # 日志里的 Missing character 才是字体真缺字。
@@ -811,7 +821,8 @@ def hard_lines(state: Any, pages: list[str], log_text: str, main_pdf: Path | Non
     h5["assessment"] = "pass" if h5["passed"] else "finding"
     h5["note"] = "Extra uncited entries and a genre reference quota do not invalidate a manuscript; actual citation support requires source review."
     out["H8_figure_text_language"]["hint"] = "Extracted CJK is a language observation. Check whether it is a required source label or an actual violation; do not redraw automatically."
-    out["H9_figure_legibility"]["hint"] = "Vector text sizes use a generic page-size proxy. Raster or unmeasurable figures need actual image inspection; no automatic asset substitution."
+    if out["H9_figure_legibility"]["passed"] is None:
+        out["H9_figure_legibility"]["assessment"] = "unverified"
     out["H11_figure_files_match_outline"]["hint"] = "Check actual caption/content correspondence; reuse for a crop, inset or comparison can be valid. Outline mismatch is not itself proof of a wrong figure."
     out["H12_print_size"]["hint"] = "PDF word-box height is not the printed font size; examine actual page images before changing mathematics or layout."
     out["blocking_failures"] = [key for key, value in out.items()
@@ -898,6 +909,11 @@ async def _checkpoint_author_render(state, report):
 
 async def _render_manuscript(state: Any, rebuild_main: bool = False, auto_layout: bool = False,
                              refresh_figures: bool = False, **_: Any) -> dict:
+    return await render_current(state, rebuild_main, auto_layout, refresh_figures)
+
+
+async def render_current(state: Any, rebuild_main=False, auto_layout=False, refresh_figures=False,
+                         *, checkpoint=True) -> dict:
     brief = load_brief(state) or {}
     genre = load_genre(brief["genre"]) if brief.get("genre") else {}
     outline = load_outline(state)
@@ -1050,7 +1066,8 @@ async def _render_manuscript(state: Any, rebuild_main: bool = False, auto_layout
                                 source_revision=report["source_revision"],
                                 pages=len(pages), hard_lines_passed=hl.get("passed"),
                                 failed=[k for k, v in hl.items() if k.startswith("H") and not v.get("passed")])
-        await _checkpoint_author_render(state, report)
+        if checkpoint:
+            await _checkpoint_author_render(state, report)
     except Exception as exc:
         # Return the real files even when an optional report/observation cannot
         # be persisted. Core's actual tool result remains the execution owner.
@@ -1058,7 +1075,8 @@ async def _render_manuscript(state: Any, rebuild_main: bool = False, auto_layout
     return report
 
 
-async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int = 20000, **_: Any) -> dict:
+async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int = 20000,
+                      offset: int = 0, **_: Any) -> dict:
     p = paper_dir(state) / "pages.txt"
     if not p.is_file():
         return {"status": "error", "error": "还没渲染，先 render_manuscript"}
@@ -1069,13 +1087,21 @@ async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int
         return {"status": "error", "error": "不能把旧稿当作当前稿：" + "；".join(stale)}
     all_pages = p.read_text(encoding="utf-8").split("\f")
     want = pages or list(range(1, len(all_pages) + 1))
-    out = []
-    for n in want:
-        if 1 <= n <= len(all_pages):
-            out.append(f"===== 第 {n} 页 =====\n{all_pages[n-1]}")
-    return {"status": "success", "n_pages": len(all_pages), "source_revision": render["source_revision"],
-            "pdf_sha256": render["pdf_sha256"], "visual_review": "unverified",
-            "text": clip("\n".join(out), max(2000, min(int(max_chars), 60000)))}
+    if any(type(n) is not int or not 1 <= n <= len(all_pages) for n in want):
+        return {"status": "error", "error": f"页码超出本稿范围（1–{len(all_pages)}）。"}
+    want = list(dict.fromkeys(want))
+    text = "\n".join(f"===== 第 {n} 页 =====\n{all_pages[n-1]}" for n in want)
+    if not 0 <= offset <= len(text):
+        return {"status": "error", "error": f"offset 应在 0–{len(text)} 之间。"}
+    end = min(len(text), offset + max(2000, min(int(max_chars), 60000)))
+    more = end < len(text)
+    return {"status": "success", "pages": want, "n_pages": len(all_pages),
+            "source_revision": render["source_revision"], "pdf_sha256": render["pdf_sha256"],
+            "visual_review": "unverified", "truncated": more, "next_offset": end if more else None,
+            "reading_note": ("文字未完；保持相同页码，用 next_offset 续读。" if more else
+                             "所选页文字已读完；原参数再读不会增加证据。")
+                            + " 若要判断越栏或遮挡，有视觉服务时用 inspect_manuscript 看对应页；否则注明未看。",
+            "text": text[offset:end]}
 
 
 register_tool(
@@ -1101,10 +1127,11 @@ register_tool(
 register_tool(
     ToolDefinition(
         name="read_pages",
-        description="读上一次渲染出的 PDF 逐页文字（自审用）。pages 不填则全读。",
+        description="读当前 PDF 的逐页文字；pages 不填则选择全文。next_offset 为空即所选文字已读完。不能用于看版面。",
         parameters_schema={
             "type": "object",
-            "properties": {"pages": {"type": "array", "items": {"type": "integer"}}, "max_chars": {"type": "integer"}},
+            "properties": {"pages": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                           "max_chars": {"type": "integer"}, "offset": {"type": "integer", "minimum": 0}},
         },
         allowed_node_types=["writing", "_reviewer"],
         replayable_read=True,

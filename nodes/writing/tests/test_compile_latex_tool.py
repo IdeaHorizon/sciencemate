@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -60,11 +61,16 @@ printf '%%PDF-1.4\n%% harness test\n' > "${stem}.pdf"
     _write_fake_executable(bin_dir / "latexmk", latexmk_body)
 
     async def _fake_run_process(_state: State, command: list[str], cwd: Path, timeout: float,
-                                *, home: str = "host", network: bool = False):
+                                *, home: str = "host", network: bool = False,
+                                target_path: str | None = None):
         executable = bin_dir / Path(command[0]).name
+        environment = os.environ.copy()
+        if target_path is not None:
+            environment["PATH"] = target_path
         completed = subprocess.run(
             [str(executable), *command[1:]],
             cwd=cwd,
+            env=environment,
             capture_output=True,
             timeout=timeout,
             check=False,

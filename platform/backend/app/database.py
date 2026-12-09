@@ -2,12 +2,14 @@
 
 import logging
 import re
+import sqlite3
 import uuid
 import warnings
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 
 from sqlalchemy import DateTime, String, Uuid
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -18,6 +20,17 @@ from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.types import TypeDecorator
 
 logger = logging.getLogger(__name__)
+
+
+def is_sqlite_busy(error: BaseException) -> bool:
+    """Recognize SQLite lock contention, including extended result codes."""
+    original = error.orig if isinstance(error, OperationalError) else error
+    if not isinstance(original, sqlite3.OperationalError):
+        return False
+    code = getattr(original, "sqlite_errorcode", 0) or 0
+    return (code & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or str(
+        original
+    ).lower() in {"database is locked", "database table is locked", "database schema is locked"}
 
 
 class UTCDateTime(TypeDecorator[datetime]):
@@ -113,6 +126,46 @@ async def table_names(connection) -> set[str]:
     )
 
 
+def _sqlite_supports_concurrent_wal() -> bool:
+    version = sqlite3.sqlite_version_info
+    # SQLite WAL-reset corruption race: use upstream releases with the fix,
+    # including the 3.44 and 3.50 backports. 3.52.0 was withdrawn.
+    return (
+        (3, 44, 6) <= version < (3, 45)
+        or (3, 50, 7) <= version < (3, 51)
+        or (3, 51, 3) <= version < (3, 52)
+        or version >= (3, 53)
+    )
+
+
+async def _prepare_sqlite_journal(engine: AsyncEngine) -> None:
+    """Upgrade file databases before worker or HTTP traffic can open writers."""
+    async with engine.connect() as conn:
+        await conn.execution_options(isolation_level="AUTOCOMMIT")
+        databases = (await conn.exec_driver_sql("PRAGMA database_list")).all()
+        if not any(name == "main" and path for _, name, path in databases):
+            return
+        journal = (await conn.exec_driver_sql("PRAGMA main.journal_mode")).scalar_one()
+        if journal == "wal":
+            return
+        if not _sqlite_supports_concurrent_wal():
+            logger.warning(
+                "Keeping SQLite journal mode %s with SQLite %s. Automatic WAL requires "
+                "a SQLite build with the concurrent WAL reset fix.",
+                journal, sqlite3.sqlite_version,
+            )
+            return
+        try:
+            journal = (await conn.exec_driver_sql("PRAGMA main.journal_mode=WAL")).scalar_one()
+        except OperationalError as exc:
+            if not is_sqlite_busy(exc):
+                raise
+            logger.warning("SQLite journal is still %s because another connection is active", journal)
+            return
+        if journal != "wal":
+            logger.warning("SQLite did not enable WAL on this database (mode: %s)", journal)
+
+
 async def create_schema_for_unmanaged_databases() -> None:
     """个人档的 SQLite 库没有 alembic —— schema 直接从模型建，**并补上缺的列**。
 
@@ -139,6 +192,7 @@ async def create_schema_for_unmanaged_databases() -> None:
     from app.services.cnki_schema import upgrade_personal_results
 
     engine = get_engine()
+    await _prepare_sqlite_journal(engine)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         cnki_upgraded = await conn.run_sync(upgrade_personal_results)

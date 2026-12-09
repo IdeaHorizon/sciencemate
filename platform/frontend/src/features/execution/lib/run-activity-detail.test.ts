@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { parseExecutionEvents, type ExecutionEvent, type ExecutionEventKind } from "./execution-event.ts";
 import { projectRunActivity as projectRunActivityRaw } from "./run-activity-detail.ts";
+import { projectExecution } from "./execution-projection.ts";
 
 // 下面的判据断言的是**英文**那一份文案，所以这里显式说英文 —— 默认语言已经
 // 是中文了。换成默认值就等于把「这些句子长什么样」这件事交给默认语言，
@@ -58,6 +59,23 @@ test("a simple assistant answer is labeled as a direct response without tool cal
   assert.equal(detail.directModelResponse, true);
   assert.equal(detail.toolCount, 0);
   assert.deepEqual(detail.steps, []);
+});
+
+test("mesh progress uses measured counts and the recorded repair decision across views", () => {
+  const child = (record: ExecutionEvent) => ({ ...record, runId: "run-data", parentRunId: "run-a" });
+  const events = [
+    event(1, "run.started", {}),
+    child(event(2, "run.started", { nodeType: "data" })),
+    child(event(3, "step.started", { stepId: "mesh" })),
+    child(event(4, "step.progress", { stepId: "mesh", activityCode: "mesh_convert_openfoam", status: "running" })),
+    child(event(5, "step.progress", { stepId: "mesh", activityCode: "mesh_review", status: "retrying",
+      actualCells: 18910, minimumCells: 20000, checkStatus: "pass" })),
+  ];
+  const progress = "checkMesh passed · 18,910 cells, below the minimum of 20,000 · Adjusting parameters and retrying";
+  assert.equal(projectRunActivity(events).steps[0].currentStatus, progress);
+  assert.deepEqual(projectExecution(events, { lang: "en" }).steps[0].progress?.map((record) => record.label), [
+    "Gmsh mesh generated. Converting to OpenFOAM polyMesh", progress,
+  ]);
 });
 
 test("tool errors, retries, redaction, and truncation stay explicit", () => {

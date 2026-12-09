@@ -6,6 +6,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from core.artifact_provenance import true_producer
 from core.ledger import RecordStore, sha256_text
 from core.llm import LLMResponse
@@ -45,6 +47,7 @@ class _NativeReviewerScript:
         self.compose_step = 0
         self.source = ""
         self.source_path = None
+        self.source_next_offset = None
         self.saw_truncation = False
         self.seen_tools = set()
 
@@ -71,12 +74,19 @@ class _NativeReviewerScript:
                 return self._call("read_writing_source", path=self.source_path, offset=0, max_chars=60000)
             self.source = result["artifact"]["content"]
             assert self.source == self.subject_before["content"]
-        if last is not None and last.name == "read_writing_source":
+        if last is not None and last.name in {"read_writing_source", "read_tool_result"}:
             assert result["status"] == "success", result
-            self.source += result["content"]
-            if result.get("truncated"):
+            if last.name == "read_writing_source":
+                self.source_next_offset = result.get("source_next_offset", result.get("next_offset"))
+            page = result.get("result_page", result)
+            self.source += page["content"]
+            if page.get("result_ref") and page["next_offset"] is not None:
+                assert page["field"] == "content"
+                return self._call("read_tool_result", result_ref=page["result_ref"],
+                                  field=page["field"], offset=page["next_offset"])
+            if self.source_next_offset is not None:
                 return self._call("read_writing_source", path=self.source_path,
-                                  offset=result["next_offset"], max_chars=60000)
+                                  offset=self.source_next_offset, max_chars=60000)
             assert self.source == self.subject_before["content"], "all original source bytes are read, including the end"
             self.compose_step = 0
         actions = [
@@ -93,8 +103,25 @@ class _NativeReviewerScript:
         return LLMResponse(content="Review recorded.", tool_calls=[], finish_reason="stop", usage={"total_tokens": 1})
 
 
-def test_actual_reviewer_dispatch_reads_shared_snapshot_without_copy_or_truncating_its_binding(tmp_path, monkeypatch):
+@pytest.mark.parametrize("restore_old_default", [False, True])
+def test_actual_reviewer_dispatch_reads_shared_snapshot_without_copy_or_truncating_its_binding(
+    tmp_path, monkeypatch, restore_old_default,
+):
     author = _bound_author(tmp_path)
+    if restore_old_default:
+        from core import callee_policy
+        from core.conversation_store import restore_snapshot, state_snapshot
+        from core.harness import NodeHarness
+
+        del author.hook_state["_callable_nodes"]
+        old_harness = NodeHarness(node_type="writing", version="1.0",
+                                  system_prompt="Write", callable_nodes=["postprocess"])
+        callee_policy.bind(author, old_harness)
+        checkpoint = json.loads(json.dumps(state_snapshot(author)))
+        author = State.reopen("writing", author.root.parent, author.run_id,
+                              project_id=author.project_id, project_worktree=author.project_worktree)
+        restore_snapshot(author, checkpoint)
+        callee_policy.bind(author, load_harness("writing"))
     section = manuscript_dir(author) / "sections" / "results.tex"
     section.write_text(section.read_text() + "\n" + "source-body " * 3000 + "\nEND_OF_FULL_SOURCE\n")
     with section.open("a") as source:

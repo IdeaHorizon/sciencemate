@@ -59,7 +59,7 @@ async def test_cancelled_compile_never_runs_diagnostics_or_promotes(tmp_path, mo
 async def test_cancelled_toolchain_measurement_is_not_cached_broken(tmp_path, monkeypatch, compiler):
     monkeypatch.setenv("HARNESS_FRAMEWORK_HOME", str(tmp_path / "afs"))
     state = State.new("writing", tmp_path / "runs")
-    monkeypatch.setattr(pdf_toolchain, "identity", lambda: {"compiler": compiler})
+    monkeypatch.setattr(pdf_toolchain, "identity", lambda *_: {"compiler": compiler})
     runs = []
     async def cancelled(*args, **kwargs):
         runs.append(args)
@@ -84,7 +84,7 @@ async def test_native_build_hashes_the_staged_inputs_before_author_edits(tmp_pat
     original = "Author input supplied to this compiler"
     main.write_text(original)
     async def compiler(_state, cwd, name, engine, timeout, **options):
-        assert options == {"recorder": True}
+        assert options["recorder"] is True
         assert (cwd / name).read_text() == original
         main.write_text("Author edit made during the compile")
         (cwd / "main.pdf").write_bytes(b"%PDF-1.4\nreal staged output")

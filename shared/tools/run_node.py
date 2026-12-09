@@ -1135,12 +1135,17 @@ async def _run_node_tool(
                state.hook_state.get("pending_post_node_flow") or []):
         authorized_flow_entry = None
 
-    parent_callable = getattr(state, "_parent_callable_nodes", None)
-    if parent_callable is None:
-        parent_callable = state.hook_state.get("_callable_nodes") or []
-    if not _is_allowed_callee(list(parent_callable), node_type):
+    from core import callee_policy
+
+    parent_callable = callee_policy.effective(state)
+    if not _is_allowed_callee(parent_callable, node_type):
+        if callee_policy.legacy_migration_blocked(state, node_type):
+            return {"status": "error", "error_code": "legacy_callee_authority_unverified",
+                    "error": f"旧检查点没有 {node_type!r} 的授权来源。请先核对原派发和交付回执，"
+                             "再由当前有效授权接手仍未完成的工作。",
+                    "parent_callable_nodes": parent_callable}
         return {"status": "error", "error": f"父节点 callable_nodes 不允许调起 {node_type!r}。",
-                "parent_callable_nodes": list(parent_callable)}
+                "parent_callable_nodes": parent_callable}
 
     # ── 递归深度 ────────────────────────────────────────────────────────────
     # v1.4: owner_config 可以 per-node override（通过 state.hook_state）
@@ -2653,6 +2658,7 @@ def _import_child_dispatch(arguments, state, tool_call_id):
 
 async def _resume_child_dispatch(state, record):
     from core import child_dispatch, job_wait
+    from core.executor import RunCheckpointUnavailable
     from core.loader import load_harness
     from core.llm import LLMClient
     from core.pause import get_paused_run
@@ -2661,21 +2667,38 @@ async def _resume_child_dispatch(state, record):
                  "parent_state": state, "llm": LLMClient()}
     summary = None
     run_id = record.get("child_run_id")
-    if run_id:
-        execution["resume_run_id"] = run_id
-        while run_has_live_executor(run_id) and get_paused_run(run_id) is None:
-            await job_wait.cancellable(state, asyncio.sleep(0.1))
-        _, summary = child_dispatch.child_facts(state, record)
-        paused = get_paused_run(run_id)
-        if paused is not None:
-            summary = {"run_id": run_id, "status": "paused", "paused_run_id": run_id,
-                       "pause_event": paused.pause_event.to_dict()}
-    return await _run_child_dispatch(
-        state, record["node_type"], execution.get("node_inputs"),
-        load_harness(record["node_type"]), record.get("autoresolved_note"), execution,
-        record.get("task_id"), record["dispatch_id"], record.get("dispatch_deviations"),
-        summary=summary,
-    )
+    try:
+        if run_id:
+            execution["resume_run_id"] = run_id
+            while run_has_live_executor(run_id) and get_paused_run(run_id) is None:
+                await job_wait.cancellable(state, asyncio.sleep(0.1))
+            _, summary = child_dispatch.child_facts(state, record)
+            paused = get_paused_run(run_id)
+            if paused is not None:
+                summary = {"run_id": run_id, "status": "paused", "paused_run_id": run_id,
+                           "pause_event": paused.pause_event.to_dict()}
+        return await _run_child_dispatch(
+            state, record["node_type"], execution.get("node_inputs"),
+            load_harness(record["node_type"]), record.get("autoresolved_note"), execution,
+            record.get("task_id"), record["dispatch_id"], record.get("dispatch_deviations"),
+            summary=summary,
+        )
+    except (RunCheckpointUnavailable, child_dispatch.ChildReceiptUnavailable) as exc:
+        # The parent can finish this exchange without pretending the original
+        # operations succeeded, failed, or became safe to resubmit. The original
+        # child files and any job ledger keep ownership of their effects.
+        state.append_transcript(
+            "child_continuation_unavailable", child_run_id=run_id,
+            dispatch_id=record["dispatch_id"], reason=str(exc),
+        )
+        _task_block_best_effort(state, record.get("task_id"), str(exc))
+        return {
+            "status": "error", "error_code": "child_continuation_unavailable",
+            "child_status": "interrupted", "child_run_id": run_id,
+            "physical_outcome": "unconfirmed", "do_not_resubmit": True,
+            "error": str(exc),
+            "note": "Inspect the original child's files and job ledger before repeating its work.",
+        }
 
 
 async def _recover_run_node(arguments, *, state, tool_call_id):

@@ -8,6 +8,15 @@ from __future__ import annotations
 from pathlib import Path
 
 
+def file_revision(path: Path) -> tuple[str, int, int, int, int, int] | None:
+    """Detect replacement or mutation without reading the file again."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def media_type(raw: bytes) -> str:
     """Identify common binary containers before attempting strict text decoding."""
     sample = raw[:8192]

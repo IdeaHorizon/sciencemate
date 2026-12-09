@@ -164,6 +164,8 @@ async def test_the_session_projection_tells_the_truth(db_session, monkeypatch) -
     不 monkeypatch `observed_status_map` —— 替身遮住的就是这条线本身。只把
     注册表按死成"空"（真实后端重启之后它就是空的）。
     """
+    from sqlalchemy import event
+
     from app.models.project import Project
     from app.models.user import User
     from app.services import sessions as sessions_svc
@@ -200,15 +202,25 @@ async def test_the_session_projection_tells_the_truth(db_session, monkeypatch) -
     from app.services.harness_sessions import harness_session_manager
 
     monkeypatch.setattr(harness_session_manager, "live_binding", lambda *a, **k: None)
-    monkeypatch.setattr(sessions_svc, "_reap_orphaned_runs_of", lambda *a, **k: _noop())
 
-    payload = await sessions_svc.session_response(
-        db_session, user=user, project=project, session=session,
-    )
-    assert payload["executionState"] == RunStatus.STALE_UNKNOWN.value, (
-        "会话顶部徽章仍然在讲库里那句已经不成立的话 —— "
-        "停止按钮同一时刻会回 409「没有当前轮可停」"
-    )
+    statements = []
+
+    def record_sql(_conn, _cursor, statement, *_args):
+        statements.append(statement.lstrip().split(None, 1)[0].upper())
+
+    engine = db_session.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", record_sql)
+    try:
+        for _ in range(3):
+            payload = await sessions_svc.session_response(
+                db_session, user=user, project=project, session=session
+            )
+            assert payload["executionState"] == RunStatus.STALE_UNKNOWN.value
+    finally:
+        event.remove(engine, "before_cursor_execute", record_sql)
+    assert statements
+    assert not {"UPDATE", "INSERT", "DELETE"} & set(statements)
+    assert run.status == RunStatus.RUNNING.value and run.summary == {}
 
     # 同一次现算的成品：前端只读这一个，所以它必须和上面那句一致。
     view = payload["executionView"]
@@ -223,10 +235,6 @@ async def test_the_session_projection_tells_the_truth(db_session, monkeypatch) -
     assert view["answer"]["via"] == "composer", (
         "会话没在等人、这个人又是项目 owner，输入框却是灰的"
     )
-
-
-async def _noop():
-    return None
 
 
 def test_both_run_projections_pass_the_computed_map_in() -> None:

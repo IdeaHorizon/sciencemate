@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ChevronRight, Loader2, MoreHorizontal, Plus, Search, X } from "lucide-react";
@@ -13,6 +13,9 @@ import { ContextMenu, useContextMenu } from "@/shared/ui/ContextMenu";
 import { cn } from "@/shared/ui";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
 import { useT } from "@/shared/i18n";
+import { useNotificationSettings } from "@/features/settings/useNotificationSettings";
+import { useNotifications } from "@/stores/notification";
+import { pendingReview, reviewPresentation, reviewSessionHref } from "@/features/sessions/lib/pending-review";
 import { visibleSessions } from "./project-navigation";
 
 function SessionItem({ session, selected, canArchive, mode }: {
@@ -25,6 +28,7 @@ function SessionItem({ session, selected, canArchive, mode }: {
   const [renaming, setRenaming] = useState(false);
   const [title, setTitle] = useState(session.title);
   const { settings: interfaceSettings } = useInterfaceSettings();
+  const review = mode === "api" ? pendingReview(session) : undefined;
   const usage = interfaceSettings.show_run_usage && session.usage.totalTokens > 0
     ? ` · ${session.usage.totalTokens.toLocaleString()} tokens` : "";
   return (
@@ -45,13 +49,17 @@ function SessionItem({ session, selected, canArchive, mode }: {
             if (event.key === "Escape") { event.preventDefault(); setRenaming(false); }
           }} />
       </form> : <Link
-        href={`/projects/${encodeURIComponent(session.projectId)}/sessions/${encodeURIComponent(session.id)}${mode === "fixture" ? "?mode=demo" : ""}`}
+        href={review ? reviewSessionHref(session, review)
+          : `/projects/${encodeURIComponent(session.projectId)}/sessions/${encodeURIComponent(session.id)}${mode === "fixture" ? "?mode=demo" : ""}`}
         className="project-tree-session"
         aria-current={selected ? "page" : undefined}
         title={`${session.title} · ${session.execution.label}${usage}`}
       >
-        {session.execution.phase === "alive" && <i className="session-state-dot state-alive" data-waiting={session.execution.waitingOn?.kind} aria-hidden="true" />}
+        {!review && session.execution.phase === "alive" && <i className="session-state-dot state-alive" data-waiting={session.execution.waitingOn?.kind} aria-hidden="true" />}
         <span>{session.title}</span>
+        {review && <small className="project-tree-review-label">
+          {t(review.kind === "permission" ? { zh: "待授权", en: "Approval needed" } : { zh: "待审核", en: "Needs review" })}
+        </small>}
       </Link>}
       {canArchive && !renaming && <button type="button" className="project-tree-session-menu" aria-haspopup="menu" aria-expanded={Boolean(menu.at)}
         aria-label={t({ zh: "{name} 的会话菜单", en: "Session menu for {name}" }, { name: session.title })}
@@ -78,24 +86,76 @@ function SessionItem({ session, selected, canArchive, mode }: {
   );
 }
 
-function ProjectBranch({ project, activeProjectId, selectedId, query }: {
-  project: Project; activeProjectId: string; selectedId: string; query: string;
+function usePendingReviewAlerts(projectName: string, sessions: ResearchSession[] | undefined,
+                                selectedId: string, enabled: boolean) {
+  const t = useT();
+  const router = useRouter();
+  const announced = useRef(new Map<string, { toastId?: string; system?: Notification }>());
+  useEffect(() => {
+    if (!sessions) return;
+    const alerts = useNotifications.getState();
+    const active = new Set<string>();
+    for (const session of sessions) {
+      const pause = pendingReview(session);
+      if (!pause) continue;
+      const key = JSON.stringify([session.id, reviewPresentation(pause)]);
+      if (!enabled) continue;
+      active.add(key);
+      if (announced.current.has(key)) continue;
+      if (session.id === selectedId && !document.hidden) {
+        announced.current.set(key, {});
+        continue;
+      }
+      const href = reviewSessionHref(session, pause);
+      const openReview = () => router.push(href);
+      const title = t({ zh: "有事项需要你处理", en: "A decision needs your attention" });
+      const text = t({ zh: "{project} / {session}", en: "{project} / {session}" }, { project: projectName, session: session.title });
+      const toastId = alerts.push({
+        kind: "info", title, text, ttl: 10000,
+        action: { label: t({ zh: "查看待办", en: "Review" }), onClick: openReview },
+      });
+      let system: Notification | undefined;
+      if (document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
+        try {
+          system = new Notification(title, { body: text, tag: key });
+          system.onclick = () => { window.focus(); openReview(); system?.close(); };
+        } catch {
+          // The persistent label and in-app notice remain available in webviews
+          // that expose the API but cannot deliver system notifications.
+        }
+      }
+      announced.current.set(key, { toastId, system });
+    }
+    for (const [key, notice] of announced.current) {
+      if (active.has(key)) continue;
+      if (notice.toastId) alerts.dismiss(notice.toastId);
+      notice.system?.close();
+      announced.current.delete(key);
+    }
+  }, [enabled, projectName, router, selectedId, sessions, t]);
+}
+
+function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnabled }: {
+  project: Project; activeProjectId: string; selectedId: string; query: string; alertsEnabled: boolean;
 }) {
   const t = useT();
   const router = useRouter();
   const { user } = useAuth();
   const childrenId = useId();
   const [expanded, setExpanded] = useState(project.id === activeProjectId);
+  const [watched, setWatched] = useState(project.id === activeProjectId);
   const [limit, setLimit] = useState(6);
   const [showArchived, setShowArchived] = useState(false);
   const menu = useContextMenu();
   const active = project.id === activeProjectId;
   const open = expanded || Boolean(query.trim());
-  // Collapsed projects do not fetch session lists. Searching loads them on demand.
   const mode = process.env.NEXT_PUBLIC_SESSION_MODE === "demo" ? "fixture" : "api";
-  const sessions = useProjectSessions(open ? project.id : undefined, mode, {
-    refetchInterval: open && mode === "api" ? 15000 : false,
+  const watchesReviews = mode === "api" && (active || watched);
+  const sessions = useProjectSessions(open || watchesReviews ? project.id : undefined, mode, {
+    refetchInterval: mode === "api" && (open || watchesReviews) ? 15000 : false,
+    refetchInBackground: watchesReviews && alertsEnabled,
   });
+  usePendingReviewAlerts(project.name, sessions.data, selectedId, watchesReviews && alertsEnabled);
   const mutations = useSessionMutations(project.id);
   const drivesThisProject = project.capabilities?.includes("drive") ?? false;
   const canCreate = canCreateSessions(user) && mode === "api" && drivesThisProject && project.status !== "archived";
@@ -104,12 +164,18 @@ function ProjectBranch({ project, activeProjectId, selectedId, query }: {
   const projectMatches = project.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   const needle = projectMatches ? "" : query;
   const live = (sessions.data ?? []).filter((session) => session.lifecycleStatus !== "archived");
+  const pendingCount = mode === "api" ? live.filter(pendingReview).length : 0;
   const archived = (sessions.data ?? []).filter((session) => session.lifecycleStatus === "archived");
   const selectedArchived = archived.some((session) => session.id === selectedId);
   const rows = visibleSessions(live, selectedId, limit, needle);
   const archivedRows = visibleSessions(archived, selectedId, archived.length, needle);
 
-  useEffect(() => { if (active) setExpanded(true); }, [active]);
+  useEffect(() => {
+    if (active) {
+      setExpanded(true);
+      setWatched(true);
+    }
+  }, [active]);
 
   const createSession = async () => {
     try {
@@ -128,6 +194,11 @@ function ProjectBranch({ project, activeProjectId, selectedId, query }: {
           aria-label={t({ zh: "展开或收起 {name}", en: "Expand or collapse {name}" }, { name: project.name })}
           onClick={() => setExpanded(!open)}><ChevronRight size={13} className={open ? "is-open" : ""} /></button>
         <Link href={`${root}/chat`} className="project-tree-name" title={project.name} onClick={() => setExpanded(true)}>{project.name}</Link>
+        {!open && pendingCount > 0 && (
+          <small className="project-tree-review-label">
+            {t({ zh: "{count} 项待处理", en: "{count} pending" }, { count: pendingCount })}
+          </small>
+        )}
         <div className="project-tree-actions">
           {canCreate && <button type="button" onClick={() => void createSession()} disabled={mutations.create.isPending}
             aria-label={t({ zh: "在 {name} 新建会话", en: "New session in {name}" }, { name: project.name })}>
@@ -161,6 +232,9 @@ function ProjectBranch({ project, activeProjectId, selectedId, query }: {
 
 export function ProjectTree() {
   const t = useT();
+  const notificationSettings = useNotificationSettings().data;
+  const alertsEnabled = Boolean(notificationSettings?.decision_required
+    && notificationSettings.delivery_capabilities.includes("in_app"));
   const projects = useProjects();
   const activeProjectId = useProjectId();
   const selectedId = useSessionId();
@@ -186,7 +260,7 @@ export function ProjectTree() {
       {projects.isError && <button type="button" className="project-tree-more" onClick={() => void projects.refetch()}>{t({ zh: "项目加载失败，重试", en: "Could not load projects. Retry" })}</button>}
       {projects.data && visible.length === 0 && <Link href="/projects?create=1" className="project-tree-more">{t({ zh: "创建第一个项目", en: "Create your first project" })}</Link>}
       <div className="project-tree-results">
-      {visible.map((project) => <ProjectBranch key={project.id} project={project} activeProjectId={activeProjectId} selectedId={selectedId} query={query} />)}
+      {visible.map((project) => <ProjectBranch key={project.id} project={project} activeProjectId={activeProjectId} selectedId={selectedId} query={query} alertsEnabled={alertsEnabled} />)}
       {query.trim() && <p className="project-tree-no-results">{t({ zh: "没有匹配的项目或会话", en: "No matching projects or sessions" })}</p>}
       </div>
       {all.some((project) => project.status === "archived" && project.id !== activeProjectId) && <Link href="/projects" className="project-tree-more">{t({ zh: "查看已归档项目", en: "View archived projects" })}</Link>}

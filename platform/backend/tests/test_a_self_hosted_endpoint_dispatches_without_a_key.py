@@ -66,3 +66,32 @@ def test_the_worker_starts_for_a_self_hosted_endpoint_and_not_for_a_hosted_one(m
 
     with pytest.raises(hs.HarnessSessionError, match="no usable credential"):
         hs._child_environment(Path(tmp_path), {REASONING_ROLE: _backend(provider="deepseek", base_url=None)})
+
+
+
+@pytest.mark.asyncio
+async def test_vision_probe_respects_the_same_generation_limit(tmp_path, monkeypatch):
+    import httpx
+
+    from app.services import model_backends
+    from app.services.harness_imports import harness_module
+
+    admission = harness_module("core.llm_admission")
+    monkeypatch.setattr(admission, "_slots_dir", lambda _endpoint: tmp_path)
+    monkeypatch.setattr(model_backends.settings, "harness_llm_max_concurrent", "1")
+    monkeypatch.setattr(model_backends, "_PROBE_TIMEOUT_SECONDS", 0.1)
+    calls = []
+
+    async def post(_client, url, **_kwargs):
+        calls.append(url)
+        return httpx.Response(200)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    endpoint = "http://test.invalid"
+    config = _backend(base_url=endpoint + "/v1")
+    async with admission.llm_slot(endpoint, configured="1"):
+        available, detail = await model_backends.probe_vision_capability(config)
+        assert available is None and "waiting for a model request slot" in detail
+        assert not calls
+    available, _ = await model_backends.probe_vision_capability(config)
+    assert available is True and calls == [endpoint + "/v1/chat/completions"]

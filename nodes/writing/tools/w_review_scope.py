@@ -26,17 +26,50 @@ def _manifest_files(manifest: dict | None) -> dict | None:
     return {row["path"]: row.get("sha256") for row in rows}
 
 
-def _file_changes(before: dict | None, after: dict | None) -> list[dict]:
+def _file_changes(before: dict | None, after: dict | None, *, observations: bool = False) -> list[dict]:
     old, new = _manifest_files(before), _manifest_files(after)
     if old is None or new is None:
         # An absent historical observation cannot establish that today's files
         # were absent in the previous study or were newly added.
         return []
+    added, removed = ("newly_observed", "not_observed_this_round") if observations else ("added", "removed")
     return [{"path": path, "before_sha256": old.get(path), "after_sha256": new.get(path),
-             "change": "removed" if path not in new else "unavailable" if new[path] is None
-                       else "added" if path not in old else "modified"}
+             "change": removed if path not in new else "unavailable" if new[path] is None
+                       else added if path not in old else "modified"}
             for path in sorted(old.keys() | new.keys())
             if path not in old or path not in new or old.get(path) != new.get(path) or new.get(path) is None]
+
+
+def _revision_targets(by_id, previous_targets, delta):
+    """Navigation only: edits inside a one-file template do not change every passage."""
+    changed = {row["path"] for row in delta["compilation_inputs"]}
+    old = {row["target_id"]: row["sha256"] for row in previous_targets
+           if row.get("target_id") and row.get("sha256")}
+    same = {key for key, row in by_id.items() if key in old and old[key] == row.get("sha256")}
+    paths = {key: (row.get("location") or {}).get("path") for key, row in by_id.items()}
+    # A changed file without a localizable passage (e.g. a macro edit) still
+    # gets file-wide navigation. Evidence coverage is not a manuscript edit.
+    localized = ({paths[key] for key in by_id if key not in same and by_id[key].get("sha256")}
+                 if old else set())
+    return [key for key, row in by_id.items()
+            if (paths[key] in changed and (key not in same or paths[key] not in localized))
+            or changed.intersection(row.get("figure_inputs") or ())]
+
+
+def _changed_or_unavailable_evidence(state, observations):
+    """Recheck only formerly observed files missing from this round's inventory."""
+    from .w_deliver import review_evidence_manifest
+
+    changed = [row["path"] for row in observations if row["change"] in {"modified", "unavailable"}]
+    missing = [row for row in observations if row["change"] == "not_observed_this_round"]
+    if missing:
+        try:
+            live = _manifest_files(review_evidence_manifest(state, baseline={"files": missing})) or {}
+        except OSError:
+            live = {}
+        changed.extend(row["path"] for row in missing
+                       if not row["before_sha256"] or live.get(row["path"]) != row["before_sha256"])
+    return changed
 
 
 def build_review_request(state: Any, *, focus: str, paths: list[str] | None,
@@ -103,10 +136,10 @@ def build_review_request(state: Any, *, focus: str, paths: list[str] | None,
     metadata = previous.get("metadata") or {}
     delta = {"previous_subject": prior["review_subject"],
              "compilation_inputs": _file_changes(metadata.get("source_manifest"), render.get("source_manifest")),
-             "observed_evidence": _file_changes(metadata.get("evidence_manifest"), evidence),
+             "observed_evidence": _file_changes(metadata.get("evidence_manifest"), evidence, observations=True),
              "previous_input_manifest_available": _manifest_files(metadata.get("source_manifest")) is not None,
              "previous_evidence_manifest_available": _manifest_files(metadata.get("evidence_manifest")) is not None,
-             "note": "File-byte changes and source text differences locate work; they do not establish semantic impact or scientific equivalence."}
+             "note": "Newly observed or unobserved evidence describes coverage, not file creation or deletion. Byte and text changes locate work; they do not establish scientific equivalence."}
     patch = "".join(difflib.unified_diff((previous.get("content") or "").splitlines(keepends=True),
         content.splitlines(keepends=True), fromfile="previous-reviewed-source", tofile="current-source"))
     raw = patch.encode("utf-8")
@@ -114,21 +147,26 @@ def build_review_request(state: Any, *, focus: str, paths: list[str] | None,
     path = snapshot_dir / f"source-diff-{digest}.patch"
     _write_once(state, path, raw)
     delta["source_diff"] = {"path": str(path), "sha256": digest, "bytes": len(raw)}
-    changed_paths = {row["path"] for row in delta["compilation_inputs"]}
-    delta["affected_target_ids"] = [identifier for identifier, row in by_id.items()
-        if (row.get("location") or {}).get("path") in changed_paths or changed_paths.intersection(row.get("figure_inputs") or ())]
+    prior_targets = metadata.get("final_claim_targets") or []
+    delta["affected_target_ids"] = _revision_targets(by_id, prior_targets, delta)
     from .w_claims import revision_claim_readback
     critique = _record(state, prior["artifact_id"], prior["version"])
     opinion = json.loads(critique["content"])
     if critique["content_hash"] != prior["content_hash"] or opinion.get("review_subject") != prior["review_subject"]:
         raise ValueError("Revision findings must refer to the selected prior review and manuscript")
-    earlier = revision_claim_readback(targets, metadata.get("final_claim_targets") or [],
+    earlier = revision_claim_readback(targets, prior_targets,
                                      opinion.get("final_claim_checks") or [])
     delta["prior_findings"] = {key: earlier[key] for key in
                                ("unchanged_disputed", "prior_disputed_without_exact_match")}
     if kind == "focused" and not focus and not selected_paths and not selected_ids:
         request["focus"] = "Assess the actual revision, its consequences for the argument, and previous unresolved concerns."
         selected = set(delta["affected_target_ids"])
+        changed = (_changed_or_unavailable_evidence(state, delta["observed_evidence"])
+                   if delta["previous_evidence_manifest_available"] and _manifest_files(evidence) is not None
+                   else None)
+        delta["prior_evidence_changed_or_unavailable"] = changed
+        if changed:
+            selected.update(by_id)  # Unchanged prose can depend on the old evidence.
         selected.update(row["target_id"] for row in earlier["unchanged_disputed"])
         for concern in revision_context.get("prior_concerns") or []:
             original = concern.get("contradicted_claim") or {}
@@ -146,12 +184,9 @@ def build_review_request(state: Any, *, focus: str, paths: list[str] | None,
 
 
 def review_request_hint(request: dict) -> str:
-    figure_hint = "复核图中数字、符号或曲线的修订时，检查当前 PDF 中相应的图，再与图注及引用该图的段落核对。可在对应核查意见的 printed_evidence 填这次实际视觉检查的 inspection_id 与 PDF 页码，并说明图中所见。"
     if request["kind"] == "full":
-        return "本轮请求整篇科学审读。" + figure_hint
-    return figure_hint + ("本轮是聚焦问题的审读，范围见 metadata.review_request（focus、paths、requested_target_ids）。"
-            "先处理该科学问题及它影响的论证、数据、图表和前轮异议；可按需要扩展到全文，不必为小修重新跑全部检查。"
-            "revision_delta 提供真实文件变化、源码diff和前轮受质疑的论断。对照旧位置和理由，"
-            "查明原问题在现稿何处，以及修改或补充证据是否回应质疑。原话消失也可能只是换了说法。"
-            "明确本轮实际检查与未检查范围；approve只表达本次范围内意见，不能描述成整篇新版本已通过。"
-            "所有final_claim_targets仍可读取和记录，未检查项/未复审旧重大问题继续如实保留，不要求填满表才能保存或结束。")
+        return ("整篇审读：先用read_argument_context完整读实际冻结稿（含 Methods，按 next_offset 续读）。"
+                "独立判断问题、测量、比较与结论能否连起来；用原始证据、反例或竞争解释检验关键推断。")
+    return ('局部审读：先回答本次具体问题，不要求先读无关全文。用 read_artifact 的 metadata_key="review_request" '
+            '查本次位置、正文变化、新证据和旧异议；需要扩读时用 read_argument_context。'
+            '核实新证据是否改变其他结论，旧问题是否真的解决。注明检查范围，局部通过不等于整篇通过。')

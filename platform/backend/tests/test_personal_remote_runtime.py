@@ -268,6 +268,31 @@ async def test_a_real_remote_project_uses_server_folders_and_survives_desktop_di
     assert restarted_desktop.json()["root_folder"] == str(chosen)
 
 
+async def test_project_is_visible_when_creation_is_acknowledged(runtime_client):  # noqa: F811
+    from sqlalchemy import select
+
+    from app.main import app
+    from app.models.project import Project
+
+    client, factory = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    name = "Read immediately after create"
+
+    async def observe_response(scope, receive, send):
+        async def observe(message):
+            if message["type"] == "http.response.start" and message["status"] == 201:
+                async with factory() as reader:
+                    assert await reader.scalar(select(Project.id).where(Project.name == name))
+            await send(message)
+
+        await app(scope, receive, observe)
+
+    transport = httpx.ASGITransport(app=observe_response)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as observed:
+        response = await observed.post("/api/v1/projects/", headers=headers, json={"name": name})
+    assert response.status_code == 201, response.text
+
+
 async def test_project_recommendations_read_context_over_real_ssh_without_moving_the_project(
     ssh_server, real_backend, monkeypatch,
 ):

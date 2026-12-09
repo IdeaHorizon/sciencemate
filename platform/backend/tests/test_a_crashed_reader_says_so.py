@@ -37,7 +37,11 @@ def _session(channel) -> hs._ProjectHarnessSession:
 
 
 async def test_an_exception_in_the_sink_is_logged_without_destroying_control(caplog):
-    session = _session(_Channel([json.dumps({"type": "transcript", "request_id": "r1", "event": {}}).encode() + b"\n"]))
+    records = [
+        {"type": "transcript", "request_id": "r1", "event": {}},
+        {"type": "result", "request_id": "r1", "data": {"status": "completed"}},
+    ]
+    session = _session(_Channel([json.dumps(record).encode() + b"\n" for record in records]))
 
     async def explode(_event: dict) -> None:
         raise RuntimeError("ingest blew up")
@@ -47,8 +51,8 @@ async def test_an_exception_in_the_sink_is_logged_without_destroying_control(cap
 
     with caplog.at_level(logging.ERROR, logger=hs.logger.name):
         async with session._awaiting("r1", noop, explode, conversation=True) as queue:
-            got = await asyncio.wait_for(queue.get(), timeout=5)
-            assert got['type'] == 'transcript'
+            with pytest.raises(hs.HarnessSessionError, match="could not be ingested"):
+                await session._await_terminal(queue, terminal_types={"result"}, timeout_seconds=2)
             assert not session._reader.done()
     session._reader.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -130,3 +134,49 @@ async def test_an_unreadable_worker_record_means_no_live_worker_not_a_dead_turn(
         got = await manager._adopt_locked("p", "s", owner_user_id="u")
     assert got is None
     assert [r for r in caplog.records if "treating as no live worker" in r.getMessage()]
+
+
+async def test_control_and_live_text_pass_a_blocked_transcript_writer():
+    messages = [
+        {"type": "transcript", "request_id": "turn", "event": {}},
+        {"type": "token_delta", "request_id": "turn", "text": "live"},
+        {"type": "accepted", "request_id": "stop"},
+        {"type": "result", "request_id": "turn", "data": {"status": "cancelled"}},
+    ]
+    session = _session(_Channel([json.dumps(message).encode() + b"\n" for message in messages]))
+    recording = asyncio.Event()
+    release = asyncio.Event()
+    displayed = asyncio.Event()
+
+    async def observe(event):
+        if event["type"] == "transcript":
+            recording.set()
+            await release.wait()
+        elif event["type"] == "token_delta":
+            displayed.set()
+
+    projection = None
+    try:
+        async with session._awaiting("turn", hs._noop_callback, observe, conversation=True) as turn:
+            async with session._awaiting(
+                "stop", hs._noop_callback, hs._noop_callback, conversation=False
+            ) as stop:
+                projection = asyncio.create_task(
+                    session._await_terminal(turn, terminal_types={"result"}, timeout_seconds=2)
+                )
+                await asyncio.wait_for(recording.wait(), timeout=1)
+                await asyncio.wait_for(displayed.wait(), timeout=1)
+                acknowledgement = await session._await_terminal(
+                    stop, terminal_types={"accepted"}, timeout_seconds=1
+                )
+                assert acknowledgement["request_id"] == "stop"
+                assert not projection.done()
+                release.set()
+                result = await projection
+                assert result["data"]["status"] == "cancelled"
+    finally:
+        release.set()
+        if projection is not None:
+            await asyncio.gather(projection, return_exceptions=True)
+        session._reader.cancel()
+        await asyncio.gather(session._reader, return_exceptions=True)

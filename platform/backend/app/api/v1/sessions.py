@@ -33,6 +33,7 @@ from app.schemas.session import (
     SessionInterruptRequest,
     SessionMessagesOut,
     SessionOut,
+    SessionPauseRecovery,
     SessionUpdate,
     ResearchWorkspaceCreate,
     ResearchMigrationResolve,
@@ -49,6 +50,7 @@ from app.services.sessions import (
     get_session,
     require_drive_access,
     require_capability,
+    resume_stale_session,
     session_is_empty,
     session_response,
     set_session_model_backend,
@@ -559,6 +561,17 @@ async def interrupt_session(
     return {"status": "delivered", "deliveredAt": delivered}
 
 
+@router.post("/{project_id}/sessions/{session_id}/pause-recovery", response_model=dict)
+async def recover_session_pause(
+    project_id: str, session_id: str, data: SessionPauseRecovery,
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> dict:
+    project = await require_capability(db, user, project_id, "drive_session")
+    _, abandoned = await resume_stale_session(
+        db, user=user, project=project, session_id=session_id, recovery_id=data.recovery_id,
+    )
+    await db.commit()
+    return {"status": "recovered", "runId": abandoned[0]}
 
 
 @router.post("/{project_id}/sessions/{session_id}/completions/{run_id}/resume", response_model=dict)

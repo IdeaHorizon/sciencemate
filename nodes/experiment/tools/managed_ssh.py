@@ -162,18 +162,6 @@ def _intent_for(
     return (matching[0], records) if len(matching) == 1 else None
 
 
-def _matches(state: Any, intent: dict, result: dict, *, listing: bool = False) -> bool:
-    request = intent["ssh_request"]
-    return bool(
-        re.fullmatch(r"[a-f0-9]{32}", str(result.get("job_id") or ""))
-        and result.get("project_id") == str(state.project_id)
-        and result.get("resource_id") == request["resource_id"]
-        and str(result.get("cwd") or "").endswith("/" + request["cwd"])
-        and result.get("command") == (request["command"][:2000] if listing else request["command"])
-        and result.get("input_manifest_sha256") == request.get("input_manifest_sha256")
-    )
-
-
 def _unresolved(intent: dict, *, can_replay: bool = False) -> dict:
     return _error(
         "ssh_job_unconfirmed",
@@ -214,48 +202,18 @@ def _bind(state: Any, intent: dict, result: dict) -> bool:
     return True
 
 
-async def _find_remote(state: Any, intent: dict, records: list[dict]) -> dict | None:
+async def _submission(state: Any, action: str, intent: dict) -> dict:
     request = intent["ssh_request"]
-    job = ledger.project_jobs(records).get(intent["nonce"]) or {}
-    if external_id := job.get("external_id"):
-        return await _find_bound_status(state, intent, external_id)
-    hint = next(
-        (
-            row.get("ack_job_id")
-            for row in records
-            if row.get("kind") == "job_unknown"
-            and row.get("nonce") == intent["nonce"]
-            and row.get("ack_job_id")
-        ),
-        None,
-    )
-    if hint and (result := await _find_bound_status(state, intent, hint)):
-        return result
-    # The older bridge has no lookup by submission key. Recover only a unique
-    # positive match on the intent-owned cwd. List truncation is never absence.
-    result = await remote_resources.call(state, "jobs", resource_id=request["resource_id"])
-    candidates = [
-        job for job in result.get("jobs", []) if _matches(state, intent, job, listing=True)
-    ]
-    if result.get("status") != "success" or len(candidates) != 1:
-        return None
-    return await _find_bound_status(state, intent, candidates[0]["job_id"])
-
-
-async def _find_bound_status(state: Any, intent: dict, external_id: str) -> dict | None:
-    result = await remote_resources.call(
+    return await remote_resources.call(
         state,
-        "status",
-        resource_id=intent["ssh_request"]["resource_id"],
-        job_id=external_id,
+        action,
+        resource_id=request["resource_id"],
+        command=request["command"],
+        cwd=request["cwd"],
+        timeout=request["timeout"],
+        idempotency_key=intent["nonce"],
+        input_manifest_sha256=request.get("input_manifest_sha256"),
     )
-    if (
-        result.get("status") == "success"
-        and _matches(state, intent, result)
-        and result["job_id"] == external_id
-    ):
-        return result
-    return None
 
 
 async def _collect(state: Any, terminal: dict, request: dict, max_bytes: int) -> dict:
@@ -318,7 +276,7 @@ async def _collect(state: Any, terminal: dict, request: dict, max_bytes: int) ->
 async def _observe(state: Any, intent: dict, result: dict, max_bytes: int) -> dict:
     nonce = intent["nonce"]
     request = intent["ssh_request"]
-    if not _matches(state, intent, result):
+    if result.get("status") != "success" or not result.get("job_id"):
         return _unresolved(intent)
     try:
         bound = _bind(state, intent, result)
@@ -445,8 +403,8 @@ async def status(
         return _error(reason, message, job_id=job_id)
     if terminal := job_settlement.existing_terminal(state, intent["nonce"]):
         return await _terminal_response(state, intent, terminal, max_bytes)
-    result = await _find_remote(state, intent, rows)
-    if result is None:
+    result = await _submission(state, "lookup", intent)
+    if result.get("status") != "success" or not result.get("job_id"):
         bound = ledger.project_jobs(rows).get(intent["nonce"], {}).get("external_id")
         return _unresolved(intent, can_replay=not bound)
     if cancel_reason is not None and result.get("state") in _ACTIVE:
@@ -810,29 +768,9 @@ async def _submit_intent(
 async def _launch(
     state: Any, led: ledger.Ledger, intent: dict, foreground_wait_s: int | None
 ) -> dict:
-    request = intent["ssh_request"]
     nonce = intent["nonce"]
-    resource_id = request["resource_id"]
-    submitted = await remote_resources.call(
-        state,
-        "submit",
-        resource_id=resource_id,
-        command=request["command"],
-        cwd=request["cwd"],
-        timeout=request["timeout"],
-        idempotency_key=nonce,
-        input_manifest_sha256=request.get("input_manifest_sha256"),
-    )
-    if submitted.get("status") != "success" or not _matches(state, intent, submitted):
-        # A service-generated job ID after transport failure is a lookup
-        # hint. Only an identity-checked status reply can bind the job.
-        error = submitted.get("error")
-        hint = (
-            error.get("job_id")
-            if isinstance(error, dict) and error.get("resource_id") == resource_id
-            else None
-        )
-        hint = hint if isinstance(hint, str) and re.fullmatch(r"[a-f0-9]{32}", hint) else None
+    submitted = await _submission(state, "submit", intent)
+    if submitted.get("status") != "success" or not submitted.get("job_id"):
         job = ledger.project_jobs(led.records()).get(nonce) or {}
         if job.get("state") == "intent":
             try:
@@ -841,7 +779,6 @@ async def _launch(
                     f"ssh-job-unknown:{nonce}",
                     scheduler=SCHEDULER,
                     nonce=nonce,
-                    ack_job_id=hint,
                     reason="ssh_ack_unconfirmed",
                 )
             except (OSError, ledger.LedgerError):

@@ -317,6 +317,23 @@ class IngestOutcome:
     emitted_event_ids: tuple[str, ...] = field(default_factory=tuple)
 
 
+async def lock_session_projection(
+    db: AsyncSession, *, tenant_id: str, workspace_id: str, project_id: str, session_id: str,
+) -> SessionProjection | None:
+    """Serialize evidence ingestion and commands that act on that evidence."""
+    # UPDATE takes a write lock on SQLite and a row lock on PostgreSQL.
+    return await db.scalar(
+        update(SessionProjection)
+        .where(
+            SessionProjection.tenant_id == tenant_id, SessionProjection.workspace_id == workspace_id,
+            SessionProjection.project_id == project_id, SessionProjection.session_id == session_id,
+        )
+        .values(next_sequence=SessionProjection.next_sequence, updated_at=SessionProjection.updated_at)
+        .returning(SessionProjection)
+        .execution_options(populate_existing=True)
+    )
+
+
 def _hash_parts(*parts: object) -> str:
     digest = hashlib.sha256()
     for part in parts:
@@ -625,6 +642,8 @@ class TranscriptAdapter:
             }
             if raw.get("model_backend_name"):
                 payload["modelBackendName"] = str(raw["model_backend_name"])
+            if raw.get("parent_dispatch_id"):
+                payload["parentDispatchId"] = str(raw["parent_dispatch_id"])
             return EventDraft(
                 "run.started",
                 EventVisibility.SUMMARY,
@@ -846,6 +865,26 @@ class TranscriptAdapter:
             #（它的 root_step_end 会发 step.completed / step.failed）。
             # 父侧再发一次就是同一个 step 两个结束事件。
             return None
+        if raw_event == "data_progress" and adapter_state.get("nodeType") == "data":
+            stage, status = raw.get("stage"), raw.get("status")
+            step_id = adapter_state.get("rootStepId")
+            if not step_id or not isinstance(stage, str) or not isinstance(status, str):
+                return None
+            if (stage, status) not in {
+                ("mesh_generate", "running"), ("mesh_convert_openfoam", "running"),
+                ("mesh_check_openfoam", "running"), ("mesh_review", "pass"),
+                ("mesh_review", "retrying"), ("mesh_review", "blocked"),
+            }:
+                return None
+            facts = {"stepId": step_id, "activityCode": stage, "status": status}
+            if stage == "mesh_review":
+                for source, field in (("actual_cells", "actualCells"), ("minimum_cells", "minimumCells")):
+                    value = raw.get(source)
+                    if type(value) is int and 0 <= value < 2**53:
+                        facts[field] = value
+                if raw.get("check_status") in ("pass", "fail", "error"):
+                    facts["checkStatus"] = raw["check_status"]
+            return EventDraft("step.progress", EventVisibility.STANDARD, facts, at)
         if raw_event == "tool_call":
             step_id = adapter_state.get("rootStepId")
             if not step_id:
@@ -2209,24 +2248,9 @@ class ExecutionIngestService:
         self, db: AsyncSession, context: IngestContext
     ) -> tuple[SessionProjection, Run]:
         await self._ensure_scope(db, context)
-        # Claim the session's write boundary before checking event identity.
-        # SELECT FOR UPDATE is ignored by SQLite: two readers can both decide
-        # that a source record is new, then race at INSERT. A no-op UPDATE takes
-        # the database write lock on SQLite and a row lock on PostgreSQL, for
-        # the lifetime of this same transaction. Sequence, dedupe and projection
-        # therefore share one owner; no process-local mutex or retry ledger.
-        session = await db.scalar(
-            update(SessionProjection)
-            .where(
-                SessionProjection.tenant_id == context.tenant_id,
-                SessionProjection.workspace_id == context.workspace_id,
-                SessionProjection.project_id == context.project_id,
-                SessionProjection.session_id == context.session_id,
-            )
-            .values(next_sequence=SessionProjection.next_sequence,
-                    updated_at=SessionProjection.updated_at)
-            .returning(SessionProjection)
-            .execution_options(populate_existing=True)
+        session = await lock_session_projection(
+            db, tenant_id=context.tenant_id, workspace_id=context.workspace_id,
+            project_id=context.project_id, session_id=context.session_id,
         )
         if not session:
             raise IngestError("Session scope disappeared during ingest")

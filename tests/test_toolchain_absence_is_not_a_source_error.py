@@ -57,7 +57,7 @@ def _stub_spawn(monkeypatch, status: str, returncode, stderr: bytes = b""):
 
 
 def _no_compiler_anywhere(monkeypatch):
-    monkeypatch.setattr(latex.shutil, "which", lambda name: None)
+    monkeypatch.setattr(latex.shutil, "which", lambda name, **kw: None)
 
 
 async def _compile(tmp_path: Path) -> dict:
@@ -162,7 +162,7 @@ async def test_sandbox_launch_failure_is_not_reported_as_a_missing_toolchain(
         tmp_path, monkeypatch):
     """latexmk 明明在 PATH 上 —— 那就不是"这台机器没装 LaTeX"，别乱扣帽子。"""
     monkeypatch.setattr(latex.shutil, "which",
-                        lambda n: "/usr/bin/latexmk" if n == "latexmk" else None)
+                        lambda n, **kw: "/usr/bin/latexmk" if n == "latexmk" else None)
     _stub_spawn(monkeypatch, "spawn_failed", None,
                 b"bwrap: cannot create namespaces here")
     result = await _compile(tmp_path)
@@ -179,7 +179,7 @@ async def test_a_real_tex_error_still_points_the_model_at_the_source(
         tmp_path, monkeypatch):
     """修完不能把这一类也带走：编译器起来了、跑完了、拒绝了源码 —— 下一步在模型手里。"""
     monkeypatch.setattr(latex.shutil, "which",
-                        lambda n: "/usr/bin/latexmk" if n == "latexmk" else None)
+                        lambda n, **kw: "/usr/bin/latexmk" if n == "latexmk" else None)
     _stub_spawn(monkeypatch, "done", 1, b"! Undefined control sequence.")
     result = await _compile(tmp_path)
 
@@ -195,7 +195,7 @@ async def test_a_real_tex_error_still_points_the_model_at_the_source(
 async def test_cancelled_compile_is_not_called_a_compile_failure(tmp_path, monkeypatch):
     """压平 status 的代价之一：取消会长得像"编译失败"，模型回头去改没毛病的稿子。"""
     monkeypatch.setattr(latex.shutil, "which",
-                        lambda n: "/usr/bin/latexmk" if n == "latexmk" else None)
+                        lambda n, **kw: "/usr/bin/latexmk" if n == "latexmk" else None)
     _stub_spawn(monkeypatch, "cancelled", -9, b"")
     result = await _compile(tmp_path)
     assert "取消" in result["error"] and "LaTeX 编译失败" not in result["error"]

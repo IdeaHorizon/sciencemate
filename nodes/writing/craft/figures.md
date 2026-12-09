@@ -13,7 +13,7 @@ When useful, extract or crop its original figure with ordinary document tools, p
 its observations and translating labels as needed, rather than assuming a complete
 redraw is necessary. A vector plot is still not a recovered numerical data table.
 
-Ordinary quantitative plots may be generated directly with execute_python from the actual source data. Save the reproducible script and checked quantities under paper/analysis/ and matching PDF/PNG outputs from the same plot under manuscript/figures/. Use distinct filenames for new author plots. The dossier lists these as files, not as proof of scientific validity or a completed mechanical/visual audit. Keep units, filtering, denominators and display dimensions explicit. Do not fabricate a figure record. Specialist design and complex diagrams may use the figure service; make a full draft while optional figure work is pending.
+Use the actual source data to check the reported quantities. For a new quantitative plot or a redraw, send that data and its units, filtering, denominators and intended print size to the figure node via request_figures. Publish the reading PDF before waiting. Existing suitable artwork can be reused; Writing does not draw a replacement itself.
 
 For new or defective displays, request_figures passes the original source or a concrete structural specification, the intended comparison, the supported claim and what the reader should learn. Read the returned files and check captions against their actual contents. The service can revise a supplied figure when that is the justified task; do not redraw every asset by default.
 

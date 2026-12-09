@@ -171,21 +171,20 @@ def test_figure_family_skills_are_on_the_shelf():
         assert (skills_root / family / "SKILL.md").is_file(), f"缺图型家族 skill：{family}"
 
 
-# ── writing 侧：作者可委派研究与审读，图表仍有专业服务 ──────────────────────
+# ── Writing 侧：图表、带证据的科学复算及独立审读走各自的入口 ─────────────────
 
 
-def test_writing_has_figure_service_and_normal_research_dispatch(writing):
+def test_writing_has_scoped_figure_science_and_review_dispatch(writing):
     names = {t.name for t in list_tools_for_node("writing", writing.tools, state=None)}
     assert [n for n in names if n.startswith("autoplot")] == [], (
         "画图工具已收回 —— 需求方提需求，不自己画"
     )
     assert "request_figures" in names, "图表请求仍可由框架带上简报与版式要求"
-    assert "run_node" in names, "作者需要正常委派补证据、研究和独立审读"
-    assert "execute_python" in names, "作者必须能核对实际文件和复算已有数据"
-    assert {"postprocess", "literature", "analysis", "derivation", "experiment", "_reviewer"}.issubset(
-        writing.callable_nodes
-    )
-    assert "*" not in writing.callable_nodes, "可委派研究不等于任意角色授权"
+    assert "read_writing_source" in names, "作者仍可核对实际文件"
+    assert "consult_scientific_evidence" in names, "需要复算已有结果时委派 Analysis"
+    assert "referee_review" in names, "作者仍可请求独立审读"
+    assert names.isdisjoint({"run_bash", "run_node", "execute_python"})
+    assert set(writing.callable_nodes) == {"postprocess", "analysis", "_reviewer"}
 
 
 def test_writing_prompt_teaches_the_new_path(writing):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ from core import jobs
 from core.artifact_capabilities import save_typed_artifact
 from core.llm import framework_notice_body
 from core.state import State
-from core.workspace_runtime import mutation, refresh_context
+from core.workspace_runtime import artifact_write_lock, locks_for, mutation, refresh_context
 
 
 @pytest.fixture
@@ -44,6 +45,32 @@ def states(tmp_path, monkeypatch):
         State.new("hypothesis", tmp_path / f"chat-{i}", project_id="p", project_worktree=root)
         for i in range(2)
     ]
+
+
+def test_artifact_locks_use_native_io_paths_without_changing_the_lock_key(states, tmp_path, monkeypatch):
+    from core.ledger import RecordStore
+
+    state = states[0]
+    root = state.project_worktree
+    with monkeypatch.context() as ordinary_paths:
+        ordinary_paths.setattr("shared.lib.filesystem.io_path", Path)
+        normal_locks = locks_for(root)
+    published_locks = tmp_path / "native-lock-directory"
+
+    def native_path(path):
+        assert path == normal_locks
+        return published_locks
+
+    monkeypatch.setattr("shared.lib.filesystem.io_path", native_path)
+    source = root / ".research/records.jsonl"
+    key = hashlib.sha256(str(source.resolve()).encode()).hexdigest()
+    with artifact_write_lock(state):
+        assert (published_locks / "artifacts" / (key + ".lock")).is_file()
+        assert (published_locks / ".workspace-gate").is_file()
+    artifact_id = "writing-probe"
+    marker = RecordStore(root, source)._transaction_marker(artifact_id)
+    assert marker.parent == published_locks / "native-transactions"
+    assert marker.name == hashlib.sha256(artifact_id.encode()).hexdigest()
 
 
 def test_fresh_chat_sees_evidence_identity_version_and_existing_project_job(states):

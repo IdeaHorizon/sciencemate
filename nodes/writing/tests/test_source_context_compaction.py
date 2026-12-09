@@ -66,7 +66,8 @@ def _append_read(state, messages, result, *, tool="read_writing_source", call_id
                      LLMMessage(role="tool", name=tool, tool_call_id=call_id, content=body)])
     view = context_view.get(state)
     view.note_result(tool_name=tool, args=args, tool_call_id=call_id, content=body,
-                     turn=1, replayable=True, ok=True)
+                     turn=1, replayable=tool != "execute_python",
+                     ok=result.get("status") == "success")
     return view.entries[call_id]["result_ref"]
 
 
@@ -110,6 +111,48 @@ async def _refresh(state, harness, messages, turn=2):
     hook = get_loop_hook("writing_source_context")
     messages.extend(await run_on_turn_start([hook], HookContext(harness, state, messages, turn)))
     return _snapshot(messages)
+
+
+@pytest.mark.asyncio
+async def test_python_stdout_remains_available_to_the_author_after_compaction_and_resume(tmp_path):
+    from core.agent_loop import _persist_messages_checkpoint, load_messages_checkpoint
+
+    state, _, _, harness = _fixture(tmp_path)
+    task = LLMMessage(role="user", content="Add the fixed-period result and its LaTeX label.")
+    messages = [LLMMessage(role="system", content="Scientific author"), task]
+    result = {
+        "status": "success",
+        "returncode": 0,
+        "stdout_tail": "Fixed-period comparison: 18.625 meV\n",
+    }
+    reference = _append_read(state, messages, result, tool="execute_python",
+                             args={"code": "print(comparison)"})
+    _append_read(state, messages, {"status": "error", "stdout_tail": "Partial output: 81 meV"},
+                 tool="execute_python", call_id="failed", args={"code": "raise ValueError"})
+    await run_on_turn_end(_hooks(), HookContext(harness, state, messages, 1))
+
+    messages.extend(LLMMessage(role="assistant", content="Later editorial work. " * 1800)
+                    for _ in range(10))
+    messages.extend(await run_on_turn_start(_hooks(), HookContext(harness, state, messages, 11)))
+    compacted = await summarizer.run_summarizer(
+        harness, state, messages, ArithmeticOnlySummary(), 11, summarizer.estimate_tokens(messages),
+    )
+    assert task in compacted
+    assert not any(m.role == "tool" and m.name == "execute_python" for m in compacted)
+
+    _persist_messages_checkpoint(state, compacted, turn=11)
+    restored = State.reopen(
+        "writing", state.root.parent, state.run_id, project_worktree=state.project_worktree,
+    )
+    resumed, _ = load_messages_checkpoint(restored)
+    snapshot, _ = await _refresh(restored, harness, resumed, 12)
+
+    assert snapshot["source_excerpts"] == []
+    assert len(snapshot["recent_python_results"]) == 1
+    output = snapshot["recent_python_results"][0]
+    assert output["result_ref"] == reference
+    assert output["stdout_excerpt"] == result["stdout_tail"]
+    assert json.loads(context_view.get(restored).read_result(reference)["content"]) == result
 
 
 @pytest.mark.asyncio

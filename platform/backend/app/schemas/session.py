@@ -48,6 +48,10 @@ class SessionUpdate(ApiModel):
     model_backend_id: str | None = None
 
 
+class SessionPauseRecovery(ApiModel):
+    recovery_id: str = Field(min_length=1, max_length=256)
+
+
 class SessionArchiveOut(ApiModel):
     """收起会话的结果。**做了哪一件必须说出来**——空会话是被删掉的，不是归档的。
 
@@ -133,6 +137,11 @@ class AnswerAffordanceOut(ApiModel):
     degraded: str | None = None
 
 
+class PauseRecoveryOut(ApiModel):
+    id: str
+    message: str
+
+
 class ExecutionViewOut(ApiModel):
     """一个会话/一条 run 此刻的局面 —— 后端现算，前端只渲染。
 
@@ -147,6 +156,7 @@ class ExecutionViewOut(ApiModel):
     error: dict[str, Any] | None = None
     can_stop: bool
     completions: list[dict[str, Any]] = Field(default_factory=list)
+    pause_recovery: PauseRecoveryOut | None = None
     label: str
     run_id: str | None = None
     since: str | None = None

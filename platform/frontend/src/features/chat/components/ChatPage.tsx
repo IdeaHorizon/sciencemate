@@ -22,6 +22,7 @@ function ChatFailure({ failure }: { failure: ChatFailurePresentation }) {
  * messages yet, the greeting and a one-line description sit above the composer.
  */
 export function ChatPage({
+  sessionKey,
   messages,
   draft,
   setDraft,
@@ -45,6 +46,7 @@ export function ChatPage({
   canInterject,
   onLongPaste,
 }: {
+  sessionKey: string;
   messages: ChatMessage[];
   draft: string;
   setDraft: (v: string) => void;
@@ -80,8 +82,9 @@ export function ChatPage({
   return (
     <div className="chat-area">
       <ChatMessages
+        key={sessionKey}
+        sessionKey={sessionKey}
         messages={realMessages}
-        sending={sending}
         artifacts={artifacts}
         onArtifactClick={onArtifactClick}
         onConceptClick={onConceptClick}

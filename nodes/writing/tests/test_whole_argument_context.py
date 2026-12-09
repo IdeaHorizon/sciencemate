@@ -67,6 +67,56 @@ def test_initial_auto_priority_is_whole_argument_but_explicit_focused_stays_loca
     assert build_review_request(state, scope="focused", **arguments)["kind"] == "focused"
 
 
+@pytest.mark.parametrize("source_only", [True, False])
+def test_review_claim_reader_keeps_assigned_version_even_after_author_edits(tmp_path, source_only):
+    from nodes.writing.tools.w_claims import build_final_claim_targets, read_claim_context
+    from nodes.writing.tools.w_deliver import manuscript_content
+
+    author = _bound_author(tmp_path)
+    root = author.project_worktree
+    rel = "paper/manuscript/sections/results.tex"
+    live = root / rel
+    live.write_bytes(b"\\section{Results}\r\nVersion one uses 12 observations.\r\n")
+    archive = root / "paper/review_snapshots/test/project"
+    captured = archive / rel
+    captured.parent.mkdir(parents=True)
+    captured.write_bytes(live.read_bytes())
+    entry = {"path": rel, "sha256": "sha256:" + hashlib.sha256(captured.read_bytes()).hexdigest()}
+    targets = build_final_claim_targets(author)
+    assigned = next(t["id"] for t in targets if "12 observations" in t["text"])
+    assert len(targets) > 1
+    metadata = {"deliverable": False, "final_claim_targets": targets,
+                "source_manifest": {"files": [entry]},
+                "review_request": {"kind": "focused", "requested_target_ids": [assigned]}}
+    if source_only:
+        metadata["source_snapshots"] = [{**entry, "snapshot_path": str(captured)}]
+    else:
+        metadata["frozen_inputs_root"] = str(archive)
+    subject = author.save_artifact("manuscript", "claim_version", manuscript_content(author),
+                                   metadata=metadata)
+    reviewer = _reviewer(author)
+    reviewer.hook_state["node_inputs"] = {"artifact_id": subject["id"], "subject_version": subject["version"]}
+    live.write_text("Later editable version uses 45 observations.")
+    assert "45 observations" in read_claim_context(author, targets=[str(live)])["targets"][0]["content"]
+    default = read_claim_context(reviewer)
+    assert [t["id"] for t in default["targets"]] == [assigned]
+    assert default["subject"]["content_hash"] == author.read_artifact(subject["id"])["content_hash"]
+    for path in (rel, str(live), str(captured)):
+        result = read_claim_context(reviewer, targets=[{"path": path, "start_line": 2, "end_line": 2}])
+        assert not result["reading_errors"]
+        assert result["targets"][0]["content"].strip() == "Version one uses 12 observations."
+        assert result["_source_observations"][0]["sha256"] == entry["sha256"].split(":")[1]
+    captured.write_bytes(b"Changed archived bytes")
+    unverified = read_claim_context(reviewer, targets=[rel], evidence=[str(live)])
+    assert unverified["reading_errors"] and not unverified["targets"]
+    assert "45 observations" in unverified["evidence"][0]["content"]
+    replacement = author.save_artifact("manuscript", "claim_version", manuscript_content(author),
+                                       metadata=metadata)
+    assert replacement["id"] == subject["id"] and replacement["version"] != subject["version"]
+    assert not read_claim_context(reviewer, targets=[str(live)])["targets"]
+    assert "version" in asyncio.run(_read_argument_context(reviewer))["error"]
+
+
 def test_no_fake_argument_is_created_before_an_actual_manuscript_exists(tmp_path):
     state, _, manuscript = _state(tmp_path)
     (manuscript / "main.tex").unlink()

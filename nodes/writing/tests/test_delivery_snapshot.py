@@ -168,12 +168,16 @@ def test_author_edits_working_notes_and_publishes_a_new_version(tmp_path, proces
     working = paper_dir(state) / "author_notes.md"
     revised = working.read_text() + "\nA clarification following review.\n"
     code = f"""
+import errno
 from pathlib import Path
 for published in {[str(archived), str(report)]!r}:
     try:
         Path(published).write_text('Updated author note')
-    except PermissionError:
-        pass
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+    else:
+        raise AssertionError("published delivery must remain read-only")
 Path({str(working)!r}).write_text({revised!r})
 """
     arguments = {"code": code} if process_tool == "execute_python" else {"cmd": shlex.join([sys.executable, "-c", code])}

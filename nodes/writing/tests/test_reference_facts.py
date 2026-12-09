@@ -7,7 +7,6 @@ import pytest
 
 from nodes.writing.tests.test_w_rebuild import _pages, _state
 from nodes.writing.tools import w_bib
-from nodes.writing.tools.w_common import fragment_problems
 from nodes.writing.tools.w_render import hard_lines
 
 
@@ -65,9 +64,8 @@ def test_nested_title_is_not_truncated():
     assert w_bib._fields('title={{ASTRA-SIM}: A simulator}, year={2020}')["title"] == "{ASTRA-SIM}: A simulator"
 
 
-def test_agent_research_terms_do_not_fail_fragment_or_fixture(tmp_path):
+def test_agent_research_terms_do_not_fail_rendered_text_checks(tmp_path):
     text = "The orchestrator adapts each artifact in the agent harness. 调度器与审计是研究对象。"
-    assert fragment_problems(text) == []
     st = _state(tmp_path)
     pages = _pages(st)
     pages[1] += "\n" + text

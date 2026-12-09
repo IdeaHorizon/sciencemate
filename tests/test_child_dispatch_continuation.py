@@ -1073,3 +1073,28 @@ async def test_interrupted_literature_search_preserves_only_confirmed_evidence(
         assert result["code"] == expected
         if not recorded:
             assert result["status"] == "error" and "total" not in result and "papers" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["checkpoint", "terminal_receipt"])
+async def test_unrecoverable_child_closes_parent_exchange_without_replaying(bound_pair, missing):
+    from core.conversation_store import reconcile_reentrant_calls, unresolved_tool_calls
+
+    parent, child, messages, _ = bound_pair
+    if missing == "checkpoint":
+        (child.root / "messages_checkpoint.json").unlink()
+        child.append_transcript("tool_call", tool_name="read_file")
+    else:
+        child.append_transcript("run_end", status="completed")
+    transcript = child.transcript_path.read_bytes()
+
+    await reconcile_reentrant_calls(parent, messages, turn=3)
+
+    receipt = json.loads(next(m.content for m in messages if m.tool_call_id == "same-call"))
+    assert receipt["error_code"] == "child_continuation_unavailable"
+    assert receipt["child_run_id"] == child.run_id
+    assert receipt["physical_outcome"] == "unconfirmed"
+    assert receipt["do_not_resubmit"] is True
+    assert not unresolved_tool_calls(messages)
+    assert child.transcript_path.read_bytes() == transcript
+    assert len(list(parent.root.parent.iterdir())) == 2

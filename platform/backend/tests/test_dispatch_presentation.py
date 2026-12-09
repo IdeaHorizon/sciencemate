@@ -32,6 +32,16 @@ def test_new_and_old_workers_have_one_text_free_dispatch_contract(raw_event, nod
     assert draft.visibility.value == "summary"
 
 
+def test_child_start_retains_the_parent_dispatch_identity():
+    draft = TranscriptAdapter().adapt({
+        "event": "run_start", "at": AT, "node_type": "experiment",
+        "parent_dispatch_id": "disp-1",
+    }, context=_context(), adapter_state={"owningTranscript": False}, event_id="event-1")
+    assert draft.kind == "run.started"
+    assert draft.payload["parentDispatchId"] == "disp-1"
+    assert draft.payload["owningRun"] is False
+
+
 @pytest.mark.parametrize("source", [{}, {"rawEvent": "node_dispatch_announced"}])
 @pytest.mark.asyncio
 async def test_history_api_upgrades_persisted_dispatch_without_mutating_evidence(

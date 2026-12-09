@@ -12,8 +12,8 @@ HELP = """\
 可用命令：
   /exit / /quit            退出（自动保存对话）
   /stop                    🛑 停止当前一轮（orchestrator 本轮 + 所有运行中子节点）
-  /status                  一次性 dump 项目状态
-  /reset                   清空对话历史（memory + KB 保留）
+  /status                  一次性 dump 项目状态（含执行入口是否被未确认旧动作锁住）
+  /reset                   清空对话历史（memory + KB 保留）—— 解锁「未确认旧动作」闸的常用出路
   /undo                    撤销最近一次 artifact 覆盖（覆盖前那版写回为新一版）
   /attach <path>           把本地文件交进项目工作区 sources/（模型每轮自动看到）
   /answer <text>           答复正在等输入的后台子节点（后台 run pause 时用）
@@ -23,6 +23,10 @@ HELP = """\
   /continuous on|off       切**自动续轮**（跑完一轮自己接着跑）；on 会把档位一并提到 continuous
   /skip-dreaming           跳过本次 dreaming pending
   /help                    显示这段说明
+
+若看到【阻塞】执行入口已锁：不是还在算，是上次中断的结果没收上来。
+  - 本会话：/reset 后重派任务
+  - 或 /exit，再用 --session <新id> 开干净对话（盘上文件保留）
 
 直接输入文字 → 走 orchestrator agent loop。
 多行粘贴：整段粘进来会作为**一条**消息，末尾按一次 Enter 才提交（内部换行保留）。
@@ -70,7 +74,10 @@ async def _handle_slash(text: str, state: State, messages: list[LLMMessage]) -> 
     if text == "/help":
         terminal._emit_above_prompt(HELP)
     elif text == "/status":
-        terminal._emit_above_prompt(await runtime._cmd_status(state))
+        status = await runtime._cmd_status(state)
+        gate_lines = terminal.execution_gate_status_lines(state, messages)
+        terminal._emit_above_prompt(status + "\n" + "\n".join(gate_lines))
+        terminal.emit_execution_gate_notice(state, messages, force=True)
     elif text in ("/stop", "/abort"):
         if runtime._continuous_loop(state):
             runtime._set_continuous_loop(state, False)
@@ -87,6 +94,7 @@ async def _handle_slash(text: str, state: State, messages: list[LLMMessage]) -> 
         terminal._emit_above_prompt(await runtime._cmd_answer(text[len("/answer ") :].strip()))
     elif text == "/reset":
         terminal._emit_above_prompt(runtime._cmd_reset(state, messages))
+        terminal.track_execution_gate({})  # 对话清掉后闸跟踪一并清
         runtime._save_conversation(state, messages)
     elif text.startswith("/btw "):
         payload = text[5:].strip()

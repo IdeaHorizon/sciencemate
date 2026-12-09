@@ -21,7 +21,6 @@ import asyncio
 import copy
 import json
 import logging
-import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import OperationalError
 
 from app.config import DataRootError, data_root
+from app.database import is_sqlite_busy
 from app.models.execution import ExecutionEvent
 from app.services.execution_ingest import (
     LOCAL_RECORD_IDENTITY_PREFIX,
@@ -374,19 +374,11 @@ async def commit_transcript_wrapper(db: AsyncSession, *, harness_states: dict[st
             await db.commit()
         except BaseException as exc:
             await db.rollback()
-            original = exc.orig if isinstance(exc, OperationalError) else None
-            code = getattr(original, "sqlite_errorcode", 0) or 0
-            busy = (isinstance(original, sqlite3.OperationalError)
-                    and db.get_bind().dialect.name == "sqlite"
-                    and ((code & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-                         or str(original).lower() in {
-                             "database is locked", "database table is locked",
-                             "database schema is locked"}))
-            if not busy:
+            if not isinstance(exc, OperationalError) or not is_sqlite_busy(exc) or db.get_bind().dialect.name != "sqlite":
                 raise
             if attempt >= 3 and not wait_for_writer:
                 raise TranscriptWritePendingError(
-                    exc.statement, exc.params, original, hide_parameters=True,
+                    exc.statement, exc.params, exc.orig, hide_parameters=True,
                 ) from exc
             logger = logging.getLogger(__name__)
             report = logger.warning if attempt < 4 else logger.debug

@@ -283,8 +283,13 @@ def _index_text(dossier: dict, max_chars: int) -> str:
     if dossier.get("withheld_figures"):
         lines.append(f"## 不能当真图用的图：{len(dossier['withheld_figures'])} 个（part='figures' 末尾有原因与修法）")
     lines.append("\n## 未自动索引（原件仍可直接读取）")
-    lines.extend(f"- {d['path']}: {d['reason']}" for d in dossier.get("unindexed", []))
-    lines.append("索引不证明主张成立，也不限制项目访问；用 read_writing_source / read_file / execute_python 核查原件。")
+    for item in dossier.get("unindexed", []):
+        path = item["path"]
+        note = ("ZIP 不是文本。若这是用户指定的 LaTeX 工程或模板，直接调用 "
+                f"configure_manuscript_project(source_path={path!r})"
+                if Path(path).suffix.lower() == ".zip" else item["reason"])
+        lines.append(f"- {path}: {note}")
+    lines.append("索引不证明主张成立；用 read_writing_source 或 read_file 核查原件。")
     return clip("\n".join(lines), max_chars)
 
 

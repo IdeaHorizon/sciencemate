@@ -34,6 +34,7 @@ import {
   fetchSessionDiagnostics,
   interruptRun,
   resumeSessionCompletion,
+  recoverSessionPause,
   resetSessionConversation,
   undoLastSessionWrite,
   setProjectDefaultModel,
@@ -64,6 +65,7 @@ import {
 } from "../lib/session-presentation";
 import type { ResearchSession } from "../types";
 import { canUseComposer, sessionInputPlan } from "../lib/answer-affordance";
+import { pendingReview, reviewPresentation } from "../lib/pending-review";
 import { latestContextWindow } from "../lib/context-window";
 import { runFreshSessionPublish } from "../lib/publish-error-policy";
 import { canKeepCachedSession } from "@/lib/remote-runtime";
@@ -398,6 +400,12 @@ export function SessionWorkspace({
     onSuccess: () => { void queryClient.invalidateQueries({ queryKey: qk.sessionsPrefix(projectId) }); },
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "继续处理失败", en: "Could not continue" })),
   });
+  const pauseRecoveryMutation = useMutation({
+    mutationFn: (recoveryId: string) => recoverSessionPause(projectId, sessionId, recoveryId),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: qk.sessionsPrefix(projectId) }),
+    onError: (error) => pushError(error instanceof Error ? error.message
+      : t({ zh: "暂时无法恢复会话", en: "Could not recover the session" })),
+  });
   const stopMutation = useMutation({
     mutationFn: (runId: string) => interruptRun(runId),
     onSuccess: () => {
@@ -535,7 +543,7 @@ export function SessionWorkspace({
   const openResearchTab = useWorkspacePanel((state) => state.openResearch);
   const openPanelFile = useWorkspacePanel((state) => state.openFile);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [inspectorFocus, setInspectorFocus] = useState<{ nodeType: string; nonce: number } | null>(null);
+  const [inspectorFocus, setInspectorFocus] = useState<{ nodeType: string; stepId?: string; nonce: number } | null>(null);
   // 打开右栏并定位 —— 每一处渲染节点卡的地方都用这一个，别各写一遍
   // （漏传的那一处就是死卡片）。
   // 定位到**这一次**派发，不是最后一张同类卡（见 SessionInspectorPanel
@@ -688,6 +696,22 @@ export function SessionWorkspace({
   // 卡片画在哪条消息下面，由 `sessionInputPlan` 一并算出（anchorMessageId）——
   // 它和"画不画"是同一个判断的两面，分开算就会出现"藏了消息、没出现卡片"。
   const pauseAnchorMessageId = inputPlan?.kind === "prompt" ? inputPlan.anchorMessageId : null;
+  const currentReview = session && pendingReview(session);
+  const reviewId = currentReview && reviewPresentation(currentReview);
+  const requestedReview = useSearchParams().get("review");
+  const reviewRef = useRef<HTMLDivElement>(null);
+  const lastFocusedReview = useRef<string | null>(null);
+  useEffect(() => {
+    if (!requestedReview) {
+      lastFocusedReview.current = null;
+      return;
+    }
+    if (inputPlan?.kind !== "prompt" || requestedReview !== reviewId
+        || lastFocusedReview.current === requestedReview || !reviewRef.current) return;
+    lastFocusedReview.current = requestedReview;
+    reviewRef.current.focus({ preventScroll: true });
+    reviewRef.current.scrollIntoView({ block: "center", behavior: "instant" });
+  }, [inputPlan?.kind, pauseAnchorMessageId, requestedReview, reviewId]);
 
   useEffect(() => {
     // A persisted-message refresh can race the active POST observer. Never let
@@ -748,6 +772,7 @@ export function SessionWorkspace({
    * 事：这个标签页此刻正在发送（`chat.sending`）。
    */
   const view = session.execution;
+  const pauseRecovery = view.pauseRecovery;
   const waitingForInput = view.waitingOn?.kind === "human"
     || view.waitingOn?.kind === "permission";
   const backgroundRunActive = Boolean(
@@ -863,12 +888,14 @@ export function SessionWorkspace({
    * 这两件事此前搅在一起，各写一遍，其中一遍是坏的。
    */
   const answerPrompt = inputPlan?.kind === "prompt" ? (
-    <HumanInputPrompt
-      key={`pause-${inputPlan.pause.offerId ?? inputPlan.anchorMessageId ?? "tail"}`}
-      pause={inputPlan.pause}
-      submitting={false}
-      onAnswer={answerHuman}
-    />
+    <div ref={reviewRef} tabIndex={-1}>
+      <HumanInputPrompt
+        key={`pause-${inputPlan.pause.offerId ?? inputPlan.anchorMessageId ?? "tail"}`}
+        pause={inputPlan.pause}
+        submitting={false}
+        onAnswer={answerHuman}
+      />
+    </div>
   ) : null;
 
   return (
@@ -1016,6 +1043,7 @@ export function SessionWorkspace({
         }}
       >
         <ChatPage
+          sessionKey={`${projectId}:${sessionId}`}
           messages={chat.messages}
           draft={draft}
           setDraft={setDraft}
@@ -1130,6 +1158,16 @@ export function SessionWorkspace({
             />
           )}
         >
+          {pauseRecovery && (
+            <div className="chat-inline-error" role="status">
+              <strong>{t({ zh: "原审核已中断", en: "Review interrupted" })}</strong>
+              <span>{pauseRecovery.message}</span>
+              <button type="button" className="btn-secondary" disabled={pauseRecoveryMutation.isPending}
+                onClick={() => pauseRecoveryMutation.mutate(pauseRecovery.id)}>
+                {t({ zh: "继续此会话", en: "Continue this session" })}
+              </button>
+            </div>
+          )}
           {(view.completions ?? []).map((completion) => (
             <div key={completion.runId} className="chat-inline-error" role="status">
               <strong>{t({ zh: "交付尚未核实", en: "Delivery needs verification" })}</strong>

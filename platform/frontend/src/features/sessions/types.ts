@@ -79,6 +79,7 @@ export interface RunExecutionView {
  */
 export interface SessionExecutionView extends RunExecutionView {
   completions?: { runId: string; notice: string | null; canResume: boolean; recoverable: boolean }[];
+  pauseRecovery?: { id: string; message: string };
   answer: AnswerAffordance;
 }
 

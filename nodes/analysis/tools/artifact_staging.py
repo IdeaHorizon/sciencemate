@@ -8,6 +8,7 @@ from core.state import State
 
 _ARTIFACT_DRAFT_FILES = {
     "research_plan": "research_plan.md",
+    "seed_research_plan": "seed_research_plan.md",
     "analysis_research_overview": "analysis_research_overview.md",
     "hypothesis_innovation_report": "hypothesis_innovation_report.md",
     "analysis_output_validation": "analysis_output_validation.md",

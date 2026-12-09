@@ -124,36 +124,6 @@ entries:
   - file: nodes/writing/tools/w_claims.py
     class: B
     why: 读取原论断来源失败时报告原始错误。
-  - file: nodes/writing/tools/w_deliver.py
-    class: B
-    why: 未完成的独立审读可读，不能据其出具完整审读收据。
-  - file: nodes/writing/tools/w_render.py
-    class: B
-    why: 已有原生工程时保留其实际可编辑入口。
-  - file: nodes/writing/tools/w_render.py
-    class: B
-    why: 已写入的论文入口保持可编辑，生成骨架不能覆盖它。
-  - file: nodes/writing/tools/w_render.py
-    class: C
-    why: 缺失选中的主文件时返回工程和路径。
-  - file: nodes/writing/tools/w_render.py
-    class: C
-    why: 没有可编译源文件时保留源稿交付路径。
-  - file: nodes/writing/tools/w_render.py
-    class: C
-    why: 运行新测量要求标明组、输入和计算程序。
-  - file: nodes/writing/tools/w_render.py
-    class: C
-    why: 无法读取实际 PDF 页时报告原错误。
-  - file: nodes/writing/tools/w_render.py
-    class: B
-    why: 文本与物理页无法对齐时不出具页级证据。
-  - file: nodes/writing/tools/w_render.py
-    class: B
-    why: 读取期间 PDF 已改变时废弃过期的页证据。
-  - file: nodes/writing/tools/w_render.py
-    class: C
-    why: 短语定位的输入是字符串数组。
   - file: shared/tools/library/artifacts_extra.py
     class: B
     why: Reviewed artifact changed before freeze; re-read the current version so an old review cannot freeze new evidence.
@@ -1215,11 +1185,6 @@ entries:
   - file: nodes/writing/tools/w_brief.py
     class: C
     why: outline 不是对象或 parts 为空 —— 调用形状。
-  - file: nodes/writing/tools/w_deliver.py
-    class: B
-    why: >-
-      submit_manuscript 的阻塞项：没简报/渲染未成功/硬线未过/没审读报告/审读结论针对的是另一版 PDF/没作者备注。
-      每一条都是「交付记录不完整」，force+reason 可越过并记进记录。
   - file: nodes/writing/tools/w_dossier.py
     class: C
     why: read_dossier 的 part 不在五种之一。
@@ -1229,30 +1194,6 @@ entries:
   - file: nodes/writing/tools/w_dossier.py
     class: C
     why: read_dossier(part=search) 没给 query。
-  - file: nodes/writing/tools/w_draft.py
-    class: B
-    why: 起草前必须有简报。
-  - file: nodes/writing/tools/w_draft.py
-    class: B
-    why: 起草前必须有提纲。
-  - file: nodes/writing/tools/w_draft.py
-    class: C
-    why: 部件不在体裁里。
-  - file: nodes/writing/tools/w_draft.py
-    class: B
-    why: 提纲里没有这个部件 —— 先补提纲，主张要有卷宗证据。
-  - file: nodes/writing/tools/w_draft.py
-    class: C
-    why: 有界起草调用没有返回内容（模型服务的物理事实）。
-  - file: nodes/writing/tools/w_draft.py
-    class: B
-    why: revise_section 的目标片段还不存在 —— 先 draft_section。
-  - file: nodes/writing/tools/w_figures.py
-    class: B
-    why: 派图前必须有简报 —— 语言与命名政策从简报灌进请求。
-  - file: nodes/writing/tools/w_figures.py
-    class: C
-    why: 请求缺 intent、示意图缺 spec、或不是对象 —— 调用形状；图表服务不该猜结构。
   - file: nodes/writing/tools/w_referee.py
     class: B
     why: 审读前必须有简报（rubric 要对着用户要求）。
@@ -1265,15 +1206,6 @@ entries:
   - file: nodes/writing/tools/w_referee.py
     class: C
     why: 审读官没有返回合法 JSON（模型输出格式事实），附原文前 1500 字。
-  - file: nodes/writing/tools/w_render.py
-    class: B
-    why: 渲染前必须有简报（标题、作者、体裁决定模板）。
-  - file: nodes/writing/tools/w_render.py
-    class: C
-    why: LaTeX 编译失败 —— 物理事实，收据带 file:line 的错误。
-  - file: nodes/writing/tools/w_render.py
-    class: B
-    why: read_pages 前必须先 render_manuscript（pages.txt 是渲染的产物）。
 
   # ── PR#1050 冻结批（2026-09-22）：owner lujy 在 ──────────────────────────
   #    nodes/experiment/docs/refusal_registry_batch_0922_entries.yaml 逐条分类，
@@ -2672,6 +2604,12 @@ entries:
   - file: nodes/writing/tools/w_author.py
     class: C
     why: "The guidance loader can only open a topic it supplies."
+  - file: nodes/writing/tools/w_author.py
+    class: C
+    why: "A scientific consultation requires a question and a source file or artifact ID."
+  - file: nodes/writing/tools/w_author.py
+    class: A
+    why: "A source file forwarded to Analysis must resolve within Writing's permitted roots."
   - file: nodes/writing/tools/w_bib.py
     class: A
     why: "The bibliography selected for writing must be inside the project."
@@ -2699,6 +2637,32 @@ entries:
   - file: nodes/writing/tools/w_claims.py
     class: A
     why: "Reading selected source files has a per-call file budget."
+  - file: nodes/writing/tools/w_format.py
+    class: C
+    why: "Bundled assets must be readable and match their source record before preparation."
+  - file: nodes/writing/tools/w_format.py
+    class: A
+    why: "A downloaded formatting resource must meet the project access and transfer constraints."
+  - file: nodes/writing/tools/w_format.py
+    class: C
+    why: "Preparing a TMLR submission requires the actual TMLR style."
+  - file: nodes/writing/tools/w_format.py
+    class: C
+    why: "A failed native project preparation cannot return a successfully prepared template."
+  - file: nodes/writing/tools/w_deliver.py
+    class: B
+    why: 未完成的独立审读可读，不能据其出具完整审读收据。
+  - file: nodes/writing/tools/w_deliver.py
+    class: B
+    why: >-
+      submit_manuscript 的阻塞项：没简报/渲染未成功/硬线未过/没审读报告/审读结论针对的是另一版 PDF/没作者备注。
+      每一条都是「交付记录不完整」，force+reason 可越过并记进记录。
+  - file: nodes/writing/tools/w_figures.py
+    class: A
+    why: 派图时只转交可定位且在授权范围内的来源文件。
+  - file: nodes/writing/tools/w_figures.py
+    class: C
+    why: 请求缺 intent、示意图缺 spec、或不是对象 —— 调用形状；图表服务不该猜结构。
   - file: nodes/writing/tools/w_deliver.py
     class: A
     why: "A review credential must come from the project's own child run."
@@ -2729,18 +2693,18 @@ entries:
   - file: nodes/writing/tools/w_deliver.py
     class: C
     why: "A source-only export needs nonempty LaTeX source bytes."
-  - file: nodes/writing/tools/w_format.py
+  - file: nodes/writing/tools/w_deliver.py
     class: C
-    why: "Bundled assets must be readable and match their source record before preparation."
-  - file: nodes/writing/tools/w_format.py
-    class: A
-    why: "A downloaded formatting resource must meet the project access and transfer constraints."
-  - file: nodes/writing/tools/w_format.py
+    why: "The delivery request must choose between a source-only export and a verified PDF pair."
+  - file: nodes/writing/tools/w_deliver.py
     class: C
-    why: "Preparing a TMLR submission requires the actual TMLR style."
-  - file: nodes/writing/tools/w_format.py
-    class: C
-    why: "A failed native project preparation cannot return a successfully prepared template."
+    why: "A ZIP that cannot be prepared or opened cannot supply an independent build receipt."
+  - file: nodes/writing/tools/w_deliver.py
+    class: B
+    why: "A build receipt must refer to the manuscript and PDF present after independent verification."
+  - file: nodes/writing/tools/w_deliver.py
+    class: B
+    why: "The ZIP registered for delivery must have the same hash as the independently rebuilt ZIP."
   - file: nodes/writing/tools/w_project.py
     class: C
     why: "Source path aliases must be strings."
@@ -2759,6 +2723,36 @@ entries:
   - file: nodes/writing/tools/w_project.py
     class: A
     why: "An invalid or unsafe import leaves the original source intact."
+  - file: nodes/writing/tools/w_project.py
+    class: C
+    why: "The import role must identify a template or an existing manuscript."
+  - file: nodes/writing/tools/w_project.py
+    class: A
+    why: "The selected TeX entry must be a real file inside the imported project."
+  - file: nodes/writing/tools/w_reading_copy.py
+    class: B
+    why: "A reading preview for a template must reflect an authored draft."
+  - file: nodes/writing/tools/w_reading_copy.py
+    class: C
+    why: "The preview compiler needs a nonempty TeX entry."
+  - file: nodes/writing/tools/w_reading_copy.py
+    class: C
+    why: "Preview markers support only the declared languages."
+  - file: nodes/writing/tools/w_reading_copy.py
+    class: A
+    why: "Each staged source must still be a real project file at its recorded path."
+  - file: nodes/writing/tools/w_reading_copy.py
+    class: B
+    why: "The staged source bytes must match the captured source digest."
+  - file: nodes/writing/tools/w_reading_copy.py
+    class: B
+    why: "Publishing a preview requires the source and project selection used for that build."
+  - file: nodes/writing/tools/w_reading_copy.py
+    class: B
+    why: "An independent build must reproduce the pages of the delivered PDF."
+  - file: nodes/writing/tools/w_reading_copy.py
+    class: B
+    why: "The verified ZIP and PDF must retain the byte identities used for the independent build."
   - file: nodes/writing/tools/w_referee.py
     class: B
     why: "A recorded review must refer to the source revision actually available at the start of review."
@@ -2775,8 +2769,23 @@ entries:
     class: C
     why: "The compiler needs an actual document entry point."
   - file: nodes/writing/tools/w_render.py
+    class: C
+    why: "Assembling a manuscript entry requires existing section sources."
+  - file: nodes/writing/tools/w_render.py
+    class: C
+    why: "Assembly requires distinct section IDs with a valid file-name shape."
+  - file: nodes/writing/tools/w_render.py
+    class: C
+    why: "Reading rendered pages requires the text produced by the render."
+  - file: nodes/writing/tools/w_render.py
     class: B
     why: "Results from an older render cannot be credited to the current source."
+  - file: nodes/writing/tools/w_render.py
+    class: C
+    why: "Selected page numbers must be inside the current render's page range."
+  - file: nodes/writing/tools/w_render.py
+    class: C
+    why: "The continuation offset must be inside the text for the selected pages."
   - file: nodes/writing/tools/w_structure.py
     class: C
     why: "If the selected source cannot be read, structural observations are unavailable."

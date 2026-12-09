@@ -16,6 +16,17 @@ logger = get_logger("app.http")
 _MULTIPART_ENVELOPE_ALLOWANCE = 1024 * 1024
 
 
+def database_read_busy(request: Request, *, canonical: bool = False) -> JSONResponse:
+    from app.services.user_interface import language_on_screen, say
+
+    message = say({
+        "zh": "本地数据库正忙，请稍后重试读取。",
+        "en": "The local database is busy. Try reading again shortly.",
+    }, language_on_screen(request))
+    content = {"code": "database_busy", "message": message} if canonical else {"detail": message}
+    return JSONResponse(status_code=503, content=content, headers={"Retry-After": "1"})
+
+
 class RequestLoggingMiddleware(BaseHTTPMiddleware):
     """Log every HTTP request with timing and correlation ID."""
 

@@ -21,7 +21,6 @@ from app.models.execution import Run, SessionProjection
 from app.models.project import Project
 from app.models.user import User
 from app.services import sessions as sessions_service
-from app.services.harness_sessions import HarnessSessionStaleError
 
 _OMIT = object()
 
@@ -79,7 +78,7 @@ async def _fixture(db, *, stale_reason: str, execution_kernel="formal_harness"):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("death", ["harness_process_gone", "app_server_restart", "oom", "unknown"])
 async def test_lost_execution_reopens_the_same_session_without_a_git_fork(
-    db_session, monkeypatch, death
+    db_session, death
 ):
     user, project, session_id = await _fixture(db_session, stale_reason=death)
     source = await db_session.get(SessionProjection, session_id)
@@ -91,9 +90,6 @@ async def test_lost_execution_reopens_the_same_session_without_a_git_fork(
     original = (source.git_worktree_path, source.git_branch, source.git_head_commit_sha,
                 source.platform_context_snapshot, source.research_settings_snapshot)
 
-    async def gone(*args, **kwargs):
-        raise HarnessSessionStaleError("worker was lost")
-    monkeypatch.setattr("app.services.harness_sessions.assert_conversation_runtime_available", gone)
     resumed, abandoned = await sessions_service.resume_stale_session(
         db_session, user=user, project=project, session_id=session_id)
     assert resumed is source and resumed.session_id == session_id
@@ -111,7 +107,7 @@ async def test_live_runtime_is_never_forked_or_abandoned(db_session, monkeypatch
     with pytest.raises(HTTPException) as caught:
         await sessions_service.resume_stale_session(
             db_session, user=user, project=project, session_id=session_id)
-    assert caught.value.detail["code"] == "session_runtime_alive"
+    assert caught.value.detail["code"] == "pause_recovery_changed"
 
 
 @pytest.mark.asyncio

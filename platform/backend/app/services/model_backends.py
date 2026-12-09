@@ -1,5 +1,6 @@
 """Governance-aware model backend catalog and secret handling."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -550,6 +551,8 @@ async def probe_vision_capability(config: ModelBackendConfig) -> tuple[bool | No
 
     import httpx
 
+    from app.services.harness_imports import harness_module
+
     payload = {
         "model": config.model,
         "max_tokens": 1,
@@ -564,13 +567,24 @@ async def probe_vision_capability(config: ModelBackendConfig) -> tuple[bool | No
             }
         ],
     }
+    admitted = False
     try:
-        async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_SECONDS) as client:
+        admission = harness_module("core.llm_admission")
+        async with (
+            asyncio.timeout(_PROBE_TIMEOUT_SECONDS),
+            admission.llm_slot(base, configured=settings.harness_llm_max_concurrent),
+            httpx.AsyncClient(timeout=_PROBE_TIMEOUT_SECONDS) as client,
+        ):
+            admitted = True
             response = await client.post(
                 f"{base}/v1/chat/completions",
                 headers=_auth_headers(key),
                 json=payload,
             )
+    except TimeoutError as exc:
+        if not admitted:
+            return None, "vision probe timed out waiting for a model request slot"
+        return None, _probe_connection_failure(exc, vision=True)
     except Exception as exc:
         return None, _probe_connection_failure(exc, vision=True)
 

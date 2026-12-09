@@ -207,10 +207,10 @@ def _callee_contracts_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None
     """Show actual callees once, without turning optional fields into forms."""
     if ctx.state.hook_state.get(_CALLEE_CONTRACTS_KEY):
         return None
+    from core import callee_policy
     from core.loader import list_harnesses, load_harness
 
-    declared = [n for n in (ctx.state.hook_state.get("_callable_nodes") or [])
-                if isinstance(n, str)]
+    declared = callee_policy.effective(ctx.state)
     if "*" in declared:
         # orchestrator 用通配符 —— 展开成真实节点清单（排除自己和架构私有节点）
         callees = [n for n in list_harnesses()

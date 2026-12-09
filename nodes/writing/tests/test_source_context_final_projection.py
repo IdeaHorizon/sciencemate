@@ -75,7 +75,8 @@ async def test_incomplete_or_different_final_tool_identity_keeps_the_entire_slot
     elif failure == "cached":
         from core import tool_call_cache
         args = {"path": result["path"]}
-        tool_call_cache.store(state, "read_writing_source", args, result, turn=1, was_recovery=False)
+        tool_call_cache.store(state, "read_writing_source", args, result, turn=1,
+                              revision=tool_call_cache.read_revision(state, "read_writing_source", args))
         pointer = tool_call_cache.lookup(state, "read_writing_source", args, is_live=True)
         assert pointer is not None
         messages[tool_index] = replace(message, content=json.dumps(pointer, ensure_ascii=False))
@@ -169,13 +170,20 @@ class MainModel:
 async def test_real_generic_compaction_in_the_same_turn_keeps_source_in_the_first_request(tmp_path):
     state, _, harness, messages, reference, result = await _prepared(tmp_path)
     harness.max_context_tokens = 12000
+    python_result = {"status": "success", "stdout_tail": "Observed difference: 18.625 meV"}
+    python_reference = _append_read(state, messages, python_result, tool="execute_python",
+                                    call_id="check-value", args={"code": "print(difference)"})
     for number in range(10):
         messages.append(LLMMessage(role="assistant", content=f"Later arithmetic {number}. " * 2200))
     model = MainModel()
     outcome = await run_loop(harness, state, messages, model)
     assert outcome.status == "completed" and len(model.seen) == 1
     sent = model.seen[0]
-    assert _snapshot(sent)[0]["source_excerpts"][0]["content"] == result["content"]
+    snapshot, _ = _snapshot(sent)
+    assert snapshot["source_excerpts"][0]["content"] == result["content"]
+    assert snapshot["recent_python_results"][0]["stdout_excerpt"] == python_result["stdout_tail"]
+    assert snapshot["recent_python_results"][0]["result_ref"] == python_reference
+    assert not any(m.role == "tool" and m.name == "execute_python" for m in sent)
     assert not any(m.role == "tool" and m.name == "read_writing_source" and _encoded(result["content"]) in (m.content or "") for m in sent)
     assert any(row.get("event") == "context_compaction" for row in map(json.loads, state.transcript_path.read_text().splitlines()))
     assert _snapshot(outcome.messages)[0]["source_excerpts"][0]["result_ref"] == reference

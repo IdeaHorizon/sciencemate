@@ -637,10 +637,11 @@ def _analysis_round_briefing(ctx) -> list | None:
         return None
     ctx.state.hook_state[_ROUND_BRIEFING_KEY] = True
     from nodes.analysis.tools.research_state import current_state, _meta
+    from nodes.analysis.tools.seed_research_plan import plan_seed_messages_for_round
     resolution = _resolve_and_record_mode(ctx)
     meta = _meta(current_state(ctx.state)) or {}
     evidence = _experiment_evidence(ctx.state)
-    return [LLMMessage(role="system", content=(
+    return [*plan_seed_messages_for_round(ctx, resolution), LLMMessage(role="system", content=(
         f"[analysis context] Existing mode={resolution['mode']}, research_state version={meta.get('version')}, "
         f"verdict={meta.get('verdict')}; available experiment outputs={len(evidence)}. "
         "These are scientific context, not admission requirements. Follow the actual task; "
@@ -660,7 +661,6 @@ def _research_state_snapshot_baseline(ctx) -> None:
     if "_research_state_baseline_version" in state.hook_state:
         return
     from nodes.analysis.tools.research_state import current_state, _meta
-
     state.hook_state["_research_state_baseline_version"] = int(
         (_meta(current_state(state)) or {}).get("version") or 0
     )

@@ -1,11 +1,14 @@
 import type { ResearchSession } from "../../features/sessions/types.ts";
+import { pendingReview } from "../../features/sessions/lib/pending-review.ts";
 
-/** Keep the selected session visible even when it is older than the first page. */
+/** Keep the selected session and outstanding decisions visible beyond the first page. */
 export function visibleSessions(sessions: ResearchSession[], selectedId: string, limit: number, query = "") {
   const needle = query.trim().toLocaleLowerCase();
   const matched = sessions.filter((session) => !needle || session.title.toLocaleLowerCase().includes(needle));
   if (needle) return matched;
   const first = matched.slice(0, limit);
-  const selected = matched.find((session) => session.id === selectedId);
-  return selected && !first.some((session) => session.id === selectedId) ? [...first, selected] : first;
+  const firstIds = new Set(first.map((session) => session.id));
+  return [...first, ...matched.filter((session) =>
+    !firstIds.has(session.id) && (session.id === selectedId || pendingReview(session)),
+  )];
 }

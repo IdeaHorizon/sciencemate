@@ -17,16 +17,28 @@ class SourceReviewer:
 
     def __init__(self, author):
         self.author, self.step = author, 0
+        self.manuscript_excerpt = ""
 
     async def chat(self, messages, **kwargs):
         last = next((m for m in reversed(messages) if m.role == "tool"), None)
         result = json.loads(last.content) if last else {}
+        page = result.get("result_page", result)
+        if last and page.get("result_ref") and last.name in {"read_argument_context", "read_tool_result"}:
+            assert result["status"] == "success" and page["field"] == "manuscript"
+            self.manuscript_excerpt += page["content"]
+            if "SOURCE_ONLY_FINAL_FRAGMENT" not in self.manuscript_excerpt and page["next_offset"] is not None:
+                offset = page["next_offset"]
+                return LLMResponse(content="", tool_calls=[{"id": f"source-page-{offset}", "type": "function",
+                    "function": {"name": "read_tool_result", "arguments": json.dumps({
+                        "result_ref": page["result_ref"], "field": "manuscript", "offset": offset,
+                    })}}], finish_reason="tool_calls", usage={"total_tokens": 1})
         self.step += 1
         if self.step == 1:
             name, arguments = "read_argument_context", {"max_chars": 60000}
         elif self.step == 2:
             assert result["status"] == "success", result
-            assert "SOURCE_ONLY_FINAL_FRAGMENT" in "".join(row["content"] for row in result["manuscript"])
+            source = self.manuscript_excerpt or "".join(row["content"] for row in result["manuscript"])
+            assert "SOURCE_ONLY_FINAL_FRAGMENT" in source
             name, arguments = "inspect_manuscript", {}
         elif self.step == 3:
             assert result["status"] != "success", result

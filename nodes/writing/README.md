@@ -1,5 +1,18 @@
 # Writing
 
+日常路径：**收材料和模板 → 在副本里写 → 有缺图才派图 → 交 PDF 和源码**。主笔不自行画图。
+完整稿由 `_reviewer` 独立审读。附件、引用和排版由 Writing 返修；重大意见不等于需要重算。
+审读明确指定 Analysis 并给出待核实的问题时，Writing 才自动派单。作者看过原始材料后也可以主动咨询。
+需等图时，在原位置放 `\WritingFigurePending{fig:key}`，图题和 `\label{fig:key}` 单写。
+`request_figures` 可以直接接收上传原表的 `source_paths`。上传模板里的示例文章不是待图稿：主笔先写正文，再发布或复用阅读版、派图。用户上传的是已有成稿时，用 `source_role="manuscript"` 保留原文。
+只看预览用 `publish_reading_preview`；只请求图或源码可指定 `reading_language="none"`。阅读版在副本中略去标准插图，不改原稿、不触发正式交稿；
+模板自绘图形不保证被隐藏。需要 PDF 的完整稿，若初稿因尚未回图编不过，也会在首轮科学审读前尝试出阅读版。成功后在 GUI「成果 → 过程文件」打开 `reading-preview.pdf`；它不是被审的正式 PDF，回图后另交完整版本。
+
+要交可重编的 PDF，最终调用 `submit_manuscript(verified_pdf=true)`。它复用仍匹配的
+构建，从**将要交付的 ZIP** 独立编译并比对页面，再登记这对文件；同一任务中相同的
+ZIP、PDF 和编译设置不用再编。只有源码或验证失败不能说 PDF 已交。局部任务不升级为
+全文审稿；平台明确派出的完整论文审读仍按原约定执行。排版通过不代表科学结论成立。
+
 正常主作者循环拥有整篇论文与原始项目材料，直接编辑真实工程，按证据与反馈全局修订。
 当前完整任务执行见 `docs/WRITING_OWNER_EXECUTION_20261129.md`，实际最终页面观察见
 `docs/WRITING_RUNTIME_PIXELS_20261129.md`。完整任务保留同一作者与原请求，实际科学审读
@@ -9,6 +22,12 @@
 工作区：`brief.yaml` 保留原请求、修订、语言与目标；`argument.md` 是短的论证工作记忆；
 `outline.yaml` 声明实际章节顺序及证据位置；`manuscript/` 是真实稿件；`analysis/` 保存可重算检查。
 原件通过普通文件工具和 `read_writing_source` 读取，卷宗只是导航，不是证据全集或结论认证。
+
+上传的 LaTeX 工程可以显式选 `source_role="template"` 或 `source_role="manuscript"`。
+已有正文、等图时可用 `publish_reading_preview` 保存一份阅读 PDF，并在
+`request_figures` 的请求项中填 `source_paths` 把原表交给图表服务。最终交齐 PDF 和源码时，
+`submit_manuscript(verified_pdf=true)` 从实际交付 ZIP 独立重编，逐页核对后登记验证结果。
+重编结果、科学审读和页面核查各自记录。
 
 旧体裁 `sci_article_en`、`nature_article`、`sci_article_zh`、`project_summary` 保留兼容。
 语言、研究指导、章节组织、目标期刊/类型/阶段与实际模板资源分别选择。旧名称不认证期刊合规。
@@ -21,6 +40,7 @@ PLOS、TMLR 八组资源。`prepare_manuscript_format` 在新目录安装完整�
 不覆盖已有工程，明确改投才另建目标版本并由作者迁移全文。资源的下载日期、来源、原字节及
 上游 docstrip 派生记录保留，样例作者/数据/参考文献不植入稿件。官方资源实施代码不挤入
 论文正文预览；全工程依旧保存并绑定，未知或改过的宏源不能借用原版身份。
+自建英文 Elsevier 预印本使用 TeX 的 `lmodern` 字体包，让正文和连字可搜索、可复制。上传的模板沿用原字体。
 这表示资源可用，不代表八组具体期刊均完成生产写作验收。Word 原生路线仍单独验证，
 不能把 LaTeX 或 reference-doc 转换成功称为任意 Word 模板支持。
 
@@ -77,12 +97,12 @@ Core 使用相同编译版本算法与声明的本地查找候选，交付视图
 `referee_review`首次`scope=auto`覆盖全篇论证；focus/paths 只是该次全篇审读的优先问题，
 不会再因填了 focus 静默降为局部。`scope=focused`保留真正单句/局部任务。
 后续有真实前轮对象时`scope=auto`聚焦实际修订及其论证后果，旧未核查内容继续显式保留。
+整篇论文的自动终审也遵循这一原则：没有收到整篇首审意见就审全文；收到后核对修订和未解决的问题。任务明确要求最终再审全文时，传 `writing_work.final_review_scope: full`。
 同一源码/PDF/证据、同一问题返回已认证的原生观察并标记reused，不再暗中启动相同审读；
 有新问题、新证据或`fresh_review=true`仍可请求独立意见，`scope=full`可明确请求整篇审读。
 复用不增加已完成审读轮次，不继承科学通过，也不抹掉旧重大异议。
 
-旧 `draft_section/revise_section` 代码只保留兼容读写和旧回归，不在现行作者工具面。
-不要恢复其无工具隐藏模型调用。工具说明见 `tools/README.md`。
+主笔直接编辑稿件；不再注册另行调用模型写章节的工具。工具说明见 `tools/README.md`。
 
 代码回归使用项目 pytest，覆盖材料可读、同版交付、native critique 与完成准入。
 质量验收必须通过真实 ScienceMate 生产入口，以同材料、任务、模型和预算对照；

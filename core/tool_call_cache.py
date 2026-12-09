@@ -1,83 +1,11 @@
-"""同 run 内重复只读工具调用的记忆层（v3.3）。
+"""Reuse read observations independently of their current model visibility.
 
-## 为什么需要
-
-E2E 实测事故（2026-07-26）：一个 curator run 发了 51,937 次 `search_kb`，其中
-**只有 78 个不同 query**，`ATLAS` 一个词就查了 7,409 次，且**每次都成功返回**
-（空结果 0 次）。该 run 打了 14,844 次 LLM 调用、烧 22.7 亿 token，而
-`write_scratchpad / save_artifact / create_claim` 全是 **0** —— 读了五万次，
-一个字没写下来。
-
-机理（transcript 实证）：agent 手里有个 ~7 项的 checklist，循环 "查 A→查 B→…→
-回到 A"，相邻两次查同一项的间隔稳定在 7 个工具调用。中途发生了 149 次上下文压缩；
-压缩按 token 数裁剪，把工具结果裁掉了 —— agent 于是"忘了"自己查过，从头再查一轮。
-
-**根因是"任务进度只存在于易失的 conversation context 里"**，本模块只治其中一段：
-让重复的只读调用变便宜、可观测、并在病态重复时明确喊停。真正的治本是让压缩保住
-任务结论（见 summarizer 的 task-state 保全）。
-
-## 语义
-
-- 仅对**纯读**工具生效。判据是工具自己的 `ToolDefinition.replayable_read` 声明，
-  不是这里的一份名单 —— 名单会漏（见下）。
-- 任何**不在白名单**的工具执行后 `generation += 1`，使全部缓存失效 —— 这样
-  "先 search 拿到空 → create_claim 写入 → 再 search" 不会读到过期结果。
-- 第 `SOFT` 次起返回**紧凑**结果（保留标量/计数等"答案"，截断大列表长文本）+
-  提示已重复；紧凑化本身减缓 context 膨胀 → 压缩更少 → 重问更少。
-- 第 `HARD` 次起返回 `status="error"` 的显式循环告警，要求换策略；同参数同代次
-  重复这么多次在任何情况下都是 bug，不是正常轮询（真轮询会有写操作 bump 代次）。
-- 第 `BREAK` 次起**停机**：登记 blocker + 请求 loop 终止。见下。
-
-## 为什么 HARD 之后还要有 BREAK（2026-08-21 实测代价）
-
-旧参数是 `SOFT=3 / HARD=30`，且 HARD 只换了一段文案 —— **控制流一点没变**。
-实测：第 30 次报了 error 之后，模型又发了 34 次同样的调用，一共 64 次。
-
-    一个可以被无限忽略的熔断器不是熔断器，是一条日志。
-
-两处都改：
-
-  1. **HARD 30 → 8。** 真成本不是工具结果的大小，是**每一次重复都要把整个
-     上下文重发一遍**。curator / writing 这类 run 的上下文动辄十万 token，
-     30 次 = 30 个满上下文的模型轮次白烧。而在第 8 次时，模型已经收到
-     5 次（第 3~7 次）明写"你重复了 N 次、结果不会变"的紧凑结果 —— 五次提示
-     改不了的行为，第六次也改不了。8 是"给足自纠机会"与"别烧满三十轮"的下沿。
-  2. **加 BREAK：连续 4 次无视 error 之后停机。** 做的是结构性的事，不是又
-     换一段话：登记一条真 blocker（与 `report_blocker` 同一份数据形状，
-     orchestrator 照常收到）＋ 通过既有的 `_loop_terminal` 通道请求 loop 在
-     本 turn 收口。模型没有下一轮可以用来无视它。
-
-**"连续"是由构造保证的，不需要另立计数器**：任何非纯读工具执行后
-`generation += 1`，整份缓存失效；于是一条 entry 的 `hits` 还能涨到 8、12，
-恰恰说明这期间**一次写操作都没有**。中途真做了事，计数自己就归零了。
-
-## v3.4：失败不是结论（同一条 run 的另外两处取证）
-
-`fed96b41` 把"熔断器能不能停机"修好了。同一条 run（2026-08-21，
-`run_c5359f57…::_orchestrator->_curator@d1`）还暴露了两件**性质不同**的事，
-它们与阈值无关，调多低都还在：
-
-  1. **平台对模型撒谎。** 第 SOFT～HARD 次之间，本层把 `{"status": "error"}`
-     的失败结果塞进自制的 `{"status": "success"}` 信封返回 —— 那条 run 里
-     105 次。模型问"成了吗"，平台答"成了"。
-  2. **失败冒充结论。** 失败结果和成功结果共用一个格子，于是
-     `findings_digest` 把 `找不到文件：…` 以"本 run 已确立的结论"的名义注回
-     压缩后的上下文 —— 更要命的是 `_break()` 会把这份 digest 写进 **blocker
-     正文**交给 orchestrator，让"读不到"变成派发决策的"事实"。
-
-根因是一个格子装了两样东西。`replayable_read` 的语义是"同参数重调能取回同样
-结果"，一句 `找不到文件` 字面满足它，但它不是**结论**，是**这条路走不通**：
-结论可以复用、可以进台账、可以进 blocker；"走不通"只能用来劝阻。
-
-所以 v3.4 把**记账**与**复用**拆成两份状态：
-
-    调用台账 ledger  —— 所有调用都记（**含失败**），(工具, 参数, 代次) → 次数
-                        HARD / BREAK 的计数从此走它，**失败循环照样能熔断**
-    结果缓存 cache   —— **只存成功**。复用时 status 一律继承产生方盖的章，
-                        本层只砍体积，不改判
-
-拆开之后失败重复走的是"真跑一次工具"（代价一次 stat），并在结果上**附加**
-一条重复提示 —— 不动 status、不动 error 正文。产生失败那一层盖的章，本层无权改。
+A Curator run previously repeated 78 knowledge queries 51,937 times after
+compaction removed the results. The read cache now points to durable receipts.
+File readers use the resolved source and revision. Other reads use the current
+mutation generation. The ledger limits exact repetition, including failures.
+Delivery of new ranges and repetition across tools are tracked separately by
+the request boundary, which can see what the model actually received.
 """
 from __future__ import annotations
 
@@ -222,19 +150,19 @@ def _is_success(result: Any) -> bool:
     return status is None or status == "success"
 
 
-def _ledger_entry(state, key: str) -> dict | None:
-    """当前代次下这个 key 的台账；跨代次的旧账当不存在。"""
+def _ledger_entry(state, key: str, *, versioned=False) -> dict | None:
+    """An immutable file revision survives unrelated writes."""
     hs = getattr(state, "hook_state", None)
     if hs is None:
         return None
     entry = (hs.get(_LEDGER_KEY) or {}).get(key)
-    if not entry or entry.get("gen") != generation(state):
+    if not entry or (not versioned and entry.get("gen") != generation(state)):
         return None
     return entry
 
 
 def _bump_ledger(state, key: str, *, turn: Any, status: str, brief: Any = None,
-                 reset: bool = False, count_delta: int = 1) -> dict:
+                 count_delta: int = 1, versioned=False) -> dict:
     """记一次调用；返回记完之后的条目（`count` 即"这是第几次"）。
 
     **计数走台账、不走结果缓存**，正是为了让失败循环也熔断得了：失败结果不进
@@ -245,7 +173,7 @@ def _bump_ledger(state, key: str, *, turn: Any, status: str, brief: Any = None,
     ledger = hs.setdefault(_LEDGER_KEY, {})
     gen = generation(state)
     entry = ledger.get(key)
-    if not entry or entry.get("gen") != gen or reset:
+    if not entry or (not versioned and entry.get("gen") != gen):
         # 新建（首次登记，或恢复后重置）：**这一次调用本身就是第 1 次**。
         # 曾经初始化成 0 再加 count_delta，而 store 传的是 0 —— 于是首次调用
         # 没被数进去，整条计数一路少 1，BREAK 永远差一次才触发。
@@ -326,31 +254,24 @@ def lookup(state, tool_name: str, args: dict | None,
     hs = getattr(state, "hook_state", None)
     if hs is None:
         return None
-    key = cache_key(tool_name, args)
-    led = _ledger_entry(state, key)
+    key, versioned = request_key(state, tool_name, args)
+    led = _ledger_entry(state, key, versioned=versioned)
     if not led:
         return None                        # 本代次第一次：真跑
-    if not is_live:
-        # 恢复路径：完整副本已被驱逐，模型是照墓碑上写的重新取回。
-        # **不计数、不拦截** —— 框架让它这么做，就不能为此惩罚它。
-        #
-        # `is_live` 由工作集给出，它把"重复"和"恢复"分开，是整个 v3.5 的枢纽：
-        #   is_live=True  答案就在眼前它还在问 → 计数，够多次报错、再多就停机
-        #   is_live=False 副本已被驱逐，照墓碑重新取回 → 放行，计数归零
-        return None
     n = int(led.get("count", 0)) + 1        # 这次是第 n 次
     first_turn = led.get("turn")
     status = led.get("status", "success")
 
     if n >= BREAK_REPEAT:
-        _bump_ledger(state, key, turn=first_turn, status=status)
+        _bump_ledger(state, key, turn=first_turn, status=status, versioned=versioned)
         return _break(state, tool_name, args, led, count=n, first_turn=first_turn)
     if n >= HARD_REPEAT:
-        _bump_ledger(state, key, turn=first_turn, status=status)
+        _bump_ledger(state, key, turn=first_turn, status=status, versioned=versioned)
         return _hard_directive(tool_name, n, led)
 
-    entry = (hs.get(_CACHE_KEY) or {}).get(key)
-    if not entry or entry.get("gen") != generation(state):
+    entry = _cached_read(state, key, versioned)
+    reference = entry.get("result_ref") if entry else None
+    if not entry or (not reference and not is_live):
         # 上一次是失败（失败不进结果缓存）→ 别替它作答，让工具真跑：本层无权
         # 替一个失败的调用作答，世界也可能真的变了。
         #
@@ -358,38 +279,91 @@ def lookup(state, tool_name: str, args: dict | None,
         # 失败循环唯一能被数到的地方 —— 计数若挂在 store 上，失败会因为在这里
         # 提前 return 而一次都数不到，2026-08-21 那种连撞 64 次的现场就永远不
         # 会熔断。
-        _bump_ledger(state, key, turn=first_turn, status=status)
+        _bump_ledger(state, key, turn=first_turn, status=status, versioned=versioned)
         return None
 
-    _bump_ledger(state, key, turn=first_turn, status="success")
+    _bump_ledger(state, key, turn=first_turn, status="success", versioned=versioned)
 
-    # v3.5：**给指针，不给副本。**
-    #
-    # 调用方只在工作集判定"完整答案正摆在 context 里"时才问到这里（见
-    # agent_loop 的 `_view.is_live`）。既然原文就在上文逐字摆着，再回一份
-    # 紧凑版是纯粹的浪费 —— 而且那份紧凑版正是 v3.3 一切麻烦的来源：它是框架
-    # 执笔的有损转述，占着 tool result 的位、盖着自己发明的 status 章。
-    #
-    # 现在体积由工作集的「至多一份活副本」机械保证（新副本进来旧的立刻变墓碑），
-    # 所以不需要靠截断来控体积，也不需要靠惩罚重复来控体积。
-    out: dict = {
-        "already_in_context": True,
+    out = {
+        "already_in_context": is_live,
         "note": (
-            f"这次调用没有执行 —— **它的完整结果已经在上文里逐字摆着**"
-            f"（{tool_name}，首次在 turn {first_turn}，本 run 第 {n} 次请求它）。"
-            f"期间没有任何写操作，结果不可能变化。往上翻，别再调一次。\n"
-            f"如果你翻不到它，说明它已被移出上下文并留了墓碑 —— 那种情况下"
-            f"重新调用会完整取回，也不会被算作重复。"
+            "复用原读取。用 result_ref 调用 read_tool_result，按字段和位置取回所需片段。"
+            "需要新依据时继续下一页或更换查证范围。"
+            if reference else "复用当前工作集中的结果。"
         ),
         "repeat_count": n,
         "first_called_at_turn": first_turn,
     }
+    if reference:
+        out["result_ref"] = reference
+        if tool_name == "read_tool_result" and entry["result"].get("historical") is True:
+            from .read_progress import next_unread_position
+
+            out["field"] = entry["result"].get("field")
+            out["offset"] = entry["result"].get("offset", 0)
+            out["next_offset"] = next_unread_position(
+                state, reference, out["field"], out["offset"], entry["result"].get("total_chars"),
+            )
+        elif type(entry["result"].get("next_offset")) is int:
+            out["source_next_offset"] = entry["result"]["next_offset"]
     # status 原样继承产生方盖的章，没有就不凭空盖（v3.3 在这里硬写 "success"，
     # 把失败结果说成了成功 —— 那条 run 里 105 次）。
     src = entry["result"]
     if isinstance(src, dict) and src.get("status") is not None:
         out["status"] = src["status"]
     return out
+
+
+def _cached_read(state, key, versioned):
+    entry = (state.hook_state.get(_CACHE_KEY) or {}).get(key)
+    if entry and (versioned or entry.get("gen") == generation(state)):
+        return entry
+    return None
+
+
+def request_key(state, tool_name, args):
+    return _revision_key(tool_name, args, read_revision(state, tool_name, args))
+
+
+def _revision_key(tool_name, args, revision):
+    if revision is None:
+        return cache_key(tool_name, args), False
+    selectors = {key: value for key, value in (args or {}).items() if key != "path"}
+    return cache_key(tool_name, {"source_revision": revision, "selectors": selectors}), True
+
+
+def _read_checker(tool_name):
+    from .tool_registry import get_tool
+
+    definition = get_tool(tool_name)
+    return definition.read_revision if definition else None
+
+
+def read_revision(state, tool_name, args):
+    from .project_workspace import ProjectWorkspaceError
+
+    checker = _read_checker(tool_name)
+    if checker is None or getattr(state, "root", None) is None:
+        return None
+    try:
+        revision = checker(state, args or {})
+    except (OSError, ValueError, KeyError, TypeError, ProjectWorkspaceError):
+        return None
+    return list(revision) if revision is not None else None
+
+
+def cached_receipt(state, tool_name, args):
+    entry = _cached_read(state, *request_key(state, tool_name, args))
+    return entry.get("result_ref") if entry else None
+
+
+def attach_receipt(state, tool_name, args, reference):
+    """The lookup retains a reference to its original observation."""
+    entry = _cached_read(state, *request_key(state, tool_name, args))
+    if entry is not None and reference:
+        if tool_name == "read_tool_result" and entry["result"].get("historical") is True:
+            reference = entry["result"].get("result_ref") or reference
+        entry["result_ref"] = reference
 
 
 def _break(state, tool_name: str, args: dict | None, entry: dict, *,
@@ -412,12 +386,11 @@ def _break(state, tool_name: str, args: dict | None, entry: dict, *,
     收到同一个 envelope，但不再重复记账。
     """
     already = state.hook_state.get(_BROKEN_KEY)
-    key = cache_key(tool_name, args)
+    key, _ = request_key(state, tool_name, args)
     failing = (entry or {}).get("status") == "error"
     diagnosis = (
-        f"⛔ 病态重复熔断：本 run 用完全相同的参数调用 {tool_name} 已达 {count} 次"
-        f"（首次在 turn {first_turn}），期间**一次写操作都没有** —— 缓存代次没变"
-        f"就是这件事的机械证据。第 {HARD_REPEAT} 次起框架已明确报错要求换策略，"
+        f"⛔ 重复读取停机：本 run 请求同一范围的 {tool_name} 已达 {count} 次"
+        f"（首次在 turn {first_turn}）。第 {HARD_REPEAT} 次起框架已明确要求换策略，"
         f"仍在重复，因此停机。\n"
         f"每一次重复的真实代价不是这个工具结果的大小，是把整个上下文重发一遍。\n"
         # 停机理由要说得准：全是失败的循环里没有"已确认的结论"可落盘，
@@ -524,8 +497,8 @@ def findings_digest(state, *, max_items: int = 40) -> str | None:
     )
 
 
-def store(state, tool_name: str, args: dict | None, result: Any, *, turn: int,
-          was_recovery: bool = False) -> Any:
+def store(state, tool_name: str, args: dict | None, result: Any, *,
+          turn: int, revision=None) -> Any:
     """执行完真实工具后记账。**返回要交给模型的 result**（可能附加了重复提示）。
 
     调用方必须用返回值替换原 result —— 附加的那条提示是"事实送达"，不是装饰。
@@ -544,37 +517,24 @@ def store(state, tool_name: str, args: dict | None, result: Any, *, turn: int,
     if not isinstance(result, dict):
         return result
 
-    key = cache_key(tool_name, args)
+    stable_revision = revision is not None and revision == read_revision(state, tool_name, args)
+    key, versioned = _revision_key(tool_name, args, revision if stable_revision else None)
     ok = _is_success(result)
     brief = None if ok else str(result.get("error") or "")[:300]
-    # `reset=True`：**真执行过一次，之前的重复计数就作废。**
-    #
-    # 计数的语义是"对着一个正摆在眼前的答案，重复问了几次"（见 lookup 的调用
-    # 条件）。走到 store 说明这次工具真的跑了 —— 那要么是首次，要么是副本被
-    # 驱逐后按墓碑指示重新取回。**恢复不是重复。**
-    #
-    # 不重置的后果实测过：把工作集预算压到极小、让每轮都驱逐，模型老老实实
-    # 按墓碑重新取回，计数照样一路涨到 BREAK_REPEAT 被登记 blocker 停机 ——
-    # 框架让它这么做，又为此惩罚它。这正是本次重构要消灭的那类矛盾。
-    # 计数归 lookup（见那里的 ⚠️）；这里 count_delta=0，只登记"真跑了、结果是
-    # 什么"，不重复计一次。
-    #
-    # `reset=was_recovery`：副本被驱逐后照墓碑重新取回 → 之前的重复计数作废。
-    # **恢复不是重复。** 不重置的后果实测过：把工作集预算压到极小让每轮都驱逐，
-    # 模型老老实实按墓碑重新取回，计数照样一路涨到 BREAK_REPEAT 被登记 blocker
-    # 停机 —— 框架让它这么做，又为此惩罚它。
-    led = _bump_ledger(state, key, turn=turn, reset=was_recovery, count_delta=0,
+    # Rendered visibility cannot reset the history of an observation.
+    led = _bump_ledger(state, key, turn=turn, count_delta=0, versioned=versioned,
                        status="success" if ok else "error", brief=brief)
     n = int(led["count"])
 
     cache = hs.setdefault(_CACHE_KEY, {})
     if ok:
-        cache[key] = {
-            "result": result,
-            "gen": generation(state),
-            "turn": led["turn"],
-            "hits": 0,
-        }
+        if versioned or _read_checker(tool_name) is None:
+            cache[key] = {
+                "result": {**_compact(result), "status": result.get("status")},
+                "gen": generation(state),
+                "turn": led["turn"],
+                "hits": 0,
+            }
         return result
 
     # 失败：清掉可能存在的旧成功副本 —— 同参数这次失败了，上次那份已经不能

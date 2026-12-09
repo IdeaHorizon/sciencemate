@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -176,6 +177,38 @@ async def connect(
     return dict(status="success", resource=_resource_response(resource), observation=observed)
 
 
+def _job_response(record, request, redact):
+    """Serialize verified job identifiers independently of display text."""
+    job_id = record.get("job_id")
+    digest = record.get("request_digest")
+    manifest = record.get("input_manifest_sha256")
+    state = record.get("state")
+    if (
+        not isinstance(job_id, str)
+        or re.fullmatch(r"[a-f0-9]{32}", job_id) is None
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+        or (manifest is not None and (
+            not isinstance(manifest, str) or re.fullmatch(r"[a-f0-9]{64}", manifest) is None
+        ))
+        or not isinstance(state, str)
+        or state not in {
+            "launching", "running", "succeeded", "failed", "cancelled", "timed_out", "lost", "unknown"
+        }
+        or any(record.get(key) != request[key] for key in ("project_id", "resource_id"))
+        or (request.get("job_id") is not None and job_id != request["job_id"])
+        or (request["action"] in {"submit", "lookup"} and manifest != request.get("input_manifest_sha256"))
+    ):
+        raise HTTPException(502, "SSH response did not match the selected job identity")
+    identity = {
+        key: record[key] for key in (
+            "job_id", "request_digest", "project_id", "resource_id", "input_manifest_sha256", "state",
+        )
+        if key in record
+    }
+    return {**redact({key: value for key, value in record.items() if key not in identity}), **identity}
+
+
 async def operate(
     db, user, project_id: str, resource_id: str, action: str, *,
     lang: Language | None = None, **params,
@@ -186,20 +219,20 @@ async def operate(
     resource = await _get_resource(db, project_id=project_id, resource_id=resource_id)
     if resource.provider != "ssh" or resource.resource_type != "compute":
         raise HTTPException(422, "Resource is not an SSH compute connection")
-    if not resource.is_enabled and action not in ("status", "cancel", "jobs"):
+    if not resource.is_enabled and action not in ("lookup", "status", "cancel", "jobs"):
         raise HTTPException(409, "SSH resource is disabled")
-    if action not in ("probe", "exec", "submit", "status", "cancel", "jobs", "put", "get"):
+    if action not in ("probe", "exec", "submit", "lookup", "status", "cancel", "jobs", "put", "get"):
         raise HTTPException(422, "Unsupported SSH action")
     transport = await asyncio.to_thread(_transport, resource, user)
     request = {key: value for key, value in params.items() if value is not None}
     # Scope and ownership always come from the authenticated service, never
     # from a command payload or a model-provided node input.
     request.update(action=action, project_id=project_id, resource_id=resource_id)
-    if action in ("submit", "exec"):
+    if action in ("submit", "lookup", "exec"):
         key = request.pop("idempotency_key", None)
-        if action == "submit" and (not isinstance(key, str) or not key.strip() or len(key) > 200):
+        if action in ("submit", "lookup") and (not isinstance(key, str) or not key.strip() or len(key) > 200):
             raise HTTPException(
-                422, "submit requires a stable idempotency_key (reuse it after a lost response)"
+                422, "submit and lookup require a stable idempotency_key (reuse it after a lost response)"
             )
         request["job_id"] = (
             hashlib.sha256((resource_id + ":" + key).encode()).hexdigest()[:32]
@@ -241,11 +274,20 @@ async def operate(
     if action == "probe":
         resource.config = {**resource.config, "observation": result}
         await db.flush()
-    # Account secrets must not be reflected by command output either.
-    if transport.password:
-        result = harness_module("core.secrets").redact(
-            result, secrets={transport.password: "SSH_PASSWORD"}
+
+    def redact(value):
+        if not transport.password:
+            return value
+        return harness_module("core.secrets").redact(
+            value, secrets={transport.password: "SSH_PASSWORD"}
         )
+
+    if action in {"exec", "submit", "lookup", "status", "cancel"}:
+        result = _job_response(result, request, redact)
+    elif action == "jobs":
+        result = {"jobs": [_job_response(row, request, redact) for row in result["jobs"]]}
+    else:
+        result = redact(result)
     return {
         **result,
         "resource_id": resource_id,

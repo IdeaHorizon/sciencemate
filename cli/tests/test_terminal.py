@@ -50,6 +50,7 @@ def test_prompt_safe_stderr_buffers_until_full_line():
     """
     chat_mod._PROMPT_LIVE["on"] = True
     chat_mod._IS_TTY = True
+    chat_mod._INTERACTIVE = True
     # 清行/重画本身写真实 sys.stdout（跟 _emit_above_prompt 同款协议）——
     # 测试只关心 _PromptSafeStderr 有没有正确按行缓冲、转发给被包的流，
     # 不关心提示符重画的具体 ANSI 输出，摘掉避免污染 pytest 自己的输出。
@@ -93,12 +94,113 @@ def test_emit_above_prompt_flushes_when_not_tty(monkeypatch):
 
     spy = _Spy()
     monkeypatch.setattr(chat_mod, "_IS_TTY", False)
+    monkeypatch.setattr(chat_mod, "_INTERACTIVE", False)
     monkeypatch.setitem(chat_mod._PROMPT_LIVE, "on", False)
     monkeypatch.setattr(sys, "stdout", spy)
     chat_mod._emit_above_prompt("⏳ 处理中…")
 
     assert "⏳ 处理中…" in spy.getvalue()
     assert flushed, "非 tty 下必须 flush"
+
+
+def test_stall_notice_mentions_stop(monkeypatch):
+    from cli import terminal as chat_mod
+
+    monkeypatch.setitem(chat_mod._ACTIVITY, "label", "[子节点·_reviewer] check_step")
+    text = chat_mod.stall_notice(600)
+    assert "/stop" in text
+    assert "check_step" in text
+    assert "10" in text or "分钟" in text
+
+
+def test_note_activity_resets_silence(monkeypatch):
+    from cli import terminal as chat_mod
+
+    chat_mod.note_activity("demo")
+    assert chat_mod.activity_silence_s() is not None
+    assert chat_mod.activity_silence_s() < 1.0
+    assert chat_mod._ACTIVITY["label"] == "demo"
+
+
+def test_working_heartbeat_shows_elapsed_and_last_step(monkeypatch):
+    from cli import terminal as chat_mod
+
+    chat_mod.mark_turn_started()
+    chat_mod.note_activity("[子节点·_reviewer] check_step")
+    text = chat_mod.working_heartbeat(kind="turn")
+    assert "【心跳】" in text
+    assert "仍在工作" in text
+    assert "check_step" in text
+    assert "/stop" in text
+
+
+def test_dreaming_heartbeat_copy():
+    from cli import terminal as chat_mod
+
+    chat_mod.note_activity("后台整理记忆")
+    text = chat_mod.working_heartbeat(kind="dreaming")
+    assert "【心跳】" in text
+    assert "整理记忆" in text
+
+
+def test_background_heartbeat_copy():
+    from cli import terminal as chat_mod
+
+    chat_mod.note_activity("[子节点·_curator] search_kb")
+    text = chat_mod.working_heartbeat(kind="background")
+    assert "【心跳】" in text
+    assert "后台" in text
+
+
+def test_execution_gate_notice_explains_lock_and_escape():
+    from cli import terminal as chat_mod
+
+    text = chat_mod.execution_gate_notice(
+        {"call_5fcb15d702194687a7c2460b": "run_node"},
+        blocked_for_s=90,
+    )
+    assert "【阻塞】" in text
+    assert "执行入口已锁" in text
+    assert "run_node" in text
+    assert "/reset" in text
+    assert "--session" in text
+
+
+def test_list_unconfirmed_calls_prefers_hook_state():
+    from types import SimpleNamespace
+
+    from cli import terminal as chat_mod
+
+    state = SimpleNamespace(hook_state={"_unconfirmed_tool_calls": {"call_abc": "run_node"}})
+    assert chat_mod.list_unconfirmed_calls(state) == {"call_abc": "run_node"}
+
+
+def test_emit_execution_gate_notice_respects_interval(monkeypatch):
+    from types import SimpleNamespace
+
+    from cli import terminal as chat_mod
+
+    lines: list[str] = []
+    monkeypatch.setattr(chat_mod, "_emit_above_prompt", lines.append)
+    chat_mod.track_execution_gate({})
+    state = SimpleNamespace(hook_state={"_unconfirmed_tool_calls": {"call_x": "run_bash"}})
+    assert chat_mod.emit_execution_gate_notice(state, force=True) is True
+    assert any("【阻塞】" in line for line in lines)
+    n = len(lines)
+    assert chat_mod.emit_execution_gate_notice(state, min_interval_s=60) is False
+    assert len(lines) == n
+    assert chat_mod.emit_execution_gate_notice(state, force=True) is True
+    assert len(lines) == n + 1
+
+
+def test_stall_notice_switches_to_gate_when_locked(monkeypatch):
+    from cli import terminal as chat_mod
+
+    chat_mod.track_execution_gate({"call_z": "write_scratchpad"})
+    text = chat_mod.stall_notice(600)
+    assert "【阻塞】" in text
+    assert "write_scratchpad" in text or "旧动作" in text
+    chat_mod.track_execution_gate({})
 
 
 def test_reasoning_display_writes_and_flushes_when_not_tty(monkeypatch):
@@ -117,6 +219,7 @@ def test_reasoning_display_writes_and_flushes_when_not_tty(monkeypatch):
 
     spy = _Spy()
     monkeypatch.setattr(chat_mod, "_IS_TTY", False)
+    monkeypatch.setattr(chat_mod, "_INTERACTIVE", False)
     monkeypatch.setattr(chat_mod, "_REASON_MODE", "brief")
     monkeypatch.setattr(
         chat_mod, "_REASON_STATE", {"active": False, "chars": 0, "t0": 0.0, "last_tick": 0.0}
@@ -151,6 +254,7 @@ def test_reasoning_display_full_mode_streams_text(monkeypatch):
 
     spy = io.StringIO()
     monkeypatch.setattr(chat_mod, "_IS_TTY", False)
+    monkeypatch.setattr(chat_mod, "_INTERACTIVE", False)
     monkeypatch.setattr(chat_mod, "_REASON_MODE", "full")
     monkeypatch.setattr(
         chat_mod, "_REASON_STATE", {"active": False, "chars": 0, "t0": 0.0, "last_tick": 0.0}

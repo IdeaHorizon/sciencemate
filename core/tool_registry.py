@@ -82,6 +82,9 @@ class ToolDefinition:
     # replayable_read=True：结果可以用同样参数重调取回（纯读工具）。压缩器可以
     # 把旧结果内容清成占位符 —— 参数还在前一条 assistant 消息里，信息零丢失。
     replayable_read: bool | Callable = False
+    # Optional host-owned revision check for a read over mutable material.
+    # None from the checker means an old observation cannot be reused.
+    read_revision: Callable | None = None
     # The owner receives arguments plus state/tool_call_id. True permits the
     # original call's safe re-entry; {"result": receipt} returns verified existing
     # facts without dispatch. None/False leaves an unknown effect unconfirmed.

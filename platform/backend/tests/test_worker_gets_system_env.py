@@ -52,3 +52,23 @@ def test_resource_bridge_uses_the_workers_selected_harness(monkeypatch, _stub_pr
     root = tmp_path / "payload" / "harness"
     env = hs._child_environment(root, {"reasoning": object()})
     assert env["HARNESS_ROOT"] == str(root)
+
+
+def test_model_concurrency_reaches_the_worker_and_other_harness_processes(
+    monkeypatch, _stub_provider, tmp_path,
+):
+    monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "3")
+    env = hs._child_environment(tmp_path, {"reasoning": object()})
+    assert env["HARNESS_LLM_MAX_CONCURRENT"] == "3"
+    assert hs.harness_subprocess_env(tmp_path)["HARNESS_LLM_MAX_CONCURRENT"] == "3"
+
+
+def test_platform_file_configuration_flows_to_model_workers(monkeypatch, tmp_path):
+    from app.config import Settings
+
+    env_file = tmp_path / "platform.env"
+    env_file.write_text("HARNESS_LLM_MAX_CONCURRENT=2\n", encoding="utf-8")
+    monkeypatch.delenv("HARNESS_LLM_MAX_CONCURRENT", raising=False)
+    configured = Settings(_env_file=env_file).harness_llm_max_concurrent
+    monkeypatch.setattr(hs.settings, "harness_llm_max_concurrent", configured)
+    assert hs.harness_subprocess_env(tmp_path)["HARNESS_LLM_MAX_CONCURRENT"] == "2"

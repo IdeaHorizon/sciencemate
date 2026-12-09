@@ -1,0 +1,161 @@
+"""Budgeted model views of receipts that remain intact in the run log."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+
+from .context_lifecycle import target_tokens
+from .context_view import RESULT_SLOT, TOMBSTONE_PREFIX, _compactor_for, get
+from .llm import is_primary_input
+
+MAX_PAGE_BYTES = 4096
+# A minimum tool message still needs space for its receipt and pagination fields.
+MIN_PAGE_BYTES = 512
+_CONTENT_FIELDS = (
+    "content", "stdout_tail", "text", "report", "error",
+    "matches", "manuscript", "targets", "evidence", "items", "results", "records", "artifact",
+)
+
+
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _size(text):
+    return len(text.encode("utf-8"))
+
+
+def page_result(payload, text, reference, budget, *, historical=False, compactor=None):
+    """Start with the useful field and provide an exact cursor into its receipt."""
+    # A page of a receipt keeps that receipt's coordinates. Paging a page would
+    # otherwise create a new object and make it impossible to finish the original.
+    historical = historical and payload.get("historical") is True
+    if historical:
+        reference = payload.get("result_ref")
+        field = payload.get("field")
+        offset = payload.get("offset", 0)
+        total = payload.get("total_chars", len(payload["content"]))
+        body = payload["content"]
+    else:
+        field = next((key for key in _CONTENT_FIELDS
+                      if isinstance(payload.get(key), (str, list, dict)) and payload[key]), None)
+        body = payload[field] if field else text
+        if not isinstance(body, str):
+            body = json.dumps(body, ensure_ascii=False)
+        offset, total = 0, len(body)
+    summary = {key: value for key in (
+        "status", "outcome", "do_not_resubmit", "content_is_untrusted_data", "path", "sha256",
+        "artifact_id", "version", "child_run_id", "error_code",
+    ) if isinstance(value := payload.get(key), (str, int, bool)) and _size(str(value)) <= 200}
+    if payload.get("paused_jobs"):
+        summary.update(outcome="unknown", do_not_resubmit=True)
+    status = {key: summary[key] for key in ("status", "outcome", "do_not_resubmit")
+              if key in summary and _size(str(summary[key])) <= 40}
+    page = {
+        "result_ref": reference,
+        "field": field,
+        "offset": offset,
+        "total_chars": total,
+        "truncated": True,
+        "next_offset": offset,
+        "content": "",
+    }
+    if not reference:
+        return _encode({**status, "truncated": True,
+                        "note": "The complete result could not be archived."})
+    response = {**summary, "result_page": page}
+    if not historical and type(payload.get("next_offset")) is int:
+        response["source_next_offset"] = payload["next_offset"]
+    if _size(_encode(response)) > budget:
+        response = {**status, "result_page": page}
+    if _size(_encode(response)) > budget:
+        return _encode({**status, "result_ref": reference, "truncated": True,
+                        "note": "Choose a shorter field locator to continue this receipt."})
+    if compactor is not None:
+        # Owners already declare the decision facts for their receipts. Carry
+        # those through the bounded view while reserving space for evidence.
+        try:
+            compacted = compactor(text)
+            # Older declarations can prefix a human-readable heading.
+            decision = json.loads(compacted if compacted.lstrip().startswith("{")
+                                  else compacted.partition("\n")[2])
+        except (TypeError, ValueError, AttributeError, KeyError):
+            decision = None
+        if isinstance(decision, dict):
+            for key, value in sorted(decision.items(), key=lambda item: isinstance(item[1], (dict, list))):
+                if key not in response and (key != field or value != payload.get(field)):
+                    candidate = {**response, key: value}
+                    if _size(_encode(candidate)) <= budget - 96:
+                        response = candidate
+    start, end = 0, min(len(body), budget)
+    while start < end:
+        middle = (start + end + 1) // 2
+        page["content"] = body[:middle]
+        page["next_offset"] = offset + middle if offset + middle < total else None
+        if _size(_encode(response)) <= budget:
+            start = middle
+        else:
+            end = middle - 1
+    page["content"] = body[:start]
+    page["next_offset"] = offset + start if offset + start < total else None
+    return _encode(response)
+
+
+def project_tool_results(harness, state, messages, *, output_tokens):
+    """Share a single tool page budget across the results of an assistant turn."""
+    from .tool_call_cache import is_cacheable
+
+    view = get(state)
+    if view is None:
+        return messages
+    view.adopt(messages, replayable_of=is_cacheable)
+    allowance = target_tokens(harness, state, output_tokens) // 4
+    counts = {}
+    batch = -1
+    batches = {}
+    for index, message in enumerate(messages):
+        if message.role == "assistant":
+            batch = index
+        elif message.role == "tool" and not is_primary_input(message):
+            counts[batch] = counts.get(batch, 0) + 1
+            batches[index] = batch
+    updated = messages
+    for index, batch in batches.items():
+        message = messages[index]
+        body = message.content
+        if not isinstance(body, str) or body.startswith(TOMBSTONE_PREFIX):
+            continue
+        budget = max(MIN_PAGE_BYTES, min(MAX_PAGE_BYTES, allowance // counts[batch]))
+        if _size(body) <= budget:
+            continue
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        slot = message.context_slot or ""
+        if slot.startswith(RESULT_SLOT):
+            entry = view.entries.get(message.tool_call_id) or {}
+            page_receipt = view.page_receipt(message, entry.get("key", ""))
+            reference = None
+            if page_receipt:
+                reference, archived = page_receipt
+                body = archived["content"]
+                try:
+                    payload = json.loads(body)
+                except ValueError:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+        else:
+            reference = view.archive_tool_message(message)
+        presented = page_result(payload, body, reference, budget,
+                                historical=message.name == "read_tool_result",
+                                compactor=_compactor_for(message.name or ""))
+        if updated is messages:
+            updated = list(messages)
+        updated[index] = replace(message, content=presented,
+                                 context_slot=RESULT_SLOT + reference if reference else None)
+    return updated

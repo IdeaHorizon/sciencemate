@@ -134,3 +134,51 @@ async def test_a_dead_database_is_not_reported_as_a_schema_mismatch(monkeypatch)
 
     monkeypatch.setattr("app.database.get_engine", _explode)
     await app_main._refuse_to_serve_a_schema_we_were_not_written_for()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_startup_upgrades_a_legacy_file_without_blocking_reads(tmp_path, monkeypatch):
+    from app import database
+    from app.config import settings
+
+    if not database._sqlite_supports_concurrent_wal():
+        pytest.skip("linked SQLite does not have the WAL reset fix")
+    url = f"sqlite+aiosqlite:///{tmp_path / 'legacy.db'}"
+    engine = create_async_engine(url)
+    monkeypatch.setattr(settings, "database_url", url)
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    try:
+        async with engine.begin() as connection:
+            mode = await connection.exec_driver_sql("PRAGMA journal_mode=DELETE")
+            assert mode.scalar_one() == "delete"
+            await connection.exec_driver_sql("CREATE TABLE legacy (value TEXT)")
+            await connection.exec_driver_sql("INSERT INTO legacy VALUES ('before')")
+        await database.create_schema_for_unmanaged_databases()
+        await engine.dispose()
+        async with engine.connect() as writer, engine.connect() as reader:
+            assert (await reader.exec_driver_sql("PRAGMA journal_mode")).scalar_one() == "wal"
+            await writer.exec_driver_sql("BEGIN EXCLUSIVE")
+            await writer.exec_driver_sql("UPDATE legacy SET value = 'after'")
+            await reader.exec_driver_sql("PRAGMA busy_timeout=50")
+            assert (await reader.exec_driver_sql("SELECT value FROM legacy")).scalar_one() == "before"
+            await writer.commit()
+            assert (await reader.exec_driver_sql("SELECT value FROM legacy")).scalar_one() == "after"
+    finally:
+        await engine.dispose()
+
+
+
+@pytest.mark.parametrize(("version", "supported"), [
+    ((3, 44, 5), False),
+    ((3, 44, 6), True),
+    ((3, 50, 7), True),
+    ((3, 51, 2), False),
+    ((3, 51, 3), True),
+    ((3, 52, 0), False),
+    ((3, 53, 0), True),
+])
+def test_automatic_wal_requires_sqlite_with_the_reset_fix(version, supported, monkeypatch):
+    from app import database
+
+    monkeypatch.setattr(database.sqlite3, "sqlite_version_info", version)
+    assert database._sqlite_supports_concurrent_wal() is supported

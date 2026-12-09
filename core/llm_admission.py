@@ -21,13 +21,11 @@ acquire = 对某个槽位文件拿到排他锁，release = 释放锁。进程崩
 
 优先级两档：
   normal —— 前台（用户在等的 run）：可用全部槽位。
-  low    —— 后台代谢（curator dreaming）：只能用部分槽位，永远给前台
-            留出余量。dreaming 晚几分钟跑毫无代价；前台被 429 打死一个
-            节点 run 的代价是实测过的。
+  low    —— 后台代谢（curator dreaming）：多个槽位时给前台预留余量。
+            单槽部署中，前台和后台共用唯一槽位。
 
-配置：env `HARNESS_LLM_MAX_CONCURRENT`（默认 8；0 = 关闭准入，恢复
-纯退避行为）。部署侧应把它设成 provider 实际并发配额（GPUStack 的
-per-user concurrency、云厂商的 RPM 换算）。
+配置：HARNESS_LLM_MAX_CONCURRENT 默认 1。每个端点独立，可按实测容量调大。
+显式配置 0 可关闭准入。
 """
 from __future__ import annotations
 
@@ -50,7 +48,7 @@ log = logging.getLogger(__name__)
 _SLOW_WAIT_WARN_S = 30.0
 
 _ENV_CAP = "HARNESS_LLM_MAX_CONCURRENT"
-_DEFAULT_CAP = 8
+_DEFAULT_CAP = 1
 
 #: 拿不到槽位时的轮询间隔（秒）。带抖动，避免多个等待者同步唤醒。
 _POLL_BASE_S = 0.5
@@ -59,13 +57,14 @@ _POLL_BASE_S = 0.5
 _RESERVE_DIVISOR = 4
 
 
-def capacity() -> int:
-    """当前配置的并发上限。0 = 准入关闭。"""
+def capacity(configured: str | None = None) -> int:
+    """Resolve the configured endpoint limit. Only zero disables admission."""
+    value = os.getenv(_ENV_CAP) if configured is None else configured
     try:
-        v = int(os.getenv(_ENV_CAP, str(_DEFAULT_CAP)) or _DEFAULT_CAP)
+        v = int(value or _DEFAULT_CAP)
     except ValueError:
         v = _DEFAULT_CAP
-    return max(0, v)
+    return v if v >= 0 else _DEFAULT_CAP
 
 
 #: 槽位目录名的版本号。**改变槽位文件的权限约定时必须 +1**：老目录和老
@@ -143,25 +142,15 @@ def _open_slot(path: Path) -> IO | None:
 
 
 def _allowed_slots(cap: int, priority: str) -> range:
-    """该优先级允许竞争的槽位下标。
-
-    low 只能用前 `cap - reserve` 个；normal 可用全部。reserve 至少 1 ——
-    哪怕 cap=1，low 也拿不到那个唯一槽位（前台永远有路走）。
-    """
-    if priority == "low":
+    """Reserve some slots for foreground work when the endpoint has spare capacity."""
+    if priority == "low" and cap > 1:
         reserve = max(1, cap // _RESERVE_DIVISOR)
-        return range(max(0, cap - reserve))
+        return range(cap - reserve)
     return range(cap)
 
 
 def _try_acquire(endpoint: str, cap: int, priority: str) -> tuple[IO | None, int]:
-    """非阻塞扫一遍允许的槽位。
-
-    返回 `(持锁句柄 or None, 本轮真正打开成功的槽位数)`。第二个值是给调用方
-    区分两件事的 —— **"槽位都被占着，该等"** 和 **"一个槽位都打不开，该放行"**。
-    旧版把它们都表达成 None（而且打不开时直接让 OSError 冒出去），于是一个
-    /tmp 权限问题当场炸掉整个 run。
-    """
+    """Distinguish busy slots from a failure to open any usable slot."""
     d = _slots_dir(endpoint)
     slots = list(_allowed_slots(cap, priority))
     random.shuffle(slots)  # 别让所有进程都从 slot-0 开始挤
@@ -179,39 +168,15 @@ def _try_acquire(endpoint: str, cap: int, priority: str) -> tuple[IO | None, int
     return None, usable
 
 
-#: 已经就"准入失效"喊过的 endpoint。喊一次就够：每次 LLM 调用都喊会把
-#: 日志淹掉，而这是个装不上就一直装不上的状态。
-_degraded: set[str] = set()
-
-
-def _warn_degraded_once(endpoint: str) -> None:
-    if endpoint in _degraded:
-        return
-    _degraded.add(endpoint)
-    log.warning(
-        "LLM 并发准入不可用：%s 下一个槽位文件都打不开（多半是同机另一个用户"
-        "先建了目录/文件且权限不共享）。本进程退化成纯退避 —— 不再有账户级"
-        "并发上限，429 会变多。修法：删掉该目录让它按 %04o 重建，或 chmod 到"
-        "跨用户可写。",
-        _slots_dir(endpoint), _DIR_MODE & 0o7777,
-    )
+class LLMAdmissionUnavailable(RuntimeError):
+    """The endpoint's shared admission slots could not be opened."""
 
 
 @asynccontextmanager
-async def llm_slot(endpoint: str, *, priority: str = "normal"):
-    """在 with 体内持有一个账户级并发槽位。
-
-    cap=0（准入关闭）或 low 优先级无可用槽位区间时直接放行 —— 准入是
-    保护机制，不是新的单点故障：配置异常时退化成纯退避，绝不能把所有
-    LLM 调用锁死。
-    """
-    cap = capacity()
-    if cap <= 0:
-        yield None
-        return
-    if not _allowed_slots(cap, priority):
-        # cap=1 且 low：没有可竞争的槽位。放行而不是永等 —— dreaming
-        # 被 429 打回去有退避兜底，被锁死在这里则永远不会醒。
+async def llm_slot(endpoint: str, *, priority: str = "normal", configured: str | None = None):
+    """Hold a shared endpoint slot from request start through transport cleanup."""
+    cap = capacity(configured)
+    if cap == 0:
         yield None
         return
     fh = None
@@ -220,13 +185,9 @@ async def llm_slot(endpoint: str, *, priority: str = "normal"):
     while fh is None:
         fh, usable = _try_acquire(endpoint, cap, priority)
         if fh is None and usable == 0:
-            # 一个槽位都打不开：目录/文件属主是别的用户、/tmp 只读、fd 耗尽…
-            # 放行，退化成纯退避。准入是保护机制，不是新的单点故障 ——
-            # 2026-08-14 node20：第二个用户撞上第一个用户建的 0644 槽位文件，
-            # PermissionError 一路冒到 run_loop，节点 run 当场炸。
-            _warn_degraded_once(endpoint)
-            yield None
-            return
+            raise LLMAdmissionUnavailable(
+                f"Cannot open shared model concurrency slots in {_slots_dir(endpoint)}"
+            )
         if fh is None:
             delay = _POLL_BASE_S + random.uniform(0, 0.3)
             waited_s += delay
@@ -234,9 +195,8 @@ async def llm_slot(endpoint: str, *, priority: str = "normal"):
                 warned = True
                 log.warning(
                     "LLM 并发槽位已满（cap=%d, priority=%s），本调用已排队 %.0fs "
-                    "—— 这是准入在防 429 雪崩，不是卡死。并发需求持续超配额时"
-                    "应调大 %s 或减少并行 run。",
-                    cap, priority, waited_s, _ENV_CAP,
+                    "。槽位将随在途模型请求结束而释放。",
+                    cap, priority, waited_s,
                 )
             from core.cancellation import run
             await run(asyncio.sleep(delay), where="llm.admission")

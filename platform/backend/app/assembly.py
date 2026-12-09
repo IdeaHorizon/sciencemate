@@ -168,7 +168,7 @@ def _tighten_what_is_already_there(root: Path) -> None:
             os.chmod(path, 0o700)
         except OSError:  # 不是我们的东西就不动它
             continue
-    for name in ("db.sqlite", "credential.key"):
+    for name in ("db.sqlite", "db.sqlite-wal", "db.sqlite-shm", "credential.key"):
         target = root / name
         if target.is_file():
             try:

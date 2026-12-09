@@ -93,6 +93,16 @@ export function useCreateFeedFolder() {
   });
 }
 
+export function useDeleteFeedFolder() {
+  const qc = useQueryClient();
+  const t = useT();
+  return useMutation({
+    mutationFn: (folderId: string) => api.deleteFeedFolder(folderId),
+    onSuccess: () => { void qc.invalidateQueries({ queryKey: ["feed"] }); },
+    onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "删除收藏夹失败，请重试", en: "Could not delete the folder. Please try again." })),
+  });
+}
+
 export function useSaveFeedItem() {
   const qc = useQueryClient();
   const t = useT();

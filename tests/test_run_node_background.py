@@ -182,7 +182,7 @@ async def test_child_completion_resumes_the_scheduler_with_pending_user_work(tmp
                     tool_calls=[], finish_reason="stop", usage={}),
     ])
     harness = NodeHarness(node_type="_orchestrator", system_prompt="scheduler", kb_query="_disable",
-                          tools=["run_node", "write_scratchpad"], max_turns=4)
+                          tools=["run_node", "write_scratchpad"], callable_nodes=["_curator"], max_turns=4)
     clear_all()
     task = asyncio.create_task(run_loop(
         harness, parent, [LLMMessage(role="user", content="整理记录")], main_llm,

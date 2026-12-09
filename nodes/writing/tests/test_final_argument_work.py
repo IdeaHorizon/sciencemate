@@ -31,7 +31,8 @@ def test_request_identity_tracks_changed_source_and_evidence_even_with_the_same_
 
 
 @pytest.mark.asyncio
-async def test_new_objection_after_revision_reaches_analysis_and_corrected_subject_is_read(tmp_path, monkeypatch):
+@pytest.mark.parametrize("needs_analysis", [False, True])
+async def test_new_objection_after_revision_gets_author_repair_and_only_requested_analysis(tmp_path, monkeypatch, needs_analysis):
     parent, inputs, evidence = parent_and_inputs(tmp_path)
     counts = Counter()
     reviewers = []
@@ -52,6 +53,9 @@ async def test_new_objection_after_revision_reaches_analysis_and_corrected_subje
                 return response("submit_scientific_review", {"review": {
                     "verdict": "major_concerns" if objection else "approve",
                     "summary": "The final paragraph needs the actual evidence." if objection else "Fixture opinion.",
+                    "recommended_action": ({"action": "redirect_upstream", "target_node": "analysis",
+                        "feedback_to_next_run": "Recompute the count under the eligibility rule."}
+                        if needs_analysis and objection else {"action": "revise" if objection else "proceed"}),
                     "concerns": [{"title": "Check final inference", "severity": "major",
                                   "description": "Read the actual count before changing the final paragraph."}] if objection else []
                 }}, call_id=f"opinion-{len(reviewers)}")
@@ -78,9 +82,13 @@ async def test_new_objection_after_revision_reaches_analysis_and_corrected_subje
     assert sections == ["author_revision", "final_repair"]
     assert len(set(reviewers)) == 3
     assert work["stage"] == "done" and work["final_scientific_read"]["reviewer_run_id"] == reviewers[-1]
-    assert work["final_scientific_read"]["review_request"]["kind"] == "focused"
+    assert work["scientific_read"]["review_incomplete"]
+    assert work["final_scientific_read"]["review_request"]["kind"] == "full"
     assert work["final_scientific_read"]["review_request"]["revision_delta"]["compilation_inputs"]
-    assert work["final_assessment"]["child_run_id"] in counts
+    if needs_analysis:
+        assert work["final_assessment"]["child_run_id"] in counts
+    else:
+        assert "final_assessment" not in work
     assert work["delivery"]["review_summary"]["reviewer_run_id"] == reviewers[-1]
     from nodes.writing.work_owner import author_for_review
     final = work["final_scientific_read"]

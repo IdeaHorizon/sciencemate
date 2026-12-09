@@ -21,7 +21,7 @@ import copy
 import json
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -285,7 +285,7 @@ async def _pre_execute_safe_prefix(
     """
     if not _parallel_tools_enabled() or len(tool_calls) < 2:
         return {}
-    from core.tool_call_cache import cache_key as _cache_key
+    from core.tool_call_cache import cached_receipt, read_revision, request_key
     from core.tool_call_cache import is_cacheable as _replayable
 
     # 缓存视野：工作集不在场时整段放弃（主循环的缓存判据依赖它，这里看不见
@@ -311,9 +311,9 @@ async def _pre_execute_safe_prefix(
         #   - 批内同 key 重复 → 只预执行第一份；后续槽位落回主循环时，第一份
         #     已入账，缓存照常命中 —— 与串行语义逐字节一致（51,937 次
         #     search_kb 的教训：重复读必须走缓存，不许被并行化放大）
-        if _view.is_live(name, args):
+        if _view.is_live(name, args) or cached_receipt(state, name, args):
             break                       # 会命中缓存的调用留给主循环；其后不抢跑
-        key = _cache_key(name, args)
+        key, _ = request_key(state, name, args)
         if key in _seen_keys:
             break                       # 批内重复：第一份之后的留给缓存
         _seen_keys.add(key)
@@ -329,8 +329,9 @@ async def _pre_execute_safe_prefix(
 
     async def _one(call: dict, args: dict):
         async with sem:
-            return await tool_registry.execute(
-                call["function"]["name"], state, **args)
+            name = call["function"]["name"]
+            revision = read_revision(state, name, args)
+            return await tool_registry.execute(name, state, **args), revision
 
     results = await asyncio.gather(
         *[_one(c, a) for c, a in prefix], return_exceptions=True)
@@ -342,7 +343,8 @@ async def _pre_execute_safe_prefix(
             # messages / transcript 形状一致。
             out[call["id"]] = {"exception": res}
         else:
-            out[call["id"]] = {"result": res}
+            result, revision = res
+            out[call["id"]] = {"result": result, "revision": revision}
     return out
 
 
@@ -402,6 +404,7 @@ _TERMINAL_CAUSES: dict[str, tuple[str, str]] = {
     "degenerate_repetition":   (TERMINAL_FAILURE, "failed"),
     "protocol_circuit_break":  (TERMINAL_FAILURE, "failed"),
     "progress_circuit_break":  (TERMINAL_FAILURE, "failed"),
+    "read_progress_exhausted": (TERMINAL_FAILURE, "failed"),
     "hook_terminal_failed":    (TERMINAL_FAILURE, "failed"),
     "provider_void":           (TERMINAL_FAILURE, "void"),
     "provider_protocol":       (TERMINAL_FAILURE, "incomplete"),
@@ -618,6 +621,7 @@ def recover_native_terminal(state, messages, *, since_turn):
         return None
     last = None
     causes = {"progress_circuit_break": "progress_circuit_break",
+              "read_progress_exhausted": "read_progress_exhausted",
               "protocol_circuit_break": "protocol_circuit_break",
               "degenerate_repetition_break": "degenerate_repetition"}
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -770,8 +774,9 @@ async def _run_loop_body(
     )
     tool_schemas = [tool_registry.to_openai_schema(t) for t in tools_for_node]
 
-    # 把 callable_nodes 暴露给 run_node 工具（通过 state.hook_state）
-    state.hook_state.setdefault("_callable_nodes", list(harness.callable_nodes))
+    from core import callee_policy
+
+    callee_policy.bind(state, harness)
 
     # v1.4: owner_config 的 subagent override 也通过 state.hook_state 传给 run_node 工具
     # None = 不 override，run_node 走自己 env / 默认
@@ -819,6 +824,8 @@ async def _run_loop_body(
     # 进展熔断：按"这一轮有没有发生什么"停机，不看工具名单、不看轮数上限。
     from .progress_breaker import ProgressBreaker
     from .progress_breaker import response_signature as progress_response_signature
+    from .project_workspace import FINGERPRINT_KEY
+    from . import read_progress
 
     progress = ProgressBreaker()
     # issue #223：截断恢复的 per-run 计数。截断 + 无 tool_calls 不是终止信号，
@@ -1036,10 +1043,7 @@ async def _run_loop_body(
         _turn_rollback_messages = list(messages)
         _turn_rollback_len = len(messages)
 
-        # ── (0.5) 工作集预算：机械 LRU，不问内容重要不重要 ─────────────
-        #
-        # 判断"哪份材料还需要"是模型的事 —— 它再调一次就完整回来了，免费。
-        # 框架只负责回答"装不装得下"，这是它唯一有资格机械回答的问题。
+        # Evict older tool views. Their receipts remain available by range.
         if (_wv := _ctx_view.get(state)) is not None:
             _ws_budget = _summarizer.derived_tool_budget_bytes(
                 harness, state, messages, output_tokens=_output_budget)
@@ -1072,6 +1076,7 @@ async def _run_loop_body(
         if final_result is not None:
             break
         from .context_lifecycle import prepare_request_client
+        from .tool_result_view import MAX_PAGE_BYTES, project_tool_results
         request_llm, compacted = await prepare_request_client(
             harness, state, messages, llm, turn=turn, output_tokens=_output_budget)
         if compacted:
@@ -1089,8 +1094,9 @@ async def _run_loop_body(
         # 部分独自超窗（真实数据里极罕见）——那是结构性放不下，明确失败，
         # 绝不发出一个注定 400 的请求（issue #710）。
         _send_output_budget = _output_budget
+        tool_view = project_tool_results(harness, state, messages, output_tokens=_send_output_budget)
         _eff, _window, _over, _cap_known = _summarizer.presend_overflow(
-            harness, state, messages, output_tokens=_send_output_budget)
+            harness, state, tool_view, output_tokens=_send_output_budget)
         if _over > 0:
             if (_wv := _ctx_view.get(state)) is not None:
                 _budget2 = _summarizer.derived_tool_budget_bytes(
@@ -1101,7 +1107,9 @@ async def _run_loop_body(
                     render_context_change(state, messages, _wv.apply(messages),
                                       turn=turn, source="working_set_eviction")
             _eff, _window, _over, _cap_known = _summarizer.presend_overflow(
-                harness, state, messages, output_tokens=_send_output_budget)
+                harness, state, project_tool_results(harness, state, messages,
+                                                      output_tokens=_send_output_budget),
+                output_tokens=_send_output_budget)
             if _over > 0 and _send_output_budget - _over >= _MIN_OUTPUT_TOKENS:
                 _send_output_budget -= _over
                 _over = 0
@@ -1136,7 +1144,10 @@ async def _run_loop_body(
         # Keep full canonical state through compaction and the last LRU pass.
         # Only now may an owner remove a proven duplicate from its own slot in
         # a disposable request view. The checkpoint/rollback view stays full.
-        _request_messages = loop_hooks.place_background_snapshots(hooks, loop_hooks.project_final_request(hooks, ctx))
+        tool_view = project_tool_results(harness, state, messages, output_tokens=_send_output_budget)
+        request_ctx = replace(ctx, messages=tool_view)
+        _request_messages = loop_hooks.place_background_snapshots(
+            hooks, loop_hooks.project_final_request(hooks, request_ctx))
         if _request_messages is not messages:
             try:
                 state.append_transcript(
@@ -1148,8 +1159,9 @@ async def _run_loop_body(
                              if before != after],
                 )
             except Exception:
-                # An optional request observation cannot veto the run or leave
-                # an unjournaled divergent request. Keep the full safe view.
+                # The model must only see a view that can be reconstructed.
+                if tool_view is not messages:
+                    raise
                 _request_messages = messages
         from .context_lifecycle import RequestContext
         _request_context = RequestContext.measure(harness, state, _request_messages,
@@ -1217,6 +1229,7 @@ async def _run_loop_body(
         from uuid import uuid4
 
         from core.conversation_store import unresolved_tool_calls
+        read_progress.acknowledge(state, _request_messages)
         occupied_ids = set(unresolved_tool_calls(messages))
         for call in response.tool_calls or []:
             original_id = call.get("id")
@@ -1246,6 +1259,7 @@ async def _run_loop_body(
             tool_calls_full=response.tool_calls,
             reasoning_content=response.reasoning_content,
             usage=response.usage,
+            transport_timing=getattr(response, "transport_timing", None),
         )
         # provider 异常与框架为它做的恢复，落成结构化事实（issue #501）。
         # 此前这些只进 log：一次 E2E 里 orchestrator 出现 92 次空 SSE，
@@ -1677,6 +1691,7 @@ async def _run_loop_body(
         # Intent precedes effects. A crash before a result checkpoint is an
         # unknown outcome, never permission for the model to resubmit a call.
         _persist_messages_checkpoint(state, messages, turn=turn)
+        workspace_before_tools = state.hook_state.get(FINGERPRINT_KEY)
         _pre_executed = await _pre_execute_safe_prefix(
             state, harness, response.tool_calls, turn=turn)
         for call in response.tool_calls:
@@ -1710,16 +1725,7 @@ async def _run_loop_body(
                 else:
                     state.append_transcript("tool_call", turn=turn, name=tool_name, args=args)
                     _emit_progress(state, tool_name, args)   # P1-8：live 进度
-                    # v3.4：同 run 内重复只读调用走记账/复用层（见 core/tool_call_cache）。
-                    # 实测事故：一个 run 用 78 个 query 发了 51,937 次 search_kb，
-                    # 压缩把结果裁掉后 agent 反复重查。命中**成功**结果时不再真跑
-                    # 工具；失败一律真跑（本层无权把失败说成成功）；病态重复返回
-                    # error 并计入硬重复，由 progress_breaker 停机。
-                    # 判据变了（RFC 工作集）：重复只在**完整答案正摆在 context
-                    # 里**时才成立。副本被驱逐之后再调，是框架自己规定的恢复
-                    # 路径（墓碑上就那么写着），不是病 —— 旧实现把它算作重复，
-                    # 于是 summarizer 的"重调即可取回"和这里的"重调是循环"
-                    # 正面打架，模型照框架说的做反被惩罚。
+                    # Archive visibility does not decide if a read already executed.
                     _view = _ctx_view.get(state)
                     _looping = _view is None or _view.is_live(tool_name, args)
                     _cached = _tool_cache.lookup(state, tool_name, args,
@@ -1727,8 +1733,12 @@ async def _run_loop_body(
                     _executed_for_real = _cached is None
                     if _cached is not None:
                         result = _cached
-                        if _cached.get("already_in_context") and _view is not None:
+                        if (_cached.get("already_in_context") and _view is not None
+                                and tool_name != "read_tool_result"):
                             reused_read_content = _view.live_read_content(tool_name, args, messages, call["id"])
+                            if (reused_read_content is not None
+                                    and len(reused_read_content.encode()) > MAX_PAGE_BYTES):
+                                reused_read_content = None
                             if reused_read_content is not None:
                                 result = json.loads(reused_read_content)
                         state.append_transcript(
@@ -1747,10 +1757,12 @@ async def _run_loop_body(
                             # 不设 _current_tool_call_id_being_executed：那是给
                             # run_node 嵌套级联用的，纯读工具不嵌套。
                             result = _pre["result"]
+                            read_revision = _pre["revision"]
                         else:
                             # 给嵌套调用（run_node）看见当前父级的 tool_call_id —— cascade resume 用
                             state.hook_state["_current_tool_call_id_being_executed"] = call["id"]
                             try:
+                                read_revision = _tool_cache.read_revision(state, tool_name, args)
                                 _persist_messages_checkpoint(state, messages, turn=turn)
                                 result = await tool_registry.execute(tool_name, state, **args)
                             finally:
@@ -1759,8 +1771,7 @@ async def _run_loop_body(
                         # 返回值可能挂了"你已经这样失败过 N 次"的提示 —— 必须替换
                         # 原 result，否则那条事实就没送到模型面前（v3.4）。
                         result = _tool_cache.store(
-                            state, tool_name, args, result, turn=turn,
-                            was_recovery=not _looping)
+                            state, tool_name, args, result, turn=turn, revision=read_revision)
 
             # tool_result 消息正文（即便是 pause，也写一条让 LLM message 序列
             # 合法；resume 时把这条的 content 替换成 user 的真实回答）。
@@ -1781,9 +1792,6 @@ async def _run_loop_body(
                 name=tool_name,
                 content=_tool_content,
             ))
-            # Each completed result is durable before the next tool can act.
-            _persist_messages_checkpoint(state, messages, turn=turn)
-            job_wait.acknowledge(state)
             # 登记进工作集：原文落 run log（权威、永不编辑），同 key 的旧副本
             # **立刻**变墓碑。所以"读一百次"和"读一次"占一样的 context ——
             # 控体积不再需要任何"惩罚重复"的机制。
@@ -1801,7 +1809,12 @@ async def _run_loop_body(
                     ok=not (isinstance(result, dict)
                             and result.get("status") in ("error", "failed")),
                 )
+                _tool_cache.attach_receipt(
+                    state, tool_name, args, _view.entries[call["id"]].get("result_ref"))
                 messages[:] = _view.apply(messages)
+            # The receipt and its lookup must survive the same checkpoint.
+            _persist_messages_checkpoint(state, messages, turn=turn)
+            job_wait.acknowledge(state)
 
             # ── pause 检测 ────────────────────────────────────────────
             # 任何工具返回 status=="pause" → 中断本 turn 剩余 tool_calls，unwind
@@ -1893,6 +1906,30 @@ async def _run_loop_body(
         # 1482 轮从三道中间穿过去了：协议全程正常、每次 write_scratchpad 参数
         # 都不同、read_file 压根不在那张白名单里。信号改成"有没有变化"之后，
         # 白名单漏项这类缺陷在结构上不存在。
+        unchanged_reads = read_progress.unchanged_batch(
+            state, ctx.tool_call_records,
+            workspace_changed=state.hook_state.get(FINGERPRINT_KEY) != workspace_before_tools,
+        )
+        if unchanged_reads >= read_progress.MAX_UNCHANGED_BATCHES:
+            state.append_transcript("read_progress_exhausted", turn=turn,
+                                    unchanged_batches=unchanged_reads)
+            final_result = LoopResult(
+                max_turns=_max_turns, turns=turn, tool_calls=all_tool_calls, messages=messages,
+                final_text="重复读取未取得新的证据。已保存现有结果，未完成的部分需要新的证据或更窄的任务范围。",
+                status="failed", terminal_cause="read_progress_exhausted",
+            )
+            break
+        progress_view = [message for message in messages if message.context_slot != "read_progress"]
+        if unchanged_reads:
+            notice = framework_notice(
+                "这些读取没有增加证据。用已有引用继续下一页、改变查证范围，"
+                "或根据已收到的材料完成交付并说明缺口。"
+            )
+            notice.context_slot = "read_progress"
+            progress_view.append(notice)
+            state.append_transcript("read_progress_unchanged", turn=turn,
+                                    unchanged_batches=unchanged_reads)
+        render_context_change(state, messages, progress_view, turn=turn, source="read_progress")
         _progress = progress.record(
             state,
             progress_response_signature(response.content, response.tool_calls),

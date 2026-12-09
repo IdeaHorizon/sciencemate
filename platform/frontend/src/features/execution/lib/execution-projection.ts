@@ -1,6 +1,7 @@
 import { say, type Language, type Phrase } from "../../../shared/i18n/language.ts";
 import type { ExecutionEvent } from "./execution-event.ts";
 import { readPayload, type EventPayloadView } from "./payload-view.ts";
+import { stepProgressLabel } from "./step-progress.ts";
 import {
   isVisibleResearchTool,
   researchToolFailurePresentation,
@@ -38,6 +39,7 @@ export type StepProjection = {
   id: string;
   title: string;
   summary?: string;
+  progress?: { id: string; label: string }[];
   status: "running" | "completed" | "error";
   fold: FoldState;
   startedAt: number;
@@ -287,6 +289,10 @@ export function projectExecution(
               ? say({ zh: "这一步失败", en: "Research step failed" }, lang)
               : say(STEP, lang),
         summary: endView?.summary ?? startView.summary,
+        progress: ownEvents.flatMap((event) => {
+          const label = stepProgressLabel(event, lang);
+          return label ? [{ id: event.id, label }] : [];
+        }),
         status,
         fold: "active_open" as FoldState,
         startedAt,
@@ -300,7 +306,8 @@ export function projectExecution(
       };
     })
     .filter((step): step is NonNullable<typeof step> => Boolean(step))
-    .filter((step) => step.tools.length > 0 || step.hasError || step.hasDecision || step.isProducingChild)
+    .filter((step) => step.tools.length > 0 || step.progress.length > 0
+      || step.hasError || step.hasDecision || step.isProducingChild)
     .sort((left, right) => left.startedAt - right.startedAt)
     .map((step, index, allSteps) => {
       const hasNextStep = index < allSteps.length - 1;

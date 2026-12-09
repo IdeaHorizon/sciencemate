@@ -199,58 +199,49 @@ export function buildRunTimeline(
   return foldChildIntoItsDispatchLine(items);
 }
 
-/**
- * 把子节点卡折进**引出它的那句派发语**。
- *
- * 派发语（"我先启动 Analysis 节点来开题…→ hypothesis"）和紧随其后的状态卡
- * （"hypothesis 进行中 · 14 actions"）说的是同一件事，读者却要先确认它们是不是
- * 同一个（wangd 2026-08-19：「这三个是重复的」）。而且话尾那个 `→ hypothesis`
- * 点不动，只有下面那张卡能点 —— 看起来像的那个不是能用的那个。
- *
- * 判据是**声明的关系**，不是相邻：`said.aboutNodeType` 就是这句话在派谁。
- * 只折叠紧跟其后、类型对得上的那一个 —— 同类型的第二次派发（重跑）另起一行，
- * 它是一件新的事。
- */
+/** Match each dispatch to at most one child, preferring its runtime identity. */
 function foldChildIntoItsDispatchLine(items: RunTimelineItem[]): RunTimelineItem[] {
-  const out: RunTimelineItem[] = [];
-  //: nodeType → 这条时间线上它的卡，按开跑顺序。同一个节点重派会复用 run id，
-  //: 但 `projectRunActivity` 按派发段分卡（2026-09-02）—— 一次派发一张，各戴
-  //: 各的结局；这里要挑的是"这句话派出的那一次"。
-  const cardsByNodeType = new Map<string, RunActivityStep[]>();
-  for (const item of items) {
-    const previous = out.at(-1);
-    if (item.kind === "child") {
-      const nodeType = childNodeTypeOf(item.step);
-      if (nodeType) cardsByNodeType.set(nodeType, [...(cardsByNodeType.get(nodeType) ?? []), item.step]);
-      if (
-        previous?.kind === "said"
-        && !previous.child
-        && previous.said.aboutNodeType
-        && nodeType === canonicalNodeType(previous.said.aboutNodeType)
-      ) {
-        previous.child = item.step;
-        continue;
-      }
+  const lines = items.filter((item) => item.kind === "said")
+    .filter(({ said }) => isDispatchLine(said) && !said.receipt);
+  const children = items.filter((item) => item.kind === "child");
+  const childrenByDispatch = new Map(children.flatMap(({ step }) =>
+    (step.dispatchIds ?? []).map((id) => [id, step] as const),
+  ));
+  const assigned = new Set<RunActivityStep>();
+  const repeated = new Set<RunTimelineItem>();
+
+  for (const line of lines) {
+    const id = line.said.dispatch?.dispatchId;
+    const exact = id ? childrenByDispatch.get(id) : undefined;
+    if (!exact) continue;
+    // A resumed child can report a new dispatch id for the same activity.
+    if (assigned.has(exact)) {
+      repeated.add(line);
+      continue;
     }
-    out.push(item);
+    line.child = exact;
+    assigned.add(exact);
   }
-  // ── 第二次派发的那句话也得有状态可读（wangd 2026-08-22）────────────────
-  //
-  // 派发语和它的卡不相邻时（中间隔着别的话），`→ literature` 找不到 child，
-  // 退化成 `is-static` —— 一段灰字、点不开、
-  // 不说进行中也不说完成。2026-08-22 截图里最新那几行全是这个样子：调度器
-  // 刚说完"我让 literature 去抓官方数据"，紧跟着一个死掉的灰标签。
-  //
-  // 挂上它自己那一段的卡是**如实的**。不挂才是在说谎（"这次派发没有任何运行"）。
-  // 派发语在前、它派出的那段在后：取这句话之后最先开跑的那张；话说完没再开跑
-  // （派发被闸挡下等）就退回最近那张。
-  for (const item of out) {
-    if (item.kind !== "said" || item.child || !item.said.aboutNodeType) continue;
-    const cards = cardsByNodeType.get(canonicalNodeType(item.said.aboutNodeType)) ?? [];
-    const card = cards.find((c) => c.sequence >= item.sequence) ?? cards.at(-1);
-    if (card) item.child = card;
+
+  // Older events lacked the child's dispatch id. Within a parent's timeline,
+  // use the latest matching announcement before the child's first step.
+  // The child start can be ingested before the parent's announcement.
+  for (const item of children) {
+    const { step } = item;
+    if (assigned.has(step) || step.dispatchIds?.length) continue;
+    const adjacent = items[items.indexOf(item) - 1];
+    const nodeType = childNodeTypeOf(step);
+    const line = lines.findLast((line) =>
+      !repeated.has(line) && line.sequence <= step.sequence
+      && canonicalNodeType(line.said.aboutNodeType) === nodeType
+      && (!step.parentRunId || !line.said.runId || step.parentRunId === line.said.runId)
+      && (Boolean(line.said.dispatch) || line === adjacent),
+    );
+    if (!line || line.child) continue;
+    line.child = step;
+    assigned.add(step);
   }
-  return out;
+  return items.filter((item) => !repeated.has(item) && (item.kind !== "child" || !assigned.has(item.step)));
 }
 
 function childNodeTypeOf(step: RunActivityStep): string {
@@ -343,11 +334,20 @@ export function saidsAnchoredTo(
   messageId: string,
 ): { replies: RunActivitySaid[]; receipt?: RunActivitySaid } {
   const anchored = said.filter(
-    (item) => item.repliesToMessageId === messageId || item.submissionId === messageId,
+    (item) => !item.dispatch && (item.repliesToMessageId === messageId || item.submissionId === messageId),
   );
   const replies = anchored.filter((item) => !item.receipt);
   const receipt = replies.length ? undefined : anchored.findLast((item) => item.receipt);
   return { replies, receipt };
+}
+
+export function belongsToChildDispatch(
+  step: RunActivityStep,
+  item: { runId?: string; sequence: number },
+): boolean {
+  return Boolean(step.runId && belongsToRun({ runId: item.runId }, step.runId))
+    && (step.dispatchStart === undefined || item.sequence >= step.dispatchStart)
+    && (step.nextDispatchStart === undefined || item.sequence < step.nextDispatchStart);
 }
 
 export function buildChildTimeline(
@@ -357,11 +357,11 @@ export function buildChildTimeline(
 ): ChildTimelineItem[] {
   const items: ChildTimelineItem[] = [];
   for (const item of narration) {
-    if (!item.runId || !step.runId || !belongsToRun({ runId: item.runId }, step.runId)) continue;
+    if (!belongsToChildDispatch(step, item)) continue;
     items.push({ kind: "narration", sequence: item.sequence, narration: item });
   }
   for (const change of workspaceChanges) {
-    if (!change.runId || !step.runId || !belongsToRun({ runId: change.runId }, step.runId)) continue;
+    if (!belongsToChildDispatch(step, change)) continue;
     items.push({ kind: "workspace", sequence: change.sequence, change });
   }
   for (const tool of step.tools) {

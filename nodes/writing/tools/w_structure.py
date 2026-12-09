@@ -32,14 +32,15 @@ def _front_matter(text, relative):
     return result
 
 
-def structure_observation(state):
-    spec = project_spec(state)
+def _literal_document(spec, *, preview=False):
     root = Path(spec["root"])
     entry = root / spec["main_tex"]
     files, missing, dynamic, cycles = {}, [], [], []
     front = []
+    remaining = 8 * 1024 * 1024
 
     def read(path, chain=()):
+        nonlocal remaining
         path = path.resolve()
         if not path.is_relative_to(root.resolve()):
             dynamic.append({"path": str(path), "reason": "include is outside selected project"})
@@ -50,8 +51,15 @@ def structure_observation(state):
         if not path.is_file():
             missing.append(str(path.relative_to(root)))
             return ""
+        if preview:
+            from core.secrets import is_sensitive_path
+            if path.relative_to(root).as_posix() in files or is_sensitive_path(path):
+                return ""
+            remaining -= path.stat().st_size
+            if remaining < 0 or len(chain) > 64:
+                raise ValueError("Manuscript text exceeds the bounded reading-copy comparison")
         raw = path.read_bytes()
-        text = _mask_comments(raw.decode("utf-8-sig"))
+        text = _mask_comments(raw.decode("utf-8-sig", errors="replace" if preview else "strict"))
         relative = path.relative_to(root).as_posix()
         if relative not in files:
             front.extend(_front_matter(text, relative))
@@ -67,7 +75,7 @@ def structure_observation(state):
             selected = next((p for p in candidates if p.is_file()), candidates[0])
             return "\n" + read(selected, chain + (path,)) + "\n"
 
-        return re.sub(r"\\(?:input|include|subfile)\s*(?:\{([^{}]+)\}|([^\s%{}]+))", include, text)
+        return re.sub(r"\\(?:input|include|subfile)(?![A-Za-z@])\s*(?:\{([^{}]+)\}|([^\s%{}]+))", include, text)
 
     if not entry.is_file() and spec["mode"] == "scaffold":
         # Source-only drafts legitimately precede the legacy first assembly.
@@ -78,8 +86,10 @@ def structure_observation(state):
         text = "\n".join(fragments)
     else:
         text = read(entry)
-    headings = [{"level": 1 + m.group(1).count("sub"), "heading": m.group(2)}
-                for m in re.finditer(r"\\((?:sub)*section)\*?(?:\[[^\]]*\])?\s*\{([^{}]*)\}", text)]
+    return text, files, missing, dynamic, cycles, front
+
+
+def _body(text):
     body = text.split(r"\begin{document}", 1)[-1].split(r"\end{document}", 1)[0]
     abstract_only = re.findall(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", body, re.S)
     body = re.sub(r"\\begin\{(?:abstract|thebibliography)\}.*?\\end\{(?:abstract|thebibliography)\}", "", body, flags=re.S)
@@ -87,6 +97,24 @@ def structure_observation(state):
         body = re.sub(r"\\" + command + r"\*?(?:\[[^\]]*\])?\s*\{[^{}]*\}", "", body)
     body = re.sub(r"\\[A-Za-z@]+\*?(?:\[[^\]]*\])?", "", body)
     body = re.sub(r"[{}\s]", "", body)
+    return body, abstract_only
+
+
+def reading_body_digest(root, main):
+    """Compare the selected paper's body with its template, never grade the prose."""
+    text, *_ = _literal_document({"root": str(root), "main_tex": main, "mode": "native"}, preview=True)
+    text = re.sub(r"\\begin\{(frontmatter|figure\*?|table\*?|graphicalabstract|highlights|keywords?)\}"
+                  r".*?\\end\{\1\}", "", text, flags=re.S)
+    body, _ = _body(text)
+    return hashlib.sha256(body.encode()).hexdigest() if body else ""
+
+
+def structure_observation(state):
+    spec = project_spec(state)
+    text, files, missing, dynamic, cycles, front = _literal_document(spec)
+    headings = [{"level": 1 + m.group(1).count("sub"), "heading": m.group(2)}
+                for m in re.finditer(r"\\((?:sub)*section)\*?(?:\[[^\]]*\])?\s*\{([^{}]*)\}", text)]
+    body, abstract_only = _body(text)
     labels = re.findall(r"\\label\s*\{([^{}]+)\}", text)
     references = re.findall(r"\\(?:ref|eqref|autoref|pageref|cref|Cref)\*?\s*\{([^{}]+)\}", text)
     manual_bib = set(re.findall(r"\\bibitem(?:\[[^\]]*\])?\s*\{([^{}]+)\}", text))

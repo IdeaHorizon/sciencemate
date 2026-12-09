@@ -31,8 +31,10 @@ def test_unusable_optional_compiler_record_keeps_source_review_and_export(tmp_pa
     assert subject["metadata"]["source_manifest"]["dependency_observation_error"]
     assert result["review_subject"]["pdf_variant_sha256"] == {}
     assert not asyncio.run(w_deliver.review_binding_errors(author, result, {}))
+    rounds = author.hook_state["writing_referee_rounds"]
     pdf_only = asyncio.run(w_referee._referee_review(author, mode="pdf"))
     assert pdf_only["status"] == "error" and len(calls) == 1
+    assert author.hook_state["writing_referee_rounds"] == rounds
     saved = asyncio.run(w_deliver._submit_manuscript(author, source_only=True))
     assert saved["status"] == "success", saved
     metadata = author.read_artifact(saved["artifact"]["id"])["metadata"]

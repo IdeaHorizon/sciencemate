@@ -1,39 +1,9 @@
-"""工作集：工具结果在 context 里**至多一份活副本**，原文全保真落在磁盘。
+"""Per-run tool receipts and their rendered working set.
 
-## 这是 RFC_CONTEXT_AS_A_RENDERED_VIEW 的承重墙
-
-在此之前，context 是一份 append-only 的对话日志，五套机制在上面同时动刀
-（summarizer 压缩 / tool_call_cache 紧凑化 / findings_digest / task-state 保全 /
-progress_breaker）。每一套都在补上一套的伤口，而所有伤口来自同一刀：
-**把对话日志当工作记忆用，然后在历史上做有损编辑。**
-
-最尖锐的证据是一对正面矛盾，两者还是为同一场事故（51,937 次 search_kb）建的：
-
-  - summarizer 清除旧结果时承诺：「用同样参数重调即可取回」
-  - tool_call_cache 把"用同样参数重调"定义成病：紧凑 → 报错 → 停机
-
-模型完全照框架说的做，却被框架惩罚。
-
-## 不变量
-
-    任意一个 (tool, canonical_args)，在 context 里**至多一份活副本**。
-
-三条推论，正是上面那堆机制想要而没做到的：
-
-1. **重读免费且完整。** 副本被驱逐后再调，从 run log 原样取回，不再有"第 3 次
-   起给你截断版"。summarizer 的承诺第一次成为真话。
-2. **重读不膨胀 context。** 新副本进来时，同 key 的旧副本立刻变墓碑。读一百次
-   和读一次占一样的空间 —— 所以根本不需要靠"惩罚重复"来控体积。
-3. **循环判据变精确。** 真正的病态是「答案正完整摆在眼前，它还在问」，也就是
-   请求一个 **live** 的 key。被驱逐后的重读是框架规定的恢复路径，不是病。
-   30 / 8 / 12 这三个拍脑袋的阈值随之失去存在理由。
-
-## 磁盘 run log 是权威，context 是视图
-
-原文一律先落 `runs/<run_id>/tool_results.jsonl`（append-only，**永不编辑**），
-context 里放的只是它的一个渲染。框架对 context 的唯一合法动作因此只剩两种：
-**逐字呈现**，或**换成墓碑**（指明怎么取回）。有损转述占原件的位这件事，
-在结构上不可能发生。
+The append-only log holds the complete producer output. A current response can
+show an exact copy, a budgeted page, or a reference to that receipt. A result
+leaving the model window changes its presentation, not its identity or the
+evidence the model has already received.
 """
 from __future__ import annotations
 
@@ -45,6 +15,7 @@ from typing import Any
 
 #: 墓碑前缀 —— 机械可辨，别用来做语义判断以外的事。
 TOMBSTONE_PREFIX = "[工具结果已从上下文移出]"
+RESULT_SLOT = "tool-result:"
 _MAX_RECORD_BYTES = 64 * 1024 * 1024
 
 
@@ -102,12 +73,11 @@ def _render_tombstone(key: str, size: int, turn: int, *, replayable: bool,
         return head + ("⚠️ 这是一条**失败**的结果。重新调用会重新执行，"
                        "大概率再次失败，**而且会被计入重复**（够多次就停机）。"
                        "先换地址、换做法，或者说清楚你要的东西不存在。")
+    if result_ref:
+        suffix = "" if replayable else "这个工具可能有副作用，不要为了看结果而重跑。"
+        return head + "需要更多细节时按字段和位置续读该回执。" + suffix
     if replayable:
-        if not logged:
-            return head + ("可以用同样的参数再调用一次，取得新的观察；"
-                           "这会重新执行读取，不是历史原文的恢复。")
-        return head + ("需要它就用同样的参数再调用一次 —— 会原样完整取回，"
-                       "**重新取回不算重复调用，不会被判为循环**。")
+        return head + "需要新的观察时可以重新执行读取，并指定所需范围。"
     return head + ("⚠️ 这个工具**有副作用，不要为了看结果而重跑它**。"
                    "后续判断依赖它时先读取原始回执，不要把记忆当作证据。")
 
@@ -339,35 +309,18 @@ class ContextView:
         self._logged_reference_cache = refs
         return refs
 
-    def read_result(self, result_ref: str, *, offset: int = 0, limit: int = 16000) -> dict:
-        """Read one exact historical record, never dispatch its originating tool.
-
-        No caller-controlled path: the reference must name this run's log, and
-        the byte range and digest must match even after worker restart.
-        """
+    def read_receipt(self, result_ref: str) -> dict:
+        """Load a verified record from this run's immutable result log."""
         p = self._log()
         if p is None:
             raise ValueError("No tool result log in this run")
         try:
-            if offset < 0 or not 1 <= limit <= 16000:
-                raise ValueError("Invalid tool result page")
-            if result_ref.startswith("history:"):
-                _, version, scope = result_ref.split(":")
-                if scope != self._scope(version):
-                    raise ValueError("Invalid history catalogue scope")
-                content = self._history_index()
-                end = min(offset + limit, len(content))
-                return dict(status="success", historical=True, result_ref=result_ref,
-                            tool_name="context_history_index", content=content[offset:end],
-                            offset=offset, total_chars=len(content), truncated=end < len(content),
-                            next_offset=end if end < len(content) else None)
             version, scope, start, length, digest = result_ref.split(":")
             start, length = int(start), int(length)
             expected_scope = self._scope(version)
             if (scope != expected_scope or start < 0 or length <= 0
-                    or length > _MAX_RECORD_BYTES or len(digest) != 64
-                    or offset < 0 or not 1 <= limit <= 16000):
-                raise ValueError("Invalid tool result reference or page")
+                    or length > _MAX_RECORD_BYTES or len(digest) != 64):
+                raise ValueError("Invalid tool result reference")
             signature = self._log_signature()
             # A same-size rewrite can retain all observed stat fields. Read
             # and hash the durable record on every page; metadata alone cannot
@@ -384,17 +337,38 @@ class ContextView:
             if not raw.endswith(b"\n") or hashlib.sha256(raw).hexdigest() != digest:
                 raise ValueError("Tool result record integrity mismatch")
             record = json.loads(raw)
-            content = record["content"]
-            if not isinstance(content, str):
+            if not isinstance(record["content"], str):
                 raise ValueError("Tool result content is not text")
+            return record
         except (OSError, KeyError, TypeError, UnicodeDecodeError) as exc:
             raise ValueError("Cannot read the referenced tool result") from exc
+
+    def read_result(self, result_ref: str, *, offset: int = 0, limit: int = 16000,
+                    field: str | None = None) -> dict:
+        """Page the original result or one selected field without repeating the tool."""
+        if offset < 0 or not 1 <= limit <= 16000:
+            raise ValueError("Invalid tool result page")
+        if result_ref.startswith("history:"):
+            _, version, scope = result_ref.split(":")
+            if field is not None or scope != self._scope(version):
+                raise ValueError("Invalid history catalogue scope or field")
+            record = {"key": "context_history_index", "content": self._history_index()}
+        else:
+            record = self.read_receipt(result_ref)
+        content = record["content"]
+        if field is not None:
+            payload = json.loads(content)
+            if not isinstance(payload, dict) or field not in payload:
+                raise ValueError("The referenced tool result does not have this field")
+            value = payload[field]
+            content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         end = min(offset + limit, len(content))
         return dict(status="success", historical=True, result_ref=result_ref,
                     tool_name=record["key"].partition("|")[0],
                     tool_call_id=record.get("tool_call_id"), turn=record.get("turn"),
                     content=content[offset:end], offset=offset, total_chars=len(content),
-                    truncated=end < len(content), next_offset=end if end < len(content) else None)
+                    truncated=end < len(content), next_offset=end if end < len(content) else None,
+                    **({"field": field} if field is not None else {}))
 
     def recover(self, tool_name: str, args: dict | None) -> str | None:
         """从 run log 取回某个 key 的最新原文。取不到返回 None。"""
@@ -415,6 +389,40 @@ class ContextView:
         except OSError:
             return None
         return found
+
+    def archive_tool_message(self, message) -> str | None:
+        """Return the receipt for these exact producer bytes, including older checkpoints."""
+        entry = self.entries.get(message.tool_call_id)
+        if entry is None or not isinstance(message.content, str):
+            return None
+        if entry.get("content_sha256") != hashlib.sha256(message.content.encode()).hexdigest():
+            return None
+        reference = entry.get("result_ref")
+        if not reference:
+            reference = self._append_log(
+                key=entry["key"], tool_call_id=message.tool_call_id,
+                turn=entry["turn"], content=message.content,
+            )
+            if reference:
+                entry.update(result_ref=reference, logged=True)
+                if self._logged_reference_cache is not None:
+                    identity = _record_identity(entry["key"], message.tool_call_id, message.content)
+                    self._logged_reference_cache[identity] = reference
+        return reference
+
+    def page_receipt(self, message, key: str) -> tuple[str, dict] | None:
+        """Adopt a rendered page by verifying its original result and call key."""
+        slot = message.context_slot or ""
+        if not slot.startswith(RESULT_SLOT):
+            return None
+        reference = slot.removeprefix(RESULT_SLOT)
+        try:
+            receipt = self.read_receipt(reference)
+        except ValueError:
+            return None
+        if receipt.get("key") == key:
+            return reference, receipt
+        return None
 
     # ── 不变量：至多一份活副本 ──────────────────────────────────────────
 
@@ -569,14 +577,20 @@ class ContextView:
                 if tcid:
                     pending[tcid] = (fn.get("name") or "", fn.get("arguments") or "")
         n = 0
-        for m in messages:
+        seen = set()
+        for m in reversed(messages):
             if getattr(m, "role", None) != "tool":
                 continue
             tcid = getattr(m, "tool_call_id", None)
-            if not tcid or tcid in self.entries:
+            if not tcid or tcid in seen:
                 continue
+            seen.add(tcid)
             content = getattr(m, "content", "") or ""
             if content.startswith(TOMBSTONE_PREFIX):
+                continue
+            content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            previous = self.entries.get(tcid)
+            if previous and (previous["content_sha256"] == content_hash or tcid not in pending):
                 continue
             name, raw_args = pending.get(tcid, (getattr(m, "name", "") or "", ""))
             head = content[:200]
@@ -586,20 +600,35 @@ class ContextView:
             except (json.JSONDecodeError, TypeError):
                 args = {}
             key = canonical_key(name, args) if name else f"?|{tcid}"
+            if previous and previous["key"] != key:
+                continue
             replayable = bool(replayable_of(name)) if (replayable_of and name) else False
-            result_ref = self._logged_references().get(_record_identity(key, tcid, content))
+            page_receipt = self.page_receipt(m, key)
+            if page_receipt is None:
+                result_ref = self._logged_references().get(_record_identity(key, tcid, content))
+                if previous and result_ref:
+                    # An archived body may predate the current use of this ID.
+                    continue
+                original = content
+                turn = 0
+            else:
+                result_ref, receipt = page_receipt
+                original = receipt["content"]
+                turn = receipt.get("turn", 0)
+            # Continuation replaces the pause body in the original protocol
+            # slot. A call ID alone does not identify the result bytes.
+            self._evict(tcid)
             self.entries[tcid] = {
-                "key": key, "size": len(content), "turn": 0, "evicted": False,
+                "key": key, "size": len(content), "turn": turn, "evicted": False,
                 "replayable": replayable, "ok": ok, "adopted": True,
                 # 续跑恢复的历史不是本进程写的，但 session 级 run 目录活过
                 # worker 重启 —— log 里常躺着它的原文。查一下再定资格，
                 # 别把可无损驱逐的错判成不可驱逐（issue #710）。
                 "logged": bool(result_ref), "result_ref": result_ref,
-                "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
-                "original": content if _compactor_for(key) is not None else None,
+                "content_sha256": content_hash,
+                "original": original if _compactor_for(key) is not None else None,
             }
-            # 认领的不进 `live`：它没有 run log 备份，"答案就在眼前"这个判断
-            # 应当只由本 run 亲手登记过的副本来支撑。
+            # Do not mark an adopted page as a complete live producer result.
             n += 1
         return n
 

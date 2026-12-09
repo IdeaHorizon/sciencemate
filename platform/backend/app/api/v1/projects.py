@@ -195,7 +195,10 @@ async def create_project(
             "zh": "无法在这个位置创建项目，请检查文件夹权限和磁盘空间后重试。",
             "en": "Could not create the project here. Check folder permissions and free disk space, then try again.",
         })) from exc
-    return await _project_response(db, user, result["project"])
+    response = await _project_response(db, user, result["project"])
+    # A remote client can read this project as soon as it receives the 201.
+    await db.commit()
+    return response
 
 
 @router.get("/", response_model=list[ProjectResponse])

@@ -34,8 +34,8 @@ from app.models.execution import SessionProjection
 from app.models.model_backend import ModelBackendConfig
 from app.services import session_diagnostics as diagnostics
 from app.services.model_backends import encrypt_api_key
+from app.services.project_repository import get_project_repository
 from app.services.session_diagnostics import (
-    session_runs_root,
     slice_backend_log,
     write_diagnostics_bundle,
 )
@@ -113,8 +113,7 @@ async def test_the_bundle_carries_every_run_the_logs_of_that_time_and_no_key(
         )
         created_local = session.created_at.astimezone().replace(tzinfo=None)
 
-    runs_root = session_runs_root(project_id, session_id)
-    assert runs_root is not None, "建会话就该有工作树 —— 没有的话这条测试什么也没验"
+    runs_root = get_project_repository().session_runtime_path(project_id, session_id)
     runs = _seed_runs(runs_root, project_id, session_id)
     # worker 的套接字这一类「不是普通文件」的东西：打不进 zip，也不该跟过去。
     # 用命名管道造它（套接字路径在这层嵌套目录下会超 104 字节的上限）。
@@ -173,6 +172,7 @@ async def test_the_bundle_carries_every_run_the_logs_of_that_time_and_no_key(
 
     manifest = json.loads(members["manifest.json"])
     assert manifest["session"]["id"] == session_id
+    assert manifest["sources"]["runs_root"] == str(runs_root)
     assert manifest["app"]["profile"] == "personal"
     assert manifest["redactions"] >= 2
     if special:

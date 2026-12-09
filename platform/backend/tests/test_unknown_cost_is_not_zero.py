@@ -23,10 +23,6 @@ from app.config import settings
 from app.models.execution import Run, RunAttempt, RunStatus, SessionProjection
 
 
-async def _noop():
-    return None
-
-
 async def _seed(db_session, monkeypatch, *, costs: list[float | None]):
     from app.models.project import Project
     from app.models.user import User
@@ -57,7 +53,6 @@ async def _seed(db_session, monkeypatch, *, costs: list[float | None]):
     await db_session.flush()
 
     monkeypatch.setattr(harness_session_manager, "live_binding", lambda *a, **k: None)
-    monkeypatch.setattr(sessions_svc, "_reap_orphaned_runs_of", lambda *a, **k: _noop())
     payload = await sessions_svc.session_response(
         db_session, user=user, project=project, session=session,
     )

@@ -324,7 +324,7 @@ async def test_waiting_for_model_admission_is_interruptible(tmp_path, monkeypatc
     from core import llm_admission
 
     waiting = asyncio.Event()
-    monkeypatch.setattr(llm_admission, "capacity", lambda: 1)
+    monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "1")
 
     def full(*args):
         waiting.set()

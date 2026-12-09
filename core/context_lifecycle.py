@@ -498,6 +498,7 @@ async def prepare_request_client(harness, state, messages, source, *, turn, outp
     from . import summarizer as sm
     from .conversation_store import render_context_change
     from .llm import bind_model_request, normalize_request_messages
+    from .tool_result_view import project_tool_results
 
     live = callable(getattr(type(source), "for_request", None))
     request = await bind_model_request(source)
@@ -506,12 +507,13 @@ async def prepare_request_client(harness, state, messages, source, *, turn, outp
         sm.bind_context_model(state, request)
         render_context_change(state, messages, normalize_request_messages(messages),
                               turn=turn, source="provider_message_normalization")
+        candidate = project_tool_results(harness, state, messages, output_tokens=output_tokens)
         needed, estimate = sm.should_compress(
-            harness, messages, turn, state=state, output_tokens=output_tokens)
+            harness, candidate, turn, state=state, output_tokens=output_tokens)
         if not needed:
             return request, compacted
         updated = await sm.run_summarizer(
-            harness, state, messages, request, turn, estimate, output_tokens=output_tokens)
+            harness, state, candidate, request, turn, estimate, output_tokens=output_tokens)
         render_context_change(state, messages, updated, turn=turn, source="context_compaction")
         render_context_change(state, messages, normalize_request_messages(messages),
                               turn=turn, source="provider_message_normalization")

@@ -135,7 +135,235 @@ _STREAM_STATE = {"active": False}
 _PROMPT_LIVE = {"on": False}
 
 
+# 进度/回复走 stdout；是否"交互式"（要清行重画提示符）看 stdin。
+# `python chat.py | tee run.log` 时 stdout 不是 tty，但 stdin 仍是 —— 若用
+# stdout.isatty() 判定，会跳过清行重画，终端上叠出多个 `你 ›`，像卡死。
 _IS_TTY = sys.stdout.isatty()
+_INTERACTIVE = sys.stdin.isatty()
+
+# 最近一次可见进度（工具/思考/流式）+ 本轮开始时间，供心跳 / stall 用。
+_ACTIVITY = {"at": 0.0, "label": "", "turn_started": 0.0}
+
+# 执行闸（未确认旧动作）在本进程里首次看见的时间，供「已阻塞多久」提示。
+_GATE_BLOCK = {"calls": {}, "first_seen": 0.0, "last_emit": 0.0}
+
+
+def note_activity(label: str = "") -> None:
+    """记录最近一次可见进展（进度行 / 流式输出）。"""
+    _ACTIVITY["at"] = time.monotonic()
+    if label:
+        _ACTIVITY["label"] = label.strip()[:120]
+
+
+def mark_turn_started() -> None:
+    """一轮 user turn 开始：重置计时，立刻有「仍在工作」可展示。"""
+    now = time.monotonic()
+    _ACTIVITY["turn_started"] = now
+    _ACTIVITY["at"] = now
+    _ACTIVITY["label"] = "本轮开始"
+
+
+def activity_silence_s() -> float | None:
+    """距上次可见进展的秒数；尚无记录则 None。"""
+    if not _ACTIVITY["at"]:
+        return None
+    return max(0.0, time.monotonic() - float(_ACTIVITY["at"]))
+
+
+def turn_elapsed_s() -> float | None:
+    if not _ACTIVITY.get("turn_started"):
+        return None
+    return max(0.0, time.monotonic() - float(_ACTIVITY["turn_started"]))
+
+
+def _fmt_duration(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    m, rem = divmod(s, 60)
+    if m < 60:
+        return f"{m}分{rem:02d}秒" if rem else f"{m}分钟"
+    h, m = divmod(m, 60)
+    return f"{h}小时{m}分"
+
+
+def list_unconfirmed_calls(state, messages=None) -> dict[str, str]:
+    """读出当前未确认副作用调用（只读；不改框架闸逻辑）。
+
+    优先 hook_state（本轮 agent loop 已写入），否则从 messages 现算。
+    """
+    pending = getattr(state, "hook_state", {}).get("_unconfirmed_tool_calls") or {}
+    if isinstance(pending, dict) and pending:
+        return {str(k): str(v) for k, v in pending.items()}
+    if messages is None:
+        return {}
+    try:
+        from core.conversation_store import unresolved_tool_calls
+
+        found = unresolved_tool_calls(messages) or {}
+    except Exception:
+        return {}
+    return {str(k): str(v) for k, v in found.items()}
+
+
+def track_execution_gate(calls: dict[str, str] | None) -> dict[str, str]:
+    """更新本进程闸跟踪；calls 空则清掉。返回当前仍阻塞的调用表。"""
+    if not calls:
+        _GATE_BLOCK["calls"] = {}
+        _GATE_BLOCK["first_seen"] = 0.0
+        return {}
+    now = time.monotonic()
+    prev = _GATE_BLOCK.get("calls") or {}
+    if not prev or set(prev) != set(calls):
+        _GATE_BLOCK["first_seen"] = now
+    _GATE_BLOCK["calls"] = dict(calls)
+    return dict(calls)
+
+
+def gate_blocked_for_s() -> float | None:
+    if not _GATE_BLOCK.get("first_seen"):
+        return None
+    return max(0.0, time.monotonic() - float(_GATE_BLOCK["first_seen"]))
+
+
+def execution_gate_notice(calls: dict[str, str], *, blocked_for_s: float | None = None) -> str:
+    """用户可见：执行入口被未确认旧动作锁住 —— 不是还在算。"""
+    items = list(calls.items())
+    preview = ", ".join(f"{cid[-8:] if len(cid) > 8 else cid}→{name}" for cid, name in items[:3])
+    if len(items) > 3:
+        preview += f" …共{len(items)}个"
+    blocked = blocked_for_s if blocked_for_s is not None else gate_blocked_for_s()
+    age = (
+        _dim(f" · 本会话已提示阻塞 {_fmt_duration(blocked)}")
+        if blocked is not None and blocked >= 1
+        else ""
+    )
+    return (
+        _amber("【阻塞】执行入口已锁")
+        + _dim(f"：未确认旧动作（{preview}）\n")
+        + _dim(
+            "   不是还在计算——上次中断的结果没收上来，run_node / run_bash / 写入会被拒。\n"
+            "   出路：/reset 清空本对话后重派；或 /exit 后用 "
+            "`python chat.py --project <id> --session <新id>` 开新会话"
+            "（盘上文件保留）。/status 可再看。"
+        )
+        + age
+    )
+
+
+def emit_execution_gate_notice(
+    state,
+    messages=None,
+    *,
+    force: bool = False,
+    min_interval_s: float = 30.0,
+) -> bool:
+    """若闸仍锁着，在提示符上方刷阻塞说明。返回是否发出。"""
+    calls = track_execution_gate(list_unconfirmed_calls(state, messages))
+    if not calls:
+        return False
+    now = time.monotonic()
+    last = float(_GATE_BLOCK.get("last_emit") or 0.0)
+    if not force and last and (now - last) < max(5.0, min_interval_s):
+        return False
+    note_activity("执行入口已锁（未确认旧动作）")
+    _emit_above_prompt(execution_gate_notice(calls))
+    _GATE_BLOCK["last_emit"] = now
+    return True
+
+
+def execution_gate_status_lines(state, messages=None) -> list[str]:
+    """给 /status 用的闸状态行。"""
+    calls = list_unconfirmed_calls(state, messages)
+    track_execution_gate(calls)
+    if not calls:
+        return ["  execution_gate: open"]
+    preview = ", ".join(f"{k}={v}" for k, v in list(calls.items())[:5])
+    blocked = gate_blocked_for_s()
+    age = f", blocked_for={_fmt_duration(blocked)}" if blocked is not None else ""
+    return [
+        f"  execution_gate: LOCKED{age}",
+        f"  unconfirmed   : {preview}",
+        "  tip           : /reset 或 --session <新id>（规则未变，只换干净对话）",
+    ]
+
+
+def working_heartbeat(*, kind: str = "turn") -> str:
+    """定期「还在干活」提示 —— 比 stall 更早，避免界面像死机。
+
+    kind: turn=本轮编排/子节点；dreaming=后台记忆整理；background=回合已结束但
+    后台子节点仍有近期活动；gated=执行闸已锁（未确认旧动作）。
+    """
+    label = _ACTIVITY.get("label") or "（尚无工具进度）"
+    silence = activity_silence_s()
+    if kind == "gated":
+        calls = _GATE_BLOCK.get("calls") or {}
+        return execution_gate_notice(calls if isinstance(calls, dict) else {})
+    if kind == "dreaming":
+        quiet = (
+            f"；{_fmt_duration(silence)} 无新进度"
+            if silence is not None
+            else ""
+        )
+        return (
+            _amber("【心跳】")
+            + _dim(f" 💤 后台仍在整理记忆…（最近：{label}{quiet}）")
+        )
+    if kind == "background":
+        quiet = (
+            f"；{_fmt_duration(silence)} 无新进度"
+            if silence is not None
+            else ""
+        )
+        return (
+            _amber("【心跳】")
+            + _dim(f" 后台任务仍在跑…（最近：{label}{quiet}）")
+        )
+    elapsed = turn_elapsed_s()
+    elapsed_txt = _fmt_duration(elapsed) if elapsed is not None else "?"
+    if silence is None or silence < 20:
+        fresh = " · 刚有进度"
+    else:
+        fresh = f" · 距上次进度 {_fmt_duration(silence)}"
+    return (
+        _amber("【心跳】")
+        + _cyan(" ⏳ 仍在工作")
+        + _dim(f"（本轮已 {elapsed_txt}）")
+        + _dim(f" · 最近：{label}")
+        + _dim(fresh)
+        + _dim(" · /stop 可停本轮")
+    )
+
+
+def stall_notice(silence_s: float) -> str:
+    """长时间无进度时的提示文案（不自动杀进程 —— 可能是真在算）。"""
+    if _GATE_BLOCK.get("calls"):
+        return execution_gate_notice(_GATE_BLOCK["calls"])
+    mins = max(1, int(silence_s // 60))
+    label = _ACTIVITY.get("label") or "（未知步骤）"
+    elapsed = turn_elapsed_s()
+    elapsed_bit = (
+        _dim(f" · 本轮已跑 {_fmt_duration(elapsed)}") if elapsed is not None else ""
+    )
+    return (
+        _amber(f"⏳ 已约 {mins} 分钟没有新的进度输出")
+        + elapsed_bit
+        + _dim(f" · 上次可见：{label}\n")
+        + _dim(
+            "   多半卡在子节点重计算/外呼；对话仍在跑。"
+            "输入 /stop 停本轮，或 Ctrl-C 强制退出会话。"
+        )
+    )
+
+
+def warn_piped_stdout() -> None:
+    """stdout 被 tee/管道接走时提一句，避免误判为卡死。"""
+    if _INTERACTIVE and not _IS_TTY:
+        print(
+            _amber("⚠️  标准输出不是终端（例如 `| tee`）。")
+            + _dim("进度仍会显示，但提示符可能重影；排查卡顿请看进度行或 /stop。"),
+            flush=True,
+        )
 
 
 def _norm_text(s: str) -> str:
@@ -144,14 +372,17 @@ def _norm_text(s: str) -> str:
 
 
 def _clear_input_line() -> None:
-    if _IS_TTY:
+    # 交互会话即清行（含 stdout|tee）：ANSI 经 tee 仍能到终端。
+    if _INTERACTIVE:
         sys.stdout.write("\r\033[K")
+        if not _IS_TTY:
+            sys.stdout.flush()
 
 
 def _redraw_prompt() -> None:
     # 写 display 版提示符（真 ANSI）——用户按键时 readline 用 _USER_PROMPT_RL
-    # 在同一行重画，二者渲染一致，无缝。非 tty 不画（无交互输入行）。
-    if _IS_TTY:
+    # 在同一行重画，二者渲染一致，无缝。无交互输入时不画。
+    if _INTERACTIVE:
         sys.stdout.write(_USER_PROMPT)
         sys.stdout.flush()
 
@@ -159,17 +390,22 @@ def _redraw_prompt() -> None:
 def _emit_above_prompt(text: str) -> None:
     """在活动提示符上方打印一段（整段/多行），然后把提示符重画到下方。
 
-    提示符尚未由线程接管时（启动阶段）或非 tty 时退化成普通 print。
+    提示符尚未由线程接管时（启动阶段）或非交互时退化成普通 print。
 
-    非 tty 必须 flush=True：管道 / tee / `chat.py | cat` 下 stdout 是块缓冲的，
-    不 flush 的话进度提示会全堆在缓冲区里，等一轮跑完才一次性吐出来 —— 用户看到
-    的就是"说完话完全没反馈"（issue #166）。"""
+    非 tty stdout 必须 flush=True：管道 / tee / `chat.py | cat` 下 stdout 是块
+    缓冲的，不 flush 的话进度提示会全堆在缓冲区里，等一轮跑完才一次性吐出来 ——
+    用户看到的就是"说完话完全没反馈"（issue #166）。
+
+    交互判定用 stdin.isatty()：tee 接走 stdout 时仍可清行重画，减少重影假卡死。
+    """
     line = text.rstrip("\n")
-    if not (_PROMPT_LIVE["on"] and _IS_TTY):
+    if not (_PROMPT_LIVE["on"] and _INTERACTIVE):
         print(line, flush=True)
         return
     _clear_input_line()
     sys.stdout.write(line + "\n")
+    if not _IS_TTY:
+        sys.stdout.flush()
     _redraw_prompt()
 
 
@@ -193,7 +429,7 @@ class _PromptSafeStderr:
     def write(self, s: str) -> int:
         if not s:
             return 0
-        if not (_PROMPT_LIVE["on"] and _IS_TTY):
+        if not (_PROMPT_LIVE["on"] and _INTERACTIVE):
             return self._real.write(s)
         self._buf += s
         while "\n" in self._buf:
@@ -221,6 +457,7 @@ def _stream_write(token: str, *, header: str | None = None) -> None:
         if header:
             sys.stdout.write(header + "\n")
         _STREAM_STATE["active"] = True
+        note_activity("流式回复中")
     sys.stdout.write(token)
     sys.stdout.flush()
 
@@ -275,6 +512,7 @@ def _reasoning_display(delta: str | None) -> None:
 
     if not _REASON_STATE["active"]:
         _REASON_STATE.update({"active": True, "chars": 0, "t0": now, "last_tick": now})
+        note_activity("模型思考中")
         _clear_input_line()  # 接管底部输入行（非 tty 下是 no-op）
         _raw_write("\n" + _dim("💭 思考中" if _REASON_MODE != "full" else "💭 思考：\n"))
 
@@ -362,16 +600,22 @@ def _print_progress(state, tool_name: str, args: dict) -> None:
     if node == "_orchestrator" and depth == 0:
         if tool_name in ("run_node", "run_nodes_parallel"):
             tgt = _run_node_targets(tool_name, args)
+            label = f"起子节点 {tgt}"
+            note_activity(label)
             _emit_above_prompt(
-                _dim("   ▸ ") + _cyan(f"起子节点 {tgt}") + _dim(" …（下面是它的工作）")
+                _dim("   ▸ ") + _cyan(label) + _dim(" …（下面是它的工作）")
             )
         else:
-            _emit_above_prompt(_dim(f"   ▸ {_describe_call(tool_name, args)}"))
+            label = _describe_call(tool_name, args)
+            note_activity(label)
+            _emit_above_prompt(_dim(f"   ▸ {label}"))
         return
 
     # 子节点工作：缩进 + 明确标签
     indent = "  " * max(depth, 1)
-    _emit_above_prompt(_dim(f"   {indent}└ [子节点·{node}] {_describe_call(tool_name, args)}"))
+    label = f"[子节点·{node}] {_describe_call(tool_name, args)}"
+    note_activity(label)
+    _emit_above_prompt(_dim(f"   {indent}└ {label}"))
 
 
 def _print_pause_prompt(pe) -> None:

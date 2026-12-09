@@ -56,29 +56,36 @@ def _read_spans(text, start, stop):
             first = end
 
 
+def frozen_review_subject(state):
+    """Both whole-paper and passage reads start at the same native manuscript."""
+    from core.review_revision import _record
+
+    assignment = state.hook_state.get("node_inputs") or {}
+    identifier = assignment.get("artifact_id")
+    if not identifier:
+        raise ValueError("No actual native review subject")
+    record = _record(state, identifier)
+    if assignment.get("subject_version", record["version"]) != record["version"]:
+        raise ValueError("Native manuscript version differs from the review assignment")
+    path = state.find_artifact_path(identifier)
+    if path is None or record.get("type") != "manuscript":
+        raise ValueError("Actual manuscript review snapshot is unavailable")
+    raw = path.read_bytes()
+    if raw.decode("utf-8-sig") != record["content"]:
+        raise ValueError("Actual review snapshot changed during reading")
+    metadata = record.get("metadata") or {}
+    subject = {"kind": "native_review_subject", "artifact_id": identifier,
+               "version": record["version"], "content_hash": record["content_hash"],
+               "source_revision": metadata.get("source_revision"), "pdf_sha256": metadata.get("pdf_sha256")}
+    if metadata.get("revision_context"):
+        subject["revision_context_locator"] = {"artifact_id": identifier, "version": record["version"],
+                                               "metadata_key": "revision_context"}
+    return record, path, raw, subject
+
+
 def _parts(state):
     if state.node_type == "_reviewer":
-        from core.review_revision import _record
-
-        identifier = (state.hook_state.get("node_inputs") or {}).get("artifact_id")
-        if not identifier:
-            raise ValueError("No actual native review subject")
-        record = _record(state, identifier)
-        path = state.find_artifact_path(identifier)
-        if path is None:
-            raise ValueError("Actual review snapshot is unavailable")
-        # The snapshot, not later editable source files, owns this reading.
-        raw = path.read_bytes()
-        if raw.decode("utf-8-sig") != record["content"]:
-            raise ValueError("Actual review snapshot changed during reading")
-        metadata = record.get("metadata") or {}
-        subject = {
-            "kind": "native_review_subject", "artifact_id": identifier,
-            "version": record["version"], "content_hash": record["content_hash"],
-            "source_revision": metadata.get("source_revision"), "pdf_sha256": metadata.get("pdf_sha256")}
-        if metadata.get("revision_context"):
-            subject["revision_context_locator"] = {"artifact_id": identifier, "version": record["version"],
-                                                   "metadata_key": "revision_context"}
+        record, path, raw, subject = frozen_review_subject(state)
         return [(path, record["content"], raw)], subject
     paths = project_tex_sources(state)
     spec = project_spec(state)

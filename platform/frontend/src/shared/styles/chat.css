@@ -93,6 +93,25 @@
 .session-document-canvas .message.assistant .message-body .message-rich-text { padding: 0; border: 0; border-radius: 0; background: transparent; font-size: var(--font-size-body); line-height: 1.72; }
 .session-document-canvas .message.user .message-body .message-rich-text > p.rich-text-paragraph { margin: 0; padding: 0; color: inherit; border: 0; border-radius: 0; background: transparent; font-size: inherit; line-height: inherit; }
 
+.chat-jump-to-latest {
+  position: absolute;
+  z-index: 2;
+  inset-inline-start: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 999px;
+  background: var(--color-bg);
+  color: var(--color-fg);
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+.chat-jump-to-latest:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
 .message-run-accessory { margin-top: 5px; }
 .chat-transient-activity { width: min(820px, 100%); margin: 0 auto; }
 .chat-run-record {
@@ -587,48 +606,42 @@
   font-style: normal;
 }
 
-/* 派发语**下面**那一行的节点入口 —— 它就是那个节点的按钮，不是装饰标签。
-   点它打开右栏；同时把状态和 action 数就地说清，省掉下面那张重复的卡。
-   2026-08-20 从"挂在正文句尾"改成"自己一行"：它不是那句话的一部分，是这句
-   话引出的那件正在跑的事。 */
-.chat-said-node-row { margin: 2px 0 12px; }
-.chat-said-node {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--color-fg-subtle);
-  font: inherit;
-  font-size: var(--font-size-caption);
-  cursor: pointer;
-  vertical-align: baseline;
-}
-.chat-said-node:hover {
-  border-color: var(--color-border-strong, var(--color-border));
-  background: var(--color-bg-subtle);
-  color: var(--color-fg);
-}
-.chat-said-node > small { color: var(--color-fg-subtle); }
-.chat-said-node.state-failed { border-color: var(--color-danger); }
-/* 点不动的那一份（子节点还没折进时间线）：同一个形状，别的什么都不承诺。 */
-.chat-said-node.is-static { cursor: default; border-style: dashed; }
-
-/* 节点内部独白降一级：它是给想看细节的人的，不该跟对话抢注意力。 */
 .chat-run-narration p { color: var(--color-fg-subtle); font-size: var(--font-size-caption); }
 .chat-run-tool-group-heading > svg { margin-right: 5px; vertical-align: -1px; }
 
-/* 对话主线上的子节点状态卡 —— 只答"谁在跑、到哪了"，细节点过去右栏看。 */
-.chat-run-node-card { display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 8px 12px; border: 1px solid var(--color-border); border-radius: 8px; background: transparent; color: var(--color-fg); font: inherit; text-align: left; }
+.chat-run-node-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: min(100%, 560px);
+  margin: 6px 0;
+  padding: 9px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-bg-subtle);
+  color: var(--color-fg);
+  font: inherit;
+  text-align: left;
+}
 button.chat-run-node-card { cursor: pointer; }
-button.chat-run-node-card:hover { border-color: var(--color-border-strong, var(--color-border)); background: var(--color-bg-subtle); }
-.chat-run-node-card > svg { align-self: center; flex: none; }
-.chat-run-node-card strong { font-weight: 500; }
-.chat-run-node-card small { color: var(--color-fg-subtle); font-size: var(--font-size-caption); }
-.chat-run-node-card .chat-run-tool-chevron { margin-left: auto; align-self: center; }
-.chat-run-node-card.state-failed { border-color: var(--color-danger); }
+button.chat-run-node-card:hover { border-color: var(--color-border-strong, var(--color-border)); }
+button.chat-run-node-card:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.chat-run-node-card > svg { flex: none; margin-top: 2px; color: var(--color-fg-subtle); }
+.chat-run-node-card > .chat-said-node-dot { flex: none; margin: 6px 4px 0; background: var(--color-fg-subtle); }
+.chat-run-node-card.state-running {
+  border-color: color-mix(in srgb, var(--color-accent) 42%, var(--color-border));
+  background: color-mix(in srgb, var(--color-accent) 6%, var(--color-bg-subtle));
+}
+.chat-run-node-card.state-running > .chat-said-node-dot { background: var(--color-accent); }
+.chat-run-node-card.state-failed > svg:first-child { color: var(--color-danger); }
+.chat-run-node-card.state-incomplete > svg:first-child { color: var(--color-warning); }
+.chat-run-node-content { flex: 1; min-width: 0; }
+.chat-run-node-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.chat-run-node-heading strong { font-weight: 600; }
+.chat-run-node-heading small { color: var(--color-fg-subtle); font-size: var(--font-size-caption); }
+.chat-run-node-description { display: block; margin-top: 3px; color: var(--color-fg-muted); line-height: 1.5; overflow-wrap: anywhere; }
+.chat-run-node-card.state-running .chat-run-node-description { color: var(--color-fg); }
+.chat-run-node-card > .chat-run-node-arrow { align-self: center; margin-top: 0; }
 
 /* 「这一轮没跑完，下一条接着跑」—— 状态不是警报，一行低调说明即可。 */
 .chat-run-continue-note { margin: 6px 2px; color: var(--color-fg-subtle); font-size: var(--font-size-meta); line-height: 1.55; }
