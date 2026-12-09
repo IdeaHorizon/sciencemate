@@ -166,13 +166,10 @@ export class CanonicalRunEventRegistry {
             );
             cursor = events.at(-1)?.sequence ?? cursor;
             entry.reconnectFailures = 0;
-            // 这一轮的叙述已经成为**记录**（agent.message 落了事件），草稿就
-            // 只剩下一轮还没说完的话。不清零的话，整个 run 的叙述会在草稿里
-            // 越攒越长地挂在页面上，和时间线里的记录逐字重复。
-            // 与 token 累积同一把尺子（belongsToRun 覆盖整棵子树）：子节点的
-            // 叙述 token 也进这个草稿，那它落库时同样要把草稿翻页。
+            // The conversation draft belongs to the owning run. Child notes
+            // may arrive while the assistant is still writing its update.
             const recordedNarration = event.kind === "agent.message"
-              && belongsToRun(event, entry.options.runId);
+              && belongsToRun({ runId: event.runId }, entry.options.runId);
             this.publish(entry, {
               ...entry.snapshot,
               events,

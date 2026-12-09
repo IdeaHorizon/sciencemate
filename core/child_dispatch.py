@@ -273,6 +273,10 @@ def mark_background_unconfirmed(state, dispatch_id: str) -> None:
         _save(state, value)
 
 
+class ChildReceiptUnavailable(ValueError):
+    """The bound child ended but its completion receipt cannot be read."""
+
+
 def child_facts(state, record: dict) -> tuple[Path, dict | None]:
     """Inspect one bound child, never choose a child by node type or recency."""
     run_id = record["child_run_id"]
@@ -314,8 +318,13 @@ def child_facts(state, record: dict) -> tuple[Path, dict | None]:
                 raise ValueError("Original child has a different task identity")
     if (root / "pause_pending.json").exists() or (terminal or {}).get("status") == "paused":
         return root, None  # executor restores the original pause, without a model turn
-    if terminal is not None:
-        summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+    if terminal is not None and identity is not None:
+        try:
+            summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            raise ChildReceiptUnavailable(
+                f"Original child {run_id} ended without a readable completion receipt"
+            ) from exc
         if summary.get("run_id") != run_id or summary.get("status") != terminal.get("status"):
             raise ValueError("Original child completion receipt is inconsistent")
         return root, summary

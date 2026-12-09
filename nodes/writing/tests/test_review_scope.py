@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 import pytest
 
@@ -17,10 +18,51 @@ from nodes.writing.tools.w_deliver import manuscript_content, review_evidence_ma
 from nodes.writing.tools.w_review_scope import build_review_request, _file_changes
 
 
+def test_figure_record_follows_printed_bytes_across_authors(tmp_path, monkeypatch):
+    from core.state import State
+    from nodes.writing.tools import w_deliver
+
+    author = _bound_author(tmp_path)
+    root = author.project_worktree
+    specialist = State(run_id="figs", node_type="postprocess", root=tmp_path / "figs",
+                       project_worktree=root, workspace_root=root / "figures",
+                       workspace_records_dir=root / "figures")
+    digest = "sha256:" + hashlib.sha256(b"original plot").hexdigest()
+    metadata = {"record": "rendered_figure", "files": [{"path": "figures/original.pdf", "content_hash": digest}]}
+    note = specialist.save_artifact("figure", "selected", "Both axes are logarithmic.", metadata=metadata)
+    specialist.save_artifact("figure", "other", "Not included.", metadata={
+        **metadata, "files": [{"content_hash": "sha256:" + "0" * 64}]})
+    manifest = {"dependency_mode": "tex_recorder", "files": [
+        {"path": "paper/template/renamed.pdf", "sha256": digest}]}
+    monkeypatch.setattr(w_deliver, "manuscript_revision", lambda state: manifest)
+    before = review_evidence_manifest(author)
+    path = specialist.find_artifact_path(note["id"])
+    rel = path.relative_to(root).as_posix()
+    assert rel in {row["path"] for row in before["files"]}
+    assert not any("figure__other" in row["path"] for row in before["files"])
+    fresh = State(run_id="caption", node_type="writing", root=tmp_path / "caption",
+                  project_worktree=root, workspace_root=root / "paper", workspace_records_dir=root / "paper")
+    for reads in ([str(path)], []):
+        fresh.files_read = set(reads)
+        assert not _file_changes(before, review_evidence_manifest(fresh))
+    specialist.save_artifact("figure", "selected", "Only the vertical axis is logarithmic.", metadata=metadata)
+    changed, = _file_changes(before, review_evidence_manifest(fresh))
+    assert (changed["path"], changed["change"]) == (rel, "modified")
+    manifest["dependency_mode"] = "project_fallback"
+    assert rel not in {f["path"] for f in review_evidence_manifest(fresh)["files"]}
+    manifest["dependency_mode"] = "tex_recorder"
+    manifest["files"].clear()
+    removed, = _file_changes(before, review_evidence_manifest(fresh))
+    assert (removed["path"], removed["change"]) == (rel, "removed")
+
+
 @pytest.mark.parametrize("scope,kind", [("auto", "full"), ("focused", "focused")])
 def test_actual_reviewer_hint_respects_full_priority_and_explicit_local_task(tmp_path, monkeypatch, scope, kind):
+    from shared.tools.builtin import _read_artifact
+
     author = _bound_author(tmp_path)
     _rendered(author)
+    draft = asyncio.run(_submit_manuscript(author, quality_status="draft", reason="Awaiting independent review"))
     calls = _native_reviewer(author, monkeypatch)
     result = asyncio.run(w_referee._referee_review(author, scope=scope,
         focus="Check this one definition", paths=["paper/manuscript/sections/results.tex"]))
@@ -28,6 +70,16 @@ def test_actual_reviewer_hint_respects_full_priority_and_explicit_local_task(tmp
     assert result["full_scope_opinion_received"] == (kind == "full")
     assert "whole_paper_read" not in result
     hint = calls[0]["node_inputs"]["rubric_hint"]
+    # A reviewer following the attachment instruction must land directly on the
+    # ZIP this reader receives, without paging through the entire evidence catalog.
+    assert 'metadata_key="reader_package"' in hint
+    assert "先 read_artifact 读取当前源码快照及 metadata" not in hint
+    subject_id = calls[0]["node_inputs"]["artifact_id"]
+    window = asyncio.run(_read_artifact(author, subject_id, metadata_key="reader_package"))
+    assert window["status"] == "success" and window["next_offset"] is None
+    package = json.loads(window["content"])
+    assert package["artifact_id"] == draft["artifact"]["id"]
+    assert package["sha256"] == draft["reader_package"]["sha256"]
     if kind == "full":
         assert "先用read_argument_context完整读实际冻结稿" in hint
     else:
@@ -69,6 +121,9 @@ def test_focus_selects_navigation_without_hiding_other_claims_or_requiring_valid
 def test_real_native_revision_records_exact_source_and_evidence_changes_without_carrying_approval(tmp_path):
     author = _bound_author(tmp_path)
     render = _rendered(author)
+    old_source = author.project_worktree / "sources" / "first-reader.txt"
+    old_source.write_text("Still present in the project when another reader takes over.")
+    author.files_read.add(str(old_source))
     evidence = review_evidence_manifest(author)
     original = manuscript_content(author)
     previous = author.save_artifact("manuscript", "scope_prior", original, metadata={
@@ -76,6 +131,21 @@ def test_real_native_revision_records_exact_source_and_evidence_changes_without_
         "source_manifest": render["source_manifest"], "evidence_manifest": evidence,
         "manuscript_scope": _scope(author)})
     critique_id, _, _ = _finish(_reviewer(author), previous)
+    # Same manuscript, genuinely different previously inspected evidence: a
+    # narrow text diff must not hide the need to revisit unchanged conclusions.
+    snapshot = paper_dir(author) / "review_snapshots" / "delta"
+    context = prepare_revision_context(author, scope=_scope(author), snapshot_dir=snapshot,
+                                       previous_critique_id=critique_id)
+    original_bytes = old_source.read_bytes()
+    old_source.write_text("The verified denominator changed from four to eight.")
+    reread = build_review_request(author, focus="", paths=[], target_ids=[],
+        targets=build_final_claim_targets(author, render=render), render=render,
+        evidence=review_evidence_manifest(author), revision_context=context,
+        snapshot_dir=snapshot, content=original)
+    assert reread["revision_delta"]["affected_target_ids"] == []
+    assert reread["revision_delta"]["prior_evidence_changed_or_unavailable"] == ["sources/first-reader.txt"]
+    assert reread["requested_target_ids"] == reread["all_current_target_ids"] != []
+    old_source.write_bytes(original_bytes)
     # A real changed source and a newly consulted data file both matter, even
     # when the request selects only the revised conclusion passage.
     section = manuscript_dir(author) / "sections" / "discussion.tex"
@@ -83,17 +153,27 @@ def test_real_native_revision_records_exact_source_and_evidence_changes_without_
     source = author.project_worktree / "sources" / "new-denominator.txt"
     source.write_text("Four systems, not four repeated measurements.\n")
     author.files_read.add(str(source))
+    author.files_read.discard(str(old_source))
+    author.hook_state["writing_evidence_paths"].remove("sources/first-reader.txt")
     current = _rendered(author)
     current_evidence = review_evidence_manifest(author)
-    context = prepare_revision_context(author, scope=_scope(author), snapshot_dir=paper_dir(author) / "review_snapshots" / "delta",
-                                       previous_critique_id=critique_id)
     request = build_review_request(author, focus="Does the revised interpretation use the correct independent unit?",
         paths=["paper/manuscript/sections/discussion.tex"], target_ids=None,
         targets=build_final_claim_targets(author, render=current), render=current, evidence=current_evidence,
         revision_context=context, snapshot_dir=paper_dir(author) / "review_snapshots" / "delta", content=manuscript_content(author))
     delta = request["revision_delta"]
     assert any(row["path"].endswith("discussion.tex") and row["change"] == "modified" for row in delta["compilation_inputs"])
-    assert any(row["path"] == "sources/new-denominator.txt" and row["change"] == "added" for row in delta["observed_evidence"])
+    changes = {r["path"]: r for r in delta["observed_evidence"]}
+    assert changes["sources/new-denominator.txt"]["change"] == "newly_observed"
+    previous_file = changes["sources/first-reader.txt"]
+    assert previous_file["change"] == "not_observed_this_round"
+    assert previous_file["before_sha256"] == "sha256:" + hashlib.sha256(old_source.read_bytes()).hexdigest()
+    # Dropped from the reading list is not a deletion. If those previously
+    # observed bytes really disappear, a focused request must disclose it.
+    from nodes.writing.tools.w_review_scope import _changed_or_unavailable_evidence
+    assert _changed_or_unavailable_evidence(author, delta["observed_evidence"]) == []
+    old_source.unlink()
+    assert _changed_or_unavailable_evidence(author, delta["observed_evidence"]) == [previous_file["path"]]
     diff = delta["source_diff"]
     assert hashlib.sha256(Path(diff["path"]).read_bytes()).hexdigest() == diff["sha256"]
     assert "+The denominator is four independent systems." in Path(diff["path"]).read_text()
@@ -135,6 +215,33 @@ def test_normal_dispatch_and_export_preserve_scoped_native_request_and_reject_ca
     assert read_json(paper_dir(author) / "delivery_report.json")["review_summary"] == summary
     report["review_request"]["kind"] = "full"
     assert any("review_request" in item for item in asyncio.run(review_binding_errors(author, report, render)))
+
+
+def test_unchanged_pdf_cannot_extend_attachment_review_to_a_different_zip(tmp_path, monkeypatch):
+    from nodes.writing.tools import w_deliver
+
+    author = _bound_author(tmp_path)
+    render = _rendered(author)
+    # The text attachment is part of the editable reader bundle, but the
+    # compiler neither reads it nor changes any printed manuscript page.
+    monkeypatch.setattr(w_deliver, "manuscript_revision", lambda _state: render["source_manifest"])
+    attachment = manuscript_dir(author) / "reader-only.txt"
+    attachment.write_text("Reader supplement", encoding="utf-8")
+    reviewed = asyncio.run(_submit_manuscript(author))
+    _native_reviewer(author, monkeypatch)
+    opinion = asyncio.run(w_referee._referee_review(author))
+    assert opinion["status"] == "success"
+    same = asyncio.run(_submit_manuscript(author))
+    assert same["review_summary"]["reader_package"]["status"] == "bound"
+    attachment.unlink()
+    changed = asyncio.run(_submit_manuscript(author))
+    package = changed["review_summary"]["reader_package"]
+    assert changed["build_id"] == same["build_id"]
+    assert changed["review_status"] == "bound"
+    assert package == {"status": "unverified",
+                       "reviewed_sha256": reviewed["reader_package"]["sha256"],
+                       "delivered_sha256": changed["reader_package"]["sha256"]}
+    assert package["reviewed_sha256"] != package["delivered_sha256"]
 
 
 def test_unedited_disputed_claim_survives_unrelated_review_until_evidenced_rebuttal(tmp_path):

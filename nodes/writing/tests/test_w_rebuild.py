@@ -199,33 +199,6 @@ def test_outline_prescans_figure_text_for_forbidden_terms(tmp_path):
     assert any("case[1-6]" in i and "fig:t1" in i for i in r["issues"]), r["issues"]
 
 
-# ── 起草收据 ────────────────────────────────────────────────────────────────
-
-def test_math_letters_normalized_and_flagged():
-    """iter4：正文贴了 Unicode 数学字母 𝑇，字体没有，渲染成 U+FFFD → 落盘前归一化，全角标点不动。"""
-    from nodes.writing.tools.w_common import normalize_math_letters
-    t, n = normalize_math_letters("即 𝑇 = 𝑇 wall time/𝑇6，全角，保留")
-    assert t == "即 T = T wall time/T6，全角，保留" and n == 3
-
-
-def test_fragment_problems_catch_preamble():
-    """片段里的导言区是结构错误；稿件内容由审读按具体上下文评价。"""
-    from nodes.writing.tools.w_common import fragment_problems
-    p = fragment_problems("\\documentclass{article} 本文基于一份用户交来的数据（列入 revision items）。")
-    assert len(p) == 1 and "documentclass" in p[0]
-
-
-def test_figure_env_mismatch_against_outline(tmp_path):
-    """iter4：图 1/图 2 文件互换 → 图环境 label 对应的提纲图键，其文件必须就是 includegraphics 的文件。"""
-    from nodes.writing.tools.w_draft import _figure_env_mismatches
-    outline = {"figures": [{"key": "fig:radar", "file": "radar.pdf"}, {"key": "fig:topo", "file": "topo.pdf"}]}
-    tex = ("\\begin{figure}\\includegraphics{figures/topo.pdf}\\caption{雷达图}\\label{fig:radar}\\end{figure}"
-           "\\begin{figure}\\includegraphics{figures/radar.pdf}\\caption{拓扑}\\label{fig:topo}\\end{figure}"
-           "\\begin{figure}\\includegraphics{figures/x.pdf}\\caption{无标签}\\end{figure}")
-    p = _figure_env_mismatches(tex, outline, {"figures": []})
-    assert sum("fig:radar" in x for x in p) == 1 and sum("fig:topo" in x for x in p) == 1 and any("没有 \\label" in x for x in p)
-
-
 # ── 渲染硬线（文字层，不依赖 poppler）────────────────────────────────────────
 
 def test_hard_lines_text_layer_on_real_pages(tmp_path):
@@ -331,7 +304,9 @@ def test_h11_flags_figure_file_not_matching_outline(tmp_path):
 
 @pytest.mark.skipif(not HAS_POPPLER, reason="pdftotext/pdfinfo 不在 PATH")
 def test_h8_h9_measure_only_included_figures(tmp_path):
-    """iter7：H8 扫暂存目录里换掉的旧图误判 → 只查稿子实际引用的；H9 按宽/高上限量矢量字号。"""
+    """Ignore staged extras; the same vector label must measure differently at two printed scales."""
+    import subprocess
+
     from nodes.writing.tools.w_render import hard_lines
     st = _state(tmp_path)
     mfig = Path(st.workspace_root) / "manuscript" / "figures"
@@ -341,8 +316,21 @@ def test_h8_h9_measure_only_included_figures(tmp_path):
     shutil.copy2(src / "gpu_server_topologies_1_3.pdf", mfig / "stale.pdf")
     hl = hard_lines(st, _pages(st), "", None)
     assert hl["H8_figure_text_language"]["passed"]
-    measured = [x for x in hl["H9_figure_legibility"]["figures"] if x.get("measured")]
-    assert measured and all(x["median_text_pt"] >= 7 for x in measured), measured
+    assert not any(x.get("measured") for x in hl["H9_figure_legibility"]["figures"])
+    if not shutil.which("pdflatex"):
+        pytest.skip("Need pdfLaTeX to observe two actual placements")
+    tex = tmp_path / "two-placements.tex"
+    tex.write_text(r"""\documentclass[twocolumn]{article}\usepackage{graphicx}
+\begin{document}\setbox0=\hbox{\fontsize{10bp}{12bp}\selectfont Axis label}
+\immediate\pdfxform0\edef\original{\the\pdflastxform}
+\noindent\pdfrefxform\original\qquad\scalebox{.5}{\pdfrefxform\original}\end{document}""")
+    subprocess.run(["pdflatex", "-no-shell-escape", "-interaction=batchmode", "-halt-on-error", tex.name],
+                   cwd=tmp_path, check=True, capture_output=True, timeout=30)
+    result = hard_lines(st, _pages(st), "", tex.with_suffix(".pdf"))["H9_figure_legibility"]
+    measured = sorted((r for r in result["figures"] if r.get("measured")), key=lambda r: r["median_text_pt"])
+    assert [r["median_text_pt"] for r in measured] == pytest.approx([5, 10], abs=.05)
+    assert [r["passed"] for r in measured] == [False, True]
+    assert all(r["page"] == 1 for r in measured) and not result["passed"]
 
 
 @pytest.mark.skipif(not HAS_POPPLER, reason="pdftotext/pdfinfo 不在 PATH")
@@ -359,7 +347,9 @@ def test_h9_raster_only_figure_fails_unless_raster_ok(tmp_path):
     ol = yaml.safe_load(ol_path.read_text(encoding="utf-8"))
     ol["figures"].append({"key": "fig:only", "file": "only.png", "message": "photo", "raster_ok": True})
     ol_path.write_text(yaml.safe_dump(ol, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    assert hard_lines(st, _pages(st), "", None)["H9_figure_legibility"]["passed"]
+    h9 = hard_lines(st, _pages(st), "", None)["H9_figure_legibility"]
+    assert next(f for f in h9["figures"] if f.get("file") == "only.png")["passed"]
+    assert h9["passed"] is None  # Permission for this photo does not measure the other uncompiled figures.
 
 
 @pytest.mark.skipif(not HAS_POPPLER, reason="pdftotext/pdfinfo 不在 PATH")
@@ -456,7 +446,8 @@ def test_request_figures_injects_brief_policy(tmp_path):
     ])
     assert any("spec" in p for p in problems)
     c = out[0]["constraints"]
-    assert c["text_language"] == "en" and c["min_font_pt"] == 7 and set(c["formats"]) == {"pdf", "png"}
+    assert c["text_language"] == "en" and set(c["formats"]) == {"pdf", "png"}
+    assert not {"min_font_pt", "width", "print_width_mm"} & c.keys()
     assert c["notes"] == "16:9 比例，4K" and c["forbid_text"] == ["case[1-6]"] and c["rename"]["case6"].startswith("拓扑")
 
 

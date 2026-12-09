@@ -15,7 +15,6 @@ import {
 } from "@/features/execution/lib/run-event-reader";
 import {
   projectRunActivity,
-  type RunActivityStep,
 } from "@/features/execution/lib/run-activity-detail";
 import { parseRunLineage, projectResearchMap } from "@/features/execution/lib/research-map";
 import { ResearchMap } from "@/features/execution/components/ResearchMap";
@@ -53,6 +52,8 @@ export function SessionInspectorPanel({
   const lang = useLanguage();
   const { settings } = useInterfaceSettings();
   const containerRef = useRef<HTMLDivElement>(null);
+  const openedFocus = useRef<typeof focus>(null);
+  const [tab, setTab] = useState<"current" | "history">("current");
   const client = useMemo(() => createExecutionReadClient({
     baseUrl: API_BASE_URL,
     fetchImpl: (input, init) => api.fetchWithAuth(input, init),
@@ -82,52 +83,19 @@ export function SessionInspectorPanel({
   );
   const model = useMemo(() => projectResearchMap(allEvents), [allEvents]);
 
-  // 右栏 = 完整过程，按发生顺序：调度器自己的独白 + 每个子节点 run 的卡片。
-  // 左栏（对话）2026-08-18 起只留对话级内容，独白搬到这里 —— 同一份数据两个
-  // 视口：左边回答"到哪了"，右边回答"怎么做的"。
-  type Entry = {
-    kind: "node"; sequence: number; id: string;
-    step: RunActivityStep; activity: ReturnType<typeof projectRunActivity>;
-    nodeType: string; note?: string;
-  };
-
-  const entries = useMemo<Entry[]>(() => perRunEvents.flatMap((events) => {
+  const entries = useMemo(() => perRunEvents.flatMap((events) => {
     const owningRunId = events.find((event) => !event.parentRunId)?.runId;
     const activity = projectRunActivity(
       events,
       owningRunId ? interruptedRunIds?.has(owningRunId) : undefined,
       lang,
     );
-    const childRunIds = new Set(
-      activity.steps.filter((s) => s.kind === "child" && s.runId).map((s) => s.runId as string),
-    );
-    const nodes: Entry[] = activity.steps
-      .filter((step) => step.kind === "child")
-      .map((step) => {
-        const nodeType = (step.runId && parseRunLineage(step.runId)?.nodeType) || step.title || "";
-        // 卡片的语境行：派它之前对用户说的那句话（时间上最贴近的一条）。
-        const note = [...(activity.said ?? [])]
-          .filter((said) => said.aboutNodeType === nodeType && said.sequence < step.sequence)
-          .at(-1)?.text;
-        return {
-          kind: "node" as const, sequence: step.sequence, id: step.id,
-          step, activity, nodeType, note,
-        };
-      });
-    // 右栏**只有卡片**：调度器说的话是对话，归左栏（wangd 2026-08-18：
-    // 「这不都是调度器节点的输出吗？是否应该显示在左边比较好啊？右边就是
-    // 各种卡片点开是子节点历史比较好啊？」）。子节点自己的独白在它的卡片
-    // 里展开 —— 就像后台任务面板：外面一行状态，点开是那一条的完整过程。
-    void childRunIds;
-    return nodes;
-  }).sort((a, b) => a.sequence - b.sequence), [perRunEvents, interruptedRunIds, lang]);
-
-  useEffect(() => {
-    if (!focus) return;
-    scrollToRun(focus);
-    // entries.length 变化时重试一次：点卡片打开面板的瞬间数据可能还没到。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus, entries.length]);
+    return activity.steps.filter((step) => step.kind === "child").map((step) => ({
+      step,
+      activity,
+      nodeType: (step.runId && parseRunLineage(step.runId)?.nodeType) || step.title || "",
+    }));
+  }).sort((a, b) => a.step.sequence - b.step.sequence), [perRunEvents, interruptedRunIds, lang]);
 
   /** 左栏那个「→ hypothesis」箭头点的是**哪一次**派发，就定位到哪一张卡。
    *
@@ -149,13 +117,28 @@ export function SessionInspectorPanel({
       ? root.querySelector(`[data-step-id="${CSS.escape(target.stepId)}"]`)
       : null;
     const matches = root.querySelectorAll(`[data-map-node="${CSS.escape(target.nodeType)}"]`);
-    const card = exact ?? matches.item(matches.length - 1);
-    if (!card) return;
+    const card = target.stepId ? exact : matches.item(matches.length - 1);
+    if (!card) return false;
     card.querySelector("details")?.setAttribute("open", "");
     card.scrollIntoView({ behavior: "smooth", block: "start" });
     card.classList.add("is-focused");
     window.setTimeout(() => card.classList.remove("is-focused"), 2000);
+    return true;
   };
+
+  useEffect(() => {
+    if (!focus || openedFocus.current === focus) return;
+    const entry = focus.stepId
+      ? entries.find(({ step }) => step.id === focus.stepId)
+      : entries.findLast(({ nodeType }) => nodeType === focus.nodeType);
+    if (!entry) return;
+    const targetTab = entry.step.status === "running" ? "current" : "history";
+    if (tab !== targetTab) {
+      setTab(targetTab);
+      return;
+    }
+    if (scrollToRun({ ...focus, stepId: entry.step.id })) openedFocus.current = focus;
+  }, [focus, tab, entries]);
 
   const scrollToStation = (nodeType: string) => scrollToRun({ nodeType });
 
@@ -165,10 +148,6 @@ export function SessionInspectorPanel({
   // 属于历史/过程（wangd 2026-08-18：「这个里面还有很多是调度器的输出啊」）。
   const current = entries.filter((entry) => entry.step.status === "running");
   const history = entries.filter((entry) => !current.includes(entry));
-  // 默认永远停在「当前」；没有在跑的就**空着**，不许自作主张跳去历史
-  // （wangd：「如果说没有当前节点是在运行的话，你就空着，也不能显示历史」）。
-  // 历史是**点了才看**的东西。
-  const [tab, setTab] = useState<"current" | "history">("current");
   // 流程图默认展开，但**可以收起** —— 它回答"整体走到哪了"，而在你翻具体
   // 节点细节时那个问题暂时不重要，图却占掉小半个面板
   // （wangd 2026-08-19：「那个图现在占地方太大了…点一下能展开，然后能缩回」）。
@@ -221,12 +200,11 @@ export function SessionInspectorPanel({
       <div className="session-inspector-runs">
         {shown.map((entry) => (
           <div
-            key={entry.id}
+            key={entry.step.id}
             className="session-inspector-card"
             data-map-node={entry.nodeType}
             data-step-id={entry.step.id}
           >
-            {entry.note && <p className="session-inspector-card-note">{entry.note}</p>}
             <ToolGroup
               step={entry.step}
               trace={settings.execution_detail === "trace"}

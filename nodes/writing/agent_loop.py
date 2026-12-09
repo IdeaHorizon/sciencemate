@@ -186,15 +186,36 @@ async def _prior_full_scope_opinion(state):
 
 async def _export_actual(state, work):
     from nodes.writing.tools.w_deliver import _submit_manuscript
-    result = await _submit_manuscript(state, reason="Actual complete-writing owner output; scientific and visual observations remain separate.")
-    if result.get("status") == "error":
+    final_export = work["stage"] == "export"
+    attempt = work.get("followup_index", 0)
+    previous = work.get("delivery") or {}
+    if final_export and previous.get("attempt") == attempt:
+        if previous["status"] == "started":
+            return {"status": "unknown", "do_not_resubmit": True,
+                    "error": "The original manuscript export has no settled receipt."}
+        return previous
+    if final_export:
+        work["delivery"] = {"attempt": attempt, "status": "started"}
+        _save(state, work)
+    verify = final_export and state.hook_state.get("_node_work_owner", {}).get("requested_pair", False)
+    result = await _submit_manuscript(state, verified_pdf=verify,
+        reason="Actual complete-writing owner output; scientific and visual observations remain separate.")
+    if (result.get("status") in {"error", "timeout"} and result.get("outcome") != "unknown"
+            and not result.get("do_not_resubmit")):
         # Changed source is usable; never attach the previous PDF to new text.
+        failure = result.get("error") or "PDF build or independent rebuild timed out."
         result = await _submit_manuscript(state, source_only=True,
             reason="Current source retained; no current paired PDF is claimed.")
-    work["delivery"] = {key: result.get(key) for key in
+        if verify:
+            result["pdf_verification_error"] = failure
+    work["delivery"] = {key: result[key] for key in
         ("status", "delivery_format", "pdf_path", "source_path", "source_bundle_path", "known_gaps",
          "quality_status", "quality_status_basis", "author_stage_reference", "author_stage_applies_to_export",
-         "review_status", "review_summary", "content_revision", "build_id", "revision_observation", "error")}
+         "review_status", "review_summary", "content_revision", "build_id", "revision_observation",
+         "rebuild_verified", "pdf_verification_error", "error", "outcome", "do_not_resubmit",
+         "staging_path", "process_tree_receipt") if key in result}
+    if final_export:
+        work["delivery"]["attempt"] = attempt
     _save(state, work)
     return result
 
@@ -403,10 +424,11 @@ async def run_loop(harness, state, messages, llm):
                              list_tools_for_node(harness.node_type, harness.tools, state=state)))
     state.hook_state["_node_work_owner"] = {"node_type": state.node_type,
         "request_identity": owner["accepted_digest"], "requested_pdf": requested_pdf,
+        "requested_pair": requested_pdf and "source" in outputs,
         "latest_human_request_at": requests[-1].get("at") if requests else None}
-    # This is normal harness setup on restore, not authority inferred from the
-    # phase target. Existing explicitly restricted capabilities stay restricted.
-    state.hook_state.setdefault("_callable_nodes", list(harness.callable_nodes))
+    from core import callee_policy
+
+    callee_policy.bind(state, harness)
     work = _load(state, owner, harness)
     # The actual messages checkpoint may be newer than a phase transition.
     from core.child_dispatch import checkpoint
@@ -536,10 +558,22 @@ async def run_loop(harness, state, messages, llm):
                             reason="First compiled manuscript, before scientific revision and final-page inspection.")
                 else:
                     draft = {"status": "unavailable", "error": report.get("error") or "No current compiled PDF"}
+                    if requested_pdf and report.get("latex_errors") and not report.get("failure_kind"):
+                        from nodes.writing.tools.w_reading_copy import preview_before_figure_wait
+                        preview = await preview_before_figure_wait(state, require_figure_marker=True)
+                        if preview:
+                            if (preview.get("status") in {"unknown", "pause"}
+                                    or preview.get("do_not_resubmit")):
+                                raise UnconfirmedToolOutcome("The original reading copy build remains unsettled.")
+                            if preview.get("status") == "cancelled":
+                                return replace(result, status="cancelled", terminal_cause="external_kill",
+                                               final_text=preview.get("error") or "Reading copy cancelled.")
+                            draft["reading_preview"] = {key: preview[key] for key in
+                                ("status", "artifact_id", "pdf_path", "preview_layout", "error") if key in preview}
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 draft = {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"}
             work["first_render_delivery"] = {key: draft.get(key) for key in
-                ("status", "delivery_format", "pdf_path", "source_bundle_path", "error")}
+                ("status", "delivery_format", "pdf_path", "source_bundle_path", "error", "reading_preview")}
         work["draft_candidate"] = _candidate(result)
         work["stage"] = "scientific_read"
         _save(state, work)
@@ -573,14 +607,20 @@ async def run_loop(harness, state, messages, llm):
         work["stage"] = "author_revision"
         _save(state, work)
     if work["stage"] == "author_revision":
+        from shared.lib.external_content import frame_payload
         _keep_opinion(messages, work, work["scientific_read"])
+        preview = (work.get("first_render_delivery") or {}).get("reading_preview") or {}
         _notice(state, messages, work, "scientific_read", "The complete-paper task continues in this same author context."
+            + ("\nEarlier reading-copy observations; check against the current source: "
+               + json.dumps(frame_payload(preview["preview_layout"], via="resources",
+                                          source=preview["pdf_path"]), ensure_ascii=False)
+               if preview.get("preview_layout") else "")
             + "\nActual scoped Analysis consultation (if requested):\n" + json.dumps(_assessment_view(work.get("scientific_assessment")), ensure_ascii=False)
             + "\nRead the full native opinion and its specific claim checks where relevant, and the original evidence and saved code/results. Start with the load-bearing corrections in the actual manuscript. For each, follow its consequences through the abstract, method, results, figure artwork, tables and discussion. Establish a revised paired draft before spending the remaining time on optional checks. Independently reproduce critic calculations before adopting them. "
               "Check the critic's proposed study meaning as well as its arithmetic. If the study record omits a decision rule, "
               "classification mapping or operational definition, retain that unknown and narrow the inference; do not choose "
               "a rule suggested by the critic and report it as what the study actually did. "
-              "For a consequential scientific dispute beyond straightforward editing/recomputation, use run_node to consult Analysis "
+              "For a consequential scientific dispute beyond straightforward editing/recomputation, use consult_scientific_evidence "
               "with the actual question, manuscript locations and evidence. Analysis decides whether existing evidence suffices or "
               "permitted supplemental analysis, derivation or experiment is necessary, interprets the actual results, and returns "
               "to you in this same author context. Read its real answer and new evidence, then update the whole argument; "
@@ -690,11 +730,17 @@ async def run_loop(harness, state, messages, llm):
     while work["stage"] in {"final_argument", "verify_repair", "final_assessment", "final_repair"}:
         if work["stage"] in {"final_argument", "verify_repair"}:
             from nodes.writing.tools.w_referee import _runtime_referee_review
-            from nodes.writing.scientific_consultation import disputed_evidence, scientific_questions
+            from nodes.writing.scientific_consultation import (
+                analysis_question, disputed_evidence, revision_questions,
+            )
             verifying = work["stage"] == "verify_repair"
             cycle = work.get("followup_index", 0)
             phase = f"final_argument:{cycle}:{'verify' if verifying else 'read'}:{work.get('repair_index', 0)}"
-            review = await _runtime_referee_review(state, owner_digest=work["owner_digest"], phase_key=phase)
+            prior_full = any(opinion and opinion.get("full_scope_opinion_received")
+                             and opinion.get("review_incomplete") is False for opinion in
+                             (work.get("scientific_read"), work.get("final_scientific_read")))
+            review = await _runtime_referee_review(state, owner_digest=work["owner_digest"],
+                                                   phase_key=phase, prior_full_opinion=prior_full)
             if review.get("status") == "pause":
                 from core.node_continuation import pause_parent
                 return pause_parent(harness, state, messages, llm, review, turn=work["used_turns"])
@@ -706,19 +752,23 @@ async def run_loop(harness, state, messages, llm):
             identifier = review.get("critique_artifact_id")
             observed = (await read_native_critique(state, review["reviewer_run_id"], identifier,
                         review["subject_artifact_id"]) if identifier and review.get("status") == "success" else {})
-            issues = (scientific_questions(observed["native"], {**observed["artifact"], "id": identifier},
-                                          include_unassessed_previous=True)
-                      if observed.get("status") == "success" else [])
-            grounds = disputed_evidence(observed.get("native") or {})
+            native = observed["native"] if observed.get("status") == "success" else {}
+            issues = (revision_questions(native, {**observed["artifact"], "id": identifier},
+                                         include_unassessed_previous=True) if native else [])
+            grounds = disputed_evidence(native)
             prior_grounds = set(work.get("addressed_evidence") or [])
-            # The first read already went to Analysis and this author. A second
+            # The first read already went to this author. A second
             # observation of those identical bytes is not another work order.
             reviewed_before = identifier and identifier == (work.get("scientific_read") or {}).get("critique_artifact_id")
             work["final_reported_questions"] = issues
             raised = [r for r in issues if not r.get("unassessed_in_current_review")]
-            work["stage"] = ("final_assessment" if raised and not reviewed_before and (not verifying or grounds - prior_grounds)
-                             and not work.get("author_allowance_exhausted") else "export")
-            if work["stage"] == "final_assessment":
+            question = analysis_question(native)
+            work["stage"] = "export"
+            if ((raised or question) and not reviewed_before
+                    and (not verifying or grounds - prior_grounds)
+                    and not work.get("author_allowance_exhausted")):
+                work["stage"] = "final_assessment" if question else "final_repair"
+                work.pop("final_assessment", None)
                 work["addressed_evidence"] = sorted(prior_grounds | grounds)
                 work["repair_index"] = work.get("repair_index", 0) + 1
             _save(state, work)
@@ -735,10 +785,13 @@ async def run_loop(harness, state, messages, llm):
             work["stage"] = "final_repair"
             _save(state, work)
         if work["stage"] == "final_repair":
+            assessment = _assessment_view(work.get("final_assessment"))
             _notice(state, messages, work, "final_repair",
-                "Read the independent final opinion and the Analysis response. Correct each supported objection "
+                "Read the independent final opinion. Correct each supported objection "
                 "through the actual manuscript, or retain a claim with its specific evidence. Disclose remaining "
-                "limitations. Save the revised pair. Actual Analysis response:\n" + json.dumps(_assessment_view(work["final_assessment"]), ensure_ascii=False))
+                "limitations. Save the revised pair." + (
+                    "\nActual Analysis response:\n" + json.dumps(assessment, ensure_ascii=False)
+                    if assessment else ""))
             result = await _segment(harness, state, messages, llm, work)
             if result is not None and result.status in {"paused", "cancelled"}:
                 return result
@@ -749,7 +802,20 @@ async def run_loop(harness, state, messages, llm):
             work["stage"] = "verify_repair"
             _save(state, work)
     if work["stage"] == "export":
-        await _export_actual(state, work)
+        delivery = await _export_actual(state, work)
+        if (delivery.get("status") in {"unknown", "pause"} or delivery.get("outcome") == "unknown"
+                or delivery.get("do_not_resubmit")):
+            raise UnconfirmedToolOutcome("The original manuscript export remains unsettled.")
+        if delivery.get("status") != "success":
+            result = _restore_candidate(work, messages)
+            cancelled = delivery.get("status") == "cancelled"
+            result = replace(result, status="cancelled" if cancelled else "failed",
+                terminal_cause="external_kill" if cancelled else "hook_terminal_failed",
+                final_text=delivery.get("error") or ("Manuscript export cancelled." if cancelled
+                                                     else "Manuscript export failed."))
+            work.update(stage="stopped", candidate=_candidate(result), stopped_cause=result.terminal_cause)
+            _save(state, work)
+            return result
         _finish_work(state, work, delta)
         state.append_transcript("writing_work_finished", owner_digest=owner["accepted_digest"],
             used_author_turns=work["used_turns"], original_author_cap=work["original_cap"],

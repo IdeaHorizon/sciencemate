@@ -499,6 +499,8 @@ class LLMResponse:
     # values too so a nonstandard refusal cannot silently become an observation.
     refusal: Any = None
     model_binding: dict | None = None
+    # Timings observed by this client for the successful attempt.
+    transport_timing: dict[str, str | float | None] | None = None
 
 
 def _split_inline_think(content: str | None,
@@ -1352,6 +1354,7 @@ class LLMClient:
             response = _parse_chat_response(data)
             response.model_binding = self.binding_identity()
             response.wire_request_sha256 = request_digest
+            response.transport_timing = data.get("_transport_timing")
             if not tools and response.tool_calls:
                 # Summaries/reviews have no tool surface. A recovered call is
                 # a protocol failure here, not an action or a textual answer.
@@ -1447,12 +1450,20 @@ class LLMClient:
                 # 准入槽只罩住真正发请求 + 消费流的窗口；退避睡眠在槽外。
                 from .llm_admission import llm_slot
 
+                queued_at = time.monotonic()
                 async with llm_slot(
                     self.base_url,
                     priority=getattr(self, "priority", "normal"),
                 ):
+                    sent_at = time.monotonic()
                     data = await self._consume_stream(
                         stream_payload, timeout=timeout)
+                data["_transport_timing"] = {
+                    **data.get("_transport_timing", {}),
+                    "transport": "sse",
+                    "admission_wait_ms": round((sent_at - queued_at) * 1000, 1),
+                    "request_ms": round((time.monotonic() - sent_at) * 1000, 1),
+                }
                 # An explicitly non-retrying observation must not repeat a
                 # possibly paid request merely because its SSE was empty.
                 incomplete = data.get("_stream_incomplete", False)
@@ -1588,6 +1599,8 @@ class LLMClient:
                 except Exception:
                     pass
 
+        started_at = time.monotonic()
+        first_output_at = last_output_at = None
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream(
@@ -1638,6 +1651,12 @@ class LLMClient:
                             saw_terminal = True
                             finish_reason = ch["finish_reason"]
                         delta = ch.get("delta") or {}
+                        if any(delta.get(key) for key in (
+                            "content", "reasoning_content", "reasoning", "tool_calls", "refusal",
+                        )):
+                            if first_output_at is None:
+                                first_output_at = last_data_at
+                            last_output_at = last_data_at
                         if delta.get("refusal") is not None:
                             refusal_parts.append(delta["refusal"])
                         if delta.get("content"):
@@ -1701,6 +1720,17 @@ class LLMClient:
             "model": response_model,
             "_stream_aborted": aborted,
             "_stream_incomplete": not (aborted or saw_terminal or refusal_parts),
+            "_transport_timing": {
+                "client_first_output_ms": (
+                    round((first_output_at - started_at) * 1000, 1)
+                    if first_output_at is not None else None
+                ),
+                "client_output_span_ms": (
+                    round((last_output_at - first_output_at) * 1000, 1)
+                    if (first_output_at is not None and last_output_at is not None
+                        and first_output_at < last_output_at) else None
+                ),
+            },
         }
 
     @cancellable
@@ -1732,10 +1762,12 @@ class LLMClient:
                 # 准入槽只罩住真正发请求的窗口；退避睡眠在槽外（#426）。
                 from .llm_admission import llm_slot
 
+                queued_at = time.monotonic()
                 async with llm_slot(
                     self.base_url,
                     priority=getattr(self, "priority", "normal"),
                 ):
+                    sent_at = time.monotonic()
                     async with httpx.AsyncClient(timeout=timeout) as client:
                         resp = await client.post(
                             f"{self.base_url}/v1/chat/completions",
@@ -1743,7 +1775,13 @@ class LLMClient:
                             json=payload,
                         )
                 if resp.status_code < 400:
-                    return resp.json()
+                    data = resp.json()
+                    data["_transport_timing"] = {
+                        "transport": "json",
+                        "admission_wait_ms": round((sent_at - queued_at) * 1000, 1),
+                        "request_ms": round((time.monotonic() - sent_at) * 1000, 1),
+                    }
+                    return data
                 # 4xx 除 429 直接 fail（重试白费）
                 if resp.status_code not in _RETRYABLE_STATUS:
                     body_preview = resp.text[:2000]

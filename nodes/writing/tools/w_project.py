@@ -13,6 +13,7 @@ import shutil
 import stat
 import tempfile
 import zipfile
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -22,6 +23,7 @@ from .w_common import (paper_dir, read_json, worktree_root, write_json,
 
 _DESCRIPTOR = "manuscript_project.json"
 _DEPENDENCIES = "compilation_inputs.json"
+MANUSCRIPT_TEXT_SUFFIXES = {".tex", ".bib", ".sty", ".cls", ".bst", ".bbx", ".cbx", ".def", ".cfg"}
 _ENGINES = {"auto", "pdflatex", "xelatex", "lualatex"}
 _GENERATED_SUFFIXES = {".aux", ".bcf", ".blg", ".log", ".out", ".fls", ".fdb_latexmk",
                        ".toc", ".lof", ".lot", ".xdv", ".dvi", ".synctex.gz", ".run.xml"}
@@ -92,6 +94,21 @@ def _import_destination(state: Any, raw: str) -> Path:
     return target
 
 
+def _build_route(engine):
+    """Describe the existing renderer's route, without spawning a probe or a worker."""
+    from core import execution_target
+    from shared.tools.library.latex import select_host_tools
+
+    target = execution_target.current()
+    route = {"execution_target": target.spec, "engine": engine, "compiled": False}
+    if engine != "auto" and target.is_local:
+        tools = select_host_tools(engine)
+        if Path(tools.binary).is_absolute():
+            route["driver_on_host"] = tools.kind
+        route["bibliography_helpers_on_host"] = [name for name, path in tools.bibliography_tools if path]
+    return route
+
+
 def configured_project(state: Any) -> dict | None:
     saved = read_json(paper_dir(state) / _DESCRIPTOR)
     if not saved:
@@ -121,6 +138,22 @@ def project_spec(state: Any) -> dict:
 def manuscript_main(state: Any) -> Path:
     spec = project_spec(state)
     return Path(spec["root"]) / spec["main_tex"]
+
+
+def author_project_navigation(state: Any) -> dict:
+    """An internal build default is not an existing file for the author to read."""
+    spec = project_spec(state)
+    root = Path(spec["root"])
+    main_exists = (root / spec["main_tex"]).is_file()
+    if spec["mode"] == "native" or main_exists:
+        return {**spec, "main_exists": main_exists}
+    nav = ({"mode": "scaffold", "working_root": spec["working_root"]} if root.is_dir()
+           else {"mode": "unselected"})
+    nav["if_user_selected_tex_project"] = (
+        "Pass the original directory or ZIP to configure_manuscript_project(source_path=...). "
+        "It returns the editable copy and real main_tex; no text read or unpack script is needed."
+    )
+    return nav
 
 
 def _identity(state: Any) -> dict:
@@ -338,6 +371,17 @@ def project_tex_sources(state: Any, render: dict | None = None) -> list[Path]:
     return project_source_paths(state, render, {".tex"})
 
 
+def manuscript_reading_text(entry: Path, sources: Iterable[tuple[Path, str]]) -> str:
+    """Present the selected entry, other TeX and bibliography before supporting code."""
+    def order(item):
+        path = item[0]
+        rank = 0 if path == entry else {".tex": 1, ".bib": 2}.get(path.suffix.lower(), 3)
+        return rank, path.as_posix()
+
+    return "\n\n".join(f"% === source: {path.as_posix()} ===\n{text}"
+                       for path, text in sorted(sources, key=order))
+
+
 def project_bibliography_sources(state: Any, render: dict | None = None) -> list[Path]:
     return project_source_paths(state, render, {".bib"})
 
@@ -429,7 +473,8 @@ def _archive_project_root(staging: Path) -> Path:
 
 async def _configure_manuscript_project(state: Any, source_path: str = "", main_tex: str | None = None,
                                         engine: str = "auto", destination: str = "native-project",
-                                        source_dir: str = "", project_cwd: str = "root", **_: Any) -> dict:
+                                        source_dir: str = "", project_cwd: str = "root",
+                                        source_role: str | None = None, **_: Any) -> dict:
     from core.project_workspace import resolve_tool_path
     from core.secrets import is_sensitive_path
     if not isinstance(source_path, str) or not isinstance(source_dir, str):
@@ -441,6 +486,8 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
         return {"status": "error", "error": "engine must be auto/pdflatex/xelatex/lualatex"}
     if project_cwd not in {"main", "root"}:
         return {"status": "error", "error": "project_cwd must be root or main"}
+    if source_role not in {None, "template", "manuscript"}:
+        return {"status": "error", "error": "source_role must be template or manuscript"}
     try:
         source = resolve_tool_path(state, source_arg).resolve()
         if source_path and source_dir and resolve_tool_path(state, source_dir).resolve() != source:
@@ -463,6 +510,7 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
         if imported and target.exists() and any(target.iterdir()):
             raise ValueError("Destination already contains files; existing author edits are preserved. Choose another destination or configure that existing directory.")
         origin_sha = _sha(source) if is_archive else None
+        previous = read_json(paper / _DESCRIPTOR) or {}
         skipped_paths = []
         ensure_directory(state, paper)
         with tempfile.TemporaryDirectory(prefix="manuscript-import-", dir=paper) as temporary:
@@ -499,7 +547,8 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
                         "error": "Specify main_tex; no unique document entry was found. Original source and author files remain unchanged."}
             entry = (working / selected).resolve()
             if not entry.is_relative_to(working.resolve()) or not entry.is_file():
-                raise ValueError("The selected main_tex is not a file inside the supplied project")
+                return {"status": "error", "main_candidates": candidates, "original_source_preserved": True,
+                        "error": "The selected main_tex is not a file inside the supplied project; choose its actual entry."}
             if imported:
                 if is_archive and _sha(source) != origin_sha:
                     raise ValueError("Original source ZIP changed during import; author files remain unchanged")
@@ -514,12 +563,25 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
                   "imported_from": _display(state, source) if imported else None,
                   "imported_source_sha256": origin_sha, "import_kind": "zip" if is_archive else "directory",
                   "original_source_preserved": True, "skipped_symlink_paths": skipped_paths}
+        same_project = not imported and (config["working_root"], selected) == (
+            previous.get("working_root"), previous.get("main_tex"))
+        if same_project and (source_role is None or source_role == previous.get("source_role")):
+            config.update({k: previous[k] for k in ("source_role", "template_body_digest") if k in previous})
+        if "source_role" not in config:
+            config["source_role"] = source_role or ("template" if imported else "manuscript")
+            if config["source_role"] == "template":
+                from .w_structure import reading_body_digest
+                try:
+                    config["template_body_digest"] = reading_body_digest(target, selected)
+                except (OSError, ValueError):
+                    config["template_body_digest"] = None  # Doesn't prevent editing or compiling.
         write_json(state, paper / _DESCRIPTOR, config)
         state.hook_state.pop("writing_generated_main_sha256", None)
         state.append_transcript("writing_project_selected", **config)
         return {"status": "success", **config, "source_root": _display(state, source),
                 "working_root": _display(state, target), "copied": imported, "preserved_tree": True,
-                "main_candidates": candidates, "next": "Edit this existing project directly. render_manuscript compiles the selected entry without scaffolding or changing its assets."}
+                "main_candidates": candidates, "build_route": _build_route(engine),
+                "next": "Edit the paper in working_root. render_manuscript selects and runs the compiler in the actual build environment; no Analysis job or shell toolchain probe is needed."}
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, RuntimeError) as exc:
         return {"status": "error", "error": str(exc), "original_source_preserved": True}
 
@@ -530,6 +592,8 @@ register_tool(ToolDefinition(
     parameters_schema={"type": "object", "properties": {
         "source_path": {"type": "string", "description": "Existing project-relative or absolute directory/ZIP path. Supply this or source_dir."},
         "source_dir": {"type": "string", "description": "Alias of source_path; valid without source_path, including for a source ZIP."},
-        "main_tex": {"type": "string"}, "engine": {"type": "string", "enum": sorted(_ENGINES)},
+        "main_tex": {"type": "string"},
+        "source_role": {"type": "string", "enum": ["template", "manuscript"], "description": "An imported template is a starting layout, not a draft. Select manuscript for a supplied paper whose text should be reused or typeset unchanged."},
+        "engine": {"type": "string", "enum": sorted(_ENGINES)},
         "destination": {"type": "string", "description": "Import subdirectory relative to paper, or its absolute path strictly inside paper. Existing edits are never overwritten."}, "project_cwd": {"type": "string", "enum": ["root", "main"]}}},
     allowed_node_types=["writing"], risk_level="low"), _configure_manuscript_project)

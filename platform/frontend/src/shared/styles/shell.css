@@ -397,6 +397,13 @@
 .project-tree .project-tree-session-menu { flex: none; width: 25px; height: 26px; padding: 0; margin-right: 4px; opacity: 0; }
 .project-tree-session-row:hover .project-tree-session-menu, .project-tree-session-row:has(:focus-visible) .project-tree-session-menu, .project-tree-session-row[data-menu-open] .project-tree-session-menu { opacity: 1; }
 .project-tree-session > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-tree-review-label {
+  margin-inline-start: auto;
+  flex: none;
+  color: var(--color-warning);
+  font-size: var(--font-size-caption);
+  white-space: nowrap;
+}
 .project-tree-session > i { flex: none; width: 5px; height: 5px; margin: 0; }
 .project-tree-session-row:hover { background: var(--color-bg-subtle); }
 .project-tree-session-row.is-selected { background: var(--color-accent-bg); }

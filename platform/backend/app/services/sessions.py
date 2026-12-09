@@ -1,22 +1,25 @@
 """Transactional Research Session, driver lease, and membership services."""
 
-import logging
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 from decimal import Decimal
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.config import settings
 from app.services import execution_view as _view
 from app.services import run_liveness as _liveness
-from app.models.execution import REQUIRES_LIVE_RUNTIME_STATUSES
 from app.models.execution import (
     AWAITING_HUMAN_RUN_STATUSES,
+    PARKED_WAITING_FOR_HUMAN,
+    TERMINAL_RUN_STATUSES,
+    Decision,
+    DecisionStatus,
     ExecutionEvent,
     RunStatus,
     Run,
@@ -35,8 +38,6 @@ from app.services.research_settings import (
     effective_research_settings,
     research_settings_snapshot,
 )
-
-logger = logging.getLogger(__name__)
 
 #: 新建会话时的占位标题。前端按界面语言起（`t({ zh: "新的研究", en: "New research" })`），所以两种
 #: 语言都得在这里 —— 以前只有英文，中文界面新建的会话标题是「新的研究」，被当成人挑过的名字：
@@ -347,6 +348,97 @@ async def create_session(
 #:
 #: 所以解除的条件不是"标记成死的"，是"人确认过它死了"。
 PAUSE_ABANDONED = "pauseAbandonedAt"
+_PAUSE_CLOSING_STATUSES = TERMINAL_RUN_STATUSES - {RunStatus.FAILED}
+
+PAUSE_RECOVERY_MESSAGE = {
+    "zh": "原执行已失联，旧问题无法提交答复。继续此会话会保留已有记录和产出。",
+    "en": "The original execution is unavailable, so its question can no longer be answered. Continuing preserves the session history and outputs.",
+}
+PAUSE_WORKER_UNREACHABLE = {
+    "zh": "原执行仍在运行，但暂时无法连接。请刷新会话重试连接。",
+    "en": "The original worker is still running and temporarily unreachable. Refresh the session to reconnect.",
+}
+
+
+def _session_root_runs(project_id: str, session_id: str):
+    return select(Run).where(
+        Run.project_id == project_id, Run.session_id == session_id, Run.parent_run_id.is_(None),
+    )
+
+
+async def _pending_decision_receipt(db: AsyncSession, run: Run) -> ExecutionEvent | None:
+    scope = (
+        ExecutionEvent.run_id == run.id, ExecutionEvent.tenant_id == run.tenant_id,
+        ExecutionEvent.session_id == run.session_id, ExecutionEvent.project_id == run.project_id,
+    )
+    last_transition = select(func.coalesce(func.max(ExecutionEvent.sequence), 0)).where(
+        *scope, ExecutionEvent.kind.in_(("run.resumed", "run.completed", "run.cancelled")),
+    ).correlate(None).scalar_subquery()
+    paused = aliased(ExecutionEvent)
+    has_active_pause = select(paused.id).where(
+        paused.run_id == run.id, paused.tenant_id == run.tenant_id,
+        paused.session_id == run.session_id, paused.project_id == run.project_id,
+        paused.kind == "run.paused", paused.sequence > last_transition,
+    ).exists()
+    resolved = aliased(ExecutionEvent)
+    terminal_resolution = select(resolved.id).where(
+        resolved.run_id == run.id, resolved.tenant_id == run.tenant_id,
+        resolved.session_id == run.session_id, resolved.project_id == run.project_id,
+        resolved.kind == "decision.resolved",
+        resolved.payload["decisionId"].as_string() == Decision.id,
+        resolved.payload["terminal"].as_boolean().is_(True),
+    ).exists()
+    return await db.scalar(select(ExecutionEvent).join(
+        Decision, Decision.id == ExecutionEvent.payload["decisionId"].as_string(),
+    ).where(
+        *scope, ExecutionEvent.kind == "decision.required", ExecutionEvent.sequence > last_transition,
+        ~has_active_pause, ~terminal_resolution,
+        Decision.tenant_id == run.tenant_id, Decision.workspace_id == run.workspace_id,
+        Decision.session_id == run.session_id, Decision.project_id == run.project_id, Decision.run_id == run.id,
+        Decision.status.in_((DecisionStatus.PENDING, DecisionStatus.PARTIALLY_APPROVED)),
+    ).order_by(ExecutionEvent.sequence.desc()).limit(1))
+
+
+async def lost_session_pause(db: AsyncSession, *, project_id: str, session_id: str) -> dict | None:
+    """An outstanding question remains recoverable even if its Run projection failed."""
+    from app.services.harness_sessions import harness_session_manager
+
+    key = (project_id, session_id)
+    if harness_session_manager.paused_binding(*key) or harness_session_manager.is_occupied(*key):
+        return None
+    recorded = select(ExecutionEvent.id).where(
+        ExecutionEvent.run_id == Run.id, ExecutionEvent.tenant_id == Run.tenant_id,
+        ExecutionEvent.session_id == Run.session_id, ExecutionEvent.project_id == Run.project_id,
+        ExecutionEvent.kind.in_(("run.paused", "decision.required")),
+    ).exists()
+    # Newer failed admission attempts may have no pause of their own. An actual
+    # terminal result closes the window for recovering older work.
+    candidates = (await db.execute(_session_root_runs(*key).add_columns(recorded).where(or_(
+        Run.status.in_((*PARKED_WAITING_FOR_HUMAN, *_PAUSE_CLOSING_STATUSES)),
+        Run.status.in_((RunStatus.FAILED, RunStatus.STALE_UNKNOWN)) & recorded,
+    )).order_by(Run.started_at.desc().nullslast(), Run.id.desc()))).all()
+    for run, has_receipt in candidates:
+        if run.status in _PAUSE_CLOSING_STATUSES:
+            break
+        summary = run.summary if isinstance(run.summary, dict) else {}
+        if summary.get(PAUSE_ABANDONED) or summary.get("executionKernel") != "formal_harness":
+            continue
+        card = await _pending_approval(db, run=run, consult_history=True)
+        decision_receipt = None
+        if not card and has_receipt:
+            decision_receipt = await _pending_decision_receipt(db, run)
+            if decision_receipt is None:
+                continue
+        if harness_session_manager.paused_binding(*key) or harness_session_manager.is_occupied(*key):
+            return None
+        if card:
+            return {"id": card["offerId"] or card["eventId"], "runId": run.id,
+                    "decisionId": card.get("decisionId"), "recorded": True}
+        if decision_receipt:
+            return {"id": decision_receipt.id, "runId": run.id,
+                    "decisionId": decision_receipt.payload["decisionId"], "recorded": True}
+        return {"id": f"legacy:{run.id}", "runId": run.id, "recorded": False}
+    return None
 
 
 async def resume_stale_session(
@@ -355,40 +447,9 @@ async def resume_stale_session(
     user: User,
     project: Project,
     session_id: str,
+    recovery_id: str | None = None,
 ) -> tuple[SessionProjection, list[str]]:
-    """在**同一个 Session** 里接着跑 —— 丢掉死掉的暂停，留下对话。
-
-    ## 为什么这条路本来就该有
-
-    worker 进程没了，死掉的是**暂停**（在进程内存里，真的救不回来）。但
-    **对话**不在内存里：`agent_loop` 每一轮都把 messages 写进这个 Session
-    自己的 `messages_checkpoint.json`，而新 worker 用同一个 session_id 起来时
-    `op=init` 会无条件 `_load_conversation` 把它读回来，还会顺手
-    `recover_interrupted_decision_actions` 修被打断的决策。
-
-    也就是说续跑一直是完整实现的，只是**没有入口**：唯一的恢复动作是
-    `recover_stale_session`，它铸一个新的 session_id，而 state root 的路径是
-    按 session_id 拼的 —— 新 worker 去新目录找 checkpoint，当然是空的。
-
-    2026-08-13 实测：一次 App Server 重启之后，老 Session 的 checkpoint
-    （15 条消息 / 152KB）好端端躺在磁盘上，agent 却从零开始重新读文件定位，
-    它重启前刚测出来的 Numba 加速比和成本估算全部要重做一遍。
-
-    **用不可恢复的那一半，判了可恢复的那一半死刑** —— 又是把两件事按一条
-    规则处理。
-
-    ## 和「开新 Session」的关系
-
-    两个都是合法操作，留给人选：想甩掉一段又长又乱的上下文就开新的（上下文
-    衰减是真实的硬墙），想接着原来的思路就续这一条。区别只是**由人决定**，
-    而不是"平台重启了所以你只能开新的"。
-    """
-    from datetime import UTC, datetime
-
-    if not await has_project_capability(db, user, project, "drive_session"):
-        raise HTTPException(status_code=403, detail=_say(_refusals.missing_capability("drive_session"),
-                                                         _language_for(user)))
-
+    """Abandon the observed lost question and preserve the original session."""
     session = await db.scalar(
         select(SessionProjection).where(
             SessionProjection.session_id == session_id,
@@ -401,66 +462,62 @@ async def resume_stale_session(
     from app.services.harness_sessions import (
         HarnessSessionStaleError,
         assert_conversation_runtime_available,
-        mark_orphaned_harness_runs,
+        harness_session_manager,
     )
+    from app.services.execution_ingest import lock_session_projection
+    from app.services.restart_resume import worker_presence
 
+    await require_drive_access(db, user=user, project=project, session_id=session_id)
+    project_id = str(project.id)
+    if not harness_session_manager.has_live_runtime(project_id, session_id):
+        await harness_session_manager.adopt_live_worker(project_id, session_id, owner_user_id=user.id)
+        if (not harness_session_manager.has_live_runtime(project_id, session_id)
+                and worker_presence(project_id, session_id) == "live"):
+            raise HTTPException(409, detail={
+                "code": "pause_worker_unreachable",
+                "message": _say(PAUSE_WORKER_UNREACHABLE, _language_for(user)),
+            })
+    locked = await lock_session_projection(
+        db, tenant_id=session.tenant_id, workspace_id=session.workspace_id,
+        project_id=project_id, session_id=session_id,
+    )
+    if locked is None:
+        raise HTTPException(404, detail=_say(_refusals.SESSION_NOT_FOUND, _language_for(user)))
     try:
         await assert_conversation_runtime_available(
-            db,
-            project_id=str(project.id),
-            conversation_id=session_id,
-            user_id=user.id,
+            db, project_id=project_id, conversation_id=session_id, user_id=user.id,
         )
-    except HarnessSessionStaleError:
-        pass
+    except HarnessSessionStaleError as error:
+        target = error.details.get("pauseRecovery")
     else:
-        # 运行时还活着 —— 没有东西需要恢复。直接发消息就行，别悄悄把一个
-        # 活着的暂停标成作废。
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "session_runtime_alive",
-                "message": _say({"zh": "会话仍在运行，请直接发送消息。",
-                                 "en": "This Session is still live. Send your message directly."},
-                                _language_for(user)),
-            },
-        )
+        target = None
+    if not target or (recovery_id is not None and target["id"] != recovery_id):
+        raise HTTPException(409, detail={
+            "code": "pause_recovery_changed",
+            "message": _say({"zh": "待恢复的事项已变化，请刷新会话。",
+                             "en": "The item to recover has changed. Refresh the session."},
+                            _language_for(user)),
+        })
 
-    await mark_orphaned_harness_runs(db)
-    blocked = (
-        await db.execute(
-            select(Run).where(
-                Run.project_id == str(project.id),
-                Run.session_id == session_id,
-                # D11：判决不再落进 status，所以这里也不能按 status 认"卡住了"。
-                # 候选取"需要活体运行时"的全部状态，死活由 runtime_lost 现算 ——
-                # 判据从"库里写着什么"回到"现在还在不在"。
-                Run.status.in_([status.value for status in REQUIRES_LIVE_RUNTIME_STATUSES]),
-            )
-        )
-    ).scalars().all()
-
-    abandoned: list[str] = []
-    for run in blocked:
-        summary = dict(run.summary) if isinstance(run.summary, dict) else {}
-        if summary.get(PAUSE_ABANDONED):
-            continue
-        summary[PAUSE_ABANDONED] = datetime.now(UTC).isoformat()
-        # 判决要说清楚**为什么**它不再拦路，否则下一个人看到 stale_unknown
-        # 只会再查一遍今天这条链。
-        summary["staleReason"] = summary.get("staleReason") or "runtime_lost"
-        # D11：这里曾经把 waiting_human 盖成 stale_unknown。判决不落盘 ——
-        # 人已经确认过"那个挂起的询问没了"，该事实由 `PAUSE_ABANDONED` 这个
-        # **时间戳**记录（上面刚写），它是可观测的：人在某时刻确认过。
-        # "所以这条 run 算什么状态"由消费方现算，别覆盖它当时在等人这个事实。
-        run.summary = _liveness.witness(
-            run, reason=summary["staleReason"], detected_at=summary[PAUSE_ABANDONED],
-        ) | summary
-        abandoned.append(run.id)
+    run = await db.scalar(_session_root_runs(project_id, session_id).where(Run.id == target["runId"]))
+    if (run is None or harness_session_manager.paused_binding(project_id, session_id)
+            or harness_session_manager.is_occupied(project_id, session_id)):
+        raise HTTPException(409, detail={"code": "pause_recovery_changed"})
+    at = _now()
+    summary = dict(run.summary or {})
+    reason = summary.get("staleReason") or "runtime_lost"
+    run.summary = _liveness.witness(run, reason=reason, detected_at=at.isoformat()) | summary | {
+        PAUSE_ABANDONED: at.isoformat(), "staleReason": reason,
+    }
+    if target.get("decisionId"):
+        await db.execute(update(Decision).where(
+            Decision.id == target["decisionId"], Decision.tenant_id == run.tenant_id,
+            Decision.workspace_id == run.workspace_id,
+            Decision.project_id == run.project_id, Decision.session_id == run.session_id,
+            Decision.status.in_((DecisionStatus.PENDING, DecisionStatus.PARTIALLY_APPROVED)),
+        ).values(status=DecisionStatus.CANCELLED, resolved_at=at))
     await db.flush()
-    return session, abandoned
-
-
+    return locked, [run.id]
 
 
 async def current_driver_id(db: AsyncSession, session: SessionProjection) -> str | None:
@@ -706,7 +763,9 @@ async def interject_active_session(
     )
 
 
-async def _pending_approval(db: AsyncSession, *, run: Run | None) -> dict | None:
+async def _pending_approval(
+    db: AsyncSession, *, run: Run | None, consult_history: bool = False, live_offer_id: str | None = None,
+) -> dict | None:
     """这个 run 此刻在等人回答什么 —— **现算，不落第二份**。
 
     ## 为什么是推导而不是存一列
@@ -726,7 +785,7 @@ async def _pending_approval(db: AsyncSession, *, run: Run | None) -> dict | None
 
     证据不缺，是取证据的那一步没人写。
     """
-    if run is None or run.status not in AWAITING_HUMAN_RUN_STATUSES:
+    if run is None or (not consult_history and run.status not in AWAITING_HUMAN_RUN_STATUSES):
         return None
     # ── 按**平台自己的单调序**排，不按墙钟（#887）──────────────────────────
     #
@@ -742,8 +801,9 @@ async def _pending_approval(db: AsyncSession, *, run: Run | None) -> dict | None
             await db.scalars(
                 select(ExecutionEvent)
                 .where(
-                    ExecutionEvent.run_id == run.id,
-                    ExecutionEvent.kind.in_(("run.paused", "run.resumed")),
+                    ExecutionEvent.run_id == run.id, ExecutionEvent.tenant_id == run.tenant_id,
+                    ExecutionEvent.session_id == run.session_id, ExecutionEvent.project_id == run.project_id,
+                    ExecutionEvent.kind.in_(("run.paused", "run.resumed", "run.cancelled", "run.completed")),
                 )
                 .order_by(
                     ExecutionEvent.sequence.desc(), ExecutionEvent.occurred_at.desc()
@@ -798,6 +858,8 @@ async def _pending_approval(db: AsyncSession, *, run: Run | None) -> dict | None
         (oid for oid in (_offer_id_of(dict(e.payload or {})) for e in open_pauses) if oid),
         None,
     )
+    if live_offer_id is not None and newest_offer_id != live_offer_id:
+        return None
     if newest_offer_id is not None:
         open_pauses = [
             e for e in open_pauses
@@ -829,7 +891,8 @@ async def _pending_approval(db: AsyncSession, *, run: Run | None) -> dict | None
                 await db.scalars(
                     select(ExecutionEvent)
                     .where(
-                        ExecutionEvent.session_id == run.session_id,
+                        ExecutionEvent.session_id == run.session_id, ExecutionEvent.tenant_id == run.tenant_id,
+                        ExecutionEvent.project_id == run.project_id,
                         ExecutionEvent.kind.in_(("step.completed", "step.failed")),
                         ExecutionEvent.sequence > int(open_pauses[0].sequence or 0),
                     )
@@ -852,9 +915,25 @@ async def _pending_approval(db: AsyncSession, *, run: Run | None) -> dict | None
                 continue
             payload[key] = value
     event = open_pauses[0]
-    reason = payload.get("reason") or run.status
+    offer = payload.get(PAUSE_OFFER_KEY)
+    decision_id = offer.get("decision_id") if isinstance(offer, dict) else None
+    if decision_id:
+        resolved = select(ExecutionEvent.id).where(
+            ExecutionEvent.run_id == run.id, ExecutionEvent.tenant_id == run.tenant_id,
+            ExecutionEvent.session_id == run.session_id, ExecutionEvent.project_id == run.project_id,
+            ExecutionEvent.kind == "decision.resolved",
+            ExecutionEvent.payload["decisionId"].as_string() == decision_id,
+            ExecutionEvent.payload["terminal"].as_boolean().is_(True),
+        ).exists()
+        if await db.scalar(select(resolved)):
+            return None
+    reason = payload.get("reason") or (run.status if run.status in AWAITING_HUMAN_RUN_STATUSES
+                                       else RunStatus.WAITING_HUMAN.value)
     return {
         "runId": run.id,
+        "eventId": event.id,
+        "offerId": newest_offer_id,
+        "decisionId": decision_id,
         "reason": reason,
         # ── 这次呈递是哪一类，**由后端说**（2026-09-01）────────────────────
         #
@@ -879,7 +958,7 @@ async def _pending_approval(db: AsyncSession, *, run: Run | None) -> dict | None
         "recommendedOptionIndex": payload.get("recommendedOptionIndex"),
         # 这一次呈递整份带上（含 choice id / offer_id / decision_id / facts）。
         # 上面那两个是既有前端读的兼容视图，取自同一份呈递。
-        PAUSE_OFFER_KEY: payload.get(PAUSE_OFFER_KEY),
+        PAUSE_OFFER_KEY: offer,
         "askingNodeType": payload.get("askingNodeType"),
         "pauseKind": payload.get("pauseKind"),
         "askedAt": event.occurred_at,
@@ -973,14 +1052,43 @@ async def session_execution_view(
     # `updated_at` 回答的是"谁最近被写过"，它会被活性回填、租约续期、任何一次
     # 触碰改写。"当前这一轮"只能问**谁最后开始** —— `started_at` 在 run.started
     # 时写一次，此后没有任何路径会改它。
+    from app.services.harness_sessions import harness_session_manager
+    from app.services.restart_resume import worker_presence
+
+    worker_key = (str(session.project_id), str(session.session_id))
+    root_runs = _session_root_runs(*worker_key)
     current_run = await db.scalar(
-        select(Run)
-        .where(Run.session_id == session.session_id, Run.parent_run_id.is_(None))
-        .order_by(Run.started_at.desc().nullslast(), Run.id.desc())
-        .limit(1)
+        root_runs.order_by(Run.started_at.desc().nullslast(), Run.id.desc()).limit(1)
     )
+    disconnected = False
+    owner_id = session.initiating_user_id or session.created_by_user_id
+    possibly_paused = current_run is not None and current_run.status not in _PAUSE_CLOSING_STATUSES
+    if (possibly_paused and owner_id and not harness_session_manager.has_live_runtime(*worker_key)
+            and worker_presence(*worker_key) == "live"):
+        await harness_session_manager.adopt_live_worker(*worker_key, owner_user_id=owner_id)
+        disconnected = not harness_session_manager.has_live_runtime(*worker_key)
+    binding = harness_session_manager.paused_binding(*worker_key)
+    bound_run = None
+    if binding is not None and binding.session_id == str(session.session_id):
+        candidate = await db.scalar(root_runs.where(Run.id == binding.run_id))
+        if (candidate is not None and candidate.status not in _PAUSE_CLOSING_STATUSES
+                and harness_session_manager.paused_binding(*worker_key) == binding):
+            bound_run = candidate
+    if bound_run is not None:
+        current_run = bound_run
     observed = await _liveness.observed_status_map(db, [current_run] if current_run else [])
-    pending_approval = await _pending_approval(db, run=current_run)
+    pending_approval = await _pending_approval(
+        db, run=current_run, consult_history=bound_run is not None,
+        live_offer_id=harness_session_manager.paused_offer_id(*worker_key) if bound_run else None,
+    )
+    if bound_run is not None:
+        # The same worker ownership that accepts the answer decides which Run
+        # can present its question, even after a projection failure.
+        observed[bound_run.id] = (
+            RunStatus.WAITING_PERMISSION.value
+            if pending_approval and pending_approval["kind"] == "permission"
+            else RunStatus.WAITING_HUMAN.value
+        )
     drive_access = await drive_access_for(db, user=user, project=project, session=session)
     completion_runs = list((await db.scalars(select(Run).where(
         Run.session_id == session.session_id,
@@ -1009,50 +1117,19 @@ async def session_execution_view(
         readonly_reason=drive_access.reason,
         readonly_until=_iso_or_none(drive_access.until),
     )
+    if not bound_run and possibly_paused and drive_access.may_drive:
+        recovery = await lost_session_pause(db, project_id=worker_key[0], session_id=worker_key[1])
+        if recovery:
+            message = _say(PAUSE_WORKER_UNREACHABLE if disconnected else PAUSE_RECOVERY_MESSAGE,
+                           _language_for(user))
+            view["answer"] = {"via": "none", "reason": message}
+            if not disconnected:
+                view["pauseRecovery"] = {"id": recovery["id"], "message": message}
     # 呈现的是**现算**的状态，不是库里那一行（2026-08-23）：D11 之后没人再把
     # `run.status` 改成 stale_unknown，原样透传 = 后端每重启一次就多一条永远
     # 「运行中」的会话，而停止按钮同时回 409。见 `run_liveness.observed_status`。
     state = observed.get(current_run.id, current_run.status) if current_run else "idle"
     return current_run, state, view
-
-
-async def _reap_orphaned_runs_of(
-    db: AsyncSession, *, project_id: str, session_id: str
-) -> None:
-    """把本会话里"需要活体进程、却没有活体进程"的 run 收成 stale_unknown。
-
-    只做**这一个会话**的对账，不扫全库：读会话状态是高频路径，而无主是稀有
-    事件 —— 绝大多数调用一条都不会改。
-
-    观察永不打断主流程：对账失败就照旧返回当前状态（会退回旧行为，即"要等
-    下次重启"），不会让一次 GET 挂掉。
-
-    **对账放在保存点（SAVEPOINT）里。** 只 `except` 不回滚是不够的：它改了 run 行之后下一条
-    查询触发 autoflush，flush 一失败，SQLAlchemy 就把**整个请求的事务**标成已回滚，后面每一条
-    查询都是 `PendingRollbackError` —— 异常吞掉了，会话页照样 500（#1254：0.5.6 Windows，界面
-    每 1–2 秒轮询一次、每次 GET 都在这里写库，几个请求一起抢 SQLite 的写锁，等满 5 秒报
-    `database is locked`，重开会话连着五次 500）。保存点把失败关在这一段里：回滚的只是这次
-    对账，读会话的那个事务照常往下走；没收成的 run 下一次轮询再收。
-    """
-    try:
-        from app.services.harness_sessions import mark_orphaned_harness_runs
-        from app.models.execution import REQUIRES_LIVE_RUNTIME_STATUSES
-
-        async with db.begin_nested():
-            rows = (
-                await db.execute(
-                    select(Run.id).where(
-                        Run.project_id == project_id,
-                        Run.session_id == session_id,
-                        Run.status.in_(REQUIRES_LIVE_RUNTIME_STATUSES),
-                    )
-                )
-            ).scalars().all()
-            if not rows:
-                return
-            await mark_orphaned_harness_runs(db, run_ids=set(rows))
-    except Exception:
-        logger.exception("Could not reconcile orphaned Runs for session %s", session_id)
 
 
 async def latest_context_window(db: AsyncSession, *, session_id: str) -> dict | None:
@@ -1081,18 +1158,6 @@ async def latest_context_window(db: AsyncSession, *, session_id: str) -> dict | 
 async def session_response(
     db: AsyncSession, *, user: User, project: Project, session: SessionProjection
 ) -> dict:
-    # ── 无主的 run 在这里现算，别等下次重启（2026-08-11）────────────────────
-    #
-    # 判据（`live_binding`：这个状态需要活体进程，注册表里有没有它）在任何
-    # 时刻都成立，此前却只在 lifespan 启动时求值过一次 —— 而孤儿的成因不是
-    # 后端重启。实测代价：harness 子进程死了，后端一直活着，DB 里那条 run
-    # `running` 了一小时四十分钟；UI 上看着在干活，会话级锁占着，没人发现。
-    #
-    # 放在这里是因为这里正是"把会话状态讲给外面听"的收口 —— 谎就是在这一层
-    # 讲出去的。作用域限本会话，绝大多数情况下一条都不会改。
-    await _reap_orphaned_runs_of(
-        db, project_id=str(project.id), session_id=session.session_id
-    )
     await db.refresh(session)
     creator = await db.get(User, session.created_by_user_id) if session.created_by_user_id else None
     driver_id = await current_driver_id(db, session)
@@ -1121,12 +1186,6 @@ async def session_response(
             ).where(Run.session_id == session.session_id)
         )
     ).one()
-    latest_run = await db.scalar(
-        select(Run)
-        .where(Run.session_id == session.session_id)
-        .order_by(Run.updated_at.desc(), Run.id.desc())
-        .limit(1)
-    )
     current_run, execution_state, execution_view = await session_execution_view(
         db, user=user, project=project, session=session
     )

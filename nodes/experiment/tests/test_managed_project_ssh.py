@@ -112,9 +112,10 @@ except (OSError, ValueError) as error:
             raise OSError("SSH disconnected before delivering request")
         assert params["resource_id"] == RESOURCE_ID
         request = {"action": action, "project_id": state.project_id, **params}
-        if action in {"exec", "submit"}:
-            if action == "submit":
-                request["agent_source"] = agent.read_text()
+        if action == "submit":
+            request["agent_source"] = agent.read_text()
+        if action in {"exec", "submit", "lookup"}:
+            if action in {"submit", "lookup"}:
                 request["job_id"] = hashlib.sha256(
                     f"{RESOURCE_ID}:{params['idempotency_key']}".encode()
                 ).hexdigest()[:32]

@@ -1429,12 +1429,32 @@ class _ProjectHarnessSession:
         if self._reader is None or self._reader.done():
             self._reader = asyncio.create_task(self._read_forever())
 
-    async def _read_forever(self) -> None:
-        """读一行 → 交给会话面观众 → 路由给等它的那位。
+    async def _observe_conversation_event(self, event: dict) -> None:
+        sink = self._conversation_sink
+        if sink is None:
+            return
+        on_progress, on_protocol_event = sink
+        request_id = str(self._conversation_request_id or event.get("request_id") or "")
+        try:
+            await on_protocol_event(event)
+            await self._emit_progress(event, on_progress)
+        except Exception as exc:
+            # The worker still owns the result. Preserve the first recording
+            # failure and report it once its real terminal reply arrives.
+            self._ingest_errors.setdefault(request_id, {
+                "cause": self._redact(f"{type(exc).__name__}: {exc}"),
+                "event_id": event.get("event_id"),
+                "source_run_id": event.get("source_run_id"),
+                "byte_start": event.get("byte_start"),
+                "byte_end": event.get("byte_end"),
+            })
+            logger.exception(
+                "Harness record ingestion for %s/%s failed; control reader remains available",
+                self.project_id, self.session_id,
+            )
 
-        读者只有这一个，所以"两个并发 RPC 互相偷事件"这件事从结构上消失了
-        （那正是文件收件箱当初存在的理由）。
-        """
+    async def _read_forever(self) -> None:
+        """Route control replies and live output while the conversation records its facts."""
         try:
             while True:
                 line = await self.channel.read_line()
@@ -1449,30 +1469,17 @@ class _ProjectHarnessSession:
                     continue
                 if not isinstance(event, dict):
                     continue
-                sink = self._conversation_sink
-                if sink is not None and event.get("request_id") not in self._management_ids():
-                    on_progress, on_protocol_event = sink
-                    try:
-                        await on_protocol_event(event)
-                        await self._emit_progress(event, on_progress)
-                    except Exception as exc:
-                        # A rejected record is not a dead worker or a dead
-                        # transport. Keep routing control replies and subsequent
-                        # valid facts. Reject this conversation's completion
-                        # explicitly, after the worker's actual terminal reply.
-                        request_id = str(self._conversation_request_id or event.get("request_id") or "")
-                        self._ingest_errors.setdefault(request_id, {
-                            "cause": self._redact(f"{type(exc).__name__}: {exc}"),
-                            "event_id": event.get("event_id"),
-                            "source_run_id": event.get("source_run_id"),
-                            "byte_start": event.get("byte_start"),
-                            "byte_end": event.get("byte_end"),
-                        })
-                        logger.exception(
-                            "Harness record ingestion for %s/%s failed; control reader remains available",
-                            self.project_id, self.session_id,
-                        )
-                queue = self._pending.get(str(event.get("request_id") or ""))
+                request_id = str(event.get("request_id") or "")
+                if self._conversation_sink is not None and request_id not in self._management_ids():
+                    if event.get("type") == "token_delta":
+                        await self._observe_conversation_event(event)
+                    else:
+                        # Preserve the order of conversation records through
+                        # settlement. Live token chunks and management replies
+                        # can keep flowing while the consumer waits for SQLite.
+                        self._pending[self._conversation_request_id].put_nowait(event)
+                    continue
+                queue = self._pending.get(request_id)
                 if queue is not None:
                     queue.put_nowait(event)
         except Exception:
@@ -1593,6 +1600,9 @@ class _ProjectHarnessSession:
         terminal_types: set[str],
         timeout_seconds: float | None,
     ) -> dict:
+        conversation_id = self._conversation_request_id
+        conversation = self._pending.get(conversation_id) is queue
+
         async def read_terminal() -> dict:
             reconnects = 0
             while True:
@@ -1613,6 +1623,10 @@ class _ProjectHarnessSession:
                                      "safe_to_resubmit": False},
                         )
                     raise await self._process_exit_error()
+                if conversation:
+                    await self._observe_conversation_event(event)
+                    if str(event.get("request_id") or "") != conversation_id:
+                        continue
                 if event.get("type") == "error":
                     message = event.get("message") or event.get("error") or "Harness RPC failed"
                     # Carry the runtime's declared identity across, not just
@@ -1700,10 +1714,13 @@ class _ProjectHarnessSession:
             for event in batch.events:
                 if event.get("request_id") != self._conversation_request_id:
                     continue
-                if self._conversation_sink is not None:
-                    await self._conversation_sink[1](event)
-                if event.get("type") in {"result", "error"}:
+                kind = event.get("type")
+                if kind in {"result", "error"}:
                     queue.put_nowait(event)
+                elif kind != "token_delta":
+                    # Replay in the conversation consumer before it accepts
+                    # further live records from the new socket.
+                    await self._observe_conversation_event(event)
         return True
 
     async def rejoin(
@@ -3283,8 +3300,7 @@ async def mark_orphaned_harness_runs(
         # ── D10 活动租约：注册表的空缺不是死亡证明 ──────────────────────────
         #
         # 注册表是进程内缓存，分不清"worker 死了"和"worker 刚起来还没登记"。
-        # 这个函数挂在高频路径上（会话 GET 走 `_reap_orphaned_runs_of` 会到
-        # 这里），谁在 spawn 窗口里撞进来，谁就把一条刚出生的 run 判死 ——
+        # 显式运行时对账也可能撞上 spawn 窗口。缺了租约判据会把刚出生的 run 判死 ——
         # 2026-08-24 实测：attempt 创建后 **100ms** 被这里盖 stale_unknown，
         # 毒素潜伏 33 分钟，在用户答复 pause 时发作成"永久拒答"（2026-08-21
         # 那次 9 秒判死是同一个竞态，当时只把 run.status 的盖章改成了见证，
@@ -3631,53 +3647,11 @@ async def assert_conversation_runtime_available(
                 "message": say({"zh": "旧研究版本存在分歧。请在研究工作区选择完整保留的版本继续；原始文件和证据链均已保留。", "en": "Preserved research versions differ. Select a complete preserved workspace to continue; all original files and evidence are retained."}, language_for(viewer)),
                 "paths": [conflict["path"] for conflict in data["migration"]["conflicts"]],
             })
-    result = await db.execute(
-        select(Run)
-        .where(
-            Run.project_id == project_id,
-            Run.session_id == conversation_id,
-            # D11：判决不再落进 status，所以这里也不能按 status 认"卡住了"。
-            # 候选取"需要活体运行时"的全部状态，死活由 runtime_lost 现算。
-            Run.status.in_([status.value for status in REQUIRES_LIVE_RUNTIME_STATUSES]),
-        )
-        .order_by(Run.updated_at.desc(), Run.id.desc())
-    )
-    for run in result.scalars().all():
-        summary = run.summary if isinstance(run.summary, dict) else {}
-        if summary.get("executionKernel") != "formal_harness":
-            continue
-        # 人已经确认过这个挂起的询问没了 —— 它不再是拦住整个 Session 的理由。
-        # 判据是「有没有人确认」，不是「状态名叫什么」：光标成 stale_unknown
-        # 没用，那个状态本来就在上面的拦截名单里。
-        from app.services.sessions import PAUSE_ABANDONED
+    from app.services.sessions import lost_session_pause
 
-        if summary.get(PAUSE_ABANDONED):
-            continue
-        # 这个函数问的是「**挂起的那个询问**还在不在」，不是「进程还在不在」。
-        # 一个正在跑的 run 根本没有挂起的询问 —— 它没什么可丢的。
-        #
-        # 2026-09-07 真机第五轮实测：`RUNNING` 也在 `REQUIRES_LIVE_RUNTIME_STATUSES`
-        # 里（那个集合回答的是另一个问题：谁以有活进程为前提），于是顶层 run 一
-        # 边正常跑着，每一次提交都走到下面那个无条件 `raise` —— **连着 7 次**，
-        # 每次都告诉用户「之前那个待回答的问题随运行时一起丢了」。什么都没丢：
-        # 那 7 条答复（决策选项 / 三次高危批准 / 一次插话 / 一次拒绝）条条都
-        # 生效了。一句吓人的假话，说在用户最需要相信这套东西的时刻。
-        #
-        # 判据用既有词表 `PARKED_WAITING_FOR_HUMAN`，不新写第四份名单。
-        # 进程死活由 `run_liveness` 现算（D11），不在这儿判。
-        if run.status not in {status.value for status in PARKED_WAITING_FOR_HUMAN}:
-            continue
-        binding = harness_session_manager.paused_binding(project_id, conversation_id)
-        if (
-            run.status == RunStatus.WAITING_HUMAN.value
-            and binding
-            and binding.run_id == run.id
-            and binding.conversation_id == conversation_id
-            and binding.user_id == user_id
-        ):
-            return
-        if run.status == RunStatus.WAITING_HUMAN.value:
-            await mark_orphaned_harness_runs(db)
+    recovery = await lost_session_pause(db, project_id=project_id, session_id=conversation_id)
+    if recovery:
         raise HarnessSessionStaleError(
-            "The paused Harness process was lost; start a new conversation to continue safely"
+            "The worker that owned the pending question is unavailable",
+            details={"pauseRecovery": recovery},
         )

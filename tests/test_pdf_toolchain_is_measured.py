@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
@@ -42,7 +44,7 @@ def _own_data_root(monkeypatch, tmp_path):
 
 def _with_latexmk(monkeypatch):
     monkeypatch.setattr(latex.shutil, "which",
-                        lambda n: "/usr/bin/latexmk" if n == "latexmk" else None)
+                        lambda n, **kw: "/usr/bin/latexmk" if n == "latexmk" else None)
 
 
 def _every_compile_fails_like_the_windows_box(monkeypatch):
@@ -57,8 +59,25 @@ async def _compile(tmp_path: Path) -> dict:
     state = State.new(node_type="writing", base_dir=tmp_path)
     return await latex._compile_latex(
         state=state, tex_source="\\documentclass{article}\\begin{document}x\\end{document}",
-        output_name="paper",
+        output_name="paper", engine="xelatex",
     )
+
+
+def test_a_rebuild_removes_read_only_staging_copies_without_changing_the_source(tmp_path):
+    project = tmp_path / "manuscript"
+    project.mkdir()
+    source = project / "source-data.csv"
+    source.write_bytes(b"x,y\n1,2\n")
+    source.chmod(stat.S_IREAD)
+    mode = source.stat().st_mode
+    scratch = tmp_path / "build"
+
+    latex._copy_project_tree(project, scratch, exclude_root=scratch)
+    assert (scratch / source.name).read_bytes() == source.read_bytes()
+    latex._reset_workdir(scratch)
+    assert not scratch.exists()
+    assert source.read_bytes() == b"x,y\n1,2\n"
+    assert source.stat().st_mode == mode
 
 
 # ── 1. 失败归属 ───────────────────────────────────────────────────────────────
@@ -85,7 +104,9 @@ async def test_no_tex_error_but_the_known_good_sample_compiles_is_the_manuscript
     _with_latexmk(monkeypatch)
     _every_compile_fails_like_the_windows_box(monkeypatch)
 
-    async def the_sample_compiles(state=None, *, timeout=900):
+    async def the_sample_compiles(state=None, *, engine, host_tools, acquire_dependencies):
+        assert engine == "xelatex"
+        assert host_tools.binary == "/usr/bin/latexmk"
         return {"works": True, "status": "works", "reason": ""}
 
     monkeypatch.setattr(pdf_toolchain, "measure", the_sample_compiles)
@@ -94,6 +115,30 @@ async def test_no_tex_error_but_the_known_good_sample_compiles_is_the_manuscript
     assert result["error"] == "LaTeX 编译失败"
     assert result.get("error_code") is None, "稿子的错由 _wrap_result 记成 rejected"
     assert "改源码" in result["recovery"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pdflatex_build_probes_that_engine_without_overwriting_platform_health(
+        monkeypatch, tmp_path):
+    _with_latexmk(monkeypatch)
+    commands = []
+
+    async def fake(state, command, cwd, timeout, **options):
+        commands.append(command)
+        return "done", 1, b"", b"error: interrupted before reading source"
+
+    monkeypatch.setattr(latex, "_run_process", fake)
+    state = State.new(node_type="writing", base_dir=tmp_path)
+    result = await latex._compile_latex(
+        state=state, tex_source=r"\documentclass{article}\begin{document}x\end{document}",
+        output_name="paper", engine="pdflatex",
+    )
+
+    assert result["error_code"] == _errs.TOOLCHAIN_MISSING
+    assert len(commands) == 2 and commands[0][-1] == "paper.tex"
+    assert commands[1][-1] == "probe-article-10.tex"
+    assert all(cmd[0] == "/usr/bin/latexmk" and cmd[1] == "-pdf" for cmd in commands)
+    assert pdf_toolchain.read_record() is None
 
 
 @pytest.mark.asyncio
@@ -240,9 +285,16 @@ class _State:
 def test_the_measurement_goes_through_the_wall(monkeypatch):
     """开发机上从没露面的那个缺陷，就是因为验证绕开了墙。实测必须过墙。"""
     _native_wall_or_skip(monkeypatch)
+    # One real compile exercises the native boundary. The profile tests above
+    # check which templates the production measurement must cover.
+    name = "probe-article-10.tex"
+    monkeypatch.setattr(pdf_toolchain, "ARTICLE_PROBES", {
+        name: pdf_toolchain.COMPATIBILITY_PROBES[name],
+    })
     state = _State()
-    record = asyncio.run(pdf_toolchain.measure(state, timeout=600))
+    record = asyncio.run(pdf_toolchain.measure(state, timeout=10, acquire_dependencies=False))
     assert "isolation_enforcement" in state.events, "实测没走墙 —— 它证明不了模型的稿子能编"
+    assert [profile["name"] for profile in record["profiles"]] == [name]
     assert record["status"] in {"works", "broken", "absent"}
     assert record["works"] is (record["status"] == "works")
     assert pdf_toolchain.read_record() == record
@@ -255,7 +307,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _with_tectonic(monkeypatch):
     monkeypatch.setattr(latex.shutil, "which",
-                        lambda n: "/opt/tectonic" if n == "tectonic" else None)
+                        lambda n, **kw: "/opt/tectonic" if n == "tectonic" else None)
 
 
 class _Compiles:
@@ -269,7 +321,7 @@ class _Compiles:
         self.offline_log = offline_log
         self.online_fails = online_fails
 
-    async def __call__(self, state, command, cwd, timeout, *, home="host", network=False):
+    async def __call__(self, state, command, cwd, timeout, *, home="host", network=False, **kw):
         tex_name = command[-1]
         self.calls.append((tex_name, network))
         if network:
@@ -387,7 +439,7 @@ def test_online_profiles_use_only_framework_bytes_in_separate_trees(monkeypatch,
     (tmp_path / "paper.tex").write_text(r"\input{private-data}")
     calls = []
 
-    async def fake(state, command, cwd, timeout, *, home, network):
+    async def fake(state, command, cwd, timeout, *, home, network, **kw):
         name = command[-1]
         calls.append((name, network))
         assert home == "own" and "--untrusted" in command
@@ -423,7 +475,7 @@ async def test_a_fixed_dependency_does_not_mask_the_retried_sources_undefined_ci
     _with_tectonic(monkeypatch)
     offline_calls = []
 
-    async def fake(state, command, cwd, timeout, *, home, network):
+    async def fake(state, command, cwd, timeout, *, home, network, **kw):
         if network:
             return "done", 0, b"", b""
         offline_calls.append(command[-1])
@@ -443,7 +495,7 @@ def test_acquisition_timeout_stops_the_batch_and_records_the_attempt(monkeypatch
     _with_tectonic(monkeypatch)
     calls = []
 
-    async def fake(state, command, cwd, timeout, *, home, network):
+    async def fake(state, command, cwd, timeout, *, home, network, **kw):
         calls.append(timeout)
         assert network and timeout <= pdf_toolchain.ACQUIRE_TIMEOUT_S
         return "timeout", None, b"", b""
@@ -465,7 +517,7 @@ def test_all_profiles_share_the_same_acquisition_deadline(monkeypatch):
         loop = asyncio.get_running_loop()
         now = [1000.0]
 
-        async def fake(state, command, cwd, timeout, *, home, network):
+        async def fake(state, command, cwd, timeout, *, home, network, **kw):
             budgets.append(timeout)
             elapsed = min(4, timeout)
             now[0] += elapsed
@@ -511,6 +563,38 @@ def test_a_profile_change_invalidates_toolchain_observations(monkeypatch):
     before = pdf_toolchain.identity()["samples_sha256"]
     monkeypatch.setitem(pdf_toolchain.ACQUISITION_PROBES, "probe-article-11.tex", "changed fixed profile")
     assert pdf_toolchain.identity()["samples_sha256"] != before
+
+
+def test_font_configuration_changes_invalidate_toolchain_observations(monkeypatch, tmp_path):
+    config = tmp_path / "fonts.conf"
+    config.write_text("<fontconfig/>", encoding="utf-8")
+    monkeypatch.setenv("FONTCONFIG_FILE", str(config))
+    before = pdf_toolchain.identity()
+    config.write_text("<fontconfig><!-- changed --></fontconfig>", encoding="utf-8")
+    edited = pdf_toolchain.identity()
+    assert edited["configuration_sha256"] != before["configuration_sha256"]
+
+    new_config = tmp_path / "other.conf"
+    monkeypatch.setenv("FONTCONFIG_FILE", str(new_config))
+    after = pdf_toolchain.identity()
+    assert after["configuration_sha256"] != edited["configuration_sha256"]
+    assert str(new_config) not in repr(after)
+
+
+@pytest.mark.asyncio
+async def test_compile_rejects_configuration_changed_after_selection(monkeypatch, tmp_path):
+    _with_latexmk(monkeypatch)
+    monkeypatch.setenv("FONTCONFIG_FILE", str(tmp_path / "original.conf"))
+    selected = latex.select_host_tools()
+    monkeypatch.setenv("FONTCONFIG_FILE", str(tmp_path / "replacement.conf"))
+
+    async def no_spawn(*args, **kwargs):
+        pytest.fail("The recorded environment no longer matches this execution")
+
+    monkeypatch.setattr(latex, "_run_process", no_spawn)
+    run = await latex.run_tex(None, tmp_path, "paper.tex", "xelatex", 5, host_tools=selected)
+    assert run.status == "spawn_failed"
+    assert b"environment changed after toolchain selection" in run.stderr
 
 
 def test_a_stale_log_from_an_earlier_round_does_not_count_as_this_rounds_complaint(
@@ -569,6 +653,35 @@ def test_the_measurement_fetches_through_the_same_path(monkeypatch, tmp_path):
     assert [network for _, network in fake.calls].count(True) == len(pdf_toolchain.ACQUISITION_PROBES)
     assert len(record["dependency_acquisitions"]) == 1
     assert all(profile["network"] is False for profile in record["profiles"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="executable fixtures use POSIX file modes")
+def test_measurement_and_bibliography_use_the_selected_distribution(monkeypatch, tmp_path):
+    front = tmp_path / "bundled"
+    dist = tmp_path / "texlive"
+    for directory, names in ((front, ("biber",)), (dist, ("xelatex", "biber"))):
+        directory.mkdir()
+        for name in names:
+            binary = directory / name
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o700)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(front), str(dist))))
+    helpers = []
+
+    async def fake(state, command, cwd, timeout, *, target_path, **kwargs):
+        assert target_path.split(os.pathsep)[0] == str(dist)
+        if command[0] == str(dist / "xelatex"):
+            (cwd / Path(command[-1]).with_suffix(".bcf")).write_text("fresh bibliography")
+            (cwd / Path(command[-1]).with_suffix(".pdf")).write_bytes(pdf_toolchain._tiny_pdf())
+        else:
+            helpers.append(command[0])
+        return "done", 0, b"", b""
+
+    monkeypatch.setattr(latex, "_run_process", fake)
+    record = asyncio.run(pdf_toolchain.measure())
+    assert record["works"]
+    assert record["identity"]["biber"] == str(dist / "biber")
+    assert helpers == [record["identity"]["biber"]] * len(pdf_toolchain.ARTICLE_PROBES)
 
 
 def _network_keyword(call: ast.Call) -> ast.expr | None:

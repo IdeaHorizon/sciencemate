@@ -269,28 +269,29 @@ button {
   height: 100%;
 }
 
-.chat-area .messages {
+.chat-transcript-viewport {
+  position: relative;
   display: flex;
   flex: 1;
-  flex-direction: column;
-  gap: 13px;
+  min-height: 0;
+}
+
+.chat-area .messages {
+  flex: 1;
   min-height: 0;
   padding: 24px 20px;
   overflow-y: auto;
 }
 
-/* 内容比容器短时沉底。实测修之前：新会话里最后一条消息底边 370px、输入框顶边
-   747px —— 377px 死区，占 900px 视口的 42%，而这正是新会话最常见的状态。顶
-   对齐还有个副作用：最重要的那条 agent 消息被顶到视野上缘，注意力落在中间那
-   片空白上。
-   ⚠️ 用第一个孩子的 `margin-top: auto`，**不要**在容器上写
-   `justify-content: flex-end` —— 后者在 overflow 容器上会把溢出的头部裁掉且
-   滚不到（实测：scrollHeight 与 clientHeight 都是 515，maxScroll 0，而里面有
-   个 578px 高的面板，顶部 424px 永久不可达）。auto 边距在内容溢出时自然解析
-   成 0，退回普通滚动行为。 */
-.chat-area .messages > *:first-child {
-  margin-top: auto;
+.chat-transcript-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--chat-message-gap, 13px);
+  min-height: 100%;
 }
+
+/* Auto margin puts short conversations at the bottom without hiding overflow. */
+.chat-transcript-content > :first-child { margin-top: auto; }
 
 .message {
   max-width: 760px;

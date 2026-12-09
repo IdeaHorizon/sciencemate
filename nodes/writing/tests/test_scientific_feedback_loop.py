@@ -37,9 +37,9 @@ class FeedbackScript:
             if n == 1:
                 if self.host_consultation:
                     return response(text="Actual existing whole-paper fixture draft; proceed to its independent scientific read.")
-                return response("run_node", {"node_type": "analysis", "node_inputs": {
-                    "task": "Assess the actual calculation and give manuscript implications; supplemental computation is permitted if needed.",
-                    "evidence_path": str(self.evidence)}}, call_id="author-consults-analysis")
+                return response("consult_scientific_evidence", {
+                    "question": "Assess the actual calculation and give manuscript implications; supplemental computation is permitted if needed.",
+                    "evidence_path": str(self.evidence)}, call_id="author-consults-analysis")
             if n == 2:
                 self.assessment_id = next(x["id"] for x in state.list_artifacts("analysis_report")
                     if x.get("name", "").startswith("scientific_assessment_"))
@@ -86,6 +86,9 @@ class FeedbackScript:
         if n == 2:
             concerns = [{"severity": "major", "title": "An actual calculation needs adjudication", "description": "Read the existing calculation and decide whether additional work is needed."}] if self.host_consultation and len(self.ids[kind]) == 1 else []
             return response("submit_scientific_review", {"review": {"summary": "Actual lifecycle fixture assessment; no scientific approval.",
+                "recommended_action": ({"action": "redirect_upstream", "target_node": "analysis",
+                    "feedback_to_next_run": "Check the disputed result against the original calculation."}
+                    if concerns else {"action": "proceed"}),
                 "verdict": "major_concerns" if self.host_consultation else "approve", "concerns": concerns}}, call_id="native-science-report")
         return response(text="Native fixture assessment saved.")
 
@@ -176,7 +179,20 @@ async def test_host_consultation_recovers_an_unreturned_answer_once(tmp_path, mo
         async def chat(self, messages, **kwargs):
             state = current_state()
             if state.node_type != "analysis":
-                return await super().chat(messages, **kwargs)
+                result = await super().chat(messages, **kwargs)
+                if state.node_type == "_reviewer":
+                    for entry in result.tool_calls or []:
+                        call = entry["function"]
+                        if call["name"] != "submit_scientific_review":
+                            continue
+                        args = json.loads(call["arguments"])
+                        args["review"]["recommended_action"] = {
+                            "action": "redirect_upstream",
+                            "target_node": "analysis",
+                            "feedback_to_next_run": "What decision rule does the source establish?",
+                        }
+                        call["arguments"] = json.dumps(args)
+                return result
             self.analysis_calls.append(state.run_id)
             n = len(self.analysis_calls)
             if n == 1:

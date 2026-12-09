@@ -323,7 +323,9 @@ def _entry(family, language, title, authors, stage, anonymous, style, journal_op
         # BibTeX fail even if both names are identical.
         return pre + title_cmd + author_cmd + r"\abstract{" + abstract + "}\n\\begin{document}\n\\maketitle\n" + end.replace(r"\bibliographystyle{" + style + "}\n", "")
     if family == "elsevier":
-        pre = "\\documentclass[preprint,12pt]{elsarticle}\n" + common
+        # elsarticle selects T1. Use scalable Latin Modern in our preprint,
+        # so text remains searchable even on TeX installs without CM-Super.
+        pre = "\\documentclass[preprint,12pt]{elsarticle}\n\\usepackage{lmodern}\n" + common
         return pre + "\\begin{document}\n\\begin{frontmatter}\n" + title_cmd + author_cmd + "\\begin{abstract}\n" + abstract + "\n\\end{abstract}\n\\end{frontmatter}\n\\suppressfloats[t]\n" + end
     if family == "plos":
         source = next((ASSETS / family).rglob("plos_latex_template.tex")).read_text()
@@ -393,7 +395,7 @@ async def _prepare_manuscript_format(state, format_id="", title="", language="en
             (sections / (part + ".tex")).write_text("")
         (target / "refs.bib").write_text("")
         selected = await _configure_manuscript_project(state, source_path=str(target), main_tex="main.tex",
-            engine="xelatex" if format_id == "generic" else "pdflatex", project_cwd="root")
+            engine="xelatex" if format_id == "generic" else "pdflatex", project_cwd="root", source_role="template")
         if selected.get("status") != "success":
             return selected
         profile = {"schema_version": 1, "format_id": format_id, "venue": venue, "article_type": article_type,

@@ -16,6 +16,8 @@ worker 在飞时人点的选项会被翻成一句插话文案投进收件箱，c
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -26,6 +28,8 @@ from app.auth import hash_password
 from app.database import Base, get_db
 from app.main import app
 from app.models.execution import (
+    Decision,
+    DecisionStatus,
     ExecutionEvent,
     Run,
     RunStatus,
@@ -41,7 +45,7 @@ OFFER_ID = "1788332859-ecd718:pecb8eac6:o3b1cc632"
 
 _TABLES = [
     *AUTHENTICATION_TABLES, Project.__table__,    ProjectMembership.__table__, Run.__table__, ExecutionEvent.__table__,
-    SessionProjection.__table__, SessionMessage.__table__,
+    SessionProjection.__table__, SessionMessage.__table__, Decision.__table__,
 ]
 
 
@@ -93,7 +97,7 @@ async def _headers(client, email: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {create_access_token(user)}"}
 
 
-async def _seed_waiting_session(db, tmp_path):
+async def _seed_waiting_session(db, tmp_path, status=RunStatus.WAITING_HUMAN.value):
     user = User(
         email="choice.owner@atrium.local",
         hashed_password=hash_password(PASSWORD), display_name="Owner",
@@ -114,7 +118,7 @@ async def _seed_waiting_session(db, tmp_path):
     db.add(Run(
         id="run_waiting", tenant_id="t", workspace_id="w",
         project_id=str(project.id), session_id="s-waiting", parent_run_id=None,
-        status=RunStatus.WAITING_HUMAN.value, summary={},
+        status=status, summary={}, started_at=datetime.now(timezone.utc) - timedelta(minutes=1),
     ))
     await db.flush()
     await db.commit()
@@ -264,7 +268,13 @@ async def test_an_adopted_pause_keeps_its_original_choice_identity(
     manager = harness_sessions.harness_session_manager
     adopted = SimpleNamespace(alive=True, paused=True,
         binding=_fake_binding(), offer_id=OFFER_ID)
-    monkeypatch.setitem(manager._sessions, manager._key(str(project.id), "s-waiting"), adopted)
+
+    async def adopt(project_id, session_id, *, owner_user_id):
+        assert (project_id, session_id, owner_user_id) == (str(project.id), "s-waiting", user.id)
+        monkeypatch.setitem(manager._sessions, manager._key(project_id, session_id), adopted)
+        return True
+
+    monkeypatch.setattr(manager, "adopt_live_worker", adopt)
 
     async def available(*args, **kwargs):
         return None
@@ -293,3 +303,127 @@ async def test_an_adopted_pause_keeps_its_original_choice_identity(
         assert response.status_code == 409
         assert response.json()["detail"]["code"] == "offer_superseded"
         assert executed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matching_offer, detached", [(True, False), (True, True), (False, False)])
+async def test_a_newer_failed_submission_cannot_hide_the_live_workers_question(
+    paused_client, tmp_path, monkeypatch, matching_offer, detached,
+):
+    from types import SimpleNamespace
+
+    from app.services.harness_sessions import harness_session_manager as manager
+    from app.services.sessions import session_execution_view
+
+    _, db = paused_client
+    user, project = await _seed_waiting_session(db, tmp_path, RunStatus.FAILED.value)
+    now = datetime.now(timezone.utc)
+    scope = dict(tenant_id="t", workspace_id="w", project_id=str(project.id), session_id="s-waiting")
+    db.add(Run(id="run_newer", **scope, parent_run_id=None, status=RunStatus.FAILED.value,
+               summary={}, started_at=now))
+    db.add(ExecutionEvent(id="pause_1", **scope, run_id="run_waiting", sequence=1,
+                          occurred_at=now, origin="harness", kind="run.paused", visibility="user",
+                          adapter_version="test", payload={"prompt": "Review the original plan",
+                          "offer": {"offer_id": OFFER_ID}, "pauseKind": "decision"}))
+    await db.commit()
+    projection = await db.scalar(select(SessionProjection).where(SessionProjection.session_id == "s-waiting"))
+    live = SimpleNamespace(alive=True, paused=True, binding=_fake_binding(),
+                           offer_id=OFFER_ID if matching_offer else "newer-unprojected-offer")
+    key = manager._key(str(project.id), "s-waiting")
+    if detached:
+        async def adopt(project_id, session_id, *, owner_user_id):
+            assert (project_id, session_id, owner_user_id) == (str(project.id), "s-waiting", user.id)
+            monkeypatch.setitem(manager._sessions, key, live)
+            return True
+
+        monkeypatch.setattr("app.services.restart_resume.worker_presence", lambda *args: "live")
+        monkeypatch.setattr(manager, "adopt_live_worker", adopt)
+    else:
+        monkeypatch.setitem(manager._sessions, key, live)
+    run, status, view = await session_execution_view(db, user=user, project=project, session=projection)
+
+    assert run.id == "run_waiting"
+    assert status == RunStatus.WAITING_HUMAN.value
+    if matching_offer:
+        assert view["answer"]["via"] == "pause"
+        assert view["answer"]["pause"]["offer"]["offer_id"] == OFFER_ID
+    else:
+        assert view["answer"]["via"] == "composer"
+        assert "pause" not in view["answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_was_ingested", [True, False])
+async def test_recovering_a_lost_old_question_preserves_the_session_and_closes_only_its_decision(
+    paused_client, tmp_path, monkeypatch, pause_was_ingested,
+):
+    from app.api.v1.execution import get_runtime_tenant_id
+    from app.schemas.session import ExecutionViewOut
+    from app.services.harness_sessions import harness_session_manager as manager
+    from app.services.sessions import PAUSE_ABANDONED, session_execution_view
+
+    client, db = paused_client
+    user, project = await _seed_waiting_session(db, tmp_path, RunStatus.FAILED.value)
+    original = await db.get(Run, "run_waiting")
+    original.summary = {"executionKernel": "formal_harness", "failure": {"code": "harness_transcript_ingest_failed"}}
+    scope = dict(tenant_id="t", workspace_id="w", project_id=str(project.id), session_id="s-waiting")
+    now = datetime.now(timezone.utc)
+    db.add(Run(id="run_newer", **scope, parent_run_id=None, status=RunStatus.FAILED.value,
+               summary={}, started_at=now))
+    original_offer = {"offer_id": OFFER_ID, "decision_id": "review-original"}
+    if pause_was_ingested:
+        db.add(ExecutionEvent(id="pause_1", **scope, run_id=original.id, sequence=1,
+                              occurred_at=now, origin="harness", kind="run.paused", visibility="summary",
+                              adapter_version="test", payload={"prompt": "Review the plan", "offer": original_offer}))
+    db.add(ExecutionEvent(id="review_required", **scope, run_id=original.id, sequence=2,
+                          occurred_at=now, origin="harness", kind="decision.required", visibility="summary",
+                          adapter_version="test", payload={"decisionId": original_offer["decision_id"]}))
+    for identity, run_id in (("review-original", original.id), ("review-other", "run_newer")):
+        db.add(Decision(id=identity, **scope, run_id=run_id, status=DecisionStatus.PENDING,
+                        subtype="review", prompt="Review the plan", authority_type="initiating_user",
+                        authority_subjects=[user.id], required_approval_count=1,
+                        action_set_version="v1", policy_snapshot_id="policy"))
+    await db.commit()
+    projection = await db.scalar(select(SessionProjection).where(SessionProjection.session_id == "s-waiting"))
+    outputs = tmp_path / "worktree" / "result.txt"
+    outputs.write_text("Existing scientific output")
+
+    _, _, view = await session_execution_view(db, user=user, project=project, session=projection)
+    public_view = ExecutionViewOut.model_validate(view).model_dump(by_alias=True)
+    assert public_view["answer"]["via"] == "none"
+    recovery_id = OFFER_ID if pause_was_ingested else "review_required"
+    assert public_view["pauseRecovery"]["id"] == recovery_id
+
+    async def no_run(*args, **kwargs):
+        pytest.fail("Neither an old answer nor a recovery action may submit a new run")
+
+    monkeypatch.setattr("app.services.local_execution.execute_local_turn", no_run)
+    monkeypatch.setattr(manager, "turn", no_run)
+    headers = await _headers(client, user.email)
+    monkeypatch.setitem(app.dependency_overrides, get_runtime_tenant_id, lambda: "t")
+    response = await client.post("/api/v1/decisions/review-original/responses", headers=headers, json={
+        "choiceId": "approve", "expectedAcceptedResponseCount": 0,
+    })
+    assert response.status_code == 409 and response.json()["code"] == "pause_recovery_required"
+    response = await client.post(f"/api/v1/chat/projects/{project.id}/stream", headers=headers, json={
+        "conversation_id": "s-waiting", "answer": {"kind": "text", "text": "Approve"},
+    })
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "pause_recovery_required"
+
+    recover = f"/api/v1/projects/{project.id}/sessions/s-waiting/pause-recovery"
+    response = await client.post(recover, headers=headers, json={"recoveryId": "stale-offer"})
+    assert response.status_code == 409
+    assert PAUSE_ABANDONED not in original.summary
+
+    response = await client.post(recover, headers=headers, json={"recoveryId": recovery_id})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "recovered", "runId": original.id}
+    assert (await db.get(Decision, "review-original")).status == DecisionStatus.CANCELLED
+    assert (await db.get(Decision, "review-other")).status == DecisionStatus.PENDING
+    assert original.status == RunStatus.FAILED and PAUSE_ABANDONED in original.summary
+    assert outputs.read_text() == "Existing scientific output"
+    assert set((await db.scalars(select(Run.id))).all()) == {"run_waiting", "run_newer"}
+    _, _, current = await session_execution_view(db, user=user, project=project, session=projection)
+    assert current["answer"]["via"] == "composer" and "pauseRecovery" not in current
+    response = await client.post(recover, headers=headers, json={"recoveryId": recovery_id})
+    assert response.status_code == 409

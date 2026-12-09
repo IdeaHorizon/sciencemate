@@ -426,3 +426,10 @@ export async function resumeSessionCompletion(projectId: string, sessionId: stri
     { method: "POST" },
   );
 }
+
+export function recoverSessionPause(projectId: string, sessionId: string, recoveryId: string) {
+  return requestJson<{ status: string; runId: string }>(
+    `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/pause-recovery`,
+    { method: "POST", body: JSON.stringify({ recoveryId }) },
+  );
+}

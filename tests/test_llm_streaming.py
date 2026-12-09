@@ -129,6 +129,11 @@ async def test_stream_content_accumulates(monkeypatch):
     assert resp.content == "水的化学式是 H2O。"
     assert resp.finish_reason == "stop"
     assert resp.usage.get("total_tokens") == 42
+    timing = resp.transport_timing
+    assert timing["transport"] == "sse"
+    assert timing["admission_wait_ms"] >= 0
+    assert 0 <= timing["client_first_output_ms"] <= timing["request_ms"]
+    assert 0 <= timing["client_output_span_ms"] <= timing["request_ms"]
 
 
 @pytest.mark.asyncio

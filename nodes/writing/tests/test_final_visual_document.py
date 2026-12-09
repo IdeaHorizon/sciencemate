@@ -391,19 +391,12 @@ def test_reuse_actual_source_panel_preserves_pixels_and_existing_author_file(tmp
     assert asyncio.run(execute("copy_source_figure", state, **arguments))["status"] == "error"
     assert target.read_bytes() == b"existing author edit"
 
-def test_final_pdf_reports_the_missing_column_even_when_page_pixels_cannot_show_it(tmp_path):
-    fitz = pytest.importorskip("fitz")
+def test_final_pdf_reports_the_missing_column_even_when_page_pixels_cannot_show_it():
     from nodes.writing.tools.w_render import pdf_page_boundary_text
 
-    pdf = tmp_path / "cropped.pdf"
-    with fitz.open() as doc:
-        normal = doc.new_page(width=400, height=400)
-        normal.insert_text((25, 50), "Visible prose")
-        cropped = doc.new_page(width=400, height=400)
-        cropped.insert_text((25, 50), "Visible header")
-        cropped.insert_text((280, 50), "Outcome")
-        cropped.set_cropbox(fitz.Rect(0, 0, 200, 400))
-        doc.save(pdf)
+    # Both pages are 400 pt wide. Only p2 has a 200 pt CropBox;
+    # its header at x=25 remains visible, its right column at x=280 does not.
+    pdf = Path(__file__).parent / "fixtures" / "cropped-column.pdf"
     result = pdf_page_boundary_text(pdf)
     assert result["pages_examined"] == [1, 2]
     assert [(item["page"], item["sample"]) for item in result["findings"]] == [(2, "Outcome")]

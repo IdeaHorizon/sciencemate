@@ -114,12 +114,12 @@ def preserve_delivery(state: Any, metadata: dict) -> tuple[dict, str]:
                      for row, relative, raw in inputs if raw is not None and (root / relative).is_relative_to(source_root)}
     with zipfile.ZipFile(values["source_bundle_path"]) as archive:
         from .w_format import is_verified_format_asset
-        texts = [(name, archive.read(name).decode("utf-8", errors="replace"))
-                 for name in sorted(archive.namelist())
-                 if name in preview_paths and Path(name).suffix.lower() in {".tex", ".bib", ".sty", ".cls", ".bst", ".bbx", ".cbx", ".def", ".cfg"}]
-        texts = [(name, text) for name, text in texts
-                 if not is_verified_format_asset(state, source_root / name, archive.read(name))]
-    content = "\n\n".join(f"% === source: {name} ===\n{text}" for name, text in texts)
+        from .w_project import MANUSCRIPT_TEXT_SUFFIXES, manuscript_reading_text
+        members = ((Path(n), archive.read(n)) for n in archive.namelist()
+                   if n in preview_paths and Path(n).suffix.lower() in MANUSCRIPT_TEXT_SUFFIXES)
+        content = manuscript_reading_text(main.relative_to(source_root), (
+            (name, raw.decode("utf-8", errors="replace")) for name, raw in members
+            if not is_verified_format_asset(state, source_root / name, raw)))
     # Ledger metadata must survive ordinary publish -> new Session inheritance.
     # Tool receipts can still return absolute paths for the current author.
     for key in ("pdf_path", "source_path", "source_bundle_path", "author_notes_path"):

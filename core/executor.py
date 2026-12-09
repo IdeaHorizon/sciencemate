@@ -164,6 +164,10 @@ def _inherit_sandbox_capability(child: State, parent: State) -> None:
 
 
 
+class RunCheckpointUnavailable(ValueError):
+    """The exact Run cannot continue from its saved working state."""
+
+
 class RunStillLiveError(RuntimeError):
     """要续的 run 还有执行者（#1164）—— 一个 run 同一时刻只能有一个 loop。"""
 
@@ -295,10 +299,10 @@ async def execute_node(
                 # accepted configuration or require a model to resend it.
                 prior_inputs = state.hook_state.get("node_inputs") or {}
                 if not isinstance(prior_inputs, dict):
-                    raise ValueError("Original node inputs are not a recoverable object")
+                    raise RunCheckpointUnavailable("Original node inputs are not a recoverable object")
                 node_inputs = {**prior_inputs, **resumed_input_delta}
         elif (state.root / "messages_checkpoint.json").exists():
-            raise ValueError(f"Original run {resume_run_id} has an unreadable checkpoint")
+            raise RunCheckpointUnavailable(f"Original run {resume_run_id} has an unreadable checkpoint")
         elif state.transcript_path.exists():
             for line in state.transcript_path.read_text(encoding="utf-8").splitlines():
                 try:
@@ -306,7 +310,9 @@ async def execute_node(
                 except ValueError:
                     continue
                 if event in {"tool_call", "loop_start", "agent_loop_mode", "llm_request"}:
-                    raise ValueError(f"Original run {resume_run_id} executed without a recoverable checkpoint")
+                    raise RunCheckpointUnavailable(
+                        f"Original run {resume_run_id} executed without a recoverable checkpoint"
+                    )
     else:
         state = State.new(**_state_kwargs)
     if on_state_ready is not None:

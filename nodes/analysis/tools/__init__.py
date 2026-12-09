@@ -25,5 +25,6 @@ from . import dialogue_context  # noqa: F401 —— user prompt / 对话上下�
 from . import workflow_audit  # noqa: F401 —— audit_computational_workflow
 from . import research_questions  # noqa: F401 —— 研究问题视图（解析权在 core.prereg_commitments）
 from . import analysis_mode  # noqa: F401 —— plan / revise 模式解析（无工具，供 hook 与 validator 用）
+from . import seed_research_plan  # noqa: F401 —— plan 开局底座直出种子稿（供 hook 调用）
 
 from . import planned_tasks  # noqa: F401 -- explicitly selected protocol tasks

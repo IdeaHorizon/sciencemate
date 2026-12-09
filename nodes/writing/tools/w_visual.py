@@ -30,37 +30,52 @@ _QUESTION = (
 )
 
 
-async def _copy_source_figure(state, path, crop, page=None, dpi=220, **_):
-    """Preserve the selected source pixels in the actual editable paper without a model call."""
+async def _copy_source_figure(state, path, crop=None, page=None, dpi=220, **_):
+    """Use the original asset, or crop a selected panel, without a model call."""
     import os
     import tempfile
     from shared.tools.library import visual_source
     from .w_common import checked_write_path, manuscript_dir
 
     try:
-        if (not isinstance(crop, list) or len(crop) != 4
-                or any(type(n) not in (int, float) for n in crop)
-                or not (0 <= crop[0] < crop[2] <= 1 and 0 <= crop[1] < crop[3] <= 1)):
-            raise ValueError("Select [left, top, right, bottom] in normalized page coordinates")
-        if type(dpi) is not int or not 72 <= dpi <= 300:
-            raise ValueError("Choose a rendering resolution between 72 and 300 dpi")
         source = visual_source._resolve_source(state, path)
-        if source.suffix.lower() == ".pdf":
-            if type(page) is not int or page < 1:
-                raise ValueError("Choose a one-based source PDF page")
-        elif page is not None:
-            raise ValueError("Omit page for a static image")
         root = manuscript_dir(state).resolve()
         raw = source.read_bytes()
         source_hash = hashlib.sha256(raw).hexdigest()
-        operation = Path(state.root) / "source_figure_crops" / uuid4().hex
-        operation.mkdir(parents=True)
-        converted = await visual_source._prepare_images_bounded(state, source, raw,
-            [page] if page is not None else None, crop, dpi, operation)
-        if converted.get("status") != "success":
-            return converted
-        (data, pixels), = converted["images"]
-        relative = Path("figures") / ("source-" + pixels["png_sha256"][:24] + ".png")
+        ext = source.suffix.lower()
+        if crop is None and page is None:
+            signatures = {".pdf": b"%PDF-", ".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff"}
+            if ext not in signatures or not raw.startswith(signatures[ext]):
+                raise ValueError("Use an original PDF, PNG or JPEG figure; select a crop for other sources")
+            data, digest, extra = raw, source_hash, {"transfer": "original"}
+            if ext == ".pdf":
+                try:
+                    import pypdfium2 as pdfium
+                    with pdfium.PdfDocument(raw) as doc:
+                        extra["first_page_width_mm"] = round(doc.get_page_size(0)[0] * 25.4 / 72, 1)
+                except (ImportError, AttributeError, OSError, ValueError, RuntimeError):
+                    pass  # Copy the original even if its physical size is unavailable here.
+        else:
+            if (not isinstance(crop, list) or len(crop) != 4
+                    or any(type(n) not in (int, float) for n in crop)
+                    or not (0 <= crop[0] < crop[2] <= 1 and 0 <= crop[1] < crop[3] <= 1)):
+                raise ValueError("Select [left, top, right, bottom] in normalized page coordinates")
+            if type(dpi) is not int or not 72 <= dpi <= 300:
+                raise ValueError("Choose a rendering resolution between 72 and 300 dpi")
+            if ext == ".pdf" and (type(page) is not int or page < 1):
+                raise ValueError("Choose a one-based source PDF page")
+            if ext != ".pdf" and page is not None:
+                raise ValueError("Omit page for a static image")
+            operation = Path(state.root) / "source_figure_crops" / uuid4().hex
+            operation.mkdir(parents=True)
+            converted = await visual_source._prepare_images_bounded(state, source, raw,
+                [page] if page is not None else None, crop, dpi, operation)
+            if converted.get("status") != "success":
+                return converted
+            (data, pixels), = converted["images"]
+            digest, ext = pixels["png_sha256"], ".png"
+            extra = {key: pixels[key] for key in ("width", "height", "png_sha256")}
+        relative = Path("figures") / ("source-" + digest[:24] + ext)
         target = checked_write_path(state, root / relative)
         if not target.is_relative_to(root):
             raise ValueError("Figure destination resolves outside the selected manuscript")
@@ -68,7 +83,7 @@ async def _copy_source_figure(state, path, crop, page=None, dpi=220, **_):
         # Link completed bytes into place. Concurrent calls cannot expose a
         # partial PNG or overwrite an author edit at the selected name.
         with tempfile.TemporaryDirectory(dir=target.parent) as staging:
-            pending = Path(staging) / "panel.png"
+            pending = Path(staging) / "asset"
             pending.write_bytes(data)
             try:
                 os.link(pending, target)
@@ -77,20 +92,22 @@ async def _copy_source_figure(state, path, crop, page=None, dpi=220, **_):
                     raise ValueError("The selected figure destination contains different bytes")
         provenance = {"source_path": str(source), "source_sha256": source_hash, "page": page,
                       "crop": crop, "image_path": str(target), "project_path": relative.as_posix(),
-                      "width": pixels["width"], "height": pixels["height"], "png_sha256": pixels["png_sha256"]}
+                      **extra}
         state.append_transcript("writing_source_figure_copied", **provenance)
         return {"status": "success", **provenance,
-                "note": "Include the project_path at an appropriate print size. Credit and describe the source. Cropped pixels preserve the original marks, not underlying numeric data or an independent visual review."}
+                "note": "Include project_path at its intended print width. If a wide chart is illegible in one "
+                        "column, use a permitted spanning float or request a one-column original. Credit the source; "
+                        "copying is not visual review."}
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return {"status": "error", "error": str(exc)}
 
 
 register_tool(ToolDefinition(name="copy_source_figure",
-    description="Reuse a figure or panel from a supplied PDF or static image in the actual selected LaTeX project. Copies a specified region, including original axes and uncertainty marks, into a standalone PNG. No data reconstruction, model call or visual approval.",
+    description="Copy a finished PDF/PNG/JPEG figure unchanged into the selected LaTeX project (path only). Supply a crop to extract a panel as PNG instead. Writing owns this copy, not the figure node. No model call.",
     parameters_schema={"type": "object", "properties": {
         "path": {"type": "string"}, "page": {"type": "integer", "description": "One-based PDF page; omit for images."},
         "crop": {"type": "array", "items": {"type": "number"}, "description": "Normalized [left, top, right, bottom], top-left origin."},
-        "dpi": {"type": "integer"}}, "required": ["path", "crop"]},
+        "dpi": {"type": "integer"}}, "required": ["path"]},
     allowed_node_types=["writing"], risk_level="medium"), _copy_source_figure)
 
 

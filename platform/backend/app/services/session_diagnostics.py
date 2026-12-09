@@ -535,21 +535,13 @@ def write_diagnostics_bundle(
 
 
 def session_runs_root(project_id: str, session_id: str) -> Path | None:
-    """这个会话的 runs 根（调度器目录和每个子 run 的父目录）。没有工作树就是 None。
-
-    与 `harness_sessions._session_runtime_dir` 同一条路：工作树位置归仓库答，
-    运行时记录在工作树里的位置归 `session_runtime_paths.runtime_path` 答。
-    """
+    """Resolve the same run directory used to start and ingest this session."""
     from app.services.project_repository import get_project_repository
-    from app.services.session_runtime_paths import runtime_path
 
     try:
-        worktree = get_project_repository().session_path(project_id, session_id)
+        return get_project_repository().session_runtime_path(project_id, session_id)
     except Exception:  # 仓库还没初始化：这个会话在这里没有记录
         return None
-    if not worktree.is_dir():
-        return None
-    return runtime_path(worktree, "runs")
 
 
 def arguments_for_session(

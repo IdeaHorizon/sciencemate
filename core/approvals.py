@@ -441,16 +441,15 @@ def choice_for(payload, answer):
             "deny": "deny",
             "no": "deny",
             "不允许": "deny",
-            "1": "approve",
-            "[1]": "approve",
-            "2": "deny",
-            "[2]": "deny",
         }
-        text = aliases.get(text, text)
-        if text not in {c.id.casefold() for c in offer.choices} | {
-            c.label.casefold() for c in offer.choices
-        }:
-            raise ApprovalError("Discussion is not an explicit approve or deny choice")
+        offered_literals = {literal for choice in offer.choices
+                            for literal in (choice.id.casefold(), choice.label.strip().casefold())}
+        offered_ordinals = {literal for index in range(1, len(offer.choices) + 1)
+                            for literal in (str(index), f"[{index}]")}
+        if text not in offered_literals and text not in offered_ordinals:
+            text = aliases.get(text, "")
+        if not text:
+            raise ApprovalError("Choose an exact option or its displayed number. Discussion keeps the request pending.")
         value = resolve_answer(offer, text)
     if not isinstance(value, Answer) or value.choice_id not in {"approve", "deny"}:
         raise ApprovalError("This message discusses the operation; it is not an explicit approval")

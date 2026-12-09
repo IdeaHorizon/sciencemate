@@ -300,6 +300,7 @@ function StepSection({
   const t = useT();
   const lang = useLanguage();
   const open = step.fold !== "collapsed_auto" && step.fold !== "manual_closed";
+  const summary = step.progress?.at(-1)?.label ?? step.summary;
 
   return (
     <section className={cn("execution-step", open && "is-open")}>
@@ -312,17 +313,22 @@ function StepSection({
         {step.status === "running" ? <Sparkles size={16} /> : step.status === "error" ? <AlertCircle size={16} /> : <Check size={16} />}
         <span>
           <strong>{step.title}</strong>
-          {step.summary && <small>{step.summary}</small>}
+          {summary && <small>{summary}</small>}
         </span>
         {step.durationMs !== undefined && <time>{formatDuration(step.durationMs, lang)}</time>}
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
       {open && density !== "summary" && (
         <div className="execution-step-detail">
+          {Boolean(step.progress?.length) && (
+            <ul className="execution-output-lines">
+              {step.progress?.map((record) => <li key={record.id}>{record.label}</li>)}
+            </ul>
+          )}
           {step.tools.map((tool) => (
             <ToolRow key={tool.id} tool={tool} trace={density === "trace"} onToggle={onToggle} />
           ))}
-          {step.tools.length === 0 && (
+          {step.tools.length === 0 && !step.progress?.length && (
             <p className="execution-muted">{t({ zh: "这一步没有调用工具。", en: "No tools were used in this step." })}</p>
           )}
         </div>

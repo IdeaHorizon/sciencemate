@@ -48,6 +48,26 @@ def test_legacy_card_consumes_only_its_presented_choices(tmp_path, answer, expec
     assert result["status"] == ("success" if expected else "error")
 
 
+def test_approval_numbers_follow_the_presented_order_and_discussion_stays_pending():
+    from core.approvals import ApprovalError, choice_for
+    from core.decision_offer import Choice, Offer
+
+    offer = Offer(
+        "deny-first", "highrisk_confirm", "Confirm the original operation",
+        (Choice("deny", "拒绝"), Choice("approve", "批准执行")),
+    )
+    payload = offer.to_pause_payload()
+    pause = PauseEvent.from_payload({**payload, "metadata": {"type": "highrisk_confirm"}})
+
+    assert exact_pause_answer(pause, "1")["choice_id"] == "deny"
+    selection = exact_pause_answer(pause, "[2]")
+    assert selection["choice_id"] == "approve" and choice_for(payload, selection) == "approve"
+    assert exact_pause_answer(pause, "拒绝。请保留旧结果。") is None
+    assert exact_pause_answer(pause, "2 只有能撤销才执行") is None
+    with pytest.raises(ApprovalError, match="current offer_id"):
+        choice_for(payload, {**selection, "offer_id": "obsolete"})
+
+
 @pytest.mark.asyncio
 async def test_auto_and_person_answers_keep_distinct_model_visible_provenance(
     tmp_path, monkeypatch

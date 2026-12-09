@@ -340,13 +340,7 @@ test("同一节点第二次派发另起一行 —— 重跑是一件新的事", 
   assert.equal(timeline[1].kind === "said" && timeline[1].child?.id, "c2");
 });
 
-test("卡只有一张时，第二次派发那句话也要挂上它 —— 不许留个死标签", () => {
-  // ⚠️ 上一条测试构造了 c1/c2 两张卡，而**线上不长这样**：复派用的是同一个
-  // run id，`projectRunActivity` 按 runId 把所有片段并成一张卡。于是第二、
-  // 第三次派发的 `→ literature` 找不到 child，退化成 `is-static`：一段灰字、
-  // 点不开、既不说进行中也不说完成（2026-08-22 截图里最新那几行全是这样）。
-  //
-  // 挂同一张卡是如实的 —— 它们本来就是同一条 run，点进去也该看到同一份细节。
+test("第二次派发还未启动时，不借用第一次派发的卡", () => {
   const only = step({
     id: "c1", kind: "child", sequence: 2, status: "running",
     runId: "run_root::_orchestrator->literature@d1",
@@ -362,10 +356,8 @@ test("卡只有一张时，第二次派发那句话也要挂上它 —— 不许
   }, ROOT);
 
   assert.deepEqual(timeline.map((i) => i.kind), ["said", "said"]);
-  for (const item of timeline) {
-    assert.equal(item.kind === "said" && item.child?.id, "c1");
-    assert.equal(item.kind === "said" && item.child?.status, "running");
-  }
+  assert.equal(timeline[0].kind === "said" && timeline[0].child?.id, "c1");
+  assert.equal(timeline[1].kind === "said" && timeline[1].child, undefined);
 });
 
 test("挂的是同名节点的卡，不是随便抓一张", () => {

@@ -177,6 +177,7 @@ class Settings(BaseSettings):
     database_echo: bool = False
 
     # LLM providers
+    harness_llm_max_concurrent: str | None = None
     anthropic_api_key: str = ""
     openai_api_key: str = ""
     deepseek_api_key: str = ""

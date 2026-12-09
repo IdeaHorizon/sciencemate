@@ -14,12 +14,14 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 from sqlalchemy import String, and_, cast, func, or_, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.auth import get_current_user
 from app.services.user_interface import Language, language_for, language_on_screen, said_of, say, spoken
 from app.config import settings
-from app.database import get_db
+from app.database import get_db, is_sqlite_busy
+from app.middleware import database_read_busy
 from app.models.execution import (
     Command,
     Decision,
@@ -72,6 +74,10 @@ class CanonicalExecutionRoute(APIRoute):
         async def canonical_handler(request: Request):
             try:
                 return await original_handler(request)
+            except OperationalError as exc:
+                if request.method in {"GET", "HEAD"} and is_sqlite_busy(exc):
+                    return database_read_busy(request, canonical=True)
+                raise
             except RequestValidationError:
                 return _error(422, "invalid_request", "Request validation failed.")
             except ResponseValidationError:
@@ -955,6 +961,12 @@ async def respond_to_decision(
             "decision_respond_forbidden",
             "Project role does not allow Decision responses.",
         )
+
+    from app.services.sessions import lost_session_pause
+
+    recovery = await lost_session_pause(db, project_id=decision.project_id, session_id=decision.session_id)
+    if recovery and recovery["decisionId"] == decision.id:
+        return _error(409, "pause_recovery_required", "The worker that owned this question is unavailable.")
 
     try:
         updated = await ExecutionIngestService().respond_to_decision(

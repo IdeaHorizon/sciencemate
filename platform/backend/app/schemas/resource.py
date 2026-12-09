@@ -23,7 +23,7 @@ class SSHConnectRequest(BaseModel):
 
 class SSHOperationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["probe", "exec", "submit", "status", "cancel", "jobs", "put", "get"]
+    action: Literal["probe", "exec", "submit", "lookup", "status", "cancel", "jobs", "put", "get"]
     command: str | None = Field(default=None, max_length=100000)
     cwd: str | None = Field(default=None, max_length=4096)
     timeout: float | None = Field(default=None, gt=0, le=604800)
@@ -36,10 +36,11 @@ class SSHOperationRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_action_inputs(self):
-        if self.input_manifest_sha256 is not None and self.action != "submit":
-            raise ValueError("input_manifest_sha256 is only valid for submit")
+        if self.input_manifest_sha256 is not None and self.action not in {"submit", "lookup"}:
+            raise ValueError("input_manifest_sha256 is only valid for submit or lookup")
         needed = {
             'exec': ('command',), 'submit': ('command', 'idempotency_key'),
+            'lookup': ('command', 'idempotency_key'),
             'status': ('job_id',), 'cancel': ('job_id',),
             'put': ('path', 'content_base64'), 'get': ('path',),
         }

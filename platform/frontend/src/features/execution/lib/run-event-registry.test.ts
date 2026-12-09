@@ -70,6 +70,10 @@ test("route release keeps one active observer and remount reads its in-memory ev
   emitToken?.({ runId: "run-a", text: "Still working" });
   assert.deepEqual(cacheSnapshots.at(-1), [1, 3]);
   assert.equal(registry.snapshot(options.key)?.assistantDraft, "Still working");
+  emit?.({ ...event(4), runId: "child", parentRunId: "run-a", kind: "agent.message" });
+  assert.equal(registry.snapshot(options.key)?.assistantDraft, "Still working");
+  emit?.({ ...event(5), kind: "agent.message" });
+  assert.equal(registry.snapshot(options.key)?.assistantDraft, "");
   emitTokenGap?.({ runId: "run-a", recovery: "assistant_message" });
   emitToken?.({ runId: "run-a", text: "unreliable tail" });
   assert.equal(registry.snapshot(options.key)?.assistantDraft, "");
@@ -80,10 +84,10 @@ test("route release keeps one active observer and remount reads its in-memory ev
     remount.push(snapshot.events.map((item) => item.sequence));
   });
   assert.equal(streamCalls, 1);
-  assert.deepEqual(remount[0], [1, 3]);
+  assert.deepEqual(remount[0], [1, 3, 4, 5]);
   assert.equal(registry.snapshot(options.key)?.assistantDraft, "");
 
-  stream.resolve({ runId: "run-a", status: "completed", nextAfterSequence: 3 });
+  stream.resolve({ runId: "run-a", status: "completed", nextAfterSequence: 5 });
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(registry.snapshot(options.key)?.phase, "terminal");

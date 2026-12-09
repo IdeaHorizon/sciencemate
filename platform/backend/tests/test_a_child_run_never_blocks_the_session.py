@@ -174,7 +174,6 @@ async def test_a_stale_child_pause_is_not_the_sessions_pause(db_session, monkeyp
     """
     from app.services import sessions as svc
 
-    monkeypatch.setattr(svc, "_reap_orphaned_runs_of", _noop_reap)
     project, session, user = await _session_fixture(db_session, "pause")
     db_session.add_all([
         Run(  # 当前这一轮：正在干活
@@ -220,7 +219,6 @@ async def test_a_real_top_level_pause_is_still_surfaced(db_session, monkeypatch)
     """放宽不能变成放过：顶层 run 真的在等人时，问题必须照常送到人面前。"""
     from app.services import sessions as svc
 
-    monkeypatch.setattr(svc, "_reap_orphaned_runs_of", _noop_reap)
     project, session, user = await _session_fixture(db_session, "real")
     db_session.add(Run(
         id="run_asking", tenant_id=settings.runtime_tenant_id, workspace_id="w",

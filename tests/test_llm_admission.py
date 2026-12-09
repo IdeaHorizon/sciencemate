@@ -37,9 +37,11 @@ def test_capacity_from_env(monkeypatch):
     monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "0")
     assert llm_admission.capacity() == 0
     monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "garbage")
-    assert llm_admission.capacity() == 8  # 解析失败退默认，不炸
+    assert llm_admission.capacity() == 1
+    monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "-1")
+    assert llm_admission.capacity() == 1
     monkeypatch.delenv("HARNESS_LLM_MAX_CONCURRENT")
-    assert llm_admission.capacity() == 8
+    assert llm_admission.capacity() == 1
 
 
 def test_cap_zero_disables_admission(monkeypatch):
@@ -103,13 +105,20 @@ def test_low_priority_leaves_reserve_for_foreground(monkeypatch):
     asyncio.run(go())
 
 
-def test_cap_one_low_priority_passes_through(monkeypatch):
-    """cap=1 时 low 没有可竞争槽位 → 直接放行（退化成纯退避），绝不永等。"""
+@pytest.mark.parametrize("first, second", [("normal", "low"), ("low", "normal")])
+def test_both_priorities_share_the_only_slot(monkeypatch, first, second):
     monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "1")
+    endpoint = "http://x"
+
+    async def acquire(priority):
+        async with llm_admission.llm_slot(endpoint, priority=priority) as slot:
+            assert slot is not None
 
     async def go():
-        async with llm_admission.llm_slot("http://x", priority="low") as slot:
-            assert slot is None
+        async with llm_admission.llm_slot(endpoint, priority=first):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(acquire(second), timeout=0.1)
+        await asyncio.wait_for(acquire(second), timeout=1)
 
     asyncio.run(go())
 
@@ -202,18 +211,13 @@ async def _enter(endpoint: str):
         return True
 
 
-def test_unopenable_slots_pass_through(monkeypatch):
-    """一个槽位都打不开 → 放行（退回纯退避），不抛也不永等。
-
-    准入是保护机制，不是新的单点故障。
-    """
+def test_unopenable_slots_prevent_sending_the_request(monkeypatch):
     monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "4")
     monkeypatch.setattr(llm_admission, "_open_slot", lambda p: None)
-    llm_admission._degraded.clear()
 
     async def go():
-        async with llm_admission.llm_slot("http://x") as slot:
-            assert slot is None  # 没拿到槽，但请求照发
+        with pytest.raises(llm_admission.LLMAdmissionUnavailable):
+            await _enter("http://x")
 
     asyncio.run(asyncio.wait_for(go(), timeout=2))
 

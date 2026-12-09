@@ -958,6 +958,10 @@ export class ApiClient {
     });
   }
 
+  async deleteFeedFolder(folderId: string) {
+    return this.request<void>(`/feed/folders/${encodeURIComponent(folderId)}`, { method: "DELETE" });
+  }
+
   async moveSavedFeedItem(itemId: string, folderId: string | null) {
     return this.request<void>(`/feed/items/${encodeURIComponent(itemId)}/save`, {
       method: "PUT", body: JSON.stringify({ folder_id: folderId }),
@@ -2454,6 +2458,7 @@ export interface FeedFolders {
   folders: FeedFolder[];
   default_count: number;
   supported: boolean;
+  can_delete?: boolean;
 }
 
 export interface FeedItem {

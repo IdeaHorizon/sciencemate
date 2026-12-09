@@ -129,6 +129,7 @@ function adaptPendingApproval(raw: unknown): SessionPendingApproval | null {
 export function adaptExecutionView(raw: unknown): SessionExecutionView {
   const value = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const waitingKind = (value.waitingOn as { kind?: unknown } | null)?.kind;
+  const recovery = value.pauseRecovery as { id?: unknown; message?: unknown } | undefined;
   return {
     phase: value.phase === "ended" || value.phase === "interrupted" ? value.phase : "alive",
     waitingOn:
@@ -148,6 +149,8 @@ export function adaptExecutionView(raw: unknown): SessionExecutionView {
     }) : [],
     canStop: value.canStop === true,
     answer: adaptAnswerAffordance(value.answer),
+    pauseRecovery: typeof recovery?.id === "string" && typeof recovery.message === "string"
+      ? { id: recovery.id, message: recovery.message } : undefined,
     label: typeof value.label === "string" ? value.label : "",
     runId: typeof value.runId === "string" ? value.runId : null,
     since: typeof value.since === "string" ? value.since : null,

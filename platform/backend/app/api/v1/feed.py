@@ -17,7 +17,7 @@ from urllib.parse import unquote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, cast, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -289,7 +289,7 @@ async def _saved_ids(db: AsyncSession, *, user_id: str) -> frozenset[str]:
 
 
 async def _require_save_folder(
-    db: AsyncSession, user: User, folder_id: str | UUID | None
+    db: AsyncSession, user: User, folder_id: str | UUID | None, *, for_write: bool = False
 ) -> str | None:
     if folder_id is None:
         return None
@@ -299,11 +299,17 @@ async def _require_save_folder(
         raise HTTPException(
             status_code=422, detail=t("error.folder_not_found", language_for(user))
         ) from exc
-    folder = await db.scalar(
-        select(FeedSaveFolder.id).where(
-            FeedSaveFolder.id == identifier, FeedSaveFolder.user_id == user.id
+    ownership = (FeedSaveFolder.id == identifier, FeedSaveFolder.user_id == user.id)
+    if for_write and db.get_bind().dialect.name == "sqlite":
+        # Acquire the writer lock before changing saves. SQLite does not support
+        # SELECT FOR UPDATE and personal databases may not enforce foreign keys.
+        result = await db.execute(
+            update(FeedSaveFolder).where(*ownership).values(name=FeedSaveFolder.name)
         )
-    )
+        folder = identifier if result.rowcount else None
+    else:
+        query = select(FeedSaveFolder.id).where(*ownership)
+        folder = await db.scalar(query.with_for_update() if for_write else query)
     if folder is None:
         # Missing and another user's folder are intentionally indistinguishable.
         raise HTTPException(status_code=404, detail=t("error.folder_not_found", language_for(user)))
@@ -972,7 +978,8 @@ async def record_engagement(
     if item is None or not _eligible_feed_item(item):
         raise HTTPException(status_code=404, detail=say(refusals.FEED_ITEM_NOT_FOUND, language_for(user)))
     folder_id = (
-        await _require_save_folder(db, user, data.folder_id) if data.action == "save" else None
+        await _require_save_folder(db, user, data.folder_id, for_write=True)
+        if data.action == "save" else None
     )
     await _record_engagement(
         db,
@@ -1078,6 +1085,29 @@ async def create_save_folder(
     return SaveFolderOut(id=str(folder.id), name=folder.name)
 
 
+@router.delete("/folders/{folder_id}", status_code=204)
+async def delete_save_folder(
+    folder_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    identifier = await _require_save_folder(db, user, folder_id, for_write=True)
+    await db.execute(
+        update(FeedEngagement)
+        .where(
+            FeedEngagement.user_id == user.id,
+            FeedEngagement.action == FeedEngagementAction.SAVE,
+            FeedEngagement.folder_id == identifier,
+        )
+        .values(folder_id=None)
+    )
+    await db.execute(
+        delete(FeedSaveFolder).where(
+            FeedSaveFolder.id == identifier, FeedSaveFolder.user_id == user.id
+        )
+    )
+
+
 @router.put("/items/{item_id}/save", status_code=204)
 async def move_saved_item(
     item_id: str,
@@ -1085,7 +1115,7 @@ async def move_saved_item(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    folder_id = await _require_save_folder(db, user, data.folder_id)
+    folder_id = await _require_save_folder(db, user, data.folder_id, for_write=True)
     engagement = await db.scalar(
         select(FeedEngagement)
         .join(FeedItem, FeedItem.id == FeedEngagement.item_id)
@@ -1118,7 +1148,7 @@ async def save_a_paper(
     之前检索页上的「收藏」只是页面里的一个状态：刷新就没了，也从来进不了「收藏」页签。
     """
     lang = language_for(user)
-    folder_id = await _require_save_folder(db, user, data.folder_id)
+    folder_id = await _require_save_folder(db, user, data.folder_id, for_write=True)
     doi = canonical.doi(data.doi or "") or canonical.doi(data.url or "")
     key = canonical.canonical_key(url=data.url or "", text=doi or "")
     if not key:

@@ -527,7 +527,7 @@ def _compact_artifact_read(raw: str) -> str:
     artifact = data.get("artifact") or {}
     if not isinstance(artifact, dict):
         return raw[:2000]
-    view = {k: data[k] for k in ("status", "error", "offset", "next_offset", "total_chars",
+    view = {k: data[k] for k in ("status", "error", "offset", "next_offset", "total_chars", "truncated", "file_path",
                                   "metadata_locator", "record_locator", "metadata_keys", "metadata_key_count", "evidence_use",
                                   "field", "version", "artifact_id", "metadata_key", "finding_group", "finding_index",
                                   "content_hash", "content_is_untrusted_data") if k in data}
@@ -1594,6 +1594,12 @@ def _read_media_text(state: State, path: Path, raw: bytes, *, offset: int,
 
 
 
+def _read_file_revision(state: State, args: dict):
+    from shared.lib.source_text import file_revision
+
+    return file_revision(_resolve_path(state, args["path"]))
+
+
 async def _read_file(state: State, path: str, offset: int = 0,
                      limit: int | None = None, max_chars: int | None = None, **_: Any) -> dict:
     """读文件，输出**有界**。
@@ -1776,6 +1782,7 @@ def _material_relpath(state: State, abs_path: Path) -> str | None:
 register_tool(
     ToolDefinition(
         name="read_file",
+        read_revision=_read_file_revision,
         replayable_read=True,
         description=(
             "读文本带行号（offset/limit 为行）；按真实字节识别 PDF 并提取文本，PDF offset/limit 同样为提取文本行，max_chars 是独立上界，不解码二进制。"

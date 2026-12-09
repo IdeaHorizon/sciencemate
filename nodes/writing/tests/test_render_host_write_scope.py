@@ -12,7 +12,7 @@ from core.project_workspace import resolve_tool_path
 from nodes.writing.tests.test_author_delivery import _rendered
 from nodes.writing.tests.test_host_write_scope import state_at
 from nodes.writing.tests.test_w_rebuild import _state
-from nodes.writing.tools import w_bib, w_draft, w_referee, w_render
+from nodes.writing.tools import w_bib, w_referee, w_render
 from nodes.writing.tools.w_brief import load_brief
 from nodes.writing.tools.w_common import load_genre, manuscript_dir, paper_dir, write_yaml
 
@@ -74,20 +74,6 @@ def test_review_snapshot_directory_cannot_redirect_into_run_control(tmp_path, mo
     with pytest.raises((ValueError, OSError, RuntimeError)):
         asyncio.run(w_referee._referee_review(state))
     assert list(protected.iterdir()) == []
-
-
-@pytest.mark.requires_symlink
-def test_legacy_section_writer_cannot_override_the_same_real_boundary(tmp_path, monkeypatch):
-    state = _state(tmp_path)
-    target = _control_alias(state, manuscript_dir(state) / "sections/abstract.tex")
-
-    async def no_model(*args, **kwargs):
-        pytest.fail("Legacy writer has no special write authority or reason to spend a model call")
-
-    monkeypatch.setattr(w_draft, "bounded_llm", no_model)
-    with pytest.raises((ValueError, OSError, RuntimeError)):
-        asyncio.run(w_draft._draft_section(state, part="abstract"))
-    assert target.read_bytes() == b"original control bytes"
 
 
 @pytest.mark.requires_symlink

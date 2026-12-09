@@ -125,7 +125,7 @@ async def test_the_session_id_is_preserved(db_session):
 
 
 @pytest.mark.asyncio
-async def test_a_live_session_refuses_to_be_resumed(db_session):
+async def test_an_idle_session_without_a_pending_question_needs_no_recovery(db_session):
     """运行时还活着就没有东西要恢复 —— 别把一个活着的询问悄悄标成作废。"""
     from fastapi import HTTPException
 
@@ -139,7 +139,7 @@ async def test_a_live_session_refuses_to_be_resumed(db_session):
             db_session, user=seeded_user, project=seeded_project, session_id=session_id
         )
     assert caught.value.status_code == 409
-    assert caught.value.detail["code"] == "session_runtime_alive"
+    assert caught.value.detail["code"] == "pause_recovery_changed"
 
 
 @pytest.mark.asyncio
@@ -181,14 +181,14 @@ async def test_resuming_twice_is_idempotent(db_session):
     )
     assert first
 
-    # 第二次：闸已经放行了，所以它会说"运行时活着，直接发消息就行"。
+    # The same recovery request has no outstanding question left to change.
     from fastapi import HTTPException
 
     with pytest.raises(HTTPException) as caught:
         await resume_stale_session(
             db_session, user=seeded_user, project=seeded_project, session_id=session_id
         )
-    assert caught.value.detail["code"] == "session_runtime_alive"
+    assert caught.value.detail["code"] == "pause_recovery_changed"
 
 
 @pytest.mark.asyncio

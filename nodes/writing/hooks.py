@@ -16,7 +16,7 @@ from shared.lib.external_content import frame_payload
 from .tools.w_brief import load_brief
 from .tools.w_claims import _read_selector, build_final_claim_targets
 from .tools.w_common import paper_dir, read_json
-from .tools.w_project import project_spec
+from .tools.w_project import author_project_navigation
 from .source_context import remember_source_reads, project_source_context, project_live_source_duplicates
 
 
@@ -51,7 +51,7 @@ def _current_working_context(ctx: HookContext):
     brief = load_brief(state) or {}
     active = state.hook_state.get("writing_active_claim_context") or {}
     snapshot = {
-        "project": project_spec(state),
+        "project": author_project_navigation(state),
         "research_guidance_used": state.hook_state.get("writing_research_guidance") or [],
         "brief": _bounded_navigation({key: brief.get(key) for key in ("genre", "title", "language", "required_questions", "must_haves")
                   if brief.get(key) is not None}),
@@ -122,6 +122,8 @@ def _current_working_context(ctx: HookContext):
                 snapshot["render_navigation"]["result_table_observations"] = _bounded_navigation(
                     [{**row, "examples": row["examples"][:2]} for row in tables[:3]])
             layout = (render.get("layout_audit") or {}).get("hard_failures") or []
+            figure_sizes = [f for f in ((render.get("hard_lines") or {}).get("H9_figure_legibility") or {}).get("figures", [])
+                            if f.get("measured") and f.get("passed") is False]
             arithmetic = (render.get("printed_arithmetic") or {}).get("findings") or []
             denominators = (render.get("printed_arithmetic") or {}).get("denominator_questions") or []
             counts = render.get("printed_outcome_count_questions") or []
@@ -131,9 +133,10 @@ def _current_working_context(ctx: HookContext):
             omissions = render.get("source_prose_omissions") or []
             outside = (render.get("page_boundary_text") or {}).get("findings") or []
             byline = ((render.get("hard_lines") or {}).get("H1_title_block") or {}).get("sample_byline") or []
-            if layout or arithmetic or denominators or workflow or omissions or outside or byline or placeholders or counts or thresholds:
+            if layout or figure_sizes or arithmetic or denominators or workflow or omissions or outside or byline or placeholders or counts or thresholds:
                 snapshot["render_navigation"]["current_findings"] = {
                     "layout": _bounded_navigation(layout[:6]),
+                    "small_printed_figure_labels": _bounded_navigation(figure_sizes[:6]),
                     "printed_editorial_placeholders": _bounded_navigation(placeholders[:6]),
                     "source_prose_omissions": _bounded_navigation(omissions[:6]),
                     "text_outside_page": _bounded_navigation(outside[:6]),
@@ -165,7 +168,7 @@ def _current_working_context(ctx: HookContext):
     if receipt:
         snapshot["last_export_navigation"] = {key: receipt.get(key) for key in
             ("artifact_id", "artifact_version", "source_revision", "snapshot_root", "pdf_path", "source_bundle_path",
-             "review_summary")}
+             "reader_package", "review_summary")}
     # Short, continuously refreshed excerpts point back to real source locations.
     # A current excerpt is never a claim that the assertion has been verified.
     from core.study_history import history_index

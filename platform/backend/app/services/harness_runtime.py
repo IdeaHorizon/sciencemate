@@ -41,6 +41,7 @@ def the_interpreter_that_runs_the_harness() -> str:
 
 _HARNESS_SUBPROCESS_PASSTHROUGH = frozenset({
     "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "XDG_CACHE_HOME",
+    "HARNESS_LLM_MAX_CONCURRENT",
 })
 
 
@@ -73,6 +74,8 @@ def harness_subprocess_env(
     platform_env = harness_module("shared.lib.platform_env")
     names = _HARNESS_SUBPROCESS_PASSTHROUGH | set(passthrough)
     env = {key: value for key, value in os.environ.items() if key in names}
+    if settings.harness_llm_max_concurrent is not None:
+        env["HARNESS_LLM_MAX_CONCURRENT"] = settings.harness_llm_max_concurrent
     env.update(platform_env.system_env_passthrough())
     env.update(platform_env.utf8_mode_env())
     env["PYTHONPATH"] = str(root)

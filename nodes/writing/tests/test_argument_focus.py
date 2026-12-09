@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from core.state import State
-from nodes.writing.tools import w_brief, w_dossier, w_draft, w_figures
+from nodes.writing.tools import w_brief, w_dossier, w_figures
 
 RESULTS = {
     "Q1": "共用图库与枚举方法已经建立。",
@@ -46,13 +46,6 @@ def writing(tmp_path, monkeypatch):
         return {"works": True}
 
     monkeypatch.setattr("shared.lib.pdf_toolchain.ensure_measured", measured)
-    calls = []
-
-    async def model(_state, **kwargs):
-        calls.append(kwargs)
-        return "\\section{结果}\n本节呈现所选证据与适用边界。"
-
-    monkeypatch.setattr(w_draft, "bounded_llm", model)
     dossier = w_dossier.build_dossier(state)
     ids = {
         entry["heading"]: key
@@ -60,7 +53,7 @@ def writing(tmp_path, monkeypatch):
         if entry.get("heading") in RESULTS
     }
     assert set(ids) == set(RESULTS)
-    return state, ids, calls, source
+    return state, ids, source
 
 
 def outline(ids, *, summary=False):
@@ -110,7 +103,7 @@ def outline(ids, *, summary=False):
 
 
 def test_brief_retains_original_request_and_explicit_questions(writing):
-    state, _ids, _calls, _source = writing
+    state, _ids, _source = writing
     request = "用户明确要求同时回答Q1、Q2、Q3，允许相依子问，不授权删去任何一问。"
     state.hook_state["node_inputs"]["research_question"] = request
     questions = [{"id": q, "text": f"必须回答{q}原问题"} for q in ["Q1", "Q2", "Q3"]]
@@ -125,7 +118,7 @@ def test_brief_retains_original_request_and_explicit_questions(writing):
 
 
 def test_same_materials_are_selected_differently_for_article_and_project_summary(writing):
-    state, ids, calls, source = writing
+    state, ids, source = writing
     before = hashlib.sha256(source.read_bytes()).hexdigest()
     for genre, summary in [("sci_article_zh", False), ("project_summary", True)]:
         state.hook_state["node_inputs"]["research_question"] = (
@@ -137,14 +130,10 @@ def test_same_materials_are_selected_differently_for_article_and_project_summary
         assert result["status"] == "success", result
         written = asyncio.run(w_brief._write_outline(state, outline(ids, summary=summary)))
         assert written["status"] == "success", written
-        drafted = asyncio.run(w_draft._draft_section(state, "results"))
-        assert drafted["status"] == "success", drafted
-    article, summary = calls
-    assert "谱信息能确定到哪一阶独立集计数" in article["user"]
-    assert RESULTS["Q2"] in article["user"] and RESULTS["Q6"] in article["user"]
-    assert RESULTS["Q3"] not in article["user"] and RESULTS["Q5"] not in article["user"]
-    assert all(text in summary["user"] for text in RESULTS.values())
-    assert "项目总结" in summary["system"] and "逐项" in summary["system"]
+        saved = w_brief.load_outline(state)
+        results = next(part for part in saved["parts"] if part["id"] == "results")
+        expected = list(RESULTS) if summary else ["Q2", "Q6"]
+        assert [claim["text"] for claim in results["claims"]] == [RESULTS[q] for q in expected]
     assert hashlib.sha256(source.read_bytes()).hexdigest() == before
     stored = w_dossier.build_dossier(state)
     assert all(
@@ -154,7 +143,7 @@ def test_same_materials_are_selected_differently_for_article_and_project_summary
 
 
 def test_required_questions_cannot_be_silently_deferred_by_editorial_focus(writing):
-    state, ids, calls, _source = writing
+    state, ids, _source = writing
     questions = [{"id": q, "text": f"请回答{q}"} for q in ["Q2", "Q3", "Q6"]]
     asyncio.run(
         w_brief._write_brief(
@@ -186,44 +175,10 @@ def test_required_questions_cannot_be_silently_deferred_by_editorial_focus(writi
         if selection["evidence"] == [ids["Q3"]]
     )["placement"] = "appendix"
     assert asyncio.run(w_brief._write_outline(state, plan))["status"] == "success"
-    asyncio.run(w_draft._draft_section(state, "results"))
-    assert all(question["text"] in calls[-1]["user"] for question in questions)
-    assert "appendix" in calls[-1]["user"]
-    asyncio.run(w_draft._draft_section(state, "appendix"))
-    assert RESULTS["Q3"] in calls[-1]["user"]
-
-
-def test_proof_and_counterexample_are_valid_evidence_without_figures(writing):
-    state, ids, calls, _source = writing
-    asyncio.run(w_brief._write_brief(state, genre="sci_article_zh", title="证明与反例"))
-    assert asyncio.run(w_brief._write_outline(state, outline(ids)))["status"] == "success"
-    result = asyncio.run(w_draft._draft_section(state, "results"))
-    assert result["status"] == "success"
-    instructions = calls[-1]["system"] + calls[-1]["user"]
-    assert "证明" in instructions and "反例" in instructions
-    assert "研究问题，编号列出（3 到 5 个）" not in instructions
-    assert "第一小节：总览。用总览图" not in instructions
-
-
-@pytest.mark.parametrize(
-    "part,forbidden",
-    [
-        ("abstract", "关键结果：两到四条"),
-        ("introduction", "研究问题，编号列出（3 到 5 个）"),
-        ("conclusion", "三到五条，直接回答引言里编号的研究问题"),
-    ],
-)
-def test_active_part_craft_does_not_generate_a_fixed_question_quota(writing, part, forbidden):
-    state, ids, calls, _source = writing
-    asyncio.run(w_brief._write_brief(state, genre="sci_article_zh", title="同一主张的完整论文"))
-    asyncio.run(w_brief._write_outline(state, outline(ids)))
-    assert asyncio.run(w_draft._draft_section(state, part))["status"] == "success"
-    assert forbidden not in calls[-1]["system"]
-    assert "谱信息能确定到哪一阶独立集计数" in calls[-1]["user"]
 
 
 def test_declared_material_disposition_matches_actual_claim_placement(writing):
-    state, ids, _calls, _source = writing
+    state, ids, _source = writing
     asyncio.run(w_brief._write_brief(state, genre="sci_article_zh", title="材料取舍"))
     plan = outline(ids)
     next(
@@ -236,7 +191,7 @@ def test_declared_material_disposition_matches_actual_claim_placement(writing):
 
 
 def test_figure_dispatch_consumes_persisted_claim_and_comparison(writing, monkeypatch):
-    state, ids, _calls, _source = writing
+    state, ids, _source = writing
     asyncio.run(w_brief._write_brief(state, genre="sci_article_zh", title="反例比较"))
     from shared.tools.library.artifact_intake import _import_artifact
     from shared.tools.run_node import _resolve_forward_artifacts
@@ -301,7 +256,7 @@ def test_figure_dispatch_consumes_persisted_claim_and_comparison(writing, monkey
 
 
 def test_unregistered_dossier_source_reaches_child_as_readable_material(writing, monkeypatch):
-    state, ids, _calls, source = writing
+    state, ids, source = writing
     asyncio.run(w_brief._write_brief(state, genre="sci_article_zh", title="已有材料比较"))
     asyncio.run(w_brief._write_outline(state, outline(ids)))
     dispatched = []
@@ -324,13 +279,56 @@ def test_unregistered_dossier_source_reaches_child_as_readable_material(writing,
         )
     )
     request = dispatched[0]["node_inputs"]["visual_requests"][0]
-    assert str(source) in request["intent"] and RESULTS["Q6"] in request["intent"]
+    item, = request["constraints"]["source_material"]
+    assert item["source_path"] == str(source) and RESULTS["Q6"] in item["text"]
+    assert RESULTS["Q6"] not in request["intent"]
     assert not request.get("source_artifact_ids") and not dispatched[0]["forward_artifact_ids"]
     assert not state.list_artifacts()  # No fabricated writing-owned evidence.
 
 
+@pytest.mark.parametrize("field", ["source_paths", "source_artifact_ids"])
+def test_gui_csv_goes_to_figure_node_as_a_file_without_brief(writing, monkeypatch, field):
+    state, _, _ = writing
+    source = state.project_worktree / "sources" / "measurements.csv"
+    source.write_bytes(b"group,value\nA,42\nB,18\n")
+    calls = []
+
+    async def dispatch(_state, **kwargs):
+        calls.append(kwargs)
+        return {"status": "success"}
+
+    monkeypatch.setattr("shared.tools.run_node._run_node_tool", dispatch)
+    request = {"asset_kind": "quantitative", "intent": "Show that B exceeds A",
+               "constraints": {"text_language": "zh", "width": "single_column", "min_font_pt": 7.5,
+                               "source_material": [{"value": "invented"}]},
+               field: [str(source) if field.endswith("_ids") else "sources/measurements.csv"]}
+    assert not w_brief.load_brief(state)
+    result = asyncio.run(w_figures._request_figures(state, [request]))
+    assert result["status"] == "success" and result["policy_applied"]["text_language"] == "zh"
+    child, = calls
+    assert child["node_type"] == "postprocess" and child["forward_artifact_ids"] == []
+    sent, = child["node_inputs"]["visual_requests"]
+    from nodes.postprocess.contracts import caller_policy, normalize_request
+
+    child_request = normalize_request(sent)
+    policy = caller_policy(child_request)
+    assert (policy["medium"], policy["min_font_pt"]) == ("single_column", 7.5)
+    assert child_request["request_id"] == sent["request_id"]
+    assert "not an expected result" in child_request["normalized_intent"]
+    assert "source_artifact_ids" not in sent and "source_paths" not in sent
+    assert child_request["constraints"]["source_material"] == [{
+        "source_path": "sources/measurements.csv",
+        "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+    }]
+    assert not state.list_artifacts()
+    rejected = asyncio.run(w_figures._request_figures(state, [{**request, field: [
+        str(state.project_worktree / "sources" / ".." / "paper" / "dossier.json")
+    ]}]))
+    assert rejected["status"] == "error" and len(calls) == 1
+
+
 def test_selected_figures_do_not_expand_to_all_project_figures(writing):
-    state, ids, calls, _source = writing
+    state, ids, _source = writing
     figures = Path(state.project_worktree) / "figures"
     figures.mkdir()
     original = Path(__file__).parent / "fixtures/rebuild/figures/fig1_wall_time.pdf"
@@ -338,8 +336,9 @@ def test_selected_figures_do_not_expand_to_all_project_figures(writing):
     w_dossier.build_dossier(state, force=True)
     asyncio.run(w_brief._write_brief(state, genre="sci_article_zh", title="有取舍的图"))
     asyncio.run(w_brief._write_outline(state, outline(ids)))
-    asyncio.run(w_draft._draft_section(state, "results"))
-    assert "independent_project_result.pdf" not in calls[-1]["user"]
+    from nodes.writing.tools.w_render import _stage_figures
+    result = asyncio.run(_stage_figures(state, w_brief.load_outline(state)))
+    assert not result["staged"]
     assert (figures / "independent_project_result.pdf").read_bytes() == original.read_bytes()
 
 
@@ -347,11 +346,12 @@ def test_project_summary_uses_existing_renderer_and_validation(writing):
     from nodes.writing.tools.w_common import load_genre
     from nodes.writing.tools.w_render import _assemble, hard_lines
 
-    state, ids, _calls, _source = writing
+    state, ids, _source = writing
     asyncio.run(w_brief._write_brief(state, genre="project_summary", title="项目总结"))
     asyncio.run(w_brief._write_outline(state, outline(ids, summary=True)))
-    for part in ["introduction", "results", "conclusion"]:
-        asyncio.run(w_draft._draft_section(state, part))
+    from nodes.writing.tools.w_common import manuscript_dir, write_text
+    for part in ("introduction", "results", "conclusion"):
+        write_text(state, manuscript_dir(state) / "sections" / f"{part}.tex", f"Section: {part}.")
     brief = w_brief.load_brief(state)
     main = _assemble(state, brief, load_genre(brief["genre"]))
     text = main.read_text()
@@ -364,13 +364,12 @@ def test_project_summary_uses_existing_renderer_and_validation(writing):
 
 
 def test_existing_brief_and_outline_remain_usable_without_new_fields(writing):
-    state, ids, calls, _source = writing
+    state, ids, _source = writing
     asyncio.run(w_brief._write_brief(state, genre="sci_article_zh", title="旧稿续写"))
     old = outline(ids)
     old.pop("editorial_focus")
     assert asyncio.run(w_brief._write_outline(state, old))["status"] == "success"
-    assert asyncio.run(w_draft._draft_section(state, "results"))["status"] == "success"
-    assert calls
+    assert w_brief.load_outline(state)["parts"] == old["parts"]
 
 
 def test_title_block_identifies_sample_authors_on_the_rendered_byline(writing):

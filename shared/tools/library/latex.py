@@ -30,11 +30,13 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -219,11 +221,24 @@ def _path_within(path: Path, parent: Path) -> bool:
     return True
 
 
+def _unlink_read_only_build_copy(remove, path, exception_info) -> None:
+    error = exception_info[1]
+    if remove is not os.unlink or getattr(error, "winerror", None) != 5:
+        raise error
+    file = os.lstat(path)
+    if (not stat.S_ISREG(file.st_mode) or file.st_nlink != 1
+            or not file.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+        raise error
+    # A private staging copy can inherit the Windows read-only bit from a material.
+    os.chmod(path, stat.S_IWRITE)
+    remove(path)
+
+
 def _reset_workdir(workdir: Path) -> None:
     if workdir.is_symlink() or workdir.is_file():
         workdir.unlink()
     elif workdir.exists():
-        shutil.rmtree(workdir)
+        shutil.rmtree(workdir, onerror=_unlink_read_only_build_copy)
 
 
 def _copy_project_tree(source: Path, workdir: Path,
@@ -418,6 +433,39 @@ def _resolve_compiler(engine: str = "xelatex", *, which=None) -> tuple[str, str]
     return _COMPILERS[0], _COMPILERS[0]
 
 
+def tex_configuration() -> tuple[tuple[str, str], ...]:
+    from core.secrets import inherited_child_environment
+
+    environment = inherited_child_environment()
+    keys = ("FONTCONFIG_FILE", "FONTCONFIG_PATH", "FONTCONFIG_SYSROOT", "TEXMFCNF",
+            "TEXMFHOME", "TEXMFVAR", "TEXMFCONFIG", "TEXMFSYSVAR", "TEXMFSYSCONFIG")
+    return tuple((key, environment[key]) for key in keys if key in environment)
+
+
+@dataclass(frozen=True)
+class HostTexTools:
+    kind: str
+    binary: str
+    search_path: str
+    configuration: tuple[tuple[str, str], ...]
+    engine_binary: str | None
+    bibliography_tools: tuple[tuple[str, str | None], ...]
+
+    def helper(self, program: str) -> str | None:
+        return dict(self.bibliography_tools).get(program)
+
+
+def select_host_tools(engine: str = "xelatex") -> HostTexTools:
+    kind, binary = _resolve_compiler(engine)
+    search_path = os.environ.get("PATH", os.defpath)
+    executable = Path(binary)
+    if executable.is_absolute() and search_path.split(os.pathsep, 1)[0] != str(executable.parent):
+        search_path = os.pathsep.join((str(executable.parent), search_path))
+    engine_binary = shutil.which(engine, path=search_path) if kind == "latexmk" else None
+    helpers = tuple((name, shutil.which(name, path=search_path)) for name in ("biber", "bibtex"))
+    return HostTexTools(kind, binary, search_path, tex_configuration(), engine_binary, helpers)
+
+
 def absent_compilers() -> list[str]:
     """PATH 上缺少的构建管理器（保序）；这不能说明原生 TeX 引擎是否存在。
 
@@ -537,17 +585,6 @@ async def _run_process(
     from core.sandbox import SandboxLimits
     from shared.lib.cancellable_subprocess import spawn_and_wait
 
-    # TeX and its bibliography helpers belong to the selected distribution.
-    # Resolving biber again from the app's PATH mixed a bundled old biber with
-    # the system's newer biblatex, even though latexmk itself was correct.
-    if target_path is not None:
-        environment = {"PATH": target_path}
-    else:
-        executable = Path(command[0])
-        environment = (
-            {"PATH": str(executable.parent) + os.pathsep + os.environ.get("PATH", "")}
-            if executable.is_absolute() else None
-        )
     status, returncode, stdout, stderr = await spawn_and_wait(
         *command,
         state=state,
@@ -556,7 +593,7 @@ async def _run_process(
         writable_roots=[cwd],
         sandbox_home=home,
         network_access=network,
-        sandbox_environment=environment,
+        sandbox_environment={"PATH": target_path} if target_path is not None else None,
         sandbox_limits=SandboxLimits(
             memory_bytes=4 * 1024**3,
             cpus=2,
@@ -627,6 +664,7 @@ async def run_tex(
     network: bool = False,
     recorder: bool = False,
     acquire_dependencies: bool = True,
+    host_tools: HostTexTools | None = None,
 ) -> CompileRun:
     """把 ``compile_dir/tex_name`` 编成 PDF —— **框架的每一次 TeX 编译都走这里。**
 
@@ -661,8 +699,11 @@ async def run_tex(
     async def run(command: list[str], *, home: str = "host") -> tuple[str, int | None]:
         if asyncio.get_running_loop().time() >= deadline:
             return "timeout", None
-        if target.kind == "wsl" and execution_target.current() != target:
+        if execution_target.current() != target:
             stderr_parts.append(b"The execution target changed after TeX discovery.")
+            return "spawn_failed", None
+        if host_tools and tex_configuration() != host_tools.configuration:
+            stderr_parts.append(b"The TeX environment changed after toolchain selection. Start a fresh build to apply it.")
             return "spawn_failed", None
         # network 只从 run_tex 的参数来，不在分支里另给。
         commands.append(command)
@@ -680,6 +721,11 @@ async def run_tex(
         return status, returncode
 
     if target.kind == "wsl":
+        if host_tools is not None:
+            return CompileRun("spawn_failed", None, [], b"",
+                              b"The execution target changed after host TeX selection.",
+                              host_tools.kind, host_tools.binary,
+                              workdir=str(compile_dir), execution_target=target.spec)
         names = (*_COMPILERS, *_TEX_ENGINES)
         probe = [
             "python3", "-I", "-c",
@@ -717,7 +763,8 @@ async def run_tex(
         if target_path.split(":", 1)[0] != compiler_dir:
             target_path = f"{compiler_dir}:{target_path}"
     else:
-        kind, binary = _resolve_compiler(engine)
+        host_tools = host_tools or select_host_tools(engine)
+        kind, binary, target_path = host_tools.kind, host_tools.binary, host_tools.search_path
     if kind == "latexmk":
         command = [
             binary,
@@ -750,12 +797,10 @@ async def run_tex(
             if helper:
                 # Ask the selected distribution first, preserving its engine /
                 # biblatex compatibility. Never silently rewrite the manuscript.
-                if target_path is not None:
-                    helper_binary = helper
-                else:
-                    search_path = str(Path(binary).parent) + os.pathsep + os.environ.get("PATH", "")
-                    helper_binary = shutil.which(helper, path=search_path) or helper
-                status, returncode = await run([helper_binary, Path(tex_name).stem])
+                # Every pass uses the same PATH, including helpers started by
+                # latexmk, tectonic, or the selected engine itself.
+                helper_binary = host_tools.helper(helper) if host_tools and target.kind != "wsl" else None
+                status, returncode = await run([helper_binary or helper, Path(tex_name).stem])
             # Cross-references and bibliography need repeated TeX passes. Bound
             # convergence by the same deadline and record every actual command.
             previous = None
@@ -810,7 +855,9 @@ async def run_tex(
 
             trigger = {"kind": "missing_build_dependencies" if missing else "pre_tex_failure",
                        "missing_dependencies": missing}
-            failed = await pdf_toolchain.acquire_packages(state, attempts=acquisitions, trigger=trigger)
+            failed = await pdf_toolchain.acquire_packages(
+                state, attempts=acquisitions, trigger=trigger, host_tools=host_tools,
+            )
             if isinstance(failed, CompileRun):
                 return failed._replace(commands=[*commands, *failed.commands],
                     stdout=b"\n".join([*stdout_parts, failed.stdout]),
@@ -1043,8 +1090,9 @@ async def _compile_latex(
         build_entry.with_suffix(suffix).unlink(missing_ok=True)
     source_fingerprint = _source_fingerprint(workdir if has_project else None, tex_path, source_text)
     copied_inputs = _copied_input_hashes(workdir) if record_dependencies else {}
-    run_options = {"recorder": True} if record_dependencies else {}
-    run = await run_tex(state, compile_dir, tex_argument, selected_engine, timeout, **run_options)
+    host_tools = select_host_tools(selected_engine) if execution_target.current().kind != "wsl" else None
+    run = await run_tex(state, compile_dir, tex_argument, selected_engine, timeout,
+                        recorder=record_dependencies, host_tools=host_tools)
     returncode = run.returncode
     commands = run.commands
 
@@ -1134,8 +1182,10 @@ async def _compile_latex(
 
             # This build already spent its one acquisition batch. A fallback
             # capability measurement may observe offline, never start another.
-            measure_options = {"acquire_dependencies": False} if run.dependency_acquisitions else {}
-            verdict = await pdf_toolchain.measure(state, **measure_options)
+            verdict = await pdf_toolchain.measure(
+                state, acquire_dependencies=not run.dependency_acquisitions,
+                engine=selected_engine, host_tools=host_tools,
+            )
             from core.conversation_store import tool_result_is_unconfirmed
             if tool_result_is_unconfirmed(verdict) or verdict.get("status") == "cancelled":
                 return {**verdict, "compilation": common}

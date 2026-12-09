@@ -26,7 +26,7 @@ from shared.tools.library import latex
 
 def test_resolve_prefers_latexmk(monkeypatch):
     monkeypatch.setattr(latex.shutil, "which",
-                        lambda n: "/usr/bin/latexmk" if n == "latexmk" else None)
+                        lambda n, **kw: "/usr/bin/latexmk" if n == "latexmk" else None)
     assert latex._resolve_compiler() == ("latexmk", "/usr/bin/latexmk")
 
 
@@ -40,7 +40,7 @@ def test_resolve_defaults_to_latexmk_when_neither_on_path(monkeypatch):
     # 两者都不在 PATH：照常拼 latexmk 命令交给 spawn，**不在这里下结论**。
     # 控制面的 PATH 只是对沙箱环境的猜测；"这台机器到底有没有 LaTeX"由真正起
     # 进程的那一层回答（spawn 的 status=spawn_failed → _launch_failure 现算）。
-    monkeypatch.setattr(latex.shutil, "which", lambda n: None)
+    monkeypatch.setattr(latex.shutil, "which", lambda n, **kw: None)
     assert latex._resolve_compiler() == ("latexmk", "latexmk")
 
 
@@ -49,7 +49,7 @@ def test_resolve_defaults_to_latexmk_when_neither_on_path(monkeypatch):
 def _capture_run_process(monkeypatch):
     captured: dict = {}
 
-    async def fake(state, command, cwd, timeout, *, home="host", network=False):
+    async def fake(state, command, cwd, timeout, *, home="host", network=False, **kw):
         captured["command"] = command
         captured["cwd"] = cwd
         captured["home"] = home
@@ -63,7 +63,7 @@ def _capture_run_process(monkeypatch):
 @pytest.mark.asyncio
 async def test_latexmk_keeps_caller_cwd_without_imported_rc_or_shell_escape(monkeypatch, tmp_path):
     monkeypatch.setattr(latex.shutil, "which",
-                        lambda n: "/usr/bin/latexmk" if n == "latexmk" else None)
+                        lambda n, **kw: "/usr/bin/latexmk" if n == "latexmk" else None)
     cap = _capture_run_process(monkeypatch)
     run = await latex.run_tex(
         None, tmp_path, "paper.tex", "xelatex", 60)
@@ -80,7 +80,7 @@ async def test_latexmk_keeps_caller_cwd_without_imported_rc_or_shell_escape(monk
 async def test_tectonic_command_keeps_logs_and_writes_into_compile_dir(monkeypatch, tmp_path):
     # 只有 tectonic：命令要 --keep-logs（版式审计读 .log）+ --outdir compile_dir。
     monkeypatch.setattr(latex.shutil, "which",
-                        lambda n: "tectonic" if n == "tectonic" else None)
+                        lambda n, **kw: "tectonic" if n == "tectonic" else None)
     cap = _capture_run_process(monkeypatch)
     compile_dir = tmp_path / "cd"
     compile_dir.mkdir()
@@ -100,7 +100,7 @@ async def test_tectonic_command_keeps_logs_and_writes_into_compile_dir(monkeypat
 async def test_neither_on_path_still_builds_latexmk_command(monkeypatch, tmp_path):
     # 两者都不在 PATH：仍拼 latexmk 命令并走 _run_process。真机上由 spawn 报
     # not-found，归属在 _launch_failure 里定 —— 判决属于知道真相的那一层。
-    monkeypatch.setattr(latex.shutil, "which", lambda n: None)
+    monkeypatch.setattr(latex.shutil, "which", lambda n, **kw: None)
     cap = _capture_run_process(monkeypatch)
     await latex.run_tex(None, tmp_path, "paper.tex", "pdflatex", 60)
     assert cap["command"][0] == "latexmk"

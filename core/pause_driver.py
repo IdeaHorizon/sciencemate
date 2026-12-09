@@ -327,7 +327,10 @@ async def _default_ask(pause_event: PauseEvent) -> str:
       - 有 options → 选 options[0]
       - 无 options → 返回 "请按你的最佳专业判断推进，不需要更多输入。"
     """
-    if (pause_event.metadata or {}).get("type") == "decision_package":
+    from core.approvals import PERMISSION_TYPES
+
+    pause_type = (pause_event.metadata or {}).get("type")
+    if pause_type == "decision_package":
         return await _ask_decision_package(pause_event)
 
     # 通用 request_human_input 路径
@@ -342,7 +345,10 @@ async def _default_ask(pause_event: PauseEvent) -> str:
         print("\n选项：")
         for i, opt in enumerate(pause_event.options, 1):
             print(f"  [{i}] {opt}")
-        print("  （或自由输入任意文本）")
+        if pause_type in PERMISSION_TYPES:
+            print("  （请输入显示的选项或序号。讨论文字会保留待审批状态。）")
+        else:
+            print("  （或自由输入任意文本）")
     print("=" * 60)
 
     if needs_a_person(pause_event):

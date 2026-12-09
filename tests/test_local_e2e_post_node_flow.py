@@ -172,7 +172,7 @@ async def test_normal_agent_loop_can_dispatch_two_nodes_and_finish_without_a_rev
     llm.chat = AsyncMock(side_effect=[request("analysis", "first"), request("writing", "second"),
         LLMResponse(content="草稿已写出，尚未独立审读。", tool_calls=[], finish_reason="stop", usage={"total_tokens": 10})])
     harness = NodeHarness(node_type="_orchestrator", system_prompt="test", kb_query="_disable",
-                          tools=["run_node"], max_turns=4)
+                          tools=["run_node"], callable_nodes=["analysis", "writing"], max_turns=4)
     state = _state(tmp_path)
     clear_all()
     try:

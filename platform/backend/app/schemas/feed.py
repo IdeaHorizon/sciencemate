@@ -200,6 +200,7 @@ class SaveFolderOut(FeedModel):
 class SaveFoldersOut(FeedModel):
     folders: list[SaveFolderOut] = Field(default_factory=list)
     default_count: int = 0
+    can_delete: Literal[True] = True
 
 
 class EngagementWrite(SaveLocationWrite):

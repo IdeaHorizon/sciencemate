@@ -53,18 +53,47 @@ def _configured(state: State) -> Path:
 
 
 def test_imports_original_zip_without_scaffolding_or_overwriting_source(tmp_path):
+    from core.llm import framework_notice_body
+    from core.loop_hooks import HookContext
+    from nodes.writing.hooks import _current_working_context
+    from nodes.writing.tools.w_deliver import _submit_manuscript, manuscript_content
+    from nodes.writing.tools.w_dossier import _read_dossier
+
     state = _state(tmp_path)
+
+    def project_view():
+        message = _current_working_context(HookContext(None, state, [], 0))
+        return json.loads(framework_notice_body(message).partition("\n")[2])["project"]
+
     source = _source_zip(state)
     before = source.read_bytes()
+    before_import = project_view()
+    assert before_import["mode"] == "unselected"
+    assert "main_tex" not in before_import and "working_root" not in before_import
+    index = asyncio.run(_read_dossier(state))["index"]
+    assert f"configure_manuscript_project(source_path='sources/{source.name}')" in index
+    assert not (paper_dir(state) / "manuscript").exists()
     result = asyncio.run(w_project._configure_manuscript_project(state, source_path=str(source)))
     assert result["status"] == "success" and result["copied"]
     assert result["main_tex"] == "tex/article.tex"
+    selected = project_view()
+    assert selected["mode"] == "native" and selected["main_exists"]
+    assert selected["main_tex"] == result["main_tex"]
     working = manuscript_dir(state)
     assert working == paper_dir(state) / "native-project"
     assert not (working / "sections").exists()
     assert not (working / "main.tex").exists()
     with zipfile.ZipFile(source) as archive:
         assert all((working / name).read_bytes() == archive.read(name) for name in archive.namelist())
+    # A reader sees the selected entry and its chapter before any template code.
+    exported = asyncio.run(_submit_manuscript(state, source_only=True))
+    assert exported["status"] == "success", exported
+    saved = state.read_artifact(exported["artifact"]["id"])["content"]
+    for view in (manuscript_content(state), saved):
+        members = [line for line in view.splitlines() if line.startswith("% === source: ")]
+        assert members[:2] == ["% === source: tex/article.tex ===",
+                               "% === source: parts/results.tex ==="]
+        assert "% === source: custom.sty ===" in members[2:]
     assert source.read_bytes() == before
     assert w_project.manuscript_main(state) == working / "tex/article.tex"
     (working / "parts/results.tex").write_text("Author's actual edit")
@@ -451,7 +480,7 @@ async def test_shared_compiler_keeps_project_root_cwd_and_records_actual_inputs(
     result = await latex._compile_latex(state, source_dir=str(working), main_tex="tex/article.tex",
                                         output_name="manuscript", project_cwd=cwd_mode, record_dependencies=True)
     assert result["status"] == "success", result
-    assert observed["options"] == {"recorder": True}
+    assert observed["options"]["recorder"] is True
     assert result["project_cwd"] == cwd_mode
     assert {x["path"] for x in result["project_dependencies"]["files"]} == {
         "tex/article.tex", "parts/results.tex", "assets/supplied.csv", "refs.bib", "simulation.log"}

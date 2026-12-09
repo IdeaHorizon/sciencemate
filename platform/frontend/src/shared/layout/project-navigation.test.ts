@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { visibleSessions } from "./project-navigation.ts";
 import type { ResearchSession } from "../../features/sessions/types.ts";
 
-const sessions = Array.from({ length: 12 }, (_, index) => ({ id: String(index), title: `Research ${index}` }) as ResearchSession);
+const sessions = Array.from({ length: 12 }, (_, index) => ({
+  id: String(index), title: `Research ${index}`, execution: { answer: { via: "composer" } },
+}) as ResearchSession);
 
 test("an older selected session remains visible before loading more", () => {
   assert.deepEqual(visibleSessions(sessions, "10", 6).map((session) => session.id), ["0", "1", "2", "3", "4", "5", "10"]);

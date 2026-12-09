@@ -1,4 +1,4 @@
-"""Direct, source-aware capabilities for the real author (no model calls)."""
+"""Source reading and evidence-bound scientific consultation for the author."""
 from __future__ import annotations
 
 import hashlib
@@ -24,6 +24,12 @@ _GUIDES = {
 
 # Compatibility import: existing consumers and tests keep this public name.
 from shared.lib.source_text import source_text, source_observation
+
+
+def _source_revision(state: Any, args: dict):
+    from shared.lib.source_text import file_revision
+
+    return file_revision(_resolve_source(state, args["path"]))
 
 
 async def _read_writing_source(state: Any, path: str, offset: int = 0,
@@ -107,8 +113,38 @@ async def _read_claim_context(state: Any, **kwargs: Any) -> dict:
     return read_claim_context(state, **kwargs)
 
 
+async def _consult_scientific_evidence(state, question, evidence_path="", artifact_id="", **_):
+    """Analysis can assess a cited result; this is not a general-purpose worker."""
+    from shared.tools.run_node import _run_node_tool
+
+    if not isinstance(question, str) or not question.strip() or not (evidence_path or artifact_id):
+        return {"status": "error", "error": "Provide a scientific question and its source file or artifact ID. Build/environment work belongs to the manuscript tools."}
+    inputs = {"task": question, "return_artifact": "scientific_assessment"}
+    if evidence_path:
+        try:
+            inputs["evidence_path"] = str(_resolve_source(state, evidence_path))
+        except (OSError, ValueError, TypeError) as exc:
+            return {"status": "error", "error": str(exc)}
+    return await _run_node_tool(state, node_type="analysis", node_inputs=inputs,
+                                forward_artifact_ids=[artifact_id] if artifact_id else [])
+
+
+async def _recover_scientific_evidence(arguments, *, state, tool_call_id):
+    from shared.tools.run_node import _recover_run_node
+    return await _recover_run_node({"node_type": "analysis"}, state=state, tool_call_id=tool_call_id)
+
+
 register_tool(ToolDefinition(
-    name="read_writing_source", replayable_read=True,
+    name="consult_scientific_evidence",
+    description="Ask Analysis a specific scientific question about an existing result, using its actual evidence_path or artifact_id. Not for installing software, probing TeX, moving files, or drawing figures.",
+    parameters_schema={"type": "object", "properties": {
+        "question": {"type": "string"}, "evidence_path": {"type": "string"}, "artifact_id": {"type": "string"}},
+        "required": ["question"]}, allowed_node_types=["writing"], risk_level="medium",
+    interrupted_recovery=_recover_scientific_evidence), _consult_scientific_evidence)
+
+
+register_tool(ToolDefinition(
+    name="read_writing_source", replayable_read=True, read_revision=_source_revision,
     description="Read original project evidence or manuscript text/PDF with provenance and character pagination. JSON/CSV/LaTeX need no Markdown headings. Extraction does not verify claims; follow next_offset when truncated.",
     parameters_schema={"type": "object", "properties": {
         "path": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
@@ -131,12 +167,12 @@ _SELECTOR = {"type": "object", "properties": {
 register_tool(ToolDefinition(
     name="read_claim_context", replayable_read=True,
     description=("Read the actual final manuscript passages alongside selected original evidence and saved calculation outputs in one context. "
-                 "Omit targets to locate current title/abstract/results/conclusions/captions/tables. "
+                 "Omit targets for current author passages or the reviewer's assigned frozen passages. "
                  "This does not verify claims or call a model; compare definitions, units, denominators, status, scope and counterexamples. "
                  "Source PDF plots require inspect_visual_source for actual pixels. Follow pagination. Read-only and project-scoped."),
     parameters_schema={"type": "object", "properties": {
         "question": {"type": "string"},
-        "targets": {"type": "array", "items": _SELECTOR, "description": "Exact current manuscript locations; default is current final-claim groups."},
+        "targets": {"type": "array", "items": _SELECTOR, "description": "Manuscript source paths and ranges. Reviewers read only the captured version."},
         "evidence": {"type": "array", "items": _SELECTOR, "description": "Original records/data/code/manuscripts. A source manuscript can contain errors."},
         "calculations": {"type": "array", "items": _SELECTOR, "description": "Previously saved analysis script/output files, not independent research evidence."},
         "include_argument": {"type": "boolean"}}},

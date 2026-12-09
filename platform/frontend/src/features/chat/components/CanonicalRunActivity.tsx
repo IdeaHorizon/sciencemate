@@ -26,6 +26,7 @@ import {
   type RunActivityWorkspaceChange,
 } from "@/features/execution/lib/run-activity-detail";
 import {
+  belongsToChildDispatch,
   buildChildTimeline,
   buildRunTimeline,
   collapseFinishedToolRuns,
@@ -47,7 +48,8 @@ import { useT, useLanguage, say, type Language, type Phrase } from "@/shared/i18
 
 const NODE_STATUS_LABELS: Record<RunActivityStep["status"], Phrase> = {
   running: { zh: "进行中", en: "In progress" },
-  completed: { zh: "完成", en: "Completed" },
+  completed: { zh: "已完成", en: "Completed" },
+  incomplete: { zh: "未完成", en: "Incomplete" },
   failed: { zh: "失败", en: "Failed" },
   interrupted: { zh: "已中断", en: "Interrupted" },
 };
@@ -174,86 +176,29 @@ const EDITED: Phrase = { zh: "修改", en: "Edited" };
  * 的、被整个又数了一遍。行数与正文现在同一个口径（采集端 tree↔tree），不会
  * 出现"数字说 14 个文件、正文只有 6 个"这种两份真相。
  */
-/**
- * 调度器对用户说的话 —— **对话级分量**，和节点内部独白明确分开。
- *
- * 2026-08-17 实测一个真会话：assistant 消息 0 条，调度器 8 句话和子节点
- * 51 句内部独白用同一个 `Narration` 组件、同一套样式渲染，再加 190 张工具卡
- * —— 用户原话「就没有看到调度器的任何的输出…完全是混乱的」。数据里两者本来
- * 就分得开（runId 不同），只是显示层没把这个区别用出来。
- */
-function OrchestratorSaid({ said, repeats, child, onOpen }: {
+function OrchestratorSaid({ said, repeats, child, onOpen, workspaceChanges }: {
   said: RunActivitySaid;
   repeats?: number;
-  /** 这句话引出的子节点（时间线已折进来）。带上它，话尾那个 `→ x` 就是它的入口。 */
   child?: RunActivityStep;
   onOpen?: (target: { nodeType: string; stepId?: string }) => void;
+  workspaceChanges?: RunActivityWorkspaceChange[];
 }) {
-  const t = useT();
-  const lang = useLanguage();
-  const nodeName = nodeDisplayName(said.aboutNodeType, lang);
-  // 两种话共用一个事件 kind，但**不是一种东西**：派发旁注（accent 竖线）vs
-  // 对插话的答复（对话消息样式）。2026-08-18 用户看着同一条蓝边问"为什么有个
-  // 蓝边" —— 答复套旁注的皮，读起来就不像在回答他。
-  /**
-   * 节点入口**另起一行**放在正文下面（wangd 2026-08-20）：
-   *
-   *   「感觉这块应该改成调度器正常输出，然后那个就只保留最后的那个节点，
-   *     然后一个箭头那里，然后把它放在就是下面，就表示现在正在进行一个
-   *     子节点的运算就可以了。」
-   *
-   * 原来它挂在正文末尾同一行 —— 一句话读到句号，后面还跟着个胶囊，读者得
-   * 先判断"这是这句话的一部分吗"。它不是话的一部分，它是这句话引出的**那件
-   * 正在跑的事**，所以给它自己一行。
-   */
-  // 画不画 `→ node` 由**一个**判据说了算（`isDispatchLine`）—— 答复不是派发，
-  // 它没有子节点卡可折，画出来就是一段灰字、点不开的假 affordance（#776）。
-  const nodeEntry = isDispatchLine(said, child)
-    ? (child && onOpen ? (
-        <button
-          type="button"
-          className={`chat-said-node state-${child.status}`}
-          // 带上**这一次**派发的 step —— 只给 nodeType 的话，右栏会滚到
-          // 最后一张同类卡（同一个节点派三次时，点第一个箭头也跳到第三张）。
-          onClick={() => onOpen({ nodeType: said.aboutNodeType!, stepId: child.id })}
-          aria-label={t({ zh: "查看 {node} 的执行详情", en: "See details for {node}" }, { node: nodeName })}
-        >
-          {/* 静态点，不是转圈 —— 一段里唯一该动的是那条实时状态行。 */}
-          {child.status === "running" ? <i className="chat-said-node-dot" aria-hidden /> : null}
-          → {nodeName}
-          <small>
-            {child.resumed ? t({ zh: "继续执行 · ", en: "Resumed · " }) : ""}
-            {t(NODE_STATUS_LABELS[child.status])}
-            {child.tools.length > 0 ? ` · ${actionCount(child.tools.length, lang)}` : ""}
-          </small>
-          <ChevronRight size={10} />
-        </button>
-      ) : (
-        /* 子节点还没折进时间线（刚派发那一瞬 / 历史窗口）：同一个形状，
-           只是点不动。 */
-        <span className="chat-said-node is-static">→ {nodeName}</span>
-      ))
-    : null;
+  const nodeEntry = isDispatchLine(said, child) && (
+    <NodeStatusCard step={child} nodeType={said.aboutNodeType} onOpen={onOpen} workspaceChanges={workspaceChanges} />
+  );
+  if (said.dispatch) return nodeEntry;
+
   return (
     <>
-      {/* Speech retains links/media. Dispatch status uses the same layout,
-          but its text is generated locally from node.dispatched identities;
-          task inputs never become speech or enter this renderer. */}
       <div className={said.repliesToMessageId ? "chat-interject-answer" : "chat-orchestrator-said"}>
         <RichText text={said.text} />
         {repeats && repeats > 1 ? <em>×{repeats}</em> : null}
       </div>
-      {nodeEntry && <p className="chat-said-node-row">{nodeEntry}</p>}
+      {nodeEntry}
     </>
   );
 }
 
-/**
- * 插话处理中 —— 动态 thinking，不是一行写死的状态文案（wangd 2026-08-18：
- * 「改成一个动态的 thinking」）。它仍然只承载机械事实（话已取走、待命轮
- * 在跑），措辞一个字都不冒充模型：模型自己的开场白/答复一到，这个指示器
- * 就让位（见调用处 —— 有 reply 就不渲染 receipt）。
- */
 function InterjectThinking() {
   const t = useT();
   return (
@@ -518,44 +463,60 @@ function FailedToolHistory({
   );
 }
 
-/**
- * 子节点在对话主线上的形态：**一张紧凑状态卡，不再内联展开**。
- *
- * wangd 2026-08-17：「左边也显示子节点的内容，右边也显示子节点内容……左边
- * 就是聊天，然后一些状态栏，右边就是这个子节点的细节。」同一份细节两处
- * 展开就是重复；主线只回答"谁在跑、到哪了"，细节归右栏检查器。
- */
-function NodeStatusCard({ step, onOpen }: {
-  step: RunActivityStep;
+function NodeStatusCard({ step, nodeType, onOpen, workspaceChanges = [] }: {
+  step?: RunActivityStep;
+  nodeType?: string;
   onOpen?: (target: { nodeType: string; stepId?: string }) => void;
+  workspaceChanges?: RunActivityWorkspaceChange[];
 }) {
   const t = useT();
   const lang = useLanguage();
-  const nodeType = (step.runId && parseRunLineage(step.runId)?.nodeType) || step.title || "research";
-  const nodeName = nodeDisplayName(nodeType, lang);
-  const openThisRun = onOpen ? () => onOpen({ nodeType, stepId: step.id }) : undefined;
+  const type = (step?.runId && parseRunLineage(step.runId)?.nodeType) || nodeType || step?.title || "research";
+  const name = nodeDisplayName(type, lang);
+  const status = step?.status;
+  const change = step && status !== "running"
+    ? workspaceChanges.findLast((item) => belongsToChildDispatch(step, item))
+    : undefined;
+  const file = change?.files.length === 1 ? change.files[0] : undefined;
+  const fileSummary = file
+    ? `${t(CHANGE_VERBS[file.status ?? ""] ?? EDITED)} ${file.path.split("/").at(-1)}`
+    : change
+      ? t({ zh: "修改了 {count} 个文件", en: "Edited {count} file{s}" }, { count: change.filesChanged, s: change.filesChanged === 1 ? "" : "s" })
+      : undefined;
+  const lastAction = step?.tools.findLast((tool) => tool.status === "completed");
+  const description = status === "running"
+    ? step?.currentStatus ?? t({ zh: "正在准备工作", en: "Getting started" })
+    : step?.summary || fileSummary || (lastAction && t(
+      { zh: "最近完成 · {action}", en: "Last completed · {action}" }, { action: lastAction.title },
+    ));
+  const className = `chat-run-node-card state-${status ?? "dispatched"}`;
+  const openThisRun = step && onOpen ? () => onOpen({ nodeType: type, stepId: step.id }) : undefined;
   const body = (
     <>
-      {step.status === "running" ? <Loader2 className="spin" size={11} /> : step.status === "failed" ? <AlertCircle size={11} /> : null}
-      <strong>{stepDisplayTitle(step.title, lang) ?? nodeName}</strong>
-      <small>
-        {/* 续跑：如实说它接着上次跑，别让人以为又新开了一条。 */}
-        {step.resumed ? t({ zh: "继续执行 · ", en: "Resumed · " }) : ""}
-        {t(NODE_STATUS_LABELS[step.status])}
-        {step.tools.length > 0 ? ` · ${actionCount(step.tools.length, lang)}` : ""}
-      </small>
-      {onOpen && <ChevronRight className="chat-run-tool-chevron" size={11} />}
+      {status === "completed" ? <Check size={14} aria-hidden />
+        : status === "failed" || status === "incomplete" ? <AlertCircle size={14} aria-hidden />
+        : <span className="chat-said-node-dot" aria-hidden />}
+      <span className="chat-run-node-content">
+        <span className="chat-run-node-heading">
+          <strong>{name}</strong>
+          <small>
+            {status ? t(NODE_STATUS_LABELS[status]) : t({ zh: "已派发", en: "Dispatched" })}
+            {step?.resumed ? ` · ${t({ zh: "续跑", en: "Resumed" })}` : ""}
+            {step && step.tools.length > 0 ? ` · ${actionCount(step.tools.length, lang)}` : ""}
+          </small>
+        </span>
+        {description && <span className="chat-run-node-description" aria-live={status === "running" ? "polite" : undefined}>{description}</span>}
+      </span>
+      {openThisRun && <ChevronRight className="chat-run-node-arrow" size={14} aria-hidden />}
     </>
   );
-  if (!onOpen) {
-    return <div className={`chat-run-node-card state-${step.status}`}>{body}</div>;
-  }
+  if (!openThisRun) return <div className={className}>{body}</div>;
   return (
     <button
       type="button"
-      className={`chat-run-node-card state-${step.status}`}
+      className={className}
       onClick={openThisRun}
-      aria-label={t({ zh: "查看 {node} 的执行详情", en: "See details for {node}" }, { node: nodeName })}
+      title={t({ zh: "查看本次节点执行详情", en: "View details for this node run" })}
     >
       {body}
     </button>
@@ -643,7 +604,9 @@ export function CanonicalRunActivity({
   if (loading && !detail) {
     return (
       <div className="chat-run-canonical-state" aria-live="polite">
-        <Loader2 className="spin" size={13} /> {t({ zh: "正在加载执行记录…", en: "Loading execution record…" })}
+        <Loader2 className="spin" size={13} aria-hidden />
+        {submitting ? t({ zh: "正在启动这次任务…", en: "Starting your request…" })
+          : t({ zh: "正在加载执行记录…", en: "Loading execution record…" })}
       </div>
     );
   }
@@ -689,15 +652,16 @@ export function CanonicalRunActivity({
   const windowedSteps = (activity?.steps ?? []).filter((step) => inWindow(step.sequence));
   // 锚到某条插话的回执/答复在那条消息的槽位里渲染，不占 run 窗口 —— 判据与
   // 理由在 withoutMessageAnchoredSaids 上（抽成纯函数，才能拿真实事件页做变异测试）。
-  const windowedTimeline = activity
-    ? collapseFinishedToolRuns(
-        withoutMessageAnchoredSaids(
-          conversationOnly(
-            withoutReplyEcho(buildRunTimeline(activity, detail.run.id), turnReplyText),
-          ).filter((item) => inWindow(item.sequence)),
-        ),
-      )
+  const timeline = activity
+    ? withoutMessageAnchoredSaids(conversationOnly(
+        withoutReplyEcho(buildRunTimeline(activity, detail.run.id), turnReplyText),
+      ))
     : [];
+  const windowedTimeline = collapseFinishedToolRuns(timeline.filter((item) => inWindow(item.sequence)));
+  const activeNodes = timeline.flatMap((item) => {
+    const step = item.kind === "said" ? item.child : item.kind === "child" ? item.step : undefined;
+    return step?.status === "running" ? [{ step, sequence: item.sequence }] : [];
+  });
 
   if (sequenceWindow && !isTailWindow && windowedTimeline.length === 0 && windowedSteps.length === 0
       && !anchoredBlock) {
@@ -709,7 +673,8 @@ export function CanonicalRunActivity({
   // 奇怪它为什么停了；资源限制弱只是提醒留意占用，执行结束后就不再重复。
   const autonomyNotice = activity?.autonomyNotice
     && (activity.autonomyNotice.kind === "downgraded" || runActive) ? activity.autonomyNotice : undefined;
-  if (completed && activity && !hasTools && !hasResults && !anchoredBlock && !autonomyNotice) return null;
+  if (completed && activity && !hasTools && !hasResults && !anchoredBlock && !autonomyNotice
+      && windowedTimeline.length === 0) return null;
 
   return (
     <div className="chat-transcript-run">
@@ -737,14 +702,15 @@ export function CanonicalRunActivity({
       {/* 按发生顺序渲染：一段话，紧跟它引出的那次调用/那个子节点。
           之前叙述全部提到顶上、动作全部折进底下的「Research activity」——
           "它说了要干什么"和"它干了什么"隔了一整屏（wangd 2026-08-13）。 */}
-      {activity && settings.execution_detail === "summary" && windowedSteps.flatMap((step) => {
+      {settings.execution_detail === "summary" && windowedSteps.flatMap((step) => {
+        if (step.kind === "child") return [];
         const visibleTools = step.tools.filter((tool) => tool.status !== "failed" || tool.declined);
         const visibleStep = visibleTools.length === step.tools.length ? step : { ...step, tools: visibleTools };
         if (step.tools.length > 0 && visibleTools.length === 0) return [];
         if (step.status === "failed" && step.tools.length === 0) return [];
         return <StepSummaryRecord key={step.id} step={visibleStep} />;
       })}
-      {activity && settings.execution_detail !== "summary" && windowedTimeline.flatMap((item) => {
+      {windowedTimeline.flatMap((item) => {
         if (item.kind === "said") {
           return (
             <OrchestratorSaid
@@ -753,13 +719,11 @@ export function CanonicalRunActivity({
               repeats={item.repeats}
               child={item.child}
               onOpen={onOpenNodeDetail}
+              workspaceChanges={activity?.workspaceChanges}
             />
           );
         }
         // 左栏 = 对话。哪些算对话见 conversationOnly；这里只管怎么画。
-        if (item.kind === "workspace") {
-          return <WorkspaceChangeRecord key={item.change.id} change={item.change} />;
-        }
         if (item.kind === "narration") {
           // 主线上的独白只有**调度器自己的**（子节点的进它自己的组）。
           // 不带「第 N 轮」徽标：那是循环内部的记账，不是说给人听的。
@@ -768,6 +732,13 @@ export function CanonicalRunActivity({
               <RichText text={item.narration.text} />
             </div>
           );
+        }
+        if (item.kind === "child") {
+          return <NodeStatusCard key={item.step.id} step={item.step} onOpen={onOpenNodeDetail} workspaceChanges={activity?.workspaceChanges} />;
+        }
+        if (settings.execution_detail === "summary") return [];
+        if (item.kind === "workspace") {
+          return <WorkspaceChangeRecord key={item.change.id} change={item.change} />;
         }
         if (item.kind === "tools") {
           return (
@@ -783,10 +754,6 @@ export function CanonicalRunActivity({
           // 它就是循环的一步，抽掉之后读者会看到模型莫名其妙换了个做法。
           if (item.tool.status === "failed" && !item.tool.declined) return [];
           return <ToolRecord key={item.tool.id} tool={item.tool} trace={settings.execution_detail === "trace"} />;
-        }
-        // 主线不再内联展开子节点 —— 细节的家在右栏检查器（点卡片过去）。
-        if (item.kind === "child") {
-          return <NodeStatusCard key={item.step.id} step={item.step} onOpen={onOpenNodeDetail} />;
         }
         return [];
       })}
@@ -852,8 +819,16 @@ export function CanonicalRunActivity({
       {isTailWindow && autonomyNotice && (
         <p className="chat-run-continue-note" role="status">{autonomyNotice.reason}</p>
       )}
-      {isTailWindow && !completed && !attention && activity?.currentStatus && (
-        <div className="chat-transcript-status" role="status" aria-live="polite"><Loader2 className="spin" size={11} /> {activity.currentStatus}</div>
+      {isTailWindow && (runActive || submitting) && !attention && activeNodes
+        .filter(({ sequence }) => !inWindow(sequence))
+        .map(({ step }) => (
+          <NodeStatusCard key={step.id} step={step} onOpen={onOpenNodeDetail} />
+        ))}
+      {isTailWindow && (runActive || submitting) && !attention && activeNodes.length === 0 && (
+        <div className="chat-transcript-status" role="status">
+          <Loader2 className="spin" size={12} aria-hidden />
+          {activity?.currentStatus ?? t({ zh: "正在处理你的请求", en: "Working on your request" })}
+        </div>
       )}
       {/* 「1 recorded retry」删掉：一个不带上下文的计数，读者做不了任何事。
           正在重试的时候，上面那条实时状态行会说「retry 2/5」（事件本来就带

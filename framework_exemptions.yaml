@@ -332,10 +332,10 @@ subprocess_call_sites:
 
   # ── nodes/writing（owner qinp）──
   - file: nodes/writing/tools/w_render.py
-    sites: [_pdf_pages, hard_lines, hard_lines, hard_lines, hard_lines]
+    sites: [_pdf_pages, hard_lines, hard_lines]
     argv_source: framework
     owner: qinp
-    reason: "渲染器：pdftotext/pdfinfo 读本 run 编译出的 PDF 与暂存的图 PDF 做硬线（argv 全由框架拼，路径来自工作区）"
+    reason: "渲染器用 pdftotext 读取已编译稿件和图表 PDF 的文本及坐标。参数由框架组装，文件来自工作区。"
   - file: nodes/writing/tools/w_common.py
     sites: [figure_text_sample]
     argv_source: framework

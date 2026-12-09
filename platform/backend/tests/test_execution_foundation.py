@@ -100,6 +100,31 @@ def _raw_line(raw: dict) -> bytes:
     return json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()
 
 
+@pytest.mark.asyncio
+async def test_data_mesh_progress_projects_measured_facts_without_raw_spec(execution_db):
+    context = _context()
+    records = [
+        {"event": "run_start", "node_type": "data"},
+        {"event": "root_step_start"},
+        {"event": "data_progress", "stage": "mesh_convert_openfoam", "status": "running"},
+        {"event": "data_progress", "stage": "mesh_review", "status": "retrying",
+         "check_status": "pass", "actual_cells": 18910, "minimum_cells": 20000,
+         "detail": "raw request must not be projected"},
+        {"event": "data_progress", "stage": "mesh_review", "status": "arbitrary"},
+    ]
+    transcript = _runtime_transcript("runs/mesh__progress/transcript.jsonl", [
+        {"at": AT, **record} for record in records
+    ])
+    await ingest_transcript_like_production(execution_db, service=ExecutionIngestService(),
+                                            context=context, path=transcript, harness_states={})
+    events = list((await execution_db.scalars(select(ExecutionEvent).where(
+        ExecutionEvent.kind == "step.progress").order_by(ExecutionEvent.sequence))).all())
+    assert [event.payload["activityCode"] for event in events] == ["mesh_convert_openfoam", "mesh_review"]
+    assert events[1].payload == {"stepId": events[0].payload["stepId"],
+                                "activityCode": "mesh_review", "status": "retrying",
+                                "checkStatus": "pass", "actualCells": 18910, "minimumCells": 20000}
+
+
 def _runtime_transcript(relative: str, records: list[dict]) -> Path:
     """把一份 transcript 写进**生产会认的**运行态根下。
 

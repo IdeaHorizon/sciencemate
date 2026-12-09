@@ -27,7 +27,7 @@ import type { ChatTerminalState } from "@/features/chat";
 export function useProjectSessions(
   projectId: string | undefined,
   mode: SessionDataMode = "api",
-  options: { refetchInterval?: number | false } = {},
+  options: { refetchInterval?: number | false; refetchInBackground?: boolean } = {},
 ) {
   const { user } = useAuth();
   // 适配时补的几个字（未命名、项目成员）按这一屏的语言写；换语言时
@@ -37,7 +37,7 @@ export function useProjectSessions(
     queryKey: projectId ? qk.sessions(projectId, mode) : ["sessions", "none"],
     queryFn: projectId ? () => listProjectSessions(projectId, lang, user, mode) : skipToken,
     refetchInterval: options.refetchInterval ?? false,
-    refetchIntervalInBackground: false,
+    refetchIntervalInBackground: options.refetchInBackground ?? false,
     // A visible sidebar must catch up immediately after background polling stops.
     refetchOnWindowFocus: options.refetchInterval ? "always" : false,
   });

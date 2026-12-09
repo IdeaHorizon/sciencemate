@@ -13,14 +13,18 @@ from nodes.writing.tools.w_common import manuscript_dir
 
 
 @pytest.mark.parametrize("lose_snapshot_result", [False, True])
-def test_runtime_source_review_reuses_exact_subject_after_snapshot_commit_gap(tmp_path, monkeypatch, lose_snapshot_result):
+@pytest.mark.parametrize("legacy_intent", [False, True])
+def test_runtime_source_review_reuses_exact_subject_after_snapshot_commit_gap(
+        tmp_path, monkeypatch, lose_snapshot_result, legacy_intent):
     author = _bound_author(tmp_path)
     author.session_id = "same-writing-owner"
     author.project_root.mkdir(parents=True, exist_ok=True)
     record_intake(author.project_root, "Rewrite the full scientific paper", session_id=author.session_id)
     owner = work_owner.accept_owner(author, {"research_question": "Full scientific paper", "writing_work": {"scope": "complete_manuscript"}})
     fragment = manuscript_dir(author) / "sections/results.tex"
-    fragment.write_text(fragment.read_text() + "\nSOURCE_ONLY_FINAL_FRAGMENT\n")
+    fragment.write_text(fragment.read_text() +
+                        "\n\\section{Results}SOURCE_ONLY_FINAL_FRAGMENT\n"
+                        "\\section{Conclusion}The estimate applies to this sample.\n")
     if lose_snapshot_result:
         real_save = author.save_artifact
 
@@ -40,8 +44,21 @@ def test_runtime_source_review_reuses_exact_subject_after_snapshot_commit_gap(tm
         author.hook_state.setdefault("_callable_nodes", list(load_harness("writing").callable_nodes))
     script = SourceReviewer(author)
     monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: script)
-    first = asyncio.run(w_referee._runtime_referee_review(author,
-        owner_digest=owner["accepted_digest"], phase_key="initial_scientific_read"))
+    from core import runtime_phase
+    dispatch_child = runtime_phase.dispatch_child
+
+    async def dispatch_legacy(state, **kwargs):
+        kwargs["node_inputs"] = {key: value for key, value in kwargs["node_inputs"].items()
+                                 if key != "subject_version"}
+        return await dispatch_child(state, **kwargs)
+
+    with monkeypatch.context() as first_dispatch:
+        if legacy_intent:
+            first_dispatch.setattr(runtime_phase, "dispatch_child", dispatch_legacy)
+        first = asyncio.run(w_referee._runtime_referee_review(author,
+            owner_digest=owner["accepted_digest"], phase_key="initial_scientific_read"))
+    saved = runtime_phase.load(author)["phases"]["initial_scientific_read"]["intent"]
+    assert ("subject_version" in saved["node_inputs"]) is not legacy_intent
     assert first["status"] == "success", (first.get("error"), first.get("child_result"))
     assert first["review_request"]["kind"] == "full" and first["concerns"]
     from nodes.writing.agent_loop import _prior_full_scope_opinion
@@ -58,9 +75,41 @@ def test_runtime_source_review_reuses_exact_subject_after_snapshot_commit_gap(tm
     subjects = [row for row in author.list_artifacts("manuscript", own_only=True)
                 if (author.read_artifact(row["id"])["metadata"]).get("runtime_phase")]
     assert len(subjects) == 1
+    # Use this real native opinion, then change the frozen scientific source:
+    # this is a different subject, not a borrowed approval or a second full read.
+    fragment.write_text(fragment.read_text() + "\nA further limit applies to this estimate.\n")
+    check = author.project_worktree / "sources" / "independent_check.txt"
+    check.write_text("Newly consulted cross-check of the revised limit.")
+    author.files_read.add(str(check))
+    async def observe_final(state, active):
+        return state.read_artifact(active["subject_artifact_id"])["metadata"]
+    monkeypatch.setattr(w_referee, "_dispatch_review_attempt", observe_final)
+    final = asyncio.run(w_referee._runtime_referee_review(author, owner_digest=owner["accepted_digest"],
+        phase_key="final_argument:0:read:0", prior_full_opinion=first["full_scope_opinion_received"]))
+    assert final["review_request"]["kind"] == "focused"
+    first_hint = author.read_artifact(first["subject_artifact_id"])["metadata"]["runtime_rubric_hint"]
+    assert "首稿" in first_hint and "首稿" not in final["runtime_rubric_hint"]
+    delta = final["review_request"]["revision_delta"]
+    assert delta["previous_subject"]["artifact_id"] == first["subject_artifact_id"]
+    assert any(row["path"].endswith("results.tex") for row in delta["compilation_inputs"])
+    same_file = [row for row in final["final_claim_targets"]
+                 if row["location"]["path"].endswith("results.tex")]
+    unchanged = next(row for row in same_file if "SOURCE_ONLY_FINAL_FRAGMENT" in row["text"])
+    changed = next(row for row in same_file if "A further limit" in row["text"])
+    assert changed["target_id"] in delta["affected_target_ids"]
+    assert unchanged["target_id"] not in delta["affected_target_ids"]
+    assert any(r["path"].endswith(check.name) and r["change"] == "newly_observed"
+               for r in delta["observed_evidence"])
+    assert unchanged["target_id"] not in final["review_request"]["requested_target_ids"]
+    assert unchanged["target_id"] in final["review_request"]["all_current_target_ids"]
 
 
-def test_first_scientific_read_freezes_current_pdf_and_its_inputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("phase", "prior_full", "explicit_full"), [
+    ("initial_scientific_read", False, False),
+    ("final_argument:0:read:0", False, False),
+    ("final_argument:0:read:0", True, True),
+])
+def test_full_read_freezes_current_pdf_and_its_inputs(tmp_path, monkeypatch, phase, prior_full, explicit_full):
     from pathlib import Path
     from nodes.writing.tests.test_author_delivery import _rendered
 
@@ -68,8 +117,10 @@ def test_first_scientific_read_freezes_current_pdf_and_its_inputs(tmp_path, monk
     author.session_id = "current-render-owner"
     author.project_root.mkdir(parents=True, exist_ok=True)
     record_intake(author.project_root, "Revise this paper", session_id=author.session_id)
-    owner = work_owner.accept_owner(author, {"research_question": "Full paper",
-                                     "writing_work": {"scope": "complete_manuscript"}})
+    plan = {"scope": "complete_manuscript"}
+    if explicit_full:
+        plan["final_review_scope"] = "full"
+    owner = work_owner.accept_owner(author, {"research_question": "Full paper", "writing_work": plan})
     render = _rendered(author)
 
     async def observe_subject(state, active):
@@ -77,7 +128,8 @@ def test_first_scientific_read_freezes_current_pdf_and_its_inputs(tmp_path, monk
 
     monkeypatch.setattr(w_referee, "_dispatch_review_attempt", observe_subject)
     review = asyncio.run(w_referee._runtime_referee_review(author, owner_digest=owner["accepted_digest"],
-                                                           phase_key="initial_scientific_read"))
+                                                           phase_key=phase, prior_full_opinion=prior_full))
+    assert review["review_request"]["requested_scope"] == "full"
     assert review["pdf_sha256"] == render["pdf_sha256"]
     assert Path(review["pdf_path"]).read_bytes() == Path(render["pdf_path"]).read_bytes()
     rows = review["render_binding"]["source_manifest"]["files"]

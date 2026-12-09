@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from shared.tools.library.latex import CompileRun
+    from shared.tools.library.latex import CompileRun, HostTexTools
 
 from core import paths
 
@@ -135,11 +135,8 @@ def _compatibility_probe(size: int) -> str:
 
 # Product capabilities, not case-specific filenames. Network access is granted
 # only to these immutable sources, in fresh framework-owned temporary trees.
-ARTICLE_PROBES = {
-    "probe.tex": PROBE_TEX,
-    "probe-en.tex": PROBE_EN_TEX,
-    **{f"probe-article-{size}.tex": _compatibility_probe(size) for size in (10, 11, 12)},
-}
+COMPATIBILITY_PROBES = {f"probe-article-{size}.tex": _compatibility_probe(size) for size in (10, 11, 12)}
+ARTICLE_PROBES = {"probe.tex": PROBE_TEX, "probe-en.tex": PROBE_EN_TEX, **COMPATIBILITY_PROBES}
 ACQUISITION_PROBES = {**ARTICLE_PROBES, "probe-tikz.tex": PROBE_TIKZ_TEX}
 
 #: 平台的 PDF 能力在提示里叫什么 —— 模型据此判断哪些交付受它影响。
@@ -183,9 +180,14 @@ def read_record() -> dict[str, Any] | None:
 def _write_record(record: dict[str, Any]) -> None:
     target = record_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    scratch = target.with_suffix(".json.tmp")
-    scratch.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(scratch, target)
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False)
+    scratch = Path(stream.name)
+    try:
+        with stream:
+            json.dump(record, stream, ensure_ascii=False, indent=2)
+        os.replace(scratch, target)
+    finally:
+        scratch.unlink(missing_ok=True)
 
 
 def _fingerprint(binary: str | None) -> list[int] | None:
@@ -205,7 +207,7 @@ def _backend_name() -> str:
     return isolation.enforcement_snapshot().get("backend") or "none"
 
 
-def identity() -> dict[str, Any]:
+def identity(host_tools: HostTexTools | None = None) -> dict[str, Any]:
     """这一次会用哪套工具 —— 记录是不是当前答案，就看它和这个对不对得上。"""
     from core import execution_target
     from shared.tools.library import latex
@@ -213,14 +215,25 @@ def identity() -> dict[str, Any]:
     target = execution_target.current()
     if target.kind == "wsl":
         return {"execution_target": target.spec, "backend": _backend_name()}
-    kind, binary = latex._resolve_compiler()
-    biber = shutil.which("biber")
+    tools = host_tools or latex.select_host_tools()
+    biber = tools.helper("biber")
+    bibtex = tools.helper("bibtex")
+    configuration = dict(tools.configuration)
+    font_config = configuration.get("FONTCONFIG_FILE")
+    font_file = _fingerprint(font_config) if font_config and Path(font_config).is_absolute() else None
     return {
-        "compiler": kind,
-        "binary": binary,
-        "binary_fingerprint": _fingerprint(shutil.which(binary) or binary),
+        "compiler": tools.kind,
+        "binary": tools.binary,
+        "binary_fingerprint": _fingerprint(tools.binary if Path(tools.binary).is_absolute() else None),
+        "engine_binary": tools.engine_binary,
+        "engine_fingerprint": _fingerprint(tools.engine_binary),
         "biber": biber,
         "biber_fingerprint": _fingerprint(biber),
+        "bibtex": bibtex,
+        "bibtex_fingerprint": _fingerprint(bibtex),
+        "configuration_sha256": hashlib.sha256(
+            json.dumps((tools.search_path, configuration, font_file), sort_keys=True).encode(),
+        ).hexdigest(),
         "backend": _backend_name(),
         "samples_sha256": hashlib.sha256(
             json.dumps({**ACQUISITION_PROBES, "probe.bib": PROBE_BIB},
@@ -265,7 +278,8 @@ ACQUIRE_TIMEOUT_S = 900
 
 
 async def acquire_packages(state: Any | None, *, attempts: list[dict[str, Any]] | None = None,
-                           trigger: dict[str, Any] | None = None) -> str | CompileRun:
+                           trigger: dict[str, Any] | None = None,
+                           host_tools: HostTexTools | None = None) -> str | CompileRun:
     """tectonic：用平台**自己写死**的中英文稿件与出图样本联网编一次，把平台要的宏包取进持久缓存。
 
     调用方只有一个：``latex.run_tex`` —— 明确缺构建依赖或在排版前失败时，它调这里，
@@ -277,7 +291,11 @@ async def acquire_packages(state: Any | None, *, attempts: list[dict[str, Any]] 
     返回取包失败的原话（都编过了为空）。unknown/cancelled返回原CompileRun，
     不再启动下一个profile或原稿重试；真实未确认scope保留原现场与拥有者。
     """
+    from core import execution_target
     from shared.tools.library import latex
+
+    if execution_target.current().kind != "wsl":
+        host_tools = host_tools or latex.select_host_tools()
 
     root = Path(tempfile.mkdtemp(prefix="hf-pdf-acquire-")).resolve()
     said: list[str] = []
@@ -289,7 +307,7 @@ async def acquire_packages(state: Any | None, *, attempts: list[dict[str, Any]] 
         "kind": "trusted_template_profiles", "started_at": datetime.now(timezone.utc).isoformat(),
         "timeout_s": ACQUIRE_TIMEOUT_S, "max_batches": 1, "offline_retries": 1,
         "resources": [], "status": "running",
-        "identity": identity(), "trigger": trigger or {},
+        "identity": identity(host_tools), "trigger": trigger or {},
     }
     if attempts is not None:
         attempts.append(record)
@@ -313,7 +331,7 @@ async def acquire_packages(state: Any | None, *, attempts: list[dict[str, Any]] 
                 break
             resource_started = time.monotonic()
             run = await latex.run_tex(state, work, name, "xelatex", remaining, network=True,
-                                      acquire_dependencies=False)
+                                      acquire_dependencies=False, host_tools=host_tools)
             reason = ""
             if not (run.status == "done" and run.returncode == 0):
                 reason = ("dependency acquisition process scope is unconfirmed"
@@ -351,16 +369,23 @@ async def acquire_packages(state: Any | None, *, attempts: list[dict[str, Any]] 
 
 
 async def measure(state: Any | None = None, *, timeout: int = 900,
-                  acquire_dependencies: bool = True) -> dict[str, Any]:
+                  acquire_dependencies: bool = True, engine: str = "xelatex",
+                  host_tools: HostTexTools | None = None) -> dict[str, Any]:
     """真编一次样本，写下记录并返回它。
 
     走 ``latex.run_tex`` —— 模型的稿子走的那一条：同一个编译器选择、同一堵墙、墙给的
     同一个家、**同样断网**（缓存里缺包时它自己先取，见 :func:`acquire_packages`）。给了
     ``state`` 就用它（停止按钮对实测同样有效）；没给就是框架自己发起的实测。
     """
+    from core import execution_target
     from shared.tools.library import latex
 
-    ident = identity()
+    if host_tools is None and execution_target.current().kind != "wsl":
+        host_tools = latex.select_host_tools(engine)
+    ident = identity(host_tools)
+    # Test non-default engines with fixed, portable article profiles. The
+    # platform-wide record describes the standard XeLaTeX templates.
+    profiles = ARTICLE_PROBES if engine == "xelatex" else COMPATIBILITY_PROBES
     started = time.monotonic()
     measured: list[dict[str, Any]] = []
     acquisitions: list[dict[str, Any]] = []
@@ -369,9 +394,10 @@ async def measure(state: Any | None = None, *, timeout: int = 900,
     works = False
     try:
         _write_samples(work)
-        for name, source in ARTICLE_PROBES.items():
-            run = await latex.run_tex(state, work, name, "xelatex", timeout,
-                                      acquire_dependencies=acquire_dependencies and not acquisitions)
+        for name, source in profiles.items():
+            run = await latex.run_tex(state, work, name, engine, timeout,
+                                      acquire_dependencies=acquire_dependencies and not acquisitions,
+                                      host_tools=host_tools)
             acquisitions.extend(run.dependency_acquisitions)
             pdf = work / Path(name).with_suffix(".pdf")
             works = (run.status == "done" and run.returncode == 0 and pdf.is_file()
@@ -408,6 +434,7 @@ async def measure(state: Any | None = None, *, timeout: int = 900,
             shutil.rmtree(work, ignore_errors=True)
     record = {
         "schema_version": 1,
+        "requested_engine": engine,
         "works": works,
         "status": status,
         "reason": reason,
@@ -417,7 +444,8 @@ async def measure(state: Any | None = None, *, timeout: int = 900,
         "profiles": measured,
         "dependency_acquisitions": acquisitions,
     }
-    _write_record(record)
+    if engine == "xelatex":
+        _write_record(record)
     return record
 
 

@@ -1,16 +1,50 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { AlertCircle } from "lucide-react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { AlertCircle, ArrowDown } from "lucide-react";
 import { cn } from "@/shared/ui";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
 import { RichText } from "./RichText";
 import type { ChatMessage, ArtifactLinkContext } from "../types";
 import { useT } from "@/shared/i18n";
 
+type ReadingPosition =
+  | { kind: "latest" }
+  | { kind: "history"; top: number; messageId?: string; offset: number };
+
+const readingPositions = new Map<string, ReadingPosition>();
+const NEAR_BOTTOM = 32;
+
+function readPosition(viewport: HTMLElement, content: HTMLElement): ReadingPosition {
+  const top = viewport.scrollTop;
+  if (viewport.scrollHeight - viewport.clientHeight - top <= NEAR_BOTTOM) return { kind: "latest" };
+  // Read the first visible message in logarithmic time, even in long sessions.
+  const edge = viewport.getBoundingClientRect().top;
+  let from = 0;
+  let to = content.children.length;
+  while (from < to) {
+    const middle = Math.floor((from + to) / 2);
+    if (content.children[middle].getBoundingClientRect().bottom <= edge) from = middle + 1;
+    else to = middle;
+  }
+  const anchor = content.children[from] as HTMLElement | undefined;
+  return {
+    kind: "history",
+    top,
+    messageId: anchor?.dataset.chatMessageId,
+    offset: anchor ? anchor.getBoundingClientRect().top - edge : 0,
+  };
+}
+
+function rememberPosition(key: string, position: ReadingPosition) {
+  readingPositions.delete(key);
+  readingPositions.set(key, position);
+  if (readingPositions.size > 60) readingPositions.delete(readingPositions.keys().next().value!);
+}
+
 export function ChatMessages({
+  sessionKey,
   messages,
-  sending,
   artifacts,
   onArtifactClick,
   onConceptClick,
@@ -18,8 +52,8 @@ export function ChatMessages({
   bodyOwnedByAccessory,
   children,
 }: {
+  sessionKey: string;
   messages: ChatMessage[];
-  sending?: boolean;
   onConceptClick?: (conceptId: string) => void;
   renderMessageAccessory?: (message: ChatMessage) => React.ReactNode;
   /**
@@ -37,75 +71,117 @@ export function ChatMessages({
   const t = useT();
   const { settings: interfaceSettings } = useInterfaceSettings();
   const messagesRef = useRef<HTMLDivElement>(null);
-  const prevCountRef = useRef(messages.length);
-  const mountedRef = useRef(false);
-  useEffect(() => {
-    const container = messagesRef.current;
-    if (!container || messages.length === 0) return;
-    // 首次渲染也要定位到最新一条。原来 prevCountRef 初值就是 messages.length，
-    // 于是 `!==` 在挂载时恒为假 —— 打开一个会话落在**记录最顶上**，长会话要自己
-    // 一路往下滚才看得到刚才发生了什么。首次用 instant：进页面时来一段平滑滚动
-    // 只是让人等，看不出信息。
-    if (!mountedRef.current) {
-      mountedRef.current = true;
-      container.scrollTo({ top: container.scrollHeight, behavior: "instant" });
-      prevCountRef.current = messages.length;
-      return;
-    }
-    if (interfaceSettings.follow_active_run && messages.length !== prevCountRef.current) {
-      // Scroll only the transcript. scrollIntoView also moved app-main and the
-      // document, pushing the header outside the viewport during window changes.
-      container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
-    }
-    prevCountRef.current = messages.length;
-  }, [interfaceSettings.follow_active_run, messages.length]);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [showJump, setShowJump] = useState(false);
+  const followActiveRun = interfaceSettings.follow_active_run;
+  useLayoutEffect(() => {
+    const viewport = messagesRef.current;
+    const content = contentRef.current;
+    if (!viewport || !content) return;
+
+    let saved: ReadingPosition = readingPositions.get(sessionKey) ?? { kind: "latest" };
+    let restoring = true;
+    const update = () => {
+      if (restoring && saved.kind === "history") {
+        const { messageId, offset, top: savedTop } = saved;
+        const anchor = messageId ? Array.from(content.children).find(
+          (element) => (element as HTMLElement).dataset.chatMessageId === messageId,
+        ) : undefined;
+        const edge = viewport.getBoundingClientRect().top;
+        const top = anchor
+          ? viewport.scrollTop + anchor.getBoundingClientRect().top - edge - offset
+          : savedTop;
+        // History and the run's activity records are loaded independently.
+        // Wait for enough content to restore the recorded position.
+        if (top > viewport.scrollHeight - viewport.clientHeight) return;
+        viewport.scrollTop = Math.max(0, top);
+      } else if (saved.kind === "latest" && (restoring || followActiveRun)) {
+        viewport.scrollTop = viewport.scrollHeight;
+      }
+      restoring = false;
+      setShowJump(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop > NEAR_BOTTOM);
+    };
+    const onScroll = () => {
+      restoring = false;
+      saved = readPosition(viewport, content);
+      rememberPosition(sessionKey, saved);
+      setShowJump(saved.kind === "history");
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(content);
+    observer.observe(viewport);
+    viewport.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      viewport.removeEventListener("scroll", onScroll);
+      rememberPosition(sessionKey, saved);
+    };
+  }, [sessionKey, followActiveRun]);
 
   return (
-    <div className="messages" ref={messagesRef}>
-      {messages.map((m) => {
-        const accessory = renderMessageAccessory?.(m);
-        const bodyOwned = Boolean(accessory) && Boolean(bodyOwnedByAccessory?.(m));
-        const systemRunOwnedByCanonicalActivity = m.role === "system" && Boolean(accessory);
-        return (
-          <div
-            key={m.id}
-            className={cn(
-              "message",
-              m.role,
-              m.id.startsWith("__scheduler_") && "system-status",
-            )}
-          >
-            {bodyOwned ? null : m.role === "system" && !systemRunOwnedByCanonicalActivity ? (
-              <div className="message-system-alert" role="alert">
-                <AlertCircle size={13} aria-hidden="true" />
-                <p>{m.text}</p>
+    <div className="chat-transcript-viewport">
+      <div className="messages" ref={messagesRef}>
+        <div className="chat-transcript-content" ref={contentRef}>
+          {messages.map((m) => {
+            const accessory = renderMessageAccessory?.(m);
+            const bodyOwned = Boolean(accessory) && Boolean(bodyOwnedByAccessory?.(m));
+            const systemRunOwnedByCanonicalActivity = m.role === "system" && Boolean(accessory);
+            return (
+              <div
+                key={m.id}
+                data-chat-message-id={m.id}
+                className={cn(
+                  "message",
+                  m.role,
+                  m.id.startsWith("__scheduler_") && "system-status",
+                )}
+              >
+                {bodyOwned ? null : m.role === "system" && !systemRunOwnedByCanonicalActivity ? (
+                  <div className="message-system-alert" role="alert">
+                    <AlertCircle size={13} aria-hidden="true" />
+                    <p>{m.text}</p>
+                  </div>
+                ) : m.role !== "system" ? (
+                  <>
+                    <span>{m.role === "assistant" ? t({ zh: "助手", en: "Assistant" }) : t({ zh: "你", en: "You" })}</span>
+                    <div className="message-body">
+                      {/* 空 assistant 消息**不再**画三个跳动的点。
+                          状态行（chat-transcript-status：Thinking / Analyzing tool
+                          results / Waiting for your input…）本来就在正下方，说的是
+                          同一件事而且说得更具体 —— 两个都在动，读者要先分辨它们是
+                          不是同一件事（wangd 2026-08-19：「有两个表示他正在思考的
+                          内容…这两个可以删去一个」）。留信息多的那个。 */}
+                      <RichText
+                        text={m.text}
+                        artifacts={artifacts}
+                        onArtifactClick={onArtifactClick}
+                        conceptAnnotations={m.conceptAnnotations}
+                        onConceptClick={onConceptClick}
+                      />
+                    </div>
+                  </>
+                ) : null}
+                {accessory && <div className="message-run-accessory">{accessory}</div>}
               </div>
-            ) : m.role !== "system" ? (
-              <>
-                <span>{m.role === "assistant" ? t({ zh: "助手", en: "Assistant" }) : t({ zh: "你", en: "You" })}</span>
-                <div className="message-body">
-                  {/* 空 assistant 消息**不再**画三个跳动的点。
-                      状态行（chat-transcript-status：Thinking / Analyzing tool
-                      results / Waiting for your input…）本来就在正下方，说的是
-                      同一件事而且说得更具体 —— 两个都在动，读者要先分辨它们是
-                      不是同一件事（wangd 2026-08-19：「有两个表示他正在思考的
-                      内容…这两个可以删去一个」）。留信息多的那个。 */}
-                  <RichText
-                    text={m.text}
-                    artifacts={artifacts}
-                    onArtifactClick={onArtifactClick}
-                    conceptAnnotations={m.conceptAnnotations}
-                    onConceptClick={onConceptClick}
-                  />
-                </div>
-              </>
-            ) : null}
-            {accessory && <div className="message-run-accessory">{accessory}</div>}
-          </div>
-        );
-      })}
-      {children}
-      <div />
+            );
+          })}
+          {children}
+        </div>
+      </div>
+      {showJump && (
+        <button
+          type="button"
+          className="chat-jump-to-latest"
+          onClick={() => {
+            const viewport = messagesRef.current;
+            if (viewport) viewport.scrollTop = viewport.scrollHeight;
+          }}
+        >
+          <ArrowDown size={14} aria-hidden />
+          {t({ zh: "跳到最新", en: "Jump to latest" })}
+        </button>
+      )}
     </div>
   );
 }

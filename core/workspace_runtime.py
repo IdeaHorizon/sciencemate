@@ -36,12 +36,14 @@ def identity(state) -> dict:
 
 def locks_for(root: Path) -> Path:
     """Host control files live in Git metadata, outside the scientific tree."""
+    from shared.lib.filesystem import io_path
+
     root = Path(root).resolve()
     marker = root / ".git"
     if marker.is_dir():
         common = marker
     elif not marker.exists():
-        return root / ".research/locks"
+        return io_path(root / ".research/locks")
     else:
         raw = marker.read_text().strip().removeprefix("gitdir: ")
         git_dir = Path(raw) if Path(raw).is_absolute() else (root / raw).resolve()
@@ -51,7 +53,7 @@ def locks_for(root: Path) -> Path:
             if common_file.is_file()
             else git_dir
         )
-    return common / "research/locks" / hashlib.sha256(str(root).encode()).hexdigest()
+    return io_path(common / "research/locks" / hashlib.sha256(str(root).encode()).hexdigest())
 
 
 @contextlib.asynccontextmanager

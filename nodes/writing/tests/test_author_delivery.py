@@ -15,7 +15,7 @@ from nodes.writing.tools.w_common import paper_dir, read_json, write_json
 from nodes.writing.tests.test_w_rebuild import _state
 
 
-def _rendered(st):
+def _rendered(st, pages_text="Fixture page 1\fFixture page 2"):
     from nodes.writing.tools.w_brief import load_brief
     from nodes.writing.tools.w_common import load_genre
 
@@ -24,9 +24,9 @@ def _rendered(st):
     w_render._assemble(st, brief, load_genre(brief["genre"]))
     pdf = paper / "manuscript.pdf"
     pdf.write_bytes(b"%PDF-1.4 fixture")
-    (paper / "pages.txt").write_text("Fixture page 1\fFixture page 2", encoding="utf-8")
-    render = {"status": "success", "pdf_path": str(pdf), "pages": 2, "hard_lines": {"passed": True},
-              **w_deliver.capture_render_binding(st, pdf)}
+    (paper / "pages.txt").write_text(pages_text, encoding="utf-8")
+    render = {"status": "success", "pdf_path": str(pdf), "pages": pages_text.count("\f") + 1,
+              "hard_lines": {"passed": True}, **w_deliver.capture_render_binding(st, pdf)}
     write_json(st, paper / "render_report.json", render)
     (paper / "author_notes.md").write_text("\n\n".join("## " + s + "\n无" for s in w_deliver.NOTES_SECTIONS), encoding="utf-8")
     return render
@@ -183,6 +183,24 @@ def test_read_pages_rejects_stale_version(tmp_path, changed):
     assert asyncio.run(w_render._read_pages(st))["status"] == ("success" if changed == "evidence" else "error")
     if changed == "evidence":
         assert w_deliver.review_evidence_manifest(st, original_evidence)["revision"] != original_evidence["revision"]
+
+
+def test_read_pages_has_an_end_and_never_claims_to_see_layout(tmp_path):
+    st = _state(tmp_path)
+    last = "实验结果 αβ\n" * 400
+    render = _rendered(st, "first\fsecond\fthird\ffourth\f" + last)
+
+    def read(**kwargs):
+        return asyncio.run(w_render._read_pages(st, max_chars=2000, **kwargs))
+
+    first = read(pages=[5])
+    assert first["truncated"] and first["next_offset"] == len(first["text"]) == 2000
+    tail = read(pages=[5], offset=first["next_offset"])
+    assert first["text"] + tail["text"] == f"===== 第 5 页 =====\n{last}"
+    assert tail["pages"] == [5] and tail["n_pages"] == 5
+    assert not tail["truncated"] and tail["next_offset"] is None
+    assert tail["pdf_sha256"] == render["pdf_sha256"] and tail["visual_review"] == "unverified"
+    assert read(pages=[5, 6])["status"] == "error"
 
 
 def test_staging_refreshes_same_named_source_figure_and_registers_dependency(tmp_path):

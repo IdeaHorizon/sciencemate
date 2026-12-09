@@ -79,6 +79,8 @@ class WorkScript:
             return response("read_argument_context", {}, call_id="real-whole-source-read")
         if self.review_steps == 2:
             return response("submit_scientific_review", {"review": {"summary": "Actual native scientific opinion; fixture uncertainty remains.",
+                "recommended_action": {"action": "redirect_upstream", "target_node": "analysis",
+                                       "feedback_to_next_run": "Recompute the comparison from the original measurements."},
                 "concerns": [{"severity": "major", "title": "Unverified scientific relation", "description": "Check the underlying evidence and comparison independently."}]}}, call_id="real-science-opinion")
         return response(text="Actual native scientific opinion saved")
 
@@ -139,8 +141,8 @@ async def _answer():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("first_render_fails", "source_handoff"), [(False, False), (True, False), (False, True)])
-async def test_first_actual_render_reaches_scientific_read_before_further_author_polish(tmp_path, monkeypatch, first_render_fails, source_handoff):
+@pytest.mark.parametrize("scenario", ["render", "repair", "source", "pending_figure"])
+async def test_first_actual_render_reaches_scientific_read_before_further_author_polish(tmp_path, monkeypatch, scenario):
     """A real local TeX build is a work boundary, never science QA or approval."""
     from shared.tools.run_node import _run_node_tool
     import shutil
@@ -148,19 +150,31 @@ async def test_first_actual_render_reaches_scientific_read_before_further_author
     from types import ModuleType
     if not shutil.which("pdflatex"):
         pytest.skip("Real TeX process required for this execution regression")
+    first_render_fails = scenario == "repair"
+    source_handoff = scenario in {"source", "pending_figure"}
+    pending = scenario == "pending_figure"
     parent, inputs, evidence = parent_and_inputs(tmp_path)
     if source_handoff:
         inputs["writing_work"]["requested_outputs"] = ["source", "pdf"]
     project = parent.project_worktree / "paper/lifecycle-native"
     project.mkdir()
     body = r"\documentclass{article}\begin{document}Actual lifecycle fixture; no research claim.\par\noindent\rule{700pt}{1pt}\end{document}"
-    (project / "main.tex").write_text(body if not first_render_fails else body.replace("Actual", r"\undefinedlifecyclecommand"))
+    initial = body.replace("Actual", r"\undefinedlifecyclecommand") if first_render_fails else body
+    if pending:
+        (project.parent / "brief.yaml").unlink()  # English GUI intake, no prior Chinese fixture brief.
+        initial = initial.replace(r"\begin{document}", r"\usepackage{graphicx}\begin{document}\includegraphics{not-ready.pdf}")
+    (project / "main.tex").write_text(initial)
 
     class RenderScript(WorkScript):
         async def chat(self, messages, **kwargs):
             from core.cancellation import current_state
             state = current_state()
             if state.node_type != "writing":
+                if pending and state.node_type == "_reviewer" and not self.reviewer_calls:
+                    preview, = (project.parent / "deliveries").glob("*/reading-preview.pdf")
+                    from nodes.writing.tools.w_render import _pdf_pages
+                    assert "Figure omitted in reading preview" in " ".join(_pdf_pages(preview))
+                    assert "not-ready.pdf" in (project / "main.tex").read_text()
                 return await super().chat(messages, **kwargs)
             self.author_calls.append((state.run_id, state.hook_state["_current_turn"]))
             n = len(self.author_calls)
@@ -176,6 +190,10 @@ async def test_first_actual_render_reaches_scientific_read_before_further_author
             if first_render_fails and n == 4:
                 return response("render_manuscript", {}, call_id="render-actual-fixed-source")
             assert self.review_steps == 2, "The saved scientific opinion must arrive without another reviewer model turn"
+            if pending and n == 3:
+                handoff = next(m.content for m in messages if (m.context_slot or "").endswith(":scientific_read"))
+                assert "reading-preview.pdf" in handoff and "overfull_hbox" in handoff
+                return response("write_file", {"path": str(project / "main.tex"), "content": body}, call_id="replace-pending-fixture")
             if any(message.context_slot and message.context_slot.endswith(":final_visual") for message in messages):
                 layout = next(message.content for message in messages
                               if message.context_slot and message.context_slot.endswith(":final_visual"))
@@ -191,11 +209,19 @@ async def test_first_actual_render_reaches_scientific_read_before_further_author
     monkeypatch.setitem(sys.modules, "nodes.writing.visual_work", visual)
     result = await _run_node_tool(parent, node_type="writing", node_inputs=inputs)
     assert result["status"] == "success", result
-    assert len(set(script.reviewer_calls)) == 1
     work = json.loads((parent.root.parent / result["child_run_id"] / "writing_execution.json").read_text())
     checkpoint = work["first_render_delivery"]
-    assert checkpoint["status"] == "success" and checkpoint["delivery_format"] == "pdf"
-    assert Path(checkpoint["pdf_path"]).is_file() and Path(checkpoint["source_bundle_path"]).is_file()
+    if pending:
+        assert work["scientific_read"]["review_subject_mode"] == "source_only"
+        assert work["scientific_read"]["pdf_sha256"] is None
+        assert checkpoint["status"] == "unavailable" and not checkpoint.get("pdf_path")
+        assert checkpoint["reading_preview"]["status"] == "success"
+        issue, = checkpoint["reading_preview"]["preview_layout"]["examples"]
+        assert issue["category"] == "overfull_hbox" and issue["overflow_pt"] > 100
+    else:
+        assert len(set(script.reviewer_calls)) == 1
+        assert checkpoint["status"] == "success" and checkpoint["delivery_format"] == "pdf"
+        assert Path(checkpoint["pdf_path"]).is_file() and Path(checkpoint["source_bundle_path"]).is_file()
     assert work["stage"] == "done" and work["delivery"]["delivery_format"] == "pdf"
     assert any("overfull_hbox" in item for item in work["delivery"]["known_gaps"])
     assert {run for run, _ in script.author_calls} == {result["child_run_id"]}

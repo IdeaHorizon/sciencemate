@@ -89,6 +89,16 @@ async def test_api_connect_exec_transfer_jobs_and_bridge(client, db_session, loc
         endpoint, json=dict(action="submit", command="sleep 30", idempotency_key="one")
     )
     assert replay.json()["job_id"] == job_id
+    other = await client.post(prefix + "/ssh/connect", json=dict(host="same-account-alias", password=secret))
+    assert other.status_code == 200, other.text
+    other_resource = other.json()["resource"]["id"]
+    assert other_resource != resource_id
+    other_endpoint = prefix + "/" + other_resource + "/ssh"
+    for action in ("status", "cancel"):
+        wrong_scope = await client.post(other_endpoint, json=dict(action=action, job_id=job_id))
+        assert wrong_scope.status_code == 502
+    other_history = await client.post(other_endpoint, json=dict(action="jobs"))
+    assert other_history.json()["jobs"] == []
     rejected = await client.post(
         endpoint, json=dict(action="status", job_id="remote_job#1")
     )
@@ -191,7 +201,10 @@ async def test_experiment_settles_the_registered_ssh_job_with_its_input_binding(
     user, project = await identities(db_session)
     app.dependency_overrides[get_current_user] = lambda: user
     prefix = f"/api/v1/projects/{project.id}/resources"
-    connected = await client.post(f"{prefix}/ssh/connect", json={"host": "test-host"})
+    secret = "short-password-42"
+    connected = await client.post(
+        f"{prefix}/ssh/connect", json={"host": "test-host", "password": secret}
+    )
     assert connected.status_code == 200, connected.text
     resource_id = connected.json()["resource"]["id"]
     await db_session.commit()
@@ -218,7 +231,7 @@ async def test_experiment_settles_the_registered_ssh_job_with_its_input_binding(
     assert resource_id in available, resources
     result = await tool_registry.execute(
         "submit_job", state, scheduler="ssh", resource_id=resource_id, dry_run=False,
-        command="python3 produce.py", output_paths=["result.txt"], foreground_wait_s=5,
+        command=f"python3 produce.py {secret}", output_paths=["result.txt"], foreground_wait_s=5,
         stage_in=[{"src": str(script), "dst": "produce.py"}],
     )
     assert result.get("state") == "succeeded", result
@@ -231,6 +244,24 @@ async def test_experiment_settles_the_registered_ssh_job_with_its_input_binding(
     assert status.status_code == 200, status.text
     digest = intent["ssh_request"]["input_manifest_sha256"]
     assert len(digest) == 64 and status.json()["input_manifest_sha256"] == digest
+    assert secret not in status.text
+    assert "REDACTED" in status.json()["command"]
+    lookup = {
+        "action": "lookup", "idempotency_key": intent["nonce"],
+        "command": intent["ssh_request"]["command"], "cwd": intent["ssh_request"]["cwd"],
+        "timeout": intent["ssh_request"]["timeout"], "input_manifest_sha256": digest,
+    }
+    endpoint = f"{prefix}/{resource_id}/ssh"
+    observed = await client.post(endpoint, json=lookup)
+    assert observed.status_code == 200 and observed.json()["job_id"] == result["job_id"]
+    for mismatch in (
+        {"command": "exit 0"}, {"cwd": "other"}, {"timeout": lookup["timeout"] + 1},
+        {"input_manifest_sha256": "f" * 64}, {"idempotency_key": "never-launched"},
+    ):
+        rejected = await client.post(endpoint, json={**lookup, **mismatch})
+        assert rejected.status_code == 502
+    listed = await client.post(endpoint, json={"action": "jobs"})
+    assert [row["job_id"] for row in listed.json()["jobs"]].count(result["job_id"]) == 1
     closure = await tool_registry.execute(
         "finish", state, outcome="success", summary=requirement,
         verification=[{

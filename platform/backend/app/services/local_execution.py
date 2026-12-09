@@ -1300,27 +1300,9 @@ async def execute_local_turn(
         await db.commit()
         await notify_execution_observers()
 
-    # 事实的写者，和这一轮的写者，是两个协程。
-    #
-    # `ingest_harness_protocol` 由 **reader task** 调（harness_sessions
-    # `_read_forever`），`execute_local_turn` 自己跑在 worker task 上。它们从前
-    # 共用 `db` 这一个 AsyncSession —— 一个 session、两个写者、两套事务边界。
-    # 三件事全是它的推论：
-    #
-    #   · 2026-08-25 00:03 事故：终止事件派发给主协程之后，reader 还在摄取
-    #     后面两条 transcript（events.jsonl 里 result 在 .789976、transcript
-    #     在 .794000/.794122）。主协程此时已经在 `_connection_for_bind()` 里
-    #     取连接 → InvalidRequestError → `except` 里的 `db.rollback()` 跟着炸
-    #     成 IllegalStateChangeError，**原始异常被吞掉**，用户拿到一句没有信息
-    #     量的兜底文案。
-    #   · turn 中途的 commit 替 reader 半截的摄取定了稿，反之亦然。
-    #   · turn 的 rollback 把 reader 已经落下的**事实**一起销毁 —— 那一轮
-    #     4463055 token、两小时的研究，库里 0 条 assistant 消息。
-    #
-    # 事实是"已经发生的"，不可回滚；这一轮算成还是算败是判断，本来就该能回滚。
-    # 两者共用一条事务边界，回滚就必然误伤。所以摄取在**自己的事务**里跑完、
-    # 自己提交；`db` 从此只有 turn 协程一个写者。
-    _fact_writer = asyncio.Lock()
+    # Worker transcript facts have their own transactions. A failed turn
+    # cannot roll them back, and the protocol reader can keep routing live
+    # output and control replies while the conversation commits them.
     # The authoritative queue is the worker's events.jsonl. These are only
     # source references awaiting a writer, not copies of the research result or
     # a second durable cursor. Reconciliation derives committed positions from
@@ -1342,27 +1324,11 @@ async def execute_local_turn(
                 pending_facts.popleft()
         return True
 
-    if rejoin is not None and rejoin.before_wait is not None:
-        replay_gap = rejoin.before_wait
-
-        async def replay_before_live_ingestion() -> None:
-            # Register the observer first, but serialize its socket callbacks
-            # with the historical replay. Both write the same source records.
-            async with _fact_writer:
-                await replay_gap()
-
-        rejoin = replace(rejoin, before_wait=replay_before_live_ingestion)
-
     async def _drain_fact_writer() -> None:
-        """等在飞的摄取落完，然后让 `db` 重新去库里读。
-
-        终止事件到达不等于 reader 读完了 —— 它后面还跟着几条。这一轮的收尾
-        必须在**事实全部落库之后**开始，否则它读到的是半截。锁本身就是屏障：
-        拿得到 = 没有摄取在飞。
-        """
+        """Commit pending facts and refresh the turn's view before settlement."""
         from app.database import get_session_factory
 
-        async with _fact_writer, get_session_factory()() as fact_db:
+        async with get_session_factory()() as fact_db:
             await _flush_pending_facts(fact_db, wait=True)
         # 摄取在另一个 session 里提交；这一轮手上的 ORM 对象是提交**之前**的
         # 副本（`expire_on_commit=False`，见 app/database.py）。只刷新事实写者
@@ -1397,11 +1363,10 @@ async def execute_local_turn(
             return
         if event.get("type") != "transcript" or not isinstance(event.get("event"), dict):
             return
-        # 一次摄取 = 一个事务。`_fact_writer` 保证事实这一侧也是单写者
-        # （reader 只有一个 task，锁在这里是"屏障拿得到"的那半边意义）。
+        # The conversation consumes transcript references in wire order.
         from app.database import get_session_factory
 
-        async with _fact_writer, get_session_factory()() as fact_db:
+        async with get_session_factory()() as fact_db:
             pending_facts.append({key: event[key] for key in (
                 "type", "transcript_path", "byte_start", "byte_end",
             ) if key in event})
@@ -1796,10 +1761,8 @@ async def execute_local_turn(
             system_continuation=system_continuation,
             **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
         )
-        # 终止事件到达 ≠ reader 读完了。`_read_forever` 每读一行是"先摄取、再
-        # 把事件放进等它的那个队列"，所以主协程被唤醒时，队列后面还排着几行 ——
-        # 2026-08-25 那次事故里是 4 毫秒内的两条 transcript。收尾必须等它们落完
-        # 再开始，否则读到的是半截事实。
+        # The terminal reply follows its transcript references in the same
+        # queue. Settle only after facts deferred by the write lock commit.
         await _drain_fact_writer()
         if harness_result:
             transcript_path = Path(str(harness_result.get("transcript_path") or "")).resolve()

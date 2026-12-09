@@ -29,8 +29,8 @@ def disputed_evidence(opinion):
     return grounds
 
 
-def scientific_questions(opinion, record=None, *, include_unassessed_previous=False):
-    """Select actual reported issues; an unbound annotation cannot supply an issue ID."""
+def revision_questions(opinion, record=None, *, include_unassessed_previous=False):
+    """Issues the author should address; neither severity nor a contradiction assigns a child."""
     concerns = opinion.get("concerns")
     rows = list(concerns) if isinstance(concerns, list) else []
     if record:
@@ -49,8 +49,18 @@ def scientific_questions(opinion, record=None, *, include_unassessed_previous=Fa
         and any(isinstance(row.get(k), str) and row[k].strip()
                 for k in ("description", "title", "summary", "evidence", "basis"))
         and str(row.get("severity") or "").lower() not in {"minor", "info", "suggestion"}
-        and str(row.get("issue_type") or "").lower() not in {"exposition", "presentation", "metadata"}
     ]
+
+
+def analysis_question(opinion):
+    """Only the current native recommendation may request automatic Analysis work."""
+    action = opinion.get("recommended_action")
+    if (isinstance(action, dict) and action.get("action") == "redirect_upstream"
+            and action.get("target_node") == "analysis"):
+        question = action.get("feedback_to_next_run")
+        if isinstance(question, str) and question.strip():
+            return question.strip()
+    return None
 
 
 def _returned_assessment(state, result, *, requested):
@@ -97,9 +107,10 @@ async def assess_reported_science(state, *, review, owner_digest, phase_key="sci
         return {"status": "unavailable", "reason": "Native scientific opinion could not be authenticated",
                 "observation": observed, "scientific_approval_implied": False}
     native = observed["native"]
-    substantive = scientific_questions(native, {**observed["artifact"], "id": critique_id})
-    if not substantive:
-        return {"status": "not_requested", "reason": "No substantive scientific question was identified for automatic consultation. The original opinion remains available to the author.",
+    question = analysis_question(native)
+    if not question:
+        return {"status": "not_requested",
+                "reason": "No scoped question for Analysis; the author retains the full opinion.",
                 "scientific_approval_implied": False}
     subject = state.read_artifact(subject_id)
     metadata = subject.get("metadata") or {}
@@ -108,29 +119,6 @@ async def assess_reported_science(state, *, review, owner_digest, phase_key="sci
     result = await dispatch_child(state, phase_key=phase_key,
         request_identity=owner_digest, subject_identity=identity, node_type="analysis",
         forward_artifact_ids=[subject_id, critique_id], read_only=False,
-        node_inputs={"return_artifact": "scientific_assessment", "task": (
-            "Adjudicate the substantive scientific disputes in this actual manuscript and native opinion. "
-            "This is a scoped consultation for the original Writing caller, not a new research opening or a new paper. "
-            "Read the actual opinion, manuscript definitions and relevant original data/code/results. "
-            "Prior objections marked unassessed in this review are historical evidence. Check whether "
-            "they apply if the present question depends on them. "
-            "A reported criticism may itself be false: test its premises and calculations, rebut it when justified, "
-            "and distinguish scientific issues from ordinary editorial repairs. Independently test the central Methods-to-claim "
-            "implication beyond the critic's list: compare actual definitions with the code, and where meaningful use a small "
-            "known-answer, identity, limiting or no-signal control. A frozen protocol or internally consistent result table does "
-            "not establish method validity; do not merely reconcile the wording with it. Label method sanity checks as such, "
-            "never as new empirical observations. Decide whether existing evidence suffices. "
-            "If a consequential uncertainty truly needs more work and the original human task allows it, "
-            "perform the smallest useful analysis or call observation/derivation/experiment through normal run_node. "
-            "Read and interpret actual outputs again in this same Analysis run before returning. When introducing a new estimate, interval or test, establish its sampling unit, pairing, independence or dependence structure, and the population to which it applies. A deterministic sweep or a marginal count need not supply these. Distinguish what a mechanism predicts algebraically from an observed magnitude that requires an additional model. "
-            "No automatic experiment, new hypothesis bundle, preregistration ritual or unexplained OK. "
-            "Respect the real original restrictions and remaining budget; no new work is also a valid answer. "
-            "Preserve useful existing conclusions, explicit unknowns and immutable original study history. "
-            "Give evidence-backed judgments and concrete implications for the whole manuscript, "
-            "using report_scientific_assessment to return the actual judgment and its sources. Return to this same Writing owner; "
-            "do not start a replacement Writing run. Your opinion is not whole-paper approval."),
-            "manuscript_artifact_id": subject_id, "review_critique_id": critique_id,
-            "reported_concern_ids": [r["concern_id"] for r in substantive if r.get("concern_id")],
-            "contradicted_targets": [check for check in native.get("final_claim_checks") or []
-                if isinstance(check, dict) and check.get("status") == "contradicted" and check.get("references")]})
+        node_inputs={"task": question, "return_artifact": "scientific_assessment",
+                     "manuscript_artifact_id": subject_id, "review_critique_id": critique_id})
     return _returned_assessment(state, result, requested=True)

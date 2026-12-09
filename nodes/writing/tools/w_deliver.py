@@ -18,7 +18,6 @@ from .w_common import (manuscript_dir, paper_dir, read_json, worktree_root,
 NOTES_SECTIONS = ["数据与稿件来源", "待作者补充", "缺口与未兑现", "图表事项", "未采纳的审读意见", "AI 参与说明"]
 SCORE_DIMENSIONS = ("contribution_clarity", "argument_chain", "evidence_support",
                     "figures_tables", "writing_quality", "brief_compliance")
-_TEX_SOURCE = {".tex", ".bib", ".sty", ".cls", ".bst", ".bbx", ".cbx", ".def", ".cfg"}
 _COMPILER_SUFFIXES = {".aux", ".bbl", ".bcf", ".blg", ".log", ".out", ".pdf", ".run.xml",
                       ".synctex.gz", ".fls", ".fdb_latexmk", ".toc", ".lof", ".lot", ".xdv", ".dvi"}
 
@@ -74,6 +73,23 @@ def _analysis_file_sources(state, root):
     return sources
 
 
+def _printed_figure_records(root: Path, compilation: dict) -> set[str]:
+    """Locate figure notes for the bytes TeX used; a match is not scientific approval."""
+    if compilation.get("dependency_mode") != "tex_recorder":
+        return set()
+    used = {row["sha256"] for row in compilation["files"] if row.get("sha256") and
+            Path(row["path"]).suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg", ".eps", ".svg"}}
+    if not used:
+        return set()
+    from core.ledger import iter_heads
+
+    return {head.path for head in iter_heads(root, artifact_type="figure")
+            if head.metadata.get("record") == "rendered_figure" and head.path
+            and (root / head.path).resolve().is_relative_to(root)
+            and any(isinstance(f, dict) and isinstance(h := f.get("content_hash"), str) and h in used
+                    for f in head.metadata.get("files") or [])}
+
+
 def review_evidence_manifest(state: Any, baseline: dict | None = None) -> dict:
     """Bind observed scientific inputs separately from compilation dependencies.
 
@@ -86,7 +102,9 @@ def review_evidence_manifest(state: Any, baseline: dict | None = None) -> dict:
     from core.secrets import is_sensitive_path
     papers = literature_papers_dir().resolve()
     paper = paper_dir(state).resolve()
-    compile_paths = {entry["path"] for entry in manuscript_revision(state).get("files", [])}
+    compilation = manuscript_revision(state) if baseline is None else {}
+    compile_paths = {entry["path"] for entry in compilation.get("files", [])}
+    figure_records = _printed_figure_records(root, compilation)
     generated = {"render_report.json", "referee_report.json", "delivery_report.json", "figure_staging.json",
                  "pages.txt", "manuscript.pdf", "manuscript-source.zip", "author_notes.md", "brief.yaml",
                  "outline.yaml", "argument_map.json", "argument.yaml", "argument.md",
@@ -103,7 +121,7 @@ def review_evidence_manifest(state: Any, baseline: dict | None = None) -> dict:
         candidates = [entry.get("path") for entry in baseline.get("files", [])]
     else:
         consultation_files = _analysis_file_sources(state, root)
-        candidates = [*protocol_sources, *(getattr(state, "files_read", set()) or [])]
+        candidates = [*protocol_sources, *figure_records, *(getattr(state, "files_read", set()) or [])]
         for name in ("writing_evidence_paths", "writing_calculation_paths", "writing_figure_source_paths"):
             candidates += list(state.hook_state.get(name) or [])
         # execute_python may write a real result without invoking read_file.
@@ -142,7 +160,9 @@ def review_evidence_manifest(state: Any, baseline: dict | None = None) -> dict:
                         or (path.parent == paper and path.name.startswith(("manuscript__", "writing_asset_receipt__")))):
                     continue
             consulted = state.hook_state.setdefault("writing_evidence_paths", [])
-            if relative not in protocol_sources and relative not in saved_outputs and relative not in consultation_files and relative not in consulted:
+            if (relative not in figure_records and relative not in protocol_sources
+                    and relative not in saved_outputs and relative not in consultation_files
+                    and relative not in consulted):
                 consulted.append(relative)
         paths.add(relative)
     files = [{"path": relative, "sha256": file_sha(root / relative)} for relative in sorted(paths)]
@@ -205,7 +225,9 @@ def manuscript_content(state: Any, binding: dict | None = None) -> str:
     Byte-verified official style implementations stay in the native source
     snapshot/bundle and metadata. Custom/modified macro sources remain inline.
     """
-    from .w_project import project_tex_sources
+    from .w_project import (
+        MANUSCRIPT_TEXT_SUFFIXES, manuscript_main, manuscript_reading_text, project_tex_sources,
+    )
 
     mdir = manuscript_dir(state)
     paths = set(project_tex_sources(state, render=binding))
@@ -214,11 +236,13 @@ def manuscript_content(state: Any, binding: dict | None = None) -> str:
         path = Path(entry["path"])
         root = worktree_root(state) or paper_dir(state).parent
         path = (root / path).resolve() if not path.is_absolute() else path.resolve()
-        if path.is_file() and path.is_relative_to(mdir.resolve()) and path.suffix.lower() in _TEX_SOURCE:
+        if (path.is_file() and path.is_relative_to(mdir.resolve())
+                and path.suffix.lower() in MANUSCRIPT_TEXT_SUFFIXES):
             paths.add(path)
     from .w_format import is_verified_format_asset
-    paths = sorted(path for path in paths if not is_verified_format_asset(state, path))
-    return "\n\n".join(f"% === source: {p.relative_to(mdir)} ===\n" + p.read_text(encoding="utf-8") for p in paths)
+    return manuscript_reading_text(manuscript_main(state).relative_to(mdir), (
+        (p.relative_to(mdir), p.read_text(encoding="utf-8"))
+        for p in paths if not is_verified_format_asset(state, p)))
 
 
 def review_consistency(report: dict) -> list[str]:
@@ -455,7 +479,8 @@ async def _write_author_notes(state: Any, markdown: str, **_: Any) -> dict:
 
 
 async def _submit_manuscript_files(state: Any, quality_status: str | None = None, reason: str = "",
-                             force: bool = False, source_only: bool = False, **_: Any) -> dict:
+                             force: bool = False, source_only: bool = False, verified_pdf: bool = False,
+                             **_: Any) -> dict:
     """Export real files; author stage and observed quality never grant completion."""
     if force:
         quality_status = "draft"
@@ -466,6 +491,14 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
     except Exception as exc:
         brief = {"observation_error": f"Brief metadata unavailable: {type(exc).__name__}: {exc}"}
     render = read_report_observation(paper_dir(state) / "render_report.json")
+    if verified_pdf:
+        if source_only:
+            return {"status": "error", "error": "verified_pdf 与 source_only 不能同时指定。"}
+        if render.get("status") != "success" or render_freshness(state, render):
+            from .w_render import render_current
+            render = await render_current(state, checkpoint=False)
+            if render.get("status") != "success":
+                return render
     referee = read_report_observation(paper_dir(state) / "referee_report.json")
     notes = paper_dir(state) / "author_notes.md"
     # A missing compiler/review/brief does not make an existing source disappear.
@@ -607,6 +640,20 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
     }
     if native_proof is not None:
         metadata["native_review"] = native_proof
+    if verified_pdf:
+        from .w_reading_copy import verify_source_bundle
+        try:
+            bundle = _source_bundle(state, metadata["source_manifest"])
+            proof = await verify_source_bundle(state, bundle, render)
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            return {"status": "error", "stage": "source_rebuild", "error": str(exc)}
+        if proof.get("status") != "success":
+            return {**proof, "stage": "source_rebuild"}
+        if render_freshness(state, render):
+            return {"status": "error", "error": "重编期间原稿或交付 PDF 已改变。"}
+        metadata["rebuild_verified"] = True
+        metadata["verified_bundle_sha256"] = proof["inputs"][0]
+        return _register_delivery(state, metadata, reason=reason, verified_bundle=bundle)
     return _register_delivery(state, metadata, reason=reason)
 
 
@@ -730,6 +777,18 @@ def _source_bundle(state: Any, manifest: dict) -> Path:
     return target
 
 
+def reader_package(metadata):
+    """Small view of the verified ZIP directory, not the upstream evidence inventory."""
+    manifest = metadata.get("source_bundle_manifest")
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, list) or not metadata.get("source_bundle_sha256"):
+        return None
+    return {"sha256": metadata["source_bundle_sha256"], "member_count": len(files),
+            "members": [p for entry in files[:24] if isinstance(entry, dict)
+                        and isinstance(p := entry.get("path"), str) and len(p) <= 240],
+            "full_list": "manuscript artifact metadata.source_bundle_manifest.files"}
+
+
 def _previous_author_stage(state, title):
     """Read the last declaration from this manuscript's registered history, including resumed runs."""
     for row in reversed(state.list_artifacts("manuscript")):
@@ -748,7 +807,7 @@ def _previous_author_stage(state, title):
     return None
 
 
-def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
+def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bundle=None) -> dict:
     from .w_project import manuscript_main, project_spec
     from shared.lib.scientific_assessments import for_caller
     from .w_format import format_context
@@ -778,12 +837,32 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
     metadata["source_path"] = str(editable) if editable else None
     metadata["source_sha256"] = file_sha(editable)
     try:
-        bundle = _source_bundle(state, metadata["source_manifest"])
+        bundle = verified_bundle or _source_bundle(state, metadata["source_manifest"])
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
         return {"status": "error", "error": f"不能登记源码包：{exc}"}
     metadata["source_bundle_path"] = str(bundle)
     metadata["source_bundle_sha256"] = file_sha(bundle)
+    if verified_bundle and metadata["source_bundle_sha256"] != metadata["verified_bundle_sha256"]:
+        return {"status": "error", "error": "源码包与独立重编的版本不一致。"}
     metadata["source_bundle_manifest"] = state.hook_state.get("writing_last_source_bundle_manifest")
+    subject = (metadata.get("native_review") or {}).get("review_subject") or {}
+    if subject.get("artifact_id"):
+        from core.review_revision import _record
+        try:
+            snapshot = _record(state, subject["artifact_id"], subject["version"])
+        except (OSError, ValueError, KeyError, TypeError):
+            snapshot = None
+        package = ((snapshot or {}).get("metadata") or {}).get("reader_package") or {}
+        if reviewed_sha := package.get("sha256"):
+            same_package = reviewed_sha == metadata["source_bundle_sha256"]
+            metadata["reader_package_review"] = {
+                "status": "bound" if same_package else "unverified",
+                "reviewed_sha256": reviewed_sha,
+                "delivered_sha256": metadata["source_bundle_sha256"],
+            }
+            if not same_package:
+                metadata.setdefault("known_gaps", []).append(
+                    "The delivered ZIP changed after review. Recheck any claims about included files.")
     # ZIP container, PDF bytes, notes and ledger saves have independent
     # lifetimes. Content identity covers all editable project inputs by name.
     inputs = sorted((r["path"], r["sha256"]) for r in metadata["source_bundle_manifest"]["files"])
@@ -798,6 +877,13 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
     metadata["content_changed_since_last_export"] = (
         prior_content != metadata["content_revision"] if prior_content else None)
     metadata["manuscript_project"] = project_spec(state)
+    if metadata.get("pdf_sha256"):
+        from .w_reading_copy import verification_inputs
+        inputs = verification_inputs(metadata["manuscript_project"], metadata["source_bundle_sha256"],
+                                     metadata["pdf_sha256"])
+        proof = state.hook_state.get("writing_zip_verification") or {}
+        if inputs == proof.get("inputs"):
+            metadata.update(rebuild_verified=True, verified_bundle_sha256=inputs[0])
     from .w_delivery_snapshot import preserve_delivery
     try:
         metadata, content = preserve_delivery(state, metadata)
@@ -854,6 +940,8 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
         "unassessed_prior_concerns": (metadata.get("revision_review") or {}).get("missing_required"),
     }
     metadata["review_summary"] = review_summary
+    if "reader_package_review" in metadata:
+        review_summary["reader_package"] = metadata["reader_package_review"]
     if review:
         from core.review_observations import review_observations
         view = review_observations({"concerns": metadata.get("review_concerns"),
@@ -879,6 +967,8 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
     if metadata.get("pdf_sha256"):
         metadata["handoff_fields"] += ["pdf_path", "pdf_sha256", "pages", "visual_review",
                                        "visual_pages_seen", "author_inspect_visual_source_pages"]
+    if metadata.get("rebuild_verified"):
+        metadata["handoff_fields"] += ["rebuild_verified", "verified_bundle_sha256"]
     from core.artifact_capabilities import save_submitted_artifact
     rec = save_submitted_artifact(state, artifact_type="manuscript",
         name=metadata.get("title") or "manuscript", content=content, metadata=metadata,
@@ -897,7 +987,8 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
                    revision_observation=revision_observation, analysis_answers=analysis_answers,
                    author_stage_applies_to_export=bool(explicit or same),
                    review_status=metadata.get("review_status"), review_summary=review_summary)
-    receipt.update(snapshot_root=metadata["delivery_snapshot"]["root"],
+    receipt.update(snapshot_root=metadata["delivery_snapshot"]["root"], reader_package=reader_package(metadata),
+                   rebuild_verified=bool(metadata.get("rebuild_verified")),
                    pdf_path=metadata.get("pdf_path"), source_bundle_path=metadata["source_bundle_path"])
     receipt["artifact_content_hash"] = saved.get("content_hash")
     state.hook_state["writing_delivery_receipt"] = receipt
@@ -917,6 +1008,7 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
     def visible_path(value):
         return str((root / value).resolve()) if value is not None else None
     return {"status": "success", "artifact": rec, "quality_status": quality_status, "quality_status_basis": metadata["quality_status_basis"],
+            "rebuild_verified": receipt["rebuild_verified"],
             "content_revision": metadata["content_revision"], "build_id": metadata["build_id"],
             "content_changed_since_last_export": metadata["content_changed_since_last_export"],
             "revision_observation": revision_observation,
@@ -925,7 +1017,7 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str) -> dict:
             "delivery_format": metadata["delivery_format"], "known_gaps": metadata["known_gaps"],
             "cited_identity_discrepancies": (metadata.get("cited_identity_discrepancies") or [])[:8],
             "pdf_path": visible_path(metadata.get("pdf_path")), "source_path": str(manuscript_dir(state)), "author_notes": visible_path(metadata["author_notes_path"]),
-            "source_bundle_path": visible_path(metadata["source_bundle_path"]),
+            "source_bundle_path": visible_path(metadata["source_bundle_path"]), "reader_package": receipt["reader_package"],
             "snapshot_root": metadata["delivery_snapshot"]["root"],
             "note": "已导出实际文件。质量阶段是作者标记；检查、未核实与科学缺口另列，不据此决定任务成功或结束。"}
 
@@ -940,6 +1032,7 @@ register_tool(ToolDefinition(
     parameters_schema={"type": "object", "properties": {
         "quality_status": {"type": "string", "description": "Optional author stage label, commonly draft/needs_research/ready; not scientific approval."},
         "reason": {"type": "string"}, "force": {"type": "boolean"}, "source_only": {"type": "boolean"},
+        "verified_pdf": {"type": "boolean", "description": "用户要正式 PDF 和可重编源码时选 true。复用当前匹配的 PDF（没有才编），从交付 ZIP 独立编译核对页面后正式登记；失败不降级为源码交付。"},
         "finish_author_segment": {"type": "boolean", "description": "Optional handoff after actually completing the current requested revision: saves the real files, then returns to the complete owner's next work phase. Ordinary exports remain checkpoints. This is not a paper-quality claim or a requirement for obtaining files."}}}, allowed_node_types=["writing"]), _submit_manuscript)
 
 # Register the observation hook when Writing tools are loaded.

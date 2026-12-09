@@ -10,14 +10,16 @@ from pathlib import Path
 
 from alembic.config import Config as AlembicConfig
 from alembic.script import ScriptDirectory
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import OperationalError
 
 from app.api.router import api_router
 from app.config import settings
+from app.database import is_sqlite_busy
 from app.services.say import in_both_languages
 from app.core.logging import get_logger, setup_logging
-from app.middleware import RequestBodyCapMiddleware, RequestLoggingMiddleware
+from app.middleware import RequestBodyCapMiddleware, RequestLoggingMiddleware, database_read_busy
 from app.services.remote_relay import PersonalProjectsRelay, RuntimeAuthentication
 from app.services.remote_servers import register_provider
 from app import assembly
@@ -668,6 +670,13 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+@app.exception_handler(OperationalError)
+async def database_error(request: Request, exc: OperationalError):
+    if request.method in {"GET", "HEAD"} and is_sqlite_busy(exc):
+        return database_read_busy(request)
+    raise exc
+
 
 # Middleware (order matters: last added = first executed)
 # 转交排在**最里面**（第一个 add = 最后被包）：CORS、体积闸、访问日志三样都要

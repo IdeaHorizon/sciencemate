@@ -247,6 +247,7 @@ async def _run_repl() -> int:
         print(
             terminal._dim(f"   日志 → {log_path}（终端只显示对话；--verbose 恢复全量日志）") + "\n"
         )
+    terminal.warn_piped_stdout()
 
     # curator 退出 post-producing flow 后（wangd 2026-08-19），"上次会话留了 N 条
     # 待整合 KB"这条提醒随之删除 —— 它提醒的是一个不再存在的欠账：curator 是按需
@@ -287,6 +288,13 @@ async def _run_repl() -> int:
             }
         )
 
+    # 未确认旧动作会锁执行入口：启动时就要让人看见（别等模型在上下文里悄悄提）。
+    gate_calls = terminal.list_unconfirmed_calls(state, messages)
+    if gate_calls:
+        terminal.track_execution_gate(gate_calls)
+        print(terminal.execution_gate_notice(gate_calls))
+        print()
+
     mcp_clients = await load_mcp_servers(args.mcp_config)
 
     chat_state = runtime.ChatState()
@@ -315,18 +323,21 @@ async def _run_repl() -> int:
         rid = ev.get("run_id", "")
         if kind == "completed":
             imported = ev.get("imported") or []
+            terminal.note_activity(f"后台 {nt} 完成")
             terminal._print_speaker(
                 f"后台 {nt}",
                 f"✅ 完成（status={ev.get('status')}, turns={ev.get('turns')}）"
                 + (f"，产出 {len(imported)} 个 artifact" if imported else ""),
             )
         elif kind == "paused":
+            terminal.note_activity(f"后台 {nt} 等待输入")
             terminal._print_speaker(
                 f"后台 {nt}",
                 f"⏸ [{rid}] 在等你输入：{(ev.get('question') or '')[:200]}\n"
                 f"   用 /answer <你的答复> 直接回给它。",
             )
         else:
+            terminal.note_activity(f"后台 {nt} 失败")
             terminal._print_speaker(f"后台 {nt}", f"❌ 失败：{ev.get('error', '?')}")
 
         # background run 完成后 parent 没有天然新 user turn。continuous 模式在
@@ -379,6 +390,7 @@ async def _run_repl() -> int:
 
             should_dream, reasons = should_run_dreaming(args.project_id)
             if should_dream:
+                terminal.note_activity("后台整理记忆")
                 terminal._emit_above_prompt(
                     terminal._dim("💤 后台整理记忆中… ")
                     + terminal._dim(f"（{', '.join(reasons[:3])}；不阻塞对话）")
@@ -392,10 +404,68 @@ async def _run_repl() -> int:
             logging.warning("dreaming auto-trigger 失败：%s", e)
 
     try:
+        # 心跳间隔：turn / dreaming 期间定期刷「仍在工作」，避免长时间静默像卡死。
+        try:
+            heartbeat_s = max(5.0, float(os.getenv("CLI_HEARTBEAT_S") or "10"))
+        except ValueError:
+            heartbeat_s = 10.0
+        # 回合外：最近多久内的子节点进度仍算「后台在工作」
+        try:
+            bg_active_s = max(heartbeat_s, float(os.getenv("CLI_BG_ACTIVE_S") or "120"))
+        except ValueError:
+            bg_active_s = 120.0
+        last_idle_heartbeat_at = 0.0
+
+        def _idle_needs_heartbeat() -> str | None:
+            """闲置等输入时，若 dreaming 或后台子节点刚有活动，继续刷心跳。"""
+            if dreaming_task is not None and not dreaming_task.done():
+                return "dreaming"
+            silence = terminal.activity_silence_s()
+            label = terminal._ACTIVITY.get("label") or ""
+            if (
+                silence is not None
+                and silence < bg_active_s
+                and (
+                    "子节点" in label
+                    or label.startswith("后台 ")
+                    or "起子节点" in label
+                )
+            ):
+                return "background"
+            return None
+
         while True:
             # 提示符由 stdin 线程的 input(_USER_PROMPT_RL) 持有并显示（不再主协程
             # 单独 print）——这样退格受 readline 保护，不会抹掉 `你 ›`。
-            user_text = await chat_state.input_queue.get()
+            # dreaming / 后台子节点仍活跃时：边等输入边心跳，避免「你 ›」干等像卡死。
+            idle_kind = _idle_needs_heartbeat()
+            if idle_kind is not None:
+                next_input_task = asyncio.create_task(chat_state.input_queue.get())
+                tick = asyncio.create_task(asyncio.sleep(heartbeat_s))
+                done, pending = await asyncio.wait(
+                    [next_input_task, tick],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for t in pending:
+                    t.cancel()
+                    try:
+                        await t
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                if tick in done and next_input_task not in done:
+                    if dreaming_task is not None and dreaming_task.done() and idle_kind == "dreaming":
+                        terminal.note_activity("后台记忆整理结束")
+                    else:
+                        now = asyncio.get_running_loop().time()
+                        if now - last_idle_heartbeat_at >= heartbeat_s * 0.9:
+                            terminal._emit_above_prompt(
+                                terminal.working_heartbeat(kind=idle_kind)
+                            )
+                            last_idle_heartbeat_at = now
+                    continue
+                user_text = next_input_task.result()
+            else:
+                user_text = await chat_state.input_queue.get()
             user_text = user_text.strip()
             if not user_text:
                 continue
@@ -431,6 +501,7 @@ async def _run_repl() -> int:
             _turn_stream["header_shown"] = False  # 每 user-turn 只打一次 header
             _turn_stream["shown"] = ""
             # 忙碌提示（在提示符上方）：一轮可能几分钟且中途打印子节点/后台信息。
+            terminal.mark_turn_started()
             terminal._emit_above_prompt(
                 terminal._dim("⏳ 处理中…（直接输入=中途插话，/stop 停止本轮）")
             )
@@ -438,13 +509,34 @@ async def _run_repl() -> int:
                 runtime._run_one_turn(state, harness, messages, llm, user_text, chat_state)
             )
 
-            # turn 跑的时候同时监听 user 中途打断
+            # 心跳 + 无进度告警：子节点/工具长时间无新行时，定期刷「仍在工作」，
+            # 避免界面静默像卡死。只提示、不杀进程。CLI_HEARTBEAT_S / CLI_STALL_WARN_S。
+            try:
+                stall_warn_s = max(heartbeat_s, float(os.getenv("CLI_STALL_WARN_S") or "180"))
+            except ValueError:
+                stall_warn_s = 180.0
+            last_stall_emit_at = 0.0
+            last_heartbeat_emit_at = 0.0
+            try:
+                gate_warn_s = max(heartbeat_s, float(os.getenv("CLI_GATE_WARN_S") or "30"))
+            except ValueError:
+                gate_warn_s = 30.0
+
+            # turn 跑的时候同时监听 user 中途打断 + 工作心跳
             while not turn_task.done():
                 next_input_task = asyncio.create_task(chat_state.input_queue.get())
-                done, _pending = await asyncio.wait(
-                    [turn_task, next_input_task],
+                pulse_task = asyncio.create_task(asyncio.sleep(heartbeat_s))
+                done, pending = await asyncio.wait(
+                    [turn_task, next_input_task, pulse_task],
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                for t in pending:
+                    if t is not turn_task:
+                        t.cancel()
+                        try:
+                            await t
+                        except (asyncio.CancelledError, Exception):
+                            pass
                 if next_input_task in done:
                     interrupt = next_input_task.result().strip()
                     if not interrupt:
@@ -498,13 +590,29 @@ async def _run_repl() -> int:
                                 f"[ERROR interrupt 失败] {type(e).__name__}: {e}"
                             )
                             logging.exception("interrupt handling error")
+                elif pulse_task in done and turn_task not in done:
+                    silence = terminal.activity_silence_s()
+                    now = asyncio.get_running_loop().time()
+                    # 闸锁着时优先刷【阻塞】——「仍在工作」会误导成还在算。
+                    gated = terminal.emit_execution_gate_notice(
+                        state, messages, min_interval_s=gate_warn_s
+                    )
+                    if gated:
+                        last_heartbeat_emit_at = now
+                    elif now - last_heartbeat_emit_at >= heartbeat_s * 0.9:
+                        terminal._emit_above_prompt(terminal.working_heartbeat(kind="turn"))
+                        last_heartbeat_emit_at = now
+                    if (
+                        not gated
+                        and silence is not None
+                        and silence >= stall_warn_s
+                        and (now - last_stall_emit_at) >= stall_warn_s
+                    ):
+                        terminal._emit_above_prompt(terminal.stall_notice(silence))
+                        last_stall_emit_at = now
                 else:
-                    # turn_task 完成，撤掉 input 任务
-                    next_input_task.cancel()
-                    try:
-                        await next_input_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
+                    # turn_task 完成（或与其它任务同时完成）：收尾由循环条件退出
+                    pass
 
             chat_state.turn_running.clear()
             terminal._stream_end()  # 收束任何未收尾的流式段
@@ -534,6 +642,7 @@ async def _run_repl() -> int:
                                 "continuous 将自动重试。"
                             )
                         )
+                terminal.emit_execution_gate_notice(state, messages, force=True)
                 await runtime._queue_continuous_followup(state, chat_state, "", reason="turn_error")
                 runtime._save_conversation(state, messages)
                 continue
@@ -550,6 +659,7 @@ async def _run_repl() -> int:
                         "退避后原样重放。"
                     )
                 )
+                terminal.emit_execution_gate_notice(state, messages, force=True)
                 await runtime._queue_continuous_followup(
                     state, chat_state, reply, reason="void_turn"
                 )
@@ -569,6 +679,9 @@ async def _run_repl() -> int:
                 terminal._print_reply(display_reply)
             else:
                 terminal._emit_above_prompt("")  # 收个尾，提示符归位
+
+            # 回合结束再核一次：闸还锁着就强制说清楚（模型可能已答完，用户却以为还在跑）。
+            terminal.emit_execution_gate_notice(state, messages, force=True)
 
             # P0-6：本轮跑中被缓存的插话，现在当新用户消息回灌队列（FIFO），
             # 下一轮 while 循环从 input_queue 取到、正常处理。

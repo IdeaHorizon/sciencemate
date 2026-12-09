@@ -284,7 +284,7 @@
 .session-run-verification-error button { flex: none; min-height: 28px; padding: 0 8px; color: var(--color-fg-muted); border: 1px solid var(--color-border); border-radius: 5px; background: transparent; font-size: var(--font-size-meta); }
 .session-run-verification-error button:hover:not(:disabled) { color: var(--color-fg); border-color: var(--color-border-strong); }
 .session-run-verification-error button:disabled { cursor: wait; opacity: .55; }
-.session-document-canvas .chat-area .messages { gap: 26px; padding: 42px max(24px, calc((100% - 820px) / 2)); }
+.session-document-canvas .chat-area .messages { --chat-message-gap: 26px; padding: 42px max(24px, calc((100% - 820px) / 2)); }
 .session-document-canvas .message { width: 100%; max-width: 820px; margin-inline: auto; }
 .session-document-canvas .message.assistant > span { margin-bottom: 9px; color: var(--color-fg-subtle); font-size: var(--font-size-caption); font-weight: 560; letter-spacing: 0; text-transform: none; }
 .session-document-canvas .message.assistant .message-body p { padding: 0; color: var(--color-fg); border: 0; border-radius: 0; background: transparent; font-size: var(--font-size-body); line-height: 1.72; }

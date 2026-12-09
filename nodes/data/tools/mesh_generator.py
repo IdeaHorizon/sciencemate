@@ -1139,6 +1139,14 @@ def _openfoam_command(utility: str, command: str = "", input_file: Path | None =
     return argv
 
 
+async def _convert_gmsh_to_openfoam(state: State, command: str, mesh: Path, case: Path,
+                                    timeout: int) -> tuple[list[str], subprocess.CompletedProcess]:
+    argv = _openfoam_command("gmshToFoam", command, mesh)
+    emit_progress(state, "mesh_convert_openfoam", status="running")
+    proc = await run_data_command(state, argv, cwd=str(case), timeout=timeout)
+    return argv, proc
+
+
 async def run_openfoam_check_mesh(
     case_dir: str | Path,
     poly_dir: str | Path,
@@ -1151,6 +1159,7 @@ async def run_openfoam_check_mesh(
     poly_path = Path(str(poly_dir)).expanduser()
     if not poly_path.exists():
         return {"status": "error", "error": "OpenFOAM constant/polyMesh does not exist."}
+    emit_progress(state, "mesh_check_openfoam", status="running")
     try:
         proc = await run_data_command(state,
             [*_openfoam_command("checkMesh"), "-case", str(Path(str(case_dir)).expanduser()),
@@ -2086,6 +2095,7 @@ async def _generate_gmsh_mesh_with_review(
     attempt = 0
     while True:
         attempt += 1
+        emit_progress(state, "mesh_generate", status="running", attempt=attempt)
         try:
             result = await generator(state=state, **_supported_parameters(generator, current))
         except Exception as exc:
@@ -2176,6 +2186,7 @@ async def _generate_gmsh_mesh_with_review(
             if snapshot:
                 result["mesh_attempts_dir"] = str(Path(result["case_dir"]) / "mesh_attempts")
                 result["written_files"] = [*result.get("written_files", []), snapshot["diagnostics"]]
+            emit_progress(state, "mesh_review", status="pass")
             return result
         # Progress is an observable improvement in the generated asset, not
         # merely a different set of guessed parameters.  This prevents a
@@ -2210,6 +2221,12 @@ async def _generate_gmsh_mesh_with_review(
             and (not explicit_iteration_limit or attempt < explicit_iteration_limit)
         )
         seen_revision_signatures.add(revision_signature)
+        counts = review.get("plan_contract") or {}
+        check_mesh = review.get("openfoam_check_mesh") or {}
+        emit_progress(state, "mesh_review", status="retrying" if may_continue else "blocked",
+                      check_status=check_mesh.get("status"),
+                      actual_cells=counts.get("actual_cell_count"),
+                      minimum_cells=counts.get("minimum_accepted_cell_count"))
         if may_continue:
             current = {**current, **producer_adjusted}
             continue
@@ -2453,14 +2470,8 @@ async def generate_coordinate_profile_cascade_gmsh_mesh(
     openfoam_result: dict[str, Any] = {"requested": convert_to_openfoam, "status": "skipped", "written_files": []}
     if convert_to_openfoam:
         system_result = write_openfoam_system_files(str(out_dir))
-        foam_cmd = _openfoam_command("gmshToFoam", gmsh_to_foam_cmd, msh_path)
-        foam_proc = await run_data_command(state,
-            foam_cmd,
-            cwd=str(out_dir),
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
+        foam_cmd, foam_proc = await _convert_gmsh_to_openfoam(
+            state, gmsh_to_foam_cmd, msh_path, out_dir, timeout,
         )
         poly_dir = out_dir / "constant" / "polyMesh"
         if foam_proc.returncode == 0:
@@ -3073,13 +3084,8 @@ async def generate_geometry_file_gmsh_mesh(
     if convert_to_openfoam:
         system_result = write_openfoam_system_files(str(out_dir))
         written_files.extend(system_result.get("written_files", []))
-        foam_cmd = _openfoam_command("gmshToFoam", gmsh_to_foam_cmd, msh_path)
-        foam_proc = await run_data_command(state,
-            foam_cmd,
-            cwd=str(out_dir),
-            text=True,
-            capture_output=True,
-            timeout=timeout,
+        foam_cmd, foam_proc = await _convert_gmsh_to_openfoam(
+            state, gmsh_to_foam_cmd, msh_path, out_dir, timeout,
         )
         boundary_file = out_dir / "constant" / "polyMesh" / "boundary"
         if foam_proc.returncode == 0 and boundary_file.exists():
@@ -5507,14 +5513,8 @@ async def generate_airfoil_gmsh_mesh(
                 + "relaxationFactors { fields { p 0.3; } equations { U 0.7; } }\n",
                 encoding="utf-8",
             )
-        foam_cmd = _openfoam_command("gmshToFoam", gmsh_to_foam_cmd, msh_path)
-        foam_proc = await run_data_command(state,
-            foam_cmd,
-            cwd=str(out_dir),
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
+        foam_cmd, foam_proc = await _convert_gmsh_to_openfoam(
+            state, gmsh_to_foam_cmd, msh_path, out_dir, timeout,
         )
         poly_dir = out_dir / "constant" / "polyMesh"
         if foam_proc.returncode == 0:
@@ -6024,14 +6024,8 @@ async def generate_cylinder_gmsh_mesh(
                 + "relaxationFactors { fields { p 0.3; } equations { U 0.7; } }\n",
                 encoding="utf-8",
             )
-        foam_cmd = _openfoam_command("gmshToFoam", gmsh_to_foam_cmd, msh_path)
-        foam_proc = await run_data_command(state,
-            foam_cmd,
-            cwd=str(out_dir),
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
+        foam_cmd, foam_proc = await _convert_gmsh_to_openfoam(
+            state, gmsh_to_foam_cmd, msh_path, out_dir, timeout,
         )
         poly_dir = out_dir / "constant" / "polyMesh"
         if foam_proc.returncode == 0:

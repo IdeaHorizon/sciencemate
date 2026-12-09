@@ -7,10 +7,51 @@ import hashlib
 import pytest
 
 from core.bootstrap import bootstrap
-from core.tool_registry import execute, get_tool
-from nodes.writing.tests.test_author_sources import _state
+from core.loader import load_harness
+from core.tool_registry import execute, get_tool, list_tools_for_node
+from nodes.writing.tests.test_author_sources import _source, _state
 from nodes.writing.tools.w_brief import load_brief
 from nodes.writing.tools.w_common import paper_dir
+
+
+def test_author_can_reuse_or_request_figures_but_has_no_script_runner(tmp_path, monkeypatch):
+    bootstrap()
+    harness = load_harness("writing")
+    tools = {t.name for t in list_tools_for_node("writing", harness.tools)}
+    assert {"read_writing_source", "copy_source_figure", "request_figures",
+            "publish_reading_preview", "consult_scientific_evidence"} <= tools
+    assert tools.isdisjoint({"execute_python", "run_bash", "run_node"})
+    state = _state(tmp_path)
+    calls = []
+
+    async def dispatch(caller_state, *, node_type, node_inputs, forward_artifact_ids):
+        assert caller_state is state
+        calls.append((node_type, node_inputs, forward_artifact_ids))
+        return {"status": "success", "child_run_id": "analysis-run"}
+
+    monkeypatch.setattr("shared.tools.run_node._run_node_tool", dispatch)
+    rejected = asyncio.run(execute(
+        "consult_scientific_evidence", state, question="Check which tools are installed",
+    ))
+    missing = asyncio.run(execute(
+        "consult_scientific_evidence", state, question="Recheck a result",
+        evidence_path="sources/missing.csv",
+    ))
+    assert rejected["status"] == missing["status"] == "error"
+    assert not rejected.get("child_run_id") and not missing.get("child_run_id")
+    assert not calls
+
+    source = _source(state, "sources/results.csv", "group,count\ncontrol,3\n")
+    question = "Does the control count in the paper match the original result?"
+    result = asyncio.run(execute(
+        "consult_scientific_evidence", state, question=question, evidence_path="sources/results.csv",
+    ))
+    assert result["status"] == "success" and result["child_run_id"] == "analysis-run"
+    assert calls == [("analysis", {
+        "task": question,
+        "return_artifact": "scientific_assessment",
+        "evidence_path": str(source.resolve()),
+    }, [])]
 
 
 def _native_source(state, name="existing"):
@@ -63,6 +104,7 @@ def test_dispatch_accepts_matching_aliases_resolving_to_the_same_project(tmp_pat
     result = asyncio.run(execute("configure_manuscript_project", state,
                                 source_path=str(source), source_dir="paper/existing"))
     assert result["status"] == "success", result
+    assert result["build_route"]["engine"] == result["engine"] and not result["build_route"]["compiled"]
 
 
 @pytest.mark.parametrize("pdf_available", [True, False])
