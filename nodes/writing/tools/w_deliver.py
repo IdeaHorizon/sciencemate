@@ -9,8 +9,10 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from core.artifact_delivery import delivery_metadata
 from core.tool_registry import ToolDefinition, register_tool
 
+from nodes.writing.scientific_responses import RESPONSE_SCHEMA
 from .w_brief import load_brief
 from .w_common import (manuscript_dir, paper_dir, read_json, worktree_root,
                        checked_write_path, ensure_directory, write_text)
@@ -54,10 +56,10 @@ def manuscript_revision(state: Any) -> dict:
 
 
 def _analysis_file_sources(state, root):
-    from shared.lib.scientific_assessments import for_caller
+    from shared.lib.scientific_assessments import for_author_revision
 
     sources = {}
-    for answer in for_caller(state):
+    for answer in for_author_revision(state):
         for item in answer["evidence_observations"]:
             if not isinstance(item, dict) or item.get("status") != "available":
                 continue
@@ -397,7 +399,8 @@ async def read_native_critique(state: Any, run_id: str, artifact_id: str, subjec
     return {"status": "success", "artifact": record, "native": native}
 
 
-async def review_binding_errors(state: Any, report: dict, render: dict) -> list[str]:
+async def review_binding_errors(state: Any, report: dict, render: dict, *,
+                                unreviewed_response: dict | None = None) -> list[str]:
     """Read the native credential again; editable report JSON is never approval."""
     errors = []
     source_only = report.get("review_subject_mode") == "source_only"
@@ -441,8 +444,18 @@ async def review_binding_errors(state: Any, report: dict, render: dict) -> list[
                 or subject.get("evidence_revision") != evidence.get("revision")
                 or report.get("evidence_manifest") != evidence):
             errors.append("审读的科学来源版本与原生快照不一致")
-        if review_evidence_manifest(state, baseline=evidence).get("revision") != evidence.get("revision"):
-            errors.append("审读所依据的原件或计算结果已改变；重新核查受影响论断，不必为未改的编译输入重编 PDF")
+        from .w_review_scope import only_response_changed
+        current = review_evidence_manifest(state, baseline=evidence)
+        if current.get("revision") != evidence.get("revision"):
+            # The narrower result may cover only the manuscript. The sole excluded
+            # file must be the authenticated prior subject's actual reply.
+            reply = (snapshot_metadata.get("revision_context") or {}).get("author_response") or {}
+            root = worktree_root(state) or paper_dir(state).parent
+            if not (unreviewed_response and reply.get("original_path") and reply.get("sha256")
+                    and (root / unreviewed_response["path"]).resolve() == Path(reply["original_path"])
+                    and unreviewed_response["reviewed_sha256"] == "sha256:" + reply["sha256"]
+                    and only_response_changed(evidence, current, unreviewed_response)):
+                errors.append("审读所依据的原件或计算结果已改变；重新核查受影响论断，不必为未改的编译输入重编 PDF")
     if bool(report.get("review_incomplete")) != bool((record.get("metadata") or {}).get("review_incomplete")):
         errors.append("审读完整性与原生凭证不一致")
     # These are the native facts used below. Prevent an edited local report from
@@ -480,7 +493,7 @@ async def _write_author_notes(state: Any, markdown: str, **_: Any) -> dict:
 
 async def _submit_manuscript_files(state: Any, quality_status: str | None = None, reason: str = "",
                              force: bool = False, source_only: bool = False, verified_pdf: bool = False,
-                             **_: Any) -> dict:
+                             *, compiled_report: dict | None = None, scientific_responses=None) -> dict:
     """Export real files; author stage and observed quality never grant completion."""
     if force:
         quality_status = "draft"
@@ -490,7 +503,7 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
             raise ValueError("Brief metadata is not a mapping")
     except Exception as exc:
         brief = {"observation_error": f"Brief metadata unavailable: {type(exc).__name__}: {exc}"}
-    render = read_report_observation(paper_dir(state) / "render_report.json")
+    render = compiled_report if compiled_report is not None else read_report_observation(paper_dir(state) / "render_report.json")
     if verified_pdf:
         if source_only:
             return {"status": "error", "error": "verified_pdf 与 source_only 不能同时指定。"}
@@ -504,7 +517,7 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
     # A missing compiler/review/brief does not make an existing source disappear.
     # A previously bound PDF that changed is not silently relabelled current.
     if source_only or not render.get("pdf_path") or render.get("status") != "success":
-        return await _submit_source_only(state, brief, render, notes, quality_status, reason, force)
+        return await _submit_source_only(state, brief, render, notes, quality_status, reason, force, scientific_responses=scientific_responses)
     structural = render_freshness(state, render)
     if structural:
         return {"status": "error", "error": "PDF/source identity mismatch: " + "; ".join(structural),
@@ -530,6 +543,8 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
     if arithmetic:
         examples = [f"page {row['page']}: {row['expression']}" for row in arithmetic[:3]]
         gaps.append(f"Check {len(arithmetic)} printed numerical equalities. " + " / ".join(examples))
+    for row in (render.get("printed_arithmetic") or {}).get("order_findings", [])[:4]:
+        gaps.append(f"Check the printed order on page {row['page']}: {row['expression']}. Verify the common scale.")
     from .w_result_tables import threshold_question_text
     gaps.extend(threshold_question_text(row) for row in (render.get("table_threshold_questions") or [])[:4])
     for question in (render.get("printed_outcome_count_questions") or [])[:4]:
@@ -653,19 +668,45 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
             return {"status": "error", "error": "重编期间原稿或交付 PDF 已改变。"}
         metadata["rebuild_verified"] = True
         metadata["verified_bundle_sha256"] = proof["inputs"][0]
-        return _register_delivery(state, metadata, reason=reason, verified_bundle=bundle)
-    return _register_delivery(state, metadata, reason=reason)
+        return _register_delivery(state, metadata, reason=reason, verified_bundle=bundle,
+                                  scientific_responses=scientific_responses)
+    return _register_delivery(state, metadata, reason=reason, scientific_responses=scientific_responses)
 
 
-async def _submit_manuscript(state: Any, finish_author_segment: bool = False, **kwargs: Any) -> dict:
-    result = await _submit_manuscript_files(state, **kwargs)
+async def _submit_manuscript(state: Any, finish_author_segment: bool = False, quality_status: str | None = None,
+                             reason: str = "", force: bool = False, source_only: bool = False,
+                             scientific_responses=None, *, verified_pdf=False, _author_checkpoint=False, **_: Any) -> dict:
+    result = await _submit_manuscript_files(state, quality_status, reason, force, source_only,
+                                            verified_pdf=verified_pdf, scientific_responses=scientific_responses)
     if result.get("status") == "success":
         result["writing_segment_complete"] = finish_author_segment is True
+        if finish_author_segment is True or _author_checkpoint:
+            from nodes.writing.scientific_responses import closing_opportunity
+            try:
+                pending = closing_opportunity(state, result.get("scientific_assignment_responses") or [],
+                                              finishing=finish_author_segment is True)
+            except (OSError, TypeError, ValueError) as exc:
+                pending = []
+                result["author_handoff_note"] = f"The scientific response reminder could not be recovered: {exc}"
+            if pending:
+                result.update(writing_segment_complete=False, open_scientific_assignments=pending,
+                    author_handoff_note="Files are saved. Compare the actual wording of each affected reader-facing section "
+                    "with the evidence for these open scientific questions. A correct author note alone does not change "
+                    "the manuscript. Edit the affected passages, retain them with evidence, or state what remains unresolved. "
+                    "You can cite the actual passages and evidence in scientific_responses. The choice remains with the author.")
     return result
 
 
+async def _author_submit_manuscript(state: Any, **arguments) -> dict:
+    # Automatic exports also call the private saver. Only offer the one-time
+    # response when a model will actually receive this tool result.
+    stage = (state.hook_state.get("_node_work_segment") or {}).get("stage", "").split(":")[0]
+    return await _submit_manuscript(state, **arguments,
+                                    _author_checkpoint=stage in {"author_revision", "author_followup", "final_repair"})
+
+
 async def _submit_source_only(state: Any, brief: dict, render: dict, notes: Path,
-                        quality_status: str | None, reason: str, force: bool) -> dict:
+                        quality_status: str | None, reason: str, force: bool, *, scientific_responses=None) -> dict:
     tex_files = list(manuscript_dir(state).rglob("*.tex"))
     if not any(p.read_text(encoding="utf-8").strip() for p in tex_files):
         return {"status": "error", "error": "No actual nonempty LaTeX source to export"}
@@ -722,7 +763,7 @@ async def _submit_source_only(state: Any, brief: dict, render: dict, notes: Path
             gaps.append(f"Native scientific opinion is unverified: {type(exc).__name__}: {exc}")
     else:
         gaps.append("No native scientific opinion is recorded for this delivery.")
-    return _register_delivery(state, metadata, reason=reason)
+    return _register_delivery(state, metadata, reason=reason, scientific_responses=scientific_responses)
 
 
 def _source_bundle(state: Any, manifest: dict) -> Path:
@@ -795,7 +836,7 @@ def _previous_author_stage(state, title):
         if row.get("name") != title:
             continue
         previous = state.read_artifact(row["id"]) or {}
-        meta = previous.get("metadata") or {}
+        meta = delivery_metadata(previous)
         if not meta.get("deliverable"):
             continue
         if meta.get("quality_status_basis") == "author_declared" and (
@@ -807,17 +848,91 @@ def _previous_author_stage(state, title):
     return None
 
 
-def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bundle=None) -> dict:
+def _publish_delivery_receipt(state, artifact_id, saved):
+    """Rebuild the reader-facing pointer from the committed producer record."""
+    from core.project_workspace import manuscript_publication_paths
+
+    meta = delivery_metadata(saved)
+    receipt = {key: meta.get(key) for key in ("quality_status", "delivery_format", "source_revision",
+        "pdf_sha256", "author_notes_sha256", "known_gaps", "quality_status_basis", "content_revision",
+        "build_id", "revision_observation", "review_status", "review_summary", "pdf_path", "source_bundle_path")}
+    declaration = meta.get("previous_author_stage")
+    if meta.get("author_explicit_stage"):
+        declaration = {"artifact_id": artifact_id, "version": saved["version"], **{k: meta.get(k) for k in
+            ("quality_status", "source_revision", "pdf_sha256", "pdf_path", "source_bundle_path")}}
+    receipt.update(artifact_id=artifact_id, artifact_version=saved["version"],
+        artifact_content_hash=saved["content_hash"], reason=meta.get("delivery_reason") or "",
+        author_stage_reference=declaration, snapshot_root=meta["delivery_snapshot"]["root"],
+        reader_package=reader_package(meta), rebuild_verified=bool(meta.get("rebuild_verified")),
+        author_stage_applies_to_export=meta.get("quality_status_basis") in {"author_declared", "prior_author_declaration"},
+        analysis_answers=[{key: answer.get(key) for key in ("artifact_id", "version", "content_hash")}
+                          for answer in meta.get("scientific_assessments") or []])
+    _, report_path = manuscript_publication_paths(state)
+    target = checked_write_path(state, report_path, publish_manuscript=True)
+    if read_report_observation(target) != receipt:
+        stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False)
+        temporary = Path(stream.name)
+        try:
+            with stream:
+                json.dump(receipt, stream, ensure_ascii=False, indent=2)
+            temporary.replace(checked_write_path(state, target, publish_manuscript=True))
+        finally:
+            temporary.unlink(missing_ok=True)
+    state.hook_state["writing_delivery_receipt"] = receipt
+    return receipt
+
+
+def registered_render(state, render):
+    """Find this author's live ledger record and authenticate the archived and working pair."""
+    from core.artifact_delivery import submission_status
+    from .w_project import project_source_paths
+
+    root = (worktree_root(state) or paper_dir(state).parent).resolve()
+    source = manuscript_dir(state).resolve()
+    for row in reversed(state.list_artifacts("manuscript", own_only=True)):
+        record = state.read_artifact(row["id"])
+        meta = delivery_metadata(record)
+        if (not meta.get("delivery_snapshot") or meta.get("source_revision") != render["source_revision"]
+                or meta.get("pdf_sha256") != render["pdf_sha256"]):
+            continue
+        status = submission_status(record, root)
+        if not (status["registered"] and status["working_copy_matches"]
+                and status["submitted_by_run_id"] == state.run_id):
+            continue
+        # Editable assets unused by TeX also belong to the source ZIP.
+        paths = set(project_source_paths(state, render)) | set(project_source_paths(state, include_unused=True))
+        files = [{"path": p.relative_to(source).as_posix(), "sha256": file_sha(p)} for p in sorted(paths, key=lambda p: p.as_posix())]
+        if files != (meta.get("source_bundle_manifest") or {}).get("files"):
+            continue
+        from nodes.writing.scientific_responses import current_observations
+        if current_observations(state, render.get("source_manifest") or {}) != meta.get("scientific_assignment_responses", []):
+            continue
+        receipt = _publish_delivery_receipt(state, row["id"], record)
+        return {"status": "success", "artifact": {"id": row["id"], "version": record["version"]},
+                "source_bundle_path": str(root / receipt["source_bundle_path"]), "pdf_path": str(root / receipt["pdf_path"]),
+                **{key: meta.get(key) for key in ("delivery_format", "quality_status", "review_status", "content_revision", "build_id")}}
+    return None
+
+
+def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bundle=None, scientific_responses=None) -> dict:
     from .w_project import manuscript_main, project_spec
-    from shared.lib.scientific_assessments import for_caller
+    from shared.lib.scientific_assessments import for_author_revision
     from .w_format import format_context
     metadata["manuscript_format"] = format_context(state, metadata.get("source_manifest"))
 
     from core.project_workspace import manuscript_publication_paths
     _, report_path = manuscript_publication_paths(state)
     checked_write_path(state, report_path, publish_manuscript=True)
-    assessments = for_caller(state)
+    assessments = for_author_revision(state)
+    from nodes.writing.scientific_responses import observations
+    responses, unmatched = observations(state, assessments, metadata["source_manifest"], scientific_responses)
+    if responses:
+        metadata["scientific_assignment_responses"] = responses
     if assessments:
+        from .w_comparison_evidence import author_comparisons
+        comparisons = author_comparisons(state, assessments, manifest=metadata.get("source_manifest"))
+        if comparisons:
+            metadata["numerical_comparisons"] = comparisons
         metadata["scientific_assessments"] = assessments
         metadata["scientific_assessment_approval_implied"] = False
         # Historical consultations stay visible. Their old labels must not
@@ -939,6 +1054,10 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bund
                                  if row.get("status") == "contradicted"] if review else None,
         "unassessed_prior_concerns": (metadata.get("revision_review") or {}).get("missing_required"),
     }
+    if responses:
+        review_summary["scientific_assignment_responses"] = [
+            {k: row[k] for k in ("artifact_id", "version", "content_hash", "response_status", "reported_action") if k in row}
+            for row in responses]
     metadata["review_summary"] = review_summary
     if "reader_package_review" in metadata:
         review_summary["reader_package"] = metadata["reader_package_review"]
@@ -948,6 +1067,10 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bund
                                     "final_claim_checks": metadata.get("final_claim_checks")})
         review_summary.update(reported_findings=view["findings"], finding_count=view["finding_count"],
                               critique_id=review.get("artifact_id"))
+    elif historical := (metadata.get("revision_context") or {}).get("prior_critique"):
+        # Locatable historical scope for callers even when this export's PDF
+        # or pagination changed. The current binding/observations stay distinct.
+        review_summary["earlier_scientific_opinion"] = historical
     analysis_answers = [{k: a.get(k) for k in ("artifact_id", "version", "content_hash")} for a in assessments]
     prior_opinion = (prior_receipt.get("review_summary") or {}).get("critique_id")
     revision_observation = {
@@ -973,41 +1096,24 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bund
     rec = save_submitted_artifact(state, artifact_type="manuscript",
         name=metadata.get("title") or "manuscript", content=content, metadata=metadata,
         amendment_reason=reason or f"Writing resubmission of current source revision {metadata['source_revision']}")
-    saved = state.read_artifact(rec["id"]) or {}
-    receipt = {"artifact_id": rec["id"], "artifact_version": rec.get("version"), "artifact_content_hash": rec.get("content_hash"),
-               "quality_status": quality_status, "delivery_format": metadata["delivery_format"],
-               "source_revision": metadata["source_revision"], "pdf_sha256": metadata.get("pdf_sha256"),
-               "author_notes_sha256": metadata["author_notes_sha256"],
-               "known_gaps": metadata["known_gaps"], "reason": reason}
-    declaration = ({"artifact_id": rec["id"], "version": rec["version"], "quality_status": quality_status,
-                    **{k: metadata.get(k) for k in ("source_revision", "pdf_sha256", "pdf_path", "source_bundle_path")}}
-                   if explicit else previous)
-    receipt.update(author_stage_reference=declaration, quality_status_basis=metadata["quality_status_basis"],
-                   content_revision=metadata["content_revision"], build_id=metadata["build_id"],
-                   revision_observation=revision_observation, analysis_answers=analysis_answers,
-                   author_stage_applies_to_export=bool(explicit or same),
-                   review_status=metadata.get("review_status"), review_summary=review_summary)
-    receipt.update(snapshot_root=metadata["delivery_snapshot"]["root"], reader_package=reader_package(metadata),
-                   rebuild_verified=bool(metadata.get("rebuild_verified")),
-                   pdf_path=metadata.get("pdf_path"), source_bundle_path=metadata["source_bundle_path"])
-    receipt["artifact_content_hash"] = saved.get("content_hash")
-    state.hook_state["writing_delivery_receipt"] = receipt
-    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=report_path.parent, delete=False)
-    temporary = Path(stream.name)
-    try:
-        with stream:
-            json.dump(receipt, stream, ensure_ascii=False, indent=2)
-        temporary.replace(checked_write_path(state, report_path, publish_manuscript=True))
-    finally:
-        temporary.unlink(missing_ok=True)
-    state.append_transcript("writing_submitted", artifact_id=rec["id"], quality_status=quality_status,
+    saved = state.read_artifact(rec["id"])
+    receipt = _publish_delivery_receipt(state, rec["id"], saved)
+    declaration = receipt["author_stage_reference"]
+    state.append_transcript("writing_submitted", artifact_id=rec["id"], artifact_version=rec["version"],
+                            reused=bool(rec.get("reused")), reason=reason, quality_status=quality_status,
+                            quality_status_basis=metadata["quality_status_basis"], author_stage_reference=declaration,
                             content_revision=metadata["content_revision"], revision_observation=revision_observation,
                             source_revision=metadata["source_revision"], pdf=metadata.get("pdf_path"),
                             delivery_format=metadata["delivery_format"])
     root = (worktree_root(state) or paper_dir(state).parent).resolve()
     def visible_path(value):
         return str((root / value).resolve()) if value is not None else None
-    return {"status": "success", "artifact": rec, "quality_status": quality_status, "quality_status_basis": metadata["quality_status_basis"],
+    note = ("沿用同一作者已登记的稿件版本，本次提交理由已记入运行记录。" if rec.get("reused") else "已导出实际文件。")
+    return {"status": "success", "artifact": rec, "submission_reason": reason,
+            **({"scientific_assignment_responses": responses} if responses else {}),
+            **({"unmatched_scientific_responses": unmatched,
+                "response_note": "Some replies had no unique matching assigned version and were not attributed."} if unmatched else {}),
+            "quality_status": quality_status, "quality_status_basis": metadata["quality_status_basis"],
             "rebuild_verified": receipt["rebuild_verified"],
             "content_revision": metadata["content_revision"], "build_id": metadata["build_id"],
             "content_changed_since_last_export": metadata["content_changed_since_last_export"],
@@ -1019,7 +1125,7 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bund
             "pdf_path": visible_path(metadata.get("pdf_path")), "source_path": str(manuscript_dir(state)), "author_notes": visible_path(metadata["author_notes_path"]),
             "source_bundle_path": visible_path(metadata["source_bundle_path"]), "reader_package": receipt["reader_package"],
             "snapshot_root": metadata["delivery_snapshot"]["root"],
-            "note": "已导出实际文件。质量阶段是作者标记；检查、未核实与科学缺口另列，不据此决定任务成功或结束。"}
+            "note": note + "质量阶段是作者标记；检查、未核实与科学缺口另列，不据此决定任务成功或结束。"}
 
 
 register_tool(ToolDefinition(
@@ -1031,9 +1137,10 @@ register_tool(ToolDefinition(
     name="submit_manuscript", description="导出实际稿件与可编辑源码包。无需先补简报、备注或评分；缺少PDF时交源稿，source_only=true可明确选择源码。质量阶段仅为作者标记，真实审读/视觉/结构观察分开保存，不认证科研通过或任务成功。已有PDF须与实际源码同版。",
     parameters_schema={"type": "object", "properties": {
         "quality_status": {"type": "string", "description": "Optional author stage label, commonly draft/needs_research/ready; not scientific approval."},
+        "scientific_responses": RESPONSE_SCHEMA,
         "reason": {"type": "string"}, "force": {"type": "boolean"}, "source_only": {"type": "boolean"},
         "verified_pdf": {"type": "boolean", "description": "用户要正式 PDF 和可重编源码时选 true。复用当前匹配的 PDF（没有才编），从交付 ZIP 独立编译核对页面后正式登记；失败不降级为源码交付。"},
-        "finish_author_segment": {"type": "boolean", "description": "Optional handoff after actually completing the current requested revision: saves the real files, then returns to the complete owner's next work phase. Ordinary exports remain checkpoints. This is not a paper-quality claim or a requirement for obtaining files."}}}, allowed_node_types=["writing"]), _submit_manuscript)
+        "finish_author_segment": {"type": "boolean", "description": "Optional handoff after actually completing the current requested revision: saves the real files, then returns to the complete owner's next work phase. Ordinary exports remain checkpoints. This is not a paper-quality claim or a requirement for obtaining files."}}}, allowed_node_types=["writing"]), _author_submit_manuscript)
 
 # Register the observation hook when Writing tools are loaded.
 from nodes.writing import completion as _completion  # noqa: E402,F401

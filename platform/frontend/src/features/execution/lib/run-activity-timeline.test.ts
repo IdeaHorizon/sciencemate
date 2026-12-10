@@ -398,3 +398,54 @@ test("调度器自己的独白穿过 conversationOnly 之后还在 —— 左栏
     "调度器的独白被 conversationOnly 吞了 —— 左栏又成哑巴了",
   );
 });
+
+test("子 run.started 先于 node.dispatched 入库且缺少 parentDispatchId 时，仍折叠为一张卡（不留孤立已派发）", () => {
+  // 真实 DB 773d9316 形状：seq 111 child run.started（无 parentDispatchId），
+  // seq 116 parent node.dispatched（带 dispatchId）—— 旧逻辑只往 seq<=111 找，
+  // 导致页面同时出现「分析 已完成」和一条孤立的「分析 已派发」。
+  const timeline = buildRunTimeline({
+    narration: [],
+    said: [
+      {
+        id: "disp-116",
+        runId: ROOT,
+        sequence: 116,
+        text: "Dispatched to Analysis.",
+        aboutNodeType: "analysis",
+        dispatch: { nodeType: "analysis", dispatchId: "disp_480f", background: false },
+      },
+      {
+        id: "disp-383",
+        runId: ROOT,
+        sequence: 383,
+        text: "Dispatched to Analysis.",
+        aboutNodeType: "analysis",
+        dispatch: { nodeType: "analysis", dispatchId: "disp_fff5", background: false },
+      },
+    ],
+    steps: [
+      step({
+        id: "c1",
+        kind: "child",
+        sequence: 111,
+        runId: "run_root::_orchestrator->analysis@d1",
+        parentRunId: ROOT,
+        title: "analysis",
+        tools: [tool(120, "运行分析")],
+      }),
+      step({
+        id: "c2",
+        kind: "child",
+        sequence: 377,
+        runId: "run_root::_orchestrator->analysis@d1",
+        parentRunId: ROOT,
+        title: "analysis",
+        tools: [tool(390, "二次分析")],
+      }),
+    ],
+  }, ROOT);
+
+  assert.deepEqual(timeline.map((item) => item.kind), ["said", "said"]);
+  assert.equal(timeline[0].kind === "said" && timeline[0].child?.id, "c1");
+  assert.equal(timeline[1].kind === "said" && timeline[1].child?.id, "c2");
+});

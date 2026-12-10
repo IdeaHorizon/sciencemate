@@ -50,7 +50,7 @@ export async function listProjectSessions(
   currentUser?: CurrentUser | null,
   mode: SessionDataMode = "api",
 ): Promise<ResearchSession[]> {
-  if (mode === "fixture") return sessionFixtures(projectId, currentUser);
+  if (mode === "fixture") return sessionFixtures(projectId, lang, currentUser);
   // 不再顺带拉 /runs：会话的局面由后端在 payload 里给成品。原先这里拉项目
   // 最近 100 条 run 供客户端自己推导，于是 run 多的项目里，老会话拿不到自己
   // 的 run，一律显示成 "Ready"。
@@ -68,7 +68,7 @@ export async function getProjectSession(
   mode: SessionDataMode = "api",
 ): Promise<ResearchSession> {
   if (mode === "fixture") {
-    const fixture = sessionFixtures(projectId, currentUser).find((session) => session.id === sessionId);
+    const fixture = sessionFixtures(projectId, lang, currentUser).find((session) => session.id === sessionId);
     // 演示模式下扮后端那句 404 —— 打不开会话的页面会照念 ApiError 的 message。
     if (!fixture) throw new ApiError(say({ zh: "找不到这个会话", en: "Session not found" }, lang), 404);
     return fixture;
@@ -83,9 +83,10 @@ export async function getProjectSession(
 export async function listSessionMessages(
   projectId: string,
   sessionId: string,
+  lang: Language,
   mode: SessionDataMode = "api",
 ): Promise<SessionMessage[]> {
-  if (mode === "fixture") return sessionMessageFixtures(sessionId);
+  if (mode === "fixture") return sessionMessageFixtures(sessionId, lang);
   const payload = await requestJson<CanonicalMessagePayload[] | { items: CanonicalMessagePayload[] }>(
     `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/messages?afterSequence=0`,
   );

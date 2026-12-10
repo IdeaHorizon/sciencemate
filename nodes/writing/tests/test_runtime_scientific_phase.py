@@ -1,5 +1,6 @@
 """Native scientific work-phase identity/recovery, not writing-quality evaluation."""
 import asyncio
+import json
 
 import pytest
 
@@ -10,6 +11,31 @@ from nodes.writing.tests.test_project_native_review import _bound_author
 from nodes.writing.tests.test_source_only_review import SourceReviewer
 from nodes.writing.tools import w_referee
 from nodes.writing.tools.w_common import manuscript_dir
+
+
+@pytest.mark.parametrize("child_status", ["error", "paused", "missing", "wrong_parent"])
+def test_changed_revision_recovers_only_its_exact_terminal_review_after_checkpoint_loss(tmp_path, child_status):
+    author = _bound_author(tmp_path)
+    author.session_id = "original-session"
+    call, dispatch = "old-provider-call", "dispatch-old"
+    snapshot = author.save_artifact("manuscript", "old_snapshot", "earlier manuscript", metadata={
+        "snapshot_for_run_id": author.run_id, "review_tool_call_id": call})
+    active = {"round": 1, "subject_artifact_id": snapshot["id"], "tool_call_id": call}
+    author.hook_state["writing_active_review"] = active
+    author.append_transcript("subagent_call_start", parent_tool_call_id=call, child_node_type="_reviewer",
+                             dispatch_id=dispatch)
+    child = author.root.parent / "original-reviewer"
+    child.mkdir()
+    start = {"event": "run_start", "parent_run_id": author.run_id if child_status != "wrong_parent" else "another-author",
+             "parent_dispatch_id": dispatch, "session_id": author.session_id, "node_type": "_reviewer"}
+    rows = [start]
+    if child_status != "missing":
+        rows.append({"event": "run_end", "status": child_status})
+        (child / "summary.json").write_text(json.dumps({"run_id": child.name, "status": child_status}))
+    (child / "transcript.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert w_referee._settle_previous_review(author, active) == (child_status == "error")
+    assert ("writing_active_review" in author.hook_state) == (child_status != "error")
+    assert author.read_artifact(snapshot["id"])["content"] == "earlier manuscript"
 
 
 @pytest.mark.parametrize("lose_snapshot_result", [False, True])
@@ -104,6 +130,67 @@ def test_runtime_source_review_reuses_exact_subject_after_snapshot_commit_gap(
     assert unchanged["target_id"] in final["review_request"]["all_current_target_ids"]
 
 
+def test_timed_formative_read_cannot_stand_in_for_the_final_full_review(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from nodes.writing.agent_loop import _prior_full_scope_opinion
+
+    author = _bound_author(tmp_path)
+    author.session_id = "timed-manuscript"
+    author.project_root.mkdir(parents=True, exist_ok=True)
+    record_intake(author.project_root, "Write and independently review the paper.", session_id=author.session_id)
+    clock = datetime.now(timezone.utc)
+    author.research_deadline = {"accepted_at": clock.isoformat(),
+        "closeout_at": (clock + timedelta(minutes=29)).isoformat(),
+        "deadline_at": (clock + timedelta(minutes=30)).isoformat()}
+    owner = work_owner.accept_owner(author, {"research_question": "Write the paper.",
+                                    "writing_work": {"scope": "complete_manuscript"}})
+    source = manuscript_dir(author) / "sections/results.tex"
+    source.write_text(source.read_text() + "\nSOURCE_ONLY_FINAL_FRAGMENT\n")
+    def run(phase):
+        reviewer = SourceReviewer(author)
+        monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: reviewer)
+        return asyncio.run(w_referee._runtime_referee_review(author, owner_digest=owner["accepted_digest"],
+                                                              phase_key=phase))
+    first = run("initial_scientific_read")
+    assert first["status"] == "success" and first["review_request"]["kind"] == "focused"
+    assert first["concerns"] and not first["full_scope_opinion_received"]
+    assert not asyncio.run(_prior_full_scope_opinion(author))
+    final = run("final_argument:0:read:0")
+    assert final["status"] == "success" and final["review_request"]["kind"] == "full"
+    assert final["full_scope_opinion_received"] and final["subject_artifact_id"] != first["subject_artifact_id"]
+
+
+def test_final_review_after_lost_provider_collection_uses_changed_manuscript(tmp_path, monkeypatch):
+    author = _bound_author(tmp_path)
+    author.session_id = "author-resuming-after-transport-error"
+    author.project_root.mkdir(parents=True, exist_ok=True)
+    record_intake(author.project_root, "Revise this paper", session_id=author.session_id)
+    owner = work_owner.accept_owner(author, {"research_question": "Full paper",
+                                     "writing_work": {"scope": "complete_manuscript"}})
+    fragment = manuscript_dir(author) / "sections/results.tex"
+    fragment.write_text(fragment.read_text() + "\nSOURCE_ONLY_FINAL_FRAGMENT\n")
+    author.hook_state["_current_tool_call_id_being_executed"] = "prior-review-call"
+    script = SourceReviewer(author)
+    monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: script)
+
+    async def lose_parent_receipt(*args):
+        raise OSError("parent lost child completion")
+
+    with monkeypatch.context() as temporary:
+        temporary.setattr(w_referee, "_record_review", lose_parent_receipt)
+        with pytest.raises(OSError, match="parent lost child completion"):
+            asyncio.run(w_referee._referee_review(author, scope="full", source_only=True))
+    old = author.hook_state["writing_active_review"]["subject_artifact_id"]
+    author.hook_state.pop("_current_tool_call_id_being_executed", None)
+    fragment.write_text(fragment.read_text() + "\nNew scope and conclusions.\n")
+    script = SourceReviewer(author)
+    result = asyncio.run(w_referee._runtime_referee_review(author,
+        owner_digest=owner["accepted_digest"], phase_key="final_argument:1:read:0"))
+    assert result["status"] == "success", result
+    assert result["subject_artifact_id"] != old
+    assert author.read_artifact(old)["metadata"]["source_revision"] != result["source_revision"]
+
+
 @pytest.mark.parametrize(("phase", "prior_full", "explicit_full"), [
     ("initial_scientific_read", False, False),
     ("final_argument:0:read:0", False, False),
@@ -138,6 +225,49 @@ def test_full_read_freezes_current_pdf_and_its_inputs(tmp_path, monkeypatch, pha
     original = source.read_bytes()
     source.write_text("A later edit")
     assert frozen.read_bytes() == original
+
+
+@pytest.mark.parametrize("case", ["revise", "approve", "changed_source", "other_author", "old_pdf", "snapshot"])
+def test_resume_uses_existing_revision_request_only_on_current_author_delivery(tmp_path, case):
+    from core.artifact_capabilities import save_typed_artifact
+    from nodes.writing.agent_loop import _reviewed_draft_needs_author
+    from nodes.writing.tests.test_author_delivery import _rendered
+
+    author = _bound_author(tmp_path)
+    author.session_id = "same-session"
+    render = _rendered(author)
+    scope = w_referee._manuscript_scope(author)
+    producer = (State.new("writing", author.root.parent, project_id=author.project_id,
+                session_id=author.session_id, project_worktree=author.project_worktree) if case == "other_author" else author)
+    saved = producer.save_artifact("manuscript", "delivery", "Registered paper", metadata={
+        "source_revision": render["source_revision"], "pdf_sha256": render["pdf_sha256"], "manuscript_scope": scope,
+        "quality_status": "review_snapshot" if case == "snapshot" else "draft"})
+    draft = author.read_artifact(saved["id"])
+    subject = {"artifact_id":saved["id"], "version":draft["version"], "content_hash":draft["content_hash"],
+               "pdf_variant_sha256":{"primary":"0" * 64 if case == "old_pdf" else render["pdf_sha256"]}}
+    opinion = {"_composed_by":"compose_review_critique", "review_subject":subject, "manuscript_scope":scope,
+               "recommended_action":{"action":"proceed" if case == "approve" else "revise"}}
+    peer = State.new("_reviewer", author.root.parent, project_id=author.project_id,
+                     session_id=author.session_id, project_worktree=author.project_worktree)
+    recorded = save_typed_artifact(peer, artifact_type="review_critique", name="reader", content=json.dumps(opinion),
+        metadata={"source_node_type":"writing", "manuscript_scope":scope, "review_subject":subject,
+                  "artifact_under_review":saved["id"]})
+    if case == "changed_source":
+        fragment = manuscript_dir(author) / "sections/results.tex"
+        fragment.write_text(fragment.read_text() + "\nNew result")
+    request = _reviewed_draft_needs_author(author, {"stage":"final_argument"})
+    from nodes.writing.agent_loop import _unchanged_followup_opinion
+    from nodes.writing.work_owner import revision_action_stamp
+    delta = {"revision_action": {"critique_id": recorded["id"], "version": 1}}
+    work = {"action_start": revision_action_stamp(author, delta)}
+    retained = _unchanged_followup_opinion(author, work, delta)
+    assert bool(retained) == (case in {"approve", "revise"})
+    assert not _unchanged_followup_opinion(author, work, {**delta, "review_timing": "current_subject"})
+    assert not _unchanged_followup_opinion(author, {"action_start": "prior-evidence"}, delta)
+    if case == "revise":
+        assert request["critique_artifact_id"] == recorded["id"]
+    else:
+        assert not request
 
 
 def test_revision_receives_scientific_opinion_once_with_full_record_locations():
@@ -197,7 +327,7 @@ def test_complete_author_render_exports_the_new_pair_before_an_interruption(tmp_
     author.hook_state["_node_work_segment"] = {"stage": stage + ":0"}
     first = _rendered(author)
     asyncio.run(w_render._checkpoint_author_render(author, first))
-    receipt = paper_dir(author) / "delivery_report.json"
+    receipt = author.root / "writing_compiled_preview.json"
     old = json.loads(receipt.read_text())
     section = manuscript_dir(author) / "sections/results.tex"
     section.write_text(section.read_text() + "\nCorrected numerical comparison.\n")
@@ -206,8 +336,134 @@ def test_complete_author_render_exports_the_new_pair_before_an_interruption(tmp_
     new = json.loads(receipt.read_text())
     assert new["source_revision"] != old["source_revision"]
     assert new["source_revision"] == current["source_revision"] and new["pdf_sha256"] == current["pdf_sha256"]
-    delivery = current["draft_capture" if stage == "author_draft" else "revision_delivery"]
+    assert not author.list_artifacts("manuscript", own_only=True)
+    delivery = current["compiled_preview"]
     with zipfile.ZipFile(Path(delivery["source_bundle_path"])) as project:
         assert project.read("sections/results.tex") == section.read_bytes()
     asyncio.run(w_render._checkpoint_author_render(author, current))
     assert json.loads(receipt.read_text()) == new
+
+
+@pytest.mark.parametrize("loss", ["receipt", "archive", "source_package"])
+def test_recovered_preview_authenticates_archived_bytes_without_submitting(tmp_path, loss):
+    import json
+    import zipfile
+    from pathlib import Path
+    from core.artifact_delivery import submission_status
+    from nodes.writing.tests.test_author_delivery import _rendered
+    from nodes.writing.tools.w_common import paper_dir, write_json
+    from nodes.writing.tools.w_render import recover_author_render
+
+    author = _bound_author(tmp_path)
+    author.hook_state["_node_work_owner"] = {"requested_pdf": True}
+    report = {**_rendered(author), "render_run_id": author.run_id}
+    if loss == "source_package":
+        from nodes.writing.tools.w_project import capture_compilation_inputs, compile_source_snapshot
+        inputs = compile_source_snapshot(author)
+        observed = {"mode": "tex_recorder", "files": [{"path": path, "sha256": digest} for path, digest in inputs.items()]}
+        report.update(capture_compilation_inputs(author, {"project_dependencies": observed}, inputs))
+    paper = paper_dir(author)
+    write_json(author, paper / "render_report.json", report)
+    author.append_transcript("writing_render", ok=True, **{k: report[k] for k in
+        ("render_run_id", "source_revision", "pdf_sha256")})
+    asyncio.run(recover_author_render(author))
+    pointer = author.root / "writing_compiled_preview.json"
+    original = json.loads(pointer.read_text())
+    saved_path = Path(original["pdf_path"])
+    if loss == "receipt":
+        pointer.write_text("{")
+    elif loss == "archive":
+        saved_path.write_bytes(b"damaged archive")
+    else:
+        (manuscript_dir(author) / "new-appendix.tex").write_text("New editable source")
+        from nodes.writing.tools.w_deliver import render_freshness
+        assert not render_freshness(author, report)
+    asyncio.run(recover_author_render(author))
+    current = json.loads(pointer.read_text())
+    assert not author.list_artifacts("manuscript", own_only=True)
+    if loss == "receipt":
+        assert current == original
+    if loss == "archive":
+        assert saved_path.read_bytes() == b"damaged archive"
+        assert current["pdf_path"] != original["pdf_path"]
+    if loss == "source_package":
+        with zipfile.ZipFile(author.project_worktree / current["source_bundle_path"]) as archive:
+            assert archive.read("new-appendix.tex") == b"New editable source"
+    assert (author.project_worktree / current["pdf_path"]).read_bytes() == Path(report["pdf_path"]).read_bytes()
+    asyncio.run(recover_author_render(author))
+    assert current == json.loads(pointer.read_text())
+
+
+@pytest.mark.asyncio
+async def test_normal_render_preserves_each_requested_revision_with_protected_originals(tmp_path):
+    import shutil
+    import zipfile
+    from pathlib import Path
+    from core.side_effect_contract import declare_read_only
+    from core.tool_registry import execute
+    from nodes.writing.tools.w_deliver import file_sha
+
+    if not shutil.which("pdflatex"):
+        pytest.skip("Requires TeX to compile two actual source revisions")
+    author = _bound_author(tmp_path)
+    author.session_id = "protected-originals"
+    author.project_root.mkdir(parents=True, exist_ok=True)
+    record_intake(author.project_root, "Revise the supplied paper and deliver source and PDF. Preserve the original.",
+                  session_id=author.session_id)
+    declare_read_only(author, quote="Preserve the original.")
+    plan = {"scope": "complete_manuscript", "requested_outputs": ["source", "pdf"]}
+    work_owner.accept_owner(author, {"writing_work": plan})
+    assert "_node_work_owner" not in author.hook_state and "_node_work_segment" not in author.hook_state
+    original = author.project_worktree / "sources" / "original"
+    original.mkdir()
+    tex = r"\documentclass{article}\begin{document}First estimate.\end{document}"
+    (original / "main.tex").write_text(tex)
+    project = await execute("configure_manuscript_project", author, source_path=str(original),
+                            working_root="paper/revision", main_tex="main.tex", engine="pdflatex")
+    assert project["status"] == "success", project
+    source = manuscript_dir(author) / "main.tex"
+    first = await execute("render_manuscript", author)
+    before = first["compiled_preview"]
+    revised = tex.replace("First estimate", "Revised estimate")
+    source.write_text(revised)
+    second = await execute("render_manuscript", author)
+    after = second["compiled_preview"]
+    assert after["status"] == "success" and after["kind"] == "compiled_preview"
+    assert not author.list_artifacts("manuscript", own_only=True)
+    assert after["source_revision"] != before["source_revision"] and after["pdf_sha256"] != before["pdf_sha256"]
+    for capture, expected in ((before, tex), (after, revised)):
+        assert file_sha(Path(capture["pdf_path"])) == capture["pdf_sha256"]
+        with zipfile.ZipFile(capture["source_bundle_path"]) as bundle:
+            assert bundle.read("main.tex").decode() == expected
+    assert (original / "main.tex").read_text() == tex
+
+
+@pytest.mark.parametrize(("left", "change", "expected"), [
+    (None, "argument", False), (0, "argument", False), (601, "argument", False),
+    (599, "argument", True), (599, "typography", False), (599, "same_pdf", False),
+    (599, "same_source", False), (599, "missing_archive", False),
+    (599, "no_prior_passages", False), (599, "undated_review", False), (599, "withdrawn", True),
+])
+def test_timed_changed_reader_copy_uses_the_previous_real_read_cost(tmp_path, monkeypatch, left, change, expected):
+    from nodes.writing.tools.w_render import _timed_review_handoff
+    author = _bound_author(tmp_path)
+    monkeypatch.setattr("core.research_deadline.remaining", lambda state: left)
+    previous = {"sha256": "old-words", "location": {"kind": "abstract"}}
+    current = [previous if change == "typography" else {**previous, "sha256": "revised-words"}]
+    subject = {"id": "manuscript__old", "created_at": "2026-01-01T10:00:00+00:00",
+               "metadata": {"pdf_sha256": "first-pdf", "source_revision": "first-source",
+                            "final_claim_targets": [] if change == "no_prior_passages" else [previous]}}
+    if change == "withdrawn":
+        subject["metadata"]["final_claim_targets"].extend(current)
+    critique = {"id": "review_critique__first",
+                "created_at": None if change == "undated_review" else "2026-01-01T10:10:00+00:00"}
+    preview = {"status": "unavailable" if change == "missing_archive" else "success",
+               "pdf_sha256": "first-pdf" if change == "same_pdf" else "new-pdf",
+               "source_revision": "first-source" if change == "same_source" else "new-source"}
+    result = _timed_review_handoff(author, subject, critique, preview, current)
+    assert bool(result) == expected
+    if expected:
+        assert result["observed_review_seconds"] == 600
+        assert result["new_passage_digests"] == (0 if change == "withdrawn" else 1)
+        assert result["removed_passage_digests"] == 1
+        assert result["candidate_pdf"] == "new-pdf"

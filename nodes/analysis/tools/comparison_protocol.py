@@ -122,21 +122,6 @@ _MAPPING_HINT = re.compile(
     flags=re.IGNORECASE,
 )
 
-_CONSTRUCT_KIND_HINT = re.compile(
-    r"(?:指标|metric|定义|definition|成功率|准确率|precision|recall|"
-    r"latency|时延|成本|cost|token|复杂度|complexity|类别|taxonomy|"
-    r"阈值|threshold|分母|denominator|成功标准|验收|reward|得分|score|"
-    r"操作类型|action\s*type)",
-    flags=re.IGNORECASE,
-)
-
-_UNIFY_STANCE_HINT = re.compile(
-    r"(?:统一|归一|同一定义|共享定义|无需统一|不必统一|各自保留|"
-    r"对齐定义|shared\s+definition|unify|unif(?:y|ied)|normalize|"
-    r"not\s+needed|n/?a\s*[-:：])",
-    flags=re.IGNORECASE,
-)
-
 _VAGUE = re.compile(
     r"^(?:tbd|todo|待定|同上|见上|n/?a|合适|合理|适当|默认)[.。]?$",
     flags=re.IGNORECASE,
@@ -190,7 +175,7 @@ def looks_like_unaligned_action_mix(*texts: str) -> bool:
 
 
 def _norm_key(text: str) -> str:
-    return re.sub(r"[\s_\-]+", "", (text or "").lower())
+    return re.sub(r"[\s_\-]+", "", (text or "").strip().strip("`*").lower())
 
 
 def _field_aliases_norm() -> dict[str, str]:
@@ -205,7 +190,12 @@ def extract_comparison_protocol(content: str) -> dict[str, str]:
     if not content:
         return {}
     alias_map = _field_aliases_norm()
-    found: dict[str, str] = {}
+    found: dict[str, list[str]] = {}
+
+    def record(label: str, body: str) -> None:
+        key = alias_map.get(_norm_key(label))
+        if key and body and body not in found.setdefault(key, []):
+            found[key].append(body)
 
     section = content
     m = re.search(
@@ -228,25 +218,18 @@ def extract_comparison_protocol(content: str) -> dict[str, str]:
     ):
         title = hm.group(1).strip()
         body = hm.group(2).strip()
-        key = alias_map.get(_norm_key(title))
-        if key and body:
-            prev = found.get(key, "")
-            merged = re.sub(r"\s+", " ", body)[:800]
-            if len(merged) > len(prev):
-                found[key] = merged
+        record(title, body)
 
     for lm in re.finditer(
         r"(?:^|\n)\s*(?:[-*]|\d+[\.\)、])?\s*"
-        r"[「\"']?([^：:\n]{2,40})[」\"']?\s*[:：]\s*([^\n]{3,500})",
+        r"[「\"']?([^：:\n]{2,40})[」\"']?\s*[:：]\s*([^\n]+)",
         section,
     ):
         label = lm.group(1).strip()
         body = lm.group(2).strip()
-        key = alias_map.get(_norm_key(label))
-        if key and body and len(body) > len(found.get(key, "")):
-            found[key] = body
+        record(label, body)
 
-    return found
+    return {key: "\n".join(entries) for key, entries in found.items()}
 
 
 def _field_ok(value: str | None, *, min_len: int = 8) -> bool:
@@ -260,24 +243,20 @@ def _field_ok(value: str | None, *, min_len: int = 8) -> bool:
     return True
 
 
-def _unified_definitions_ok(value: str | None) -> tuple[bool, str | None]:
-    if not _field_ok(value, min_len=24):
-        return False, "unified_definitions 缺失或过短（须盘点指标/定义并说明是否统一）"
-    text = str(value)
-    if not _CONSTRUCT_KIND_HINT.search(text):
-        return False, (
-            "unified_definitions 未点名任何指标/定义类构造"
-            "（如成功率、阈值、复杂度、类别、成功标准等）"
-        )
-    if not _UNIFY_STANCE_HINT.search(text):
-        return False, "unified_definitions 未给出统一/归一/无需统一等审查结论"
-    return True, None
-
-
 def _behavior_alignment_ok(value: str | None) -> tuple[bool, str | None]:
     if not _field_ok(value, min_len=24):
         return False, "behavior_alignment 缺失或过短"
     text = str(value)
+    # A concrete side-by-side mapping can stand on its own. Its subjects need
+    # not be web navigation or API calls (e.g. code vs symbolic answers).
+    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")]
+            for line in text.splitlines() if line.strip().startswith("|")]
+    for header, separator, row in zip(rows, rows[1:], rows[2:]):
+        if (len(header) >= 2 and len(set(header)) == len(header)
+                and len(header) == len(separator) == len(row)
+                and all(re.fullmatch(r":?-{2,}:?", cell) for cell in separator)
+                and all(_field_ok(cell, min_len=2) for cell in row[:len(header)])):
+            return True, None
     if not _MAPPING_HINT.search(text):
         return False, "behavior_alignment 未见映射/对齐表（需含 ↔/→/映射/对齐 等）"
     sides = 0
@@ -358,9 +337,7 @@ def assess_comparison_protocol(
 
     for canonical, _aliases in _PROTOCOL_FIELDS:
         val = protocol.get(canonical)
-        if canonical == "unified_definitions" and canonical in required:
-            ok, issue = _unified_definitions_ok(val)
-        elif canonical == "behavior_alignment" and canonical in required:
+        if canonical == "behavior_alignment" and canonical in required:
             ok, issue = _behavior_alignment_ok(val)
         elif canonical in required:
             ok = _field_ok(val)
@@ -396,33 +373,20 @@ def assess_comparison_protocol(
             "field_issues": [],
             "protocol": protocol,
             "per_field": per_field,
-            "reason": "未检测到跨任务/异构/指标定义横比：跳过 comparison_protocol 门禁",
+            "reason": "No cross-task comparison was detected in the selected material.",
         }
 
-    passed = not missing and not naive_cross_taxonomy
-    parts: list[str] = []
-    if missing:
-        parts.append("缺失或不合格: " + ", ".join(missing))
-    if field_issues:
-        parts.append("；".join(field_issues[:4]))
-    if naive_cross_taxonomy:
-        parts.append(
-            "检测到 API/reasoning 与 点击/输入/导航 混比，但无合格 behavior_alignment；"
-            "禁止未对齐就比较操作比例或任何跨侧指标"
-        )
-
+    # These checks find documentation. A missed label or mapping cannot establish
+    # that two measurements actually use different definitions, samples or units.
+    passed = None if missing or naive_cross_taxonomy else True
     if passed:
-        reason = (
-            "比较协议齐全（含 unified_definitions：指标/定义类已审查是否统一）"
-            + ("；异构行为已对齐" if hetero else "")
-        )
+        reason = ("Recognized documentation of sampling, denominators, comparable operations, failure handling "
+                  "and definitions. This does not verify that the underlying measurements are comparable.")
     else:
-        reason = (
-            "比较协议不完整：指标/定义类须审查是否统一，异构操作须行为对齐。"
-            + "；".join(parts)
-            + "。补 ## comparison_protocol 后再做跨侧对比。"
-        )
-
+        reason = ("Comparability is unverified by this text check. Interpret the actual samples, measurements, "
+                  "units and failure handling for the comparisons used in the inference.")
+        if naive_cross_taxonomy:
+            reason += " API/reasoning and interface actions were mentioned; their cross-system mapping was not established."
     return {
         "applicable": True,
         "passed": passed,
@@ -555,14 +519,8 @@ register_tool(
         name="audit_comparison_protocol",
         internal_only=True,
         description=(
-            "审计跨任务/异构比较协议。\n\n"
-            "**基础必填**：common_sample / common_denominator / comparable_ops / "
-            "env_failure_policy / **unified_definitions**\n"
-            "（凡指标、阈值、成功标准、复杂度、类别等定义类构造，须审查是否跨侧统一）。\n"
-            "**异构或操作比例对比另强求**：behavior_alignment（跨数据集映射表）。\n\n"
-            "API/reasoning 与 点击/输入 未对齐就比 → fail。\n"
-            "**Use when**：save research_plan 后、**freeze_artifact 之前**。\n"
-            "passed=false → 补协议后重跑；禁止带着缺口 freeze。"
+            "Observe documented sampling, metrics, denominators, failure handling and alignment in comparisons. "
+            "A missing lexical match leaves comparability unverified. This observation creates no revision obligation."
         ),
         parameters_schema={
             "type": "object",

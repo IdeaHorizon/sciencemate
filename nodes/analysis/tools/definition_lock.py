@@ -37,10 +37,6 @@ _DEFINED_AS = re.compile(
 )
 
 
-def _norm(text: str) -> str:
-    return re.sub(r"\s+", "", (text or "").lower())
-
-
 def _clean_label(text: str) -> str | None:
     t = re.sub(r"\s+", " ", (text or "").strip(" \t\n\r，,。.;；:：、|-"))
     t = re.sub(r"^(?:类别|分类|操作|category|class|type)\s*", "", t, flags=re.IGNORECASE)
@@ -224,141 +220,95 @@ def build_definition_lock(
     }
 
 
-def _defn_tokens(definition: str) -> list[str]:
-    if not definition:
-        return []
-    tokens: list[str] = []
-    tokens.extend(w.lower() for w in re.findall(r"[a-zA-Z][a-zA-Z0-9_-]{3,}", definition))
-    for span in re.findall(r"[\u4e00-\u9fff]{2,}", definition):
-        tokens.append(span)
-        if len(span) > 4:
-            tokens.extend(span[i : i + 2] for i in range(0, len(span) - 1, 2))
-    seen: set[str] = set()
-    out: list[str] = []
-    for t in tokens:
-        if t not in seen:
-            seen.add(t)
-            out.append(t)
-    return out[:12]
+def _definition_text(value: str) -> str:
+    # Preserve case, numbers, mathematical operators and negation.
+    return " ".join(value.strip().rstrip(".。").split())
 
 
-def definition_present(definition: str, corpus_norm: str) -> bool:
-    if not definition:
-        return True
-    d_norm = _norm(definition)
-    if len(d_norm) >= 6 and d_norm[:40] in corpus_norm:
-        return True
-    clause = re.split(r"[；;。]", definition, maxsplit=1)[0]
-    c_norm = _norm(clause)
-    if 6 <= len(c_norm) <= 80 and c_norm in corpus_norm:
-        return True
-    tokens = _defn_tokens(definition)
-    if not tokens:
-        return True
-    hits = sum(1 for t in tokens if _norm(t) in corpus_norm)
-    need = 1 if len(tokens) <= 2 else max(2, (len(tokens) + 2) // 3)
-    return hits >= need
+def _label_text(value: str) -> str:
+    return value.strip().strip("*`").strip()
+
+
+def _definition_bindings(text: str, labels: set[str]) -> dict[str, set[str]]:
+    bindings = {label: set() for label in labels}
+    table_columns = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("|") and line.endswith("|"):
+            cells = [cell.strip() for cell in line[1:-1].split("|")]
+            cols = [_label_text(cell).lower() for cell in cells]
+            label_columns = [i for i, col in enumerate(cols) if col in {"label", "term", "category", "标签", "术语", "类别"}]
+            def_columns = [i for i, col in enumerate(cols) if col in {"definition", "meaning", "定义", "释义"}]
+            if len(label_columns) == len(def_columns) == 1:
+                table_columns = (label_columns[0], def_columns[0], len(cells))
+            elif table_columns and len(cells) == table_columns[2]:
+                label = _label_text(cells[table_columns[0]])
+                if label in labels:
+                    bindings[label].add(_definition_text(cells[table_columns[1]]))
+            continue
+        table_columns = None
+        line = re.sub(r"^(?:[-*+] |[0-9]+[.)] )", "", line)
+        parts = re.split(r"[:：]|\s+(?:is defined as|means)\s+|(?:定义为|是指)", line, maxsplit=1, flags=re.I)
+        if len(parts) == 2:
+            label, definition = _label_text(parts[0]), _definition_text(parts[1])
+            if label in labels and definition:
+                bindings[label].add(definition)
+    return bindings
+
+
+def _label_mentioned(label: str, text: str) -> bool:
+    # A symbol can occur next to ordinary Chinese prose. ASCII identifiers
+    # require boundaries so that p and p_adj, for example, stay distinct.
+    pattern = re.escape(label)
+    if re.match(r"[a-zA-Z0-9_]", label):
+        pattern = r"(?<![a-zA-Z0-9_])" + pattern
+    if re.search(r"[a-zA-Z0-9_]$", label):
+        pattern += r"(?![a-zA-Z0-9_])"
+    return re.search(pattern, text) is not None
 
 
 def assess_definition_fidelity(
-    locked: list[dict[str, str]],
-    *,
-    prereg: str,
-    plan: str = "",
-    overview: str = "",
+    locked: list[dict[str, str]], *, prereg: str, plan: str = "", overview: str = "",
 ) -> dict[str, Any]:
-    """Fail when prereg/plan rewrite or drop user-locked category definitions."""
-    locked = [e for e in locked if e.get("label")]
-    prereg_norm = _norm(prereg)
-    plan_norm = _norm(plan)
-    overview_norm = _norm(overview)
-    combined = prereg_norm + plan_norm + overview_norm
-
-    if not locked:
-        return {
-            "applicable": False,
-            "passed": True,
-            "n_locked": 0,
-            "missing_labels": [],
-            "rewritten_definitions": [],
-            "plan_missing_labels": [],
-            "reason": "无 locked_definitions",
-            "per_entry": [],
-        }
-
-    if len(locked) < 2 and not any(e.get("definition") for e in locked):
-        return {
-            "applicable": False,
-            "passed": True,
-            "n_locked": len(locked),
-            "missing_labels": [],
-            "rewritten_definitions": [],
-            "plan_missing_labels": [],
-            "reason": "无锁定分类定义（<2 类且无定义文本）：跳过保真门禁",
-            "per_entry": [],
-        }
-
-    per_entry: list[dict[str, Any]] = []
-    missing_labels: list[str] = []
-    rewritten: list[str] = []
-
-    for e in locked:
-        label = e["label"]
-        defn = e.get("definition") or ""
-        label_in_prereg = bool(_norm(label)) and _norm(label) in prereg_norm
-        label_in_plan = (not plan_norm) or (_norm(label) in plan_norm)
-        defn_ok = definition_present(defn, prereg_norm) if defn else True
-        renamed = (not label_in_prereg) and bool(defn) and definition_present(defn, prereg_norm)
-
-        per_entry.append({
-            "label": label,
-            "label_in_prereg": label_in_prereg,
-            "label_in_plan": label_in_plan,
-            "definition_preserved": defn_ok,
-            "likely_renamed": renamed,
-        })
-        if not label_in_prereg:
-            missing_labels.append(label)
-        if defn and not defn_ok and label_in_prereg:
-            rewritten.append(label)
-        if renamed:
-            rewritten.append(f"{label}(疑似改名)")
-
-    plan_missing: list[str] = []
-    if plan_norm and len(locked) >= 2:
-        for e in locked:
-            if _norm(e["label"]) not in plan_norm:
-                plan_missing.append(e["label"])
-
-    passed = not missing_labels and not rewritten and not plan_missing
-    parts: list[str] = []
-    if missing_labels:
-        parts.append(f"prereg 缺失用户类别: {', '.join(missing_labels)}")
-    if rewritten:
-        parts.append(f"定义被改写/疑似改名: {', '.join(rewritten)}")
-    if plan_missing:
-        parts.append(f"research_plan 未沿用类别: {', '.join(plan_missing)}")
-
-    if passed:
-        reason = f"全部 {len(locked)} 个锁定类别名与定义在 prereg 中保真"
-    else:
-        reason = (
-            "定义保真失败（禁止改写用户分类）："
-            + "；".join(parts)
-            + "。须恢复用户原文类别/定义，或 request_human_input 确认改 ontology。"
-        )
-
-    return {
-        "applicable": True,
-        "passed": passed,
-        "n_locked": len(locked),
-        "missing_labels": missing_labels,
-        "rewritten_definitions": rewritten,
-        "plan_missing_labels": plan_missing,
-        "reason": reason,
-        "per_entry": per_entry,
-        "unused_combined_hint": bool(combined),
-    }
+    expected = {entry["label"]: _definition_text(entry.get("definition") or "") for entry in locked if entry.get("label")}
+    sources = {name: text for name, text in (("prereg", prereg), ("plan", plan)) if text.strip()}
+    bindings = {name: _definition_bindings(text, set(expected)) for name, text in sources.items()}
+    entries = []
+    missing = []
+    conflicts = []
+    unverified = []
+    plan_missing = []
+    for label, definition in expected.items():
+        absent = [name for name, text in sources.items() if not _label_mentioned(label, text)]
+        if absent:
+            missing.append(label)
+        if "plan" in absent:
+            plan_missing.append(label)
+        observed = {value for dataset in bindings.values() for value in dataset[label]}
+        other_definitions = {wording for other, wording in expected.items() if other != label and wording != definition}
+        conflicting = (observed & other_definitions) - {""} if definition else set()
+        verified_sources = [name for name, pairs in bindings.items() if definition and definition in pairs[label]]
+        if conflicting:
+            conflicts.append(label)
+        elif definition and observed != {definition}:
+            unverified.append(label)
+        entries.append({"label": label, "missing_from": absent, "verified_sources": verified_sources,
+                        "definition_preserved": False if conflicting else (True if definition and observed == {definition} else None),
+                        "conflicting_definitions": sorted(conflicting)})
+    passed = False if missing or conflicts else (None if unverified or not sources and expected else True)
+    details = []
+    if missing:
+        details.append("Missing explicitly requested labels: " + ", ".join(missing))
+    if conflicts:
+        details.append("Labels explicitly assigned another requested definition: " + ", ".join(conflicts))
+    if unverified:
+        details.append("Could not verify the label-to-definition binding for " + ", ".join(unverified))
+    if not sources and expected:
+        details.append("No plan or prospective protocol was available")
+    reason = ". ".join(details) or ("Requested labels and their documented bindings were found." if expected else "No explicit taxonomy.")
+    return {"applicable": bool(expected), "passed": passed, "n_locked": len(expected),
+            "missing_labels": missing, "rewritten_definitions": conflicts, "unverified_definitions": unverified,
+            "plan_missing_labels": plan_missing, "reason": reason, "per_entry": entries}
 
 
 def resolve_definition_lock(
@@ -443,13 +393,8 @@ async def _audit_definition_fidelity(
         lines.append("")
         lines.append("## Per entry")
         for row in report.get("per_entry") or []:
-            marks = [
-                "prereg✓" if row.get("label_in_prereg") else "prereg✗",
-                "defn✓" if row.get("definition_preserved") else "defn✗",
-            ]
-            if row.get("likely_renamed"):
-                marks.append("renamed?")
-            lines.append(f"- **{row['label']}**: {', '.join(marks)}")
+            mark = {True: "verified", False: "conflict", None: "unverified"}[row["definition_preserved"]]
+            lines.append(f"- **{row['label']}**: {mark}; missing from {row['missing_from'] or []}")
         content = (
             "\n".join(lines)
             + "\n\n```json\n"
@@ -490,15 +435,9 @@ register_tool(
         name="audit_definition_fidelity",
         internal_only=True,
         description=(
-            "按请求的结构化 locked_taxonomy / operation_categories（source + request scope）审计分类定义保真；"
-            "不从自由文本、派生缓存或本工具参数建立强制约束；无显式分类约束时不适用。"
-            "防止 prereg 重命名、合并或用文献 taxonomy 替换用户 ontology。\n\n"
-            "**Use when**：\n"
-            "  - save pre_registration（草稿）/ research_plan 之后\n"
-            "  - **freeze_artifact 之前**（有 locked_definitions 时必调）\n"
-            "  - validate_analysis_outputs 之前\n\n"
-            "passed=false → 恢复用户原文类别与定义并重 save 未冻结 prereg；"
-            "禁止带着改写分类 freeze / 结束。"
+            "按本次请求明确指定的标签和定义核对材料。可核对直接描述、键值行及表格。"
+            "标签缺失或明确错配单独报告；不能可靠绑定的自由叙述记为未核实。"
+            "审计结果保留在观察报告中。"
         ),
         parameters_schema={
             "type": "object",

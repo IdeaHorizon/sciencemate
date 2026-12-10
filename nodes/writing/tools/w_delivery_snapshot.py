@@ -16,6 +16,10 @@ def _sha(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+class _SnapshotConflict(ValueError):
+    """A previously published path now contains different bytes."""
+
+
 def _preserve(state: Any, path: Path, raw: bytes) -> Path:
     path = checked_write_path(state, path, publish_manuscript=True)
     ensure_directory(state, path.parent, publish_manuscript=True)
@@ -29,7 +33,7 @@ def _preserve(state: Any, path: Path, raw: bytes) -> Path:
             os.link(temporary, path)
         except FileExistsError:
             if path.read_bytes() != raw:
-                raise ValueError("Preserved delivery bytes were changed: " + path.name)
+                raise _SnapshotConflict("Preserved delivery bytes were changed: " + path.name)
         except OSError:
             # Some authorized project volumes do not support hard links.
             # Exclusive creation still never replaces an older export; an
@@ -39,7 +43,7 @@ def _preserve(state: Any, path: Path, raw: bytes) -> Path:
                     target.write(raw)
             except FileExistsError:
                 if path.read_bytes() != raw:
-                    raise ValueError("Preserved delivery bytes were changed: " + path.name)
+                    raise _SnapshotConflict("Preserved delivery bytes were changed: " + path.name)
     finally:
         temporary.unlink(missing_ok=True)
     return path
@@ -83,18 +87,28 @@ def preserve_delivery(state: Any, metadata: dict) -> tuple[dict, str]:
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     from core.project_workspace import manuscript_publication_paths
     archive, _ = manuscript_publication_paths(state)
-    directory = ensure_directory(state, archive / digest, publish_manuscript=True)
-    copied = []
-    for row, relative, raw in inputs:
-        target = _preserve(state, directory / "inputs" / relative, raw) if raw is not None else None
-        copied.append({"path": row["path"], "sha256": row.get("sha256"),
-                       "snapshot_path": target.relative_to(root).as_posix() if target else None})
-    values = dict(metadata)
-    working_outputs = {}
-    for key, (name, original, raw) in outputs.items():
-        target = _preserve(state, directory / name, raw)
-        values[key] = str(target)
-        working_outputs[key] = {"path": original, "sha256": _sha(raw)}
+    attempt = 0
+    while True:
+        name = digest if attempt == 0 else f"{digest}-recovered-{attempt}"
+        directory = ensure_directory(state, archive / name, publish_manuscript=True)
+        copied = []
+        values = dict(metadata)
+        working_outputs = {}
+        try:
+            for row, relative, raw in inputs:
+                target = _preserve(state, directory / "inputs" / relative, raw) if raw is not None else None
+                copied.append({"path": row["path"], "sha256": row.get("sha256"),
+                               "snapshot_path": target.relative_to(root).as_posix() if target else None})
+            for key, (filename, original, raw) in outputs.items():
+                target = _preserve(state, directory / filename, raw)
+                values[key] = str(target)
+                working_outputs[key] = {"path": original, "sha256": _sha(raw)}
+        except _SnapshotConflict:
+            # Keep damaged history observable. The new candidate captures
+            # independently checked live bytes in its own immutable directory.
+            attempt += 1
+            continue
+        break
     main = Path(metadata["source_path"]).resolve() if metadata.get("source_path") else None
     for row, relative, raw in inputs:
         if main is not None and root / relative == main:

@@ -793,7 +793,15 @@ async def _launch(
 async def wait(
     state: Any, job_id: str, nonce: str | None, seconds: int | None, interval: int | None
 ) -> dict:
-    initial = await status(state, job_id, nonce)
+    from core import job_wait
+    from core.research_deadline import ResearchTimeExpired, wall_window
+    initial = None
+    try:
+        async with wall_window(state):
+            initial = await status(state, job_id, nonce)
+    except ResearchTimeExpired:
+        return job_wait.deadline_observation(initial, scheduler=SCHEDULER, job_id=job_id,
+                                             submission_nonce=nonce)
     if initial.get("scheduler_phase") != "running":
         return initial
     selected = _intent_for(state, job_id, nonce)
@@ -807,11 +815,20 @@ async def wait(
         state, intent["ssh_request"]["resource_id"], initial["job_id"],
         max_wait_s=seconds, poll_interval_s=interval,
         resume_tool="wait_for_external_job", resume_arguments=arguments)
+    if observed.get("observation_cutoff"):
+        last = observed if observed.get("state") else initial
+        return {**job_wait.deadline_observation(last, scheduler=SCHEDULER,
+                                                 submission_nonce=intent["nonce"]),
+                "status": "incomplete", "wait_outcome": "research_deadline"}
     if observed.get("status") != "success":
         return observed
     # Physical completion is not scientific evidence. Reuse the existing
     # observation/freezing path before delivering the Experiment result.
-    result = await status(state, initial["job_id"], intent["nonce"])
+    try:
+        async with wall_window(state):
+            result = await status(state, initial["job_id"], intent["nonce"])
+    except ResearchTimeExpired:
+        return job_wait.deadline_observation(observed, scheduler=SCHEDULER, submission_nonce=nonce)
     if result.get("scheduler_phase") == "running":
         result["wait_outcome"] = "wait_elapsed_running"
     return result

@@ -219,8 +219,55 @@ class OpenWork:
 
 # ── 来源 1：producing 子 run 的最近一次尝试 ──────────────────────────────────
 
+@dataclass
+class _SubmissionChildren:
+    """Identify attempts by parent dispatch, even when the same author is resumed."""
+
+    submission_id: str
+    dispatch_owners: dict[str, str] = field(default_factory=dict)
+    child_owners: dict[str, str] = field(default_factory=dict)
+    pending: dict[str, str] = field(default_factory=dict)
+
+    def observe(self, event: dict, node: str) -> bool:
+        owner = event.get("work_submission_id") or event.get("submission_id") or ""
+        kind = event.get("event")
+        dispatch = event.get("dispatch_id")
+        child = event.get("child_run_id")
+        if dispatch:
+            owner = self.dispatch_owners.get(dispatch) or owner
+            self.dispatch_owners[dispatch] = owner
+            if kind == "subagent_call_start" and owner == self.submission_id:
+                self.pending[dispatch] = node
+            elif kind in _TERMINAL_CHILD_EVENTS:
+                self.pending.pop(dispatch, None)
+        if child and kind in _TERMINAL_CHILD_EVENTS:
+            self.child_owners[child] = owner
+        return not owner or owner == self.submission_id
+
+    def allows_disk_attempt(self, record) -> bool:
+        owner = self.child_owners.get(record.run_id)
+        if owner is None or record.node_type in self.pending.values():
+            # The parent may have died before collecting its child. A resumed
+            # old actor has a new dispatch, even though its directory is unchanged.
+            try:
+                with (record.state_dir / "transcript.jsonl").open("rb") as stream:
+                    for line in stream:
+                        if b'"run_start"' not in line:
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if isinstance(event, dict) and event.get("event") == "run_start":
+                            owner = self.dispatch_owners.get(event.get("parent_dispatch_id"))
+            except OSError:
+                pass
+        # Untagged legacy attempts keep their existing conservative interpretation.
+        return not owner or owner == self.submission_id
+
+
 def _scan_child_run_events(
-    state: Any, node_types: frozenset[str] | None,
+    state: Any, node_types: frozenset[str] | None, assignment: _SubmissionChildren | None = None,
 ) -> tuple[dict[str, ProducerAttempt], dict[str, int], set[str]]:
     """扫本 run 的 transcript：派过哪些 producing 子节点、每个最近一次是谁。
 
@@ -263,6 +310,8 @@ def _scan_child_run_events(
         if node_types is not None and node_type not in node_types:
             continue
         kind = str(event.get("event") or "")
+        if assignment and not assignment.observe(event, node_type):
+            continue
         if kind == "subagent_call_start":
             started[node_type] = started.get(node_type, 0) + 1
             continue
@@ -324,6 +373,7 @@ def _reconcile_with_disk(
     *,
     seen_run_ids: set[str],
     probe_node_types: frozenset[str],
+    assignment: _SubmissionChildren | None = None,
 ) -> None:
     """用磁盘上的 summary.json 校正 transcript 事件（原地改 `latest`）。
 
@@ -386,7 +436,8 @@ def _reconcile_with_disk(
         from core.naming import same_node
 
         unseen = [r for r in records
-                  if same_node(r.node_type, node_type) and r.run_id not in seen_run_ids]
+                  if same_node(r.node_type, node_type) and r.run_id not in seen_run_ids
+                  and (assignment is None or assignment.allows_disk_attempt(r))]
         if not unseen:
             continue
         cand = unseen[0]                       # load_runs 已是新→旧
@@ -399,7 +450,7 @@ def _reconcile_with_disk(
     #    summary.json 才是最终状态（同一个道理，同一个来源）。
     for node_type, attempt in list(latest.items()):
         rec = by_id.get(attempt.run_id)
-        if rec is None:
+        if rec is None or (assignment and not assignment.allows_disk_attempt(rec)):
             continue
         latest[node_type] = replace(
             attempt,
@@ -467,8 +518,10 @@ def open_work(state: Any, scope: ClosureScope) -> OpenWork:
 
     纯读：不建目录、不写状态、不问 LLM。`scope` 决定看哪些来源（见模块文档）。
     """
+    submission = getattr(state, "unattended_submission_id", "")
+    assignment = _SubmissionChildren(submission) if submission else None
     latest, started, seen_run_ids = _scan_child_run_events(
-        state, scope.producer_node_types)
+        state, scope.producer_node_types, assignment)
 
     # 防误杀的证据必须在磁盘对账**之前**定格：孤儿 run 是"补上事实"，不是"本 run
     # 派过它"。对账之后再取 set(latest) 会把项目里别的 run 派的活儿算到本 run 头上。
@@ -479,7 +532,7 @@ def open_work(state: Any, scope: ClosureScope) -> OpenWork:
     probe = (scope.producer_node_types if scope.producer_node_types is not None
              else frozenset(orchestrated))
     _reconcile_with_disk(state, latest, seen_run_ids=seen_run_ids,
-                         probe_node_types=probe)
+                         probe_node_types=probe, assignment=assignment)
 
     unresolved = tuple(sorted(
         (a for a in latest.values() if not a.resolved),

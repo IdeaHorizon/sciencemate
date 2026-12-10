@@ -217,13 +217,21 @@ def _saved_result(state, invocation):
 
 def _subject_id(state, explicit=""):
     inputs = state.hook_state.get("node_inputs") or {}
+    assignment = inputs.get("project_review_assignment") or {}
+    aid = assignment.get("artifact_id") or ""
+    if explicit and inputs.get("source_node_type") == "_project" and aid.startswith("project_material_scope__"):
+        from core.project_review_scope import material_locator_in_scope
+        return aid if material_locator_in_scope(state, aid, explicit) else None
     reference = explicit or inputs.get("artifact_id") or inputs.get("review_target") or ""
     selected = inputs.get('selected_input_ids') or state.hook_state.get('selected_input_ids')
+    manuscript_review = inputs.get("source_node_type") == "writing"
     if not reference and isinstance(selected, list) and len(selected) == 1 and isinstance(selected[0], str):
-        reference = selected[0]
+        if not manuscript_review or (state.read_artifact(selected[0]) or {}).get("type") == "manuscript":
+            reference = selected[0]
     if not reference and inputs.get('producer_run_id'):
         from core.artifact_provenance import true_producer
-        candidates = [row['id'] for row in state.list_artifacts()
+        rows = state.list_artifacts("manuscript") if manuscript_review else state.list_artifacts()
+        candidates = [row['id'] for row in rows
                       if true_producer(state.read_artifact(row['id']))[1] == inputs['producer_run_id']]
         if len(candidates) == 1:
             reference = candidates[0]
@@ -336,6 +344,10 @@ async def _submit_scientific_review(state, review: dict | str, artifact_under_re
     subject_id = _subject_id(state, artifact_under_review)
     subject = state.read_artifact(subject_id) if subject_id else None
     if not subject:
+        assignment = (state.hook_state.get("node_inputs") or {}).get("project_review_assignment") or {}
+        if assignment.get("artifact_id"):
+            return {"status": "error", "assigned_subject": assignment,
+                    "error": "This locator does not identify the assigned project review. Omit artifact_under_review to submit the opinion on its registered scope, or request a new assignment for a different subject."}
         return {"status": "error", "error": "No actual review subject; provide artifact_under_review or use the review task's artifact_id."}
     try:
         identity = _request_identity(state, invocation, subject_id)
@@ -426,11 +438,21 @@ async def _submit_scientific_review(state, review: dict | str, artifact_under_re
             "note": "Saved one scientific opinion with host-bound identities. Optional auxiliary data remain explicitly unverified and require no formatting resubmission. Missing scientific checks/old concerns remain visible; optional scores were not required or manufactured."}
 
 
-async def _record_manuscript_finding(state, artifact_under_review="", **kwargs):
+async def _record_manuscript_finding(state, artifact_under_review="", ready_for_author=False, unchecked_scope="", **kwargs):
+    from ..before_revision import with_handoff
     subject_id = _subject_id(state, artifact_under_review)
     if not subject_id:
         return {"status": "error", "error": "Select the actual assigned manuscript using artifact_under_review."}
-    return review_findings.publish(state, subject_id, **kwargs)
+    finding = review_findings.publish(state, subject_id, **kwargs)
+    return with_handoff(state, finding, ready_for_author, unchecked_scope)
+
+
+def _recover_finding(arguments, *, state, tool_call_id):
+    from ..before_revision import finding_in_current_dispatch, with_handoff
+    recovered = review_findings.recover(arguments, state=state, tool_call_id=tool_call_id)
+    if recovered and arguments.get("ready_for_author") is True and finding_in_current_dispatch(state, tool_call_id):
+        return {"result": with_handoff(state, recovered["result"], True, arguments.get("unchecked_scope"))}
+    return recovered
 
 
 register_tool(ToolDefinition(
@@ -439,10 +461,12 @@ register_tool(ToolDefinition(
     parameters_schema={"type": "object", "properties": {
         "artifact_under_review": {"type": "string", "description": "Registered manuscript ID or path when the assignment did not supply one."},
         "key": {"type": "string"}, "text": {"type": "string", "description": "State the passage, observation, and consequence."},
+        "ready_for_author": {"type": "boolean", "description": "In a pre-revision review with a waiting author, return this scoped finding now."},
+        "unchecked_scope": {"type": "string", "description": "Remaining checks or limits of this early finding."},
         "evidence_paths": {"type": "array", "items": {"type": "string"}},
         "manuscript_paths": {"type": "array", "items": {"type": "string"}}},
         "required": ["key", "text"], "additionalProperties": False},
-    allowed_node_types=["_reviewer"], interrupted_recovery=review_findings.recover),
+    allowed_node_types=["_reviewer"], interrupted_recovery=_recover_finding),
     _record_manuscript_finding)
 
 

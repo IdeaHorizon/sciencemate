@@ -296,7 +296,7 @@ def assess_cost_instrumentation(
 
     if not protocol:
         issues.append(
-            "检测到步骤级/计算成本分析诉求，但缺少 ## cost_instrumentation 段"
+            "尚未从当前材料里核实步骤级成本的采集方法"
             "（仅有 resource_estimates 粗估不够）"
         )
 
@@ -335,7 +335,7 @@ def assess_cost_instrumentation(
         reason = (
             "缺少计算开销采集方案："
             + "；".join(issues[:6])
-            + "。补 ## cost_instrumentation 后再以成本证伪。"
+            + "。成本结论取决于可追溯的实测数据。"
         )
 
     return {

@@ -625,6 +625,16 @@ async def append_session_message(
         )
         if existing:
             return existing
+    if role == "assistant" and offer_id:
+        existing_offer = await db.scalar(
+            select(SessionMessage).where(
+                SessionMessage.session_id == session_id,
+                SessionMessage.role == "assistant",
+                SessionMessage.offer_id == offer_id,
+            )
+        )
+        if existing_offer:
+            return existing_offer
     session = await db.scalar(
         select(SessionProjection)
         .where(SessionProjection.session_id == session_id)
@@ -812,9 +822,14 @@ async def _pending_approval(
             )
         ).all()
     )
-    # 最新的是 resumed → 已经答过了，状态还没追上（事件先到、状态后写）。
-    # 宁可少报一次也不要报一个已经答过的问题：后者会让人重复批准。
-    if not recent or recent[0].kind != "run.paused":
+    def _offer_id_of(payload: dict) -> str | None:
+        offer = payload.get(PAUSE_OFFER_KEY)
+        if isinstance(offer, dict) and offer.get("offer_id"):
+            return str(offer["offer_id"])
+        # 老事件把身份平铺在外层；两种形状都认，但**只认这两处**，不再猜。
+        for key in ("offer_id", "offerId"):
+            if payload.get(key):
+                return str(payload[key])
         return None
 
     # ── 同一次暂停会落好几条 `run.paused`，把它们**归并**成一份 ─────────────
@@ -827,31 +842,97 @@ async def _pending_approval(
     #                           "offer": {...}, "pauseKind", "resumable", …}
     #
     # 这里原来写的是 `max(open_pauses, key=lambda e: len(payload))` ——
-    # **拿"哪份抄件字段多"当权威**。那不是判据，那是分叉的自白：它默认"字段多的
-    # 那份一定是对的"，也默认三份说的是同一件事却从不检查。读早了（rich 那条还
-    # 没 ingest）就拿到空的，人看到一个没有命令、没有选项的审批框 ——
-    # 2026-08-11 实测拿到过 `选项: []` / `提问节点: None`。
+    # **拿"哪份抄件字段多"当权威**。现在按**呈递身份**归并：三条讲的是同一次呈递，
+    # 那就把它们合成一份，后到的补齐先到的。
     #
-    # 现在按**呈递身份**归并：三条讲的是同一次呈递，那就把它们合成一份，
-    # 后到的补齐先到的。谁字段多不再是判据，"它们是不是同一次呈递"才是。
+    # 最新的是 resumed → 正常情况下表示已经答过了，状态还没追上（事件先到、状态后写）。
+    # 宁可少报一次也不要报一个已经答过的问题：后者会让人重复批准。
     #
-    # 只在**同一个未答复的暂停**内归并（碰到 resumed 就停），不会把上一次的
-    # 问题翻出来；一旦窗口里出现了**两个不同的 offer_id**，说明呈递已经换了
-    # 一次，只认最新那一次的那几条。
-    open_pauses = []
-    for item in recent:
-        if item.kind != "run.paused":
-            break
-        open_pauses.append(item)
+    # 唯一例外：活体 worker 亲自报告 `live_offer_id` 仍挂在现场等待作答（consult_history=True）。
+    # 当一次答复尝试在 worker 侧被拒绝（例如模式变更触发 sandbox_authorization_mismatch），
+    # 平台在发 RPC 之前已经记了一条 `run.resumed`，但 worker 里的那个 pause 根本没被消费。
+    # 此时按 `live_offer_id` 精确找回那次呈递的 `run.paused` 事件，不让活卡片降级成
+    # `pause_body_unavailable`（2026-12-10 现场 52faf45d）。
+    open_pauses: list[ExecutionEvent] = []
+    if recent and recent[0].kind == "run.paused":
+        for item in recent:
+            if item.kind != "run.paused":
+                break
+            open_pauses.append(item)
+    elif consult_history and live_offer_id:
+        paused_rows = list(
+            (
+                await db.scalars(
+                    select(ExecutionEvent)
+                    .where(
+                        ExecutionEvent.run_id == run.id,
+                        ExecutionEvent.tenant_id == run.tenant_id,
+                        ExecutionEvent.session_id == run.session_id,
+                        ExecutionEvent.project_id == run.project_id,
+                        ExecutionEvent.kind == "run.paused",
+                    )
+                    .order_by(
+                        ExecutionEvent.sequence.desc(), ExecutionEvent.occurred_at.desc()
+                    )
+                    .limit(12)
+                )
+            ).all()
+        )
+        open_pauses = [
+            e for e in paused_rows
+            if _offer_id_of(dict(e.payload or {})) == live_offer_id
+        ]
+    else:
+        return None
 
-    def _offer_id_of(payload: dict) -> str | None:
-        offer = payload.get(PAUSE_OFFER_KEY)
-        if isinstance(offer, dict) and offer.get("offer_id"):
-            return str(offer["offer_id"])
-        # 老事件把身份平铺在外层；两种形状都认，但**只认这两处**，不再猜。
-        for key in ("offer_id", "offerId"):
-            if payload.get(key):
-                return str(payload[key])
+    if not open_pauses:
+        # 事件里找不到（或历史被截断），但活体 worker 点名 `live_offer_id` 时，
+        # 核对 `run.summary["pause"]` 是否正是同一张呈递；身份对得上才用，绝不猜。
+        summary_pause = (
+            dict(run.summary.get("pause"))
+            if consult_history
+            and live_offer_id
+            and isinstance(run.summary, dict)
+            and isinstance(run.summary.get("pause"), dict)
+            else None
+        )
+        if summary_pause and _offer_id_of(summary_pause) == live_offer_id:
+            offer = summary_pause.get(PAUSE_OFFER_KEY)
+            decision_id = (
+                (offer.get("decision_id") if isinstance(offer, dict) else None)
+                or summary_pause.get("decision_id")
+                or summary_pause.get("decisionId")
+            )
+            pause_kind = summary_pause.get("pauseKind") or summary_pause.get("kind")
+            reason = summary_pause.get("reason") or RunStatus.WAITING_HUMAN.value
+            return {
+                "runId": run.id,
+                "eventId": None,
+                "offerId": live_offer_id,
+                "decisionId": decision_id,
+                "reason": reason,
+                "kind": (
+                    "permission"
+                    if reason == RunStatus.WAITING_PERMISSION.value
+                    or pause_kind in {"highrisk_confirm", "permission"}
+                    else "decision"
+                    if pause_kind in {"decision_package", "decision"}
+                    else "human_input"
+                ),
+                "prompt": summary_pause.get("question") or summary_pause.get("prompt"),
+                "context": summary_pause.get("context"),
+                "options": summary_pause.get("options") or [],
+                "optionDetails": summary_pause.get("optionDetails") or summary_pause.get("option_details") or [],
+                "recommendedOptionIndex": (
+                    summary_pause.get("recommendedOptionIndex")
+                    if summary_pause.get("recommendedOptionIndex") is not None
+                    else summary_pause.get("recommended_option_index")
+                ),
+                PAUSE_OFFER_KEY: offer,
+                "askingNodeType": summary_pause.get("askingNodeType") or summary_pause.get("asking_node_type"),
+                "pauseKind": pause_kind,
+                "askedAt": None,
+            }
         return None
 
     newest_offer_id = next(

@@ -3,11 +3,12 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { ArrowRight, CircleHelp, ShieldAlert } from "lucide-react";
 import type { ChatPause } from "../types";
-import { summarizePauseFacts } from "../lib/pause-facts";
+import { extractPauseBrief, summarizePauseFacts } from "../lib/pause-facts";
 import { decisionChoiceText, decisionQuestion } from "../lib/decision-package";
 import { composeAnswer, type Answer } from "../lib/answer";
 import { nodeDisplayName } from "@/features/execution/lib/display-names";
 import { useLanguage, useT, type Language, type Phrase } from "@/shared/i18n";
+import { RichText } from "./RichText";
 
 /** 谁在问：节点的显示名（同一张节点名表）；没写是谁时就是研究助手。 */
 function nodeLabel(value: string | undefined, t: (p: Phrase) => string, lang: Language) {
@@ -88,6 +89,12 @@ export function HumanInputPrompt({
   const Icon = pause.kind === "permission" ? ShieldAlert : CircleHelp;
   const hasOptions = pause.options.length > 0;
   const facts = useMemo(() => summarizePauseFacts(pause.facts, lang), [pause.facts, lang]);
+  // 从 context 提取 1–3 行人话现状摘要（去除 ASCII 分隔线与 CLI 提示），
+  // 让用户在做选择之前就一眼明白「遇到了什么问题 / 当前产出与卡点是什么」。
+  const situationBrief = useMemo(
+    () => extractPauseBrief(pause.context, pause.kind),
+    [pause.context, pause.kind],
+  );
   // 折起来的那一栏：授权类只放待批准的那条命令本身；其它类在背景后面接上没起名字的事实
   // （`键: 值`），上游加的东西都看得到，只是不在正文里露英文字段名。
   const background = pause.kind === "permission"
@@ -149,10 +156,18 @@ export function HumanInputPrompt({
         </ul>
       )}
 
-      {/* 能操作的东西紧跟问句。原来它排在第 5 块、面板顶部往下 368px 处
-          （面板总高 578px）—— 要划过一整屏原始 payload 才看得见。 */}
+      {situationBrief && (
+        <div className="human-input-brief">
+          <span className="human-input-section-label">{t({ zh: "当前情况", en: "What happened" })}</span>
+          <RichText text={situationBrief} />
+        </div>
+      )}
+
+      {/* 能操作的东西紧跟问句与精简现状。 */}
       {hasOptions && (
-        <div className="human-input-options" role="radiogroup" aria-label={t({ zh: "可选的回答", en: "Available responses" })}>
+        <div className="human-input-choices-block">
+          <span className="human-input-section-label">{t({ zh: "请选择处理方式", en: "Choose how to proceed" })}</span>
+          <div className="human-input-options" role="radiogroup" aria-label={t({ zh: "可选的回答", en: "Available responses" })}>
           {/* 推荐项排首位：无人值守模式会自动选它，UI 上也该第一眼看见 ——
               两边呈现同一个答案，人才能预期"我不管的话会发生什么"。 */}
           {[...pause.options].sort((a, b) => Number(b.recommended) - Number(a.recommended)).map((option) => {
@@ -178,6 +193,7 @@ export function HumanInputPrompt({
               </button>
             );
           })}
+          </div>
         </div>
       )}
 

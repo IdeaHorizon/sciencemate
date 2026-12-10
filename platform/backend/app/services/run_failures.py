@@ -122,7 +122,6 @@ _FALLS_TO_GENERIC: dict[str, str] = {
     "invalid_autonomy_mode": "前端拼错了",
     "invalid_authorized_risk_classes": "前端拼错了",
     "invalid_sandbox_manifest": "后端拼错了",
-    "sandbox_authorization_mismatch": "后端与 worker 对不上：部署问题",
     # 执行目标（本机 / wsl:<发行版>）：值在接口里先核过才存，到 worker 还拼错 = 后端 bug；
     # 在跑的 attempt 不能原地换目标，前端状态过期时撞到，等这一轮结束再换即可。
     "invalid_execution_target": "后端拼错了",
@@ -174,6 +173,15 @@ _COPY: dict[str, _Copy] = {
         recovery={"zh": "核对重新呈递的操作后再批准。",
                   "en": "Inspect the renewed operation before approving it."},
         retryable=False,
+    ),
+    "sandbox_authorization_mismatch": _Copy(
+        title={"zh": "运行模式已变更，原等待中的任务已失效",
+               "en": "Operation mode changed; previous pause expired"},
+        body={"zh": "在等待期间调整了自主或授权模式，旧任务无法按新权限继续执行。",
+              "en": "The operation or authorization mode changed while waiting, so the previous attempt cannot resume under the new rules."},
+        recovery={"zh": "直接发送新消息或重新表达你的选择，系统将按当前模式从断点继续。",
+                  "en": "Send a new message or restate your choice to continue from the checkpoint under the current mode."},
+        retryable=True,
     ),
     "unconfirmed_tool_outcome": _Copy(
         title={"zh": "先核对中断的动作", "en": "Reconcile the interrupted action"},

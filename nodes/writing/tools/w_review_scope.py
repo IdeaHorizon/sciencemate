@@ -72,6 +72,17 @@ def _changed_or_unavailable_evidence(state, observations):
     return changed
 
 
+def only_response_changed(before: dict, after: dict, response: dict | None) -> bool:
+    """Compare full evidence manifests while attributing one byte change to the recorded reply."""
+    if not response or not before.get("revision") or not after.get("revision"):
+        return False
+    roles_before = {k: v for k, v in before.items() if k not in {"files", "revision"}}
+    roles_after = {k: v for k, v in after.items() if k not in {"files", "revision"}}
+    return roles_before == roles_after and _file_changes(before, after) == [{
+        "path": response["path"], "change": "modified",
+        "before_sha256": response["reviewed_sha256"], "after_sha256": response["current_sha256"]}]
+
+
 def build_review_request(state: Any, *, focus: str, paths: list[str] | None,
                          target_ids: list[str] | None, targets: list[dict], render: dict,
                          evidence: dict, revision_context: dict | None,
@@ -149,7 +160,7 @@ def build_review_request(state: Any, *, focus: str, paths: list[str] | None,
     delta["source_diff"] = {"path": str(path), "sha256": digest, "bytes": len(raw)}
     prior_targets = metadata.get("final_claim_targets") or []
     delta["affected_target_ids"] = _revision_targets(by_id, prior_targets, delta)
-    from .w_claims import revision_claim_readback
+    from .w_claims import repeated_revision_wording, revision_claim_readback
     critique = _record(state, prior["artifact_id"], prior["version"])
     opinion = json.loads(critique["content"])
     if critique["content_hash"] != prior["content_hash"] or opinion.get("review_subject") != prior["review_subject"]:
@@ -158,6 +169,9 @@ def build_review_request(state: Any, *, focus: str, paths: list[str] | None,
                                      opinion.get("final_claim_checks") or [])
     delta["prior_findings"] = {key: earlier[key] for key in
                                ("unchanged_disputed", "prior_disputed_without_exact_match")}
+    echoes = repeated_revision_wording(targets, metadata.get("final_claim_targets") or [])
+    if echoes:
+        delta["revised_wording_elsewhere"] = echoes
     if kind == "focused" and not focus and not selected_paths and not selected_ids:
         request["focus"] = "Assess the actual revision, its consequences for the argument, and previous unresolved concerns."
         selected = set(delta["affected_target_ids"])
@@ -168,6 +182,7 @@ def build_review_request(state: Any, *, focus: str, paths: list[str] | None,
         if changed:
             selected.update(by_id)  # Unchanged prose can depend on the old evidence.
         selected.update(row["target_id"] for row in earlier["unchanged_disputed"])
+        selected.update(row["target_id"] for row in echoes)
         for concern in revision_context.get("prior_concerns") or []:
             original = concern.get("contradicted_claim") or {}
             target = by_id.get(original.get("target_id"))

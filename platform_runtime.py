@@ -4045,6 +4045,7 @@ class PlatformSession:
         before_artifacts = _artifact_snapshot(self.base_dir)
         self.state.append_transcript(
             "platform_request_start",
+            **({"research_deadline": self.state.research_deadline} if getattr(self.state, "research_deadline", None) else {}),
             request_id=request_id,
             project_id=self.project_id,
             operation=operation,
@@ -4088,9 +4089,15 @@ class PlatformSession:
             # （等后台子节点、turn 逃逸、answer 逃逸），只接通了第一处：人切了
             # 「连续」，调度器自己的 post-node 决策卡照样每张停下问人
             # （2026-09-09 node20，09:38 / 09:47 / 16:04 / 16:07）。
-            resumed = await self._auto_resume_pauses()
-            if resumed is not None:
-                status, final_text = resumed
+            from core.research_deadline import closing, finish_session, ResearchTimeExpired
+            try:
+                if closing(self.state):
+                    raise ResearchTimeExpired()
+                resumed = await self._auto_resume_pauses()
+                if resumed is not None:
+                    status, final_text = resumed
+            except ResearchTimeExpired:
+                status, final_text = "incomplete", await finish_session(self.state, self.messages)
         # 只读约束在场时回复末尾附三类改动（#973）。答复暂停后续跑出来的回复
         # 不经过 run_turn，只经过这里；append_statement 幂等（两处都调），
         # 空回复（停在问题上）原样返回。
@@ -4098,7 +4105,9 @@ class PlatformSession:
 
         final_text = append_statement(self.state, final_text)
         from core.closing_manifest import append_to_reply
-        final_text = append_to_reply(self.state, final_text)
+        from core.research_deadline import closing
+        if status != "incomplete" or not closing(self.state):
+            final_text = append_to_reply(self.state, final_text)
         chat._save_conversation(self.state, self.messages)
         # ── 无界等待之前必须先落盘（RFC D12 硬不变量）───────────────────────
         #
@@ -4666,6 +4675,7 @@ class PlatformSession:
 
         import chat
         from core.session_driver import next_action
+        from core.research_deadline import ResearchTimeExpired, remaining, finish_session
 
         # next_action 的第一道判据是 `_continuous_running(state)`，为假立刻 stop。
         # 打开的是**自动续轮**，不是档位。
@@ -4676,6 +4686,8 @@ class PlatformSession:
         # 下一次派发的 `declare_authorization` 又按真实档位改回来：两个写者方向
         # 相反，谁最后写谁赢。两件事现在各有各的名字，这里只碰续轮那一个。
         previous_loop = self.state.hook_state.get("continuous_loop")
+        previous_assignment = getattr(self.state, "unattended_submission_id", "")
+        self.state.unattended_submission_id = request_id
         chat._set_continuous_loop(self.state, True)
 
         # 档位不在这里施加。
@@ -4711,7 +4723,7 @@ class PlatformSession:
                 turns = 1
                 while turns < max_turns:
                     status = str(result.get("status") or "")
-                    if status == "paused":
+                    if status == "paused" or status == "incomplete":
                         # 高风险确认之类：必须回到人手上。这不是失败，是设计。
                         break
                     action = await next_action(
@@ -4729,6 +4741,8 @@ class PlatformSession:
                             reason=action.reason,
                             phase=str((action.extra or {}).get("phase") or ""),
                             detail=str((action.extra or {}).get("detail") or ""))
+                        if action.reason == "research_deadline":
+                            raise ResearchTimeExpired()
                         break
                     if action.delay_s > 0:
                         # ── 停靠也要自报（RFC D10 活动维）────────────────────────
@@ -4756,7 +4770,10 @@ class PlatformSession:
                         #
                         # 「机制存在但没接到路径」的反面：发到一个没人听的口子上，
                         # 和不发是一回事，而且更难发现 —— 代码里明明写着 emit。
-                        _until = _time.time() + action.delay_s
+                        remaining_seconds = remaining(self.state)
+                        wait = (min(action.delay_s, max(remaining_seconds, 0))
+                                if remaining_seconds is not None else action.delay_s)
+                        _until = _time.time() + wait
                         _why = getattr(action, "reason", "") or "unattended_recheck_backoff"
                         # 停靠的结构化事实（第几次复查、下次复查时刻）跟着走 ——
                         # 只给一个词，读的人还是得去翻 worker 的 transcript。
@@ -4768,7 +4785,7 @@ class PlatformSession:
                         self.state.append_transcript(
                             "worker_parked",
                             until_epoch=round(_until),
-                            delay_s=round(action.delay_s),
+                            delay_s=round(wait),
                             why=_why,
                             turn=turns,
                             **({"park": _park} if _park else {}),
@@ -4786,7 +4803,7 @@ class PlatformSession:
                                         **({"park": _park} if _park else {})},
                             )
                         # 「最长别叫我」，不是「必须睡够」：收件箱来件即醒（D12）。
-                        if await self._park_until_woken(action.delay_s):
+                        if await self._park_until_woken(wait):
                             self.state.append_transcript(
                                 "unattended_wake_early",
                                 turn=turns,
@@ -4813,17 +4830,26 @@ class PlatformSession:
                                 self.state.append_transcript(
                                     "unattended_loop_stopped",
                                     turn=turns, reason=action.reason)
+                                if action.reason == "research_deadline":
+                                    raise ResearchTimeExpired()
                                 break
                     turns += 1
                     result = await self.turn(request_id, action.prompt)
                 else:
                     self.state.append_transcript(
                         "unattended_loop_bounded", turns=turns, max_turns=max_turns)
+        except ResearchTimeExpired:
+            result = await self._operation_end(
+                operation="run_unattended", status="incomplete",
+                final_text=await finish_session(self.state, self.messages),
+                before_artifacts=_artifact_snapshot(self.base_dir), tokens_used_before=self.state.tokens_used,
+            )
         except BaseException as exc:
             await self._operation_error("run_unattended", exc)
             raise
         finally:
             self._suppress_terminal_result = False
+            self.state.unattended_submission_id = previous_assignment
             # 复位自动续轮：这次调用结束后，同一个 session 上的**交互式**
             # 轮次不该继承"自己往下跑"的语义。档位不动 —— 它是会话的属性，
             # 由库里那一行说了算，不随一次 RPC 起落。
@@ -4919,6 +4945,8 @@ class PlatformSession:
                 if run_id:
                     pause_registry.release_driver(run_id)
 
+        from core.research_deadline import closing, finish_session, ResearchTimeExpired
+        from core import cancellation
         try:
             # `answer` 与 `turn` 一样能跑几小时的长活 —— 人答完一个 pause 之后，
             # 节点就在**这一次 answer 里面**继续跑（实测：一次 1750 万 token 的
@@ -4930,6 +4958,8 @@ class PlatformSession:
             # 只不过停止靠"根本不入队"绕开了队列，**消息还留在队列里**，
             # 于是同一个"谁来取"的洞原样落在消息上。
             async with self._inbox_consumer():
+                if closing(self.state):
+                    raise ResearchTimeExpired()
                 dialogue_only = False
                 final_text = ""
                 if choice is None:
@@ -4937,9 +4967,10 @@ class PlatformSession:
 
                     selection = exact_pause_answer(pending.pause_event, answer)
                     if selection is None:
-                        selection, final_text = await discuss_pause(
-                            self.state, self.harness, self.client, pending.pause_event, answer,
-                        )
+                        with cancellation.bind_run(self.state):
+                            selection, final_text = await discuss_pause(
+                                self.state, self.harness, self.client, pending.pause_event, answer,
+                            )
                     if selection is None:
                         dialogue_only = True
                     elif isinstance(selection, dict):
@@ -4965,6 +4996,12 @@ class PlatformSession:
                 before_artifacts=before,
                 tokens_used_before=tokens_used_before,
                 dialogue_only=dialogue_only,
+            )
+        except ResearchTimeExpired:
+            return await self._operation_end(
+                operation="answer", status="incomplete",
+                final_text=await finish_session(self.state, self.messages),
+                before_artifacts=before, tokens_used_before=tokens_used_before,
             )
         except BaseException as exc:
             await self._operation_error("answer", exc)
@@ -5186,6 +5223,9 @@ async def serve_jsonl(
         assert session is not None
         try:
             binding = raw.get("app_binding") or {}
+            # Queue admission cannot update the deadline of the turn still running.
+            if op in {"turn", "run_unattended"} or (op == "answer" and binding):
+                session.state.research_deadline = binding.get("research_deadline")
             if binding.get("run_id"):
                 session.state.platform_run_id = binding["run_id"]
                 if op in {"turn", "run_unattended"} and raw.get("cancelled_run_ids"):

@@ -113,7 +113,7 @@ async def test_a_hash_string_or_partial_coordinate_match_is_not_a_duplicate_proo
 
 
 @pytest.mark.asyncio
-async def test_a_missing_one_of_multiple_sources_keeps_the_whole_full_slot(tmp_path):
+async def test_a_missing_read_keeps_its_excerpt_and_the_other_remains_in_its_live_result(tmp_path):
     state, source, harness, messages, _, _ = await _prepared(tmp_path)
     second = source.parent / "other.txt"
     second.write_text("Different comparison group and uncertainty. " * 30)
@@ -122,8 +122,13 @@ async def test_a_missing_one_of_multiple_sources_keeps_the_whole_full_slot(tmp_p
     await _refresh(state, harness, messages)
     first = next(i for i, m in enumerate(messages) if m.role == "tool" and m.tool_call_id == "source-read")
     messages[first] = replace(messages[first], content="[old result no longer in this working view]")
-    assert _project(state, harness, messages) is messages
-    assert len(_snapshot(messages)[0]["source_excerpts"]) == 2
+    sent = _project(state, harness, messages)
+    excerpts = _snapshot(sent)[0]["source_excerpts"]
+    assert len(excerpts) == 2 and all("content" in r for r in _snapshot(messages)[0]["source_excerpts"])
+    live = next(r for r in excerpts if r["path"] == str(second))
+    missing = next(r for r in excerpts if r["path"] != str(second))
+    assert live["live_tool_call_id"] == "other-read" and "content" not in live
+    assert missing["content"] and "live_tool_call_id" not in missing
 
 
 @pytest.mark.asyncio
@@ -308,3 +313,34 @@ async def test_normal_checkpoint_reopen_rebuilds_proof_and_keeps_canonical_sourc
     row = _snapshot(outcome.messages)[0]["source_excerpts"][0]
     assert row["content"] == original["content"] and row["result_ref"] == reference
     assert (state.root / "tool_results.jsonl").read_bytes() == receipts
+
+
+@pytest.mark.asyncio
+async def test_compact_navigation_keeps_all_revision_coordinates_and_external_reads(tmp_path):
+    from nodes.writing.source_context import pack_source_navigation, unpack_source_navigation
+
+    state, first, harness, messages, _, original = await _prepared(tmp_path)
+    other = first.parent / "other.txt"
+    other.write_text("Control data for the original comparison. " * 12)
+    payload = await w_author._read_writing_source(state, str(other))
+    _append_read(state, messages, payload, call_id="control-source")
+    first.write_text("Contradictory new measurement. " * 20)
+    changed = await w_author._read_writing_source(state, str(first))
+    _append_read(state, messages, changed, call_id="corrected-source")
+    await _refresh(state, harness, messages)
+    full, slot = _snapshot(messages)
+    encoded = json.loads(framework_notice_body(slot).partition("\n")[2])
+    assert encoded["source_navigation"]["project_root"] == str(state.project_worktree)
+    assert any(r["current_source_sha256"] != r["source_sha256"] for r in full["source_excerpts"])
+    assert {r["content"] for r in full["source_excerpts"]} == {changed["content"], original["content"], payload["content"]}
+    full["reading_errors"] = [{"path": "/unrelated/file", "observation": "unknown"}]
+    assert unpack_source_navigation(pack_source_navigation(full, state.project_worktree)) == full
+    assert all("result_ref" in r and "offset" in r for r in full["source_excerpts"])
+    sent = _project(state, harness, messages)
+    assert next(m for m in sent if m.tool_call_id == "corrected-source" and m.role == "tool").content == next(
+        m for m in messages if m.tool_call_id == "corrected-source" and m.role == "tool").content
+
+    state.node_type = "_reviewer"
+    await _refresh(state, harness, messages)
+    _, reviewer_slot = _snapshot(messages)
+    assert "source_navigation" not in json.loads(framework_notice_body(reviewer_slot).partition("\n")[2])

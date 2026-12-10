@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from core.ledger import LEDGER_RELATIVE, RecordStore, workspace_store, write_record
+from core.ledger import LEDGER_RELATIVE, RecordStore, indexed_ledger_reads, workspace_store, write_record
 from core.state import State
 
 
@@ -57,6 +57,39 @@ def _freeze(state: State, artifact_id: str) -> Path:
     """最小化冻结（等价 freeze_artifact 的核心：账本一行 freeze，文件不动）。"""
     state.mark_frozen(artifact_id, {})
     return state.find_artifact_path(artifact_id)
+
+
+def test_indexed_review_reads_track_replacement_and_keep_records_isolated(state, monkeypatch):
+    record = state.save_artifact("analysis_report", "study", "first",
+                                 metadata={"nested": {"tags": ["one"]}})
+    aid = record["id"]
+    first = state.read_deposited_artifact(aid)
+    state.save_artifact("analysis_report", "study", "second")
+    store = state._run_store()
+    opened = []
+    original = RecordStore.body_for_save
+
+    def observe(self, head, row):
+        opened.append(row["version"])
+        return original(self, head, row)
+
+    monkeypatch.setattr(RecordStore, "body_for_save", observe)
+    with indexed_ledger_reads():
+        vintage = state.artifact_version(aid, 1)
+        assert vintage["content"] == first["content"]
+        vintage["metadata"]["nested"]["tags"].clear()
+        assert state.artifact_version(aid, 1)["metadata"]["nested"]["tags"] == ["one"]
+        assert opened == [1, 1]
+        state.save_artifact("analysis_report", "study", "third")
+        assert state.read_artifact(aid)["version"] == 3
+        state.find_artifact_path(aid).write_text("edited in place", encoding="utf-8")
+        assert state.read_artifact(aid)["content"] == "edited in place"
+        previous = store.ledger_path.with_suffix(".previous")
+        store.ledger_path.rename(previous)
+        store.ledger_path.write_text("", encoding="utf-8")
+        assert state.artifact_version(aid, 1) is None
+        previous.replace(store.ledger_path)
+        assert state.artifact_version(aid, 1)["content"] == "first"
 
 
 # ── 身份与版本 ──────────────────────────────────────────────────────────────

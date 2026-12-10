@@ -547,3 +547,24 @@ def test_grade_only_does_not_report_a_requested_escalation():
     for action in ("redirect_upstream", "escalate_to_human", "abort"):
         assert any("介入" in issue for issue in w_deliver.review_consistency(
             {**opinion, "recommended_action": {"action": action}}))
+
+
+def test_locate_printed_claims_uses_case_insensitive_literals_across_line_breaks(tmp_path):
+    state = _state(tmp_path)
+    _rendered(state)
+    from nodes.writing.tools.w_common import paper_dir
+    folder = paper_dir(state)
+    text = "Method 1.37% versus 1x37%.\nThe effect\nsize was small.\fLast page repeats 1.37% twice: 1.37%."
+    (folder / "pages.txt").write_text(text)
+    from nodes.writing.tools.w_deliver import file_sha
+    report = json.loads((folder / "render_report.json").read_text())
+    report["pages_sha256"] = file_sha(folder / "pages.txt")
+    (folder / "render_report.json").write_text(json.dumps(report))
+    result = asyncio.run(w_render._read_pages(state, phrases=["1.37%", "effect size", "absent"]))
+    assert result["status"] == "success" and result["pdf_sha256"] == report["pdf_sha256"]
+    first, second, absent = result["matches"]
+    assert first["pages"] == [{"page": 1, "count": 1}, {"page": 2, "count": 2}]
+    assert second["sample_passages"][0]["page"] == 1 and not absent["pages"]
+    assert result["visual_review"] == "unverified"
+    (folder / "pages.txt").write_text("Stale text")
+    assert asyncio.run(w_render._read_pages(state, phrases=["stale"]))["status"] == "error"

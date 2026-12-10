@@ -23,7 +23,7 @@
 .page-fills-height { display: flex; flex-direction: column; min-height: 100%; }
 .page-fills-height > .session-canvas-split { flex: 1 1 auto; min-height: 0; }
 
-.workspace-panel-tabbar { display: flex; align-items: center; gap: 6px; min-height: 30px; margin-bottom: 6px; border-bottom: 1px solid var(--color-border); }
+.workspace-panel-tabbar { display: flex; align-items: center; gap: 6px; min-height: 30px; margin-bottom: 6px; border-bottom: 1px solid var(--color-hairline); }
 .workspace-panel-tabs { display: flex; flex: 1 1 auto; min-width: 0; gap: 2px; overflow-x: auto; scrollbar-width: none; }
 .workspace-panel-tabs::-webkit-scrollbar { display: none; }
 
@@ -89,7 +89,7 @@
  * 主题下会变成"什么都没有"。 */
 .file-preview-image {
   display: grid; place-items: center; min-height: 120px; padding: 8px;
-  border: 1px solid var(--color-border); border-radius: 8px;
+  border: 1px solid var(--color-hairline); border-radius: 10px;
   background:
     repeating-conic-gradient(var(--color-bg-subtle) 0 25%, transparent 0 50%) 0 0 / 16px 16px;
 }
@@ -99,13 +99,13 @@
  * 结果是 PDF 只露出一条缝。 */
 .file-preview-frame {
   width: 100%; height: 100%; min-height: 420px;
-  border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-bg);
+  border: 1px solid var(--color-hairline); border-radius: 10px; background: var(--color-bg);
 }
 
 .file-preview-text { font-size: var(--font-size-meta); }
 .file-preview-text pre {
   margin: 0; padding: 10px 12px; overflow-x: auto;
-  border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-bg-subtle);
+  border: 1px solid var(--color-hairline); border-radius: 10px; background: var(--color-bg-subtle);
 }
 .file-preview-text pre code { font-size: var(--font-size-caption); line-height: 1.6; white-space: pre; }
 .file-preview-fallback { padding: 14px 2px; color: var(--color-fg-subtle); font-size: var(--font-size-meta); }

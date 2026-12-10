@@ -22,16 +22,20 @@ def _digest(value: Any) -> str:
 def _record(state: Any, artifact_id: str, version: int | None = None) -> dict:
     from core.ledger import sha256_text
 
-    record = state.read_artifact(artifact_id)
+    read = getattr(state, "read_deposited_artifact", state.read_artifact)
+    record = read(artifact_id)
     if version is not None and (record or {}).get("version") != version:
-        record = next((row for row in state.artifact_versions(artifact_id)
-                       if row.get("version") == version), None)
+        one_version = getattr(state, "artifact_version", None)
+        record = (one_version(artifact_id, version) if callable(one_version)
+                  else next((row for row in state.artifact_versions(artifact_id)
+                             if row.get("version") == version), None))
     if not record or record.get("content_hash") != sha256_text(record.get("content") or ""):
         raise ValueError(f"Missing or changed artifact bytes: {artifact_id}")
     return {**record, "id": artifact_id}
 
 
-def native_critique(state: Any, artifact_id: str, version: int | None = None) -> tuple[dict, dict]:
+def native_critique(state: Any, artifact_id: str, version: int | None = None, *,
+                    allow_project_manuscript: bool = False) -> tuple[dict, dict]:
     from core.artifact_provenance import true_producer
 
     record = _record(state, artifact_id, version)
@@ -45,8 +49,9 @@ def native_critique(state: Any, artifact_id: str, version: int | None = None) ->
         raise ValueError("Previous native review must contain an object")
     metadata = record.get("metadata") or {}
     subject = payload.get("review_subject") or {}
-    if (payload.get("_composed_by") != "compose_review_critique"
-            or metadata.get("source_node_type") != "writing"
+    project_review = allow_project_manuscript and metadata.get("source_node_type") == "_project"
+    if (not isinstance(subject, dict) or payload.get("_composed_by") != "compose_review_critique"
+            or (metadata.get("source_node_type") != "writing" and not project_review)
             or metadata.get("review_subject") != subject
             or metadata.get("artifact_under_review") != subject.get("artifact_id")
             or metadata.get("manuscript_scope") != payload.get("manuscript_scope")):
@@ -54,6 +59,13 @@ def native_critique(state: Any, artifact_id: str, version: int | None = None) ->
     previous_subject = _record(state, subject.get("artifact_id") or "", subject.get("version"))
     if previous_subject.get("type") != "manuscript" or previous_subject["content_hash"] != subject.get("content_hash"):
         raise ValueError("Previous review subject does not match its immutable content binding")
+    if project_review:
+        scope = payload.get("manuscript_scope") or {}
+        if (not isinstance(scope, dict) or type(subject.get("version")) is not int
+                or true_producer(previous_subject)[0] != "writing" or not state.session_id
+                or scope.get("session_id") != state.session_id or scope.get("project_id") != state.project_id
+                or (previous_subject.get("metadata") or {}).get("manuscript_scope") != scope):
+            raise ValueError("Project opinion does not address this session's native Writing manuscript")
     return record, payload
 
 
@@ -318,7 +330,9 @@ def prepare_revision_context(state: Any, *, scope: dict, snapshot_dir: Path,
 def subject_context(state: Any, artifact_id: str) -> tuple[dict, dict]:
     subject = _record(state, artifact_id)
     metadata = subject.get("metadata") or {}
-    context = _validated_context(state, subject)
+    from core.ledger import indexed_ledger_reads
+    with indexed_ledger_reads():
+        context = _validated_context(state, subject)
     for item in [context.get("prior_critique_snapshot"), context.get("author_response"),
                  context.get("unverified_inherited_report_snapshot"),
                  ((metadata.get("review_request") or {}).get("revision_delta") or {}).get("source_diff")]:
@@ -418,22 +432,50 @@ def assessment_summary(state: Any, subject_id: str, assessments: list[dict], che
     return revision, coverage
 
 
+def _current_concerns(context: dict, native: dict, assessments: list[dict]) -> list[dict]:
+    """Check fresh references; bind carried references to the frozen dialogue that supplied them."""
+    carried = carry_unassessed_concerns(context, [], assessments)
+    previous = {row["revision_origin"]["prior_concern_id"]: row for row in carried}
+    judgments = {row.get("prior_concern_id"): row for row in assessments}
+    current = []
+    for row in native.get("concerns") or []:
+        if not isinstance(row, dict):
+            continue
+        origin = row.get("revision_origin") or {}
+        key = origin.get("prior_concern_id") if isinstance(origin, dict) else None
+        old = previous.get(key)
+        if old and old["revision_origin"] == origin:
+            expected = {**old, "concern_id": row.get("concern_id")}
+            if expected == row:
+                continue
+            # Older builders copied the prior citations and its flag into a
+            # maintained concern. The signed reassessment has its own references.
+            judgment = judgments.get(key) or {}
+            if judgment.get("disposition") in {"maintained", "unverified"} and judgment.get("rationale"):
+                expected["description"] = judgment["rationale"]
+                expected.pop("unassessed_in_current_review", None)
+                if expected == {k: v for k, v in row.items() if k != "unassessed_in_current_review"}:
+                    continue
+        current.append(row)
+    return current
+
+
 def validate_review_references(state: Any, native: dict) -> list[str]:
     """Recheck declared current evidence at delivery; historical critique is not approval."""
     from core.review_reuse import _file_hash
 
     errors = []
+    dialogue = {}
     try:
         # Finalizing a critique must not end the immutable dialogue's lifetime.
         # The author's editable response may change for a later round, while
         # the exact response/prior snapshots actually reviewed remain bound
         # through submission and completion by this shared admission path.
-        subject_context(state, (native.get("review_subject") or {}).get("artifact_id") or "")
+        _, dialogue = subject_context(state, (native.get("review_subject") or {}).get("artifact_id") or "")
     except (ValueError, OSError, TypeError) as exc:
         errors.append(f"Review subject or frozen revision dialogue is no longer valid: {exc}")
-    rows = (((native.get("revision_review") or {}).get("assessments") or [])
-            + (native.get("final_claim_checks") or [])
-            + [row for row in native.get("concerns") or [] if isinstance(row, dict)])
+    assessments = (native.get("revision_review") or {}).get("assessments") or []
+    rows = assessments + (native.get("final_claim_checks") or []) + _current_concerns(dialogue, native, assessments)
     for row in rows:
         for reference in row.get("references") or []:
             if not isinstance(reference, dict):

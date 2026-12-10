@@ -1,10 +1,11 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowDown } from "lucide-react";
 import { cn } from "@/shared/ui";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
 import { RichText } from "./RichText";
+import { isBlankUserMessage, redundantOfferBodyIds } from "../lib/chat-message-hygiene";
 import type { ChatMessage, ArtifactLinkContext } from "../types";
 import { useT } from "@/shared/i18n";
 
@@ -74,6 +75,7 @@ export function ChatMessages({
   const contentRef = useRef<HTMLDivElement>(null);
   const [showJump, setShowJump] = useState(false);
   const followActiveRun = interfaceSettings.follow_active_run;
+  const redundantOfferIds = useMemo(() => redundantOfferBodyIds(messages), [messages]);
   useLayoutEffect(() => {
     const viewport = messagesRef.current;
     const content = contentRef.current;
@@ -125,8 +127,10 @@ export function ChatMessages({
         <div className="chat-transcript-content" ref={contentRef}>
           {messages.map((m) => {
             const accessory = renderMessageAccessory?.(m);
-            const bodyOwned = Boolean(accessory) && Boolean(bodyOwnedByAccessory?.(m));
+            const suppressBody = isBlankUserMessage(m) || redundantOfferIds.has(m.id);
+            const bodyOwned = suppressBody || (Boolean(accessory) && Boolean(bodyOwnedByAccessory?.(m)));
             const systemRunOwnedByCanonicalActivity = m.role === "system" && Boolean(accessory);
+            if (suppressBody && !accessory) return null;
             return (
               <div
                 key={m.id}

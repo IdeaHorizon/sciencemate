@@ -9,12 +9,12 @@ from core.llm import LLMMessage, LLMResponse
 from core.loop_hooks import HookContext, LoopHook, register_loop_hook
 from core import tool_registry
 
+from nodes.analysis import assessment_window
 from nodes.analysis.json_tool_args import (
     normalize_prereg_metadata,
     parse_tool_arguments,
     sanitize_message_tool_calls,
 )
-from nodes.analysis.artifact_recovery import recover_missing_artifacts
 
 log = logging.getLogger("analysis.runtime_trace")
 
@@ -145,30 +145,14 @@ def _runtime_trace_on_end(ctx: HookContext, loop_result: Any) -> None:
     )
 
 
-def _artifact_recovery_on_end(ctx: HookContext, loop_result: Any) -> None:
-    recovered = recover_missing_artifacts(ctx.state)
-    if recovered:
-        log.info(
-            "artifact_recovery: 补保存 %d 个 artifact (run=%s)",
-            len(recovered),
-            ctx.state.run_id,
-        )
-        ctx.state.append_transcript(
-            "artifact_recovery",
-            recovered=[{k: v for k, v in r.items() if k in ("artifact_type", "id", "staged_file")} for r in recovered],
-        )
-
-
 async def _auto_validation_on_end(ctx: HookContext, _loop_result: Any) -> None:
     """Observe the delivered state once; neither old success nor failure authorizes it."""
     if ctx.harness.node_type != "analysis":
         return
 
     # 至少要有一类核心产物，否则空跑无意义
-    if not (
-        ctx.state.list_artifacts("pre_registration")
-        or ctx.state.list_artifacts("research_plan")
-    ):
+    if not any(ctx.state.list_artifacts(kind, own_only=True)
+               for kind in ("pre_registration", "research_plan", "analysis_report")):
         return
 
     from nodes.analysis.tools.output_validator import _validate_analysis_outputs
@@ -186,8 +170,9 @@ async def _auto_validation_on_end(ctx: HookContext, _loop_result: Any) -> None:
         return
     ctx.state.append_transcript(
         "analysis_auto_validation",
-        passed=bool(result.get("passed")),
+        passed=result.get("passed"),
         failed_checks=(result.get("failed_checks") or [])[:20],
+        unverified_checks=result.get("unverified_checks") or [],
         artifact_id=result.get("artifact_id"),
         workflow_blocking=False,
         reason="delivered_state_observation",
@@ -285,7 +270,7 @@ def _missing_outputs_nudge_on_turn_start(ctx: HookContext) -> list[LLMMessage] |
             notes.append(
                 "[analysis] 上一轮 LLM 输出被截断，以下必需产出仍缺失："
                 f"{sorted(missing)}。"
-                " research_plan 若 audit 已通过应已自动保存；"
+                " 需要正式交付计划时请显式保存所采纳的草稿；审计只读取所选内容。"
                 " overview 请用 stage_analysis_draft → "
                 "save_artifact(content_from_file=<返回的 staged_file>)，"
                 " **禁止 content_b64  inline 大正文**。"
@@ -550,8 +535,7 @@ register_loop_hook(
 register_loop_hook(
     LoopHook(
         name="artifact_recovery",
-        description="loop 结束时从 audit 草稿/transcript 补保存缺失的 research_plan。",
-        on_end=_artifact_recovery_on_end,
+        description="Legacy profile entry; durable drafts remain available for explicit submission.",
     )
 )
 
@@ -564,9 +548,7 @@ register_loop_hook(
     LoopHook(
         name="analysis_auto_validation",
         description=(
-            "loop 结束时若未通过 validate_analysis_outputs，自动补跑自检，"
-            "写入 analysis_output_validation 供框架 mechanical QC 判定 "
-            "（防 required artifacts 齐但审计失败仍标 completed）。"
+            "Observe this run's submitted analysis once and record any unresolved checks."
         ),
         on_end=_auto_validation_on_end,
     )
@@ -576,9 +558,7 @@ register_loop_hook(
     LoopHook(
         name="truncation_nudge",
         description=(
-            "截断 / capital_basis / overview 卡住，以及 completion gate 未闭合"
-            "（缺 required 或 validate 未过）时注入 system 催促；"
-            "额外 audit 不得优先于完成闸。"
+            "Recover missing requested outputs after truncation or a failed legacy protocol operation."
         ),
         on_turn_start=_missing_outputs_nudge_on_turn_start,
     )
@@ -668,23 +648,36 @@ def _research_state_snapshot_baseline(ctx) -> None:
 
 def _analysis_round_on_turn_start(ctx) -> list | None:
     _research_state_snapshot_baseline(ctx)
-    return _analysis_round_briefing(ctx) or None
+    return ((_analysis_round_briefing(ctx) or []) + assessment_window.prior_direction_context(ctx.state)
+            + (assessment_window.offer(ctx) or [])) or None
 
 
 def _return_requested_assessment(ctx):
     state = ctx.state
-    if (state.hook_state.get("node_inputs") or {}).get("return_artifact") != "scientific_assessment":
+    inputs = assessment_window.assignment(state)
+    pending = assessment_window.pending_studies(state)
+    direction_requested = inputs.get("reconsider_direction") is True
+    if not (pending or direction_requested or inputs.get("return_artifact") == "scientific_assessment"):
         return None
-    from core.artifact_provenance import true_producer
-    record = state.read_artifact("analysis_report__scientific_assessment_" + state.run_id)
-    if record and true_producer(record) == ("analysis", state.run_id):
+    from nodes.analysis.tools.scientific_assessment import current_assessment_record
+    record = current_assessment_record(state)
+    metadata = (record or {}).get("metadata") or {}
+    pending = assessment_window.pending_studies(state, metadata)
+    need_direction = direction_requested and not metadata.get("direction_choice") and not assessment_window.unresolved_opinion(metadata)
+    if record and not (pending or need_direction):
         return None
-    # Core offers this handoff once. Preserve the preceding prose and actual
-    # computations even if a model cannot return an explicit answer.
-    return [LLMMessage(role="system", content=(
-        "Writing requested the actual adjudication. Use report_scientific_assessment now to return the "
-        "reasoned answer already reached, the actual supporting outputs and remaining uncertainty. "
-        "If the evidence is insufficient, return that limit. Reuse the existing work."))]
+    instructions = []
+    if pending:
+        instructions.append("Interpret your actual returned comparisons together. Attach the applicable "
+                            "study_dispatch_ids: " + ", ".join(pending) + ". A partial or failed study can leave the question open.")
+    if need_direction:
+        instructions.append("The caller requested a decision about the research direction. Include direction_choice: "
+                            "compare the current path with a genuinely different scientific question, strategy or stopping, "
+                            "using the finding and what each route could teach within the authorized scope.")
+    if not instructions:
+        instructions.append("Writing requested the actual adjudication and the supporting evidence.")
+    instructions.append("Use report_scientific_assessment to return the answer from existing work and its limits.")
+    return [LLMMessage(role="system", content=" ".join(instructions))]
 
 
 register_loop_hook(
@@ -695,6 +688,7 @@ register_loop_hook(
             "experiment 新产物），提供现有研究状态；未变化时不强迫增加版本。"
         ),
         on_turn_start=_analysis_round_on_turn_start,
+        on_turn_end=assessment_window.observe,
         on_before_finish=_return_requested_assessment,
     )
 )

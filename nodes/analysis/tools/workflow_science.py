@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .workflow_graph import extract_mermaid_block, parse_task_tables
+from .workflow_graph import extract_mermaid_block, normalize_step_id, parse_task_tables, step_id_column
 
 _TABLE_ROW_RE = re.compile(r"^\s*\|(.+)\|\s*$")
 _SUPERCELL_RE = re.compile(
@@ -34,7 +34,6 @@ _PRIMITIVE_LABELS = frozenset({
     "1x1x1", "1×1×1", "minimal", "default",
 })
 _MIN_RATIONALE_LEN = 12
-_MIN_STEP_DETAIL_LEN = 6
 
 
 @dataclass
@@ -102,11 +101,6 @@ def _find_column(cells: list[str], keywords: tuple[str, ...]) -> int | None:
     return None
 
 
-def _is_step_table_header(cells: list[str]) -> bool:
-    joined = " ".join(cells).lower()
-    return "step id" in joined or "step_id" in joined or "步骤" in joined
-
-
 def _is_bridge_task(task_type: str) -> bool:
     return bool(_BRIDGE_TASK_RE.search(task_type or ""))
 
@@ -129,11 +123,14 @@ def _model_scope_has_inline_rationale(raw: str) -> bool:
 
 
 def _step_has_traceability(row: TaskRowScience) -> bool:
-    return (
-        _has_substantive_text(row.key_params, min_len=_MIN_STEP_DETAIL_LEN)
-        or _has_substantive_text(row.output_col, min_len=_MIN_STEP_DETAIL_LEN)
-        or _has_substantive_text(row.falsifier_col, min_len=_MIN_STEP_DETAIL_LEN)
-    )
+    # A short artifact name, numerical setting or reference to another step may
+    # be fully traceable. This check can detect empty fields, not judge science
+    # by how many characters a language uses.
+    for value in (row.key_params, row.output_col, row.falsifier_col):
+        value = (value or "").strip().strip("`*").lower()
+        if value not in {"tbd", "todo", "n/a", "na", "none", "待定", "无"} and re.search(r"\w", value):
+            return True
+    return False
 
 
 def _combined_rationale(row: TaskRowScience) -> str:
@@ -175,15 +172,18 @@ def parse_task_rows_for_science(content: str, stats: dict | None = None,
             idx += 1
             continue
         header_cells = [c.strip() for c in row_match.group(1).split("|")]
-        if not _is_step_table_header(header_cells):
+        id_col = step_id_column(header_cells)
+        if id_col is None:
             idx += 1
             continue
 
         type_col = _find_column(header_cells, ("任务类型", "task type", "task_type", "类型"))
+        if type_col is None:
+            type_col = next((i for i, cell in enumerate(header_cells) if cell.lower() in {"task", "任务"}), None)
         scope_col = _find_column(header_cells, (
             "超胞", "supercell", "cell", "模型", "model", "system", "离散",
         ))
-        param_col = _find_column(header_cells, ("关键参数", "key param", "parameters", "参数"))
+        param_col = _find_column(header_cells, ("关键参数", "key param", "key_param", "parameters", "参数"))
         output_col = _find_column(header_cells, ("产出", "output", "deliverable"))
         falsifier_col = _find_column(header_cells, ("falsifier", "证伪", "对应 falsifier"))
         if type_col is None:
@@ -209,9 +209,9 @@ def parse_task_rows_for_science(content: str, stats: dict | None = None,
             if not row_match:
                 break
             cells = [c.strip() for c in row_match.group(1).split("|")]
-            if len(cells) <= type_col:
+            if len(cells) <= max(type_col, id_col):
                 break
-            step_id = cells[0].strip().strip("`")
+            step_id = normalize_step_id(cells[id_col])
             if not step_id or step_id.lower() in {"step id", "step_id", "步骤"}:
                 idx += 1
                 continue

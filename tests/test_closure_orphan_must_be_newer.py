@@ -74,6 +74,46 @@ def _scan(state, node="writing"):
 
 # ── 现场回放 ────────────────────────────────────────────────────────────────
 
+def test_unattended_review_keeps_the_earlier_authors_timeout_with_its_request(tmp_path):
+    import chat
+    run = _mk_run(tmp_path, "author", "writing", "incomplete")
+    state = _State(tmp_path / "orchestrator", [
+        {"event": "subagent_call_start", "child_node_type": "writing", "dispatch_id": "d1", "submission_id": "write"},
+        {"event": "subagent_call_end", "child_node_type": "writing", "dispatch_id": "d1",
+         "submission_id": "write", "child_run_id": run.name, "child_status": "incomplete"},
+        {"event": "subagent_call_end", "child_node_type": "_reviewer", "submission_id": "review",
+         "child_run_id": "peer", "child_status": "completed"},
+    ])
+    state.unattended_submission_id = "review"
+    assert chat._continuous_unresolved_terminal_producers(state) == []
+    state.unattended_submission_id = "write"
+    assert chat._continuous_unresolved_terminal_producers(state)[0]["run_id"] == run.name
+    state.unattended_submission_id = ""
+    assert chat._continuous_unresolved_terminal_producers(state)[0]["status"] == "incomplete"
+
+
+def test_disk_orphan_belongs_to_its_latest_dispatched_attempt(tmp_path):
+    import chat
+    run = _mk_run(tmp_path, "author", "writing", "incomplete")
+    state = _State(tmp_path / "orchestrator", [
+        {"event": "subagent_call_start", "child_node_type": "writing", "dispatch_id": "historical",
+         "submission_id": "earlier"},
+        {"event": "subagent_call_start", "child_node_type": "writing", "dispatch_id": "resumed",
+         "submission_id": "steering-message", "work_submission_id": "current"},
+    ])
+    state.unattended_submission_id = "current"
+    child = run / "transcript.jsonl"
+    child.write_text(json.dumps({"event": "run_start", "parent_dispatch_id": "historical"}) + "\n")
+    pending = chat._continuous_unresolved_terminal_producers(state)
+    assert pending == [{"node_type": "writing", "status": "missing_terminal_record", "started_attempts": 1}]
+    with child.open("a") as stream:
+        stream.write(json.dumps({"event": "run_start", "parent_dispatch_id": "resumed"}) + "\n")
+    own = chat._continuous_unresolved_terminal_producers(state)
+    assert [(row["run_id"], row["status"]) for row in own] == [(run.name, "incomplete")]
+    state.unattended_submission_id = "distinct-review"
+    assert chat._continuous_unresolved_terminal_producers(state) == []
+
+
 def test_replays_e2e6_crashed_attempt_must_not_override_later_success(tmp_path):
     """E2E-6 原形：崩溃的第一次（更早）不许顶掉成功的第二次。"""
     base = tmp_path / "runs"

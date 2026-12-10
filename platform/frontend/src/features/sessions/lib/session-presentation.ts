@@ -122,7 +122,7 @@ export function toChatPause(
     label: option.label,
     value: option.label,
     description: option.description || undefined,
-    recommended: option.recommended,
+    recommended: option.recommended ?? (index === pending.recommendedOptionIndex),
   }));
   const offer = pending.offer;
   return {

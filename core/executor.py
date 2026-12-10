@@ -193,7 +193,9 @@ async def execute_node(
     task_instance_uuid: str | None = None,
     task_contract_revision: int | None = None,
     task_contract_digest: str | None = None,
+    research_deadline: dict | None = None,
     parent_dispatch_id: str | None = None,
+    human_intake_ref: dict | None = None,
     on_state_ready=None,
 ) -> dict[str, Any]:
     """端到端跑完一个节点。
@@ -315,11 +317,16 @@ async def execute_node(
                     )
     else:
         state = State.new(**_state_kwargs)
+    state.research_deadline = (getattr(parent_state, "research_deadline", None) or research_deadline
+                               or state.hook_state.get("_research_deadline"))
+    if state.research_deadline:
+        state.hook_state["_research_deadline"] = dict(state.research_deadline)
     if on_state_ready is not None:
         on_state_ready(state)
     state.hook_state["_resume_outcome"] = resume_outcome
     # 「这个任务允许中途停下作业吗」—— 由派发方给出，开工前冻住，子 run 只能
     # 引用（#1084 第二节）。执行者不能自己给自己发授权。
+    from core.research_deadline import ResearchTimeExpired, expired_node_result
     from .stop_authorization import freeze as _freeze_stop_authorization
 
     _freeze_stop_authorization(
@@ -346,6 +353,11 @@ async def execute_node(
         try:
             if parent_state is not None:
                 _inherit_sandbox_capability(state, parent_state)
+                # Native dispatch checkpoints retain the accepted human turn,
+                # including for queued children and their eventual recovery.
+                ref = human_intake_ref if human_intake_ref is not None else parent_state.hook_state.get("human_intake_ref")
+                if ref is not None:
+                    state.hook_state["human_intake_ref"] = dict(ref)
             _inherit_network_grants(state, parent_state)
             state.sub_run_id = sub_run_id
             state.parent_run_id = parent_state.run_id if parent_state else None
@@ -356,6 +368,7 @@ async def execute_node(
                 depth=depth,
                 sub_run_id=sub_run_id,
                 runtime_run_id=state.run_id,
+                **({"research_deadline": state.research_deadline} if state.research_deadline else {}),
                 parent_run_id=state.parent_run_id,
                 # 四个字段与派发参数**逐字相等**（#1080 验收 4）。恒写 —— 缺席
                 # （None）和"没安排"是同一件事，而"没记"是另一件事，两者不能长得一样。
@@ -570,6 +583,25 @@ async def execute_node(
             if resume_run_id and node_type == "writing":
                 from nodes.writing.work_owner import continuation_inputs
                 node_inputs = continuation_inputs(state, node_inputs or state.hook_state.get("node_inputs") or {})
+            # An author's lifetime selection can outlive a single coordinator assignment.
+            # Keep this dispatch's actual selection alongside the revision it belongs to.
+            if node_type == "writing" and forwarded_input_ids and node_inputs:
+                revision = node_inputs.get("writing_revision_delta")
+                if isinstance(revision, dict):
+                    node_inputs = {**node_inputs, "writing_revision_delta": {**revision, "selected_input_ids": forwarded_input_ids}}
+                elif node_inputs.get("revision_action"):
+                    node_inputs = {**node_inputs, "selected_input_ids": forwarded_input_ids}
+            if node_type == "analysis":
+                # Persistent project configuration can carry over. A request to choose a research direction
+                # belongs to the dispatch that made it. Mechanical recovery keeps that dispatch's markers.
+                previous = state.hook_state.get("_analysis_dispatch_assignment") or {}
+                if (not resume_run_id or resumed_input_delta or not state.parent_dispatch_id
+                        or previous.get("parent_dispatch_id") != state.parent_dispatch_id):
+                    state.hook_state["_analysis_dispatch_assignment"] = {
+                        "parent_dispatch_id": state.parent_dispatch_id,
+                        "reconsider_direction": resumed_input_delta.get("reconsider_direction") is True,
+                        "return_artifact": resumed_input_delta.get("return_artifact"),
+                    }
             if node_inputs:
                 state.hook_state["node_inputs"] = dict(node_inputs)
             # 2026-08-31：用户点名的交付文件（run_node 的 deliverable 契约）。
@@ -714,6 +746,8 @@ async def execute_node(
                     terminal_cause="external_kill",
                     cancel_meta={**exc.signal, "cancelled_at": exc.where, "cancelled_at_turn": _turn},
                 )
+            except ResearchTimeExpired:
+                loop_result = await expired_node_result(state, harness, messages)
             except UnconfirmedToolOutcome:
                 # Uncertainty suspends the accepted execution. It is not a failed
                 # computation, and must not acquire a terminal summary/run_end.
@@ -1573,7 +1607,11 @@ async def finalize_run(
 
             with cancellation.bind_run(state):
                 try:
-                    loop_result = await drive(harness, state, loop_result.messages, llm,
+                    # A physical obligation can suspend the owner. Expiry supplies no
+                    # cancellation receipt and grants no new scientific model work.
+                    from core.research_deadline import closing
+                    remaining_llm = None if closing(state) else llm
+                    loop_result = await drive(harness, state, loop_result.messages, remaining_llm,
                                               continue_loop, candidate=loop_result)
                 except cancellation.RunCancelled as exc:
                     cancellation.execution_for(state).interrupt(exc.signal)
@@ -1887,6 +1925,10 @@ async def _prepare_final_summary(
         # v3.6：节点申诉"根因在上游"（request_upstream_rework 登记的诉求）。
         # 调度权仍归 orchestrator —— 这里只把诊断结论如实带出去，避免它像前三轮
         # 那样丢失，然后被无意义地重跑。
+        **({"scientific_replan_proposal": state.hook_state["scientific_replan_proposal"]}
+           if state.hook_state.get("scientific_replan_proposal") else {}),
+        **({"project_replan_handoff": state.hook_state["project_replan_handoff"]}
+           if state.hook_state.get("project_replan_handoff") else {}),
         "upstream_rework_requests": list(state.hook_state.get("upstream_rework_requests") or []),
         "blockers": blockers,
         "memory_candidates": list(state.hook_state.get("memory_candidates") or []),
@@ -1902,6 +1944,18 @@ async def _prepare_final_summary(
         proposals = handoff_for_state(state)
         if proposals is not None:
             summary["task_proposals"] = proposals
+        assessment_id = "analysis_report__scientific_assessment_" + state.run_id
+        if any(item.get("id") == assessment_id for item in summary["artifacts"]):
+            from nodes.analysis.tools.scientific_assessment import current_assessment_record
+            record = current_assessment_record(state)
+            if record:
+                meta = record["metadata"]
+                summary["returned_assessment"] = {
+                    "artifact_id": assessment_id, "version": record["version"], "content_hash": record["content_hash"],
+                    "disposition": meta.get("disposition"),
+                    **({"author_declared_provisional": True} if meta.get("author_declared_provisional") is True else {}),
+                    **({"direction_choice": meta["direction_choice"]} if meta.get("direction_choice") else {}),
+                }
     if configured(harness):
         from core.completion import current_decision
         summary["completion_admission"] = current_decision(state)

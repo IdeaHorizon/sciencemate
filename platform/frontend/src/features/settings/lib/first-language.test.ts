@@ -52,11 +52,12 @@ test("换语言的钮写的是目标语言自己的名字，不是当前语言�
   assert.match(SWITCH, /LANGUAGE_LABELS\[language\]/, "开场那一排没写每种语言自己的名字");
 });
 
-test("第一屏、侧栏、登录页、注册页都摆着它", () => {
+test("第一屏、设置页（通用与外观）、登录页、注册页提供语言切换，一级侧栏不放一键误触开关", () => {
   assert.match(read("../../onboarding/FirstRun.tsx"), /<LanguageSwitch variant="both"/, "开场第一张卡片上没有语言");
+  assert.match(read("../../../app/(workspace)/settings/page.tsx"), /界面语言/, "设置 → 通用与外观里没有语言下拉选择");
   const SHELL = read("../../../shared/layout/AppShell.tsx");
   const bottom = SHELL.slice(SHELL.indexOf('className="app-sidebar-bottom"'));
-  assert.match(bottom.slice(0, 600), /<LanguageSwitch\b/, "侧栏底部没有常驻的语言钮");
+  assert.doesNotMatch(bottom.slice(0, 600), /<LanguageSwitch\b/, "一级侧栏底部不应保留单击立刻整页切语言的开关");
   // 登录、注册只在专业版里有：公开树（个人版导出）删掉了这两个目录（2026-10-19 public-tree job 撞出）。
   for (const page of ["../../../app/login/page.tsx", "../../../app/register/page.tsx"]) {
     if (!existsSync(new URL(page, import.meta.url))) continue;

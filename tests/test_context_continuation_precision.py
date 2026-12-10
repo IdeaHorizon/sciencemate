@@ -134,6 +134,17 @@ async def test_large_research_state_uses_an_exact_versioned_reference_not_clippe
     assert await _read_research_state(state) == original
 
 
+def test_workspace_and_compaction_use_same_recoverable_large_state():
+    from core.research_state_reader import workspace_state_view, versioned_reference
+    content = "numeric uncertainty and assumptions " * 1200
+    state = {"content": content, "metadata": {"verdict": "continue", "measurements": ["A" * 24000]}}
+    view = workspace_state_view(8, state)
+    assert view == {**versioned_reference(8, content), "verdict": "continue"}
+    assert len(json.dumps(view)) < 600
+    assert state["content"] == content and len(state["metadata"]["measurements"][0]) == 24000
+    assert workspace_state_view(9, {"content": "corrected", "metadata": {"verdict": "stop"}})["content"] == "corrected"
+
+
 def test_recorded_double_bar_dsml_preserves_typed_arguments():
     recovered = recover_tool_calls(LEAK, [])
     assert recovered.recovered and not recovered.protocol_leak

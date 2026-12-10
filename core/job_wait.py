@@ -111,25 +111,35 @@ async def poll(
     the harness waits until terminal facts or a diagnostic condition arrives.
     Cancellation interrupts both sleeping and an outstanding status query.
     """
+    from core.research_deadline import ResearchTimeExpired, closing, wall_window
     deadline = None if max_wait_s is None else monotonic() + max_wait_s
     attempt = 0
     result = initial
-    while True:
-        if result is None:
-            result = await cancellable(state, observe())
-        if done(result) or (deadline is not None and monotonic() >= deadline):
-            return result
-        ceiling = steady_interval if steady_interval is not None else _POLL_BACKOFF[-1]
-        gap = (
-            interval
-            if interval is not None
-            else min(_POLL_BACKOFF[attempt] if attempt < len(_POLL_BACKOFF) else ceiling, ceiling)
-        )
-        attempt += 1
-        if deadline is not None:
-            gap = min(gap, max(0, deadline - monotonic()))
-        await cancellable(state, sleep(gap))
-        result = None
+    try:
+        async with wall_window(state):
+            if result is None:
+                result = await cancellable(state, observe())
+            while not done(result) and (deadline is None or monotonic() < deadline):
+                ceiling = steady_interval if steady_interval is not None else _POLL_BACKOFF[-1]
+                gap = interval if interval is not None else min(
+                    _POLL_BACKOFF[attempt] if attempt < len(_POLL_BACKOFF) else ceiling, ceiling)
+                attempt += 1
+                if deadline is not None:
+                    gap = min(gap, max(0, deadline - monotonic()))
+                await cancellable(state, sleep(gap))
+                if closing(state):
+                    raise ResearchTimeExpired()
+                result = await cancellable(state, observe())
+        return result
+    except ResearchTimeExpired:
+        if result is not None and not isinstance(result, dict):
+            raise  # completion-owner polling has no job observation to return
+        return deadline_observation(result)
+
+
+def deadline_observation(last=None, **identity):
+    return {**identity, **(last or {"status": "incomplete"}),
+            "observation_cutoff": "research_deadline", "last_observation_only": True}
 
 
 async def resume(state, messages, *, turn: int) -> None:

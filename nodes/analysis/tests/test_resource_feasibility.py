@@ -87,7 +87,7 @@ def test_passes_with_fallback_and_deferred() -> None:
     }
 
 
-def test_validate_fails_resource_feasibility() -> None:
+def test_validate_reports_unverified_resource_feasibility() -> None:
     state = _make_state()
     claim = "Multi-model full-benchmark superiority"
     _save_hif(state, [{
@@ -115,8 +115,8 @@ def test_validate_fails_resource_feasibility() -> None:
         "# Overview\n" + "x" * 300,
     )
     result = asyncio.run(_validate_analysis_outputs(state))
-    assert result["passed"] is False
-    assert "resource_feasibility" in result["failed_checks"]
+    assert "resource_feasibility" in result["unverified_checks"]
+    assert "resource_feasibility" not in result["failed_checks"]
 
 
 def test_audit_resource_feasibility_tool() -> None:

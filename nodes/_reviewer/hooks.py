@@ -72,10 +72,20 @@ def _complete_actual_opinion(ctx):
         if not record or true_producer(record) != (ctx.state.node_type, ctx.state.run_id):
             continue
         cancellation.check("reviewer.saved_opinion")
+        from core.task_outcome import record_task_outcome, task_outcome
+        if (task_outcome(ctx.state) or {}).get("reported_by") == "reviewer_before_revision":
+            record_task_outcome(ctx.state, "success", detail="The reviewer has now submitted the independent opinion.",
+                                reported_by="reviewer_critique_lands")
         ctx.state.hook_state["_loop_terminal"] = {"status": "completed", "requested_by": "reviewer_critique_lands",
             "reason": "The actual one-call opinion and its provider result are saved; optional fields require no repair loop.",
             "final_text": f"Independent review saved as {identifier}. Its actual findings and unchecked scope remain in that opinion; this is not scientific approval."}
         return None
+    from .deadline import observe_calculations
+    observe_calculations(ctx)
+    from .before_revision import after_evidence
+    notice = after_evidence(ctx)
+    if notice or ctx.state.hook_state.get("_loop_terminal"):
+        return notice
     return _finalize_budget_nudge(ctx)
 
 
@@ -91,6 +101,10 @@ def _observe_unsaved_opinion_response(ctx, response):
 
 
 def _recover_unsaved_opinion(ctx):
+    from .deadline import before_turn
+    notice = before_turn(ctx)
+    if notice:
+        return notice
     if not ctx.state.hook_state.get("review_missing_submission_response") or _critique_landed(ctx.state):
         return None
     return [framework_notice(
@@ -167,17 +181,63 @@ def _finalize_budget_nudge(ctx) -> list | None:
 
 
 # ── 第 3 层：两条出口都会跑的兜底 ──────────────────────────────────────────
-def _land_partial_critique(ctx, _result) -> None:
+def _interrupted_check(ctx, result):
+    """Keep an actual run receipt separate from the reviewer's own scientific opinion."""
+    if getattr(result, "terminal_cause", None) != "progress_circuit_break":
+        return None
+    fact = ctx.state.hook_state.get("interrupted_calculation_receipt") or {}
+    if fact.get("turn") != getattr(result, "turns", None) or not fact.get("result_ref"):
+        return None
+    from core.context_view import get
+    try:
+        record = get(ctx.state).read_result(fact["result_ref"], limit=16000)
+        if (record["tool_call_id"], record["turn"], record["tool_name"]) != (fact["tool_call_id"], fact["turn"], fact["tool"]):
+            return None
+        if not record["truncated"]:
+            payload = json.loads(record["content"])
+            if not isinstance(payload, dict) or payload.get("status") != "success" or payload.get("returncode") != 0:
+                return None
+            fact = {**fact, "stdout_excerpt": str(payload.get("stdout_tail") or "")[:1000]}
+    except (OSError, ValueError, KeyError):
+        return None
+    inputs = ctx.state.hook_state.get("node_inputs") or {}
+    return {"calculation": fact, "reviewer_run_id": ctx.state.run_id,
+            "assigned_question_excerpt": str(inputs.get("task") or inputs.get("focus") or "")[:1200],
+            "scope": "Observed console output from a completed calculation. The reviewer stopped before "
+                     "returning a judgment on its implications for the assigned question. The result alone "
+                     "does not establish the input provenance, method validity or coverage of the paper."}
+
+
+def _land_partial_critique(ctx, _result, *, deadline_work=None) -> None:
     """loop 结束时还没落盘 → 框架把草稿落成**证据**。
 
     落的不是判决：模型没 set_verdict 就写 null，绝不替它填一个。
     """
     state = ctx.state
     d = _draft(state)
-    if not _draft_has_material(d):
-        return          # 真的什么都没做，没有可抢救的东西 —— 不造产物
-    manuscript = (state.hook_state.get("node_inputs") or {}).get("source_node_type") == "writing"
-    if _critique_landed(state) and not d.get("question_findings"):
+    if deadline_work is not None:
+        # A previously completed opinion settles this run. A partial is not a verdict.
+        from .deadline import submitted
+        if submitted(state, deadline_work["subject"]):
+            return
+        draft_subject = d.get("_revision_subject_id") or state.hook_state.get("_question_review_subject_id")
+        pin = deadline_work["subject"]
+        head = state.read_artifact(pin["artifact_id"]) or {}
+        if (not deadline_work["draft_changed"] or (draft_subject and draft_subject != pin["artifact_id"]) or
+                (head.get("version"), head.get("content_hash")) != (pin["version"], pin["content_hash"])):
+            d = {}
+    interrupted = _interrupted_check(ctx, _result)
+    checks_at_cutoff = (deadline_work or {}).get("calculations", [])
+    inputs = state.hook_state.get("node_inputs") or {}
+    pin = (deadline_work or {}).get("subject") or inputs.get("review_subject") or inputs.get("project_review_assignment")
+    published = []
+    if isinstance(pin, dict) and pin.get("artifact_id"):
+        from core.review_findings import receive
+        published = receive(state, state.run_id, pin["artifact_id"], review_subject=pin)
+    if not _draft_has_material(d) and not interrupted and not checks_at_cutoff and not published:
+        return
+    manuscript = inputs.get("source_node_type") == "writing"
+    if deadline_work is None and _critique_landed(state) and not d.get("question_findings"):
         from .tools.submit_review import _subject_id
         if not manuscript or _submitted_for_manuscript(state, _subject_id(state)):
             return
@@ -203,19 +263,53 @@ def _land_partial_critique(ctx, _result) -> None:
         "review_incomplete": incomplete,
         "_composed_by": "reviewer_critique_lands_hook",
     }
+    if interrupted:
+        incomplete["reason"] = "The progress circuit stopped repeated calculations before the reviewer submitted a conclusion."
+        content_obj["interrupted_check"] = interrupted
+        checks = d.get("unverified_checks") or []
+        content_obj["unverified_checks"] = [*checks] if isinstance(checks, list) else [str(checks)]
+        content_obj["unverified_checks"].append(
+            "No independent conclusion was returned for the recorded calculation and assigned question."
+        )
     for key in ("final_claim_checks", "revision_assessments"):
         if d.get(key):
             content_obj[key] = d[key]
     subject_id = d.get("_revision_subject_id") or state.hook_state.get("_question_review_subject_id")
-    if subject_id:
+    if deadline_work is not None:
+        incomplete["reason"] = "The shared task deadline was reached before a complete independent opinion was submitted."
+        if verdict or rec or d.get("confidence") is not None:
+            content_obj["unsubmitted_reviewer_position"] = {
+                key: content_obj[key] for key in ("verdict", "recommended_action", "confidence")}
+            content_obj.update(verdict=None, recommended_action=None, confidence=None)
+            verdict, rec = None, {}
+        content_obj["review_subject"] = deadline_work["subject"]
+        content_obj["assigned_scope"] = str((state.hook_state.get("node_inputs") or {}).get("task") or
+                                             (state.hook_state.get("node_inputs") or {}).get("focus") or "")[:1200]
+        if checks_at_cutoff:
+            content_obj["completed_calculations"] = checks_at_cutoff
+            content_obj["unverified_checks"] = [
+                *(d.get("unverified_checks") or []),
+                "The saved console results do not establish an independent conclusion or its coverage."]
+    elif subject_id:
         subject = state.read_artifact(subject_id) or {}
         content_obj["review_subject"] = {
             "artifact_id": subject_id, "version": subject.get("version"),
             "content_hash": subject.get("content_hash"),
         }
+    if published:
+        # An interim observation has its own signed subject and evidence. Keep
+        # it usable even when the reviewer never submitted an overall judgment.
+        content_obj["published_findings"] = published
+        if deadline_work is None:
+            content_obj["review_subject"] = {key: pin[key] for key in ("artifact_id", "version", "content_hash")}
+    if interrupted:
+        assigned = (state.hook_state.get("node_inputs") or {}).get("project_review_assignment")
+        if isinstance(assigned, dict):
+            # Keep the version actually assigned, even if the project has since changed.
+            content_obj["assigned_record"] = {key: assigned.get(key) for key in ("artifact_id", "version", "content_hash")}
     if d.get("per_dimension_scores"):
         content_obj["per_dimension_scores"] = d["per_dimension_scores"]
-    if manuscript:
+    if manuscript or deadline_work is not None or published:
         for row in state.list_artifacts("review_critique", own_only=True):
             if row.get("name") == f"partial_critique_{state.run_id}":
                 try:
@@ -229,7 +323,7 @@ def _land_partial_critique(ctx, _result) -> None:
     concerns = content_obj["concerns"]
     metadata = {
         "verdict": verdict,
-        "confidence": d.get("confidence"),
+        "confidence": content_obj["confidence"],
         "n_concerns": len(concerns),
         "n_critical_concerns": sum(1 for c in concerns
                                    if c.get("severity") == "critical"),
@@ -265,7 +359,23 @@ def _land_partial_critique(ctx, _result) -> None:
     )
 
 
+def land_at_deadline(state, harness, messages, result):
+    from core.loop_hooks import HookContext
+    from .deadline import closeout_observations
+
+    work = closeout_observations(state)
+    if work:
+        _land_partial_critique(HookContext(harness, state, messages, result.turns), result, deadline_work=work)
+
+
 def _finish_review(ctx, result):
+    from .before_revision import assignment
+    scoped = ctx.state.hook_state.get("_scoped_review_returned")
+    if scoped and scoped == assignment(ctx.state):
+        return
+    if getattr(result, "terminal_cause", None) == "research_deadline":
+        land_at_deadline(ctx.state, ctx.harness, ctx.messages, result)
+        return
     _land_partial_critique(ctx, result)
     inputs = ctx.state.hook_state.get("node_inputs") or {}
     if getattr(result, "status", None) != "completed" or inputs.get("source_node_type") != "writing":

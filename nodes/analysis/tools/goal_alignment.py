@@ -111,6 +111,20 @@ def resolve_must_cover_themes(state: State) -> list[str]:
     return extract_must_cover_themes(str(up or ""), explicit=explicit)
 
 
+def assess_report_coverage(themes: list[str], body: str) -> dict:
+    """Observe the requested themes in the actual report, independently of a plan."""
+    if not body.strip():
+        return {"passed": False, "reasoning": "The selected analysis report is empty."}
+    if not themes:
+        return {"passed": True, "reasoning": "No explicit coverage themes to check in this report."}
+    normalized = _norm(body)
+    missing = [theme for theme in themes if not theme_matched(theme, normalized)]
+    reason = f"Observed {len(themes) - len(missing)}/{len(themes)} requested themes in the analysis report."
+    if missing:
+        reason += " Unmatched themes: " + ", ".join(missing)
+    return {"passed": not missing, "reasoning": reason, "missing_in_report": missing}
+
+
 def assess_goal_coverage(
     themes: list[str],
     *,

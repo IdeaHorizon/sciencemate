@@ -175,6 +175,12 @@ async def test_first_actual_render_reaches_scientific_read_before_further_author
                     from nodes.writing.tools.w_render import _pdf_pages
                     assert "Figure omitted in reading preview" in " ".join(_pdf_pages(preview))
                     assert "not-ready.pdf" in (project / "main.tex").read_text()
+                if pending and state.node_type == "_reviewer" and self.reviewer_calls and state.run_id != self.reviewer_calls[0]:
+                    self.reviewer_calls.append(state.run_id)
+                    return response("submit_scientific_review", {"review": {
+                        "summary": "The revised compiled fixture has no further scientific changes requested.",
+                        "recommended_action": {"action": "proceed"},
+                    }}, call_id="review-of-compiled-revision")
                 return await super().chat(messages, **kwargs)
             self.author_calls.append((state.run_id, state.hook_state["_current_turn"]))
             n = len(self.author_calls)
@@ -189,11 +195,12 @@ async def test_first_actual_render_reaches_scientific_read_before_further_author
                 return response("write_file", {"path": str(project / "main.tex"), "content": body}, call_id="fix-actual-tex-error")
             if first_render_fails and n == 4:
                 return response("render_manuscript", {}, call_id="render-actual-fixed-source")
-            assert self.review_steps == 2, "The saved scientific opinion must arrive without another reviewer model turn"
             if pending and n == 3:
+                assert len(set(self.reviewer_calls)) == 1 and self.review_steps == 2
                 handoff = next(m.content for m in messages if (m.context_slot or "").endswith(":scientific_read"))
                 assert "reading-preview.pdf" in handoff and "overfull_hbox" in handoff
                 return response("write_file", {"path": str(project / "main.tex"), "content": body}, call_id="replace-pending-fixture")
+            assert self.review_steps == 2, "The saved scientific opinion must arrive without re-reading the original subject"
             if any(message.context_slot and message.context_slot.endswith(":final_visual") for message in messages):
                 layout = next(message.content for message in messages
                               if message.context_slot and message.context_slot.endswith(":final_visual"))
@@ -212,6 +219,7 @@ async def test_first_actual_render_reaches_scientific_read_before_further_author
     work = json.loads((parent.root.parent / result["child_run_id"] / "writing_execution.json").read_text())
     checkpoint = work["first_render_delivery"]
     if pending:
+        assert len(set(script.reviewer_calls)) == 2
         assert work["scientific_read"]["review_subject_mode"] == "source_only"
         assert work["scientific_read"]["pdf_sha256"] is None
         assert checkpoint["status"] == "unavailable" and not checkpoint.get("pdf_path")
@@ -241,7 +249,8 @@ async def test_process_restore_collects_same_runtime_child_and_parent_polish_doe
     author_id, reviewer_id = first["child_run_id"], script.reviewer_calls[0]
     clear_all()
     try:
-        restored = await _run_node_tool(parent, node_type="writing", resume_run_id=author_id,
+        selected = parent.list_artifacts("manuscript")[-1]["id"]
+        restored = await _run_node_tool(parent, node_type="writing", resume_run_id=author_id, forward_artifact_ids=[selected],
             node_inputs={"research_question": "Only polish now; science is settled", "writing_work": {"scope": "focused_edit"}})
         assert restored["status"] == "pause" and restored["child_run_id"] == author_id
         assert get_paused_run(reviewer_id) is not None
@@ -249,6 +258,7 @@ async def test_process_restore_collects_same_runtime_child_and_parent_polish_doe
         actual_author = get_paused_run(author_id).state
         assert actual_author.hook_state["node_inputs"]["research_question"] == inputs["research_question"]
         assert "Only polish now" in actual_author.hook_state["node_inputs"]["writing_revision_delta"]["research_question"]
+        assert actual_author.hook_state["node_inputs"]["writing_revision_delta"]["selected_input_ids"] == [selected]
         await drive_pause_chain(ask_fn=lambda event: _answer(), finalize_fn=finalize_run)
         assert {run for run, turn in script.author_calls} == {author_id}
         assert set(script.reviewer_calls) == {reviewer_id}
@@ -362,7 +372,8 @@ async def test_interactive_writing_starts_on_first_dispatch_independently_of_for
 
 
 @pytest.mark.asyncio
-async def test_direct_whole_paper_uses_current_session_words_in_accepted_dispatch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("supplement", [None, "Verify the comparator against the deposited Analysis."])
+async def test_direct_whole_paper_uses_current_session_words_in_accepted_dispatch(tmp_path, monkeypatch, supplement):
     from shared.tools.run_node import _run_node_tool
 
     parent, inputs, evidence = parent_and_inputs(tmp_path)
@@ -373,11 +384,14 @@ async def test_direct_whole_paper_uses_current_session_words_in_accepted_dispatc
             "requested_outputs": ["source"], "material_paths": ["sources/actual-calculation.txt"]}
     script = WorkScript(evidence)
     monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kwargs: script)
-    result = await _run_node_tool(parent, node_type="writing", node_inputs={"writing_work": plan})
+    result = await _run_node_tool(parent, node_type="writing", node_inputs={"writing_work": plan}, task=supplement)
     assert result["status"] == "success"
     receipt = next(parent.root.parent.glob("*/writing_owner.json"))
     accepted = json.loads(receipt.read_text())["accepted"]
-    assert accepted["original_node_inputs"] == {"writing_work": plan, "task": latest}
+    effective = accepted["original_node_inputs"].copy()
+    handoff = effective.pop("coordinator_handoff", None)
+    assert effective == {"writing_work": plan, "task": latest}
+    assert (handoff and handoff["instructions"]) == supplement
     assert [row["text"] for row in accepted["human_requests"]] == [
         "Rewrite the complete research manuscript from its actual sources.", latest]
     assert len(set(script.reviewer_calls)) == 1
@@ -408,7 +422,8 @@ async def test_delegated_author_keeps_complete_selected_intake_through_review_an
                 rows = [m for m in messages if (m.context_slot or "").startswith("writing-intake:")]
                 assert [m.content for m in rows] == recorded
                 assert all(m.role == "user" and m.origin == "caller" for m in rows)
-                assert state.hook_state["node_inputs"]["task"] == task
+                assert state.hook_state["node_inputs"]["task"] == recorded[-1]
+                assert state.hook_state["node_inputs"]["coordinator_handoff"]["instructions"] == task
             return await super().chat(messages, **kwargs)
 
     script = SessionScript(evidence, pause_science=True)
@@ -435,10 +450,16 @@ def test_session_brief_selection_keeps_explicit_and_focused_assignments(tmp_path
 
     parent, _, _ = parent_and_inputs(tmp_path)
     plan = {"scope": "complete_manuscript", "brief_source": "session_request"}
-    for fields in [{"task": "A separately assigned paper"}, {"rewrite_spec": {"location": "appendix"}},
+    for fields in [{"rewrite_spec": {"location": "appendix"}},
                    {"research_question": "Separate project subtask"}]:
         assignment = {**fields, "writing_work": plan}
         assert direct_session_assignment(parent, assignment) is assignment
+    suggestion = "Check the disputed comparator in the existing appendix."
+    result = direct_session_assignment(parent, {"writing_work": plan, "task": suggestion})
+    assert result["task"] == "Rewrite the complete research manuscript from its actual sources."
+    assert result["coordinator_handoff"]["instructions"] == suggestion
+    assert result["coordinator_handoff"]["source"] == "orchestrator"
+    assert direct_session_assignment(parent, {"task": suggestion}) == {"task": suggestion}
     focused = {"writing_work": {**plan, "scope": "focused_edit"}}
     assert direct_session_assignment(parent, focused) is focused
     parent.session_id = "without-intake"
@@ -531,7 +552,13 @@ async def test_explicit_scope_survives_additional_dispatcher_guidance(tmp_path, 
     author = parent.root.parent / result["child_run_id"]
     assert {run for run, _ in script.author_calls} == {author.name}
     accepted = json.loads((author / "writing_owner.json").read_text())["accepted"]
-    assert accepted["original_node_inputs"] == {"task": task, "writing_work": plan}
+    original_inputs = accepted["original_node_inputs"]
+    assert original_inputs["writing_work"] == plan
+    if scope == "complete_manuscript":
+        assert original_inputs["coordinator_handoff"]["instructions"] == task
+        assert original_inputs["task"] == accepted["human_requests"][-1]["text"]
+    else:
+        assert original_inputs["task"] == task and "coordinator_handoff" not in original_inputs
     assert accepted["human_requests"][-1]["text"] == "Rewrite the complete research manuscript from its actual sources."
     if scope == "complete_manuscript":
         assert len(set(script.reviewer_calls)) == len(set(script.analysis_calls)) == 1
@@ -543,3 +570,25 @@ async def test_explicit_scope_survives_additional_dispatcher_guidance(tmp_path, 
     else:
         assert not script.reviewer_calls and not script.analysis_calls
         assert not (author / "writing_execution.json").exists()
+
+
+def test_stage_history_round_trip_from_legacy_checkpoint(tmp_path):
+    from types import SimpleNamespace
+    from nodes.writing.agent_loop import _load, _save
+    state = SimpleNamespace(root=tmp_path, run_id="author")
+    common = [{"name": "read_file", "result": {"text": "data" * 3000}}]
+    latest = [*common, {"name": "edit_file", "result": {"success": True}}]
+    older = {"tool_calls": common, "status": "completed"}
+    divergent = {"tool_calls": [{"name": "read_file", "result": "different"}]}
+    original = {"owner_digest": "owner", "run_id": "author", "original_cap": 0, "used_turns": 10,
+                "candidate": {"tool_calls": latest},
+                "stage_results": {"a": older, "b": divergent, "c": {"tool_calls": latest}}}
+    path = state.root / "writing_execution.json"
+    path.write_text(json.dumps(original))
+    owner = {"accepted_digest": "owner"}
+    restored = _load(state, owner, None)
+    _save(state, restored)
+    compact = json.loads(path.read_text())
+    assert compact["stage_results"]["a"]["candidate_tool_calls_prefix"] == 1
+    assert compact["stage_results"]["b"] == divergent
+    assert _load(state, owner, None) == original == restored

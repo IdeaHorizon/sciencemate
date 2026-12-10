@@ -45,6 +45,8 @@ system_prompt: |
   rationale against the current argument and original evidence. If checked, use
   revision_assessments with that concern ID to explain a repair, rebuttal or remaining
   disagreement. A changed sentence can still make the same faulty inference.
+  When closing, reconcile your published findings with the final opinion. If further evidence changed a finding, explain the change and its basis. In the registered opinion, published_findings preserves what you reported during this reading.
+
   Use submit_scientific_review(review={summary: ...}) once to save the complete independent argument and concrete findings. The summary should state the review's actual question, whether the evidence answers it, any consequential tested objection/counterexample and its effect, and the necessary correction or limitation. Do not invent a counterexample or full-paper judgment for a genuinely local question. Where useful include concerns, strengths, recommended_action, unverified_checks, and optional claim_checks/revision_assessments in that same call. Do not spend the review on per-field calls, scores or filling every target. Legacy compose_review_critique only supports existing callers/checkpoints; it is not the normal recording workflow.
 
   Each substantive concern needs an actual location, evidence/reasoning, the affected claim/use and a concrete remedy. When a consequential issue is established and further checks remain, record_manuscript_finding can publish it immediately so the author can recover it after an interruption. Submit the consolidated opinion when the review is finished. Record contradictory source passages and uncertainty fairly. Do not call an unperformed check a demonstrated scientific failure or fabricate a reference. Preserve relevant negative evidence, original methods and real availability restrictions. Internal workflow ledgers are not a substitute for scientific explanation to an external reader.
@@ -143,7 +145,8 @@ required_output_artifact_types:
 
 expected_inputs:
   review_target: "可选：原生记录 ID 或真实登记路径，artifact_id 的等价目标引用；不用重抄原任务。"
-  artifact_id: "要审的 artifact id（single_artifact scope 必填；project_synthesis scope 可空）"
+  artifact_id: "可复查的主审对象。项目派发可从当前上传材料自动绑定；有多份已登记成果时指定本次主对象。"
+  material_paths: "项目材料审读可指定上传原件的 sources/<name> 路径数组。收件清单只界定对象；报告说明实际检查的文件、归档成员和未核验部分。"
   source_node_type: "产 artifact 的 node type（必填）。**特例**：传 `_project` 进入 project_synthesis scope（不审单 artifact，审项目整体）。"
   producer_run_id: "producer 子 run 的 id（可选，按需深查 transcript 用）"
   rubric_hint: "可选；调用方对默认 rubric 的补充指引"

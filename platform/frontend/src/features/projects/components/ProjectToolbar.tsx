@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { Archive, BookMarked, FlaskConical, FolderTree, Target } from "lucide-react";
 import { useProject } from "../hooks/useProjects";
 import { projectIdentity } from "../lib/project-identity";
+import { useProjectHeaderSlot } from "./ProjectHeaderContext";
 import { useLanguage, useT } from "@/shared/i18n";
 import { cn } from "@/shared/ui";
 
@@ -13,6 +14,7 @@ export function ProjectToolbar({ projectId }: { projectId: string }) {
   const language = useLanguage();
   const pathname = usePathname() ?? "";
   const project = useProject(projectId);
+  const slot = useProjectHeaderSlot();
   const identity = projectIdentity(project.data, { loading: project.isLoading, error: project.isError }, language);
   const root = `/projects/${encodeURIComponent(projectId)}`;
   const tabs = [
@@ -22,16 +24,21 @@ export function ProjectToolbar({ projectId }: { projectId: string }) {
     { id: "research-state", label: { zh: "进展", en: "Progress" }, icon: Target, active: pathname.startsWith(`${root}/research-state`) },
     { id: "memory", label: { zh: "记忆", en: "Memory" }, icon: BookMarked, active: pathname.startsWith(`${root}/memory`) },
   ];
+  const hasSessionHeader = Boolean(slot?.hasSessionHeader);
   return (
-    <header className="project-workspace-toolbar">
-      <div className="project-workspace-identity" title={`${identity.name} · ${identity.meta}`}>
-        <strong>{identity.name}</strong>
-        <small>{identity.meta}</small>
-      </div>
-      <nav aria-label={t({ zh: "项目工具", en: "Project tools" })}>
+    <header
+      ref={slot?.setHost}
+      className={cn("project-workspace-toolbar", hasSessionHeader && "has-session-header")}
+    >
+      {!hasSessionHeader && (
+        <div className="project-workspace-identity" title={`${identity.name} · ${identity.meta}`}>
+          <strong>{identity.name}</strong>
+        </div>
+      )}
+      <nav className="project-workspace-nav" aria-label={t({ zh: "项目工具", en: "Project tools" })}>
         {tabs.map(({ id, label, icon: Icon, active }) => <Link key={id} href={`${root}/${id}`} data-tour={id}
           className={cn("project-workspace-tool", active && "is-active")} aria-current={active ? "page" : undefined}>
-          <Icon size={14} /><span>{t(label)}</span>
+          <Icon size={13} /><span>{t(label)}</span>
         </Link>)}
       </nav>
     </header>

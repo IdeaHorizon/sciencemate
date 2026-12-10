@@ -114,3 +114,45 @@ async def test_requested_pdf_uses_only_real_body_and_one_compile_for_each_saved_
     entry.write_text(entry.read_text().replace("saved passage", "revised passage"))
     await _render_requested_pdf(state, work)
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["ready", "compile_error", "compile_times_out", "expired", "source_requested"])
+async def test_closeout_returns_existing_work_with_only_a_bounded_requested_build(tmp_path, monkeypatch, scenario):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from core.loader import load_harness
+    from nodes.writing import agent_loop, work_owner
+    from nodes.writing.tests.test_project_native_review import _bound_author
+
+    state = _bound_author(tmp_path)
+    harness = load_harness("writing")
+    owner = work_owner.accept_owner(state, {"writing_work": {"scope": "complete_manuscript"}})
+    agent_loop._load(state, owner, harness)
+    state.hook_state["_node_work_owner"] = {"requested_pdf": scenario != "source_requested"}
+    clock = datetime.now(timezone.utc)
+    seconds = -1 if scenario == "expired" else 0.12 if scenario == "compile_times_out" else 20
+    state.research_deadline = {"closeout_at": (clock - timedelta(seconds=2)).isoformat(),
+                               "deadline_at": (clock + timedelta(seconds=seconds)).isoformat()}
+    actions = []
+    async def render(current, work):
+        actions.append("start_build")
+        if scenario == "compile_times_out":
+            try:
+                await asyncio.sleep(5)
+            finally:
+                actions.append("stopped_build")
+        if scenario == "compile_error":
+            raise OSError("compiler unavailable")
+        work["paired"] = True
+    async def export(current, work):
+        actions.append("export_pair" if work.get("paired") else "export_source")
+        return {"status": "success", "review_status": "unverified"}
+    monkeypatch.setattr(agent_loop, "_render_requested_pdf", render)
+    monkeypatch.setattr(agent_loop, "_export_actual", export)
+    await agent_loop.export_at_research_deadline(state, harness)
+    assert actions == {
+        "ready":["start_build", "export_pair"], "compile_error":["start_build", "export_source"],
+        "compile_times_out":["start_build", "stopped_build", "export_source"],
+        "expired":["export_source"], "source_requested":["export_source"],
+    }[scenario]

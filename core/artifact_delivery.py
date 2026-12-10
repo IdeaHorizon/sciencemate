@@ -49,6 +49,106 @@ def submission_receipt_errors(metadata: dict, content_hash: str, producer: str) 
     return errors
 
 
+def _without_author_note(meta, keys):
+    """Compare immutable archive members when an accompanying note moved the snapshot."""
+    snapshot = meta.get("delivery_snapshot")
+    if not isinstance(snapshot, dict) or snapshot.get("schema_version") != 1:
+        return None
+    root_path = snapshot.get("root")
+    outputs = snapshot.get("working_outputs")
+    sources = snapshot.get("source_files")
+    if (not isinstance(root_path, str) or not root_path or not meta.get("source_revision")
+            or not isinstance(outputs, dict) or not outputs
+            or not all(isinstance(row, dict) and row.get("sha256") for row in outputs.values())
+            or not isinstance(sources, list) or not sources
+            or not all(isinstance(row, dict) and row.get("snapshot_path") for row in sources)):
+        return None
+    # A recovered replacement for a damaged archive remains a distinct deposit.
+    root = Path(root_path)
+    identity = {"source_revision": meta["source_revision"],
+                "outputs": {k: row["sha256"] for k, row in outputs.items()}}
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if root.name != digest:
+        return None
+
+    def member(path):
+        if isinstance(path, str) and path and Path(path).is_relative_to(root):
+            return ("snapshot_member", Path(path).relative_to(root).as_posix())
+        return path
+
+    facts = {k: member(meta.get(k)) if k.endswith("_path") else meta.get(k)
+             for k in keys - {"author_notes_path", "author_notes_sha256", "delivery_snapshot"}}
+    facts["delivery_snapshot"] = {
+        **snapshot, "root": root.parent.as_posix(),
+        "source_files": [{**row, "snapshot_path": member(row.get("snapshot_path"))}
+                         for row in sources],
+        "working_outputs": {k: row for k, row in outputs.items() if k != "author_notes_path"}}
+    return facts
+
+
+def same_submitted_files(previous, current, *, content_hash, author_node, author_run):
+    """Same complete deposited package, under the same producing authority."""
+    for meta in (previous, current):
+        if (not meta.get("delivery_snapshot") or not meta.get("content_revision")
+                or not meta.get("source_bundle_sha256")
+                or submission_receipt_errors(meta, content_hash, author_node)
+                or meta[SUBMISSION_FIELD]["submitted_by_run_id"] != author_run):
+            return False
+    keys = {"content_revision", "build_id", "delivery_format", "source_revision",
+            "source_manifest", "source_bundle_manifest", "delivery_snapshot"}
+    # A new/corrected attachment or a recovered archive is an actual new deposit.
+    keys.update(k for m in (previous, current) for k in m if k.endswith(("_path", "_sha256")))
+    if all(previous.get(k) == current.get(k) for k in keys):
+        return True
+    if previous.get("author_notes_sha256") == current.get("author_notes_sha256"):
+        return False
+    left = _without_author_note(previous, keys)
+    return left is not None and left == _without_author_note(current, keys)
+
+
+def delivery_metadata(record):
+    """Latest authenticated delivery observation; the original review subject stays immutable."""
+    if not record:
+        return {}
+    original = record.get("metadata") or {}
+    observation = record.get("latest_delivery_observation") or {}
+    latest = observation.get("metadata")
+    if (record.get("type") == "manuscript" and isinstance(latest, dict)
+            and observation.get("event") == "manuscript_delivery_observation"
+            and observation.get("version") == record.get("version")
+            and observation.get("sha256") == record.get("content_hash")
+            and same_submitted_files(original, latest, content_hash=record.get("content_hash"),
+                                     author_node=record.get("produced_by_node_type"),
+                                     author_run=record.get("produced_by_run_id"))):
+        return latest
+    return original
+
+
+def same_manuscript_submission(previous: dict, current: dict, *, content_hash: str,
+                               author_node: str, author_run: str) -> bool:
+    """Compare complete producer submissions after Writing captured the current project bytes."""
+    def version_facts(meta):
+        # These describe the act of submitting, or its delta from an earlier call.
+        # All other fields, including new unknown observations, distinguish versions.
+        facts = {k: v for k, v in meta.items() if k not in {
+            SUBMISSION_FIELD, "delivery_reason", "revision_observation", "content_changed_since_last_export",
+        }}
+        if facts.get("quality_status_basis") in {"author_declared", "prior_author_declaration"}:
+            # An already applicable declaration retains its original ledger reference.
+            # The action still reports whether this particular call repeated the declaration.
+            facts["quality_status_basis"] = "author_declared"
+            facts.pop("author_explicit_stage", None)
+            facts.pop("previous_author_stage", None)
+        return facts
+
+    for meta in (previous, current):
+        if not meta.get("delivery_snapshot") or submission_receipt_errors(meta, content_hash, author_node):
+            return False
+        if meta[SUBMISSION_FIELD]["submitted_by_run_id"] != author_run:
+            return False
+    return _metadata_digest(version_facts(previous)) == _metadata_digest(version_facts(current))
+
+
 def source_manifest_revision(manifest: dict) -> str:
     """One canonical digest for producer and consumer manifest schemas.
 
@@ -136,7 +236,7 @@ def submission_status(record: dict | None, workspace: Path | None = None) -> dic
     from .ledger import sha256_text
     if not isinstance(record, dict):
         return {"registered": False, "stage": "", "errors": []}
-    meta = record.get("metadata") or {}
+    meta = delivery_metadata(record)
     receipt = meta.get(SUBMISSION_FIELD)
     if not isinstance(receipt, dict):
         return {"registered": False, "stage": "", "errors":

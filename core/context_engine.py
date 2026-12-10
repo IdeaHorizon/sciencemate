@@ -471,6 +471,7 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
             intake_md = render_intake_section(
                 state.project_root,
                 current_session_id=str(getattr(state, "session_id", "") or ""),
+                request=state.hook_state.get("human_intake_ref"),
             )
         except Exception:
             intake_md = None

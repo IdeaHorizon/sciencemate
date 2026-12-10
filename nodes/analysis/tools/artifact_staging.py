@@ -4,6 +4,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from core import paths
+from core.kb_history import atomic_write
+from core.ledger import sha256_text
+from core.project_workspace import resolve_tool_path, tool_relpath
+from core.secrets import is_sensitive_path
 from core.state import State
 
 _ARTIFACT_DRAFT_FILES = {
@@ -31,38 +35,42 @@ def draft_path(state: State, artifact_type: str) -> Path:
     return paths.analysis_drafts_dir(state) / draft_filename(artifact_type)
 
 
-def stage_draft_content(state: State, artifact_type: str, content: str) -> str:
-    """写下草稿，返回**能交给模型**的那个路径。
+def read_selected_draft(state: State, selected_path: str) -> str:
+    path = resolve_tool_path(state, selected_path, write=False)
+    if reason := is_sensitive_path(path):
+        raise ValueError(reason)
+    if not path.is_file():
+        raise ValueError(f"Draft file is unavailable: {selected_path}")
+    return path.read_bytes().decode("utf-8")
 
-    返回值会被原样塞进 `save_artifact(content_from_file=…)`，也就是走模型路径
-    方言（锚在 `working_directory`）—— 所以必须由 `tool_relpath` 产出，不能
-    自己拼。
-    """
-    from core.project_workspace import tool_relpath
 
+def stage_draft(state: State, artifact_type: str, content: str) -> dict:
+    """Keep the editable draft. A plan receipt points at the exact submitted bytes."""
     path = draft_path(state, artifact_type)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    state.files_read.add(str(path.resolve()))
-    return tool_relpath(state, path)
-
-
-def commit_staged_artifact(
-    state: State,
-    artifact_type: str,
-    name: str,
-    content: str,
-    *,
-    metadata: dict | None = None,
-) -> dict:
-    """Stage to drafts/ then save singleton artifact."""
-    from .artifact_save import save_analysis_singleton
-
-    rel = stage_draft_content(state, artifact_type, content)
-    saved = save_analysis_singleton(state, artifact_type, name, content, metadata=metadata)
-    return {
-        "status": "success",
-        "staged_file": rel,
-        "saved_via": "audit_auto_commit",
-        **saved,
+    data = content.encode("utf-8")
+    digest = sha256_text(content)
+    source = path
+    if artifact_type == "research_plan":
+        # A subsequent staging call (including another Analysis caller) may
+        # replace the editable working copy before its owner audits or submits.
+        source = path.parent / "by-content" / digest / path.name
+        if not source.is_file() or source.read_bytes() != data:
+            atomic_write(source, data)
+    changed = not path.is_file() or path.read_bytes() != data
+    if changed:
+        atomic_write(path, data)
+    state.files_read.update((str(source.resolve()), str(path.resolve())))
+    result = {
+        "staged_file": tool_relpath(state, source),
+        "working_file": tool_relpath(state, path),
+        "bytes": len(data),
+        "sha256": digest,
+        "draft_status": "staged" if changed else "reused",
     }
+    if artifact_type == "research_plan" and changed:
+        state.append_transcript("plan_draft_saved", **result)
+    return result
+
+
+def stage_draft_content(state: State, artifact_type: str, content: str) -> str:
+    return stage_draft(state, artifact_type, content)["staged_file"]

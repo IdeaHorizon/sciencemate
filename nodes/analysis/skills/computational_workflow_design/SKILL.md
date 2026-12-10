@@ -6,7 +6,8 @@ applies_when:
   - A consequential modeling choice or dependency is unclear
   - Results from different computational steps need a justified comparison
 tools_used:
-  - audit_computational_workflow
+  - stage_analysis_draft
+  - validate_analysis_outputs
   - save_artifact
   - write_scratchpad
   - read_reference_paper
@@ -38,6 +39,10 @@ the requested budget. Propose a concrete alternative when they are not. Collect
 resource use at the level required by the scientific question; avoid accounting
 proxies that double-count parent and child usage or confuse cumulative counters
 with actual cost.
+
+For a targeted workflow check, stage the draft and pass the returned path to
+`validate_analysis_outputs(workflow_source={"draft_path": staged_file})`. It returns the
+digest of the bytes inspected. Publish the selected version explicitly using `save_artifact`.
 
 Optional code audits can identify inconsistencies. Repair consequential issues
 where possible, or save the current plan with specific limitations and next

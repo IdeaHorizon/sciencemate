@@ -97,3 +97,19 @@ test("界面偏好问的是这台机器 —— 开着组织项目也不说「这
   assert.deepEqual(said("/settings/model-backends"), ["an-org-project"],
     "项目页上的一问不再带兜底的头了 —— 组织项目的会话会去问本机，然后一片空白");
 });
+
+test("显式传 projectId 查模型列表时自带 X-Project，不依赖父组件 useEffect 时序", async () => {
+  const sent: { url: string; project: string | null }[] = [];
+  const client = new ApiClient((async (input: string | URL | Request, init?: RequestInit) => {
+    sent.push({ url: String(input), project: new Headers(init?.headers).get("X-Project") });
+    return new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch);
+  // 模拟从设置页刚切回远程项目：父组件 ProjectShellRoute 的 useEffect 尚未写入 aboutProject。
+  client.askingAbout({ project: null });
+
+  await client.listModelBackends("remote-project-42");
+
+  assert.deepEqual(sent, [
+    { url: "/api/v1/settings/model-backends", project: "remote-project-42" },
+  ]);
+});

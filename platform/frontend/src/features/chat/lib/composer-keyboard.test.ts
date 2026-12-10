@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  composerActionButtons,
   composerPrimaryAction,
   isComposerSendDisabled,
   shouldSubmitComposerKey,
@@ -44,10 +45,26 @@ test("跑着也能发：能插话的会话里，sending 不再一票否决发送
   assert.equal(isComposerSendDisabled("   ", false, true), true);
 });
 
-test("右下角一次只有一个按钮，且总是有意义的那个", () => {
+test("运行中停止按钮常驻，输入草稿时与发送按钮并存；无无效按钮", () => {
+  assert.deepEqual(
+    composerActionButtons({ draft: "修改草稿再发", running: true, canStop: true, canInterject: true }),
+    { showStop: true, showSend: true },
+  );
+  assert.deepEqual(
+    composerActionButtons({ draft: "", running: true, canStop: true, canInterject: true }),
+    { showStop: true, showSend: false },
+  );
+  assert.deepEqual(
+    composerActionButtons({ draft: "", running: false, canStop: true, canInterject: true }),
+    { showStop: false, showSend: true },
+  );
+  assert.deepEqual(
+    composerActionButtons({ draft: "", running: true, canStop: false, canInterject: true }),
+    { showStop: false, showSend: true },
+  );
+  // 兼容旧断言
   assert.equal(composerPrimaryAction({ draft: "插一句", running: true, canStop: true }), "send");
   assert.equal(composerPrimaryAction({ draft: "", running: true, canStop: true }), "stop");
   assert.equal(composerPrimaryAction({ draft: "", running: false, canStop: true }), "send");
-  // 停不了的时候不给停止键 —— 一个按了没反应的按钮比没有按钮更糟。
   assert.equal(composerPrimaryAction({ draft: "", running: true, canStop: false }), "send");
 });

@@ -565,7 +565,12 @@ def _continuous_unresolved_terminal_producers(
     """
     work = work if work is not None else _closure.open_work(
         state, _closure.CONTINUOUS_TERMINAL)
-    return [a.as_dict() for a in work.unresolved_producers]
+    attempts = [a.as_dict() for a in work.unresolved_producers]
+    if getattr(state, "unattended_submission_id", ""):
+        for child in work.started_without_terminal_record:
+            attempts.append({"node_type": child.node_type, "status": "missing_terminal_record",
+                             "started_attempts": child.started_attempts})
+    return attempts
 
 
 def _continuous_pending_post_node_flows(
@@ -1288,6 +1293,10 @@ async def _wait_for_child_progress(state: State) -> dict | None:
     # continue check_in=3600）。它没说就用保守默认。上限兜底防漏事件。
     budget = min(float(state.hook_state.get("continuous_check_in_s") or 0)
                  or _CHILD_WAIT_DEFAULT_S, _CHILD_WAIT_MAX_S)
+    from core.research_deadline import remaining
+    seconds = remaining(state)
+    if seconds is not None:
+        budget = min(budget, max(0, seconds))
 
     from core.pause import list_paused
     started = time.time()
@@ -1680,6 +1689,12 @@ async def _run_one_turn_raw(state: State, harness,
         state.append_transcript("void_replay_turn")
         return await run_loop(harness, state, messages, llm)
 
+    # Bind the actual composer input before constructing the active goal and
+    # before the CLI's optional shortening/annotation of its model message.
+    if not framework_continuation and state.project_root is not None and not _is_continuous_turn(user_text):
+        from core.research_intake import record_human_input
+        record_human_input(state, user_text)
+
     # Saved messages are history; the opening instructions belong to this runtime.
     # This is the shared CLI / App Server turn boundary, before any model call.
     opening = opening_system_prompt(_build_system_prompt(harness, state))
@@ -1694,15 +1709,6 @@ async def _run_one_turn_raw(state: State, harness,
         _inject_notice(state, messages, turn=0, source="runtime_continuation", text=user_text)
         return await run_loop(harness, state, messages, llm)
     user_text = _preprocess_user_input(state, messages, user_text)
-    # v3.7 L2 不可变锚：项目第一条真实用户输入逐字存盘（已存在则进 amendments，
-    # 永不覆盖）。框架自动续轮消息不算 —— 那是 orchestrator 自己的话，不是用户的。
-    if state.project_root is not None and not _is_continuous_turn(user_text):
-        try:
-            from core.research_intake import record_intake
-            record_intake(state.project_root, user_text, source="user",
-                          session_id=str(getattr(state, "session_id", "") or ""))
-        except Exception:           # 锚点记录失败绝不阻断对话
-            state.append_transcript("research_intake_record_failed")
     messages.append(LLMMessage(role="user", content=user_text))
     return await run_loop(harness, state, messages, llm)
 

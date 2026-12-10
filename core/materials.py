@@ -408,16 +408,37 @@ def inventory(worktree: Path | str) -> list[MaterialRef]:
     """这个 worktree 里用户交来的全部文件，按上传时间倒序（最新在前）。"""
     root = Path(worktree)
     directory = materials_dir(root)
-    if not directory.is_dir():
+    if directory.is_symlink() or not directory.is_dir():
         return []
     found: list[MaterialRef] = []
+    from core.secrets import is_sensitive_path
     for ref_path in sorted(directory.glob(f"*{REF_SUFFIX}")):
+        if ref_path.is_symlink() or is_sensitive_path(ref_path.with_suffix("")):
+            continue
         document = _read_ref(ref_path)
         if document is None:
             continue
         found.append(_ref_from_document(root, ref_path.name[: -len(REF_SUFFIX)], document))
     found.sort(key=lambda item: (item.uploaded_at, item.name), reverse=True)
     return found
+
+
+def verified_upload(root: Path, pool: Path, ref: MaterialRef) -> dict:
+    """Match the materialized original and its pool object to the same upload receipt."""
+    from core.artifact_provenance import hash_file
+    from core.secrets import is_sensitive_path
+
+    path = root / ref.path
+    if (not ref.present or path.resolve() != path or is_sensitive_path(path)
+            or not path.is_file() or len(ref.sha256) != 64 or any(c not in "0123456789abcdef" for c in ref.sha256)):
+        raise ValueError("An uploaded original is unavailable at its safe registered location. Restore it or select available originals.")
+    original = _object_path(pool, ref.sha256)
+    if not original.is_file() or original.resolve() != original:
+        raise ValueError("Original bytes are unavailable in the project's upload pool.")
+    expected = (ref.sha256, ref.size_bytes)
+    if hash_file(path) != expected or (not path.samefile(original) and hash_file(original) != expected):
+        raise ValueError("Uploaded bytes differ from their registered receipt. Restore the original or select a different subject.")
+    return {"path": ref.path, "sha256": ref.sha256, "bytes": ref.size_bytes}
 
 
 def fingerprint(worktree: Path | str) -> tuple[tuple[str, str], ...]:

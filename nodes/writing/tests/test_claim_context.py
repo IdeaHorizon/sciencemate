@@ -8,6 +8,8 @@ import subprocess
 import zipfile
 from types import SimpleNamespace
 
+import pytest
+
 from core.state import State
 from nodes.writing.tools import w_author, w_deliver
 from nodes.writing.tools.w_claims import build_final_claim_targets, read_claim_context
@@ -324,3 +326,69 @@ def test_saved_table_from_author_calculation_is_addressable_without_claiming_it_
     assert review_evidence_manifest(state, evidence) == evidence
     table.write_text("group,count\nA,4\nB,7\n")
     assert review_evidence_manifest(state, evidence)["revision"] != evidence["revision"]
+
+
+@pytest.mark.parametrize("sentence", [
+    "The observation places a lower bound on the number of independently occupied sites.",
+    "这些观测可以确定每个站点的真实变化范围。",
+])
+def test_revised_summary_exposes_the_old_statement_in_an_unchanged_section(sentence):
+    from nodes.writing.tools.w_claims import repeated_revision_wording
+    def passage(identity, section, text):
+        return {"id": identity, "location": {"path": "paper.tex", "kind": section, "start_line": 19}, "text": text}
+    old = passage("original", "abstract", sentence)
+    new = passage("new", "abstract", "The available observations do not distinguish these mechanisms.")
+    retained = passage("intro", "body_passage", "Introduction.\n" + sentence)
+    comment = passage("comment", "body_passage", "% " + sentence)
+    observations = repeated_revision_wording([new, retained, comment], [old, retained, comment])
+    assert [r["target_id"] for r in observations] == ["intro"]
+    assert observations[0]["line"] == 20 and sentence.startswith(observations[0]["quote"])
+    assert repeated_revision_wording([old, retained], [old, retained]) == []
+
+
+def test_reworded_comparison_retained_in_a_separately_edited_section():
+    from nodes.writing.tools.w_claims import repeated_revision_wording
+
+    def row(identity, kind, text):
+        return {"id": identity, "location": {"path": kind + ".tex", "kind": kind}, "text": text}
+    old = row("a", "abstract", "Variant A supplies 1.08 of the 1.26 percentage points.")
+    new = row("b", "abstract", "Omitting A removes 0.98 from that 1.26-point range.")
+    prior = row("c", "conclusion", "Earlier text. Of this range 1.08 out of those 1.26 points come from A.")
+    current = row("d", "conclusion", "Revised text. Of this range 1.08 out of those 1.26 points come from A.")
+    elsewhere = row("t", "table", "The sample had 1.08 out of 1.26.")  # newly introduced at this destination
+    hits = repeated_revision_wording([new, current, elsewhere], [old, prior])
+    assert [(hit["target_id"], hit["match_kind"]) for hit in hits] == [("d", "nearby_decimal_values")]
+    assert "1.08 out of those 1.26" == hits[0]["quote"]
+
+
+def test_timing_claims_receive_only_native_changes_to_selected_materials_before_analysis_report(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from nodes.writing.tools.w_study_claims import recorded_material_changes, study_passages
+    pages = ["Seven predictors were fixed before any evaluation.", "Results of our evaluation are listed below."]
+    findings = study_passages(pages)
+    assert [entry["page"] for entry in findings["registration_and_timing"]] == [1]
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    for name in ("model.py", "results.csv", "unrelated.py"):
+        (workspace / name).touch()
+    author = SimpleNamespace(root=tmp_path / "runs" / "author", project_worktree=workspace)
+    analysis = author.root.parent / "analysis1"
+    analysis.mkdir(parents=True)
+    record = {"produced_by_node_type": "analysis", "produced_by_run_id": "analysis1",
+              "created_at": "2026-05-01T10:15:00+00:00"}
+    def event(minute, path, tool):
+        return {"event": "workspace_changed", "run_id": "analysis1", "node_type": "analysis",
+                "at": f"2026-05-01T10:{minute}:00+00:00", "paths": [path], "tool_name": tool,
+                "patch": "internal, must not enter a manuscript review"}
+    events = [event("00", "model.py", "write_file"), event("02", "results.csv", "run_bash"),
+              event("05", "model.py", "edit_file"), event("08", "unrelated.py", "edit_file"),
+              event("17", "model.py", "edit_file")]
+    (analysis / "transcript.jsonl").write_text("".join(json.dumps(r)+"\n" for r in events))
+    history = recorded_material_changes(author, record, ["model.py", "results.csv", "../unrelated.py"])
+    assert [r["path"] for r in history] == ["model.py", "results.csv"]
+    assert history[0]["events"] == 2 and history[0]["last"]["at"] == events[2]["at"]
+    assert history[1]["first"]["at"] < history[0]["last"]["at"]
+    assert "internal" not in json.dumps(history)
+    assert not recorded_material_changes(author, {**record, "produced_by_node_type":"writing"}, ["model.py"])

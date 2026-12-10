@@ -53,12 +53,13 @@ test("会话能不能打字，由后端那一次现算说了算", () => {
   );
 });
 
-test("右下角一次只有一个按钮", () => {
+test("运行中停止按钮常驻且可与插话发送并排呈现", () => {
   const composer = source("../../chat/components/ChatComposer.tsx");
-  assert.match(composer, /composerPrimaryAction/);
-  assert.match(composer, /action === "stop" \?/);
+  assert.match(composer, /composerActionButtons/);
+  assert.match(composer, /showStop &&/);
+  assert.match(composer, /showSend &&/);
   const styles = source("../../../shared/styles/sessions.css");
-  // 停止键不再单独占一列 —— 它和发送键共用右下角那一格。
+  // 动作区收进独立的 composer-actions 容器，不再靠 :has(> .composer-stop) 撑第三列。
   assert.equal(styles.includes(".composer:has(> .composer-stop) { grid-template-columns"), false);
 });
 

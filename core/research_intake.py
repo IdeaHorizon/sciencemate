@@ -24,6 +24,7 @@ E2E-3 实证：用户给的 `V0 无法验证 ~ V3 可确定性验证`，prereg �
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -54,6 +55,48 @@ def load_intake(project_root: Path | None) -> dict | None:
         return None
 
 
+def _session_entries(intake, session_id) -> list[dict]:
+    if not isinstance(intake, dict) or not session_id:
+        return []
+    entries = [{"text": intake.get("original_text"), "at": intake.get("recorded_at"),
+                "source": intake.get("source"), "session_id": intake.get("session_id"), "index": -1}]
+    amendments = intake.get("amendments") or []
+    if not isinstance(amendments, list):
+        return []
+    entries += [{**entry, "index": index} for index, entry in enumerate(amendments) if isinstance(entry, dict)]
+    return [{**entry, "text_sha256": hashlib.sha256(entry["text"].encode()).hexdigest()} for entry in entries
+            if entry.get("source") in {"user", "decision_note"} and entry.get("session_id") == session_id
+            and isinstance(entry.get("text"), str) and entry["text"].strip()]
+
+
+def _through_request(entries, request):
+    if request is None:
+        return entries
+    for i, row in enumerate(entries):
+        if all(row[key] == request.get(key) for key in ("session_id", "index", "text_sha256")):
+            return entries[:i + 1]
+    return []
+
+
+def session_human_requests(state) -> list[dict]:
+    """Host-authored human inputs through this assignment, including on recovery."""
+    entries = _session_entries(load_intake(getattr(state, "project_root", None)), state.session_id)
+    return _through_request(entries, state.hook_state.get("human_intake_ref"))
+
+
+def record_human_input(state, text, *, source="user"):
+    """Bind the actual input before building the root prompt or dispatching any child."""
+    session_id = getattr(state, "session_id", "") or ""
+    intake = record_intake(state.project_root, text, source=source, session_id=session_id)
+    if session_id:
+        rows = _session_entries(intake, session_id)
+        digest = hashlib.sha256(text.strip().encode()).hexdigest()
+        # If storage failed, selecting yesterday's successful submission is unsafe.
+        index = rows[-1]["index"] if rows and rows[-1]["text_sha256"] == digest else None
+        state.hook_state["human_intake_ref"] = {"session_id": session_id, "index": index, "text_sha256": digest}
+    return intake
+
+
 def record_intake(project_root: Path | None, text: str, *,
                    source: str = "user", session_id: str = "") -> dict | None:
     """记录项目的原始研究输入。**已存在则不覆盖** —— 后续输入进 amendments。
@@ -76,11 +119,13 @@ def record_intake(project_root: Path | None, text: str, *,
             now = datetime.now(UTC).isoformat()
             if p.exists():
                 rec = json.loads(p.read_text(encoding="utf-8"))
-                identity = (session_id, source, text)
-                prior = [(rec.get("session_id", ""), rec.get("source", "user"), rec["original_text"])]
-                prior.extend((row.get("session_id", ""), row.get("source", "user"), row["text"])
-                             for row in rec.get("amendments", []))
-                if identity in prior:
+                # Replaying the latest turn is idempotent. A → B → A is a new
+                # instruction picking A again. Other sessions do not intervene.
+                previous = next((row for row in reversed(rec.get("amendments", []))
+                                 if row.get("session_id", "") == session_id), None)
+                if previous is None and rec.get("session_id", "") == session_id:
+                    previous = {"source": rec.get("source", "user"), "text": rec["original_text"]}
+                if previous and (previous.get("source", "user"), previous["text"]) == (source, text):
                     return rec
                 rec.setdefault("amendments", []).append({
                     "text": text, "at": now, "source": source, "session_id": session_id})
@@ -125,7 +170,7 @@ _CROSS_SESSION_CAUTION = (
 
 
 def render_intake_section(project_root: Path | None,
-                           current_session_id: str = "") -> str | None:
+                           current_session_id: str = "", *, request=None) -> str | None:
     """给所有节点 system prompt 的逐字原文段（L1：切断转述链）。
 
     注意用词：明确告诉节点**这是权威原文，orchestrator 的转述仅供参考**。
@@ -140,6 +185,18 @@ def render_intake_section(project_root: Path | None,
     rec = load_intake(project_root)
     if not rec:
         return None
+    if request is not None:
+        rows = _through_request(_session_entries(rec, current_session_id), request)
+        if not rows:
+            return None
+        lines = ["## 用户研究输入（本次委派的原始来源）",
+                 "按发生顺序列出本会话的用户原话。历史请求提供背景，当前工作服从最后一条请求及其沿用的约束。"]
+        for row in rows:
+            label = "本次用户请求" if row is rows[-1] else "本会话历史输入"
+            if row["source"] == "decision_note":
+                label += "（用户决策附言）"
+            lines += [f"### {label}", row["text"][:_INJECT_CHAR_CAP]]
+        return "\n\n".join(lines)
     original = rec.get("original_text") or ""
     if not original.strip():
         return None

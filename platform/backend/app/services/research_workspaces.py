@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from app.services.project_repository import ResearchWorkspaceConflictError
+from app.services.project_repository import ResearchWorkspaceConflictError, WorkspaceCatalogueError
 
 if TYPE_CHECKING:
     from app.services.project_repository import GitProjectRepository
@@ -39,7 +39,9 @@ def _atomic_json(path: Path, value: dict) -> None:
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
         temporary.touch(mode=0o600)
-        temporary.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2))
+        temporary.write_text(
+            json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf-8"
+        )
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -79,6 +81,22 @@ def _working_path(relative: str) -> bool:
     )
 
 
+def read_workspace_catalogue(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise WorkspaceCatalogueError(path) from exc
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != 1
+        or not isinstance(data.get("workspaces"), dict)
+    ):
+        raise WorkspaceCatalogueError(path) from ValueError("Expected a version 1 workspace catalogue")
+    return data
+
+
 class WorkspaceCatalogue:
     def __init__(self, repository: GitProjectRepository, project_id: str):
         self.repository = repository
@@ -91,19 +109,21 @@ class WorkspaceCatalogue:
         self.path = self.directory / "workspaces.json"
 
     def read(self) -> dict:
-        if not self.path.exists():
+        data = read_workspace_catalogue(self.path)
+        if data is None:
             return {}
-        data = json.loads(self.path.read_text())
-        if data.get("version") != 1 or not isinstance(data.get("workspaces"), dict):
-            raise ValueError(f"Invalid research workspace catalogue: {self.path}")
+        try:
+            return self._rebase_locations(data)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            raise WorkspaceCatalogueError(self.path) from exc
+
+    def _rebase_locations(self, data: dict) -> dict:
         # Addresses belong to this installation. A supported app-data move
         # rebases control paths; immutable research snapshots keep their original
         # source addresses as historical evidence.
         old_root = Path(data.get("project_root") or data["workspaces"][PRIMARY]["path"])
-        old_worktrees = Path(
-            data.get("worktree_root") or self.repository._project_worktrees(self.project_id)
-        )
-        current_worktrees = self.repository._project_worktrees(self.project_id)
+        current_worktrees = self.repository._project_worktrees(self.project_id, catalogue=data)
+        old_worktrees = Path(data.get("worktree_root") or current_worktrees)
 
         def relocated(value):
             path = Path(value)
@@ -112,9 +132,14 @@ class WorkspaceCatalogue:
                     return str(current / path.relative_to(previous))
             return str(path)
 
+        sessions = data.get("sessions", {})
+        if not isinstance(sessions, dict):
+            raise ValueError("Expected a map of session bindings")
         for workspace in data["workspaces"].values():
             workspace["path"] = relocated(workspace["path"])
-        for binding in data.get("sessions", {}).values():
+        for binding in sessions.values():
+            if not isinstance(binding, dict) or not isinstance(binding.get("workspace_id"), str):
+                raise ValueError("Invalid session workspace binding")
             binding["runtime_path"] = relocated(binding["runtime_path"])
         data["preserved_runtime_paths"] = [
             relocated(value) for value in data.get("preserved_runtime_paths", [])

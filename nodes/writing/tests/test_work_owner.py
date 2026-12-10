@@ -131,3 +131,35 @@ def test_owner_identity_and_saved_intent_cannot_be_silently_replaced(tmp_path):
     state.session_id = "another-session"
     with pytest.raises(ValueError):
         work_owner.load_owner(state)
+
+
+def test_legacy_protected_sources_allow_the_requested_derived_paper(tmp_path):
+    from core.side_effect_contract import declare_read_only, promised_read_only, refuse_user_source_write
+    from core.project_workspace import ProjectWorkspaceError
+    state = author(tmp_path)
+    record_intake(state.project_root, "Keep the originals untouched. Deliver a revised paper and PDF.",
+                  session_id="current")
+    declare_read_only(state, quote="Keep the originals untouched")
+    plan = {"scope": "complete_manuscript", "requested_outputs": ["source", "pdf"]}
+    owner = work_owner.accept_owner(state, {"writing_work": plan})
+    assert owner["accepted"]["scope"] == "complete_manuscript"
+    # This is the exact older owner shape from the production interruption.
+    owner["accepted"]["scope"] = "read_only"
+    owner["accepted_digest"] = work_owner._digest(owner["accepted"])
+    path = state.root / "writing_owner.json"
+    path.write_text(json.dumps(owner))
+    before = path.read_bytes()
+    assert work_owner.effective_scope(state) == "complete_manuscript"
+    assert path.read_bytes() == before
+    promise = promised_read_only(state)
+    refuse_user_source_write(promise, "paper/manuscript/main.tex")
+    with pytest.raises(ProjectWorkspaceError):
+        refuse_user_source_write(promise, "sources/original.tex")
+
+
+@pytest.mark.parametrize("scope", ["read_only", "focused_edit", "standalone_document"])
+def test_pdf_format_does_not_promote_other_task_scopes(tmp_path, scope):
+    state = author(tmp_path)
+    record_intake(state.project_root, "Work only on the assigned document", session_id="current")
+    work_owner.accept_owner(state, {"writing_work": {"scope": scope, "requested_outputs": ["pdf"]}})
+    assert work_owner.effective_scope(state) == scope

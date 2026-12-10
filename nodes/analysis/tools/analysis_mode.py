@@ -158,26 +158,27 @@ def evidence_index(state: State) -> set[str]:
     return index
 
 
-def unresolvable_adjudication_evidence(state: State) -> list[dict[str, Any]]:
+def resolved_adjudications(state: State) -> list[dict]:
+    from .research_state import RESOLVED_STATUSES, current_state
+
+    rows = _meta_of(current_state(state)).get("hypotheses")
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict) and row.get("status") in RESOLVED_STATUSES]
+
+
+def unresolvable_adjudication_evidence(state: State, rows: list[dict] | None = None) -> list[dict[str, Any]]:
     """research_state 里判了 supported/refuted、但 evidence 指向不存在东西的行。
 
     `update_research_state` 已经拦了"裁决不给证据"；这里拦的是下一层 ——
     **给了证据但指不到任何真实产物**。两者是同一条红线的两半：没有证据的裁决
     不算裁决，指不到东西的证据同样不算证据。
     """
-    from .research_state import RESOLVED_STATUSES, current_state
-
-    meta = _meta_of(current_state(state))
-    rows = meta.get("hypotheses")
-    if not isinstance(rows, list):
-        return []
+    if rows is None:
+        rows = resolved_adjudications(state)
     index = evidence_index(state)
     bad: list[dict[str, Any]] = []
     for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("status") or "") not in RESOLVED_STATUSES:
-            continue
         refs = row.get("evidence")
         refs = [str(x).strip() for x in refs] if isinstance(refs, list) else []
         refs = [x for x in refs if x]

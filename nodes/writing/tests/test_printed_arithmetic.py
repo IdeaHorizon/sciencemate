@@ -69,3 +69,50 @@ def test_differing_outcome_counts_reach_the_reader_with_both_locations_and_scope
     assert [(v["page"], v["count"]) for v in question["passages"]] == [(1, 7), (3, 5)]
     assert "held-out cohort" in question["passages"][0]["text"]
     assert not printed_outcome_count_questions([pages[0], pages[0], pages[1]])
+
+
+def test_literal_numeric_order_binds_both_operands_units_and_the_printed_page():
+    pages = ["Temperatures −3 K ≥ −2 K. A response of 8 ms was lower than 6 ms.",
+             "A shift of 0.012 is larger than the whole deviation of 0.014, so the conclusion changes.",
+             "Here 6 kg >= 5 kg and 1.5% < 1.9%. The baseline of 4 is greater than 3.",
+             "A count of 3 is at least 4. 数值 5 小于 4。"]
+    result = printed_arithmetic_observations(pages)
+    assert [(r["page"], r["left_value"], r["operator"], r["right_value"], r["left_unit"]) for r in result["order_findings"]] == [
+        (1, "-3", ">=", "-2", "K"), (1, "8", "<", "6", "ms"), (2, "0.012", ">", "0.014", ""),
+        (4, "3", ">=", "4", ""), (4, "5", "<", "4", "")]
+    assert "A shift" in result["order_findings"][2]["context"]
+    assert not result["order_questions"] and not result["findings"]
+
+
+def test_uncommon_scales_rounding_and_nonliteral_expressions_cannot_certify_an_inequality():
+    pages = ["0.4 m > 2 cm; 2% > 4; 2q < 1q; 1.2 is greater than 1.24.",
+             "A correct conditional: if 2 > 3, stop. Ranges 1–4 < 0 and 9 > 2 * x are not scalar statements.",
+             "Thousands: 5 < 1,000. The inverted baseline: 2 is greater than the reciprocal of 6.",
+             "The value 2 is not greater than 3; 1 + 7 < 4; 2 kg/m² < 1 kg/m²; 2     >     1."]
+    result = printed_arithmetic_observations(pages)
+    assert not result["order_findings"]
+    assert [(r["page"], r["expression"]) for r in result["order_questions"]] == [
+        (1, "0.4 m > 2 cm"), (1, "2% > 4"), (1, "2q < 1q"), (1, "1.2 is greater than 1.24")]
+
+
+def test_reviewer_receives_current_page_comparison_even_when_the_render_predates_order_checks(tmp_path, monkeypatch):
+    import asyncio
+    from nodes.writing.tests.test_project_native_review import _bound_author
+    from nodes.writing.tests.test_author_delivery import _rendered
+    from nodes.writing.tools import w_deliver, w_referee
+    from nodes.writing.tools.w_common import paper_dir, write_json
+    author = _bound_author(tmp_path)
+    render = _rendered(author)
+    paper = paper_dir(author)
+    (paper / "pages.txt").write_text("First page.\fResponse 4 ms was lower than 3 ms.")
+    render.update(w_deliver.capture_render_binding(author, paper / "manuscript.pdf"))
+    write_json(author, paper / "render_report.json", render)
+
+    async def observe(state, attempt):
+        return state.read_artifact(attempt["subject_artifact_id"])["metadata"], attempt["node_inputs"]["rubric_hint"]
+    monkeypatch.setattr(w_referee, "_dispatch_review_attempt", observe)
+    metadata, hint = asyncio.run(w_referee._referee_review(author))
+    observation, = metadata["render_binding"]["printed_arithmetic"]["order_findings"]
+    assert (observation["page"], observation["expression"]) == (2, "4 ms was lower than 3 ms")
+    assert "physical PDF pages [2]" in hint
+    assert metadata["render_binding"]["pages_sha256"] == render["pages_sha256"]

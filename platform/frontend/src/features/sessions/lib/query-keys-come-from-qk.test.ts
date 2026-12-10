@@ -47,3 +47,20 @@ test("会话查询键和它的前缀真的能互相匹配", () => {
   const prefix = qk.sessionsPrefix("p1");
   assert.deepEqual(full.slice(0, prefix.length), [...prefix]);
 });
+
+test("项目模型列表按 projectId 分键，且落在设置页前缀下以便联动失效", () => {
+  const localKey = qk.modelBackends();
+  const projectA = qk.projectModelBackends("project-a");
+  const projectB = qk.projectModelBackends("project-b");
+
+  assert.notDeepEqual(projectA, localKey);
+  assert.notDeepEqual(projectA, projectB);
+  assert.deepEqual(projectA.slice(0, localKey.length), [...localKey]);
+
+  const workspace = readFileSync(
+    new URL("../components/SessionWorkspace.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(workspace, /queryKey:\s*qk\.projectModelBackends\(projectId\)/);
+  assert.match(workspace, /api\.listModelBackends\(projectId\)/);
+});

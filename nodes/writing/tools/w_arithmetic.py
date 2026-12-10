@@ -125,9 +125,75 @@ def _number(expression: str) -> Decimal:
     return result
 
 
+_ORDER_NUMBER = r"[+\-−]?(?:\d{1,30}(?:\.\d{1,30})?|\.\d{1,30})(?:[eE][+\-]?\d{1,4})?"
+_ORDER_UNIT = r"(?:%|‰|[a-zA-Zµμ°]{1,20}(?:/[a-zA-Zµμ]{1,10})?)"
+_ORDER_WORD = {"above": ">", "below": "<", "exceeds": ">", "at least": ">=", "at most": "<=",
+               "大于": ">", "小于": "<", "高于": ">", "低于": "<", "不大于": "<=", "不小于": ">=", "larger": ">", "greater": ">", "higher": ">", "smaller": "<", "less": "<", "lower": "<"}
+_ORDER = re.compile(
+    rf"(?<![\w.,])(?P<left>{_ORDER_NUMBER})(?P<lu>[ \t]*{_ORDER_UNIT})?"
+    r"(?:[ \t]*(?P<symbol><=|>=|[<>≤≥])[ \t]*|\s*(?P<zh>不大于|不小于|大于|小于|高于|低于)\s*|"
+    r"\s+(?:(?:is|was|are|were)\s+(?P<bound>above|below|at least|at most)|(?P<exceeds>exceeds))\s+|"
+    r"\s+(?:is|was|are|were)\s+(?P<word>larger|greater|higher|smaller|less|lower)\s+than\s+"
+    r"(?:(?:the|a|an)\s+(?:(?:whole|total|reported|observed|reference)\s+)?"
+    r"(?:value|shift|change|deviation|difference|baseline|threshold|limit|estimate)\s+of\s+)?)"
+    rf"(?P<right>{_ORDER_NUMBER})(?![.\d]\d)(?P<ru>[ \t]*{_ORDER_UNIT})?(?![\w/])", re.I)
+# A sentence can continue directly after the right operand.
+_CONNECTIVES = {"and", "or", "but", "so", "whereas", "although", "which", "when", "in", "for", "on", "at", "under"}
+_LITERAL_UNITS = set("% ‰ s ms μs µs ns min h days hours seconds m km cm mm nm µm μm g kg mg µg μg "
+                     "L mL K °C Hz kHz MHz GHz Pa kPa MPa N J kJ W kW V mV A mA m/s km/h "
+                     "samples cases cells counts trials units events items participants runs".split())
+_ORDER_ADJACENT = _OTHER_OPERATORS | set("<>≤≥=–—±~≈:")
+
+
+def _order_resolution(value, literal):
+    return Decimal(5).scaleb(value.as_tuple().exponent - 1) if "." in literal or "e" in literal.lower() else 0
+
+
+
+def printed_order_observations(pages):
+    findings, questions = [], []
+    for page, raw in enumerate(pages, 1):
+        # Permit line wrapping within a sentence. Retain blank/column boundaries
+        # from the layout extraction so unrelated table columns are not joined.
+        for block in re.split(r"\n[ \t]*\n|[ \t]{3,}", raw):
+            text = " ".join(block.split())
+            for m in _ORDER.finditer(text):
+                before = text[max(0, m.start()-80):m.start()].rstrip()
+                after = text[m.end():m.end()+60].lstrip()
+                left_unit, right_unit = ((m[k] or "").strip() for k in ("lu", "ru"))
+                end = m.end()
+                if right_unit.lower() in _CONNECTIVES:
+                    right_unit, end = "", m.end("right")
+                if (before and before[-1] in _ORDER_ADJACENT
+                        or after and after[0] in _ORDER_ADJACENT
+                        or re.match(r"\d|[,\.]\d|[²³⁰¹⁴⁵⁶⁷⁸⁹]|(?:per|squared|cubed)\b", after, re.I)
+                        or re.search(r"(?:\b(?:between|from|approximately|about|if|whether|suppose|assuming|false that)|[≈~])\s*$", before, re.I)):
+                    continue
+                left, right = (Decimal(m[k].replace("−", "-")) for k in ("left", "right"))
+                word = m["word"] or m["bound"] or m["exceeds"] or m["zh"]
+                op = _ORDER_WORD[word.lower()] if word else {"≥": ">=", "≤": "<="}.get(m["symbol"], m["symbol"])
+                row = {"page": page, "expression": text[m.start():end], "operator": op,
+                       "left_value": str(left), "right_value": str(right), "left_unit": left_unit, "right_unit": right_unit,
+                       "context": text[max(0, m.start()-65):min(len(text), end+65)]}
+                if left_unit != right_unit:
+                    questions.append({**row, "note": "Units differ or appear on only one side. Check the common scale before comparing."})
+                elif left_unit and left_unit not in _LITERAL_UNITS:
+                    questions.append({**row, "note": "The label could be a symbol or an unknown unit. Verify its meaning before comparing."})
+                elif not {"<": left < right, ">": left > right, "<=": left <= right, ">=": left >= right}[op]:
+                    uncertainty = _order_resolution(left, m["left"]) + _order_resolution(right, m["right"])
+                    if uncertainty and abs(left - right) <= uncertainty:
+                        questions.append({**row, "note": "The displayed order may depend on rounding. Check the unrounded operands."})
+                    else:
+                        findings.append({**row, "note": "The printed numbers contradict this order on a common scale. Check their units and scientific interpretation in context."})
+                if len(findings) + len(questions) >= 32:
+                    return {"order_findings": findings, "order_questions": questions, "order_truncated": True}
+    return {"order_findings": findings, "order_questions": questions}
+
+
 def printed_arithmetic_observations(pages: list[str]) -> dict:
     findings, examined, skipped = [], 0, 0
     denominator_questions = _denominator_questions(pages)
+    orders = printed_order_observations(pages)
     with localcontext() as context:
         context.prec = 50
         for page, text in enumerate(pages, 1):
@@ -166,9 +232,9 @@ def printed_arithmetic_observations(pages: list[str]) -> dict:
                 except (SyntaxError, TypeError, ValueError, DecimalException):
                     skipped += 1
                 if examined + skipped >= 200:
-                    return {"equalities_examined": examined, "skipped_candidates": skipped,
+                    return {**orders, "equalities_examined": examined, "skipped_candidates": skipped,
                             "findings": findings, "denominator_questions": denominator_questions, "truncated": True,
                             "scope": "Limited literal arithmetic, not scientific verification."}
-    return {"equalities_examined": examined, "skipped_candidates": skipped, "findings": findings,
+    return {**orders, "equalities_examined": examined, "skipped_candidates": skipped, "findings": findings,
             "denominator_questions": denominator_questions,
-            "scope": "Only explicit simple numerical equalities in extracted text, allowing printed rounding. Symbolic, ambiguous and image-only expressions are unchecked. No scientific pass is inferred."}
+            "scope": "Only explicit simple printed equations and numerical orders on comparable scales, allowing printed rounding. Symbolic, ambiguous and image-only expressions are unchecked. No scientific pass is inferred."}

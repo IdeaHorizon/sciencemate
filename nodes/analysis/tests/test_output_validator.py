@@ -224,7 +224,7 @@ def test_validate_fails_on_high_r() -> None:
     assert "not_conclusion_restatement" in result["failed_checks"]
 
 
-def test_validate_fails_on_missing_computational_workflow() -> None:
+def test_validate_keeps_missing_workflow_unverified() -> None:
     state = _make_state()
     claim = "Novel sparse-regime convergence hypothesis"
     _save_hif(state, [{
@@ -246,11 +246,9 @@ def test_validate_fails_on_missing_computational_workflow() -> None:
         "# Overview\n" + "x" * 300,
     )
     result = asyncio.run(_validate_analysis_outputs(state))
-    # research_plan_complete 在 v2.1 P-QC2 被降为 advisory（结构瑕疵不判死 run，
-    # 随验证报告交 reviewer 当修订项）。本断言此前还停在两层拆分之前的语义上，
-    # 在 origin/main 就是红的 —— 现在按实际契约断言：如实报，但不拦完成。
-    assert "research_plan_complete" in result["advisory_failures"]
-    assert "research_plan_complete" in result["failed_checks"]
+    assert "research_plan_complete" in result["unverified_checks"]
+    assert "computational_workflow_coherence" in result["unverified_checks"]
+    assert result["passed"] is not True
     assert result["workflow_blocking"] is False
 
 

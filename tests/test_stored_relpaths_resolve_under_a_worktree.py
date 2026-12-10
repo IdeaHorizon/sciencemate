@@ -318,14 +318,15 @@ def test_staged_draft_is_readable_by_the_tool_it_points_at(tmp_path: Path) -> No
     assert resolve_artifact_content(state, content_file=rel) == "# plan"
 
 
-def test_hypothesis_recovery_finds_the_staged_draft(tmp_path: Path) -> None:
-    """恢复路径读的是同一个落点（原来按 run 根拼，永远返回 None）。"""
-    from nodes.analysis.artifact_recovery import _research_plan_body
+def test_staged_plan_is_addressable_after_a_later_edit(tmp_path: Path) -> None:
+    from nodes.analysis.tools.artifact_save import resolve_artifact_content
     from nodes.analysis.tools.artifact_staging import stage_draft_content
 
-    state = _bound_state(tmp_path, node_type="hypothesis")
-    stage_draft_content(state, "research_plan", "# plan")
-    assert _research_plan_body(state) is not None
+    state = _bound_state(tmp_path, node_type="analysis")
+    first = stage_draft_content(state, "research_plan", "# plan")
+    second = stage_draft_content(state, "research_plan", "# revised plan")
+    assert resolve_artifact_content(state, content_file=first) == "# plan"
+    assert resolve_artifact_content(state, content_file=second) == "# revised plan"
 
 
 def test_input_inspection_uses_the_model_anchor(tmp_path: Path) -> None:

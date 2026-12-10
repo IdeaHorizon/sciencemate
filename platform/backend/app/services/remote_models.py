@@ -30,6 +30,7 @@ class InheritedModel(BaseModel):
     api_key: SecretStr | None = None
     context_window_tokens: int | None = Field(default=None, ge=8000, le=2_000_000)
     roles: list[str]
+    default_for_roles: list[str] | None = None
 
 
 class DesktopModels(BaseModel):
@@ -38,32 +39,80 @@ class DesktopModels(BaseModel):
 
 
 async def desktop_defaults(db, user) -> DesktopModels:
-    if not await model_backends.list_visible_backends(db, user):
+    visible = await model_backends.list_visible_backends(db, user)
+    if not visible:
         return DesktopModels(source_desktop_id=user.id, models=[])
-    selected = {}
+    known_roles = {role.id for role in catalog()}
+    eligible: dict[str, tuple[ModelBackendConfig, list[str]]] = {}
+    for backend in visible:
+        # Export only this user's own enabled, ready, harness-compatible personal
+        # connections; organisation-provided credentials stay scoped to their org.
+        if (
+            backend.scope_kind != "personal"
+            or backend.scope_id != user.id
+            or backend.provided_by_connection
+        ):
+            continue
+        if model_backends.backend_status(backend) != "ready":
+            continue
+        backend_roles = [role for role in (backend.roles or []) if role in known_roles]
+        if not backend_roles:
+            continue
+        eligible[backend.id] = (backend, backend_roles)
+    if not eligible:
+        return DesktopModels(source_desktop_id=user.id, models=[])
+
+    defaults_by_backend: dict[str, list[str]] = {}
     for role in catalog():
         backend = await model_backends.select_effective_backend(db, user, role=role.id)
-        if backend is None:
+        if backend is None or backend.id not in eligible:
             continue
-        if backend.id not in selected:
-            selected[backend.id] = {
-                "source_backend_id": backend.id,
-                "provider": backend.provider,
-                "display_name": backend.display_name,
-                "model": backend.model,
-                "base_url": backend.base_url,
-                "api_key": model_backends.resolved_api_key(backend),
-                "context_window_tokens": backend.context_window_tokens,
-                "roles": [],
-            }
-        selected[backend.id]["roles"].append(role.id)
-    return DesktopModels(source_desktop_id=user.id, models=list(selected.values()))
+        defaults_by_backend.setdefault(backend.id, []).append(role.id)
+
+    ordered = sorted(
+        eligible.values(),
+        key=lambda pair: (
+            0 if pair[0].id in defaults_by_backend else 1,
+            (pair[0].display_name or "").lower(),
+            pair[0].id,
+        ),
+    )[:32]
+    models = [
+        {
+            "source_backend_id": backend.id,
+            "provider": backend.provider,
+            "display_name": backend.display_name,
+            "model": backend.model,
+            "base_url": backend.base_url,
+            "api_key": model_backends.resolved_api_key(backend),
+            "context_window_tokens": backend.context_window_tokens,
+            "roles": backend_roles,
+            "default_for_roles": defaults_by_backend.get(backend.id, []),
+        }
+        for backend, backend_roles in ordered
+    ]
+    return DesktopModels(source_desktop_id=user.id, models=models)
+
+
+def _legacy_defaults_only(bundle: DesktopModels) -> DesktopModels:
+    """Project a full desktop catalog down to the legacy single-default wire shape."""
+    legacy_models = []
+    for model in bundle.models:
+        defaults = list(model.roles if model.default_for_roles is None else model.default_for_roles)
+        if not defaults:
+            continue
+        legacy_models.append(
+            model.model_copy(update={"roles": defaults, "default_for_roles": None})
+        )
+    return DesktopModels(source_desktop_id=bundle.source_desktop_id, models=legacy_models)
 
 
 def _wire(bundle: DesktopModels) -> dict:
     value = bundle.model_dump(mode="json")
     for model, row in zip(bundle.models, value["models"], strict=True):
         row["api_key"] = model.api_key.get_secret_value() if model.api_key else None
+        if model.default_for_roles is None:
+            row.pop("default_for_roles", None)
     return value
 
 
@@ -98,6 +147,18 @@ async def ensure_desktop_defaults(server_id: str, *, force=False) -> str:
             if exc.status in {404, 405}:
                 # Old runtimes keep their own configuration and running tasks.
                 return "requires_runtime_update"
+            if exc.status == 422:
+                legacy_payload = _wire(_legacy_defaults_only(bundle))
+                if legacy_payload != payload:
+                    async with asyncio.timeout(10):
+                        await remote_servers.ask(
+                            server_id,
+                            "POST",
+                            "/api/v1/remote-runtime/models",
+                            json=legacy_payload,
+                        )
+                    _delivered[identity] = fingerprint
+                    return "synchronized"
             raise
         _delivered[identity] = fingerprint
         return "synchronized"
@@ -106,13 +167,35 @@ async def ensure_desktop_defaults(server_id: str, *, force=False) -> str:
 async def apply_desktop_defaults(db, user, bundle: DesktopModels) -> dict:
     source = str(bundle.source_desktop_id)
     roles = {role.id for role in catalog()}
-    requested = [role for model in bundle.models for role in model.roles]
-    if len(set(requested)) != len(requested) or not set(requested) <= roles:
-        raise HTTPException(422, "Each known model role must have at most one desktop default")
-    if any(
-        model.provider not in model_backends.HARNESS_COMPATIBLE_PROVIDERS for model in bundle.models
+    seen_sources: set[str] = set()
+    default_roles_by_source: dict[str, list[str]] = {}
+    requested_defaults: list[str] = []
+    for model in bundle.models:
+        source_id = str(model.source_backend_id)
+        if source_id in seen_sources:
+            raise HTTPException(422, "Duplicate source model backend in desktop sync")
+        seen_sources.add(source_id)
+        if model.provider not in model_backends.HARNESS_COMPATIBLE_PROVIDERS:
+            raise HTTPException(422, "Unsupported inherited model provider")
+        if len(set(model.roles)) != len(model.roles) or not set(model.roles) <= roles:
+            raise HTTPException(422, "Unsupported model role in desktop sync")
+        if model.default_for_roles is None:
+            # Legacy desktop callers only transmitted role defaults and encoded them in `roles`.
+            defaults = list(model.roles)
+        else:
+            if (
+                len(set(model.default_for_roles)) != len(model.default_for_roles)
+                or not set(model.default_for_roles) <= set(model.roles)
+            ):
+                raise HTTPException(422, "Default roles must be a subset of the model's roles")
+            defaults = list(model.default_for_roles)
+        default_roles_by_source[source_id] = defaults
+        requested_defaults.extend(defaults)
+    if (
+        len(set(requested_defaults)) != len(requested_defaults)
+        or not set(requested_defaults) <= roles
     ):
-        raise HTTPException(422, "Unsupported inherited model provider")
+        raise HTTPException(422, "Each known model role must have at most one desktop default")
     existing = {
         role: await model_backends.select_effective_backend(
             db, user, role=role, require_ready=False
@@ -177,7 +260,7 @@ async def apply_desktop_defaults(db, user, bundle: DesktopModels) -> dict:
                 await model_backends.record_backend_probe(db, row)
             retained.add(row.id)
             chosen = row
-        for role in model.roles:
+        for role in default_roles_by_source[source_id]:
             current = existing[role]
             if current is not None and current.inherited_from_desktop != source:
                 continue  # Preserve explicit remote defaults and other desktops.

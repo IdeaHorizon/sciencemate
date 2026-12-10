@@ -444,3 +444,30 @@ def test_old_answer_provenance_requires_a_recorded_control_plane_resume(tmp_path
         "content": json.dumps({**payload, "answered_by": "auto", "automatic": True}),
     }
     assert restore_messages(state, [automatic])[0].origin == "tool"
+
+def test_small_growth_after_a_failed_ledger_is_scoped_to_one_timed_request(tmp_path):
+    from core.context_lifecycle import _fallback_archive_target, _finish_compaction
+    from core.summarizer import estimate_tokens
+
+    state = State.new(node_type="writing", base_dir=tmp_path)
+    state.research_deadline = {"accepted_at": "2026-12-08T15:51:42+00:00"}
+    state.parent_dispatch_id = "current-author"
+    earlier = [LLMMessage(role="user", content="Scientific evidence. " * 300)]
+    older = [*earlier, LLMMessage(role="assistant", content="Completed work. " * 110)]
+    kept = estimate_tokens(earlier)
+    target = kept + 150
+    state.hook_state["_ctx_binding"] = ["backend", "local", "model-a", 120000]
+    _finish_compaction(harness(), state, older, earlier, "archive", "oversized_ledger", "archived",
+                       estimate_tokens(older), target, 1120)
+    assert _fallback_archive_target(state, kept + 180, target, 1000) == target - 180
+    assert _fallback_archive_target(state, kept + 180, target + 5, 1000) == target + 5 - 180
+    state.hook_state["_ctx_binding"] = ["backend", "local", "model-b", 120000]
+    assert _fallback_archive_target(state, kept + 180, target, 1000) is None
+    state.hook_state["_ctx_binding"] = ["backend", "local", "model-a", 120000]
+    assert _fallback_archive_target(state, kept + 5000, target, 1000) is None
+    state.parent_dispatch_id = "other-author"
+    assert _fallback_archive_target(state, kept + 180, target, 1000) is None
+    state.parent_dispatch_id = "current-author"
+    _finish_compaction(harness(), state, older, earlier, "archive", "increment_since_archived_summary", "new-archive",
+                       estimate_tokens(older), target, 1123)
+    assert _fallback_archive_target(state, kept + 180, target, 1000) is None

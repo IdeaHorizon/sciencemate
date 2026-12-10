@@ -21,7 +21,6 @@ import { governanceKindLabel, roleLabel, useAuth } from "@/features/auth";
 import { useHasCapability } from "@/features/capabilities";
 import { FirstRun, MissingModelBanner, ProjectGuide } from "@/features/onboarding";
 import { AppVersion } from "@/features/update/AppVersion";
-import { LanguageSwitch } from "@/features/settings/components/LanguageSwitch";
 import { UpdateBanner } from "@/features/update/UpdateBanner";
 import { GLOBAL_NAVIGATION, extraNavigation, workspaceDisplayName, type NavigationEntry } from "./navigation-state";
 import { PRODUCT_MARK, PRODUCT_NAME } from "@/shared/brand";
@@ -66,10 +65,6 @@ function decorate(entries: readonly NavigationEntry[]): NavItem[] {
 }
 
 const GLOBAL_PRIMARY_NAV: NavItem[] = decorate(GLOBAL_NAVIGATION.primary);
-/** 「更多」那一栏在渲染时算：发行登记的入口（`registerNavigation`）要等装配跑过才在。 */
-function secondaryNav(): NavItem[] {
-  return decorate([...GLOBAL_NAVIGATION.more, ...extraNavigation()]);
-}
 
 function NavLink({ item, pathname }: { item: NavItem; pathname: string }) {
   const t = useT();
@@ -160,24 +155,43 @@ function GatedNavLink({ item, pathname }: { item: NavItem; pathname: string }) {
 
 function GlobalNavigation({ pathname }: { pathname: string }) {
   const t = useT();
+  const computeItems = decorate(GLOBAL_NAVIGATION.more);
+  const extraItems = decorate(extraNavigation());
   return (
     <>
       <div className="app-brand" data-mark={PRODUCT_MARK}>
-        <FlaskConical size={19} />
+        <FlaskConical size={18} />
         <div><strong>{PRODUCT_NAME}</strong></div>
       </div>
       <WorkspaceScope />
       <nav className="app-nav" aria-label={t({ zh: "工作区导航", en: "Workspace navigation" })}>
         {GLOBAL_PRIMARY_NAV.filter((item) => item.href !== "/projects").map((item) => <NavLink key={item.href} item={item} pathname={pathname} />)}
+        {extraItems.map((item) => <GatedNavLink key={item.href} item={item} pathname={pathname} />)}
       </nav>
       <ProjectTree />
       <div className="app-sidebar-bottom">
-        {secondaryNav().map((item) => <GatedNavLink key={item.href} item={item} pathname={pathname} />)}
-        {/* 用目标语言写着的那个钮：不懂当前语言的人，也认得出自己那种语言的名字。 */}
-        <LanguageSwitch className="app-nav-item" />
-        <Link href={GLOBAL_NAVIGATION.settings.href} aria-label={t(GLOBAL_NAVIGATION.settings.label)} title={t(GLOBAL_NAVIGATION.settings.label)} className={cn("app-nav-item", pathname.startsWith("/settings") && "app-nav-item-active")}>
-          <Settings size={16}/><span>{t(GLOBAL_NAVIGATION.settings.label)}</span>
-        </Link>
+        <div className="app-sidebar-utility-bar">
+          <Link href={GLOBAL_NAVIGATION.settings.href} aria-label={t(GLOBAL_NAVIGATION.settings.label)} title={t(GLOBAL_NAVIGATION.settings.label)} className={cn("app-nav-item app-sidebar-settings-link", pathname.startsWith("/settings") && "app-nav-item-active")}>
+            <Settings size={15} /><span>{t(GLOBAL_NAVIGATION.settings.label)}</span>
+          </Link>
+          <div className="app-sidebar-utility-actions">
+            {computeItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={cn("app-sidebar-icon-btn", item.match(pathname) && "is-active")}
+                  title={t(item.label)}
+                  aria-label={t(item.label)}
+                  data-tour={item.href.split("/").filter(Boolean).pop()}
+                >
+                  <Icon size={15} />
+                </Link>
+              );
+            })}
+          </div>
+        </div>
         <UserContext />
       </div>
     </>

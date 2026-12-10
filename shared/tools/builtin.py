@@ -160,7 +160,7 @@ async def _save_artifact(state: State, artifact_type: str, name: str,
                          content: str = "",
                          content_from_file: str | list = "",
                          metadata: dict | None = None,
-                         amendment_reason: str = "", **_: Any) -> dict:
+                         amendment_reason: str = "", plan_change: dict | None = None, **_: Any) -> dict:
     # artifact_type / name 非空 = schema required + minLength:1，派发口核。
     # content 与 content_from_file 二选一是 oneOf 契约，派发口不核，这里只写一次。
     if bool(content) == bool(content_from_file):
@@ -296,6 +296,7 @@ async def _save_artifact(state: State, artifact_type: str, name: str,
         result = state.save_artifact(
             artifact_type, name, content, metadata=metadata,
             amendment_reason=(amendment_reason or "").strip() or None,
+            **({"plan_change": plan_change} if plan_change is not None else {}),
         )
     except (ValueError, PermissionError) as exc:
         # 冻结修订的契约（ValueError）与 typed-only 产物的属主（PermissionError，
@@ -371,7 +372,8 @@ register_tool(
             "  - artifact_type：legacy 类型标签（如 'survey_report'）\n"
             "  - name：人类可读标签（会进文件名 <type>__<slug>.json），snake_case 短描述\n"
             "  - content：完整正文（markdown / JSON / 任意文本）。大二进制建议 write_file 后这里只存路径 + metadata\n\n"
-            "**版本语义**：同 type+name = 同一个 artifact 身份。每次保存版本号 +1，"
+            "**版本语义**：同 type+name 为同一身份。研究计划的相同正文和元数据复用当前版本；"
+            "研究设计确实改变时填 plan_change 并说明依据，文字或来源修订填 editorial。"
             "旧版自动快照（可 /undo）。**修订已冻结的 artifact**：在实际写权限内保存同一身份，"
             "可附 amendment_reason。框架保留旧版、记录实际差异，修订稿是未冻结新版本；"
             "旧冻结不证明新版已经核查，也不要求为普通保存或交付再 freeze。"
@@ -425,6 +427,14 @@ register_tool(
                         "可选 dict。常用 key：n_atoms / wall_time / source_paper_ids 等领域字段。"
                         "**不要直接设 frozen=true**，用 freeze_artifact 工具。"
                     ),
+                },
+                "plan_change": {
+                    "type": "object",
+                    "description": "Research plan only. Describe an actual change from the preceding plan; a saved version is not a review or evidence of experimental execution.",
+                    "properties": {"kind": {"type": "string", "enum": ["design", "editorial"]},
+                                   "reason": {"type": "string", "minLength": 1},
+                                   "base_sha256": {"type": "string", "description": "Digest of the published version this revision was based on, when available."}},
+                    "required": ["kind", "reason"],
                 },
                 "amendment_reason": {
                     "type": "string",
@@ -503,9 +513,11 @@ async def _read_artifact(
         return {"status": "error", "error": "Select field=finding to read a review member"}
     out = _read_artifact_window(state, rec, artifact_id, offset, historical=version is not None,
                                 field=field, metadata_key=metadata_key, finding_group=finding_group, finding_index=finding_index)
-    from core.study_history import PLAN_TYPES, study_version
+    from core.study_history import PLAN_TYPES, plan_iteration_history, study_version
     if rec.get("type") in PLAN_TYPES:
         out["study_version"] = study_version(artifact_id, rec)
+    if rec.get("type") == "research_plan" and out.get("status") == "success" and offset == 0 and field == "content":
+        out["plan_iteration_history"] = plan_iteration_history(state, artifact_id, rec["version"])
     # #730：导入的材料（provenance=imported，转发多少次都还是）是外部内容 —— 读进对话
     # 只许走数据框：控制标签转义、带出处、导入时落在 metadata 上的见证一并呈现。
     # 挂在读这一侧，理由同上面的 evidence_use：谁读它，谁就同时拿到这层框。
@@ -530,7 +542,7 @@ def _compact_artifact_read(raw: str) -> str:
     view = {k: data[k] for k in ("status", "error", "offset", "next_offset", "total_chars", "truncated", "file_path",
                                   "metadata_locator", "record_locator", "metadata_keys", "metadata_key_count", "evidence_use",
                                   "field", "version", "artifact_id", "metadata_key", "finding_group", "finding_index",
-                                  "content_hash", "content_is_untrusted_data") if k in data}
+                                  "content_hash", "content_is_untrusted_data", "plan_iteration_history") if k in data}
     view["artifact"] = {k: artifact[k] for k in ("id", "version", "type", "content_hash") if k in artifact}
     if data.get("opinion_excerpt"):
         view["opinion_excerpt"] = data["opinion_excerpt"]
@@ -662,7 +674,7 @@ register_tool(
         replayable_read=True,
         description=(
             "按 id 读取一个 artifact 的内容（id 来自 `list_artifacts` 的输出）。"
-            "用来查看上游节点产出的内容。"
+            "用来查看上游节点产出的内容。研究计划正文首页附计划版本、设计变更和直接独立审读的统计。"
             f"**输出有上限**（{_MAX_ARTIFACT_CHARS} 字符）：超出会截断并返回 file_path，"
             "大数据请改用 execute_python 直接处理那个文件，不要读进对话。"
         ),
@@ -671,7 +683,7 @@ register_tool(
             "properties": {
                 "field": {"type": "string", "enum": ["content", "metadata", "record", "finding"],
                           "description": "Read content, metadata, the versioned record or one indexed native review finding."},
-                "finding_group": {"type": "string", "enum": ["concerns", "comments", "final_claim_checks", "revision_review.assessments"],
+                "finding_group": {"type": "string", "enum": ["concerns", "comments", "final_claim_checks", "revision_review.assessments", "published_findings"],
                                   "description": "Native review group. With finding_index this selects field=finding."},
                 "finding_index": {"type": "integer", "minimum": 0, "description": "Zero-based member index within finding_group."},
                 "metadata_key": {"type": "string", "description": "Selects field=metadata and reads one top-level key of the versioned artifact record. The workspace file contains the artifact body."},
@@ -692,14 +704,24 @@ register_tool(
 # ── list_artifacts ───────────────────────────────────────────────────────────
 
 async def _list_artifacts(state: State, artifact_type: str | None = None, **_: Any) -> dict:
-    return {"status": "success", "artifacts": state.list_artifacts(artifact_type)}
+    rows = state.list_artifacts(artifact_type)
+    result = {"status": "success", "artifacts": rows}
+    if artifact_type in (None, "manuscript") and state.node_type == "_orchestrator" and state.project_worktree:
+        from nodes.writing.author_projects import author_options
+        authors = author_options(state)
+        if authors:
+            result["writing_authors"] = authors
+    if artifact_type == "manuscript" and state.node_type == "_orchestrator" and state.project_worktree:
+        from core.project_review_scope import manuscript_review_options
+        result["manuscript_review"] = manuscript_review_options(state, rows)
+    return result
 
 
 register_tool(
     ToolDefinition(
         name="list_artifacts",
         replayable_read=True,
-        description="列出当前 run 中所有 artifact，可按 type 过滤。",
+        description="列出当前 run 可见的 artifact，可按 type 过滤。调度器可查看本会话原作者及其可编辑工程，查询 manuscript 还能核对当前登记稿的版本。",
         parameters_schema={
             "type": "object",
             "properties": {
@@ -1657,6 +1679,8 @@ async def _read_file(state: State, path: str, offset: int = 0,
                 raw = sample + source.read()
                 result = _read_media_text(state, abs_path, raw, offset=offset,
                                          limit=max_lines, max_chars=60000 if max_chars is None else max_chars)
+                from core.project_review_scope import observe_material_read
+                observe_material_read(state, result)
                 material = _material_relpath(state, abs_path)
                 if material:
                     from shared.lib.external_content import frame_payload
@@ -1752,6 +1776,8 @@ async def _read_file(state: State, path: str, offset: int = 0,
     # #730：sources/ 下是用户交来的外部材料（含解开的归档）。读进对话只许走数据框：
     # 控制标签转义（文件字节不改，这一层转义）、带出处、解包时落的见证一并呈现。
     material = _material_relpath(state, abs_path)
+    from core.project_review_scope import observe_material_read
+    observe_material_read(state, result)
     if material:
         from shared.lib.external_content import frame_payload
         from shared.tools.library.materials_extract import witness_for

@@ -1,15 +1,44 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Laptop, Plus, Server } from "lucide-react";
+import { ArrowUpRight, Laptop, Plus, Server } from "lucide-react";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import type { RemoteServer } from "@/lib/remote-runtime";
+import { useComputeInventory } from "@/features/compute/hooks/useComputeInventory";
 import { RemoteServerForm } from "@/features/settings/components/RemoteServerForm";
 import { ModelConnections, type ModelsClient } from "@/features/settings/components/ModelConnections";
 import { Button } from "@/shared/ui";
 import { useT } from "@/shared/i18n";
+
+function formatBytes(value: number | null) {
+  if (value === null) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
+  return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
+}
+
+function LocalComputeStrip() {
+  const t = useT();
+  const compute = useComputeInventory();
+  const data = compute.data;
+  if (!data?.capacity) return null;
+  const capacity = data.capacity;
+  const activeSessions = data.schedulers.reduce((sum, s) => sum + s.active_sessions, 0);
+  return (
+    <dl className="runtime-compute-strip" aria-label={t({ zh: "本机实时算力", en: "Local compute capacity" })}>
+      <div><dt>CPU</dt><dd>{capacity.cpu_logical_cores === null ? "—" : t({ zh: "{n} 核", en: "{n} cores" }, { n: capacity.cpu_logical_cores })}</dd></div>
+      <div><dt>{t({ zh: "可用内存", en: "Memory" })}</dt><dd>{formatBytes(capacity.memory_available_bytes)}</dd></div>
+      <div><dt>{t({ zh: "可用存储", en: "Storage" })}</dt><dd>{formatBytes(capacity.storage_free_bytes)}</dd></div>
+      <div><dt>GPU</dt><dd>{capacity.gpu_count === null ? "—" : capacity.gpu_count}</dd></div>
+      <div><dt>{t({ zh: "运行中", en: "Active" })}</dt><dd>{activeSessions}</dd></div>
+    </dl>
+  );
+}
 
 function RuntimeModels({ server }: { server: RemoteServer }) {
   const t = useT();
@@ -40,31 +69,74 @@ export default function RuntimeSettingsPage() {
     },
   });
   return <div className="settings-page runtime-settings">
-    <header className="settings-page-header">
-      <h1>{t({ zh: "运行环境", en: "Runtime environments" })}</h1>
-      <p>{t({ zh: "管理后端运行的位置。新建项目时选择本机或服务器，再选择对应机器上的根文件夹。", en: "Manage where the backend runs. Choose a computer and its root folder when creating a project." })}</p>
-    </header>
-    <section className="runtime-card"><h2><Laptop size={17} />{t({ zh: "本机（默认）", en: "This computer (default)" })}</h2>
-      <p>{t({ zh: "项目和 Agent 在当前电脑上运行。", en: "Projects and agents run on this computer." })}</p>
-    </section>
-    {servers.data?.items.map((server) => <section className="runtime-card" key={server.id}>
-      <h2><Server size={17} />{server.name}<small>{server.connected ? t({ zh: "已连接", en: "Connected" }) : t({ zh: "未连接", en: "Disconnected" })}</small></h2>
-      <p><code>{server.username ? `${server.username}@` : ""}{server.host}{server.port ? `:${server.port}` : ""}</code> · {server.version}</p>
-      <p>{t({ zh: "项目和运行记录保存在服务器上。断开连接或关闭桌面不会停止远程任务。", en: "Projects and run records live on the server. Disconnecting or closing the desktop does not stop remote tasks." })}</p>
-      <div className="runtime-actions">
-        <Button size="sm" disabled={operation.isPending} onClick={() => operation.mutate({ server, action: "check" })}>{t({ zh: "连接检查", en: "Check connection" })}</Button>
-        <Button size="sm" variant="ghost" onClick={() => setEditing(server)}>{t({ zh: "重新配置", en: "Reconnect" })}</Button>
-        <Button size="sm" variant="ghost" onClick={() => setModels(models === server.id ? null : server.id)}>{t({ zh: "模型与密钥", en: "Models & credentials" })}</Button>
-        <Button size="sm" variant="ghost" disabled={operation.isPending} onClick={() => operation.mutate({ server, action: "disconnect" })}>{t({ zh: "断开连接", en: "Disconnect" })}</Button>
-        <Button size="sm" variant="ghost" disabled={operation.isPending} onClick={() => operation.mutate({ server, action: "remove" })}>{t({ zh: "移除连接", en: "Remove connection" })}</Button>
+    <header className="settings-page-header settings-header-with-action">
+      <div>
+        <h1>{t({ zh: "算力与环境", en: "Compute & runtimes" })}</h1>
+        <p>{t({ zh: "查看本机算力并管理远程服务器。新建项目时可选择在其中任一环境中运行。", en: "Inspect local compute capacity and manage remote servers for projects and agents." })}</p>
       </div>
-      {models === server.id && <RuntimeModels server={server} />}
-    </section>)}
-    {(servers.error || operation.error) && <p role="alert">{servers.error?.message || operation.error?.message}</p>}
-    {operation.isSuccess && <p role="status">{t({ zh: "操作完成。", en: "Done." })}</p>}
-    {editing ? <RemoteServerForm key={editing === "new" ? "new" : editing.id}
-      server={editing === "new" ? undefined : editing} onCancel={() => setEditing(null)}
-      onDone={(server) => { setEditing(null); setModels(server.id); }} />
-      : <Button size="sm" iconLeft={<Plus size={14} />} onClick={() => setEditing("new")}>{t({ zh: "添加服务器", en: "Add server" })}</Button>}
+      {!editing && (
+        <button type="button" className="settings-secondary-action" onClick={() => setEditing("new")}>
+          <Plus size={13} />{t({ zh: "添加服务器", en: "Add server" })}
+        </button>
+      )}
+    </header>
+
+    <section className="settings-compact-section">
+      <div className="settings-compact-heading">
+        <div><h2>{t({ zh: "本机算力", en: "Local computer" })}</h2></div>
+        <Link className="settings-inline-link" href="/compute">
+          {t({ zh: "完整算力诊断", en: "Full compute diagnostics" })}<ArrowUpRight size={13} />
+        </Link>
+      </div>
+      <section className="runtime-card">
+        <h2>
+          <Laptop size={16} />
+          <span>{t({ zh: "本机（默认）", en: "This computer (default)" })}</span>
+          <small className="runtime-status-pill is-connected">{t({ zh: "默认环境", en: "Default" })}</small>
+        </h2>
+        <p>{t({ zh: "项目和 Agent 默认在当前电脑上运行。", en: "Projects and agents run on this computer by default." })}</p>
+        <LocalComputeStrip />
+      </section>
+    </section>
+
+    <section className="settings-compact-section">
+      <div className="settings-compact-heading">
+        <div><h2>{t({ zh: "远程服务器", en: "Remote servers" })}</h2></div>
+      </div>
+      {servers.data && servers.data.items.length === 0 && !editing && (
+        <div className="settings-row-group">
+          <div className="settings-row settings-empty-row">
+            <span>
+              <strong>{t({ zh: "尚未连接远程服务器", en: "No remote servers connected" })}</strong>
+              <small>{t({ zh: "添加 Linux/GPU 服务器后，项目和实验将直接在远端运行，关闭桌面不会中断。", en: "Add a Linux or GPU server to run projects remotely without keeping this app open." })}</small>
+            </span>
+          </div>
+        </div>
+      )}
+      {servers.data?.items.map((server) => <section className="runtime-card" key={server.id}>
+        <h2>
+          <Server size={16} />
+          <span>{server.name}</span>
+          <small className={`runtime-status-pill ${server.connected ? "is-connected" : ""}`}>
+            {server.connected ? t({ zh: "已连接", en: "Connected" }) : t({ zh: "未连接", en: "Disconnected" })}
+          </small>
+        </h2>
+        <p className="runtime-endpoint"><code>{server.username ? `${server.username}@` : ""}{server.host}{server.port ? `:${server.port}` : ""}</code>{server.version ? ` · ${server.version}` : ""}</p>
+        <p>{t({ zh: "项目和运行记录保存在服务器上。断开连接或关闭桌面不会停止远程任务。", en: "Projects and run records live on the server. Disconnecting or closing the desktop does not stop remote tasks." })}</p>
+        <div className="runtime-actions">
+          <Button size="sm" disabled={operation.isPending} onClick={() => operation.mutate({ server, action: "check" })}>{t({ zh: "连接检查", en: "Check connection" })}</Button>
+          <Button size="sm" variant="ghost" onClick={() => setEditing(server)}>{t({ zh: "重新配置", en: "Reconnect" })}</Button>
+          <Button size="sm" variant="ghost" onClick={() => setModels(models === server.id ? null : server.id)}>{t({ zh: "模型与密钥", en: "Models & credentials" })}</Button>
+          <Button size="sm" variant="ghost" disabled={operation.isPending} onClick={() => operation.mutate({ server, action: "disconnect" })}>{t({ zh: "断开连接", en: "Disconnect" })}</Button>
+          <Button size="sm" variant="ghost" disabled={operation.isPending} onClick={() => operation.mutate({ server, action: "remove" })}>{t({ zh: "移除连接", en: "Remove connection" })}</Button>
+        </div>
+        {models === server.id && <RuntimeModels server={server} />}
+      </section>)}
+      {(servers.error || operation.error) && <p className="settings-inline-error" role="alert">{servers.error?.message || operation.error?.message}</p>}
+      {operation.isSuccess && <p className="settings-readonly-note" role="status">{t({ zh: "操作完成。", en: "Done." })}</p>}
+      {editing && <RemoteServerForm key={editing === "new" ? "new" : editing.id}
+        server={editing === "new" ? undefined : editing} onCancel={() => setEditing(null)}
+        onDone={(server) => { setEditing(null); setModels(server.id); }} />}
+    </section>
   </div>;
 }

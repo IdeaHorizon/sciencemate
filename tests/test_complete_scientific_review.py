@@ -24,6 +24,26 @@ def _task(tmp_path, *, context=None, targets=None):
     return author, reviewer, subject
 
 
+def test_directory_reference_does_not_erase_other_sources_or_reject_the_whole_opinion(tmp_path):
+    author, reviewer, subject = _task(tmp_path)
+    source = author.project_worktree / "measurements" / "observed.txt"
+    source.parent.mkdir()
+    source.write_text("Measured contrast: 0.02")
+    review = {"summary": "The observed contrast needs an uncertainty interval.", "verdict": "major_concerns",
+              "concerns": [{"title": "Interval missing", "severity": "major", "references": [
+                  {"path": "measurements/"}, {"path": "measurements/observed.txt"}]}]}
+    result = asyncio.run(execute("submit_scientific_review", reviewer, review=review))
+    assert result["status"] == "success", result
+    native = json.loads(reviewer.read_artifact(result["artifact_id"])["content"])
+    assert native["review_subject"]["artifact_id"] == subject["id"]
+    concern = native["concerns"][0]
+    assert len(concern["references"]) == 1
+    assert concern["references"][0]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    unbound, = native["unbound_observations"]
+    assert unbound["concern_id"] == concern["concern_id"]
+    assert unbound["status"] == "unverified" and unbound["requested_observation"] == {"path": "measurements/"}
+
+
 def test_json_encoded_opinion_keeps_raw_identity_and_actual_subject(tmp_path):
     """Production calls supplied this field as JSON text instead of an object."""
     _, reviewer, subject = _task(tmp_path)

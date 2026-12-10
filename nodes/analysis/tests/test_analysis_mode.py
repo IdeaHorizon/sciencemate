@@ -137,8 +137,7 @@ def test_second_round_validates_without_refreezing_anything() -> None:
     result = asyncio.run(_validate_analysis_outputs(state))
     assert result["mode"] == MODE_REVISE
     assert result["passed"] is True, result["failed_checks"]
-    for name in ("structured_falsification_present", "not_conclusion_restatement",
-                 "hif_plausibility_gate"):
+    for name in ("structured_falsification_present", "not_conclusion_restatement"):
         assert name in result["not_applicable"]
     # A protocol in project history has not been selected for this analysis.
     assert "prereg_frozen_and_registered" in result["not_applicable"]

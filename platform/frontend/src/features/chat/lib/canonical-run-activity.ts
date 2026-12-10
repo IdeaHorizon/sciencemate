@@ -81,6 +81,27 @@ function persistedRunFailure(detail: RunDetailResponse, lang: Language): Canonic
   const text = (key: string): string =>
     typeof failure[key] === "string" ? (failure[key] as string).trim() : "";
 
+  const code = text("code");
+  // 远程旧版后端尚未升级文案表时，对模式切换导致的尝试失效给出清晰人话提示，
+  // 不把内部异常 `Authorization changes require a new frozen RunAttempt` 摆成吓人的技术细节抽屉。
+  if (code === "sandbox_authorization_mismatch") {
+    return {
+      title: say({
+        zh: "运行模式已变更，原等待中的任务已失效",
+        en: "Operation mode changed; previous pause expired",
+      }, lang),
+      message: say({
+        zh: "在等待期间调整了自主或授权模式，旧任务无法按新权限继续执行。",
+        en: "The autonomy or authorization mode changed while waiting, so the previous attempt could not resume under the new rules.",
+      }, lang),
+      recovery: say({
+        zh: "直接发送新消息或重新说明你的选择，系统将按当前模式从断点继续。",
+        en: "Send a new message or restate your choice to continue from the checkpoint under the current mode.",
+      }, lang),
+      tone: "continue",
+    };
+  }
+
   const title = text("title");
   const body = text("body");
   // 重发一定还是这个结果 = 要你动手；其余一律"接着跑"（含 retryable 缺失的
@@ -145,17 +166,14 @@ export function runPauseView(run: ResearchRun): { pause: ChatPause } | null {
   // 「在等什么」与「还活着吗」是两个问题，后端的 view 把它们分开答了：
   // `waitingOn` 在 run 被掐掉之后依然给出那个没人回答的问题（它不会因为
   // 问它的进程死了就不存在），`phase` 才回答还能不能作答。
+  // 另有 52faf45d 真实退化场景：活体暂停在答复尝试时因模式变更被拒（写下
+  // `reconciledFromLivePause` 后落成 `failed`、`waitingOn=null`），此时 `summary.pause`
+  // 里完整保存着那次未能作答的多选问题，按只读记录呈现给用户看清原选项，不静默吞掉。
   const waiting = run.view.waitingOn;
-  if (!waiting || waiting.kind === "compute") return null;
-  // ⚠️ 这里**只产出记录**，永不产出入口（2026-09-01）。
-  //
-  // 它曾经返回 `{pause, resumable}`，由调用点决定渲染成可点还是只读 ——
-  // 于是"这张卡该不该能点"有了第二个判据，而真正的那个（后端算的答复入口）
-  // 在别处。两个判据分叉时没有任何一层报错。
-  //
-  // 还在等、而且运行时还活着的那一个，归会话级的 `answer.via === "pause"`
-  // 管；这里让开。判据只读这条 run 自己的 view，不需要谁从外面传一个
-  // `hidePausePrompt` 进来告诉它"别画"。
+  const diedDuringLivePause = run.view.phase === "ended"
+    && run.view.outcome === "failed"
+    && Boolean(record(summary)?.reconciledFromLivePause);
+  if ((!waiting || waiting.kind === "compute") && !diedDuringLivePause) return null;
   if (run.view.phase === "alive") return null;
   const pause = normalizeChatPause(summary?.pause);
   if (!pause) return null;

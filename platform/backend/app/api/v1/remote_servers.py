@@ -89,7 +89,7 @@ async def describe_runtime() -> dict:
         "protocol": store.PROTOCOL,
         "personal": bool(settings.remote_runtime_token),
         "version": installed_version(),
-        "capabilities": ["desktop_model_defaults"],
+        "capabilities": ["desktop_model_defaults", "desktop_model_catalog"],
     }
 
 

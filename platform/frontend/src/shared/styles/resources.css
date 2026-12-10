@@ -111,23 +111,24 @@
 .project-compute-resource-list small { color: var(--color-fg-subtle); font-size: var(--font-size-caption); }
 .project-local-compute { padding-top: 4px; }
 .project-local-compute > .compute-inventory { padding-top: 11px; }
-.compute-status-line { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 17px; min-height: 40px; color: var(--color-fg-muted); border-bottom: 1px solid var(--color-border); font-size: var(--font-size-meta); }
+.compute-status-line { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 17px; min-height: 40px; color: var(--color-fg-muted); border-bottom: 1px solid var(--color-hairline); font-size: var(--font-size-meta); }
 .compute-status-line time { margin-left: auto; color: var(--color-fg-subtle); }
 .compute-health { display: inline-flex; align-items: center; gap: 6px; color: var(--color-fg-muted); font-size: var(--font-size-meta); }
 .compute-health i { width: 6px; height: 6px; border-radius: 50%; background: var(--color-fg-subtle); }
 .compute-health.health-online i { background: var(--color-success); }
 .compute-health.health-offline i { background: var(--color-danger); }
 .compute-health.is-compact { display: grid; place-items: center; width: 8px; }
-.compute-capacity-summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin: 0 0 34px; padding: 18px 0; border-bottom: 1px solid var(--color-border); }
-.compute-capacity-summary > div { display: grid; min-width: 0; gap: 3px; padding: 0 16px; border-left: 1px solid var(--color-border); }
-.compute-capacity-summary > div:first-child { padding-left: 3px; border-left: 0; }
+.compute-capacity-summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 18px 0 30px; padding: 0; border-bottom: 0; }
+.compute-capacity-summary > div { display: grid; min-width: 0; gap: 3px; padding: 14px; border: 1px solid var(--color-hairline); border-radius: 12px; background: var(--color-surface-card); box-shadow: var(--shadow-sm); }
+.compute-capacity-summary > div:first-child { padding-left: 14px; border-left: 1px solid var(--color-hairline); }
 .compute-capacity-summary dt { color: var(--color-fg-subtle); font-size: var(--font-size-caption); }
-.compute-capacity-summary dd { overflow: hidden; margin: 1px 0 0; color: var(--color-fg); font-size: 18px; font-weight: 570; letter-spacing: -.015em; text-overflow: ellipsis; white-space: nowrap; }
+.compute-capacity-summary dd { overflow: hidden; margin: 1px 0 0; color: var(--color-fg); font-size: 18px; font-weight: 590; letter-spacing: -.015em; text-overflow: ellipsis; white-space: nowrap; }
 .compute-capacity-summary small { overflow: hidden; color: var(--color-fg-subtle); font-size: var(--font-size-caption); text-overflow: ellipsis; white-space: nowrap; }
-.compute-primary-section + .compute-primary-section { margin-top: 31px; }
+.compute-primary-section + .compute-primary-section { margin-top: 28px; }
 .compute-primary-section > header small { color: var(--color-fg-subtle); font-size: var(--font-size-caption); }
-.compute-node-list { display: grid; }
-.compute-node-row { display: grid; grid-template-columns: 8px minmax(180px, 1.3fr) minmax(80px, .45fr) minmax(120px, .65fr) minmax(60px, .3fr); align-items: center; gap: 12px; min-height: 61px; padding: 7px 3px; border-bottom: 1px solid var(--color-border); }
+.compute-node-list { display: grid; margin-top: 10px; overflow: hidden; border: 1px solid var(--color-hairline); border-radius: 12px; background: var(--color-surface-card); box-shadow: var(--shadow-sm); }
+.compute-node-row { display: grid; grid-template-columns: 8px minmax(180px, 1.3fr) minmax(80px, .45fr) minmax(120px, .65fr) minmax(60px, .3fr); align-items: center; gap: 12px; min-height: 60px; padding: 10px 16px; }
+.compute-node-row + .compute-node-row { border-top: 1px solid var(--color-hairline); }
 .compute-row-identity,
 .compute-node-row > span:not(.compute-health) { display: grid; min-width: 0; gap: 3px; }
 .compute-node-row strong { overflow: hidden; color: var(--color-fg); font-size: var(--font-size-meta); font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }

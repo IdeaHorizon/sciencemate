@@ -10,6 +10,7 @@ research_state 是 Analysis（analysis 节点）持有的版本化研究状态�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Iterator
@@ -20,6 +21,26 @@ from core.naming import canonical_node_type
 ANALYSIS_NODES = ("analysis",)
 
 HEAD_STEM = "research_state__research_state"
+
+
+def versioned_reference(version, content):
+    return {"mode": "reference", "artifact_id": HEAD_STEM, "version": version,
+            "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
+            "read": f'read_artifact(artifact_id="{HEAD_STEM}"); check the returned version against this reference.'}
+
+
+def workspace_state_view(version, record):
+    """Expose the native state or its resolvable identity without duplicating lengthy appendices."""
+    content = str(record.get("content") or "")
+    inline = {"version": version, "content": content, "metadata": record.get("metadata")}
+    if len(json.dumps(inline, ensure_ascii=False)) <= 6000:
+        return inline
+    view = versioned_reference(version, content)
+    meta = metadata_of(record)
+    for key in ("verdict", "next_action"):
+        if isinstance(meta.get(key), str) and len(meta[key]) <= 400:
+            view[key] = meta[key]
+    return view
 
 
 def metadata_of(record: dict[str, Any]) -> dict[str, Any]:

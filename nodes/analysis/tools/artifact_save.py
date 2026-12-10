@@ -22,7 +22,7 @@ from shared.lib.artifact_policy import (
     singleton_types as _singleton_types,
 )
 
-from .artifact_staging import stage_draft_content
+from .artifact_staging import stage_draft
 
 
 def normalize_singleton_name(artifact_type: str, name: str) -> tuple[str, str | None]:
@@ -146,17 +146,11 @@ async def _stage_analysis_draft(
     # 核取值（判决拆除三波：契约归 schema，工具体内不再手写一份）。
     if not content or not content.strip():
         return {"status": "error", "error": "content 不能为空"}
-    rel = stage_draft_content(state, artifact_type, content)
+    staged = stage_draft(state, artifact_type, content)
     return {
-        "status": "success",
-        "staged_file": rel,
-        "bytes": len(content.encode("utf-8")),
-        "message": (
-            f"草稿已写入 {rel}。请调用 save_artifact("
-            f"artifact_type={artifact_type!r}, name=..., content_from_file={rel!r})"
-        ),
+        "status": "success", **staged,
+        "message": "Draft available at staged_file. Explicit save_artifact publishes a selected draft.",
     }
-
 
 
 register_tool(
@@ -166,7 +160,7 @@ register_tool(
             "把 analysis singleton 产出草稿写入 run 内 drafts/*.md。\n\n"
             "**Use when**：正文较长（如 analysis_research_overview），"
             "避免大正文 content 在单 turn 被 max_output_tokens 截断。\n\n"
-            "**下一步**：save_artifact(..., content_from_file=<返回的 staged_file>)。"
+            "返回草稿及其内容摘要。只有决定发布时，使用 save_artifact(..., content_from_file=<staged_file>)。"
         ),
         parameters_schema={
             "type": "object",

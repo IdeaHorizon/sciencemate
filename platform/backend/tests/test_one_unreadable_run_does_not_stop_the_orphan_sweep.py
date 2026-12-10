@@ -79,3 +79,40 @@ async def test_one_unreadable_run_dir_is_recorded_and_the_rest_are_still_reaped(
     assert "staleReapedWorker" not in broken.summary
     assert healthy.summary["staleReapedWorker"] == "pid 4242 terminated"
     assert "staleReapError" not in healthy.summary
+
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_leaves_a_project_with_an_unreadable_workspace_catalogue_alone(
+    runtime_client, monkeypatch,
+) -> None:
+    _, factory = runtime_client
+    async with factory() as db:
+        broken_project = await db.scalar(select(Project).where(Project.name == "Researcher Project"))
+        healthy_project = await db.scalar(select(Project).where(Project.name == "Colleague Project"))
+        user = await db.scalar(select(User).where(User.email == "researcher@atrium.local"))
+        backend = await db.scalar(select(ModelBackendConfig).where(
+            ModelBackendConfig.scope_kind == "institution", ModelBackendConfig.provider == "demo"))
+        broken = await _orphan(db, broken_project, user, backend, run_id="run_catalogue_broken")
+        healthy = await _orphan(db, healthy_project, user, backend, run_id="run_catalogue_healthy")
+        await db.commit()
+
+        attempted = []
+
+        async def no_adoption(project_id, *args, **kwargs):
+            attempted.append(project_id)
+            return False
+
+        monkeypatch.setattr(hs.harness_session_manager, "adopt_live_worker", no_adoption)
+        monkeypatch.setattr(hs, "reap_orphaned_session_worker", lambda *_: "pid 4242 terminated")
+
+        changed = await hs.mark_orphaned_harness_runs(
+            db, reap_workers=True, exclude_project_ids={broken_project.id},
+        )
+        await db.commit()
+        await db.refresh(broken)
+        await db.refresh(healthy)
+
+    assert attempted == [healthy_project.id]
+    assert changed == 1
+    assert broken.summary == {"executionKernel": "formal_harness"}
+    assert healthy.summary["staleReapedWorker"] == "pid 4242 terminated"

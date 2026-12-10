@@ -22,7 +22,9 @@ ARGUMENT_QUESTION = (
     "and under what assumptions does it support the conclusion? Try to break that connection "
     "using a concrete counterexample, a basic admissibility constraint, a limit, a matched "
     "comparison or an alternative explanation derived from the actual methods. A source "
-    "draft's status/interpretation is a claim to test, not validation. Distinguish an exact "
+    "draft's interpretation needs checking. Where the advance rests on a comparison, "
+    "verify what the predecessor actually measured and what was reconstructed later. "
+    "Distinguish an exact "
     "identity, numerical consistency and evidence of a physical/causal mechanism. Missing "
     "raw data does not excuse contradictions derivable from the supplied definitions. "
     "Do not invent missing premises; narrow or remove an unsupported assertion across "
@@ -77,6 +79,8 @@ def frozen_review_subject(state):
     subject = {"kind": "native_review_subject", "artifact_id": identifier,
                "version": record["version"], "content_hash": record["content_hash"],
                "source_revision": metadata.get("source_revision"), "pdf_sha256": metadata.get("pdf_sha256")}
+    if metadata.get("scientific_revision_scope"):
+        subject["scientific_revision_scope"] = metadata["scientific_revision_scope"]
     if metadata.get("revision_context"):
         subject["revision_context_locator"] = {"artifact_id": identifier, "version": record["version"],
                                                "metadata_key": "revision_context"}
@@ -100,7 +104,17 @@ def _parts(state):
 
 
 
-async def _read_argument_context(state, offset=0, max_chars=36000, expected_revision="", **_):
+async def _read_argument_context(state, offset=0, max_chars=36000, expected_revision="", revision_offset=None, **_):
+    if revision_offset is not None:
+        if type(revision_offset) is not int or revision_offset < 0 or state.node_type != "writing":
+            return {"status": "error", "error": "revision_offset selects a nonnegative row in the author's source comparison"}
+        from nodes.writing.revision_context import author_revision_context
+        from .w_claims import build_final_claim_targets
+        result = author_revision_context(state, build_final_claim_targets(state), project_spec(state),
+                                        offset=revision_offset, expected_revision=expected_revision)
+        if not result:
+            return {"status": "unavailable", "note": "No earlier manuscript or assigned scientific opinion is available for this comparison."}
+        return frame_payload({"status": "success", **result}, via="resources", source="assigned manuscript revision sources")
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         return {"status": "error", "error": "offset must be a nonnegative character position"}
     if not isinstance(max_chars, int) or isinstance(max_chars, bool) or not 1000 <= max_chars <= 60000:
@@ -152,11 +166,33 @@ async def _read_argument_context(state, offset=0, max_chars=36000, expected_revi
     return frame_payload(result, via="resources", source="actual whole manuscript argument")
 
 
+def _compact_argument_context(content):
+    """Keep a manuscript page attached to its subject and source cursor."""
+    data = json.loads(content)
+    compact = {k: data[k] for k in ("status", "revision", "next_offset", "next_revision_offset") if k in data}
+    subject = data.get("subject")
+    if isinstance(subject, dict):
+        identity = {k: subject[k] for k in (
+            "kind", "artifact_id", "version", "content_hash", "source_revision", "pdf_sha256",
+        ) if k in subject}
+        if scope := subject.get("scientific_revision_scope"):
+            if len(json.dumps(scope, ensure_ascii=False).encode("utf-8")) <= 900:
+                identity["scientific_revision_scope"] = scope
+            else:
+                identity["scientific_revision_scope_locator"] = {
+                    "artifact_id": subject["artifact_id"], "version": subject["version"],
+                    "metadata_key": "scientific_revision_scope",
+                }
+        compact["subject"] = identity
+    return json.dumps(compact, ensure_ascii=False)
+
+
 register_tool(ToolDefinition(
-    name="read_argument_context", replayable_read=True,
+    name="read_argument_context", replayable_read=True, result_compactor=_compact_argument_context,
     description="Read the whole actual manuscript, including definitions and Methods, once with source/heading navigation and character pagination. Reviewers get their frozen native subject, not later files. Reconstruct and challenge the central inference before passage-by-passage checking; this tool performs no scientific judgment or model call.",
     parameters_schema={"type": "object", "properties": {
         "offset": {"type": "integer", "minimum": 0},
+        "revision_offset": {"type": "integer", "minimum": 0, "description": "Author only. Read a page of earlier/current passages and table data alongside the assigned scientific findings. Follow next_revision_offset with expected_revision."},
         "expected_revision": {"type": "string", "description": "Pass the previous result's revision when following next_offset, to avoid mixing edited manuscript versions."},
         "max_chars": {"type": "integer", "minimum": 1000, "maximum": 60000}}},
     allowed_node_types=["writing", "_reviewer"], risk_level="low"), _read_argument_context)

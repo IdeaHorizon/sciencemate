@@ -113,12 +113,13 @@ export function toWireAnswer(answer: Answer): ChoiceAnswer | TextAnswer {
 /** 整个前端唯一一处组装 `ChatRequest` 的地方。 */
 export function buildChatRequest(
   answer: Answer,
-  context: { history: ChatMessageIn[]; conversationId: string | null },
+  context: { history: ChatMessageIn[]; conversationId: string | null; timeBudget?: ChatRequest["time_budget"] },
 ): ChatRequest {
   return {
     answer: toWireAnswer(answer),
     history: context.history,
     conversation_id: context.conversationId,
+    ...(context.timeBudget ? { time_budget: context.timeBudget } : {}),
   };
 }
 

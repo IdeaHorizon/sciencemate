@@ -629,7 +629,8 @@ def _child_delivery_view(state: State, summary: dict, imported: list[dict]) -> t
                             **{key: opinion[key] for key in ("review_subject", "review_scope", "verdict",
                                                              "unverified_checks") if key in opinion},
                         }
-            metadata = record.get("metadata") or {}
+            from core.artifact_delivery import delivery_metadata
+            metadata = delivery_metadata(record)
             fields = metadata.get("handoff_fields")
             if isinstance(fields, list) and fields:
                 from core.artifact_delivery import submission_status
@@ -920,6 +921,16 @@ async def _execute_with_infra_retry_inner(
                 state.append_transcript("runtime_read_returned_provider_failure", phase_key=phase_key,
                     node_type=node_type, child_run_id=summary.get("run_id"))
                 break
+        from core.research_deadline import ResearchTimeExpired, remaining, wall_window
+        seconds = remaining(state)
+        delay = min(2**attempt, 8)
+        if seconds is not None and seconds <= delay:
+            break
+        try:
+            async with wall_window(state):
+                await asyncio.sleep(delay)
+        except ResearchTimeExpired:
+            break
         state.append_transcript(
             "run_node_infra_retry",
             node_type=node_type,
@@ -928,7 +939,6 @@ async def _execute_with_infra_retry_inner(
             continued_settled_writing_turn=resume_author,
             failure_subcategory=summary.get("failure_subcategory"),
         )
-        await asyncio.sleep(min(2**attempt, 8))
         summary = await _execute_one(state, node_type, exec_kwargs, execute_node, attempt)
     if summary.get("failure_category") == "provider_unavailable":
         # 归因句由框架定死，不留给模型发挥。2026-08-20 实测：结果里明明带着
@@ -1050,6 +1060,10 @@ async def _run_node_tool(
         if len(candidates) > 1:
             raise ValueError("More than one original child matches this nested dispatch")
 
+    from core.research_deadline import closing
+    if closing(state):
+        return {"status": "incomplete", "reason": "research_deadline", "new_child_started": False}
+
     from core.delegation_inputs import resolve as resolve_delegation_inputs
     node_inputs, input_file_observation, input_error = resolve_delegation_inputs(
         state, node_inputs, task=task, inputs_file=node_inputs_file)
@@ -1090,6 +1104,25 @@ async def _run_node_tool(
 
     requested_inputs = json.loads(json.dumps(node_inputs, ensure_ascii=False, default=str))
 
+    # A user's open research question can be delegated without an invented
+    # interpretation of the results. Narrower scientific assignments keep
+    # their own question. On recovery the accepted input is already pinned.
+    # A bare delegation of an existing human request needs no routing label.
+    # Never fill over a scoped scientific, planning or consultation assignment.
+    direct_inputs = node_inputs or {}
+    if (node_type == "analysis" and state.node_type == "_orchestrator"
+            and state.hook_state.get("human_intake_ref")
+            and (direct_inputs.get("reconsider_direction") is True or
+                 set(direct_inputs) <= {"material_paths", "artifact_ids"})
+            and not any(direct_inputs.get(k) for k in ("task", "research_question", "scientific_issue", "research_goal", "goals"))):
+        from core.research_intake import session_human_requests
+        human_requests = session_human_requests(state)
+        if human_requests:
+            actual_question = human_requests[-1]
+            node_inputs = {**direct_inputs, "task": actual_question["text"]}
+            state.append_transcript("research_direction_question_from_user", request_index=actual_question["index"],
+                                    text_sha256=actual_question["text_sha256"], session_id=state.session_id)
+
     # Validate a supplied contract before delegation, flow transitions or other
     # dispatch effects. Recovery above resumes the exact recorded child instead
     # of retroactively changing its accepted contract.
@@ -1100,10 +1133,50 @@ async def _run_node_tool(
         if _identity_error:
             return _identity_error
 
+    if state.node_type == "analysis" and node_type in {"experiment", "derivation", "observation"} and "study_comparison" in (node_inputs or {}):
+        from shared.lib.study_comparison import bind_comparison
+        try:
+            node_inputs = {**node_inputs, "study_comparison": bind_comparison(state, node_inputs["study_comparison"])}
+        except ValueError as exc:
+            return {"status": "error", "error_code": "invalid_study_comparison", "error": str(exc)}
+
     if (node_type == "writing" and state.node_type == "_orchestrator" and not read_only
-            and not recovering_call and resume_run_id in (None, "", "fresh")):
+            and not recovering_call):
         from nodes.writing.work_owner import direct_session_assignment
-        node_inputs = direct_session_assignment(state, node_inputs)
+        node_inputs = direct_session_assignment(state, node_inputs, resumed=resume_run_id not in (None, "", "fresh"))
+
+    if (node_type == "writing" and state.node_type == "_orchestrator" and state.project_worktree
+            and not read_only and not recovering_call):
+        from nodes.writing.author_projects import selected_author
+        from core.side_effect_contract import promised_read_only
+        if promised_read_only(state) is None:
+            selected, selection_error = selected_author(state, node_inputs or {}, resume_run_id, _identity)
+            if selection_error:
+                return selection_error
+            if selected and not resume_run_id:
+                state.append_transcript("writing_author_project_resolved", child_run_id=selected)
+                resume_run_id = selected
+
+    waiting_author = None
+    if node_type == "_reviewer" and not recovering_call:
+        from core.side_effect_contract import promised_read_only
+        from shared.lib.scientific_assessments import offer_revision_before_review, review_before_author
+
+        node_inputs = dict(node_inputs or {})
+        # Only a newly accepted, scoped review can bind its downstream author.
+        node_inputs.pop("review_waiting_author", None)
+        node_inputs.pop("review_waiting_dispatch_id", None)
+        if state.node_type == "_orchestrator" and not read_only and promised_read_only(state) is None:
+            sequence = node_inputs.get("review_sequence")
+            if sequence == "before_revision":
+                if waiting := review_before_author(state, node_inputs):
+                    waiting_author = waiting["author"]
+                    node_inputs["review_subject"] = waiting["subject"]
+            # Reusing the reviewer's context is a new assignment on this user
+            # turn. Recovery of an already accepted call returns above.
+            elif sequence != "review_only" and not task_instance_uuid:
+                if offer := offer_revision_before_review(state, node_inputs):
+                    return offer
 
     # Scientific modality and earlier missing dataset records do not qualify
     # a new dispatch. Actual input consumers report concrete missing inputs.
@@ -1201,6 +1274,17 @@ async def _run_node_tool(
                          f"{' 或 '.join(task_fields)}。",
                 "task_input_fields": task_fields,
             }
+    if (node_type == "_reviewer" and ((node_inputs or {}).get("source_node_type") == "_project"
+                                      or (node_inputs or {}).get("review_subject") is not None)
+            and resume_run_id in (None, "", "fresh")):
+        from core.project_review_scope import bind
+        try:
+            node_inputs = bind(state, node_inputs, forward_artifact_ids)
+        except (ValueError, OSError) as exc:
+            return {"status": "error", "error_code": "project_review_subject_unavailable",
+                    "error": str(exc), "review_started": False}
+        if not state.project_worktree:
+            forward_artifact_ids = list(dict.fromkeys([*(forward_artifact_ids or []), node_inputs["artifact_id"]]))
     state.hook_state["_dispatched_any_child"] = True
 
     # ── 服务节点不许异步（2026-08-04 e2e8 实测）────────────────────────────
@@ -1351,6 +1435,8 @@ async def _run_node_tool(
     base_dir = state.root.parent
 
     _dispatch_id = f"disp_{uuid4().hex}"
+    if waiting_author:
+        node_inputs.update(review_waiting_author=waiting_author, review_waiting_dispatch_id=_dispatch_id)
 
     sub_run_id = f"{state.node_type}->{node_type}@d{new_depth}"
     # Recovery selects an exact saved child. New calls never guess an old run.
@@ -1396,14 +1482,15 @@ async def _run_node_tool(
             _target = None
             target_log = state.root.parent / resume_run_id / "transcript.jsonl"
             if target_log.exists():
-                for line in target_log.read_text(encoding="utf-8").splitlines():
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if event.get("event") == "run_start":
-                        _target = event
-                        break
+                with target_log.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if event.get("event") == "run_start":
+                            _target = event
+                            break
             _why = task_identity_mismatch(_target, _identity) if _target else None
             if _why:
                 return {
@@ -1522,6 +1609,8 @@ async def _run_node_tool(
         task_contract_revision=(_identity or {}).get("task_contract_revision"),
         task_contract_digest=(_identity or {}).get("task_contract_digest"),
         parent_dispatch_id=_dispatch_id,
+        **({"human_intake_ref": state.hook_state["human_intake_ref"]} if state.hook_state.get("human_intake_ref") else {}),
+        **({"research_deadline": state.research_deadline} if getattr(state, "research_deadline", None) else {}),
     )
 
     # #143 gap 3：绑定的 task 随 run 一起进 in_progress（best-effort）。
@@ -1543,6 +1632,10 @@ async def _run_node_tool(
         "requested_inputs": requested_inputs,
         "requested_input_source": requested_input_source,
     })
+
+    if node_type == "writing" and _resume_run_id and state.node_type == "_orchestrator" and not read_only:
+        from shared.lib.scientific_assessments import record_author_revision_dispatch
+        record_author_revision_dispatch(state, _resume_run_id, node_inputs, _dispatch_id)
 
     # ── background 模式：进程内后台跑，立即返回（R1 异步基座 v1）────────────
     if background:
@@ -2201,6 +2294,40 @@ def _finish_child(
         "final_text_preview": summary.get("final_text_preview", "")[:500],
         "child_state_dir": summary.get("state_dir"),
     }
+    if (node_type == "_reviewer" and task_outcome == "partial"
+            and outcome_record.get("reported_by") == "reviewer_before_revision"):
+        from shared.lib.scientific_assessments import returned_review_stage
+        stage = returned_review_stage(state, node_inputs or {}, summary.get("run_id"), dispatch_id)
+        if stage:
+            out["review_stage_handoff"] = stage
+            out["review_status"] = "scoped_finding_returned"
+    if node_type == "analysis" and summary.get("returned_assessment"):
+        assessment = summary["returned_assessment"]
+        out["returned_assessment"] = assessment
+        if state.node_type == "_orchestrator":
+            from shared.lib.scientific_assessments import manuscript_revision_handoff
+            handoff = manuscript_revision_handoff(state, returned_assessment=assessment)
+            if handoff:
+                out["manuscript_revision_handoff"] = handoff
+    if state.node_type == "analysis" and isinstance(node_inputs, dict) and node_inputs.get("study_comparison"):
+        from shared.lib.study_comparison import record_return
+        output_types = set(child_harness.expected_outputs) | set(child_harness.required_output_artifact_types)
+        comparison = record_return(state, node_type, node_inputs, summary, dispatch_id, output_types)
+        if comparison:
+            out["study_comparison_result"] = comparison
+    if node_type == "analysis" and state.node_type == "writing" and summary.get("scientific_replan_proposal"):
+        from shared.lib.scientific_assessments import for_caller
+        reference = summary["scientific_replan_proposal"]
+        assessment = next((row for row in for_caller(state) if row.get("project_replan")
+                           and row["analysis_run_id"] == out["child_run_id"]
+                           and all(row.get(k) == reference.get(k) for k in ("artifact_id", "version", "content_hash"))), None)
+        if assessment:
+            out.update(project_decision_needed=True, scientific_replan_proposal={
+                "project_replan": assessment["project_replan"], "assessment_record": reference,
+                **({"author_declared_provisional": True} if assessment.get("author_declared_provisional") else {}),
+                **({"direction_choice": assessment["direction_choice"]} if assessment.get("direction_choice") else {})})
+    if isinstance(summary.get("project_replan_handoff"), dict):
+        out["project_replan_handoff"] = summary["project_replan_handoff"]
     if isinstance(summary.get("task_proposals"), dict):
         out["task_proposals"] = summary["task_proposals"]
     # The preview is bounded prose; corrective dispatch decisions must retain
@@ -2518,7 +2645,14 @@ def _compact_run_node_result(content: str) -> str:
         "child_run_id",
         "child_node_type",
         "child_status",
+        "manuscript_revision_handoff",
+        "review_started",
+        "next_action",
         "stopped_author",
+        "study_comparison_result",
+        "returned_assessment",
+        "review_stage_handoff",
+        "project_replan_handoff",
         "new_child_dispatched",
         "review_status",
         "project_workspace",
@@ -2586,6 +2720,51 @@ def _compact_run_node_result(content: str) -> str:
     )
 
 
+def recorded_child_dispatch(state, tool_call_id, node_type, *, after=None):
+    """Find the unique native dispatch edge, including after a later parent checkpoint."""
+    if not tool_call_id:
+        return None
+    def events(path, kind):
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if kind not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("event") == kind:
+                    yield event
+
+    starts = []
+    for event in events(state.transcript_path, "subagent_call_start"):
+        try:
+            at = datetime.fromisoformat(event["at"].replace("Z", "+00:00"))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if (event.get("parent_tool_call_id") == tool_call_id
+                and same_node(event.get("child_node_type"), node_type)
+                and event.get("dispatch_id") and (after is None or at >= after)):
+            starts.append(event)
+    if len(starts) != 1:
+        return None
+    dispatch = starts[0]
+    matches = {}
+    for path in state.root.parent.glob("*/transcript.jsonl"):
+        if path == state.transcript_path:
+            continue
+        for event in events(path, "run_start"):
+            if (event.get("parent_dispatch_id") == dispatch["dispatch_id"]
+                    and event.get("parent_run_id") == state.run_id
+                    and same_node(event.get("node_type"), node_type)
+                    and event.get("session_id") == state.session_id):
+                matches[path.parent.name] = event
+    if len(matches) != 1:
+        return None
+    run_id, identity = next(iter(matches.items()))
+    return dispatch, run_id, identity
+
+
 def _import_child_dispatch(arguments, state, tool_call_id):
     """Import a pre-handle checkpoint once, using its exact dispatch edge."""
     from core import child_dispatch
@@ -2594,42 +2773,13 @@ def _import_child_dispatch(arguments, state, tool_call_id):
     if not saved or saved.get("tool_dispatch") != tool_call_id:
         return []
     after = datetime.fromisoformat(saved["written_at"].replace("Z", "+00:00"))
-    starts = []
-    for line in state.transcript_path.read_text(encoding="utf-8").splitlines():
-        try:
-            event = json.loads(line)
-            at = datetime.fromisoformat(event["at"].replace("Z", "+00:00"))
-        except (ValueError, KeyError, TypeError):
-            continue
-        if (event.get("event") == "subagent_call_start"
-                and event.get("parent_tool_call_id") == tool_call_id
-                and same_node(event.get("child_node_type"), arguments.get("node_type"))
-                and at >= after):
-            starts.append(event)
-    if len(starts) != 1:
+    edge = recorded_child_dispatch(state, tool_call_id, arguments.get("node_type"), after=after)
+    if edge is None:
         return []
-    dispatch = starts[0]
-    matches = {}
-    for path in state.root.parent.glob("*/transcript.jsonl"):
-        if path == state.transcript_path:
-            continue
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if (event.get("event") == "run_start"
-                    and event.get("parent_dispatch_id") == dispatch.get("dispatch_id")
-                    and event.get("parent_run_id") == state.run_id
-                    and same_node(event.get("node_type"), arguments.get("node_type"))
-                    and event.get("session_id") == state.session_id):
-                matches[path.parent.name] = event
-    if len(matches) != 1:
-        return []
+    dispatch, run_id, identity = edge
     execution = {key: value for key, value in arguments.items() if key in {
         "node_type", "node_inputs", "deliverable", "planned_stop_authorized", "planned_stop_note",
         "read_only", "task_instance_uuid", "task_contract_digest"}}
-    run_id, identity = next(iter(matches.items()))
     for key in ("task_instance_uuid", "task_contract_digest"):
         if execution.get(key) and execution[key] != identity.get(key):
             return []
@@ -2662,6 +2812,7 @@ async def _resume_child_dispatch(state, record):
     from core.loader import load_harness
     from core.llm import LLMClient
     from core.pause import get_paused_run
+    from core.research_deadline import closing, ResearchTimeExpired
 
     execution = {**record["execution"], "state_dir": state.root.parent,
                  "parent_state": state, "llm": LLMClient()}
@@ -2671,6 +2822,8 @@ async def _resume_child_dispatch(state, record):
         if run_id:
             execution["resume_run_id"] = run_id
             while run_has_live_executor(run_id) and get_paused_run(run_id) is None:
+                if closing(state):
+                    raise ResearchTimeExpired()
                 await job_wait.cancellable(state, asyncio.sleep(0.1))
             _, summary = child_dispatch.child_facts(state, record)
             paused = get_paused_run(run_id)
@@ -2769,7 +2922,27 @@ def _resume_background_dispatch(state, record):
 _DELEGATED_INPUTS_SCHEMA = {
     "type": "object",
     "description": "Optional node-specific fields alongside the task or an existing file.",
-    "properties": {"revision_action": {
+    "properties": {"artifact_id": {"type": "string", "description": "Primary native review object when assigning a reviewer."},
+        "review_subject": {"type": "object", "description": "Optionally pin the primary review object to a saved version, including a revised manuscript.",
+            "properties": {"artifact_id": {"type": "string"}, "version": {"type": "integer", "minimum": 1},
+                           "content_hash": {"type": "string"}}, "required": ["artifact_id", "version", "content_hash"]},
+        "study_comparison": {"type": "object", "description": "Optional for Analysis commissioning a discriminating experiment, observation or derivation. Declare the interpretation-changing observation and limits before dispatch.",
+            "properties": {"source": {"type": "object", "properties": {"artifact_id": {"type": "string"},
+                          "version": {"type": "integer"}, "content_hash": {"type": "string"}}, "required": ["artifact_id"]},
+                          "decision_rule": {"type": "string"}, "scope_limit": {"type": "string"}},
+            "required": ["source", "decision_rule", "scope_limit"]},
+        "scientific_assessment_refs": {"type": "array",
+            "description": "For a Writing revision, copy exact native Analysis references from the returned author dispatch. Earlier user-selected report versions remain independently available.",
+            "items": {"type": "object", "properties": {"artifact_id": {"type": "string"},
+                      "version": {"type": "integer", "minimum": 1}, "content_hash": {"type": "string"}},
+                      "required": ["artifact_id", "version", "content_hash"]}},
+        "review_timing": {"type": "string", "enum": ["current_subject"],
+            "description": "Select the current manuscript as the review subject. This identifies the version; review_sequence separately describes who is waiting."},
+        "review_sequence": {"type": "string", "enum": ["review_only", "before_revision"],
+            "description": "Use review_only when this independent opinion is the assigned deliverable (including blind or final review). Use before_revision when the author needs an independent finding on this version before revising. For a requested revision followed by review, dispatch the author first."},
+        "material_paths": {"type": "array", "items": {"type": "string"},
+        "description": "For a _project review of uploaded material, the selected originals are the primary subject unless an explicit native subject is supplied. Forwarded artifacts are context."},
+        "revision_action": {
         "type": "object", "description": "When resuming the same Writing author to address native review issues, identify that critique and its concern IDs.",
         "properties": {"critique_id": {"type": "string"}, "version": {"type": "integer", "minimum": 1},
                        "concern_ids": {"type": "array", "items": {"type": "string"}}},
@@ -2781,7 +2954,7 @@ _DELEGATED_INPUTS_SCHEMA = {
             "scope": {"type": "string", "enum": ["standalone_document", "complete_manuscript", "focused_edit", "read_only", "unknown"],
                       "description": "standalone_document creates a new results brief, report, summary or handout, including a finished PDF with editable source. complete_manuscript authors or revises an entire research article for publication. Each can use any output format."},
             "brief_source": {"type": "string", "enum": ["session_request"],
-                             "description": "Select session_request to bind the actual human brief. An optional task supplies additional instructions. Set scope to the document or edit to be delivered."},
+                             "description": "Select session_request to bind the actual human brief. An optional task is attributed separately to the coordinator. Use material_paths and native assessment references for scientific evidence. Set scope to the document or edit to be delivered."},
             "material_paths": {"type": "array", "items": {"type": "string"},
                                "description": "Optional existing project paths to locate material already available to the author."},
             "requested_outputs": {"type": "array", "items": {"type": "string"},
@@ -3220,6 +3393,25 @@ register_tool(
 # 本 run 结束后据此路由。这样保持"调度权归调度器"，同时让诊断结论不再丢失。
 
 
+def record_upstream_rework(state, *, target, missing, acceptance, blocking, scientific_source=None):
+    """Persist a producer's request; native Writing handoffs have a versioned subject."""
+    requests = state.hook_state.setdefault("upstream_rework_requests", [])
+    if scientific_source:
+        for prior in requests:
+            if prior.get("scientific_source") == scientific_source:
+                return prior
+    request = {
+        "requested_by_node": state.node_type, "requested_by_run_id": state.run_id,
+        "upstream_node": target, "missing": missing.strip(), "acceptance": acceptance.strip(),
+        "blocking": bool(blocking), "at": datetime.now(UTC).isoformat(),
+    }
+    if scientific_source:
+        request["scientific_source"] = scientific_source
+    requests.append(request)
+    state.append_transcript("upstream_rework_requested", **request)
+    return request
+
+
 async def _request_upstream_rework(
     state: State,
     upstream_node: str,
@@ -3265,18 +3457,7 @@ async def _request_upstream_rework(
         }
     # upstream_node / missing / acceptance 非空 = schema minLength:1，派发口核；
     # 这里不再手写第二份（判决拆除刀 1）。
-    req = {
-        "requested_by_node": state.node_type,
-        "requested_by_run_id": state.run_id,
-        "upstream_node": up,
-        "missing": missing.strip(),
-        "acceptance": acceptance.strip(),
-        "blocking": bool(blocking),
-        "at": datetime.now(UTC).isoformat(),
-    }
-    reqs = state.hook_state.setdefault("upstream_rework_requests", [])
-    reqs.append(req)
-    state.append_transcript("upstream_rework_requested", **req)
+    req = record_upstream_rework(state, target=up, missing=missing, acceptance=acceptance, blocking=blocking)
     return {
         "status": "success",
         "recorded": req,

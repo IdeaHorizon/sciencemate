@@ -2813,3 +2813,48 @@ entries:
   - file: nodes/writing/tools/w_visual.py
     class: C
     why: "The selected page must exist in the actual PDF."
+  - file: nodes/_reviewer/tools/submit_review.py
+    class: B
+    why: "An explicit artifact locator cannot substitute for the assigned review of uploaded project materials."
+  - file: nodes/analysis/tools/output_validator.py
+    class: C
+    why: "A report path for checking user-goal coverage needs that check in the explicit selection."
+  - file: nodes/analysis/tools/output_validator.py
+    class: C
+    why: "An explicit workflow source must use one of the supported input shapes."
+  - file: nodes/analysis/tools/output_validator.py
+    class: C
+    why: "A selected workflow source needs a check that actually reads it."
+  - file: nodes/analysis/tools/output_validator.py
+    class: B
+    why: "An explicit plan audit cannot report observations for a source it could not resolve or read."
+  - file: nodes/analysis/tools/output_validator.py
+    class: B
+    why: "An implicit plan audit pins and verifies its input version before attributing observations."
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: C
+    why: "A request to change the project design supplies a reason and a criterion for the decision."
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: B
+    why: "The proposal under reassessment must resolve to the recorded original proposal."
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: B
+    why: "A response bound to an existing proposal records its reassessment without replacing its identity."
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: C
+    why: "An explicit research direction uses the documented shape and reports invalid source selections."
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: C
+    why: "Multiple comparison dispatch IDs are provided as a list."
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: B
+    why: "A comparison linked to an assessment must have returned to its producing Analysis run."
+  - file: nodes/writing/author_projects.py
+    class: B
+    why: "A selected manuscript directory can restore only a uniquely identified and recoverable author."
+  - file: nodes/writing/tools/w_argument_context.py
+    class: C
+    why: "Revision paging uses a nonnegative index in the author's comparison view."
+  - file: nodes/writing/tools/w_render.py
+    class: A
+    why: "Literal PDF passage search bounds both the number and length of the requested phrases."

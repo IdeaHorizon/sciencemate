@@ -97,7 +97,7 @@ def test_fails_unmapped_step_ids() -> None:
     assert "S99" in (report.get("unmapped_steps") or [])
 
 
-def test_validate_fails_cost_instrumentation() -> None:
+def test_validate_reports_unverified_cost_instrumentation() -> None:
     state = _make_state()
     claim = "Step-level token cost dominates latency"
     _save_hif(state, [{
@@ -129,8 +129,8 @@ def test_validate_fails_cost_instrumentation() -> None:
         "# Overview\n" + "x" * 300,
     )
     result = asyncio.run(_validate_analysis_outputs(state))
-    assert result["passed"] is False
-    assert "cost_instrumentation" in result["failed_checks"]
+    assert "cost_instrumentation" in result["unverified_checks"]
+    assert "cost_instrumentation" not in result["failed_checks"]
 
 
 def test_audit_cost_instrumentation_tool() -> None:

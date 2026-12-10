@@ -1,6 +1,8 @@
 import type { CurrentUser } from "@/lib/api";
+import type { Language } from "@/shared/i18n";
 import type { ProjectSessionCapability, ResearchSession, SessionMessage } from "../types";
 import type { ContextWindowState } from "../lib/context-window";
+import { showcaseMessageFixtures, showcaseSessionFixtures } from "./showcase-runs";
 
 const usage = (tokens: number, cost: number | null, coverage: "complete" | "partial" = "complete") => ({
   promptTokens: Math.round(tokens * 0.72),
@@ -51,7 +53,11 @@ const FIXTURE_PENDING_APPROVAL = {
   askedAt: "2026-08-03T12:00:00Z",
 };
 
-export function sessionFixtures(projectId: string, user?: CurrentUser | null): ResearchSession[] {
+export function sessionFixtures(
+  projectId: string,
+  lang: Language,
+  user?: CurrentUser | null,
+): ResearchSession[] {
   const driverId = user?.id ?? "demo-researcher";
   const driverLabel = user?.display_name ?? "Dr. Lin";
   const base = {
@@ -154,10 +160,13 @@ export function sessionFixtures(projectId: string, user?: CurrentUser | null): R
       usage: usage(5710, 0.22),
       retryCount: 2,
     },
+    ...showcaseSessionFixtures(projectId, lang, user),
   ];
 }
 
-export function sessionMessageFixtures(sessionId: string): SessionMessage[] {
+export function sessionMessageFixtures(sessionId: string, lang: Language): SessionMessage[] {
+  const showcase = showcaseMessageFixtures(sessionId, lang);
+  if (showcase) return showcase;
   return [
     {
       id: `${sessionId}:1`, sessionId, sequence: 1, actorUserId: "demo-researcher",

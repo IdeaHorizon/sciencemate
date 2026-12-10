@@ -166,3 +166,74 @@ def test_ratio_expression_with_slash_is_one_theme() -> None:
     assert "ρ_p" not in themes and "ρ_f=1.5-10" not in themes
     # 两侧带空白的斜杠仍是并列
     assert extract_must_cover_themes("研究需包含 密度 / 粘度 / 温度")[:3] == ["密度", "粘度", "温度"]
+
+
+def test_report_task_audits_written_report_before_registration() -> None:
+    from core.ledger import sha256_text
+    from core.project_workspace import working_directory
+
+    state = _make_state()
+    state.hook_state["node_inputs"] = {"return_artifact": "analysis_report"}
+    state.hook_state["research_goal_parsed"] = {"must_cover_themes": ["动态路由", "成本分析"]}
+    result = asyncio.run(_validate_analysis_outputs(state, checks=["user_goal_coverage"], save_report=False))
+    assert result["unverified_checks"] == ["user_goal_coverage"]
+    assert result["passed"] is None
+    assert "unverified" in result["results"][0]["reasoning"]
+
+    filename = working_directory(state) / "analysis_report.md"
+    text = "# Analysis\n动态路由：逐轨迹比较。成本分析：设定配对对照组。\n"
+    filename.write_text(text, encoding="utf-8")
+    result = asyncio.run(_validate_analysis_outputs(state, coverage_report_path=str(filename)))
+    assert result["passed"] is True
+    assert result["results"][0]["subject"]["sha256"] == sha256_text(text)
+    assert result["results"][0]["missing_in_report"] == []
+    assert not state.list_artifacts("research_plan")
+    assert not state.list_artifacts("analysis_output_validation")
+    assert not result["not_applicable"]
+
+    filename.write_text("# Analysis\n动态路由\n", encoding="utf-8")
+    result = asyncio.run(_validate_analysis_outputs(state, coverage_report_path=str(filename)))
+    assert result["failed_checks"] == ["user_goal_coverage"]
+    assert result["results"][0]["missing_in_report"] == ["成本分析"]
+    state.hook_state["node_inputs"]["return_artifact"] = "research_plan"
+    filename.write_text(text, encoding="utf-8")
+    result = asyncio.run(_validate_analysis_outputs(state, coverage_report_path=str(filename)))
+    assert result["failed_checks"] == ["user_goal_coverage"]
+
+
+def test_report_scope_uses_current_runs_report_even_with_a_stale_plan() -> None:
+    state = _make_state()
+    state.hook_state["node_inputs"] = {"return_artifact": "analysis_report"}
+    state.hook_state["research_goal_parsed"] = {"must_cover_themes": ["动态路由", "成本分析"]}
+    state.save_artifact("research_plan", "old plan", "范围与本轮报告不同。")
+    saved = state.save_artifact("analysis_report", "results", "动态路由和成本分析。")
+    observed = asyncio.run(_validate_analysis_outputs(state, checks=["user_goal_coverage"], save_report=False))
+    assert observed["passed"] is True
+    assert observed["results"][0]["subject"]["artifact_id"] == saved["id"]
+    state.hook_state["node_inputs"]["return_artifact"] = "research_plan"
+    plan_check = asyncio.run(_validate_analysis_outputs(state, checks=["user_goal_coverage"], save_report=False))
+    assert plan_check["failed_checks"] == ["user_goal_coverage"]
+
+
+def test_consultation_scope_exempts_only_project_wide_coverage() -> None:
+    state = _make_state()
+    state.hook_state["node_inputs"] = {"return_artifact": "scientific_assessment"}
+    state.hook_state["research_goal_parsed"] = {"must_cover_themes": ["动态路由", "成本分析"]}
+    observed = asyncio.run(_validate_analysis_outputs(
+        state, checks=["user_goal_coverage", "research_plan_complete"], save_report=False,
+    ))
+    goal_check, plan_check = observed["results"]
+    assert goal_check["applicable"] is False
+    assert plan_check["applicable"] is True and plan_check["passed"] is False
+    assert observed["failed_checks"] == ["research_plan_complete"]
+    assert list(observed["not_applicable"]) == ["user_goal_coverage"]
+
+
+
+def test_empty_report_and_empty_consultation_never_become_a_scientific_pass():
+    for artifact in ("analysis_report", "scientific_assessment"):
+        state = _make_state()
+        state.hook_state["node_inputs"] = {"return_artifact": artifact}
+        result = asyncio.run(_validate_analysis_outputs(state, save_report=False))
+        assert result["passed"] is None and not result["failed_checks"]
+        assert {"experiment_results_accounted", "adjudication_evidence_resolvable"} <= set(result["not_applicable"])
