@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -1479,6 +1480,12 @@ def _situation_router_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None
 
     situation, lines = _detect_situation(state)
     lines += _situation_overlays(state)
+    from shared.lib.scientific_assessments import manuscript_revision_handoff
+    if handoff := manuscript_revision_handoff(state):
+        lines.append("- 本次请求有指定的 Analysis 裁决可交回这份实稿的原作者，本次尚无对应修订派发记录。若本轮要修订并审修后稿，"
+                     "现在可直接恢复原作者，已有独审意见随稿交回；修后独审绑定新的实稿。"
+                     "若用户要求的是先审当前稿、盲审或只读，请按原请求直接独审。"
+                     + json.dumps(handoff, ensure_ascii=False))
     text = (f"{_SITUATION_MARKER}（框架机械判定：`{situation}`）\n"
             + "\n".join(lines))
 

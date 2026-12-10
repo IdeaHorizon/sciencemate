@@ -98,8 +98,19 @@ async def wait_for_background(frontend: SessionFrontend, state) -> None:
             run_id=state.run_id,
             task_count=len(background),
         )
-        await run(asyncio.gather(*background, return_exceptions=True),
-                  where="background_children", state=state)
+        from core.research_deadline import wall_window, ResearchTimeExpired
+        if getattr(state, "research_deadline", None) is None:
+            await run(asyncio.gather(*background, return_exceptions=True),
+                      where="background_children", state=state)
+        else:
+            # Expiry releases the observer. Running jobs keep their existing owners.
+            try:
+                async with wall_window(state, until="deadline_at"):
+                    await run(asyncio.wait(background), where="background_children", state=state)
+            except ResearchTimeExpired:
+                state.append_transcript("research_deadline_background_pending",
+                                        task_count=sum(not task.done() for task in background))
+                raise
 
 
 
@@ -232,6 +243,7 @@ async def run_turn(
     apply_autonomy(state)
     if get_deepest_paused() is not None and frontend.ask_pause is None:
         raise PausePendingError("answer the pending pause before starting another turn")
+    from core.research_deadline import ResearchTimeExpired, closing, finish_session
     from core.side_effect_contract import append_statement, end_read_only
     if not framework_continuation and not chat._is_continuous_turn(user_text):
         end_read_only(state, reason="new_user_message")
@@ -243,6 +255,8 @@ async def run_turn(
         try:
             with cancellation.bind_run(state):
                 cancellation.check("session.start")
+                if closing(state):
+                    raise ResearchTimeExpired()
                 result = await chat._run_one_turn_raw(state, harness, messages, llm, user_text,
                     **({"framework_continuation": True} if framework_continuation else {}))
                 status = str(result.status or "completed")
@@ -258,11 +272,15 @@ async def run_turn(
                     if get_deepest_paused() is not None:
                         status, reply = "paused", ""
                 cancellation.check("session.settle")
+                if closing(state):
+                    raise ResearchTimeExpired()
+        except ResearchTimeExpired:
+            status, reply = "incomplete", await finish_session(state, messages)
         except (cancellation.RunCancelled, asyncio.CancelledError):
             if not execution.signal:
                 raise
             from contextlib import suppress
-            with suppress(cancellation.RunCancelled):
+            with suppress(cancellation.RunCancelled, ResearchTimeExpired):
                 await wait_for_background(frontend, state)
             await execution.join_children()
             from core.agent_loop import interrupted_result
@@ -278,7 +296,8 @@ async def run_turn(
         raise
     reply = append_statement(state, reply)
     from core.closing_manifest import append_to_reply
-    reply = append_to_reply(state, reply)
+    if status != "incomplete" or not closing(state):
+        reply = append_to_reply(state, reply)
     return TurnOutcome(status=status, reply=reply)
 
 
@@ -287,12 +306,13 @@ async def fail_execution(state, messages, error: BaseException) -> None:
     from contextlib import suppress
     from core import cancellation
     from core.pause import interrupt_pauses
+    from core.research_deadline import ResearchTimeExpired
 
     execution = cancellation.execution_for(state)
     execution.interrupt({"reason": f"execution failed: {type(error).__name__}",
                          "requested_by": "runtime_failure"})
     interrupt_pauses(execution)
-    with suppress(cancellation.RunCancelled):
+    with suppress(cancellation.RunCancelled, ResearchTimeExpired):
         await wait_for_background(SessionFrontend(), state)
     try:
         await execution.join_children()
@@ -351,6 +371,9 @@ async def next_action(
     """
     import chat as _chat        # 策略实现暂借 chat 的既有实现，逐步搬空
 
+    from core.research_deadline import closing
+    if closing(state):
+        return SessionAction(kind="stop", reason="research_deadline")
     if not _chat._continuous_running(state):
         return SessionAction(kind="stop", reason="continuous_not_running")
     if state.hook_state.get("_unconfirmed_tool_calls"):
@@ -388,6 +411,8 @@ async def next_action(
     waited = None
     if allow_child_wait:
         waited = await _chat._wait_for_child_progress(state)
+        if closing(state):
+            return SessionAction(kind="stop", reason="research_deadline")
         if not _chat._continuous_running(state):
             return SessionAction(kind="stop", reason="stopped_while_waiting")
 

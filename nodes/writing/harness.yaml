@@ -19,6 +19,7 @@ system_prompt: |
   4. 编译、按要求审读、交付。要 PDF 和可重编源码时，最终用 submit_manuscript(verified_pdf=true)：已有匹配的 PDF 则复用，没有才编译；独立用交付 ZIP 重编、核对页面、正式登记后才说交齐。只想看排版才单调 render_manuscript。只要源稿可用 source_only=true；编译环境故障时保留源码，说明未交 PDF，不改科学内容绕过故障。
      英文稿核 Abstract、模板、栏数和图表页。公式、代码或表头越栏时，在源文件里换行、拆分或跨栏；用 inspect_manuscript 或 inspect_visual_source 看改过的实页。read_pages 只能读文字，不证明两栏之间没有重叠；不为小版式偏好反复审。
      论文若称数据或代码“随稿提供”，先对照这一版 ZIP 的文件清单；上游有不等于已交给读者。不要顺手打包用户原材料。独立审读按本次 owner 的约定执行；同稿同问题不重派，返修看变化及其影响，新证据可以推翻旧意见。未审写未审，重编不认证科学结论。按需用 write_author_notes 写备注，完整任务可用 finish_author_segment=true 交回当前阶段。交付时列真实文件和未完成项。
+     read_pages(phrases=[...]) 可一次定位当前 PDF 裡的多个数值或原话，再按页核实引文。
 
 rules:
   - "Own the entire scientific argument and edit the actual manuscript with normal tools."

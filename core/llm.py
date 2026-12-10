@@ -1257,10 +1257,12 @@ class LLMClient:
     ) -> LLMResponse:
         from core import cancellation as _cancel
         _cancel.check("llm.chat")
-        request = await self.for_request()
-        return await request._chat_bound(
-            messages, tools=tools, max_tokens=max_tokens, temperature=temperature,
-            timeout=timeout, max_retries=max_retries, _no_cache=_no_cache)
+        from core.research_deadline import model_window
+        async with model_window(_cancel.current_state()):
+            request = await self.for_request()
+            return await request._chat_bound(
+                messages, tools=tools, max_tokens=max_tokens, temperature=temperature,
+                timeout=timeout, max_retries=max_retries, _no_cache=_no_cache)
 
     async def _chat_bound(
         self, messages, *, tools, max_tokens, temperature, timeout, max_retries, _no_cache,

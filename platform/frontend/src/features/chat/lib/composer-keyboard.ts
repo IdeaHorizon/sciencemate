@@ -40,14 +40,32 @@ export function isComposerSendDisabled(
 }
 
 /**
- * 右下角那**一个**按钮此刻是什么。
+ * 右下角动作槽的显示状态（第一性原理：急刹车与补充发送是两个正交意图）。
  *
- * 原来是两个并排：一个转圈的发送键（跑的时候输入框还是灰的，那个圈按了也
- * 没用）+ 一个方块停止键。同一个角落两个控件，其中一个恒定无效。
- *
- * 一次只给一个，且总是有意义的那个：手上有字就是「发送」（跑着就插话），
- * 没字而且有东西在跑就是「停止」。
+ * - 停止（急刹车）：只要有可中断的运行（running && canStop）就**永远保持可见**，
+ *   绝不因为输入框里有草稿而消失（用户最常需要点停止的时刻，恰恰是刚发现发错
+ *   消息、已经在框里改好草稿准备先停再重发的时候）。
+ * - 发送：空闲时常驻；运行中仅在输入框有字且允许插话时与停止键并排出现，避免
+ *   在运行且无字时多摆一个灰掉的无效发送钮。
  */
+export function composerActionButtons({
+  draft,
+  running,
+  canStop,
+  canInterject = true,
+}: {
+  draft: string;
+  running: boolean;
+  canStop: boolean;
+  canInterject?: boolean;
+}): { showStop: boolean; showSend: boolean } {
+  const showStop = running && canStop;
+  const hasDraft = draft.trim().length > 0;
+  const showSend = !showStop || (canInterject && hasDraft);
+  return { showStop, showSend };
+}
+
+/** 保留向后兼容的主动作判断。 */
 export function composerPrimaryAction({ draft, running, canStop }: {
   draft: string;
   running: boolean;

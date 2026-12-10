@@ -2,9 +2,10 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
+import { createPortal } from "react-dom";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Archive, Eraser, FileArchive, Info, Square, Check, ChevronLeft, History, MoreHorizontal, Pencil, Route, Undo2 } from "lucide-react";
+import { Archive, Eraser, FileArchive, GitBranch, Info, Square, Check, ChevronLeft, History, MoreHorizontal, Pencil, Route, Undo2 } from "lucide-react";
 import {
   useAuth,
 } from "@/features/auth";
@@ -20,8 +21,11 @@ import {
 } from "@/features/chat";
 import { useRunDetail, useRunEvents, useSessionRuns } from "@/features/execution";
 import { useProject } from "@/features/projects";
+import { useProjectHeaderSlot } from "@/features/projects/components/ProjectHeaderContext";
 import { pushError, pushInfo, pushSuccess } from "@/stores/notification";
-import { api } from "@/lib/api";
+import { api, type RunDetailResponse } from "@/lib/api";
+import type { ExecutionEvent } from "@/features/execution/lib/execution-event";
+import { showcaseRunBundle } from "../fixtures/showcase-runs";
 import { isImeHandledKey } from "@/shared/keyboard";
 import { qk } from "@/lib/query/keys";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -42,6 +46,7 @@ import {
 import { ResearchWorkspaces } from "./ResearchWorkspaces";
 import { saveBlobAs } from "@/shared/save-file";
 import { ContractViolation } from "@/shared/contract-violation";
+import { budgetEndTime, confirmedDeadline, type ResearchTimeBudget } from "../lib/research-time-budget";
 import { SessionComposerBar, type OperationMode }
   from "./SessionComposerBar";
 import { modelSwitchNotice } from "../lib/model-switch-notice";
@@ -65,6 +70,7 @@ import {
 } from "../lib/session-presentation";
 import type { ResearchSession } from "../types";
 import { canUseComposer, sessionInputPlan } from "../lib/answer-affordance";
+import { projectSessionLiveBanner } from "../lib/session-live-banner";
 import { pendingReview, reviewPresentation } from "../lib/pending-review";
 import { latestContextWindow } from "../lib/context-window";
 import { runFreshSessionPublish } from "../lib/publish-error-policy";
@@ -77,6 +83,7 @@ import { OUTPUTS_TAB_ID, RESEARCH_TAB_ID, useWorkspacePanel } from "@/stores/wor
 import { SessionChangesPanel } from "./SessionChangesPanel";
 import { SessionInspectorPanel } from "./SessionInspectorPanel";
 import { composeText, type Answer } from "@/features/chat/lib/answer";
+import { cleanAssistantDisplayText } from "@/features/chat/lib/chat-message-hygiene";
 import {
   countLines,
   insertAtSelection,
@@ -109,6 +116,8 @@ type SubmitOutcome =
 function SessionCanonicalRunAccessory({
   runId,
   enabled,
+  fixtureDetail,
+  fixtureEvents,
   submitting,
   showStreamingDraft = false,
   sequenceWindow,
@@ -118,6 +127,8 @@ function SessionCanonicalRunAccessory({
 }: {
   runId: string;
   enabled: boolean;
+  fixtureDetail?: RunDetailResponse;
+  fixtureEvents?: readonly ExecutionEvent[];
   submitting: boolean;
   showStreamingDraft?: boolean;
   sequenceWindow?: { start: number; end: number | null };
@@ -125,12 +136,13 @@ function SessionCanonicalRunAccessory({
   turnReplyText?: string;
   onOpenNodeDetail?: (target: { nodeType: string; stepId?: string }) => void;
 }) {
-  const runQuery = useRunDetail(runId, enabled);
+  const runQuery = useRunDetail(runId, enabled && !fixtureDetail);
   return (
     <CanonicalRunActivity
-      detail={runQuery.data}
-      loading={runQuery.isLoading}
-      error={runQuery.error}
+      detail={fixtureDetail ?? runQuery.data}
+      fixtureEvents={fixtureEvents}
+      loading={!fixtureDetail && runQuery.isLoading}
+      error={fixtureDetail ? undefined : runQuery.error}
       submitting={submitting}
       showStreamingDraft={showStreamingDraft}
       sequenceWindow={sequenceWindow}
@@ -269,6 +281,7 @@ export function SessionWorkspace({
   const changeSetQuery = useSessionChangeSet(projectId, sessionId, mode === "api");
   const conflictsQuery = useSessionConflicts(projectId, sessionId, mode === "api");
   const projectQuery = useProject(mode === "api" ? projectId : undefined);
+  const headerSlot = useProjectHeaderSlot();
   const queryClient = useQueryClient();
   // UI 三档 ⇄ 存储两态。「连续」= 自主 + 预授权全部高危类别（`"*"`）。
   // 这一层翻译只在这里做一次；后端和运行时看到的仍是既有的两个概念。
@@ -317,12 +330,13 @@ export function SessionWorkspace({
   // 模型可换（PATCH …/sessions/{id}）。锁死会话挡不住配错的后端，只挡住修正：
   // 下一次模型请求读取当前选择；每次请求的实际绑定单独记入执行记录。
   const modelBackendsQuery = useQuery({
-    // 用 qk 而不是手写 —— 设置页那边写的是 qk.modelBackends()
-    // （`["settings","model-backends"]`）。手写成 `["model-backends"]` 就是
-    // 另一个缓存条目：在设置页加完一条连接，这里的下拉永远看不到它。
-    queryKey: qk.modelBackends(),
-    queryFn: () => api.listModelBackends(),
-    enabled: mode === "api",
+    // 按项目分键（落在 qk.modelBackends() 前缀下）并显式点名 X-Project：
+    // 1) 与本机设置页和其他项目隔离缓存，绝不把本机 UUID 错发给远程/组织服务器；
+    // 2) 不依赖父组件 ProjectShellRoute 的 useEffect 时序（子 effect 先于父 effect）；
+    // 3) 设置页改模型失效 qk.modelBackends() 时仍能通过前缀匹配同步失效这里的列表。
+    queryKey: qk.projectModelBackends(projectId),
+    queryFn: () => api.listModelBackends(projectId),
+    enabled: mode === "api" && Boolean(projectId),
     staleTime: 60_000,
   });
   /**
@@ -490,6 +504,8 @@ export function SessionWorkspace({
   const refreshAfterTerminal = useSessionTerminalRefresh(projectId, sessionId);
   const session = sessionQuery.data;
   const [draft, setDraft] = useState("");
+  const [budgetDraft, setBudgetDraft] = useState<{ sessionId: string; value: ResearchTimeBudget } | null>(null);
+  const timeBudget = budgetDraft?.sessionId === sessionId ? budgetDraft.value : null;
   useSeededDraft(setDraft, projectId, sessionId);
   useEffect(() => {
     if (draft) stageSessionDraft(projectId, sessionId, draft);
@@ -577,7 +593,9 @@ export function SessionWorkspace({
     return messageQuery.data.map((message) => ({
       id: message.id,
       role: message.role,
-      text: message.content,
+      text: message.role === "assistant"
+        ? cleanAssistantDisplayText(message.content)
+        : message.content,
       runId: message.runId,
       // 这条消息是不是某一次呈递的持久形态。是的话，能点的那张卡片就画在它
       // 的位置上（见 pauseAnchorMessageId）。
@@ -589,6 +607,7 @@ export function SessionWorkspace({
   }, [messageQuery.data]);
 
   const chat = useChat({
+    timeBudget: session?.execution.phase === "alive" || session?.execution.waitingOn ? null : timeBudget,
     scope: { kind: "project", projectId },
     conversationId: sessionId,
     initialMessages,
@@ -600,6 +619,10 @@ export function SessionWorkspace({
   const recoveredLiveRunId = !chat.sending && session?.execution.phase === "alive"
     ? session.execution.runId
     : null;
+  const restoredRun = useRunDetail(recoveredLiveRunId, mode === "api");
+  const acceptedDeadline = chat.sending
+    ? confirmedDeadline(chat.activities.find((item) => item.raw.event === "research.deadline")?.raw.research_deadline)
+    : confirmedDeadline(restoredRun.data?.run.summary?.researchDeadline);
   // 检查器读 owning run —— 来源以消息流为权威（runs 列表是进页面时的快照，
   // 新会话第一轮跑着的时候没人刷新它，只靠它右栏就是空的）。见 inspectorRunIds。
   const inspectorRootRunIds = useMemo(
@@ -613,7 +636,7 @@ export function SessionWorkspace({
   const interruptedRunIds = useMemo(() => new Set(
     (sessionRunsQuery.data?.items ?? [])
       .filter((run) => run.view.phase === "interrupted"
-        || run.view.outcome === "failed" || run.view.outcome === "cancelled")
+        || run.view.outcome === "failed" || run.view.outcome === "cancelled" || run.view.outcome === "incomplete")
       .map((run) => run.id),
   ), [sessionRunsQuery.data]);
   // 回复回声去重：每条 assistant 消息的正文，供它窗口下的时间线滤掉同文叙述。
@@ -690,12 +713,31 @@ export function SessionWorkspace({
     () => (session
       ? sessionInputPlan({ session, messages: chat.messages, sending: chat.sending, lang })
       : null),
-    [session, chat.messages, chat.sending],
+    [session, chat.messages, chat.sending, lang],
   );
 
   // 卡片画在哪条消息下面，由 `sessionInputPlan` 一并算出（anchorMessageId）——
   // 它和"画不画"是同一个判断的两面，分开算就会出现"藏了消息、没出现卡片"。
   const pauseAnchorMessageId = inputPlan?.kind === "prompt" ? inputPlan.anchorMessageId : null;
+  const fixtureLiveBundle = useMemo(
+    () => (mode === "fixture" && liveRunId ? showcaseRunBundle(projectId, sessionId, liveRunId, lang) : undefined),
+    [mode, liveRunId, projectId, sessionId, lang],
+  );
+  const liveBanner = useMemo(
+    () => projectSessionLiveBanner({
+      turnRunning: Boolean(
+        chat.sending
+        || (!chat.sending
+          && session?.execution.waitingOn?.kind !== "human"
+          && session?.execution.waitingOn?.kind !== "permission"
+          && session?.execution.phase === "alive"),
+      ),
+      waitingPause: inputPlan?.kind === "prompt" ? inputPlan.pause : null,
+      events: fixtureLiveBundle?.events ?? liveEventsQuery.data,
+      lang,
+    }),
+    [chat.sending, session?.execution.phase, session?.execution.waitingOn?.kind, inputPlan, fixtureLiveBundle?.events, liveEventsQuery.data, lang],
+  );
   const currentReview = session && pendingReview(session);
   const reviewId = currentReview && reviewPresentation(currentReview);
   const requestedReview = useSearchParams().get("review");
@@ -723,6 +765,17 @@ export function SessionWorkspace({
     hydratedMessagesRef.current = messageQuery.data;
     loadedRef.current = true;
   }, [chat.sending, initialMessages, messageQuery.data, resetChat]);
+
+  const hasReadySessionHeader = Boolean(
+    session
+    && messageQuery.data
+    && !((sessionQuery.isError || messageQuery.isError) && !canKeepCachedSession(session, messageQuery.data)),
+  );
+  useEffect(() => {
+    if (!headerSlot) return;
+    headerSlot.setHasSessionHeader(hasReadySessionHeader);
+    return () => headerSlot.setHasSessionHeader(false);
+  }, [headerSlot, hasReadySessionHeader]);
 
   if ((sessionQuery.isLoading && !session) || (messageQuery.isLoading && !messageQuery.data)) {
     return (
@@ -866,12 +919,28 @@ export function SessionWorkspace({
       pushError(t({ zh: "没有可发送的内容。", en: "There is nothing to send." }), t({ zh: "未发送", en: "Not sent" }));
       return;
     }
+    if (timeBudget && budgetEndTime(timeBudget, Date.now()) <= Date.now()) {
+      pushError(t({ zh: "截止时间已过，请重新设置。", en: "The selected deadline has passed. Set a new time." }));
+      return;
+    }
     const outcome = await dispatch(composed);
-    if (outcome.kind === "sent") setDraft("");
+    if (outcome.kind === "sent") {
+      setDraft("");
+      setBudgetDraft(null);
+    }
     else if (outcome.kind === "locked") pushError(t({ zh: "当前无法向这个会话发送消息。", en: "This session can't receive messages right now." }), t({ zh: "未发送", en: "Not sent" }));
   };
 
   const answerHuman = async (answer: Answer) => {
+    if (mode === "fixture") {
+      const picked = answer.kind === "choice" ? answer.label : undefined;
+      pushSuccess(
+        picked
+          ? t({ zh: "演示模式：已选择「{choice}」（不会向后端发送请求）", en: "Demo mode: selected '{choice}' (no backend request sent)" }, { choice: picked })
+          : t({ zh: "演示模式：已收到你的回复（不会向后端发送请求）", en: "Demo mode: response captured (no backend request sent)" }),
+      );
+      return;
+    }
     const outcome = await dispatch(answer);
     if (outcome.kind === "locked") pushError(t({ zh: "当前无法向这个会话发送消息。", en: "This session can't receive messages right now." }), t({ zh: "未发送", en: "Not sent" }));
   };
@@ -898,6 +967,126 @@ export function SessionWorkspace({
     </div>
   ) : null;
 
+  const projectName = projectQuery.data?.name ?? "";
+  const showProjectCrumb = Boolean(projectName && projectName !== session.title);
+  const sessionHeaderNode = (
+    <header className="session-workspace-header">
+      {/* 顶栏只留会话名称和常用操作。执行进展在消息和输入框旁展示；
+          冲突在改动面板里处理，避免再用常驻标签重复这些信息。 */}
+      <div className="session-header-primary">
+        {showProjectCrumb && (
+          <>
+            <span className="session-crumb-project" title={projectName}>{projectName}</span>
+            <span className="session-crumb-sep" aria-hidden="true">/</span>
+          </>
+        )}
+        <SessionTitle
+          session={session}
+          editable={canOperate}
+          onRename={(title) => withDriver(() => mutations.rename.mutateAsync({ sessionId, title }))}
+        />
+      </div>
+      <div className="session-header-actions">
+        {mode === "api" && (
+          <details className="session-workspace-branch-menu">
+            <summary
+              aria-label={t({ zh: "研究工作区", en: "Research workspace" })}
+              title={t({ zh: "研究工作区与分支", en: "Research workspaces & branches" })}
+            >
+              <GitBranch size={14} />
+            </summary>
+            <div className="session-workspace-branch-popover">
+              <ResearchWorkspaces projectId={projectId} canWrite={canOperate} />
+            </div>
+          </details>
+        )}
+        {mode === "api" && (
+          <button
+            type="button"
+            className={`session-inspector-toggle${inspectorOpen ? " is-active" : ""}`}
+            aria-pressed={inspectorOpen}
+            onClick={() => inspectorOpen ? closePanel() : openResearchTab()}
+          >
+            <Route size={13} />{t({ zh: "研究进程", en: "Research progress" })}</button>
+        )}
+        <details>
+          <summary aria-label={t({ zh: "会话操作", en: "Session actions" })}><MoreHorizontal size={15} /></summary>
+          <div onClick={(event) => {
+            if (!(event.target instanceof Element) || !event.target.closest("a, button")) return;
+            const menu = event.currentTarget.closest("details");
+            menu?.removeAttribute("open");
+            menu?.querySelector("summary")?.focus();
+          }}>
+            <Link href={`?${mode === "fixture" ? "mode=demo&" : ""}view=execution`}><History size={13} />{t({ zh: "执行历史", en: "Execution history" })}</Link>
+            <button type="button" onClick={() => setAboutOpen(true)}>
+              <Info size={13} />{t({ zh: "会话信息", en: "Session details" })}</button>
+            {/* 与后端同一个条件（drive_session）：包里是整棵原始运行目录，只读成员
+                看得到会话、拿不走它 —— 按钮也就不给他看，免得点了只换来一句权限错误。 */}
+            {mode === "api" && session.source === "canonical" && canDrive && (
+              <button
+                type="button"
+                disabled={diagnosticsMutation.isPending}
+                onClick={() => diagnosticsMutation.mutate()}
+                title={t({ zh: "包含全部执行记录和同时段的后端日志（已去除密钥），打包为 zip", en: "All run records and backend logs from the same period, as a zip (keys removed)" })}
+              >
+                <FileArchive size={13} />
+                {diagnosticsMutation.isPending
+                  ? t({ zh: "正在打包…", en: "Packing…" })
+                  : t({ zh: "下载诊断包", en: "Download diagnostics" })}
+              </button>
+            )}
+            {/* 「项目有更新」不在菜单里：它曾打开本会话自己的改动面板，那里既看不到
+                项目新提交了什么，也没有可做的操作。项目有新提交这件事写在「会话信息」
+                的「项目更新」一行。 */}
+            {/* 后端的 POST /runs/{id}/cancel 一直都在，前端从未调过 —— 研究员
+                看着 agent 往错误方向跑（E2E v18：冻结协议里有 1000x 量纲错误）
+                除了等它跑完或关浏览器什么都做不了。只在真有可停的 run 时出现。*/}
+            {canOperate && stoppableRunId && (
+              <button
+                type="button"
+                className="session-menu-sectioned"
+                disabled={stopMutation.isPending}
+                onClick={() => void withDriver(() => stopMutation.mutate(stoppableRunId!)).catch(() => {})}
+              >
+                <Square size={13} />{t({ zh: "停止执行", en: "Stop run" })}</button>
+            )}
+            {canOperate && (
+              <button
+                type="button"
+                className={stoppableRunId ? undefined : "session-menu-sectioned"}
+                disabled={undoMutation.isPending}
+                onClick={() => void withDriver(() => undoMutation.mutate()).catch(() => {})}
+                title={t({ zh: "撤销会记录在历史中，已定稿的成果无法撤销", en: "The undo is kept in history. Finalized outputs can't be undone." })}
+              ><Undo2 size={13} />{t({ zh: "撤销上次文件改动", en: "Undo last file change" })}</button>
+            )}
+            {canOperate && (
+              <button
+                type="button"
+                disabled={resetMutation.isPending || backgroundRunActive}
+                onClick={() => void withDriver(() => resetMutation.mutate()).catch(() => {})}
+                // 清的是助手的上下文，界面上的消息不会消失 —— 所以叫「清空上下文」。
+                title={backgroundRunActive
+                  ? t({ zh: "执行中无法清空上下文", en: "Can't clear the context while a run is in progress" })
+                  : t({ zh: "助手将不再参考之前的对话；记忆、知识库和成果都会保留", en: "The assistant stops using the earlier conversation. Memory, knowledge base and outputs are kept." })}
+              ><Eraser size={13} />{t({ zh: "清空上下文", en: "Clear context" })}</button>
+            )}
+            {/* 收起不需要持有 driver：后端 archive 只要 drive_session 能力。
+                前端原来跟着 canEdit（= 你是当前 driver）走，于是"没有活跃
+                driver"的会话在界面上什么都做不了。 */}
+            {mode === "api" && session.source === "canonical" && !isArchived && (
+              <button
+                type="button"
+                className="session-menu-sectioned"
+                onClick={() => mutations.archive.mutate(sessionId)}
+              >
+                <Archive size={13} />{t({ zh: "归档会话", en: "Archive session" })}</button>
+            )}
+          </div>
+        </details>
+      </div>
+    </header>
+  );
+
   return (
     <WorkspaceFileOpenerProvider
       projectId={projectId}
@@ -907,103 +1096,7 @@ export function SessionWorkspace({
       onOpenFile={openWorkspaceFile}
     >
     <main className="session-workspace">
-      {mode === "api" && <details><summary>{t({ zh: "研究工作区", en: "Research workspace" })}</summary><ResearchWorkspaces projectId={projectId} canWrite={canOperate} /></details>}
-      <header className="session-workspace-header">
-        {/* 顶栏只留会话名称和常用操作。执行进展在消息和输入框旁展示；
-            冲突在改动面板里处理，避免再用常驻标签重复这些信息。 */}
-        <div className="session-header-primary">
-          <SessionTitle
-            session={session}
-            editable={canOperate}
-            onRename={(title) => withDriver(() => mutations.rename.mutateAsync({ sessionId, title }))}
-          />
-        </div>
-        <div className="session-header-actions">
-          {mode === "api" && (
-            <button
-              type="button"
-              className={`session-inspector-toggle${inspectorOpen ? " is-active" : ""}`}
-              aria-pressed={inspectorOpen}
-              onClick={() => inspectorOpen ? closePanel() : openResearchTab()}
-            >
-              <Route size={13} />{t({ zh: "研究进程", en: "Research progress" })}</button>
-          )}
-          <details>
-            <summary aria-label={t({ zh: "会话操作", en: "Session actions" })}><MoreHorizontal size={15} /></summary>
-            <div onClick={(event) => {
-              if (!(event.target instanceof Element) || !event.target.closest("a, button")) return;
-              const menu = event.currentTarget.closest("details");
-              menu?.removeAttribute("open");
-              menu?.querySelector("summary")?.focus();
-            }}>
-              <Link href={`?${mode === "fixture" ? "mode=demo&" : ""}view=execution`}><History size={13} />{t({ zh: "执行历史", en: "Execution history" })}</Link>
-              <button type="button" onClick={() => setAboutOpen(true)}>
-                <Info size={13} />{t({ zh: "会话信息", en: "Session details" })}</button>
-              {/* 与后端同一个条件（drive_session）：包里是整棵原始运行目录，只读成员
-                  看得到会话、拿不走它 —— 按钮也就不给他看，免得点了只换来一句权限错误。 */}
-              {mode === "api" && session.source === "canonical" && canDrive && (
-                <button
-                  type="button"
-                  disabled={diagnosticsMutation.isPending}
-                  onClick={() => diagnosticsMutation.mutate()}
-                  title={t({ zh: "包含全部执行记录和同时段的后端日志（已去除密钥），打包为 zip", en: "All run records and backend logs from the same period, as a zip (keys removed)" })}
-                >
-                  <FileArchive size={13} />
-                  {diagnosticsMutation.isPending
-                    ? t({ zh: "正在打包…", en: "Packing…" })
-                    : t({ zh: "下载诊断包", en: "Download diagnostics" })}
-                </button>
-              )}
-              {/* 「项目有更新」不在菜单里：它曾打开本会话自己的改动面板，那里既看不到
-                  项目新提交了什么，也没有可做的操作。项目有新提交这件事写在「会话信息」
-                  的「项目更新」一行。 */}
-              {/* 后端的 POST /runs/{id}/cancel 一直都在，前端从未调过 —— 研究员
-                  看着 agent 往错误方向跑（E2E v18：冻结协议里有 1000x 量纲错误）
-                  除了等它跑完或关浏览器什么都做不了。只在真有可停的 run 时出现。*/}
-              {canOperate && stoppableRunId && (
-                <button
-                  type="button"
-                  className="session-menu-sectioned"
-                  disabled={stopMutation.isPending}
-                  onClick={() => void withDriver(() => stopMutation.mutate(stoppableRunId!)).catch(() => {})}
-                >
-                  <Square size={13} />{t({ zh: "停止执行", en: "Stop run" })}</button>
-              )}
-              {canOperate && (
-                <button
-                  type="button"
-                  className={stoppableRunId ? undefined : "session-menu-sectioned"}
-                  disabled={undoMutation.isPending}
-                  onClick={() => void withDriver(() => undoMutation.mutate()).catch(() => {})}
-                  title={t({ zh: "撤销会记录在历史中，已定稿的成果无法撤销", en: "The undo is kept in history. Finalized outputs can't be undone." })}
-                ><Undo2 size={13} />{t({ zh: "撤销上次文件改动", en: "Undo last file change" })}</button>
-              )}
-              {canOperate && (
-                <button
-                  type="button"
-                  disabled={resetMutation.isPending || backgroundRunActive}
-                  onClick={() => void withDriver(() => resetMutation.mutate()).catch(() => {})}
-                  // 清的是助手的上下文，界面上的消息不会消失 —— 所以叫「清空上下文」。
-                  title={backgroundRunActive
-                    ? t({ zh: "执行中无法清空上下文", en: "Can't clear the context while a run is in progress" })
-                    : t({ zh: "助手将不再参考之前的对话；记忆、知识库和成果都会保留", en: "The assistant stops using the earlier conversation. Memory, knowledge base and outputs are kept." })}
-                ><Eraser size={13} />{t({ zh: "清空上下文", en: "Clear context" })}</button>
-              )}
-              {/* 收起不需要持有 driver：后端 archive 只要 drive_session 能力。
-                  前端原来跟着 canEdit（= 你是当前 driver）走，于是"没有活跃
-                  driver"的会话在界面上什么都做不了。 */}
-              {mode === "api" && session.source === "canonical" && !isArchived && (
-                <button
-                  type="button"
-                  className="session-menu-sectioned"
-                  onClick={() => mutations.archive.mutate(sessionId)}
-                >
-                  <Archive size={13} />{t({ zh: "归档会话", en: "Archive session" })}</button>
-              )}
-            </div>
-          </details>
-        </div>
-      </header>
+      {headerSlot?.host ? createPortal(sessionHeaderNode, headerSlot.host) : sessionHeaderNode}
 
       {/* worker 起来时持久化前提没成立 / 修好了 / 同一个问题连续出现：挂在会话上的一条非模态条幅
           （RFC_WORKER_START_IS_NOT_A_GATE §3.3）。修复按钮只给能驱动会话的人 —— 和后端同一个条件。 */}
@@ -1042,6 +1135,48 @@ export function SessionWorkspace({
           ),
         }}
       >
+        {liveBanner && (
+          <div
+            className={`session-live-strip is-${liveBanner.kind}${liveBanner.kind === "waiting" && liveBanner.isPermission ? " is-permission" : ""}`}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="session-live-strip-inner">
+              <span className="session-live-strip-dot" aria-hidden="true" />
+              {liveBanner.kind === "running" ? (
+                <>
+                  <strong className="session-live-strip-badge">{liveBanner.nodeLabel}</strong>
+                  <span className="session-live-strip-text">{liveBanner.headline}</span>
+                  {liveBanner.progressMeta && (
+                    <small className="session-live-strip-meta">{liveBanner.progressMeta}</small>
+                  )}
+                  {liveBanner.targetNode && mode === "api" && (
+                    <button
+                      type="button"
+                      className="session-live-strip-action"
+                      onClick={() => openNodeDetail(liveBanner.targetNode!)}
+                    >
+                      {t({ zh: "查看进程", en: "Inspect" })}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <strong className="session-live-strip-badge">{liveBanner.badge}</strong>
+                  {liveBanner.fromNode && <em className="session-live-strip-from">{liveBanner.fromNode}</em>}
+                  <span className="session-live-strip-text">{liveBanner.headline}</span>
+                  <button
+                    type="button"
+                    className="session-live-strip-action"
+                    onClick={() => reviewRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })}
+                  >
+                    {t({ zh: "去处理", en: "Respond" })}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
         <ChatPage
           sessionKey={`${projectId}:${sessionId}`}
           messages={chat.messages}
@@ -1087,22 +1222,33 @@ export function SessionWorkspace({
             // segment 的用户消息"槽位分支去画它的回执/答复，可带 runId 的消息
             // 必然有 segment，那条分支永远走不到：让位做了、接住没做，答复两头
             // 落空（#766 实拍）。现在锚到插话的答复由它自己的窗口实例画。
-            return [...segments.map((segment) => (
-              <SessionCanonicalRunAccessory
-                key={`${segment.runId}@${segment.window.start}`}
-                runId={segment.runId}
-                turnReplyText={replyTextByRun.get(segment.runId)}
-                onOpenNodeDetail={openNodeDetail}
-                sequenceWindow={segment.window}
-                interjectionMessageId={segment.interjection ? message.id : undefined}
-                enabled={mode === "api"}
-                submitting={chat.sending || false}
-                showStreamingDraft={!chat.sending}
-              />
-            )), pausePrompt];
+            return [...segments.map((segment) => {
+              const segmentFixture = mode === "fixture"
+                ? showcaseRunBundle(projectId, sessionId, segment.runId, lang)
+                : undefined;
+              return (
+                <SessionCanonicalRunAccessory
+                  key={`${segment.runId}@${segment.window.start}`}
+                  runId={segment.runId}
+                  fixtureDetail={segmentFixture?.detail}
+                  fixtureEvents={segmentFixture?.events}
+                  turnReplyText={replyTextByRun.get(segment.runId)}
+                  onOpenNodeDetail={mode === "api" ? openNodeDetail : undefined}
+                  sequenceWindow={segment.window}
+                  interjectionMessageId={segment.interjection ? message.id : undefined}
+                  enabled={mode === "api"}
+                  submitting={chat.sending || false}
+                  showStreamingDraft={!chat.sending}
+                />
+              );
+            }), pausePrompt];
           }}
           composerContext={(
             <SessionComposerBar
+              timeBudget={timeBudget}
+              activeDeadline={turnRunning ? acceptedDeadline : null}
+              onTimeBudgetChange={mode === "api" && canCompose && !turnRunning && !waitingForInput ? (value) =>
+                setBudgetDraft(value ? { sessionId, value } : null) : undefined}
               mode={operationMode}
               onModeChange={(next) => modeMutation.mutate(next)}
               modeBusy={modeMutation.isPending || projectQuery.isLoading}
@@ -1182,12 +1328,14 @@ export function SessionWorkspace({
           {recoveredLiveRunId && recoveredRunNeedsStandalone && (
             <SessionCanonicalRunAccessory
               runId={recoveredLiveRunId}
+              fixtureDetail={fixtureLiveBundle?.detail}
+              fixtureEvents={fixtureLiveBundle?.events}
               enabled={mode === "api"}
               submitting={false}
               showStreamingDraft
               // 这条 standalone accessory 也要能点开右栏 —— 漏掉它，正在跑
               // 的那张卡（最常被点的一张）就是死的（2026-08-18 实测）。
-              onOpenNodeDetail={openNodeDetail}
+              onOpenNodeDetail={mode === "api" ? openNodeDetail : undefined}
             />
           )}
           {/*

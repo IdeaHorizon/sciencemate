@@ -252,6 +252,8 @@ async def _claim_continuation(db, target, session, user):
         )
         await db.commit()
         return None
+    predecessor = await db.get(Run, target.run_id)
+    deadline = (predecessor.summary or {}).get("researchDeadline") if predecessor else None
     command = Command(
         tenant_id=session.tenant_id,
         workspace_id=session.workspace_id,
@@ -261,7 +263,7 @@ async def _claim_continuation(db, target, session, user):
         kind="run.continue",
         idempotency_key=key,
         run_id="run_" + uuid5(NAMESPACE_URL, key).hex,
-        payload={"predecessorRunId": target.run_id},
+        payload={"predecessorRunId": target.run_id, **({"researchDeadline": deadline} if deadline else {})},
         updated_at=now,
     )
     db.add(command)

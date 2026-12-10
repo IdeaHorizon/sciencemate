@@ -1,17 +1,53 @@
 """Public scientific objections from a real reviewer, independently of a final opinion."""
 import json
+import re
 
 from core.ledger import sha256_text
 from core.review_revision import capture_references
 
 
-def _subject(state, identifier):
+def _subject(state, identifier, pin=None):
     record = state.read_artifact(identifier) if identifier else None
+    if pin is not None:
+        if (not isinstance(pin, dict) or pin.get("artifact_id") != identifier
+                or type(pin.get("version")) is not int or not pin.get("content_hash")):
+            return None
+        if (record or {}).get("version") != pin["version"]:
+            from core.review_revision import _record
+            try:
+                record = _record(state, identifier, pin["version"])
+            except ValueError:
+                return None
+        if (record or {}).get("content_hash") != pin["content_hash"]:
+            return None
     if (not record or record.get("type") != "manuscript"
             or record.get("content_hash") != sha256_text(record.get("content") or "")):
         return None
     return {"artifact_id": identifier, "version": record["version"], "content_hash": record["content_hash"],
             "pdf_sha256": (record.get("metadata") or {}).get("pdf_sha256")}
+
+
+def _finding_references(state, paths):
+    """Keep a scientific observation even when an optional locator cannot be fingerprinted."""
+    bound = []
+    unbound = []
+    for path in paths:
+        try:
+            bound.extend(capture_references(state, [{"path": path}]))
+            continue
+        except (OSError, ValueError) as exc:
+            reason = str(exc)
+        # Accept the ordinary file:line citation while still validating the underlying
+        # file through the same project/library permissions and byte fingerprint.
+        match = re.fullmatch(r"(.+):([1-9][0-9]*)", path)
+        if match:
+            try:
+                bound.extend(capture_references(state, [{"path": match[1], "location": "line " + match[2]}]))
+                continue
+            except (OSError, ValueError) as exc:
+                reason = str(exc)
+        unbound.append({"requested_locator": path, "status": "unverified", "reason": reason})
+    return bound, unbound
 
 
 def publish(state, subject_id, key: str, text: str, evidence_paths=(), manuscript_paths=()):
@@ -25,9 +61,15 @@ def publish(state, subject_id, key: str, text: str, evidence_paths=(), manuscrip
     subject = _subject(state, subject_id or assigned)
     if not subject or state.node_type != "_reviewer":
         raise ValueError("Publish a manuscript finding only from its assigned native reviewer.")
+    pin = inputs.get("project_review_assignment") or inputs.get("review_subject")
+    if pin and any(pin.get(field) != subject[field] for field in ("artifact_id", "version", "content_hash")):
+        raise ValueError("The assigned manuscript revision has changed. Select its current review subject.")
+    evidence, unbound_evidence = _finding_references(state, evidence_paths)
+    passages, unbound_passages = _finding_references(state, manuscript_paths)
     finding = {"key": key, "text": text, "subject": subject, "reviewer_run_id": state.run_id,
-               "evidence": capture_references(state, [{"path": path} for path in evidence_paths]),
-               "manuscript": capture_references(state, [{"path": path} for path in manuscript_paths])}
+               "evidence": evidence, "manuscript": passages}
+    if unbound_evidence or unbound_passages:
+        finding["unbound_references"] = {"evidence": unbound_evidence, "manuscript": unbound_passages}
     # The reviewer owns this run's public event. No author file or private scratchpad is touched.
     op = current_operation(state) or {}
     state.append_transcript("review_finding_published", finding=finding, tool_call_id=op.get("tool_call_id"),
@@ -59,14 +101,14 @@ def recover(arguments, *, state, tool_call_id):
     return None
 
 
-def receive(state, child_id, subject_id):
+def receive(state, child_id, subject_id, *, review_subject=None):
     """Import only public notes matching both the dispatched child and the immutable subject."""
     if not child_id or not getattr(state, "project_worktree", None):
         return []
     child = (state.root.parent / child_id).resolve()
     if child.parent != state.root.parent.resolve() or not (child / "transcript.jsonl").is_file():
         return []
-    expected = _subject(state, subject_id)
+    expected = _subject(state, subject_id, review_subject)
     if not expected:
         return []
     latest = {}

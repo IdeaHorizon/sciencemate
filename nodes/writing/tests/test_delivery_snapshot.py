@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from core.artifact_delivery import submission_status
+from core.artifact_delivery import delivery_metadata, submission_status
 from nodes.writing.tests.test_author_delivery import _rendered
 from nodes.writing.tests.test_w_rebuild import _state
 from nodes.writing.tools import w_deliver
@@ -20,7 +20,8 @@ from nodes.writing.tools.w_common import manuscript_dir, paper_dir
 def _export(state, **kwargs):
     result = asyncio.run(w_deliver._submit_manuscript(state, **kwargs))
     assert result["status"] == "success", result
-    return state.read_artifact(result["artifact"]["id"])
+    record = state.read_artifact(result["artifact"]["id"])
+    return {**record, "id": result["artifact"]["id"], "metadata": delivery_metadata(record)}
 
 
 def _saved(state, metadata, key):
@@ -47,10 +48,11 @@ def test_new_same_title_export_preserves_both_versioned_pairs(tmp_path):
     state = _state(tmp_path)
     _rendered(state)
     first = _export(state)
-    checkpoint = _export(state)
-    assert checkpoint["metadata"]["content_revision"] == first["metadata"]["content_revision"]
-    assert checkpoint["metadata"]["build_id"] == first["metadata"]["build_id"]
-    assert checkpoint["metadata"]["content_changed_since_last_export"] is False
+    checkpoint = asyncio.run(w_deliver._submit_manuscript(state))
+    assert checkpoint["content_revision"] == first["metadata"]["content_revision"]
+    assert checkpoint["build_id"] == first["metadata"]["build_id"]
+    assert checkpoint["content_changed_since_last_export"] is False
+    assert checkpoint["artifact"]["reused"] and checkpoint["artifact"]["version"] == first["version"]
     old_pdf = _saved(state, first["metadata"], "pdf_path").read_bytes()
     source = manuscript_dir(state) / "sections" / "results.tex"
     source.write_text(source.read_text() + "\nA changed finding, not an approval.\n")
@@ -149,7 +151,7 @@ def test_source_racing_snapshot_does_not_receive_a_same_pair_receipt(tmp_path, m
 
 
 @pytest.mark.parametrize("process_tool", ["execute_python", "run_bash"])
-def test_author_edits_working_notes_and_publishes_a_new_version(tmp_path, process_tool):
+def test_author_edits_working_notes_and_preserves_paper_version(tmp_path, process_tool):
     from core.bootstrap import bootstrap
     from core.tool_registry import execute
 
@@ -186,7 +188,90 @@ Path({str(working)!r}).write_text({revised!r})
     assert working.read_text() == revised
     assert all(path.read_bytes() == content for path, content in original.items())
     second = _export(state)
-    assert second["version"] > first["version"]
+    assert second["version"] == first["version"]
+    deposited = state.read_deposited_artifact(first["id"])
+    assert deposited["metadata"]["author_notes_sha256"] == meta["author_notes_sha256"]
     assert second["metadata"]["pdf_sha256"] == meta["pdf_sha256"]
     assert _saved(state, second["metadata"], "author_notes_path").read_text() == revised
     assert archived.read_bytes() == original[archived]
+
+
+def test_ordinary_export_then_explicit_finish_keeps_exact_version_and_both_actions(tmp_path):
+    import json
+    from core.bootstrap import bootstrap
+    from core.tool_registry import execute
+
+    bootstrap()
+    state = _state(tmp_path)
+    _rendered(state)
+    async def submit(reason, finish=False):
+        return await execute("submit_manuscript", state, quality_status="draft", reason=reason, finish_author_segment=finish)
+    first = asyncio.run(submit("Checkpoint after verifying the changes."))
+    # A missing pointer and a resumed writer's empty hook cache cannot create a version.
+    state.hook_state.pop("writing_delivery_receipt")
+    (paper_dir(state) / "delivery_report.json").unlink()
+    final = asyncio.run(submit("The same files are ready for the next phase.", True))
+    ref = first["artifact"]
+    assert final["artifact"] == {**ref, "reused": True}
+    assert not first["writing_segment_complete"] and final["writing_segment_complete"]
+    assert final["author_stage_reference"] == first["author_stage_reference"]
+    assert final["submission_reason"] == "The same files are ready for the next phase."
+    assert len(state.artifact_versions(ref["id"])) == 1
+    published = json.loads((paper_dir(state) / "delivery_report.json").read_text())
+    assert published["artifact_version"] == ref["version"]
+    assert published["reason"] == "Checkpoint after verifying the changes."
+    events = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
+    submits = [e for e in events if e.get("event") == "writing_submitted"]
+    assert [e["reason"] for e in submits] == [published["reason"], "The same files are ready for the next phase."]
+    assert submits[-1]["reused"] and submits[-1]["artifact_version"] == ref["version"]
+
+
+def test_first_explicit_author_stage_and_a_different_native_review_remain_distinct(tmp_path, monkeypatch):
+    from nodes.writing.tests.test_author_delivery import _native_reviewer
+    from nodes.writing.tools import w_referee
+
+    state = _state(tmp_path)
+    _rendered(state)
+    unlabelled = _export(state)
+    explicit = _export(state, quality_status="draft")
+    assert explicit["version"] == unlabelled["version"]
+    assert explicit["metadata"]["author_explicit_stage"]
+    _native_reviewer(state, monkeypatch, visual=False, unverified=["Final page layout is unverified."])
+    reviewed = asyncio.run(w_referee._referee_review(state, focus="Check the effect size."))
+    assert reviewed["status"] == "success"
+    observed = _export(state, quality_status="draft")
+    assert observed["version"] == explicit["version"]
+    assert observed["metadata"]["pdf_sha256"] == explicit["metadata"]["pdf_sha256"]
+    assert observed["metadata"]["native_review"]["artifact_id"] == reviewed["critique_artifact_id"]
+    assert observed["metadata"]["review_summary"] != explicit["metadata"]["review_summary"]
+    assert _export(state, quality_status="draft")["version"] == observed["version"]
+    different_use = _export(state, quality_status="needs_research")
+    assert different_use["version"] == observed["version"]
+    assert different_use["metadata"]["quality_status"] == "needs_research"
+    artifact_id = next(row["id"] for row in state.list_artifacts("manuscript") if row["name"] == observed["name"])
+    native = state.read_artifact(artifact_id)
+    assert state.read_deposited_artifact(artifact_id)["metadata"] == unlabelled["metadata"]
+    assert native["metadata"] == different_use["metadata"]
+    assert submission_status(native, state.project_worktree)["stage"] == "needs_research"
+    history = [row for row in state._store_for("manuscript")[0].rows() if row.get("id") == artifact_id]
+    assert sum(r["event"] == "save" for r in history) == 1
+    assert sum(r["event"] == "manuscript_delivery_observation" for r in history) == 3
+
+
+def test_current_identical_pdf_cannot_reuse_an_export_with_changed_editable_asset(tmp_path):
+    state = _state(tmp_path)
+    asset = manuscript_dir(state) / "recompute.py"
+    asset.write_text("print('first analysis')\n")
+    _rendered(state)
+    first = _export(state)
+    asset.write_text("print('independent analysis')\n")
+    _rendered(state)
+    changed = _export(state)
+    assert changed["metadata"]["pdf_sha256"] == first["metadata"]["pdf_sha256"]
+    assert changed["metadata"]["source_bundle_sha256"] != first["metadata"]["source_bundle_sha256"]
+    assert changed["version"] == first["version"] + 1
+    asset.write_text("print('first analysis')\n")
+    _rendered(state)
+    restored = _export(state)
+    assert restored["metadata"]["source_bundle_sha256"] == first["metadata"]["source_bundle_sha256"]
+    assert restored["version"] == changed["version"] + 1

@@ -132,6 +132,55 @@ def response_signature(content: str | None, tool_calls: Any) -> str:
     return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+def completed_calculation(state, calls, messages):
+    """Observe one completed Python console result, without assuming the code is pure."""
+    if len(calls or ()) != 1:
+        return None
+    call = calls[0]
+    if not isinstance(call, dict) or (call.get("function") or {}).get("name") != "execute_python":
+        return None
+    from .context_view import get
+    view = get(state)
+    cid = call.get("id")
+    entry = view.entries.get(cid) if view and cid else None
+    if not entry or not entry.get("ok") or not entry.get("result_ref"):
+        return None
+    message = next((m for m in reversed(messages) if m.role == "tool" and m.tool_call_id == cid), None)
+    if not message or not isinstance(message.content, str):
+        return None
+    if hashlib.sha256(message.content.encode()).hexdigest() != entry.get("content_sha256"):
+        return None
+    try:
+        output = json.loads(message.content)
+        args = call["function"]["arguments"]
+        if isinstance(args, str):
+            args = json.loads(args)
+    except (TypeError, KeyError, ValueError):
+        return None
+    if (not isinstance(output, dict) or output.get("status") != "success" or output.get("returncode") != 0
+            or not isinstance(output.get("stdout_tail"), str) or not output["stdout_tail"].strip()
+            or not isinstance(args, dict) or not isinstance(args.get("code"), str)):
+        return None
+    environment = output.get("environment")
+    runtime = environment.get("runtime_ref") if isinstance(environment, dict) else None
+    console = [output["stdout_tail"], output.get("stderr_tail"), runtime]
+    digest = hashlib.sha256(json.dumps(console, ensure_ascii=False).encode()).hexdigest()
+    return {"tool": "execute_python", "turn": entry["turn"], "tool_call_id": cid, "result_ref": entry["result_ref"],
+            "code_sha256": hashlib.sha256(args["code"].encode()).hexdigest(), "console_sha256": digest}
+
+
+def calculation_reminder(receipt, reviewer=False):
+    text = (f"The same calculation returned the same console output on consecutive turns. The completed result "
+            f"is the execute_python response at turn {receipt['turn']}. Read those original bytes with "
+            f"read_tool_result(result_ref=\"{receipt['result_ref']}\"). Compare the result with the claim now. "
+            "A changed source, a new method or a requested independent trial can justify a fresh calculation.")
+    if reviewer:
+        text += (" To return the independent opinion reached so far, use submit_scientific_review with the "
+                 "actual findings, review_scope and unverified_checks. Explain the missing definition, data "
+                 "or test for a claim that remains open; a successful calculation alone gives no verdict.")
+    return text
+
+
 def durable_signature(state: Any) -> str:
     """这一轮之后，**持久世界**长什么样。变了 = 有进展。
 

@@ -679,3 +679,101 @@ async def test_relay_bounds_silent_responses_but_allows_quiet_research_streams(
     finally:
         backend.close()
         await backend.wait_closed()
+
+
+async def test_remote_session_can_list_and_switch_across_multiple_desktop_personal_models(
+    ssh_server,
+    real_backend,
+    runtime_client,  # noqa: F811
+    monkeypatch,
+):
+    from app import database
+    from app.auth import implicit_local_user
+    from app.models.model_backend import ModelBackendConfig
+    from app.services import model_backends, remote_models
+
+    monkeypatch.setattr(settings, "profile", "personal")
+    monkeypatch.setattr(settings, "harness_bridge_enabled", True)
+    remote_models._delivered.clear()
+
+    record, _, _ = ssh_server
+    record["runtime_port"] = real_backend["port"]
+    store.save(record, {"api_token": TOKEN}, remember_secret=False)
+    client, factory = runtime_client
+    monkeypatch.setattr(database, "get_session_factory", lambda: factory)
+
+    async with factory() as db:
+        user = await implicit_local_user(db)
+        flash = ModelBackendConfig(
+            scope_kind="personal",
+            scope_id=user.id,
+            provider="openai_compatible",
+            display_name="deepseek-v4.1-flash",
+            model="deepseek-v4.1-flash",
+            base_url="https://flash.example.test/v1",
+            roles=["reasoning", "visual_review"],
+            credential_source="encrypted",
+            encrypted_api_key=model_backends.encrypt_api_key("flash-key"),
+            created_by_user_id=user.id,
+            last_probe_ok=True,
+        )
+        pro = ModelBackendConfig(
+            scope_kind="personal",
+            scope_id=user.id,
+            provider="deepseek",
+            display_name="zju-deepseek-v4-pro",
+            model="deepseek-v4-pro",
+            base_url="https://zju.example.test/v1",
+            roles=["reasoning"],
+            credential_source="encrypted",
+            encrypted_api_key=model_backends.encrypt_api_key("zju-key"),
+            created_by_user_id=user.id,
+            last_probe_ok=True,
+        )
+        db.add_all([flash, pro])
+        await db.flush()
+        await model_backends.set_effective_default(db, user, flash, role="reasoning")
+        await db.commit()
+        local_pro_id = pro.id
+
+    token = await _token(client, "researcher@atrium.local")
+    headers = _headers(token)
+    project_folder = real_backend["root"] / "Remote model switch"
+    created_project = await client.post(
+        "/api/v1/projects/",
+        headers=headers,
+        json={
+            "name": "Remote switch study",
+            "home": record["id"],
+            "root_folder": str(project_folder),
+        },
+    )
+    assert created_project.status_code == 201, created_project.text
+    project_id = created_project.json()["id"]
+
+    listed = await client.get(
+        "/api/v1/settings/model-backends",
+        headers={**headers, "X-Project": project_id},
+    )
+    assert listed.status_code == 200, listed.text
+    remote_by_name = {item["display_name"]: item for item in listed.json()}
+    assert {"deepseek-v4.1-flash", "zju-deepseek-v4-pro"} <= set(remote_by_name)
+    remote_flash_id = remote_by_name["deepseek-v4.1-flash"]["id"]
+    remote_pro_id = remote_by_name["zju-deepseek-v4-pro"]["id"]
+    assert remote_pro_id != local_pro_id
+
+    created_session = await client.post(
+        f"/api/v1/projects/{project_id}/sessions",
+        headers=headers,
+        json={"title": "Model switch session", "model_backend_id": remote_flash_id},
+    )
+    assert created_session.status_code == 201, created_session.text
+    session_id = created_session.json()["id"]
+
+    switched = await client.patch(
+        f"/api/v1/projects/{project_id}/sessions/{session_id}",
+        headers=headers,
+        json={"model_backend_id": remote_pro_id},
+    )
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["modelBackendId"] == remote_pro_id

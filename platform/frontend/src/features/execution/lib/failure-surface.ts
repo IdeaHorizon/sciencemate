@@ -1,24 +1,21 @@
 import { say, type Language } from "../../../shared/i18n/language.ts";
+import type { RunActivityStep, RunActivityTool } from "./run-activity-detail.ts";
 
 /**
  * 失败 / 重试这类东西，什么时候该出现在对话主线上。
  *
- * wangd 2026-08-20：「为啥老显示 failed actions 啊，那个有任何用吗？failed
- * 了怎么处理了啊？接着能行吗？…如果重要就想办法解决，如果不重要就他妈删了
- * 不显示。」
+ * 第一性原理：Agent Loop 在自主执行过程中遇到工具报错（Python 异常、bash 退出码
+ * 非 0、文件编辑未命中等），并在下一轮自行修正继续推进，这是正常的执行循环，不是
+ * 要向用户汇报的事故。只有真正导致整轮运行失败、或需要用户介入的未恢复失败，才
+ * 应该在主对话流中展示。
  *
- * 判据用这个仓库自己那条（见 `presentChatFailure` 的注释）：**这条消息能让人
- * 多做对一件事吗？** 按这条过一遍：
+ * - run 还在跑 / 已完成 / 用户主动取消（cancelled） / 平台重启中断（interrupted，
+ *   已有温和续跑提示） / 未达完整交付但无 run 级失败（incomplete）：不把历史工具
+ *   试错汇成「技术细节 · N 个操作失败」抽屉。
+ * - run 真正以失败告终（outcome === "failed"）或携带 run 级失败原文：显示根因与
+ *   真正未恢复的失败动作。
  *
- * - run 还在跑：一次工具失败了、循环正在自己重试 —— 人此刻做不了任何事，
- *   而界面上一个红色的「1 failed action」抽屉读起来像"你的研究出事了"。
- * - run 已经 completed：那次失败**没有妨碍结果**。事后再把它摆在对话里，
- *   是拿过程当事故。
- * - run 停在非成功终态（failed / incomplete / cancelled），或者有 run 级
- *   失败原文：这时候失败**就是结论本身**，必须给，而且要给得到位。
- *
- * 失败记录一条都没删——它们仍然在执行历史（`?view=execution`）里，那是
- * 取证的地方。这里决定的只是"主线对话要不要摆出来"。
+ * 所有原始失败记录一条未删 —— 完整保留在执行历史（`?view=execution`）与右侧检查器中。
  */
 export function shouldShowFailureDrawer({ view, hasRunFailureDetail }: {
   /** 后端那一次现算的局面。 */
@@ -27,9 +24,33 @@ export function shouldShowFailureDrawer({ view, hasRunFailureDetail }: {
   hasRunFailureDetail: boolean;
 }) {
   if (hasRunFailureDetail) return true;
-  // 「停在非成功终态，或途中被打断」—— 这以前是一份手写状态名单。
-  return view.phase === "interrupted"
-    || (view.outcome !== null && view.outcome !== "ok" && view.outcome !== "ok_with_warning");
+  return view.outcome === "failed";
+}
+
+/**
+ * 过滤掉 Agent Loop 已自愈的过程试错：
+ * - 已完成的节点（`step.status === "completed"`）：里面所有曾失败过的工具都已在后续
+ *   轮次解决，属于正常循环过程，不进入用户面失败清单。
+ * - 未完成的节点：某次工具失败之后，如果同一节点里仍有后续工具成功完成，说明模型
+ *   已经绕过/修复了那次试错，只保留真正停在末端的未恢复失败。
+ */
+export function unrecoveredFailedTools(steps: readonly RunActivityStep[]): RunActivityTool[] {
+  const out: RunActivityTool[] = [];
+  for (const step of steps) {
+    if (step.status === "completed") continue;
+    let lastCompletedSeq = Number.NEGATIVE_INFINITY;
+    for (const tool of step.tools) {
+      if (tool.status === "completed" && tool.sequence > lastCompletedSeq) {
+        lastCompletedSeq = tool.sequence;
+      }
+    }
+    for (const tool of step.tools) {
+      if (tool.status !== "failed" || tool.declined) continue;
+      if (tool.sequence < lastCompletedSeq) continue;
+      out.push(tool);
+    }
+  }
+  return out;
 }
 
 /**

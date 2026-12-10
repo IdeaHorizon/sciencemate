@@ -18,6 +18,7 @@ from uuid import uuid4
 
 _HELD: ContextVar[dict[str, object]] = ContextVar("workspace_write_leases", default={})
 _VIEW_MARKER = "<current-research-state>"
+RESEARCH_VIEW_SLOT = "current_research_state"
 
 
 def identity(state) -> dict:
@@ -227,11 +228,7 @@ def refresh_context(state, messages) -> None:
     current = research_state_reader.latest(root)
     research_state = None
     if current:
-        research_state = {
-            "version": current[0],
-            "content": str(current[1].get("content") or "")[:12000],
-            "metadata": current[1].get("metadata"),
-        }
+        research_state = research_state_reader.workspace_state_view(*current)
     view = {
         "project_id": state.project_id,
         "workspace": descriptor,
@@ -250,14 +247,14 @@ def refresh_context(state, messages) -> None:
             is_framework_notice(message) and framework_notice_body(message).startswith(_VIEW_MARKER)
         )
     ]
-    messages.append(
-        framework_notice(
-            _VIEW_MARKER
-            + "\n"
-            + json.dumps(view, ensure_ascii=False)
-            + "\n以上是当前项目工作区的持久化记录。先核对这些证据版本和已有作业，再继续研究。"
-            "作业的登记状态需要向调度器核实；换会话不构成重新提交实验的理由。"
-            "历史对话中的目录若与本视图不同，请使用当前工作区路径；保留目录用于追溯原始证据。"
-            "研究中的草稿与已冻结/已验证结论应按记录区分。\n</current-research-state>"
-        )
+    notice = framework_notice(
+        _VIEW_MARKER
+        + "\n"
+        + json.dumps(view, ensure_ascii=False)
+        + "\n以上是当前项目工作区的持久化记录。先核对这些证据版本和已有作业，再继续研究。"
+        "作业的登记状态需要向调度器核实；换会话不构成重新提交实验的理由。"
+        "历史对话中的目录若与本视图不同，请使用当前工作区路径；保留目录用于追溯原始证据。"
+        "研究中的草稿与已冻结/已验证结论应按记录区分。\n</current-research-state>"
     )
+    notice.context_slot = RESEARCH_VIEW_SLOT
+    messages.append(notice)

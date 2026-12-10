@@ -18,82 +18,86 @@
 :root {
   /* ══ 调色板：取值只在这里出现一次 ══════════════════════════════ */
 
-  /* 暗色 */
-  --dark-bg: #0d1117;
-  --dark-bg-elevated: #161b22;
-  --dark-bg-overlay: #1c2128;
-  --dark-bg-input: #0d1117;
+  /* 暗色：中性深黑曜石色阶（克制、通透、无冷蓝灰脏感） */
+  --dark-bg: #101113;
+  --dark-bg-elevated: #16171a;
+  --dark-bg-overlay: #1d1f24;
+  --dark-bg-input: #141518;
   /* 悬停/选中这类「比所在面再浅一点」的底：用半透明叠色，压在 bg 或
      bg-elevated 上都成立，不用为每层面各配一个值。 */
-  --dark-bg-subtle: rgba(255, 255, 255, 0.06);
-  --dark-fg: #e6edf3;
-  --dark-fg-muted: #8b949e;
-  /* 说明文字用的是 11–12px，需 4.5:1。原 #6e7681 只有 4.12:1（对 bg）/
-     3.77:1（对 bg-elevated）—— 而它正好用在最小号的那批字上。 */
-  --dark-fg-subtle: #8b939c;
-  /* 分两档，因为两档的要求不一样：
-     - border 是装饰性分隔线（面板之间、列表行之间），不受 3:1 硬约束，但原
-       #30363d 对底色只有 1.55:1，边界近乎消失 —— 这是整体观感「发糊」的主因。
-       提到 2.2:1，看得见又不至于变成线框图。
-     - border-strong 用在输入框、可聚焦控件这类**有意义的**边界上，那才是
-       非文字 3:1 的适用面。求解到刚好 3.04:1。 */
-  --dark-border: #464d53;
-  --dark-border-strong: #596269;
-  --dark-accent: #58a6ff;
-  --dark-accent-bg: rgba(56, 139, 253, 0.15);
-  /* 实色 accent 上压白字只有 2.53:1。要「填充底色 + 可读文字」这一对时用
-     accent-fill / accent-fill-fg，别直接拿 --color-accent 当底色配 #fff。 */
-  --dark-accent-fill: #1f3f66;
-  --dark-accent-fill-fg: #dce9fb;
-  --dark-success: #3fb950;
-  --dark-success-bg: rgba(63, 185, 80, 0.15);
-  --dark-warning: #d29922;
-  --dark-warning-bg: rgba(210, 153, 34, 0.15);
-  --dark-danger: #f85149;
-  --dark-danger-bg: rgba(248, 81, 73, 0.15);
-  --dark-info: #79c0ff;
-  --dark-info-bg: rgba(121, 192, 255, 0.15);
-  --dark-score-excellent: #3fb950;
-  --dark-score-good: #56d364;
-  --dark-score-fair: #d29922;
+  --dark-bg-subtle: rgba(255, 255, 255, 0.055);
+  --dark-surface-card: #17191d;
+  --dark-surface-user: #24262c;
+  --dark-surface-pill: rgba(255, 255, 255, 0.065);
+  --dark-hairline: rgba(255, 255, 255, 0.085);
+  --dark-fg: #f0f1f3;
+  --dark-fg-muted: #9b9fa8;
+  /* 说明文字用的是 11–12px，需 4.5:1（对 bg 5.91:1 / 对 bg-elevated 5.60:1）。 */
+  --dark-fg-subtle: #8c9099;
+  /* 分两档：border 保持 ≥ 2.0:1，border-strong 用于可聚焦控件边界 ≥ 3.0:1；
+     大面积装饰分隔与卡片轻描边改走 --color-hairline，避免满屏铁丝框。 */
+  --dark-border: #484b52;
+  --dark-border-strong: #5d616b;
+  --dark-accent: #7da6ff;
+  --dark-accent-bg: rgba(125, 166, 255, 0.14);
+  /* 填充底色 + 可读文字（对比度 10.32:1）。 */
+  --dark-accent-fill: #243554;
+  --dark-accent-fill-fg: #e2ecff;
+  --dark-success: #45c468;
+  --dark-success-bg: rgba(69, 196, 104, 0.14);
+  --dark-warning: #e0a83b;
+  --dark-warning-bg: rgba(224, 168, 59, 0.14);
+  --dark-danger: #f2635d;
+  --dark-danger-bg: rgba(242, 99, 93, 0.14);
+  --dark-info: #85b2ff;
+  --dark-info-bg: rgba(133, 178, 255, 0.14);
+  --dark-score-excellent: #45c468;
+  --dark-score-good: #5dd87a;
+  --dark-score-fair: #e0a83b;
   --dark-score-weak: #f0883e;
-  --dark-score-bad: #f85149;
-  --dark-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
-  --dark-shadow-md: 0 4px 12px rgba(0, 0, 0, 0.35);
-  --dark-shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.4);
+  --dark-score-bad: #f2635d;
+  --dark-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --dark-shadow-md: 0 6px 20px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --dark-shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.32);
+  --dark-shadow-composer: 0 8px 30px rgba(0, 0, 0, 0.38), 0 1px 3px rgba(0, 0, 0, 0.25);
 
-  /* 亮色 */
+  /* 亮色：极净工作室中性灰白（去 GitHub 蓝灰与廉价淡蓝底） */
   --light-bg: #ffffff;
-  --light-bg-elevated: #f6f8fa;
+  --light-bg-elevated: #f7f7f8;
   --light-bg-overlay: #ffffff;
   --light-bg-input: #ffffff;
-  --light-bg-subtle: rgba(0, 0, 0, 0.04);
-  --light-fg: #1f2328;
-  --light-fg-muted: #59636e;
-  /* 对白底 4.80:1、对 elevated 4.51:1 —— 两个面都得过，说明文字是 11–12px。 */
-  --light-fg-subtle: #6c737b;
-  --light-border: #a5b0bc;
-  --light-border-strong: #8c959f;
-  --light-accent: #0969da;
-  --light-accent-bg: rgba(9, 105, 218, 0.1);
-  --light-accent-fill: #dbeafe;
-  --light-accent-fill-fg: #0a3069;
-  --light-success: #1a7f37;
-  --light-success-bg: rgba(26, 127, 55, 0.1);
-  --light-warning: #9a6700;
-  --light-warning-bg: rgba(154, 103, 0, 0.1);
-  --light-danger: #d1242f;
-  --light-danger-bg: rgba(209, 36, 47, 0.1);
-  --light-info: #0969da;
-  --light-info-bg: rgba(9, 105, 218, 0.1);
-  --light-score-excellent: #1a7f37;
+  --light-bg-subtle: rgba(15, 23, 42, 0.04);
+  --light-surface-card: #ffffff;
+  --light-surface-user: #f2f2f5;
+  --light-surface-pill: rgba(15, 23, 42, 0.048);
+  --light-hairline: rgba(15, 23, 42, 0.085);
+  --light-fg: #18181b;
+  --light-fg-muted: #52525b;
+  /* 对白底 5.43:1、对 elevated 5.07:1 —— 两个面都稳过 4.5:1。 */
+  --light-fg-subtle: #696973;
+  --light-border: #adadb5;
+  --light-border-strong: #8e8e98;
+  --light-accent: #2563eb;
+  --light-accent-bg: rgba(37, 99, 235, 0.09);
+  --light-accent-fill: #e8efff;
+  --light-accent-fill-fg: #173a7a;
+  --light-success: #15803d;
+  --light-success-bg: rgba(21, 128, 61, 0.09);
+  --light-warning: #9a6200;
+  --light-warning-bg: rgba(154, 98, 0, 0.09);
+  --light-danger: #c81e2b;
+  --light-danger-bg: rgba(200, 30, 43, 0.09);
+  --light-info: #2563eb;
+  --light-info-bg: rgba(37, 99, 235, 0.09);
+  --light-score-excellent: #15803d;
   --light-score-good: #2da44e;
-  --light-score-fair: #9a6700;
+  --light-score-fair: #9a6200;
   --light-score-weak: #bc4c00;
-  --light-score-bad: #d1242f;
-  --light-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06);
-  --light-shadow-md: 0 4px 12px rgba(0, 0, 0, 0.1);
-  --light-shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.12);
+  --light-score-bad: #c81e2b;
+  --light-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --light-shadow-md: 0 6px 20px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --light-shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.11), 0 2px 8px rgba(15, 23, 42, 0.05);
+  --light-shadow-composer: 0 4px 24px rgba(15, 23, 42, 0.065), 0 1px 3px rgba(15, 23, 42, 0.04);
 
   /* ══ 与主题无关 ══════════════════════════════════════════════ */
   --interface-font-scale: 1;
@@ -110,21 +114,21 @@
   --space-12: 48px;
 
   /* Radius */
-  --radius-sm: 4px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
   --radius-pill: 999px;
 
   /* Typography */
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
-  --font-size-caption: calc(11px * var(--interface-font-scale));
-  --font-size-meta: calc(12px * var(--interface-font-scale));
-  --font-size-label: calc(13px * var(--interface-font-scale));
+  --font-sans: "SF Pro Text", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+  --font-size-caption: calc(11.5px * var(--interface-font-scale));
+  --font-size-meta: calc(12.5px * var(--interface-font-scale));
+  --font-size-label: calc(13.5px * var(--interface-font-scale));
   --font-size-control: calc(14px * var(--interface-font-scale));
-  --font-size-body: calc(16px * var(--interface-font-scale));
-  --font-size-title: calc(17px * var(--interface-font-scale));
+  --font-size-body: calc(15px * var(--interface-font-scale));
+  --font-size-title: calc(16px * var(--interface-font-scale));
 
   /* Z-index */
   --z-dropdown: 100;
@@ -163,6 +167,10 @@
   --color-bg-overlay: var(--dark-bg-overlay);
   --color-bg-input: var(--dark-bg-input);
   --color-bg-subtle: var(--dark-bg-subtle);
+  --color-surface-card: var(--dark-surface-card);
+  --color-surface-user: var(--dark-surface-user);
+  --color-surface-pill: var(--dark-surface-pill);
+  --color-hairline: var(--dark-hairline);
   --color-fg: var(--dark-fg);
   --color-fg-muted: var(--dark-fg-muted);
   --color-fg-subtle: var(--dark-fg-subtle);
@@ -188,6 +196,7 @@
   --shadow-sm: var(--dark-shadow-sm);
   --shadow-md: var(--dark-shadow-md);
   --shadow-lg: var(--dark-shadow-lg);
+  --shadow-composer: var(--dark-shadow-composer);
 }
 
 /* ── 映射：显式选了亮色 ─────────────────────────────────────── */
@@ -197,6 +206,10 @@
   --color-bg-overlay: var(--light-bg-overlay);
   --color-bg-input: var(--light-bg-input);
   --color-bg-subtle: var(--light-bg-subtle);
+  --color-surface-card: var(--light-surface-card);
+  --color-surface-user: var(--light-surface-user);
+  --color-surface-pill: var(--light-surface-pill);
+  --color-hairline: var(--light-hairline);
   --color-fg: var(--light-fg);
   --color-fg-muted: var(--light-fg-muted);
   --color-fg-subtle: var(--light-fg-subtle);
@@ -222,6 +235,7 @@
   --shadow-sm: var(--light-shadow-sm);
   --shadow-md: var(--light-shadow-md);
   --shadow-lg: var(--light-shadow-lg);
+  --shadow-composer: var(--light-shadow-composer);
 }
 
 /* ── 映射：跟随系统（没标 data-theme，或显式选了 system）───────── */
@@ -233,7 +247,10 @@
     --color-bg-overlay: var(--light-bg-overlay);
     --color-bg-input: var(--light-bg-input);
     --color-bg-subtle: var(--light-bg-subtle);
-  --color-bg-subtle: var(--light-bg-subtle);
+    --color-surface-card: var(--light-surface-card);
+    --color-surface-user: var(--light-surface-user);
+    --color-surface-pill: var(--light-surface-pill);
+    --color-hairline: var(--light-hairline);
     --color-fg: var(--light-fg);
     --color-fg-muted: var(--light-fg-muted);
     --color-fg-subtle: var(--light-fg-subtle);
@@ -259,6 +276,7 @@
     --shadow-sm: var(--light-shadow-sm);
     --shadow-md: var(--light-shadow-md);
     --shadow-lg: var(--light-shadow-lg);
+    --shadow-composer: var(--light-shadow-composer);
   }
 }
 

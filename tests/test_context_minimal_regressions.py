@@ -394,3 +394,92 @@ def test_receipt_pages_revalidate_content_even_when_file_metadata_does_not_chang
     with pytest.raises(ValueError):
         # Corruption outside this page still invalidates the whole receipt.
         view.read_result(reference, offset=100, limit=100)
+
+@pytest.mark.asyncio
+async def test_reasoning_usage_does_not_turn_a_complete_visible_ledger_into_a_second_model_call(tmp_path, monkeypatch):
+    state, h = State.new(node_type="writing", base_dir=tmp_path), harness()
+    messages, budgets = history(), []
+    monkeypatch.setattr(sm, "estimate_text_tokens", lambda text: 9000)
+    class ReasoningSummary:
+        async def chat(self, messages, **kwargs):
+            budgets.append(kwargs["max_tokens"])
+            return LLMResponse(content=LEDGER, tool_calls=[], finish_reason="stop",
+                usage={"completion_tokens": 7241, "completion_tokens_details": {"reasoning_tokens": 3701}})
+    from dataclasses import replace
+    h.summarizer = replace(h.summarizer, target_tokens=2000)
+    ctx = sm.SummarizerContext(h, state, messages, sm.estimate_tokens(messages), ReasoningSummary(), 21)
+    await sm._strategy_llm(ctx)
+    assert len(budgets) == 1 and ctx.summary_failure is None
+    assert sm._visible_completion_tokens({"completion_tokens": 12, "completion_tokens_details": {"reasoning_tokens": 13}}) == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_left,expected_calls", [(73, 1), (200, 2)])
+async def test_summary_retry_leaves_a_working_turn_at_observed_provider_speed(tmp_path, monkeypatch, seconds_left, expected_calls):
+    from core import research_deadline
+
+    state = State.new(node_type="writing", base_dir=tmp_path)
+    state.research_deadline = {"closeout_at": "2026-12-08T14:38:16+00:00"}
+    monkeypatch.setattr(research_deadline, "remaining", lambda state: seconds_left)
+    clock = iter([0, 42, 42, 68])
+    monkeypatch.setattr(sm, "monotonic", lambda: next(clock))
+    budgets = []
+
+    class Truncated:
+        async def chat(self, messages, **kwargs):
+            budgets.append(kwargs["max_tokens"])
+            return LLMResponse(content="", tool_calls=[], finish_reason="length", usage={})
+
+    messages = history()
+    ctx = sm.SummarizerContext(harness(), state, messages, sm.estimate_tokens(messages), Truncated(), 21)
+    outcome = await sm._strategy_llm(ctx)
+    assert outcome == messages and ctx.summary_failure == "truncated"
+    assert len(budgets) == expected_calls
+    events = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
+    assert [e["duration_seconds"] for e in events if e["event"] == "context_summary_attempt"][0] == 42
+    assert any(e["event"] == "context_summary_retry_skipped" for e in events) == (expected_calls == 1)
+
+
+@pytest.mark.asyncio
+async def test_timed_retry_does_not_double_output_when_visible_target_was_already_emitted(tmp_path):
+    state = State.new(node_type="writing", base_dir=tmp_path)
+    state.research_deadline = {"closeout_at": "2099-01-01T00:00:00+00:00"}
+    h = harness()
+    h.summarizer.target_tokens = 3000
+    budgets = []
+
+    class Retry:
+        async def chat(self, messages, **kwargs):
+            budgets.append(kwargs["max_tokens"])
+            if len(budgets) == 1:
+                return LLMResponse(content="An unfinished ledger.", tool_calls=[], finish_reason="length",
+                                   usage={"completion_tokens": 8000, "completion_tokens_details": {"reasoning_tokens": 4700}})
+            return LLMResponse(content=LEDGER, tool_calls=[], finish_reason="stop", usage={})
+
+    messages = history()
+    ctx = sm.SummarizerContext(h, state, messages, sm.estimate_tokens(messages), Retry(), 21)
+    await sm._strategy_llm(ctx)
+    assert len(budgets) == 2 and budgets[0] == budgets[1]
+    assert ctx.summary_failure is None
+
+
+@pytest.mark.asyncio
+async def test_shortening_complete_oversized_ledger_uses_its_text_and_retains_primary_input(tmp_path):
+    state = State.new(node_type="writing", base_dir=tmp_path)
+    h = harness()
+    h.summarizer.target_tokens = 500
+    attempts = []
+    long_ledger = LEDGER + ("Observation from the source. " * 1800)
+
+    class Retry:
+        async def chat(self, messages, **kwargs):
+            attempts.append([m.content for m in messages])
+            return LLMResponse(content=long_ledger if len(attempts) == 1 else LEDGER,
+                               tool_calls=[], finish_reason="stop", usage={})
+
+    messages = history()
+    ctx = sm.SummarizerContext(h, state, messages, sm.estimate_tokens(messages), Retry(), 21)
+    result = await sm._strategy_llm(ctx)
+    assert len(attempts) == 2 and ctx.summary_failure is None
+    assert long_ledger.rstrip() in attempts[1][1] and "原始文档。" not in attempts[1][1]
+    assert all(m in result for m in messages if m.role == "user")

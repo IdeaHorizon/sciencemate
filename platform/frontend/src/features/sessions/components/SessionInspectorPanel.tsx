@@ -53,6 +53,7 @@ export function SessionInspectorPanel({
   const { settings } = useInterfaceSettings();
   const containerRef = useRef<HTMLDivElement>(null);
   const openedFocus = useRef<typeof focus>(null);
+  const userPickedTab = useRef(false);
   const [tab, setTab] = useState<"current" | "history">("current");
   const client = useMemo(() => createExecutionReadClient({
     baseUrl: API_BASE_URL,
@@ -148,6 +149,13 @@ export function SessionInspectorPanel({
   // 属于历史/过程（wangd 2026-08-18：「这个里面还有很多是调度器的输出啊」）。
   const current = entries.filter((entry) => entry.step.status === "running");
   const history = entries.filter((entry) => !current.includes(entry));
+  // 没在跑但有历史记录时，默认展示「历史」，避免打开右侧面板先看到一块空白的
+  // 「当前没有正在运行的节点。」；有节点开跑时自动切回「当前」（除非用户手动切过）。
+  useEffect(() => {
+    if (userPickedTab.current) return;
+    if (current.length > 0 && tab !== "current") setTab("current");
+    else if (current.length === 0 && history.length > 0 && tab !== "history") setTab("history");
+  }, [current.length, history.length, tab]);
   // 流程图默认展开，但**可以收起** —— 它回答"整体走到哪了"，而在你翻具体
   // 节点细节时那个问题暂时不重要，图却占掉小半个面板
   // （wangd 2026-08-19：「那个图现在占地方太大了…点一下能展开，然后能缩回」）。
@@ -184,14 +192,14 @@ export function SessionInspectorPanel({
           <button
             type="button" role="tab" aria-selected={tab === "current"}
             className={tab === "current" ? "is-active" : ""}
-            onClick={() => setTab("current")}
+            onClick={() => { userPickedTab.current = true; setTab("current"); }}
           >
             {t({ zh: "当前", en: "Current" })}{current.length > 0 ? ` · ${current.length}` : ""}
           </button>
           <button
             type="button" role="tab" aria-selected={tab === "history"}
             className={tab === "history" ? "is-active" : ""}
-            onClick={() => setTab("history")}
+            onClick={() => { userPickedTab.current = true; setTab("history"); }}
           >
             {t({ zh: "历史", en: "History" })} · {history.length}
           </button>
@@ -210,6 +218,7 @@ export function SessionInspectorPanel({
               trace={settings.execution_detail === "trace"}
               narration={entry.activity.narration}
               workspaceChanges={entry.activity.workspaceChanges}
+              defaultOpen={tab === "current"}
             />
           </div>
         ))}

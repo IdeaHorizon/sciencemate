@@ -106,7 +106,7 @@ def _submission_receipts(deliverable: dict, worktree: Path) -> tuple[list[tuple[
     status = delivery.submission_status(record, worktree)
     if not status["registered"]:
         return [], status["errors"] or ["producer submission is unavailable"]
-    meta = record.get("metadata") or {}
+    meta = delivery.delivery_metadata(record)
     receipts = [("producer_submission", {"artifact_id": artifact_id,
         "version": record["version"], "content_hash": record["content_hash"],
         "quality_status": status["stage"], "delivery_format": meta.get("delivery_format"),

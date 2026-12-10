@@ -12,14 +12,14 @@ Two scopes are intentionally separate:
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal, assert_never
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from app.services.sse import sse_response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete as sql_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -96,8 +96,42 @@ class TextAnswer(BaseModel):
 Answer = Annotated[ChoiceAnswer | TextAnswer, Field(discriminator="kind")]
 
 
+class DurationBudget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    duration_minutes: int = Field(gt=0, strict=True)
+
+
+class AbsoluteBudget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    deadline_at: AwareDatetime
+
+    @field_validator("deadline_at", mode="before")
+    @classmethod
+    def _timestamp(cls, value):
+        if not isinstance(value, (str, datetime)):
+            raise ValueError("deadline_at requires a timestamp with a timezone")
+        return datetime.fromisoformat(value) if isinstance(value, str) else value
+
+
+def freeze_deadline(budget: DurationBudget | AbsoluteBudget, received: datetime, language: str = "en") -> dict:
+    """Resolve a human submission once, on the server's UTC clock."""
+    try:
+        end = (received + timedelta(minutes=budget.duration_minutes) if isinstance(budget, DurationBudget)
+               else budget.deadline_at.astimezone(timezone.utc))
+    except OverflowError:
+        raise HTTPException(422, _say({"zh": "设定的时长超出日期范围",
+                                       "en": "Requested duration exceeds the supported date range"}, language)) from None
+    if end <= received:
+        raise HTTPException(422, _say({"zh": "截止时间须晚于提交时间",
+                                       "en": "The research deadline must be in the future"}, language))
+    reserve = min(timedelta(seconds=60), (end - received) / 10)
+    return {"accepted_at": received.isoformat(), "deadline_at": end.isoformat(),
+            "closeout_at": (end - reserve).isoformat()}
+
+
 class ChatRequest(BaseModel):
     answer: Answer
+    time_budget: DurationBudget | AbsoluteBudget | None = None
     history: list[ChatMessageIn] = []
     conversation_id: str | None = None
 
@@ -213,6 +247,7 @@ def _local_execution_stream(
     conversation: SessionProjection,
     project: Project,
     abandoned_pause: str | None = None,
+    deadline: dict | None = None,
 ) -> StreamingResponse:
     """Start a server-owned durable execution and expose SSE as one observer."""
     import asyncio
@@ -288,6 +323,7 @@ def _local_execution_stream(
                     project=worker_project,
                     on_progress=on_progress,
                     choice=choice_payload,
+                    **({"research_deadline": deadline} if deadline else {}),
                 )
             platform_failure = result.pop("platform_failure", None)
             if isinstance(platform_failure, dict):
@@ -400,6 +436,7 @@ async def project_chat_stream(
     and then the final response as token chunks.
     """
     lang = language_for(user)
+    deadline = freeze_deadline(data.time_budget, datetime.now(timezone.utc), lang) if data.time_budget else None
     project = await db.get(Project, project_id)
     if not project:
         raise HTTPException(status_code=404, detail=_say(refusals.PROJECT_NOT_FOUND, lang))
@@ -714,5 +751,5 @@ async def project_chat_stream(
     await db.commit()
     return _local_execution_stream(
         data=data, user=user, db=db, conversation=conversation, project=project,
-        abandoned_pause=abandoned_pause,
+        abandoned_pause=abandoned_pause, deadline=deadline,
     )

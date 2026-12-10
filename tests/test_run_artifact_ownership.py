@@ -178,3 +178,53 @@ def test_direct_referee_return_carries_the_subject_and_limits_of_approval(tmp_pa
     assert opinion["unverified_checks"] == ["Remaining manuscript"]
     compact = run_node._compact_run_node_result(json.dumps(result))
     assert json.loads(compact.split("\n", 1)[1])["current_delivery"]["review_opinions"] == [opinion]
+
+
+def test_project_opinion_carries_scoped_public_observations_with_optional_locators(tmp_path):
+    import asyncio
+    import hashlib
+    import json
+    from pathlib import Path
+    from core.tool_registry import execute
+    from nodes.writing.tests.test_rebuttable_review import _reviewer, _subject
+
+    author = _bound_author(tmp_path)
+    manuscript = _subject(author, "project assignment")
+    aid = manuscript["id"]
+    record = author.read_artifact(aid)
+    reviewer = _reviewer(author)
+    pin = {"artifact_id": aid, "version": record["version"], "content_hash": record["content_hash"]}
+    reviewer.hook_state["node_inputs"] = {"artifact_id": aid, "project_review_assignment": pin,
+                                          "source_node_type": "_project"}
+
+    data = Path(author.project_worktree) / "numbers.txt"
+    data.write_text("measured\n0.32\n")
+    (data.parent / "raw").mkdir()
+    finding = {"key": "sample denominator", "text": "The stated denominator omits a group."}
+    result = asyncio.run(execute("record_manuscript_finding", reviewer, **finding,
+                                 evidence_paths=["raw", "numbers.txt:2", "absent.csv"]))
+    assert result["status"] == "success", result
+    published = result["published_finding"]
+    assert published["evidence"] == [{"path": str(data), "location": "line 2",
+                                      "sha256": hashlib.sha256(data.read_bytes()).hexdigest()}]
+    assert [r["requested_locator"] for r in published["unbound_references"]["evidence"]] == ["raw", "absent.csv"]
+    assert all(r["status"] == "unverified" for r in published["unbound_references"]["evidence"])
+    result = asyncio.run(execute("submit_scientific_review", reviewer,
+                                 review={"summary": "The tables were also compared."}))
+    assert result["status"] == "success", result
+    row = reviewer.list_artifacts("review_critique", own_only=True)[0]
+    opinion = json.loads(reviewer.read_artifact(row["id"])["content"])
+    assert opinion["summary"] == "The tables were also compared."
+    assert opinion["published_findings"] == [{**published, "complete_review": False}]
+    assert opinion["published_findings"][0]["subject"]["version"] == pin["version"]
+    fetched = asyncio.run(execute("read_artifact", author, artifact_id=row["id"],
+                                  finding_group="published_findings", finding_index=0))
+    assert json.loads(fetched["content"])["text"] == finding["text"]
+    from core.review_observations import review_observations
+    assert any(item.get("field") == "published_findings" and item.get("text") == finding["text"]
+               for item in review_observations(opinion)["findings"])
+
+
+    reviewer.hook_state["node_inputs"]["project_review_assignment"] = {**pin, "version": pin["version"] + 1}
+    wrong_version = asyncio.run(execute("record_manuscript_finding", reviewer, **finding))
+    assert wrong_version["status"] == "error"

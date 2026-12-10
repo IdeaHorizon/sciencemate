@@ -9,6 +9,10 @@
 
 export type Answer = ChoiceAnswer | TextAnswer;
 
+export interface AbsoluteBudget {
+  deadline_at: string;
+}
+
 export interface ChatMessageIn {
   role?: "user" | "assistant";
   content: string;
@@ -28,6 +32,10 @@ export interface ChoiceAnswer {
   note?: string;
 }
 
+export interface DurationBudget {
+  duration_minutes: number;
+}
+
 /**
  * 人说了一句话 —— 开新一轮、插话、或回答一个自由文本问题。
  */
@@ -38,6 +46,7 @@ export interface TextAnswer {
 
 export interface ChatRequest {
   answer: Answer;
+  time_budget?: DurationBudget | AbsoluteBudget | null;
   history?: Array<ChatMessageIn>;
   conversation_id?: string | null;
 }

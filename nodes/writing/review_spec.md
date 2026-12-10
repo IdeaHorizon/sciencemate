@@ -30,4 +30,6 @@
 - 作者能用现有材料改正的（缺附件、表格越栏、引文不支持表述），建议 `revise`，即使问题严重也由 Writing 修。
 - 只有需要独立核算数据、方法或推导才能判断结论时，才在 `review.recommended_action` 填 `action: redirect_upstream`、`target_node: analysis`，并用 `feedback_to_next_run` 写明要核实哪个比较或假设。需要其他上游节点时指明真正的节点。
 
+若中心论断从可观察量推断未观测属性，试构造两种产生相同观察却得出不同结论的情形。指出排除其中一种的具体证据或假设，或保留推断为未决。数值复现后仍需检验这一推断。
+
 交付由 writing 自己负责，用 `submit_manuscript` 登记 PDF 和源码。稿件未完成时可如实交付草稿。审读只评价当前稿件。

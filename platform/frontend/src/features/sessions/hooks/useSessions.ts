@@ -53,9 +53,10 @@ export function useSession(projectId: string, sessionId: string, mode: SessionDa
 }
 
 export function useSessionMessages(projectId: string, sessionId: string, mode: SessionDataMode = "api") {
+  const lang = useLanguage();
   return useQuery({
     queryKey: qk.sessionMessages(projectId, sessionId, mode),
-    queryFn: () => listSessionMessages(projectId, sessionId, mode),
+    queryFn: () => listSessionMessages(projectId, sessionId, lang, mode),
   });
 }
 

@@ -1811,10 +1811,9 @@ def record_decision_answer(
     # 每个节点（含 reviewer）的权威原文段就都有它了；来源单独标注，不冒充开题原文。
     if entry["human_note"].strip() and getattr(state, "project_root", None) is not None:
         try:
-            from core.research_intake import record_intake
+            from core.research_intake import record_human_input
 
-            record_intake(state.project_root, entry["human_note"], source="decision_note",
-                          session_id=str(getattr(state, "session_id", "") or ""))
+            record_human_input(state, entry["human_note"], source="decision_note")
         except Exception:                 # 锚点记录失败绝不阻断决策落账
             state.append_transcript("research_intake_record_failed", source="decision_note")
 

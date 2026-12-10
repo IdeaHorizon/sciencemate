@@ -289,3 +289,33 @@ test("平台重启打断、又没自愈：显示'被重启打断/从断点接着
   // 绝不能掉进通用兜底那句 —— 那正是用户投诉的误导文案。
   assert.notEqual(attention?.message, "执行进程在写下终态之前退出了 —— 已经做完的部分都还在。");
 });
+
+test("52faf45d 现场：等待期间模式变更导致 run 失败时，原多选问题仍以只读记录呈现且错误语清晰", () => {
+  const modeChanged = detail();
+  setStatus(modeChanged, "failed");
+  modeChanged.run.summary = {
+    reconciledFromLivePause: { previousStatus: "waiting_human", at: "2026-12-10T00:05:27Z" },
+    failure: {
+      code: "sandbox_authorization_mismatch",
+      title: "这次执行未完成",
+      body: "这次执行中途停止了，已记录的内容都还在。",
+      detail: "Authorization changes require a new frozen RunAttempt",
+    },
+    pause: {
+      question: "你想往哪个方向做？",
+      context: "文献扫描已完成，13 个方向里三个是相对空白区。",
+      options: ["记忆评测与投毒防御", "Agent 可靠性统计"],
+      option_details: [
+        { id: "option_1", label: "记忆评测与投毒防御", description: "高性价比", recommended: true },
+        { id: "option_2", label: "Agent 可靠性统计", description: "算力友好", recommended: false },
+      ],
+    },
+  };
+  const pause = canonicalRunPause(modeChanged);
+  assert.ok(pause, "reconciledFromLivePause 失败时不应静默吞掉 5 选 1 卡片");
+  assert.equal(pause?.pause.options.length, 2);
+  const attention = canonicalRunAttention(modeChanged, undefined, "zh");
+  assert.equal(attention?.tone, "continue");
+  assert.equal(attention?.detail, undefined, "不应暴露内部 Authorization changes require a new frozen RunAttempt 抽屉");
+  assert.match(attention?.title ?? "", /运行模式已变更/);
+});

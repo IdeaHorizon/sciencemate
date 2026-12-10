@@ -238,21 +238,22 @@ def project_final_request(hooks: list[LoopHook], ctx: HookContext) -> list[LLMMe
 def place_background_snapshots(hooks: list[LoopHook], projected: list[LLMMessage]) -> list[LLMMessage]:
     """Keep reference material behind the active reading in priority, without editing any message."""
     background = {hook.context_slot for hook in hooks if getattr(hook, "background_snapshot", False) and hook.context_slot}
-    if background:
-        end = len(projected)
-        while end and is_framework_notice(projected[end - 1]):
-            end -= 1
-        tail = projected[end:]
-        ahead = [message for message in tail if message.context_slot in background]
-        if ahead:
-            start = end
-            while start and projected[start - 1].role == "tool":
-                start -= 1
-            if start and start < end and projected[start - 1].role == "assistant":
-                calls = [call.get("id") for call in projected[start - 1].tool_calls or []]
-                if calls == [message.tool_call_id for message in projected[start:end]]:
-                    return [*projected[:start - 1], *ahead, *projected[start - 1:end],
-                            *(message for message in tail if message.context_slot not in background)]
+    from .workspace_runtime import RESEARCH_VIEW_SLOT
+    background.add(RESEARCH_VIEW_SLOT)
+    end = len(projected)
+    while end and is_framework_notice(projected[end - 1]):
+        end -= 1
+    tail = projected[end:]
+    ahead = [message for message in tail if message.context_slot in background]
+    if ahead:
+        start = end
+        while start and projected[start - 1].role == "tool":
+            start -= 1
+        if start and start < end and projected[start - 1].role == "assistant":
+            calls = [call.get("id") for call in projected[start - 1].tool_calls or []]
+            if calls == [message.tool_call_id for message in projected[start:end]]:
+                return [*projected[:start - 1], *ahead, *projected[start - 1:end],
+                        *(message for message in tail if message.context_slot not in background)]
     return projected
 
 

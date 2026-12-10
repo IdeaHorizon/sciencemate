@@ -167,6 +167,7 @@ async def drive(harness, state, messages, llm, runner, *, candidate=None):
 
     from core import cancellation
     from core.agent_loop import LoopResult
+    from core.research_deadline import ResearchTimeExpired, wall_window
     from core.conversation_store import UnconfirmedToolOutcome
     from core.job_wait import cancellable
     from core.llm import framework_notice
@@ -204,7 +205,7 @@ async def drive(harness, state, messages, llm, runner, *, candidate=None):
                     candidate = await runner()
                 except cancellation.RunCancelled:
                     raise
-                except UnconfirmedToolOutcome:
+                except (UnconfirmedToolOutcome, ResearchTimeExpired):
                     raise
                 except Exception as exc:
                     # An LLM/provider failure is an ending candidate, not
@@ -349,7 +350,12 @@ async def drive(harness, state, messages, llm, runner, *, candidate=None):
                 pass
             if llm is None:
                 return replace(candidate, status="suspended", terminal_cause="completion_suspended")
-            explicit_cycle = await _wait_for_owner(frame, decision)
+            # Keep the physical owner and its recovery checkpoint on expiry.
+            try:
+                async with wall_window(state):
+                    explicit_cycle = await _wait_for_owner(frame, decision)
+            except ResearchTimeExpired:
+                return replace(candidate, status="suspended", terminal_cause="completion_suspended")
             frame.wake.clear()
             if explicit_cycle:
                 frame.used = 0

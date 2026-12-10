@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import replace
 from typing import Any
 
@@ -22,6 +23,7 @@ _MAX_DISPLAY = 12
 _MAX_CONTEXT_CHARS = 32000
 _MAX_QUOTED_CHARS = 24000
 _MAX_RESULT_CHARS = 1000000
+_WRITE_TOOLS = {"edit_file", "write_file"}
 _READ_TOOLS = {"read_writing_source", "read_claim_context", "read_argument_context", "read_file"}
 
 
@@ -94,9 +96,10 @@ def remember_source_reads(ctx):
     python_results = list(state.hook_state.get(_PYTHON_RESULTS) or [])
     seen = set(state.hook_state.get("writing_source_processed_refs") or [])
     added = 0
+    writes = list(state.hook_state.get("writing_recent_author_writes") or [])
     for message in ctx.messages:
         python_output = state.node_type == "writing" and message.name == "execute_python"
-        if message.role != "tool" or (message.name not in _READ_TOOLS and not python_output):
+        if message.role != "tool" or (message.name not in (_READ_TOOLS | _WRITE_TOOLS) and not python_output):
             continue
         receipt = view.entries.get(message.tool_call_id) or {}
         reference = receipt.get("result_ref")
@@ -114,6 +117,14 @@ def remember_source_reads(ctx):
                 if all(row["stdout_sha256"] != digest for row in python_results):
                     python_results.append({"result_ref": reference, "stdout_sha256": digest})
                     python_results = python_results[-_MAX_PYTHON_RESULTS:]
+            continue
+        if message.name in _WRITE_TOOLS:
+            if (isinstance(payload, dict) and payload.get("status") == "success" and payload.get("path")
+                    and (message.name == "write_file" or payload.get("replacements_made", 0) > 0)):
+                path = str(payload["path"])
+                writes = [w for w in writes if w["path"] != path]
+                writes.append({"tool": message.name, "path": path, "turn": receipt.get("turn"),
+                               "result_ref": reference})
             continue
         try:
             items = _items(payload, message.name)
@@ -148,14 +159,22 @@ def remember_source_reads(ctx):
                    "next_offset": item.get("next_offset"), "result_ref": reference,
                    "tool": message.name, "collection": group, "item_index": index,
                    "turn": receipt.get("turn")}
-            identity = (path, digest, role, row["extraction"], row["position_unit"], row["offset"], row["read_chars"])
-            if any((r["path"], r["source_sha256"], r["role"], r.get("extraction"), r.get("position_unit", "characters"), r["offset"], r["read_chars"]) == identity for r in rows):
-                continue
+            previous = next((r for r in rows if all(
+                r.get(key) == row[key] for key in ("path", "source_sha256", "role", "extraction", "offset", "read_chars"))
+                and r.get("position_unit", "characters") == row["position_unit"]), None)
+            if previous:
+                if role != "manuscript_read":
+                    continue
+                # An author may restore a former revision. Its new read, not
+                # the last previously distinct hash, is now the active text.
+                rows.remove(previous)
+            else:
+                added += 1
             rows.append(row)
-            added += 1
     if len(rows) > _MAX_READS:
         rows = rows[:_MAX_READS // 3] + rows[-(_MAX_READS * 2 // 3):]
         state.hook_state["writing_source_index_truncated"] = True
+    state.hook_state["writing_recent_author_writes"] = writes[-8:]
     state.hook_state[_INDEX] = rows
     if python_results:
         state.hook_state[_PYTHON_RESULTS] = python_results
@@ -177,6 +196,10 @@ def _priority_rows(state, rows):
             selected.add(str(_resolve_source(state, path)))
         except (ValueError, OSError, TypeError):
             pass
+    # Current working-source reads outrank their earlier byte revisions. Other
+    # research sources retain their historic observations and provenance.
+    manuscript = {r["path"]: r["source_sha256"] for r in rows if r["role"] == "manuscript_read"}
+    rows = [r for r in rows if r["role"] != "manuscript_read" or r["source_sha256"] == manuscript[r["path"]]]
     anchors, streams = [], set()
     for row in rows:
         stream = (row["path"], row["role"])
@@ -212,6 +235,67 @@ def _actual_item(payload, row):
     return payload[row["collection"]][row["item_index"]]
 
 
+# Only navigation is factored. Quoted content, active findings, old and new file
+# identities, and each exact receipt remain independently addressable.
+_PATH_GROUPS = ("recent_successful_file_operations", "source_excerpts", "omitted_source_reads", "reading_errors")
+_SHARED_FIELDS = ("path_truncated", "role", "extraction", "position_unit", "current_observation_note",
+                  "scientific_status", "read_end_offset", "next_source_offset")
+
+
+def pack_source_navigation(snapshot, workspace):
+    """Losslessly factor repeated location metadata in an author's canonical view."""
+    excerpts = snapshot.get("source_excerpts") or []
+    if len(excerpts) < 2:
+        return snapshot
+    packed = {**snapshot, **{key: [dict(row) for row in snapshot[key]] for key in _PATH_GROUPS if key in snapshot}}
+    rows = packed["source_excerpts"]
+    defaults = {k: rows[0][k] for k in _SHARED_FIELDS
+                if k in rows[0] and all(k in row and row[k] == rows[0][k] for row in rows)}
+    prefix = os.path.join(str(workspace), "") if workspace else None
+    relative = False
+    for key in _PATH_GROUPS:
+        for row in packed.get(key, []):
+            path = row.get("path")
+            if prefix and isinstance(path, str) and path.startswith(prefix):
+                relative = True
+                row["project_path"] = row.pop("path")[len(prefix):]
+    for row in rows:
+        for k in defaults:
+            del row[k]
+        if (row.get("source_revision") == "current_exact_bytes" and row.get("source_sha256")
+                and row.get("source_sha256") == row.get("current_source_sha256")):
+            del row["current_source_sha256"]
+    packed["source_navigation"] = {
+        "excerpt_defaults": defaults,
+        **({"project_root": str(workspace)} if relative else {}),
+        **({"path_separator": os.sep} if relative and os.sep != "/" else {}),
+        "read_as": "Each excerpt inherits excerpt_defaults. Join project_root and project_path for its exact path. "
+                   "For current_exact_bytes, an omitted current_source_sha256 equals source_sha256."}
+    return packed
+
+
+def unpack_source_navigation(snapshot):
+    """Resolve compact and historical source projections to the same literal observations."""
+    navigation = snapshot.get("source_navigation")
+    if not navigation:
+        return snapshot
+    expanded = {k: v for k, v in snapshot.items() if k != "source_navigation"}
+    for key in _PATH_GROUPS:
+        if key not in expanded:
+            continue
+        rows = []
+        for item in expanded[key]:
+            row = {**(navigation["excerpt_defaults"] if key == "source_excerpts" else {}), **item}
+            if "project_path" in row:
+                sep = navigation.get("path_separator", "/")
+                row["path"] = navigation["project_root"].rstrip(sep) + sep + row.pop("project_path")
+            if key == "source_excerpts" and row.get("source_revision") == "current_exact_bytes":
+                row.setdefault("current_source_sha256", row["source_sha256"])
+            rows.append(row)
+        expanded[key] = rows
+    return expanded
+
+
 def project_source_context(ctx):
     """A replacement named snapshot; compaction retains it without paraphrase."""
     state = ctx.state
@@ -220,7 +304,8 @@ def project_source_context(ctx):
     remember_source_reads(ctx)
     rows = list(state.hook_state.get(_INDEX) or [])
     python_refs = state.hook_state.get(_PYTHON_RESULTS) or []
-    if not rows and not python_refs:
+    writes = state.hook_state.get("writing_recent_author_writes") or []
+    if not (rows or python_refs or writes):
         return None
     budget = min(_MAX_CONTEXT_CHARS, max(4000, int(getattr(ctx.harness, "max_context_tokens", 150000)) // 2))
     view, loaded, checked, covered = context_view(state), {}, {}, {}
@@ -317,7 +402,7 @@ def project_source_context(ctx):
         row["excerpt_truncated"] = limit < len(row["content"])
         row["content"] = row["content"][:limit]
         row["next_source_offset"] = (row["offset"] + limit if row["excerpt_truncated"] and row["position_unit"] == "characters" else None)
-    snapshot = {"source_excerpts": excerpts, "read_observations": len(rows),
+    snapshot = {"recent_successful_file_operations": writes[-4:], "source_excerpts": excerpts, "read_observations": len(rows),
                 "index_truncated": bool(state.hook_state.get("writing_source_index_truncated")),
                 "not_fully_visible_reads": len(rows),
                 "reading_errors": errors[:8], "context_budget_chars": budget,
@@ -367,9 +452,18 @@ def project_source_context(ctx):
                 output["excerpt_truncated"] = True
             else:
                 python_results.pop()
+        elif snapshot["recent_successful_file_operations"]:
+            snapshot["recent_successful_file_operations"].pop(0)
         else:
             break
         rendered = render()
+    if state.node_type == "writing" and len(excerpts) >= 2:
+        # Keep the old selection and quote widths. Do not spend the saved
+        # overhead by adding different excerpts to the same fixed-size slot.
+        compact = pack_source_navigation(json.loads(rendered), state.project_worktree)
+        encoded = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) < len(rendered):
+            rendered = encoded
     state.append_transcript("writing_source_context_refreshed", turn=ctx.turn,
                             indexed_reads=len(rows), excerpts=len(excerpts),
                             python_outputs=len(python_results), chars=len(rendered),
@@ -380,8 +474,8 @@ def project_source_context(ctx):
 def project_live_source_duplicates(ctx, slot):
     """Remove only proven duplicate quote bodies from a request-only slot copy.
 
-    Full canonical state was already budgeted/compacted. A missing/partial proof
-    leaves the whole slot full, including on the first request after compaction.
+    Full canonical evidence survives compaction. For authors, prove each quote
+    separately; an unavailable or partial receipt keeps its own excerpt full.
     This reads existing receipts only; it never repairs or re-executes a tool.
     """
     if ctx.state.node_type not in {"writing", "_reviewer"}:
@@ -393,7 +487,8 @@ def project_live_source_duplicates(ctx, slot):
     prefix, separator, encoded = body.partition("\n")
     if not separator or prefix != "Previously consulted scientific source data (verbatim excerpts):":
         return None
-    snapshot = json.loads(encoded)
+    encoded_snapshot = json.loads(encoded)
+    snapshot = unpack_source_navigation(encoded_snapshot)
     excerpts = snapshot.get("source_excerpts") or []
     if not excerpts or snapshot.get("reading_errors"):
         return None
@@ -427,12 +522,12 @@ def project_live_source_duplicates(ctx, slot):
     verified, locations = {}, []
     for excerpt in excerpts:
         text = excerpt.get("content")
-        if not isinstance(text, str) or not text:
-            return None
         reference = excerpt.get("result_ref")
         message = live.get(reference)
-        if message is None:
-            return None
+        if not isinstance(text, str) or not text or message is None:
+            if ctx.state.node_type == "_reviewer":
+                return None
+            continue
         if reference not in verified:
             original, header = _read_result_record(view, reference)
             if (original != message.content or header.get("tool_call_id") != message.tool_call_id
@@ -473,13 +568,19 @@ def project_live_source_duplicates(ctx, slot):
                            and excerpt.get("read_end_offset") is None)
             if matched:
                 break
-        if not matched:
+        if matched:
+            locations.append((excerpt, message.tool_call_id))
+        elif ctx.state.node_type == "_reviewer":
             return None
-        locations.append(message.tool_call_id)
-    # All displayed excerpts have complete proof in the final request. Retain
-    # current/stale/unknown labels, roles, raw hashes, ranges and recovery refs.
-    for excerpt, call_id in zip(excerpts, locations):
+    if not locations:
+        return None
+    for excerpt, call_id in locations:
         del excerpt["content"]
         excerpt["content_in_live_tool_result"] = True
         excerpt["live_tool_call_id"] = call_id
-    return replace(slot, content=framework_notice(prefix + "\n" + json.dumps(snapshot, ensure_ascii=False)).content)
+    if encoded_snapshot.get("source_navigation"):
+        snapshot = pack_source_navigation(snapshot, ctx.state.project_worktree)
+        encoded = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+    else:
+        encoded = json.dumps(snapshot, ensure_ascii=False)
+    return replace(slot, content=framework_notice(prefix + "\n" + encoded).content)

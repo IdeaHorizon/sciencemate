@@ -398,6 +398,7 @@ TERMINAL_SUSPENDED = "suspended"
 #: 不改字节 —— 但 kind 说真话（cancelled）。
 _TERMINAL_CAUSES: dict[str, tuple[str, str]] = {
     "model_finished":          (TERMINAL_STOP, "completed"),
+    "research_deadline":       (TERMINAL_STOP, "incomplete"),
     "hook_terminal_completed": (TERMINAL_STOP, "completed"),
     "turn_cap":                (TERMINAL_CANCELLED, "completed"),
     "external_kill":           (TERMINAL_CANCELLED, "cancelled"),
@@ -647,6 +648,14 @@ def recover_native_terminal(state, messages, *, since_turn):
         status=_TERMINAL_CAUSES[cause][1], terminal_cause=cause)
 
 
+def _work_yield_matches(row, names, flags):
+    result = row.get("result")
+    if row["name"] not in names or not isinstance(result, dict) or result.get("status") != "success":
+        return False
+    flag = flags.get(row["name"], "") if isinstance(flags, dict) else flags
+    return not flag or result.get(flag) is True
+
+
 def _acknowledged_work_yield(state, messages, names, *, start_turn, result_flag=""):
     """Recover an actual successful batch boundary without another model turn."""
     if not names:
@@ -680,9 +689,7 @@ def _acknowledged_work_yield(state, messages, names, *, start_turn, result_flag=
             return None
         records.append({"name": call["function"]["name"], "args": args, "result": value,
                         "tool_call_id": call["id"], "restored_from_acknowledged_batch": True})
-    if not any(row["name"] in names and isinstance(row["result"], dict)
-               and row["result"].get("status") == "success"
-               and (not result_flag or row["result"].get(result_flag) is True) for row in records):
+    if not any(_work_yield_matches(row, names, result_flag) for row in records):
         return None
     turn = max(start_turn or 0, int(state.hook_state.get("_current_turn") or 0))
     _persist_messages_checkpoint(state, messages, turn=turn)
@@ -698,7 +705,7 @@ async def run_loop(
     messages: list[LLMMessage],
     llm: LLMClient,
     *, start_turn: int | None = None, yield_after_tools: tuple[str, ...] = (),
-    recover_tool_yield: bool = True, yield_result_flag: str = "",
+    recover_tool_yield: bool = True, yield_result_flag: str | dict[str, str] = "",
 ) -> LoopResult:
     """run_loop 本体 + 取消收口（#284）。
 
@@ -712,7 +719,10 @@ async def run_loop(
         raise ValueError("A continued Core segment needs a nonnegative actual turn offset")
     if not isinstance(yield_after_tools, (tuple, list)) or any(not isinstance(name, str) or not name for name in yield_after_tools):
         raise ValueError("Work-yield tools must be an explicit runtime sequence of tool names")
-    if type(recover_tool_yield) is not bool or not isinstance(yield_result_flag, str):
+    valid_flags = (isinstance(yield_result_flag, str) or
+                   (isinstance(yield_result_flag, dict) and all(name in yield_after_tools and isinstance(flag, str)
+                    for name, flag in yield_result_flag.items())))
+    if type(recover_tool_yield) is not bool or not valid_flags:
         raise ValueError("Work-yield recovery and result flag must have explicit boolean/string types")
 
     with _cancel.bind_run(state):
@@ -761,7 +771,7 @@ async def _run_loop_body(
     messages: list[LLMMessage],
     llm: LLMClient,
     *, start_turn: int | None = None, yield_after_tools: tuple[str, ...] = (),
-    yield_result_flag: str = "",
+    yield_result_flag: str | dict[str, str] = "",
 ) -> LoopResult:
     """为单个节点跑一次 LLM 调用工具的循环。
 
@@ -822,7 +832,7 @@ async def _run_loop_body(
     repair = MalformedArgsRepair()
     breaker = ProtocolFailureBreaker()
     # 进展熔断：按"这一轮有没有发生什么"停机，不看工具名单、不看轮数上限。
-    from .progress_breaker import ProgressBreaker
+    from .progress_breaker import ProgressBreaker, calculation_reminder, completed_calculation
     from .progress_breaker import response_signature as progress_response_signature
     from .project_workspace import FINGERPRINT_KEY
     from . import read_progress
@@ -910,6 +920,9 @@ async def _run_loop_body(
 
         from core.cancellation import check
         check("loop.turn_start")
+        from core.research_deadline import closing, ResearchTimeExpired
+        if closing(state):
+            raise ResearchTimeExpired()
         from core.workspace_runtime import refresh_context
         refresh_context(state, messages)
 
@@ -1906,10 +1919,13 @@ async def _run_loop_body(
         # 1482 轮从三道中间穿过去了：协议全程正常、每次 write_scratchpad 参数
         # 都不同、read_file 压根不在那张白名单里。信号改成"有没有变化"之后，
         # 白名单漏项这类缺陷在结构上不存在。
+        calculation = completed_calculation(state, response.tool_calls, messages)
+        # A repeat of an authenticated calculation is handled below, where
+        # the author can resume from its console receipt instead of re-running it.
         unchanged_reads = read_progress.unchanged_batch(
             state, ctx.tool_call_records,
             workspace_changed=state.hook_state.get(FINGERPRINT_KEY) != workspace_before_tools,
-        )
+        ) if calculation is None else 0
         if unchanged_reads >= read_progress.MAX_UNCHANGED_BATCHES:
             state.append_transcript("read_progress_exhausted", turn=turn,
                                     unchanged_batches=unchanged_reads)
@@ -1930,20 +1946,25 @@ async def _run_loop_body(
             state.append_transcript("read_progress_unchanged", turn=turn,
                                     unchanged_batches=unchanged_reads)
         render_context_change(state, messages, progress_view, turn=turn, source="read_progress")
-        _progress = progress.record(
-            state,
-            progress_response_signature(response.content, response.tool_calls),
-            turn=turn,
-        )
+        action = progress_response_signature(response.content, response.tool_calls)
+        if calculation:
+            # Repetitions and seeded controls may deliberately have the same code.
+            # Different observed results constitute different scientific observations.
+            action += ":" + calculation["console_sha256"]
+        _progress = progress.record(state, action, turn=turn)
         if _progress.should_abort:
+            if calculation:
+                state.hook_state["interrupted_calculation_receipt"] = calculation
             state.append_transcript(
-                "progress_circuit_break", turn=turn,
-                repeat_streak=_progress.repeat_streak,
-                stall_streak=_progress.stall_streak,
-            )
+                "progress_circuit_break", turn=turn, repeat_streak=_progress.repeat_streak,
+                stall_streak=_progress.stall_streak, **({"completed_calculation": calculation} if calculation else {}))
+            diagnosis = _progress.diagnosis
+            if calculation:
+                diagnosis += (f" The last successful console output belongs to run {state.run_id}, "
+                              f"turn {turn}, result_ref {calculation['result_ref']}.")
             final_result = LoopResult(
                 max_turns=_max_turns,
-                final_text=_progress.diagnosis, turns=turn,
+                final_text=diagnosis, turns=turn,
                 tool_calls=all_tool_calls, messages=messages, status="failed",
                 terminal_cause="progress_circuit_break",
             )
@@ -1951,10 +1972,13 @@ async def _run_loop_body(
         if _progress.stall_streak == 0:
             from core.context_lifecycle import _slot
             messages[:] = [m for m in messages if _slot(m) != "progress_warning"]
-        if _progress.should_warn:
-            _inject_notice(state, messages, turn=turn,
-                           source="progress_breaker_warn",
-                           text=_progress.diagnosis)
+        first_duplicate = (calculation and progress.repeat_warn_at > 0 and _progress.stall_streak
+                           and _progress.repeat_streak == 1)
+        if _progress.should_warn or first_duplicate:
+            repeated = calculation and _progress.repeat_streak > 0
+            text = (calculation_reminder(calculation, reviewer=state.node_type == "_reviewer")
+                    if repeated else _progress.diagnosis)
+            _inject_notice(state, messages, turn=turn, source="progress_breaker_warn", text=text)
             state.append_transcript(
                 "progress_warning", turn=turn,
                 repeat_streak=_progress.repeat_streak,
@@ -1978,10 +2002,7 @@ async def _run_loop_body(
         state.append_transcript(
             "turn_transition", turn=turn, reason="tool_calls_executed",
             n_tool_calls=len(response.tool_calls or []))
-        if yield_after_tools and any(row["name"] in yield_after_tools
-                and isinstance(row.get("result"), dict) and row["result"].get("status") == "success"
-                and (not yield_result_flag or row["result"].get(yield_result_flag) is True)
-                for row in ctx.tool_call_records):
+        if yield_after_tools and any(_work_yield_matches(row, yield_after_tools, yield_result_flag) for row in ctx.tool_call_records):
             from core.conversation_store import unresolved_tool_calls, tool_result_is_unconfirmed
             from core import cancellation
             cancellation.check("agent_loop.node_work_yield")

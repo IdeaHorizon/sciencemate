@@ -4,6 +4,7 @@ import { useCallback, useRef, useState } from "react";
 import { nanoid } from "nanoid";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, type ConceptAnnotation } from "@/lib/api";
+import type { ChatRequest } from "@/lib/generated/chat-request";
 import { answerBubbleText, buildChatRequest, composeText, type Answer } from "../lib/answer";
 import { qk } from "@/lib/query/keys";
 import { useNotificationSettings } from "@/features/settings/useNotificationSettings";
@@ -64,11 +65,13 @@ function activityFromEvent(event: Record<string, unknown>, index: number, lang: 
  * Persistence is on the server side (conversation_id is passed in/out).
  */
 export function useChat({
+  timeBudget,
   scope,
   conversationId,
   initialMessages = [],
   onStreamDone,
 }: {
+  timeBudget?: ChatRequest["time_budget"];
   scope: { kind: "global" } | { kind: "project"; projectId: string };
   conversationId: string | null;
   initialMessages?: ChatMessage[];
@@ -145,7 +148,9 @@ export function useChat({
         .map((m) => ({ role: m.role, content: m.text }));
 
       // 线格式只有一处组装（answer.ts），目标类型从后端模型生成。
-      const req = buildChatRequest(answer, { history, conversationId: conversationId ?? null });
+      const req = buildChatRequest(answer, { history, conversationId: conversationId ?? null,
+        timeBudget: !secondary && answer.kind === "text" ? timeBudget : null,
+      });
 
       const appendToken = (token: string) => {
         setMessages((c) =>
@@ -329,7 +334,7 @@ export function useChat({
       if (!secondary) abortRef.current = abort;
       return { kind: secondary ? "interjecting" : "streaming" };
     },
-    [conversationId, messages, scope, sending, queryClient, onStreamDone, notificationSettings.data, t, lang],
+    [conversationId, messages, scope, sending, timeBudget, queryClient, onStreamDone, notificationSettings.data, t, lang],
   );
   sendRef.current = send;
 

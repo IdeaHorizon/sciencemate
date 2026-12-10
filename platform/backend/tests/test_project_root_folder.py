@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -84,6 +85,71 @@ async def test_restart_uses_the_sessions_registered_research_workspace(
         await db.execute(
             update(SessionProjection).where(SessionProjection.session_id == session_id)
             .values(git_worktree_path=workspaces[1]["path"])
+        )
+        await db.commit()
+    with pytest.raises(RuntimeError, match="worktree"):
+        await _refuse_to_serve_where_the_data_is_not()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chosen", [False, True], ids=["managed", "custom"])
+async def test_unreadable_workspace_catalogue_only_blocks_its_project(
+    runtime_client, tmp_path, monkeypatch, caplog, chosen,
+):
+    from sqlalchemy import update
+
+    from app.main import _refuse_to_serve_where_the_data_is_not
+    from app.models.execution import SessionProjection
+
+    monkeypatch.setattr(settings, "profile", "personal")
+    client, factory = runtime_client
+    headers = {**_headers(await _token(client, "researcher@atrium.local")), "X-Interface-Language": "en"}
+    project = {"name": "Study"}
+    if chosen:
+        project["root_folder"] = str(tmp_path / "chosen")
+    response = await client.post("/api/v1/projects/", headers=headers, json=project)
+    assert response.status_code == 201, response.text
+    project_id = response.json()["id"]
+    base = f"/api/v1/projects/{project_id}"
+    response = await client.post(f"{base}/workspaces", headers=headers, json={"title": "新分支"})
+    assert response.status_code == 201, response.text
+    workspace = response.json()
+    response = await client.post(
+        f"{base}/sessions", headers=headers,
+        json={"title": "Author", "research_workspace_id": workspace["id"]},
+    )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["id"]
+
+    response = await client.post("/api/v1/projects/", headers=headers, json={"name": "Healthy study"})
+    assert response.status_code == 201, response.text
+    healthy_url = f"/api/v1/projects/{response.json()['id']}/workspaces"
+    catalogue = get_project_repository().workspace_catalogue(project_id).path
+    original = catalogue.read_bytes()
+    invalid = b'{"version":'
+    if chosen:
+        data = json.loads(original)
+        data["sessions"][session_id]["workspace_id"] = []
+        invalid = json.dumps(data).encode("utf-8")
+    catalogue.write_bytes(invalid)
+
+    assert await _refuse_to_serve_where_the_data_is_not() == {project_id}
+    assert str(catalogue) in caplog.text
+    response = await client.get(f"{base}/workspaces", headers=headers)
+    assert response.status_code == 409
+    assert "workspace index could not be read" in response.json()["detail"]
+    assert (await client.get(healthy_url, headers=headers)).status_code == 200
+    assert catalogue.read_bytes() == invalid
+
+    catalogue.write_bytes(original)
+    assert await _refuse_to_serve_where_the_data_is_not() == set()
+    assert (await client.get(f"{base}/workspaces", headers=headers)).status_code == 200
+
+    catalogue.write_bytes(invalid)
+    async with factory() as db:
+        await db.execute(
+            update(SessionProjection).where(SessionProjection.session_id == session_id)
+            .values(git_worktree_path=str(tmp_path / "unregistered" / "session"))
         )
         await db.commit()
     with pytest.raises(RuntimeError, match="worktree"):

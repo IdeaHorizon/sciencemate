@@ -76,7 +76,7 @@ def test_assess_skips_single_task() -> None:
     assert report["passed"] is True
 
 
-def test_assess_fails_cross_task_without_unified_definitions() -> None:
+def test_assess_reports_unverified_cross_task_without_unified_definitions() -> None:
     thin = """
 ## comparison_protocol
 ### common_sample
@@ -92,7 +92,7 @@ def test_assess_fails_cross_task_without_unified_definitions() -> None:
         plan="跨任务对比 A vs B 的成功率。\n" + thin,
         prereg="跨场景比较假说",
     )
-    assert report["passed"] is False
+    assert report["passed"] is None
     assert "unified_definitions" in report["missing_fields"]
 
 
@@ -105,7 +105,7 @@ def test_assess_passes_homogenous_with_unified_definitions() -> None:
     assert report["missing_fields"] == []
 
 
-def test_assess_fails_metric_compare_without_unify_review() -> None:
+def test_assess_reports_unverified_metric_compare_without_unify_review() -> None:
     report = assess_comparison_protocol(
         plan=(
             "在两个场景对比成功率与成本指标差异。\n"
@@ -117,11 +117,11 @@ def test_assess_fails_metric_compare_without_unify_review() -> None:
         ),
         claim_texts=["成功率对比"],
     )
-    assert report["passed"] is False
+    assert report["passed"] is None
     assert "unified_definitions" in report["missing_fields"]
 
 
-def test_assess_fails_tau_webarena_without_alignment() -> None:
+def test_assess_reports_unverified_tau_webarena_without_alignment() -> None:
     plan = (
         "在 τ-bench（客服 API）与 WebArena（点击、输入、滚动）上统计操作比例，"
         "比较 reasoning 和 API 调用 与 点击、输入 的占比。\n"
@@ -133,7 +133,7 @@ def test_assess_fails_tau_webarena_without_alignment() -> None:
         claim_texts=["相同复杂度操作比例不同"],
     )
     assert report["hetero_benchmark_detected"] is True
-    assert report["passed"] is False
+    assert report["passed"] is None
     assert (
         "behavior_alignment" in report["missing_fields"]
         or report["naive_cross_taxonomy"]
@@ -152,7 +152,7 @@ def test_assess_passes_hetero_full() -> None:
     assert report["hetero_benchmark_detected"] is True
 
 
-def test_validate_fails_comparison_protocol() -> None:
+def test_validate_reports_unverified_comparison_protocol() -> None:
     state = _make_state()
     claim = "跨任务场景下动态路由使成功率提升"
     _save_hif(state, [{
@@ -185,8 +185,8 @@ def test_validate_fails_comparison_protocol() -> None:
         "# Overview\n" + "x" * 300,
     )
     result = asyncio.run(_validate_analysis_outputs(state))
-    assert result["passed"] is False
-    assert "comparison_protocol_complete" in result["failed_checks"]
+    assert "comparison_protocol_complete" in result["unverified_checks"]
+    assert "comparison_protocol_complete" not in result["failed_checks"]
 
 
 def test_audit_tool_pass_hetero() -> None:
@@ -204,3 +204,13 @@ def test_audit_tool_pass_hetero() -> None:
     result = asyncio.run(_audit_comparison_protocol(state))
     assert result["status"] == "success"
     assert result["passed"] is True
+
+
+
+def test_mapping_table_does_not_depend_on_api_or_web_domain_vocabulary():
+    from nodes.analysis.tools.comparison_protocol import _behavior_alignment_ok
+
+    mapping = ("| Common operation | Code answers | Symbolic answers |\n"
+               "|---|---|---|\n| process answer | run unit tests | compare to reference value |")
+    assert _behavior_alignment_ok(mapping) == (True, None)
+    assert not _behavior_alignment_ok("We will consider mapping the two groups at a later date.")[0]

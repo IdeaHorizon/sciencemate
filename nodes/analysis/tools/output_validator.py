@@ -9,19 +9,18 @@ import json
 import re
 from typing import Any
 
+from core.ledger import sha256_text
+from core.project_workspace import ProjectWorkspaceError
 from core.state import State
 
 from ..committed import committed_claim_texts, committed_falsifiers
 from core.tool_registry import ToolDefinition, register_tool
 
 from .artifact_save import save_analysis_singleton
-from .workflow_graph import validate_mermaid_render_safe, validate_workflow_dag
-from .workflow_science import (
-    format_science_report,
-    parse_task_rows_for_science,
-    validate_workflow_science,
-)
-from .goal_alignment import assess_goal_coverage, resolve_must_cover_themes
+from .artifact_staging import read_selected_draft
+from .workflow_audit import WORKFLOW_SOURCE_PROPERTIES, inspect_workflow_science, resolve_workflow_source
+from .workflow_graph import validate_workflow_dag
+from .goal_alignment import assess_goal_coverage, assess_report_coverage, resolve_must_cover_themes
 from .definition_lock import assess_definition_fidelity, resolve_locked_definitions
 from .threshold_grounding import (
     assess_threshold_grounding,
@@ -43,6 +42,8 @@ from .analysis_mode import (
     MODE_PLAN,
     MODE_REVISE,
     current_mode,
+    experiment_artifact_ids,
+    resolved_adjudications,
     frozen_prereg_entries,
     run_authored_commitments,
     unaccounted_experiments,
@@ -57,24 +58,10 @@ from .research_questions import (
     state_expects_hypotheses,
 )
 
-_RESEARCH_PLAN_KEYWORDS = (
-    "experimental_design",
-    "computational_workflow",
-    "baselines",
-    "resource_estimates",
-    "risk_analysis",
-)
-_RESEARCH_PLAN_HEADER_SYNS: dict[str, tuple[str, ...]] = {
-    "experimental_design": ("experimental design", "experimental_design"),
-    "computational_workflow": (
-        "computational workflow",
-        "computational_workflow",
-        "计算工作流",
-        "计算流程",
-    ),
-    "baselines": ("baseline", "baselines"),
-    "resource_estimates": ("resource estimate", "resource_estimates"),
-    "risk_analysis": ("risk analysis", "risk_analysis"),
+_PLAN_CHECKS = {
+    "research_questions_covered_by_plan", "research_plan_complete", "computational_workflow_coherence",
+    "user_goal_coverage", "definition_fidelity", "comparison_protocol_complete",
+    "resource_feasibility", "cost_instrumentation",
 }
 
 # ── 两层判定（v2.1 P-QC2，2026-08-08）───────────────────────────────────
@@ -187,59 +174,6 @@ _HYPOTHESIS_ONLY_CHECKS = frozenset({
 # 漏掉"plan 轮里顺手裁决了上一批结果"这种真实情形。
 
 
-def _research_plan_workflow_ok(content: str) -> tuple[bool, str]:
-    """Check computational_workflow structure only (domain-agnostic).
-
-    Mechanical gate: mermaid + Step-ID task table with ≥1 auditable row + DAG.
-    Does NOT whitelist discipline-specific task names (DFT/phonon/…); whether the
-    chosen steps fit the research domain is for the reviewer Agent (review_spec).
-    """
-    lower = content.lower()
-    if "```mermaid" not in lower:
-        return False, "computational_workflow 缺少 mermaid 流程图 (```mermaid)"
-    if "flowchart" not in lower:
-        return False, "mermaid 块内缺少 flowchart 图"
-    if not re.search(
-        r"\|\s*step\s*id\s*\|",
-        content,
-        flags=re.IGNORECASE,
-    ):
-        return False, "computational_workflow 缺少逐步计算任务表 (| Step ID | ... |)"
-
-    stats: dict[str, Any] = {}
-    rows = parse_task_rows_for_science(content, stats=stats)
-    if not rows:
-        ignored = stats.get("non_workflow_tables_ignored", 0)
-        hint = (
-            f"（检测到 {ignored} 张非 workflow 表被忽略；请补一张含关键参数/产出/falsifier 列的任务表）"
-            if ignored
-            else "（未解析到含可追溯列的 workflow 任务表）"
-        )
-        return False, f"computational_workflow 无可审计任务行 {hint}"
-
-    syntax_ok, syntax_issues, _ = validate_mermaid_render_safe(content)
-    if not syntax_ok:
-        preview = "; ".join(syntax_issues[:3])
-        extra = f" (+{len(syntax_issues) - 3} more)" if len(syntax_issues) > 3 else ""
-        return False, f"mermaid 语法错误: {preview}{extra}"
-
-    dag_ok, dag_issues, dag_meta = validate_workflow_dag(content)
-    if not dag_ok:
-        preview = "; ".join(dag_issues[:3])
-        extra = f" (+{len(dag_issues) - 3} more)" if len(dag_issues) > 3 else ""
-        return False, f"workflow DAG 不一致: {preview}{extra}"
-
-    fork_n = len(dag_meta.get("fork_nodes") or [])
-    join_n = len(dag_meta.get("join_nodes") or [])
-    gate_n = len(dag_meta.get("gate_nodes") or [])
-    n_types = len({r.task_type for r in rows if r.task_type})
-    shape = f"rows={len(rows)} types={n_types} fork={fork_n} join={join_n} gate={gate_n}"
-    return True, f"computational_workflow 含 mermaid + 任务表 + DAG 一致 ({shape})"
-
-
-
-
-
 def _parse_json_block(content: str) -> dict[str, Any] | None:
     match = re.search(r"```json\s*(\{.*?\})\s*```", content, flags=re.DOTALL)
     if not match:
@@ -254,7 +188,9 @@ def _read_latest_artifact(state: State, artifact_type: str) -> dict[str, Any] | 
     arts = state.list_artifacts(artifact_type)
     if not arts:
         return None
-    return state.read_artifact(arts[-1]["id"])
+    identifier = arts[-1]["id"]
+    record = state.read_artifact(identifier)
+    return {**record, "id": identifier} if record else None
 
 
 def _project_expects_hypotheses(state: State) -> bool:
@@ -293,8 +229,11 @@ def _applicability(state: State) -> dict[str, str]:
     _, assignment_kind = assignment_for_state(state)
     selected = assigned_protocol(state)
     has_protocol = bool(selected or (authored and state.list_artifacts("pre_registration")))
+    requested = (state.hook_state.get("node_inputs") or {}).get("return_artifact")
     for name in _CHECK_NAMES:
-        if name == "prereg_frozen_and_registered" and assignment_kind != ASSIGNMENT_EXACT:
+        if name == "user_goal_coverage" and requested == "scientific_assessment":
+            skipped[name] = "This consultation addresses a manuscript question. Project-wide goal coverage is outside its scope."
+        elif name == "prereg_frozen_and_registered" and assignment_kind != ASSIGNMENT_EXACT:
             skipped[name] = "未选用需固定的协议。本地留存、外部登记及普通草案分别核对。"
         elif not has_protocol and name in { "research_questions_declared",
             "research_questions_covered_by_plan", "research_questions_not_restatement",
@@ -318,7 +257,8 @@ def _applicability(state: State) -> dict[str, str]:
     return skipped
 
 
-def _run_check(name: str, state: State) -> dict[str, Any]:
+def _run_check(name: str, state: State, coverage_report_path: str | None = None,
+               plan_record: dict | None = None) -> dict[str, Any]:
     passed, reasoning = False, "unknown check"
 
     if name == "research_questions_declared":
@@ -337,7 +277,7 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
         reasoning = str(report["reason"])
 
     elif name == "research_questions_covered_by_plan":
-        plan = (_read_latest_artifact(state, "research_plan") or {}).get("content") or ""
+        plan = (plan_record or {}).get("content") or ""
         report = assess_question_plan_coverage(latest_prereg_content(state), str(plan))
         passed = bool(report["passed"])
         reasoning = str(report["reason"])
@@ -428,54 +368,48 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
                 passed = True
                 reasoning = "analysis_research_overview 已保存"
 
-    elif name == "research_plan_complete":
-        rec = _read_latest_artifact(state, "research_plan")
-        if not rec:
-            reasoning = "缺少 research_plan"
-        else:
-            content = rec.get("content") or ""
-            lower = content.lower()
-            if all(kw in lower[:900] for kw in _RESEARCH_PLAN_KEYWORDS):
-                wf_ok, wf_reason = _research_plan_workflow_ok(content)
-                if wf_ok:
-                    passed = True
-                    reasoning = "Section Index 含五件套 + computational_workflow 完整"
-                else:
-                    reasoning = wf_reason
-            else:
-                headers = re.findall(r"^#{1,6}\s+.+?$", content, flags=re.MULTILINE)
-                header_blob = " ".join(headers).lower()
-                missing = [
-                    s for s, syns in _RESEARCH_PLAN_HEADER_SYNS.items()
-                    if not any(x in header_blob or x in lower for x in syns)
-                    and not (s == "baselines" and (
-                        "primary baseline" in lower or "why this baseline" in lower
-                    ))
-                ]
-                if missing:
-                    reasoning = f"research_plan 缺 section: {', '.join(missing)}"
-                else:
-                    wf_ok, wf_reason = _research_plan_workflow_ok(content)
-                    if wf_ok:
-                        passed = True
-                        reasoning = "五件套 section 可见 + computational_workflow 完整"
-                    else:
-                        reasoning = wf_reason
-
-    elif name == "computational_workflow_coherence":
-        rec = _read_latest_artifact(state, "research_plan")
-        if not rec:
-            reasoning = "缺少 research_plan"
-        else:
-            report = validate_workflow_science(rec.get("content") or "")
-            if report.ok:
-                passed = True
-                if report.warnings:
-                    reasoning = format_science_report(report)
-                else:
-                    reasoning = "computational_workflow 建模选择可追溯、跨步一致"
-            else:
-                reasoning = format_science_report(report)
+    elif name in {"research_plan_complete", "computational_workflow_coherence"}:
+        body = (plan_record or {}).get("content") or ""
+        if not body.strip():
+            return {"name": name, "passed": False, "reasoning": "No research plan was selected or published."}
+        ok, dag_issues, meta = validate_workflow_dag(body)
+        grouped = meta.get("grouped_steps", [])
+        diagrams = meta.get("text_diagrams", [])
+        scope = {}
+        notes = []
+        if grouped:
+            scope["grouped_steps"] = grouped
+            notes.append(f"Grouped steps ({', '.join(grouped)}) are present. "
+                         "Their individual dependencies cannot be verified from the table.")
+        if diagrams:
+            scope["text_diagrams"] = diagrams
+            if any(not report["fully_compared"] for report in diagrams):
+                notes.append("Only the listed direct diagram edges could be checked against the dependency table. "
+                             "Other diagram lines or table edges remain unverified.")
+        table_scope = ("Only the dependency table was checked; agreement with any separate diagram is unverified."
+                       if meta["table_only"] else "")
+        if name == "research_plan_complete":
+            if not meta["represented"]:
+                return {"name": name, "passed": None, "reasoning":
+                        "Dependencies are described without a machine-readable graph or dependency table. "
+                        "Scientific completeness needs a reading of the plan."}
+            return {"name": name, **scope, "passed": False if dag_issues else (None if notes else ok),
+                    "issues": dag_issues, "reasoning": "\n".join(dag_issues + notes)
+                    or table_scope or "No inconsistency detected in the represented dependencies. This check covers those dependencies only."}
+        observed = inspect_workflow_science(body)
+        if dag_issues:
+            issues = [issue for issue in observed["issues"] if issue["rule_id"] != "no_workflow_task_rows"]
+            issues.extend({"rule_id": "workflow_dependency", "severity": "error", "message": text} for text in dag_issues)
+            return {"name": name, **scope, "passed": False, "task_rows_audited": observed["task_rows_audited"],
+                    "issues": issues, "reasoning": "\n".join([issue["message"] for issue in issues] + notes)}
+        if not observed["task_rows_audited"]:
+            notes.append("No structured task rows could be inspected. The scientific workflow remains unverified.")
+            return {"name": name, **scope, "passed": None, "task_rows_audited": 0, "reasoning": "\n".join(notes)}
+        if notes and observed["passed"]:
+            return {"name": name, **scope, "passed": None, "task_rows_audited": observed["task_rows_audited"],
+                    "issues": observed["issues"], "reasoning": "\n".join(notes)}
+        return {"name": name, **scope, "passed": observed["passed"], "reasoning": "\n".join(filter(None, [observed["summary"], table_scope, *notes])),
+                "issues": observed["issues"], "task_rows_audited": observed["task_rows_audited"]}
 
     elif name == "not_conclusion_restatement":
         hif_rec = _read_latest_artifact(state, "hypothesis_innovation_report")
@@ -515,8 +449,37 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
 
     elif name == "user_goal_coverage":
         themes = resolve_must_cover_themes(state)
+        inputs = state.hook_state.get("node_inputs") or {}
+        requested = inputs.get("return_artifact")
+        plan_requested = (bool((plan_record or {}).get("audit_subject")) or requested == "research_plan"
+                          or (not requested and inputs.get("mode") == MODE_PLAN))
+        if coverage_report_path:
+            if requested == "research_plan":
+                return {"name": name, "passed": False, "reasoning":
+                        "This assignment requests plan coverage. A separate report cannot establish it."}
+            try:
+                report_text = read_selected_draft(state, coverage_report_path)
+            except (ValueError, OSError, ProjectWorkspaceError) as exc:
+                return {"name": name, "passed": False, "reasoning": str(exc)}
+            origin = {"kind": "report_file", "path": coverage_report_path, "sha256": sha256_text(report_text)}
+            return {"name": name, "subject": origin, **assess_report_coverage(themes, report_text)}
+        if not plan_requested and (requested == "analysis_report" or not plan_record):
+            own_reports = state.list_artifacts("analysis_report", own_only=True)
+            if len(own_reports) == 1:
+                identifier = own_reports[0]["id"]
+                rec = state.read_artifact(identifier) or {}
+                report_text = rec.get("content") or ""
+                origin = {
+                    "kind": "analysis_report",
+                    "artifact_id": identifier,
+                    "artifact_version": rec.get("version"),
+                    "sha256": sha256_text(report_text),
+                }
+                return {"name": name, "subject": origin, **assess_report_coverage(themes, report_text)}
+            return {"name": name, "passed": None, "reasoning":
+                    "Coverage is unverified. Select the actual written report with coverage_report_path, or submit the requested deliverable."}
         prereg = (_read_latest_artifact(state, "pre_registration") or {}).get("content") or ""
-        plan = (_read_latest_artifact(state, "research_plan") or {}).get("content") or ""
+        plan = (plan_record or {}).get("content") or ""
         overview = (
             (_read_latest_artifact(state, "analysis_research_overview") or {}).get("content")
             or ""
@@ -530,16 +493,15 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
     elif name == "definition_fidelity":
         locked = resolve_locked_definitions(state)
         prereg = (_read_latest_artifact(state, "pre_registration") or {}).get("content") or ""
-        plan = (_read_latest_artifact(state, "research_plan") or {}).get("content") or ""
+        plan = (plan_record or {}).get("content") or ""
         overview = (
             (_read_latest_artifact(state, "analysis_research_overview") or {}).get("content")
             or ""
         )
-        report = assess_definition_fidelity(
-            locked, prereg=str(prereg), plan=str(plan), overview=str(overview),
-        )
-        passed = bool(report["passed"])
-        reasoning = str(report["reason"])
+        report = assess_definition_fidelity(locked, prereg=str(prereg), plan=str(plan), overview=str(overview))
+        return {"name": name, "passed": report["passed"], "reasoning": report["reason"],
+                "missing_labels": report["missing_labels"], "conflicting_definitions": report["rewritten_definitions"],
+                "unverified_definitions": report["unverified_definitions"], "per_entry": report["per_entry"]}
 
     elif name == "threshold_grounding":
         falsifiers = collect_falsifiers_for_audit(state)
@@ -558,15 +520,18 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
             if "require_hetero_alignment" in ni:
                 force_hetero = bool(ni.get("require_hetero_alignment"))
         report = assess_comparison_protocol(
-            plan=inputs["plan"],
+            plan=(plan_record or {}).get("content") or "",
             prereg=inputs["prereg"],
             overview=inputs["overview"],
             claim_texts=inputs["claim_texts"],
             force_cross_task=force_cross,
             force_hetero=force_hetero,
         )
-        passed = bool(report["passed"])
-        reasoning = str(report["reason"])
+        if not report["applicable"]:
+            return {"name": name, "applicable": False, "passed": None, "reasoning": report["reason"]}
+        return {"name": name, "passed": None, "reasoning": report["reason"],
+                "scope": "comparison_documentation", "recognized_documentation": report["passed"] is True,
+                "unverified_fields": report["missing_fields"], "scientific_comparability": "unverified"}
 
     elif name == "resource_feasibility":
         inputs = collect_resource_feasibility_inputs(state)
@@ -575,13 +540,21 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
         if isinstance(ni, dict) and "require_resource_feasibility" in ni:
             force = bool(ni.get("require_resource_feasibility"))
         report = assess_resource_feasibility(
-            plan=inputs["plan"],
+            plan=(plan_record or {}).get("content") or "",
             prereg=inputs["prereg"],
             overview=inputs["overview"],
             claim_texts=inputs["claim_texts"],
             force=force,
         )
-        passed = bool(report["passed"])
+        if not report["applicable"]:
+            return {"name": name, "applicable": False, "passed": None, "reasoning": report["reason"]}
+        if not report["passed"]:
+            return {"name": name, "passed": None, "scope": "resource_documentation",
+                    "detected_resource_kinds": report["detected_kinds"], "unverified_resource_kinds": report["missing_kinds"],
+                    "resource_observations": [row for row in report["per_row"] if not row["passed"]],
+                    "reasoning": "The stated resource availability or fallback could not be verified from the text. "
+                    "Use actual permissions and allocations to decide whether the planned work is feasible."}
+        passed = True
         reasoning = str(report["reason"])
 
     elif name == "cost_instrumentation":
@@ -591,16 +564,25 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
         if isinstance(ni, dict) and "require_cost_instrumentation" in ni:
             force = bool(ni.get("require_cost_instrumentation"))
         report = assess_cost_instrumentation(
-            plan=inputs["plan"],
+            plan=(plan_record or {}).get("content") or "",
             prereg=inputs["prereg"],
             overview=inputs["overview"],
             claim_texts=inputs["claim_texts"],
             force=force,
         )
+        if not report["applicable"]:
+            return {"name": name, "applicable": False, "passed": None, "reasoning": report["reason"]}
+        if not report["passed"] and not report["unmapped_steps"]:
+            return {"name": name, "passed": None, "scope": "cost_documentation",
+                    "unverified_fields": report["missing_fields"], "reasoning":
+                    "Cost measurement could not be verified from the text. Interpret the measurement points, "
+                    "units and missing costs against the conclusions that actually use them."}
         passed = bool(report["passed"])
         reasoning = str(report["reason"])
 
     elif name == "experiment_results_accounted":
+        if not experiment_artifact_ids(state, results_only=True):
+            return {"name": name, "passed": None, "applicable": False, "reasoning": "No experimental results to account for."}
         unaccounted = unaccounted_experiments(state)
         if not unaccounted:
             passed = True
@@ -615,7 +597,10 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
             )
 
     elif name == "adjudication_evidence_resolvable":
-        bad = unresolvable_adjudication_evidence(state)
+        decisions = resolved_adjudications(state)
+        if not decisions:
+            return {"name": name, "passed": None, "applicable": False, "reasoning": "No resolved adjudications to verify."}
+        bad = unresolvable_adjudication_evidence(state, decisions)
         if not bad:
             passed = True
             reasoning = "所有 supported/refuted 裁决的 evidence 都指向真实产物或 run"
@@ -632,10 +617,28 @@ def _run_check(name: str, state: State) -> dict[str, Any]:
     return {"name": name, "passed": passed, "reasoning": reasoning}
 
 
+def _requested_observations(state: State, inputs: dict, *, include_goal_coverage: bool) -> list[str]:
+    """Keep the assignment's explicit checks when choosing task-scoped defaults."""
+    names = []
+    if include_goal_coverage and resolve_must_cover_themes(state):
+        names.append("user_goal_coverage")
+    if resolve_locked_definitions(state):
+        names.append("definition_fidelity")
+    if inputs.get("require_comparison_protocol") or inputs.get("require_hetero_alignment"):
+        names.append("comparison_protocol_complete")
+    if inputs.get("require_resource_feasibility"):
+        names.append("resource_feasibility")
+    if inputs.get("require_cost_instrumentation"):
+        names.append("cost_instrumentation")
+    return names
+
+
 async def _validate_analysis_outputs(
     state: State,
     checks: list[str] | None = None,
-    save_report: bool = True,
+    save_report: bool | None = None,
+    workflow_source: dict[str, Any] | None = None,
+    coverage_report_path: str | None = None,
     **_: Any,
 ) -> dict[str, Any]:
     # check 名的合法集由 parameters_schema 的 items.enum 声明，派发口核取值。
@@ -645,9 +648,70 @@ async def _validate_analysis_outputs(
         "hypothesis_innovation_assessed", "hif_plausibility_gate", "research_questions_value_assessed",
     }]
 
-    mode = current_mode(state)
+    if coverage_report_path:
+        if checks and "user_goal_coverage" not in checks:
+            return {"status": "error", "error": "coverage_report_path selects the report for user_goal_coverage."}
+        if not checks:
+            names = ["user_goal_coverage"]
+    report_heads = (state.artifact_head(item["id"]) for item in state.list_artifacts("analysis_report", own_only=True))
+    completed_assessment = any(head and head.metadata.get("record") == "scientific_assessment" for head in report_heads)
     authored = run_authored_commitments(state)
-    skipped = _applicability(state)
+    subject = None
+    inputs = state.hook_state.get("node_inputs") or {}
+    requested = inputs.get("return_artifact")
+    if workflow_source is not None:
+        if not isinstance(workflow_source, dict) or set(workflow_source) - WORKFLOW_SOURCE_PROPERTIES.keys():
+            return {"status": "error", "error": "Use content, draft_path or artifact_id with artifact_version for workflow_source."}
+        if not checks:
+            names = ["computational_workflow_coherence"]
+            if coverage_report_path:
+                names.append("user_goal_coverage")
+            plan_goals = requested != "analysis_report" and requested != "scientific_assessment"
+            names.extend(n for n in _requested_observations(state, inputs, include_goal_coverage=plan_goals) if n not in names)
+        plan_checks = _PLAN_CHECKS - {"user_goal_coverage"} if coverage_report_path else _PLAN_CHECKS
+        if not set(names) & plan_checks:
+            return {"status": "error", "error": "Include a check that inspects the selected plan."}
+        try:
+            selected_body, subject = resolve_workflow_source(state, **workflow_source)
+        except (ValueError, OSError, ProjectWorkspaceError) as exc:
+            return {"status": "error", "error": str(exc)}
+        plan_record = {"content": selected_body, "audit_subject": subject}
+    else:
+        plan_record = _read_latest_artifact(state, "research_plan")
+        if not checks and not coverage_report_path:
+            # Keep diagnostics of prior phases out of a current report/consultation.
+            report_task = inputs.get("return_artifact") in {"analysis_report", "scientific_assessment"}
+            requested_plan = inputs.get("return_artifact") == "research_plan" or inputs.get("mode") == MODE_PLAN
+            if report_task or (not plan_record and not requested_plan):
+                names = [n for n in names if n not in _PLAN_CHECKS or n == "user_goal_coverage"]
+            if report_task or not state.list_artifacts("analysis_research_overview"):
+                names = [n for n in names if n != "research_overview_present"]
+            if requested_plan and not report_task and plan_record and not authored:
+                names = ["computational_workflow_coherence"]
+            elif completed_assessment and not requested_plan:
+                # Project-wide plan style probes are not the next stage of an
+                # experiment reassessment. Explicit checks remain available.
+                names = [n for n in names if n not in _PLAN_CHECKS]
+            current_goals = requested in {"research_plan", "analysis_report"} or (requested_plan and not report_task)
+            names.extend(n for n in _requested_observations(state, inputs, include_goal_coverage=current_goals) if n not in names)
+        selected_names = set(names) & _PLAN_CHECKS
+        if coverage_report_path or inputs.get("return_artifact") == "analysis_report":
+            selected_names.discard("user_goal_coverage")
+        if plan_record and selected_names:
+            # Pin and verify an implicit head in the same way as an explicit version.
+            try:
+                body, subject = resolve_workflow_source(
+                    state, artifact_id=plan_record["id"], artifact_version=plan_record["version"])
+            except (ValueError, OSError, ProjectWorkspaceError) as exc:
+                return {"status": "error", "error": str(exc)}
+            plan_record = {**plan_record, "content": body}
+    if save_report is None:
+        plan_only = subject is not None and set(names) <= _PLAN_CHECKS
+        save_report = workflow_source is None and not coverage_report_path and not plan_only
+
+    mode = current_mode(state)
+    applicability = _applicability(state)
+    skipped = {name: applicability[name] for name in names if name in applicability}
 
     results: list[dict[str, Any]] = []
     for n in names:
@@ -659,19 +723,26 @@ async def _validate_analysis_outputs(
                 "reasoning": "n/a —— " + skipped[n],
             })
             continue
-        row = _run_check(n, state)
-        row["applicable"] = True
+        row = _run_check(n, state, coverage_report_path, plan_record)
+        row.setdefault("applicable", True)
+        if subject and n in _PLAN_CHECKS and not (n == "user_goal_coverage" and coverage_report_path):
+            row.setdefault("subject", subject)
+        if not row["applicable"]:
+            skipped[n] = row["reasoning"]
         results.append(row)
 
     for r in results:
         r["tier"] = "observation"
     failed = [r["name"] for r in results
-              if not r["passed"]]
+              if r["passed"] is False]
     advisory_failed = [r["name"] for r in results
-                       if not r["passed"] and r["name"] in _ADVISORY_CHECKS]
-    passed_all = len(failed) == 0
+                       if r["passed"] is False and r["name"] in _ADVISORY_CHECKS]
+    unverified = [r["name"] for r in results if r["passed"] is None and r["applicable"]]
+    passed_all = False if failed else (None if unverified or not any(r.get("applicable") for r in results) else True)
 
     report_body = {
+        **({"subject": subject} if subject is not None else {}),
+        "unverified_checks": unverified,
         "passed": passed_all, "workflow_blocking": False,
         "mode": mode,
         "authored_new_commitments": authored,
@@ -703,7 +774,7 @@ async def _validate_analysis_outputs(
             if not r.get("applicable", True):
                 mark = "–"
             else:
-                mark = "✓" if r["passed"] else "✗"
+                mark = "?" if r["passed"] is None else ("✓" if r["passed"] else "✗")
             lines.append(f"- {mark} **{r['name']}** [{r['tier']}]: {r['reasoning']}")
         content = (
             "\n".join(lines)
@@ -713,7 +784,7 @@ async def _validate_analysis_outputs(
         )
         summary_flags = {
             "analysis_output_validation_passed": passed_all,
-            **{r["name"]: bool(r["passed"]) for r in results},
+            **{r["name"]: r["passed"] for r in results},
         }
         saved = save_analysis_singleton(
             state,
@@ -738,20 +809,22 @@ async def _validate_analysis_outputs(
             f"✅ 节点内自检通过（mode={mode}；"
             f"{len(results) - len(skipped)} 项已审，{len(skipped)} 项本轮不适用）。"
         )
+    elif passed_all is None:
+        msg = "部分或全部诊断无法据当前材料机械核实。可按正文和证据审读，无须仅为检查器改写格式。"
     else:
         msg = (
             f"⚠️ 观察到 {len(failed)} 项问题（{', '.join(failed)}）。"
             "保留实际失败及其影响；可修复实质错误，或附具体局限交付，不要求为结束工作重跑。"
         )
-    if advisory_failed:
-        msg += (
-            f"\n△ 另有 {len(advisory_failed)} 项结构质量问题"
-            f"（{', '.join(advisory_failed)}）—— 不拦完成；顺手能修就修，"
-            "修不动会随验证报告交给 reviewer 作修订项。"
-        )
+    if unverified:
+        msg += " 文字匹配未覆盖的观察可随已交成果留存。仅在发现影响设计或推断的证据时重开研究；无需重存计划或重跑自检。"
 
+    if completed_assessment and not failed:
+        msg += " 科学复判已登记。可以交付复判和局限；本次自检没有发现要求改变该计划的证据。"
     return {
         "status": "success",
+        **({"subject": subject} if subject is not None else {}),
+        "unverified_checks": unverified,
         "passed": passed_all, "workflow_blocking": False,
         "mode": mode,
         "results": results,
@@ -788,7 +861,13 @@ register_tool(
                         "resource_feasibility / cost_instrumentation）"
                     ),
                 },
-                "save_report": {"type": "boolean", "default": True},
+                "coverage_report_path": {"type": "string", "description": "Evaluate goal coverage on the actual analysis report file, including a draft awaiting publication. Can accompany workflow_source to check a report and a plan independently in one call."},
+                "workflow_source": {
+                    "type": "object", "properties": WORKFLOW_SOURCE_PROPERTIES,
+                    "additionalProperties": False,
+                    "description": "Select exact plan bytes for one or more plan checks. Without named checks, examines represented dependencies and task rows. Drafts, inline text, and explicit published versions are supported. Read-only by default.",
+                },
+                "save_report": {"type": "boolean", "description": "Save a validation report. Plan- and report-targeted checks are read-only by default, including the current published plan. Project-wide diagnostics save their report by default."},
             },
         },
         allowed_node_types=["analysis"],

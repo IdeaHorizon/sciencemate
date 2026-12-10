@@ -16,7 +16,7 @@ from shared.lib.external_content import frame_payload
 from .tools.w_brief import load_brief
 from .tools.w_claims import _read_selector, build_final_claim_targets
 from .tools.w_common import paper_dir, read_json
-from .tools.w_project import author_project_navigation
+from .tools.w_project import author_project_navigation, project_spec
 from .source_context import remember_source_reads, project_source_context, project_live_source_duplicates
 
 
@@ -50,6 +50,7 @@ def _current_working_context(ctx: HookContext):
     paper = paper_dir(state)
     brief = load_brief(state) or {}
     active = state.hook_state.get("writing_active_claim_context") or {}
+    snapshot_project = project_spec(state)
     snapshot = {
         "project": author_project_navigation(state),
         "research_guidance_used": state.hook_state.get("writing_research_guidance") or [],
@@ -71,7 +72,7 @@ def _current_working_context(ctx: HookContext):
         stage = work.get("stage")
         next_work = {
             "author_draft": "A first successful submit_manuscript save or render_manuscript yields to the independent scientific read, then returns its opinion to this same author. A render is a concrete draft, not scientific approval.",
-            "author_revision": "Read the actual scientific opinion and Analysis reasoning/evidence; make evidence-backed corrections or rebuttals across the whole paper. After actually handling this revision, submit_manuscript(finish_author_segment=true) saves it and hands it to final-page work; ordinary exports remain checkpoints. Do not restart the task or repeat audits for approval.",
+            "author_revision": "Read the actual scientific opinion and Analysis reasoning/evidence; make evidence-backed corrections or rebuttals across the whole paper. After actually handling this revision, submit_manuscript(finish_author_segment=true) saves it for the independent final argument assessment and then final-page work; ordinary exports remain checkpoints. Do not restart the task or repeat audits for approval.",
             "layout_revision": "Address concrete final-page problems and preserve scientific limits. submit_manuscript(finish_author_segment=true) saves this completed layout work and returns; ordinary exports remain available. A visual opinion is not a scientific verdict and no score/pass is required.",
             "author_followup": "Complete the explicitly requested follow-up within this same complete owner; retain genuine earlier science and visual observations without declaring unknowns settled.",
             "final_repair": "Address the remaining evidence-backed questions in the final opinion and Analysis answer. Update every affected passage, save the actual export, and hand it to the independent read of the changed subject.",
@@ -95,10 +96,14 @@ def _current_working_context(ctx: HookContext):
     # A local edit or a short abstract excerpt must not become the paper's scope.
     snapshot["whole_argument_navigation"] = _bounded_navigation(
         state.hook_state.get("writing_argument_navigation") or {})
-    from shared.lib.scientific_assessments import for_caller
-    answers = for_caller(state)
-    if answers:
-        snapshot["scientific_assessment_navigation"] = _bounded_navigation(answers[-8:])
+    from shared.lib.scientific_assessments import for_author_revision
+    answers = for_author_revision(state)
+    direct = [answer for answer in answers if not answer.get("assignment")]
+    if direct and len(direct) < len(answers):
+        snapshot["prior_scientific_assessments"] = [
+            {key: answer[key] for key in ("artifact_id", "version", "content_hash")} for answer in direct]
+    elif direct:
+        snapshot["scientific_assessment_navigation"] = _bounded_navigation(direct[-8:])
     visual = state.hook_state.get("writing_visual_inspection") or {}
     if visual:
         snapshot["final_visual_navigation"] = {key: visual.get(key) for key in (
@@ -268,6 +273,19 @@ def _current_working_context(ctx: HookContext):
             snapshot["review_navigation"]["concern_index"] = review_navigation["concern_index"]
         rendered = json.dumps(frame_payload(snapshot, via="resources", source="current author working files"),
                               ensure_ascii=False, default=str)
+    from .revision_context import author_revision_context
+    comparison = author_revision_context(state, targets, snapshot_project, answers=answers)
+    if comparison:
+        # Keep the source comparison usable even after the main context has been shortened.
+        rendered += "\nAuthor revision sources (quoted data):\n" + json.dumps(
+            frame_payload(comparison, via="resources", source="current and earlier manuscript passages"),
+            ensure_ascii=False, default=str)
+    from .tools.w_comparison_evidence import author_comparisons, author_comparison_notice
+    numerical = author_comparison_notice(author_comparisons(state, answers))
+    if numerical:
+        rendered += "\nNumerical comparisons in the current manuscript (quoted sources):\n" + json.dumps(
+            frame_payload(numerical, via="resources", source="current comparison passages and Analysis-observed files"),
+            ensure_ascii=False)
     state.append_transcript("writing_current_context_refreshed", turn=ctx.turn,
                             context_sha256=hashlib.sha256(rendered.encode()).hexdigest(),
                             target_ids=[target["id"] for target in chosen[:4]],

@@ -224,22 +224,54 @@ function foldChildIntoItsDispatchLine(items: RunTimelineItem[]): RunTimelineItem
   }
 
   // Older events lacked the child's dispatch id. Within a parent's timeline,
-  // use the latest matching announcement before the child's first step.
-  // The child start can be ingested before the parent's announcement.
-  for (const item of children) {
+  // prefer the latest matching announcement before the child's first step.
+  // When the child subprocess logs `run.started` slightly BEFORE the parent logs
+  // `node.dispatched` (observed in real sessions where child starts at seq N and
+  // parent's dispatch record lands at seq N+5 without `parentDispatchId`), also
+  // match the earliest unassigned `node.dispatched` right after the child start
+  // (before the next child dispatch of the same nodeType) so we never leave an
+  // orphaned "已派发" ghost next to a real child card.
+  for (let idx = 0; idx < children.length; idx += 1) {
+    const item = children[idx];
     const { step } = item;
     if (assigned.has(step) || step.dispatchIds?.length) continue;
     const adjacent = items[items.indexOf(item) - 1];
     const nodeType = childNodeTypeOf(step);
-    const line = lines.findLast((line) =>
-      !repeated.has(line) && line.sequence <= step.sequence
+    const sameParent = (line: Extract<RunTimelineItem, { kind: "said" }>) =>
+      !repeated.has(line)
+      && !line.child
       && canonicalNodeType(line.said.aboutNodeType) === nodeType
-      && (!step.parentRunId || !line.said.runId || step.parentRunId === line.said.runId)
+      && (!step.parentRunId || !line.said.runId || step.parentRunId === line.said.runId);
+
+    const beforeLine = lines.findLast((line) =>
+      sameParent(line)
+      && line.sequence <= step.sequence
       && (Boolean(line.said.dispatch) || line === adjacent),
     );
-    if (!line || line.child) continue;
-    line.child = step;
-    assigned.add(step);
+    if (beforeLine) {
+      beforeLine.child = step;
+      assigned.add(step);
+      continue;
+    }
+
+    // Fallback for out-of-order ingestion where `node.dispatched` arrived right
+    // after `run.started` without `parentDispatchId`. Bound the search before the
+    // next child of the same nodeType so we never steal a later dispatch.
+    const nextSameTypeChild = children.slice(idx + 1).find((candidate) =>
+      childNodeTypeOf(candidate.step) === nodeType
+      && (!step.parentRunId || !candidate.step.parentRunId || step.parentRunId === candidate.step.parentRunId),
+    );
+    const upperBound = nextSameTypeChild ? nextSameTypeChild.sequence : Number.POSITIVE_INFINITY;
+    const afterDispatch = lines.find((line) =>
+      sameParent(line)
+      && Boolean(line.said.dispatch)
+      && line.sequence > step.sequence
+      && line.sequence < upperBound,
+    );
+    if (afterDispatch) {
+      afterDispatch.child = step;
+      assigned.add(step);
+    }
   }
   return items.filter((item) => !repeated.has(item) && (item.kind !== "child" || !assigned.has(item.step)));
 }

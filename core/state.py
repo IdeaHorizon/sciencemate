@@ -127,6 +127,7 @@ class State:
     session_id: str | None = None            # 平台 Session；run-local 状态隔离键
     # App Server freezes these before dispatch. Containers are disposable
     # materializations; child states inherit this capability unchanged.
+    research_deadline: dict | None = None  # App Server froze UTC times for this task.
     platform_attempt_id: str | None = None
     sandbox_manifest: dict[str, Any] | None = None
     sandbox_manifest_hash: str | None = None
@@ -357,7 +358,7 @@ class State:
                       provenance: dict | None = None,
                       amendment_reason: str | None = None,
                       _write_capability: object | None = None,
-                      _body_format: str | None = None) -> dict:
+                      _body_format: str | None = None, plan_change: dict | None = None) -> dict:
         """provenance=None → 本 run 自己产的（默认，行为同以前）。
 
         转发/回填/导入的调用方**必须**传 —— 否则接收方会被记成产出方，
@@ -463,23 +464,6 @@ class State:
                 "by_run_id": self.run_id,
                 "diff": diff,
             }
-            try:
-                self.append_transcript(
-                    "artifact_amended", artifact_id=artifact_id,
-                    from_version=existing.version, to_version=existing.version + 1,
-                    reason=reason[:300] if reason else None,
-                    changed_metadata_keys=diff.get("changed_metadata_keys"),
-                    content_changed=diff.get("content_changed"),
-                )
-            except OSError:
-                pass
-        elif existing is not None:
-            # 普通覆盖：账本记版本，run 内快照留给 /undo（随 run 生灭）。
-            self.hook_state["_last_artifact_overwrite"] = {
-                "artifact_id": artifact_id,
-                "version": existing.version,
-                "at": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f"),
-            }
         # 产出方身份（issue #202）：调用方显式传的 > 修订时保留的原产出方 > 本 run。
         prov = (provenance if isinstance(provenance, dict)
                 else preserved_provenance if preserved_provenance is not None
@@ -491,12 +475,32 @@ class State:
             created_at=self._next_artifact_timestamp(), provenance=prov,
             produced_by_node_type=_by_node, produced_by_run_id=_by_run,
             by_node=self.node_type, by_run=self.run_id, amendment=amendment,
-            body_format=_body_format,
+            body_format=_body_format, plan_change=plan_change,
         )
+        if not record.get("reused"):
+            if amendment:
+                try:
+                    self.append_transcript("artifact_amended", artifact_id=artifact_id,
+                        from_version=amendment["from_version"], to_version=record["version"],
+                        reason=(amendment["reason"] or "")[:300] or None,
+                        changed_metadata_keys=amendment["diff"].get("changed_metadata_keys"),
+                        content_changed=amendment["diff"].get("content_changed"))
+                except OSError:
+                    pass
+            elif existing is not None:
+                self.hook_state["_last_artifact_overwrite"] = {
+                    "artifact_id": artifact_id, "version": int(record["version"]) - 1,
+                    "at": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")}
         head = store.head(artifact_id)
         path = store.abs_path(head) if head is not None else directory / artifact_id
-        return {"id": artifact_id, "path": self._artifact_display_path(path),
-                "version": int(record.get("version") or 1)}
+        result = {"id": artifact_id, "path": self._artifact_display_path(path),
+                  "version": int(record.get("version") or 1)}
+        if artifact_type == "manuscript" and record.get("reused"):
+            result["reused"] = True
+        if artifact_type == "research_plan":
+            result.update(reused=bool(record.get("reused")), content_hash=record["content_hash"],
+                          plan_revision=record["metadata"].get("plan_revision", {"kind": "unclassified"}))
+        return result
 
     def mark_frozen(self, artifact_id: str, metadata_patch: dict | None = None,
                     *, frozen_at: str | None = None, expected_version: int | None = None,
@@ -549,13 +553,17 @@ class State:
         return {"status": "success", "artifact_id": artifact_id,
                 "restored_version": wanted, "version": restored.get("version")}
 
-    def artifact_versions(self, artifact_id: str) -> list[dict]:
+    def artifact_versions(self, artifact_id: str, *, only_version: int | None = None) -> list[dict]:
         """一个身份的全部已知版本，版本号升序（末位 = head）。旧版正文来自
         run 内快照或 git 历史；找不到时 content 为空但 content_hash 永远在。"""
         for store in self._stores():
-            if store.head(artifact_id) is not None:
-                return store.versions(artifact_id)
+            if store.head(artifact_id, include_saves=False) is not None:
+                return store.versions(artifact_id, only_version=only_version)
         return []
+
+    def artifact_version(self, artifact_id: str, version: int) -> dict | None:
+        """Read one deposited revision without opening the other historical bodies."""
+        return next(iter(self.artifact_versions(artifact_id, only_version=version)), None)
 
     def latest_frozen_artifact(self, artifact_id: str) -> dict | None:
         """这个身份最新的**冻结**版本。head 若冻结就是它自己；从未冻结 → None。
@@ -582,10 +590,10 @@ class State:
         except ValueError:
             return str(path)
 
-    def _artifact_head(self, reference: str):
+    def _artifact_head(self, reference: str, *, include_saves: bool = True):
         stores = self._stores()
         for store in stores:
-            head = store.head(reference)
+            head = store.head(reference, include_saves=include_saves)
             if head is not None:
                 return store, head
         # Exact registered file paths are another spelling of the same native
@@ -602,12 +610,33 @@ class State:
         return candidates[0] if candidates else None
 
     def resolve_artifact_id(self, reference: str) -> str | None:
-        selected = self._artifact_head(reference)
+        selected = self._artifact_head(reference, include_saves=False)
         return selected[1].artifact_id if selected else None
 
     def read_artifact(self, artifact_id: str) -> dict | None:
-        selected = self._artifact_head(artifact_id)
-        return selected[0].record(selected[1].artifact_id) if selected else None
+        selected = self._artifact_head(artifact_id, include_saves=False)
+        record = selected[0].record(selected[1].artifact_id) if selected else None
+        if record and record.get("latest_delivery_observation"):
+            # Keep the regular reader's last known review/quality facts current.
+            # A peer examines the immutable subject identified by its native stamp.
+            from .artifact_delivery import delivery_metadata
+            if self.node_type != "_reviewer":
+                record["metadata"] = delivery_metadata(record)
+                record["delivery_observation_at"] = record["latest_delivery_observation"]["created_at"]
+            record.pop("latest_delivery_observation")
+        return record
+
+    def read_deposited_artifact(self, artifact_id: str) -> dict | None:
+        record = self.read_artifact(artifact_id)
+        if not record or not record.get("delivery_observation_at"):
+            return record
+        selected = self._artifact_head(artifact_id, include_saves=False)
+        original = selected[0].record(selected[1].artifact_id) if selected else None
+        if original and original["version"] == record["version"] and original["content_hash"] == record["content_hash"]:
+            original.pop("latest_delivery_observation", None)
+            return original
+        return next((r for r in reversed(self.artifact_versions(artifact_id))
+                     if r["version"] == record["version"] and r["content_hash"] == record["content_hash"]), None)
 
     def find_artifact_path(self, artifact_id: str) -> Path | None:
         """artifact 正文文件的落盘路径。
@@ -616,7 +645,7 @@ class State:
         算。搜索顺序与 `read_artifact` 完全一致："读到的是哪一份"和"路径指向
         哪一份"必须是同一个答案。
         """
-        selected = self._artifact_head(artifact_id)
+        selected = self._artifact_head(artifact_id, include_saves=False)
         return selected[0].abs_path(selected[1]) if selected else None
 
     def list_artifacts(self, artifact_type: str | None = None,
@@ -660,6 +689,13 @@ class State:
                     "name": head.name or head.artifact_id,
                     "owner_node": head.produced_by_node_type,
                 }
+                if (own_only and self.node_type in {"experiment", "observation", "derivation"}
+                        and (self.hook_state.get("node_inputs") or {}).get("study_comparison")
+                        and head.saves[-1].get("by_run") == self.run_id):
+                    from core.ledger import sha256_text
+                    content = store._read_content(head)
+                    if content is not None and sha256_text(content) == head.sha256:
+                        entry.update(version=head.version, content_hash=head.sha256)
                 rows.append(((head.created_at or "", head.artifact_id), entry))
         rows.sort(key=lambda item: item[0])
         return [entry for _, entry in rows]
@@ -818,6 +854,8 @@ class State:
     #:
     #: 盖在 `append_transcript` 这个**唯一出口**上，一处盖全。
     submission_id: str = ""
+    # An unattended assignment can span several turns and an in-flight steering message.
+    unattended_submission_id: str = ""
 
     @property
     def planned_stop_policy_id(self) -> str | None:
@@ -849,6 +887,8 @@ class State:
         # 不覆盖调用方显式给的值：子节点 run 可能在转述父级的提交。
         if self.submission_id and "submission_id" not in record:
             record["submission_id"] = self.submission_id
+        if self.unattended_submission_id and self.unattended_submission_id != self.submission_id:
+            record["work_submission_id"] = self.unattended_submission_id
         # run 目录此前由 artifacts_dir 属性顺手建出来；现在没有那个副作用，
         # 记录事件的一方自己保证目录在。
         self.transcript_path.parent.mkdir(parents=True, exist_ok=True)

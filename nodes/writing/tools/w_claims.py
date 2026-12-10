@@ -229,6 +229,86 @@ def build_final_claim_targets(state: Any, *, render: dict | None = None) -> list
     return list({target["id"]: target for target in targets}.values())
 
 
+def repeated_revision_wording(current, earlier):
+    """Locate old wording that disappeared from a summary but survives elsewhere in the manuscript."""
+    from collections import defaultdict
+
+    # Keep character offsets, including for unsegmented Chinese/Japanese text.
+    words = re.compile(r"[\u3400-\u9fff]|(?:(?![\u3400-\u9fff])[^\W_])+")
+    width = 8
+    decimal = re.compile(r"(?<![0-9.])\d+\.\d+(?![0-9.])")
+    central = {"abstract", "conclusion", "formal_statement", "title"}
+
+    def group(row):
+        location = row.get("location") or {}
+        return location.get("path"), location.get("kind")
+
+    def spans(row):
+        source = row.get("text") or ""
+        masked = _mask_comments(source)
+        matches = list(words.finditer(masked))
+        values = [m.group().casefold() for m in matches]
+        for i in range(len(values) - width + 1):
+            yield tuple(values[i:i + width]), matches[i].start(), matches[i + width - 1].end()
+        # Authors often rephrase the same numerical comparison. Keep a pair
+        # together only in a short passage; a single number has many unrelated uses.
+        numbers = list(decimal.finditer(masked))
+        for left, right in zip(numbers, numbers[1:]):
+            between = masked[left.end():right.start()]
+            if len(between) <= 75 and "\n\n" not in between and left.group() != right.group():
+                yield ("decimal_pair", left.group(), right.group()), left.start(), right.end()
+
+    current_ids = {r.get("id") for r in current}
+    edited = [r for r in earlier if r.get("id") and r["id"] not in current_ids and group(r)[1] in central]
+    if not edited:
+        return []
+    changed = {group(r) for r in edited}
+    surviving = defaultdict(set)
+    for row in current:
+        if group(row) in changed:
+            surviving[group(row)].update(key for key, _, _ in spans(row))
+    removed = {}
+    for row in edited:
+        origin = group(row)
+        if origin not in surviving:
+            continue
+        for key, _, _ in spans(row):
+            if key not in surviving[origin]:
+                removed.setdefault(key, origin)
+    # A local correction can also change the identity of a 3,600-character
+    # excerpt that still contains another copy of the old claim. Recognize
+    # wording already printed at that destination, without flagging new prose.
+    prior_by_location = defaultdict(set)
+    for row in earlier:
+        prior_by_location[group(row)].update(key for key, _, _ in spans(row) if key in removed)
+    candidates = []
+    for row in current:
+        if not row.get("id") or not group(row)[0] or not prior_by_location[group(row)]:
+            continue
+        best = None
+        start = stop = 0
+        origin = None
+        for key, left, right in spans(row):
+            found = removed.get(key)
+            if found is None or found == group(row) or key not in prior_by_location[group(row)]:
+                origin = None
+                continue
+            numerical = key[0] == "decimal_pair"
+            if numerical or found != origin or left > stop or left < start:
+                start = left
+            origin, stop = found, right
+            if best is None or stop - start > best[1] - best[0]:
+                best = start, stop, origin, numerical
+        if best:
+            left, right, source_group, numerical = best
+            loc = row["location"]
+            candidates.append((right - left, {"target_id": row["id"], "path": loc["path"],
+                "line": (loc.get("start_line") or 1) + row["text"].count("\n", 0, left),
+                "quote": row["text"][left:min(right, left + 240)], "revised_in": list(source_group),
+                "match_kind": "nearby_decimal_values" if numerical else "repeated_words"}))
+    return [item for _, item in sorted(candidates, key=lambda pair: -pair[0])[:6]]
+
+
 def revision_claim_readback(current_targets: list[dict], previous_targets: list[dict], previous_checks: list[dict]) -> dict:
     """Locate identical wording in the revised manuscript; adjudication still needs evidence."""
     previous = {(row.get("target_id") or row.get("id")): row for row in previous_targets if row.get("sha256")}
@@ -414,6 +494,10 @@ def read_claim_context(state: Any, *, question: str = "", targets: list | None =
             except (ValueError, KeyError, TypeError, OSError, UnicodeError) as exc:
                 result["reading_errors"].append({"collection": collection, "selector": selector,
                                                  "error": f"{type(exc).__name__}: {exc}"})
+    from .w_comparison_evidence import claim_comparisons
+    comparisons = claim_comparisons(state)
+    if comparisons:
+        result["numerical_comparisons"] = comparisons
     argument = paper_dir(state) / "argument.md"
     if not reviewer and include_argument and argument.is_file() and remaining >= 1000:
         try:

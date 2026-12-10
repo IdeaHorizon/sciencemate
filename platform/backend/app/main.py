@@ -12,6 +12,7 @@ from alembic.config import Config as AlembicConfig
 from alembic.script import ScriptDirectory
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError
 
 from app.api.router import api_router
@@ -20,8 +21,10 @@ from app.database import is_sqlite_busy
 from app.services.say import in_both_languages
 from app.core.logging import get_logger, setup_logging
 from app.middleware import RequestBodyCapMiddleware, RequestLoggingMiddleware, database_read_busy
+from app.services.project_repository import WorkspaceCatalogueError
 from app.services.remote_relay import PersonalProjectsRelay, RuntimeAuthentication
 from app.services.remote_servers import register_provider
+from app.services.user_interface import language_on_screen
 from app import assembly
 
 logger = get_logger("app")
@@ -166,7 +169,7 @@ def stranded_by_root(configured: Path, recorded: Iterable[str | None]) -> dict[s
     return stranded
 
 
-async def _refuse_to_serve_where_the_data_is_not() -> None:
+async def _refuse_to_serve_where_the_data_is_not() -> set[str]:
     """配置指的根 ≠ 数据实际所在的根，就不许起。
 
     ## 这道闸挡的是什么
@@ -203,6 +206,8 @@ async def _refuse_to_serve_where_the_data_is_not() -> None:
     确实要搬（换机器、换盘、合并两处），走
     `scripts/relocate_project_data.py` —— 它搬目录、`git worktree repair`、
     并改写这一列。报错里直接给出这条命令，不让人只能去猜。
+
+    返回工作区索引暂不可读的项目。这些会话的路径仍要位于已配置的数据根内。
     """
     from sqlalchemy import text
 
@@ -231,41 +236,54 @@ async def _refuse_to_serve_where_the_data_is_not() -> None:
         # 连不上库、表还没建（全新部署跑 alembic 之前）都不是"根不对"。别把
         # 别的病伪装成这一个 —— 那正是本文件另一道闸的教训。
         logger.info("Could not read recorded worktree roots; skipping data-root check")
-        return
+        return set()
 
     from app.services.project_repository import get_project_repository
 
     repository = get_project_repository()
     default_paths = []
-    custom_stranded: dict[str, int] = {}
-    catalogues = {}
+    stranded: dict[str, int] = {}
+    catalogues: dict[str, dict | None] = {}
     for project_id, session_id, path in recorded:
         project = repository.project_path(project_id)
+        if project_id not in catalogues:
+            try:
+                catalogues[project_id] = (
+                    repository.workspace_catalogue(project_id).read() if (project / ".git").is_dir() else {}
+                )
+            except WorkspaceCatalogueError:
+                logger.exception("Could not read the workspace catalogue for project %s", project_id)
+                catalogues[project_id] = None
+
         recorded_path = Path(path).resolve()
         if recorded_path == project.resolve():
             continue
         custom = repository.locations.custom_root(project_id)
-        if project_id not in catalogues:
-            catalogues[project_id] = (
-                repository.workspace_catalogue(project_id).read() if (project / ".git").is_dir() else {}
-            )
         catalogue = catalogues[project_id]
-        binding = catalogue.get("sessions", {}).get(session_id, {})
-        workspace = catalogue.get("workspaces", {}).get(binding.get("workspace_id"))
-        if workspace and (custom or recorded_path.is_relative_to(configured)):
-            if recorded_path == Path(workspace["path"]).resolve():
+        if catalogue is None:
+            known_root = (
+                repository._project_worktrees(project_id, catalogue={}).resolve() if custom else configured
+            )
+            if recorded_path != known_root and recorded_path.is_relative_to(known_root):
                 continue
-        # Pre-catalogue sessions retain their original worktree addresses.
-        if custom is None:
-            default_paths.append(path)
-        elif catalogue or recorded_path != repository.session_path(project_id, session_id).resolve():
-            root = str(Path(path).parent.parent)
-            custom_stranded[root] = custom_stranded.get(root, 0) + 1
-    stranded = stranded_by_root(configured, default_paths)
-    for root, count in custom_stranded.items():
+        else:
+            binding = catalogue.get("sessions", {}).get(session_id, {})
+            workspace = catalogue.get("workspaces", {}).get(binding.get("workspace_id"))
+            if workspace and (custom or recorded_path.is_relative_to(configured)):
+                if recorded_path == Path(workspace["path"]).resolve():
+                    continue
+            # Pre-catalogue sessions retain their original worktree addresses.
+            if custom is None:
+                default_paths.append(path)
+                continue
+            if not catalogue and recorded_path == repository.session_path(project_id, session_id).resolve():
+                continue
+        root = str(Path(path).parent.parent)
+        stranded[root] = stranded.get(root, 0) + 1
+    for root, count in stranded_by_root(configured, default_paths).items():
         stranded[root] = stranded.get(root, 0) + count
     if not stranded:
-        return  # 空库（全新部署）也走这条：配的根就是将来的根。
+        return {project_id for project_id, catalogue in catalogues.items() if catalogue is None}
 
     # 起不来的这一刻还没有界面（壳把日志尾巴弹成对话框）：两种语言整段各说一遍。
     raise RuntimeError(in_both_languages({
@@ -511,7 +529,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.database import normalise_retired_roles
 
     await normalise_retired_roles()
-    await _refuse_to_serve_where_the_data_is_not()
+    unavailable_projects = await _refuse_to_serve_where_the_data_is_not()
     await _one_home_per_project()
     await _refuse_to_serve_with_a_broken_runtime()
     await _record_what_this_machine_enforces()
@@ -557,7 +575,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         async with factory() as db:
             # 启动是唯一"注册表为空 ⇒ 全都无主"成立的时刻，也是唯一该动手
             # 杀进程的地方（别处杀会误伤正在干活的子进程）。
-            stale_count = await mark_orphaned_harness_runs(db, reap_workers=True)
+            stale_count = await mark_orphaned_harness_runs(
+                db, reap_workers=True, exclude_project_ids=unavailable_projects,
+            )
             await db.commit()
         if stale_count:
             logger.warning("Marked %d orphaned Harness Run(s) stale_unknown", stale_count)
@@ -670,6 +690,13 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(WorkspaceCatalogueError)
+async def workspace_catalogue_error(request: Request, exc: WorkspaceCatalogueError):
+    logger.warning("Workspace catalogue unavailable: %s", exc)
+    return JSONResponse(status_code=409, content={"detail": exc.said_in(language_on_screen(request))})
+
 
 @app.exception_handler(OperationalError)
 async def database_error(request: Request, exc: OperationalError):

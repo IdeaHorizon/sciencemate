@@ -93,6 +93,23 @@ def destination(scope) -> str:
     return home if home.startswith(remote_servers.PREFIX) else ""
 
 
+def _needs_model_sync(method: str, path: str) -> bool:
+    if path.startswith("/api/v1/settings/model-"):
+        return True
+    if method == "POST" and path.startswith("/api/v1/chat/projects/"):
+        return True
+    if path.startswith("/api/v1/projects/"):
+        tail = path[len("/api/v1/projects/") :].rstrip("/")
+        parts = tail.split("/")
+        if method == "POST" and len(parts) == 2 and parts[1] == "sessions":
+            return True
+        if method == "PATCH" and len(parts) == 3 and parts[1] == "sessions":
+            return True
+        if method == "PUT" and len(parts) == 3 and parts[1:] == ["workspaces", "profile"]:
+            return True
+    return False
+
+
 class PersonalProjectsRelay:
     def __init__(self, app):
         self.app = app
@@ -113,8 +130,7 @@ class PersonalProjectsRelay:
                     status=409,
                 )
             base = await tunnels.endpoint(record)
-            if (scope["path"].startswith("/api/v1/settings/model-")
-                    or (scope["method"] == "POST" and scope["path"].startswith("/api/v1/chat/projects/"))):
+            if _needs_model_sync(scope["method"], scope["path"]):
                 from app.services.remote_models import ensure_desktop_defaults
 
                 await ensure_desktop_defaults(server_id)

@@ -109,6 +109,15 @@ def _review_subject_snapshot(state: State, artifact_id: str) -> dict[str, Any]:
         raise ValueError(
             f"artifact_under_review {artifact_id} has a stale record content_hash"
         )
+    inputs = state.hook_state.get("node_inputs") or {}
+    assigned = inputs.get("project_review_assignment")
+    if inputs.get("review_subject") is not None:
+        from core.project_review_scope import verify_review_subject
+        verify_review_subject(state, artifact_id, record, inputs["review_subject"])
+    if assigned and inputs.get("source_node_type") == "_project" and assigned != {
+        "artifact_id": artifact_id, "version": record.get("version"), "content_hash": content_hash
+    }:
+        raise ValueError("Review the dispatched project subject and its exact revision. A changed project subject requires a fresh assignment.")
 
     pdf_hashes: dict[str, str] = {}
     metadata = record.get("metadata") or {}
@@ -202,7 +211,8 @@ def _apply_bound_findings(d: dict, checked: list[dict], context: dict, *, is_rev
                 concern = {key: value for key, value in old.items()
                            if key not in {"concern_id", "concern_hash", "prior_index"}}
                 concern.update(concern_id=_concern_id(d), description=finding["rationale"],
-                               revision_disposition=finding["disposition"],
+                               revision_disposition=finding["disposition"], unassessed_in_current_review=False,
+                               references=finding["references"],
                                revision_origin={"prior_critique": context["prior_critique"],
                                                 "prior_concern_id": identifier,
                                                 "prior_concern_hash": finding["prior_concern_hash"]})
@@ -403,10 +413,15 @@ async def _compose_review_critique(
                 concern[key] = value.strip()
         if references is not None:
             from core.review_revision import capture_references
-            try:
-                concern["references"] = capture_references(state, references)
-            except (OSError, ValueError, TypeError) as exc:
-                return {"status": "error", "error": str(exc)}
+            concern["references"] = []
+            for index, reference in enumerate(references):
+                try:
+                    concern["references"].extend(capture_references(state, [reference]))
+                except (OSError, ValueError, TypeError) as exc:
+                    d.setdefault("_unbound_observations", []).append({
+                        "field": "concern_references", "concern_id": concern["concern_id"],
+                        "path": f"review.concerns[{len(d['concerns'])}].references[{index}]",
+                        "status": "unverified", "reason": str(exc), "requested_observation": reference})
         d["concerns"].append(concern)
         return {"status": "success", "draft": _summarize(d)}
 
@@ -554,6 +569,14 @@ async def _compose_review_critique(
             revision_context, d["concerns"], d.get("revision_assessments") or [])
     except (OSError, ValueError) as exc:
         return {"status": "error", "error": str(exc)}
+    # Keep the effective list and its IDs for historical, authenticated
+    # rebuttals, but make this opinion's contribution separately observable.
+    revision_review["current_finding_ids"] = [c["concern_id"] for c in current_concerns
+        if c.get("concern_id") and not c.get("revision_origin")]
+    revision_review["reassessed_outstanding_ids"] = [c["concern_id"] for c in current_concerns
+        if c.get("revision_origin") and not c.get("unassessed_in_current_review")]
+    revision_review["unassessed_outstanding_ids"] = [c["concern_id"] for c in current_concerns
+        if c.get("unassessed_in_current_review")]
     if revision_review["missing_required"]:
         advisories.append("Previous critical/major concerns not reassessed: " + ", ".join(revision_review["missing_required"]))
     unbound = d.get("_unbound_observations") or []
@@ -565,6 +588,13 @@ async def _compose_review_critique(
         advisories.append("Optional observations could not be bound and remain unverified; "
                           "their requested judgments do not resolve concerns or verify claims.")
     subject_metadata = (state.read_artifact(artifact_under_review.strip()) or {}).get("metadata") or {}
+    intake_coverage = None
+    from core.project_review_scope import SCOPE_TYPE, material_review_coverage
+    if review_subject.get("artifact_type") == SCOPE_TYPE:
+        try:
+            intake_coverage = material_review_coverage(state, state.read_artifact(review_subject["artifact_id"]))
+        except (ValueError, OSError) as exc:
+            return {"status": "error", "error": str(exc)}
     if claim_coverage["unchecked"]:
         if (subject_metadata.get("review_request") or {}).get("kind") == "focused":
             advisories.append("Focused review: other manuscript passages remain unchecked. The full coverage record is retained; additional records are not required to save these findings or end.")
@@ -609,6 +639,23 @@ async def _compose_review_critique(
         "advisories": advisories,
         "_composed_by": "compose_review_critique",   # 审计：框架拼装，非模型单发
     }
+    if review_subject.get("artifact_type") == "manuscript":
+        from core.review_findings import receive
+
+        # A coordinator can forward this saved critique without having been the
+        # author of the paper. Preserve this reviewer's same-revision observations
+        # even when the closing narrative omits one or reaches a different view.
+        published = receive(state, state.run_id, artifact_under_review.strip())
+        if published:
+            content_obj["published_findings"] = published
+            advisories.append("This review includes the reviewer's earlier observations on the same paper revision "
+                              "in published_findings. Compare them with the closing judgment when revising the paper.")
+    if intake_coverage:
+        content_obj["material_review_coverage"] = intake_coverage
+        if any(not row["observed_read_path_count"] for row in intake_coverage["sources"]):
+            advisories.append("Some bound materials lack observed file reads. The scoped opinion is saved; coverage remains unverified.")
+            if d.get("project_verdict") == "ready_to_write" or d.get("verdict") == "approve":
+                review_incomplete = True
     if subject_metadata.get("revision_context") or unbound:
         content_obj["revision_review"] = revision_review
     if unbound:
@@ -654,6 +701,9 @@ async def _compose_review_critique(
         "verdict": d.get("verdict"),
         "confidence": d.get("confidence"),
         "n_concerns": len(current_concerns),
+        "n_current_findings": len(revision_review["current_finding_ids"]),
+        "n_reassessed_outstanding": len(revision_review["reassessed_outstanding_ids"]),
+        "n_unassessed_outstanding": len(revision_review["unassessed_outstanding_ids"]),
         "n_critical_concerns": n_critical,
         "recommended_action": recommended.get("action"),
         "recommended_target_node": recommended.get("target_node"),
@@ -684,6 +734,8 @@ async def _compose_review_critique(
         # 「审了一半」，缺 verdict 的 critique 不冒充完整评审。
         metadata["review_incomplete"] = True
     metadata.update(project_metadata)
+    if intake_coverage:
+        metadata["material_review_coverage"] = intake_coverage
     from core.artifact_capabilities import save_typed_artifact
 
     saved = save_typed_artifact(

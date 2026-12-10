@@ -6941,6 +6941,12 @@ def _route_project_ssh(native_submit):
     async def submit(
         state: State, command: str, scheduler: str = default_scheduler, *args, **kwargs
     ) -> dict:
+        from core.research_deadline import closing
+        if closing(state):
+            supplied = contract.bind(state, command, scheduler, *args, **kwargs).arguments
+            if not supplied.get("dry_run", True):
+                return {"status": "incomplete", "reason": "research_deadline",
+                        "job_submitted": False}
         if scheduler == "ssh" or kwargs.get("resource_id") is not None:
             from .managed_ssh import submit as submit_ssh
 
@@ -8499,6 +8505,35 @@ async def _observed_job_end(
             "exit_code": sandbox_state.get("exit_code")}
 
 
+def closeout_job_observation(run_root: Path, receipt: dict) -> str | None:
+    """Describe an exact submission at closeout without remote I/O or settlement."""
+    from types import SimpleNamespace
+    from . import ledger
+
+    if not isinstance(receipt, dict) or receipt.get("dry_run") or not receipt.get("job_id"):
+        return None
+    owner = SimpleNamespace(root=run_root, run_id=run_root.name)
+    try:
+        job = ledger.open_ledger(owner).project_jobs().get(receipt.get("submission_nonce"))
+    except ledger.LedgerError:
+        return None
+    if not job or job.get("external_id") != receipt["job_id"] or job.get("scheduler") != receipt.get("scheduler"):
+        return None
+    label = f"{job['scheduler']}/{job['external_id']}"
+    terminal = job.get("terminal") or {}
+    if terminal:
+        return f"{label} · {terminal.get('derived_state')} · exit_code={terminal.get('exit_code')}"
+    if job["scheduler"] == "local" and receipt.get("launch_adapter") == "native-local-job":
+        observed = _local_container_status(job["external_id"], job.get("container_runtime_id"))
+        physical = observed.get("sandbox_state") or {}
+        if observed.get("ok") and physical.get("exists"):
+            if _local_job_ended_on_its_own(physical):
+                return f"{label} · {physical['status']} · exit_code={physical['exit_code']}"
+            if physical.get("running"):
+                return f"{label} · running"
+    return f"{label} · ledger={job['state']} · physical_state=unconfirmed"
+
+
 def _local_container_status(
     job_id: str,
     expected_container_id: str | None = None,
@@ -9775,8 +9810,16 @@ async def _wait_for_external_job(
 
         return await wait(state, job_id, submission_nonce, max_wait_s, poll_interval_s)
     _raise_if_external_wait_cancelled(state)
-    initial = await _probe_external_job_health_cancellable(
-        state, scheduler, job_id, namespace, **_nonce_kwargs(submission_nonce))
+    from core import job_wait
+    from core.research_deadline import ResearchTimeExpired, wall_window
+    initial = None
+    try:
+        async with wall_window(state):
+            initial = await _probe_external_job_health_cancellable(
+                state, scheduler, job_id, namespace, **_nonce_kwargs(submission_nonce))
+    except ResearchTimeExpired:
+        return job_wait.deadline_observation(initial, scheduler=scheduler, job_id=job_id,
+                                             submission_nonce=submission_nonce)
     if initial.get("status") != "success":
         return initial
     if initial.get("workflow_status") != "awaiting_external_job":
@@ -9800,8 +9843,6 @@ async def _wait_for_external_job(
     record = _external_job_record(state, scheduler, job_id, namespace, **_nonce_kwargs(submission_nonce)) or {}
     configured = (record.get("health_contract") or {}).get("poll_interval_s", 180)
     interval = int(poll_interval_s if poll_interval_s is not None else configured)
-    from core import job_wait
-
     submission_nonce = submission_nonce or record.get("submission_nonce")
     namespace = namespace or record.get("namespace")
     arguments = {key: value for key, value in dict(
@@ -9840,6 +9881,10 @@ async def _wait_for_external_job(
         job_wait.acknowledge(state)
         raise
     job_wait.finish(state)
+    if health.get("observation_cutoff"):
+        return {"status": "incomplete", "wait_outcome": "research_deadline",
+                "job_id": job_id, "scheduler": scheduler, "submission_nonce": submission_nonce,
+                "health": health}
     if health.get("status") != "success":
         return health
     if health.get("workflow_status") != "awaiting_external_job":

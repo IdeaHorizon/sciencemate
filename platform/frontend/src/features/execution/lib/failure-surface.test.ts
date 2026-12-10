@@ -1,26 +1,52 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { retryProgressLabel, shouldShowFailureDrawer } from "./failure-surface.ts";
+import { retryProgressLabel, shouldShowFailureDrawer, unrecoveredFailedTools } from "./failure-surface.ts";
+import type { RunActivityStep, RunActivityTool } from "./run-activity-detail.ts";
 
-test("跑着的时候和跑成功之后，都不把「N failed actions」摆在对话里", () => {
-  assert.equal(shouldShowFailureDrawer({ view: { phase: "alive", outcome: null }, hasRunFailureDetail: false }), false);
-  assert.equal(shouldShowFailureDrawer({ view: { phase: "ended", outcome: "ok" }, hasRunFailureDetail: false }), false);
-  assert.equal(shouldShowFailureDrawer({ view: { phase: "ended", outcome: "ok_with_warning" }, hasRunFailureDetail: false }), false);
-});
-
-test("失败就是结论本身的时候，一定要给", () => {
-  const unresolved = [
-    { phase: "ended", outcome: "failed" },
-    { phase: "ended", outcome: "incomplete" },
+test("跑着、成功、主动取消、无报错中断/未完成，都不把历史「N 个操作失败」摆在主对话里", () => {
+  const quietViews = [
+    { phase: "alive", outcome: null },
+    { phase: "ended", outcome: "ok" },
+    { phase: "ended", outcome: "ok_with_warning" },
     { phase: "ended", outcome: "cancelled" },
+    { phase: "ended", outcome: "incomplete" },
     { phase: "interrupted", outcome: null },
   ];
-  for (const view of unresolved) {
-    assert.equal(shouldShowFailureDrawer({ view, hasRunFailureDetail: false }), true, JSON.stringify(view));
+  for (const view of quietViews) {
+    assert.equal(shouldShowFailureDrawer({ view, hasRunFailureDetail: false }), false, JSON.stringify(view));
   }
+});
+
+test("只有真正失败（outcome=failed）或存在 run 级失败原文时，才展示失败抽屉", () => {
+  assert.equal(shouldShowFailureDrawer({ view: { phase: "ended", outcome: "failed" }, hasRunFailureDetail: false }), true);
   // run 级失败原文在场 = 有一个"根"要解释，不管 run 现在什么状态。
   assert.equal(shouldShowFailureDrawer({ view: { phase: "alive", outcome: null }, hasRunFailureDetail: true }), true);
+  assert.equal(shouldShowFailureDrawer({ view: { phase: "interrupted", outcome: null }, hasRunFailureDetail: true }), true);
+});
+
+test("Agent Loop 自愈过的过程错误不进入失败列表，只保留真正未恢复的失败", () => {
+  const makeTool = (seq: number, status: RunActivityTool["status"], declined = false): RunActivityTool => ({
+    id: `t${seq}`, sequence: seq, title: `tool-${seq}`, status, declined, retryCount: 0, notices: [],
+  });
+  const steps: RunActivityStep[] = [
+    // 已完成的子节点：里面的 tool failure 已经自愈，全部忽略
+    {
+      id: "completed-child", kind: "child", sequence: 1, status: "completed",
+      tools: [makeTool(2, "failed"), makeTool(3, "completed")],
+    },
+    // 真正失败的节点：seq 10 失败后 seq 11 成功（已自愈），seq 12 失败后没再成功（未恢复）
+    {
+      id: "failed-child", kind: "child", sequence: 9, status: "failed",
+      tools: [
+        makeTool(10, "failed"),
+        makeTool(11, "completed"),
+        makeTool(12, "failed"),
+        makeTool(13, "failed", true), // declined: loop-level
+      ],
+    },
+  ];
+  assert.deepEqual(unrecoveredFailedTools(steps).map((t) => t.id), ["t12"]);
 });
 
 test("重试说第几次，不说「recorded 1」", () => {

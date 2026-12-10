@@ -44,6 +44,7 @@ from app.services.app_events import record_app_event
 from app.services.harness_runtime import harness_bridge_supported
 from app.services.harness_sessions import (
     AppRunBinding,
+    HarnessStartupExited,
     HarnessSessionStaleError,
     current_pause_result,
     harness_session_manager,
@@ -405,6 +406,71 @@ async def _open_command_for_run(db: AsyncSession, *, run_id: str) -> "Command | 
         .order_by(Command.created_at.desc())
         .limit(1)
     )
+
+
+_STANDARD_CHOICE_LABELS: dict[str, dict[str, str]] = {
+    "proceed": {"zh": "接受并继续", "en": "Accept and continue"},
+    "retry_reviewer": {"zh": "重新审查", "en": "Review again"},
+    "revise": {"zh": "按审查意见修改", "en": "Revise with feedback"},
+    "redirect_upstream": {"zh": "回到前面的步骤", "en": "Go back to an earlier step"},
+    "abort": {"zh": "停止这项研究", "en": "Stop this research"},
+    "edit": {"zh": "我来手动修改", "en": "Edit it myself"},
+    "approve": {"zh": "批准执行", "en": "Approve"},
+    "reject": {"zh": "拒绝", "en": "Reject"},
+    "deny": {"zh": "拒绝", "en": "Deny"},
+}
+
+
+def _display_content_for_choice_answer(
+    message: str,
+    choice: dict[str, Any] | None,
+    run_summary: dict[str, Any] | None,
+    lang: str = "zh",
+) -> str:
+    """Resolve readable session-history text when a user submits a structured HITL choice.
+
+    Prevents choice-only submissions (empty freeform note) from persisting a blank
+    `content=""` user bubble in `session_messages`, while keeping the raw `(message, choice)`
+    sent to the harness worker untouched.
+    """
+    note = (message or "").strip()
+    if not isinstance(choice, dict):
+        return message
+    choice_id = str(choice.get("choice_id") or "").strip()
+    if not choice_id:
+        return message
+    label: str | None = None
+    pause = run_summary.get("pause") if isinstance(run_summary, dict) else None
+    if isinstance(pause, dict):
+        offer = pause.get("offer") if isinstance(pause.get("offer"), dict) else {}
+        for pool in (
+            pause.get("option_details"),
+            pause.get("optionDetails"),
+            offer.get("option_details"),
+            offer.get("optionDetails"),
+        ):
+            if not isinstance(pool, list):
+                continue
+            for item in pool:
+                if not isinstance(item, dict):
+                    continue
+                item_id = str(item.get("id") or item.get("choice_id") or "").strip()
+                item_label = str(item.get("label") or "").strip()
+                if item_id == choice_id and item_label:
+                    label = item_label
+                    break
+            if label:
+                break
+    if not label:
+        known = _STANDARD_CHOICE_LABELS.get(choice_id.lower())
+        if known:
+            label = known.get(lang) or known["zh"]
+    chosen = label or choice_id
+    if not note:
+        return chosen
+    if chosen in note:
+        return note
+    return f"{chosen}\n\n{note}"
 
 
 def _offer_id(pause: dict) -> str | None:
@@ -1018,6 +1084,7 @@ async def _model_reply(
     language: str = "zh",
     system_continuation: bool = False,
     cancelled_run_ids: tuple[str, ...] = (),
+    research_deadline: dict | None = None,
 ):
     if rejoin is not None:
         # 接回在飞那一轮（#785）：请求不由本进程发出，只接它的终止 result。
@@ -1053,6 +1120,7 @@ async def _model_reply(
             # 授权就只有"出发时"那一个写入时机，中途改配置永远不生效。
             autonomy=autonomy,
             sandbox_attempt=sandbox_attempt,
+            **({"research_deadline": research_deadline} if research_deadline else {}),
         )
     else:
         backend = reasoning_backend(role_bindings)
@@ -1089,11 +1157,12 @@ async def _model_reply(
             on_protocol_event=on_protocol_event,
             autonomy=autonomy,
             sandbox_attempt=sandbox_attempt,
+            **({"research_deadline": research_deadline} if research_deadline else {}),
             system_continuation=system_continuation,
             **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
         )
     status = str(result.get("status") or "")
-    if status not in {"completed", "paused", "cancelled", "void", "failed"}:
+    if status not in {"completed", "paused", "cancelled", "void", "incomplete", "failed"}:
         raise RuntimeError(f"Harness returned unsupported terminal status '{status or 'missing'}'")
     pause = result.get("pause_event") if isinstance(result.get("pause_event"), dict) else {}
     reply = str(result.get("final_text") or "")
@@ -1127,6 +1196,15 @@ async def _model_reply(
 
 
 
+async def _recorded_research_deadline(db, *, tenant_id, session_id, run_id):
+    commands = (await db.scalars(select(Command).where(
+        Command.tenant_id == tenant_id, Command.session_id == session_id, Command.run_id == run_id,
+        Command.kind.in_(("run.start", "run.continue", "run.answer")),
+    ).order_by(Command.created_at.desc(), Command.id.desc()))).all()
+    return next((row.payload["researchDeadline"] for row in commands
+                 if isinstance(row.payload, dict) and row.payload.get("researchDeadline")), None)
+
+
 async def execute_local_turn(
     db: AsyncSession,
     *,
@@ -1139,6 +1217,7 @@ async def execute_local_turn(
     system_continuation: bool = False,
     rejoin: "RejoinTarget | None" = None,
     continuation: Command | None = None,
+    research_deadline: dict | None = None,
 ) -> dict:
     """`system_continuation=True`：这一轮不是用户开口，是平台自己接着跑（重启后
     从断点续 continuous 研究）。它只改一件事 —— 那条驱动消息记成 `role="system"`
@@ -1251,6 +1330,21 @@ async def execute_local_turn(
         execution_provenance = {key: prior[key] for key in ("effectiveModels", "researchWorkspace") if key in prior}
         if "effectiveModels" not in execution_provenance:
             execution_provenance["modelProvenanceUnknown"] = True
+    if continuation or is_answer or rejoin:
+        # Only the original new command can set a task budget. An answer or
+        # reconnection carries forward the original binding, even if a caller
+        # submits a fresh duration on an old (including unbudgeted) task.
+        recorded = continuation.payload if continuation else prior
+        research_deadline = recorded.get("researchDeadline")
+        if research_deadline is None:
+            predecessor = continuation.payload["predecessorRunId"] if continuation else run_id
+            research_deadline = await _recorded_research_deadline(
+                db, tenant_id=settings.runtime_tenant_id, session_id=session_id, run_id=predecessor,
+            )
+    elif research_deadline:
+        research_deadline = {**research_deadline, "origin_run_id": run_id, "language": language}
+    if research_deadline:
+        execution_provenance["researchDeadline"] = research_deadline
     operation_id = uuid4().hex
     context = IngestContext(
         tenant_id=settings.runtime_tenant_id,
@@ -1567,6 +1661,15 @@ async def execute_local_turn(
 
     sandbox_attempt: RunAttempt | None = None
     try:
+        persisted_user_message = message
+        if is_answer and choice:
+            answer_run = await db.get(Run, run_id)
+            persisted_user_message = _display_content_for_choice_answer(
+                message,
+                choice,
+                answer_run.summary if answer_run and isinstance(answer_run.summary, dict) else None,
+                language,
+            )
         if rejoin is not None:
             # 发起那几步（冻结沙箱 attempt / 建 command / 落用户消息 / 起标题）
             # 上一个后端做过了。这里只把它留下的 command 找回来（找不到不拦：
@@ -1598,7 +1701,7 @@ async def execute_local_turn(
                 if sandbox_attempt is not None:
                     context = replace(context, attempt_no=int(sandbox_attempt.attempt_no or 1))
                 await db.commit()
-            await ingest({"event": "session_message", "role": incoming_role, "content": message})
+            await ingest({"event": "session_message", "role": incoming_role, "content": persisted_user_message})
             await ingest({"event": "loop_resume"})
             await on_progress(
                 {
@@ -1647,6 +1750,8 @@ async def execute_local_turn(
                          "commandId": continuation.id},
                 dedupe_key=f"continuation:{continuation.id}",
             )
+        if continuation is not None and research_deadline:
+            continuation.payload = {**continuation.payload, "researchDeadline": research_deadline}
         if rejoin is None:
             command = continuation or await service.create_command(
                 db,
@@ -1655,6 +1760,7 @@ async def execute_local_turn(
                 idempotency_key=f"chat:{conversation.session_id}:{operation_id}",
                 payload={
                     "message": message,
+                    **({"researchDeadline": research_deadline} if research_deadline else {}),
                     "modelBackendId": backend.id,
                     "researchSettingsSnapshot": research_settings_ref,
                     "platformContextVersion": (
@@ -1672,7 +1778,7 @@ async def execute_local_turn(
                 db,
                 session_id=session_id,
                 role=incoming_role,
-                content=message,
+                content=persisted_user_message,
                 actor_user_id=incoming_actor,
                 command_id=command.id,
                 run_id=run_id,
@@ -1689,7 +1795,7 @@ async def execute_local_turn(
                 backend=backend,
             )
             if not is_answer:
-                await ingest({"event": "session_message", "role": incoming_role, "content": message})
+                await ingest({"event": "session_message", "role": incoming_role, "content": persisted_user_message})
                 await on_progress(
                     {
                         "event": "run.started",
@@ -1740,6 +1846,8 @@ async def execute_local_turn(
                     Run.session_id == session_id, Run.parent_run_id.is_(None),
                     Run.status == RunStatus.CANCELLED.value, Run.id != run_id,
                 )))
+        if research_deadline:
+            await on_progress({"event": "research.deadline", "research_deadline": research_deadline})
         reply, usage, harness_result = await _model_reply(
             role_bindings,
             message,
@@ -1759,6 +1867,7 @@ async def execute_local_turn(
             rejoin=rejoin,
             language=language,
             system_continuation=system_continuation,
+            **({"research_deadline": research_deadline} if research_deadline else {}),
             **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
         )
         # The terminal reply follows its transcript references in the same
@@ -1861,6 +1970,7 @@ async def execute_local_turn(
             "paused": "waiting_human",
             "cancelled": "cancelled",
             "void": "incomplete",
+            "incomplete": "incomplete",
             "failed": "failed",
         }[raw_harness_status]
         pause_resumable = bool(
@@ -2107,6 +2217,7 @@ async def execute_local_turn(
             "status": projected_status,
             "view": view,
             "project_commit_sha": auto_published_commit_sha,
+            **({"research_deadline": research_deadline} if research_deadline else {}),
         }
     except asyncio.CancelledError:
         # Task cancellation is reserved for App Server shutdown. A browser/SSE
@@ -2181,6 +2292,43 @@ async def execute_local_turn(
             rejoin.disk_result is not None or harness_session_manager.owns_request(
                 project_id, session_id, run_id, rejoin.request_id)
         )
+        if (isinstance(exc, HarnessStartupExited) and not is_answer and rejoin is None
+                and research_deadline and research_deadline["origin_run_id"] == run_id
+                and datetime.now(UTC) >= datetime.fromisoformat(research_deadline["deadline_at"])):
+            # App owns the command. The new worker never received its research
+            # request, so this terminal belongs to App, with no Core result.
+            reply = say({
+                "zh": "本次任务已超过截止时间。研究请求尚未送达，启动的工作进程已退出。可发起新一轮继续。",
+                "en": "The deadline passed before the research request was dispatched. "
+                      "The worker exited during startup. You can continue in a new turn.",
+            }, language)
+            run = await db.get(Run, run_id)
+            event = await record_app_event(
+                db, session_id=session_id, run_id=run_id, kind="run.incomplete",
+                payload={"status": "incomplete", "reason": "research_deadline_before_dispatch",
+                         "owningRun": True, "requestDispatched": False,
+                         "workerExitCode": exc.returncode, "startupFailureCode": exc.code},
+                dedupe_key=f"startup-deadline:{run_id}",
+            )
+            if event is not None:
+                await service._apply_projection(db, event=event, run=run, context=context)
+                run.summary = {**(run.summary or {}), "assistantMessage": reply}
+                await append_session_message(db, session_id=session_id, role="assistant", content=reply,
+                                             actor_user_id=None, command_id=command_id, run_id=run_id)
+            if command_id is not None:
+                await service.complete_command(db, tenant_id=context.tenant_id, command_id=command_id,
+                                               result={"runId": run_id, "status": "incomplete"})
+            await db.commit()
+            await notify_execution_observers()
+            await db.refresh(user)
+            await db.refresh(conversation)
+            if project is not None:
+                await db.refresh(project)
+            from app.services.sessions import session_execution_view
+            _, _, view = await session_execution_view(db, user=user, project=project, session=conversation)
+            return {"reply": reply, "run_id": run_id, "command_id": command_id,
+                    "status": "incomplete", "session_id": session_id, "conversation_id": session_id,
+                    "model_backend_id": backend_id, "research_deadline": research_deadline, "view": view}
         if getattr(exc, "details", {}).get("worker_alive") or owns_rejoined_request:
             # A live owner or its durable terminal result is stronger evidence
             # than an observer exception. Restore observation of this request;
@@ -2290,7 +2438,7 @@ async def execute_local_turn(
                     },
                 )
                 await db.commit()
-                await ingest({"event": "session_message", "role": incoming_role, "content": message})
+                await ingest({"event": "session_message", "role": incoming_role, "content": persisted_user_message})
             # 终态只判一次（`terminal_state_for`），这里的 step 结论必须跟着它。
             # 写死 "failed" 是 2026-08-13 那次的直接凶手：run 已经如实 paused，
             # 47ms 后这条路径又把同一个 step 标成 failed，成品被判废。

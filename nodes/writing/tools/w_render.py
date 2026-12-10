@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
 import subprocess
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -394,7 +396,8 @@ def _compiled_contents(root: Path, manifest: dict, suffix: str):
 
 def _compiled_arithmetic_locations(root: Path, manifest: dict, tex: list, arithmetic: dict):
     """Locate literal printed expressions in the compiled TeX or embedded PDF artwork."""
-    rows = arithmetic["findings"] + arithmetic["denominator_questions"]
+    rows = (arithmetic["findings"] + arithmetic["denominator_questions"]
+            + arithmetic.get("order_findings", []) + arithmetic.get("order_questions", []))
     if not rows:
         return
     def compact(value):
@@ -868,42 +871,148 @@ def printed_editorial_placeholders(pages):
             for match in pattern.finditer(" ".join(text.split()))]
 
 
-async def _checkpoint_author_render(state, report):
+async def recover_author_render(state):
+    """Resume between a verified same-run compile and its manuscript registration."""
+    from .w_deliver import manuscript_revision, read_report_observation, render_freshness
+
+    render = read_report_observation(paper_dir(state) / "render_report.json")
+    if (render.get("render_run_id") != state.run_id or render.get("status") != "success"
+            or not state.transcript_path.is_file()):
+        return
+    try:
+        pdf = Path(render.get("pdf_path") or "").resolve()
+        if (not pdf.is_relative_to(paper_dir(state).resolve()) or render_freshness(state, render)
+                or render.get("source_manifest") != manuscript_revision(state)):
+            return
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        state.append_transcript("writing_delivery_recovery_unavailable", error=str(exc))
+        return
+    latest = {}
+    with state.transcript_path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if '"writing_render"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("event") == "writing_render":
+                latest = event
+    if (latest.get("ok") and latest.get("render_run_id") == state.run_id
+            and all(latest.get(key) == render.get(key) for key in ("source_revision", "pdf_sha256"))):
+        await _checkpoint_author_render(state, render, recovering=True)
+        delivery = render.get("compiled_preview")
+        if delivery and delivery.get("status") != "success":
+            state.append_transcript("writing_delivery_recovery_unavailable", delivery=delivery)
+
+
+def _timed_review_handoff(state, subject, critique, preview, current):
+    """Use this project's observed review time to schedule a fresh, changed reader copy."""
+    from core.research_deadline import remaining
+
+    left = remaining(state)
+    if left is None or left <= 0 or preview.get("status") != "success":
+        return None
+    prior = subject["metadata"]
+    if (not prior.get("pdf_sha256") or preview.get("pdf_sha256") == prior["pdf_sha256"]
+            or not prior.get("source_revision") or preview.get("source_revision") == prior["source_revision"]):
+        return None
+    try:
+        duration = (datetime.fromisoformat(critique["created_at"])
+                    - datetime.fromisoformat(subject["created_at"])).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        return None
+    if duration < left:
+        return None
+
+    def passages(rows):
+        return {row["sha256"] for row in rows if row.get("sha256") and
+                (row.get("location") or {}).get("kind") in
+                {"abstract", "conclusion", "formal_statement", "result_or_interpretation", "caption", "table"}}
+
+    previous_passages = passages(prior.get("final_claim_targets") or [])
+    current_passages = passages(current)
+    if not previous_passages or not current_passages or current_passages == previous_passages:
+        return None
+    return {"prior_subject": subject.get("id"), "prior_critique": critique.get("id"),
+            "observed_review_seconds": round(duration, 1), "remaining_work_seconds": round(left, 1),
+            "new_passage_digests": len(current_passages - previous_passages),
+            "removed_passage_digests": len(previous_passages - current_passages), "candidate_pdf": preview["pdf_sha256"]}
+
+
+async def _checkpoint_author_render(state, report, *, recovering=False):
     segment = state.hook_state.get("_node_work_segment") or {}
     stage = str(segment.get("stage", "")).partition(":")[0]
-    if stage not in {"author_draft", "author_revision", "layout_revision", "author_followup", "final_repair"} or report.get("status") != "success":
+    author_stage = stage in {"author_draft", "author_revision", "layout_revision", "author_followup", "final_repair"}
+    requested_pdf = (state.hook_state.get("_node_work_owner") or {}).get("requested_pdf")
+    if report.get("status") != "success":
         return
-    from .w_deliver import _submit_manuscript, read_report_observation, read_native_critique
+    from nodes.writing.work_owner import effective_scope, load_owner
+    owner = load_owner(state)
+    if owner:
+        plan = owner["accepted"]["original_node_inputs"].get("writing_work") or {}
+        outputs = plan.get("requested_outputs") if isinstance(plan, dict) else None
+        if effective_scope(state, owner) != "complete_manuscript" or (outputs and "pdf" not in outputs):
+            return
+        # Pre-segment continuations can enter the ordinary render tool with
+        # just their frozen owner. Respect an explicit current capability limit.
+        if requested_pdf is None:
+            requested_pdf = isinstance(outputs, list) and "pdf" in outputs
+    if not (author_stage or requested_pdf):
+        return
+    from core.conversation_store import write_snapshot
+    from .w_deliver import _source_bundle, file_sha, read_report_observation, read_native_critique
+    from .w_delivery_snapshot import preserve_delivery
+    from .w_project import manuscript_main
 
-    previous = read_report_observation(paper_dir(state) / "delivery_report.json")
-    same_pair = (previous.get("artifact_id") and previous.get("source_revision") == report["source_revision"]
-                 and previous.get("pdf_sha256") == report["pdf_sha256"])
-    if not same_pair:
-        delivery = await _submit_manuscript(state,
-            reason="Saved the complete author’s compiled working manuscript. Scientific and visual observations apply to their checked versions.")
-        if stage == "author_draft":
-            report["draft_capture"] = delivery
-        else:
-            report["revision_delivery"] = {key: delivery.get(key) for key in
-                ("status", "pdf_path", "source_bundle_path", "error")}
-            report["revision_delivery"]["artifact_id"] = (delivery.get("artifact") or {}).get("id")
-    if stage == "author_draft":
+    # The compiler owns recoverable bytes. Only the author/export boundary
+    # submits a manuscript and only a bound reviewer supplies an opinion.
+    import zipfile
+    try:
+        bundle = _source_bundle(state, report["source_manifest"])
+        snapshot, _ = preserve_delivery(state, {
+            "source_manifest": report["source_manifest"], "source_revision": report["source_revision"],
+            "source_path": str(manuscript_main(state)), "pdf_path": report["pdf_path"],
+            "pdf_sha256": report["pdf_sha256"], "source_bundle_path": str(bundle),
+            "source_bundle_sha256": file_sha(bundle)})
+        root = worktree_root(state) or paper_dir(state).parent
+        preview = {"kind": "compiled_preview", "status": "success", "run_id": state.run_id,
+                   **{k: snapshot[k] for k in ("source_revision", "pdf_sha256", "source_bundle_sha256")},
+                   **{k: str(root / snapshot[k]) for k in ("pdf_path", "source_path", "source_bundle_path")}}
+        write_snapshot(state.root / "writing_compiled_preview.json", preview)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
+        preview = {"kind": "compiled_preview", "status": "unavailable", "error": str(exc)}
+    report["compiled_preview"] = preview
+    if stage == "author_draft" or recovering:
         return
 
     review = read_report_observation(paper_dir(state) / "referee_report.json")
     critique_id, subject_id = review.get("critique_artifact_id"), review.get("subject_artifact_id")
     if not (critique_id and subject_id and review.get("reviewer_run_id")):
         return
-    subject = (state.read_artifact(subject_id) or {}).get("metadata") or {}
+    subject_record = state.read_artifact(subject_id) or {}
+    subject = subject_record.get("metadata") or {}
     if subject.get("snapshot_for_run_id") != state.run_id:
         return
     actual = await read_native_critique(state, review["reviewer_run_id"], critique_id, subject_id)
     if actual.get("status") == "success":
-        from .w_claims import build_final_claim_targets, revision_claim_readback
+        from .w_claims import build_final_claim_targets, repeated_revision_wording, revision_claim_readback
+        current = build_final_claim_targets(state, render=report)
+        previous = subject.get("final_claim_targets") or []
         report["revision_claim_readback"] = revision_claim_readback(
-            build_final_claim_targets(state, render=report), subject.get("final_claim_targets") or [],
+            current, previous,
             actual["native"].get("final_claim_checks") or [])
         report["revision_claim_readback"]["prior_critique_id"] = critique_id
+        if stage == "author_revision" and requested_pdf:
+            handoff = _timed_review_handoff(state, subject_record, actual["artifact"], preview, current)
+            if handoff:
+                report["timed_review_handoff"] = True
+                report["review_schedule"] = handoff
+                state.append_transcript("writing_timed_review_handoff", **handoff)
+        if matches := repeated_revision_wording(current, previous):
+            report["cross_section_revision"] = {"passages": matches, "meaning":
+                "These passages retain wording or nearby numbers that changed elsewhere in the reviewed draft. "
+                "Read each in context to decide whether it still makes the old inference. A text match is not a scientific finding."}
 
 
 
@@ -1066,6 +1175,9 @@ async def render_current(state: Any, rebuild_main=False, auto_layout=False, refr
                                 source_revision=report["source_revision"],
                                 pages=len(pages), hard_lines_passed=hl.get("passed"),
                                 failed=[k for k, v in hl.items() if k.startswith("H") and not v.get("passed")])
+    except Exception as exc:
+        report.setdefault("recording_observations", []).append(f"{type(exc).__name__}: {exc}")
+    try:
         if checkpoint:
             await _checkpoint_author_render(state, report)
     except Exception as exc:
@@ -1075,8 +1187,32 @@ async def render_current(state: Any, rebuild_main=False, auto_layout=False, refr
     return report
 
 
+def _find_printed_passages(page_text, numbers, phrases):
+    """Locate literal phrases across typeset line breaks, retaining the printed page numbers."""
+    if not isinstance(phrases, list) or not 1 <= len(phrases) <= 8 or any(
+            not isinstance(phrase, str) or not phrase.strip() or len(phrase) > 160 for phrase in phrases):
+        raise ValueError("Choose one to eight nonempty phrases of up to 160 characters each.")
+    normalized_pages = [(n, " ".join(page_text[n-1].split())) for n in dict.fromkeys(numbers)
+                        if 1 <= n <= len(page_text)]
+    results = []
+    for phrase in dict.fromkeys(phrases):
+        pattern = re.compile(re.escape(" ".join(phrase.split())), re.I)
+        page_counts = []
+        excerpts = []
+        for number, text in normalized_pages:
+            matches = list(pattern.finditer(text))
+            if not matches:
+                continue
+            page_counts.append({"page": number, "count": len(matches)})
+            if len(excerpts) < 6:
+                hit = matches[0]
+                excerpts.append({"page": number, "text": text[max(0, hit.start()-90):hit.end()+110]})
+        results.append({"phrase": phrase, "pages": page_counts, "sample_passages": excerpts})
+    return results
+
+
 async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int = 20000,
-                      offset: int = 0, **_: Any) -> dict:
+                      offset: int = 0, phrases: list[str] | None = None, **_: Any) -> dict:
     p = paper_dir(state) / "pages.txt"
     if not p.is_file():
         return {"status": "error", "error": "还没渲染，先 render_manuscript"}
@@ -1090,6 +1226,14 @@ async def _read_pages(state: Any, pages: list[int] | None = None, max_chars: int
     if any(type(n) is not int or not 1 <= n <= len(all_pages) for n in want):
         return {"status": "error", "error": f"页码超出本稿范围（1–{len(all_pages)}）。"}
     want = list(dict.fromkeys(want))
+    identity = {"status": "success", "n_pages": len(all_pages), "source_revision": render["source_revision"],
+                "pdf_sha256": render["pdf_sha256"], "visual_review": "unverified"}
+    if phrases is not None:
+        try:
+            matches = _find_printed_passages(all_pages, want, phrases)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
+        return {**identity, "matches": matches}
     text = "\n".join(f"===== 第 {n} 页 =====\n{all_pages[n-1]}" for n in want)
     if not 0 <= offset <= len(text):
         return {"status": "error", "error": f"offset 应在 0–{len(text)} 之间。"}
@@ -1127,11 +1271,13 @@ register_tool(
 register_tool(
     ToolDefinition(
         name="read_pages",
-        description="读当前 PDF 的逐页文字；pages 不填则选择全文。next_offset 为空即所选文字已读完。不能用于看版面。",
+        description="读当前 PDF 逐页文字，用 next_offset 续读。也可用 phrases 一次定位多个数值或原话；文字不证明版面。",
         parameters_schema={
             "type": "object",
             "properties": {"pages": {"type": "array", "items": {"type": "integer", "minimum": 1}},
-                           "max_chars": {"type": "integer"}, "offset": {"type": "integer", "minimum": 0}},
+                           "max_chars": {"type": "integer"}, "offset": {"type": "integer", "minimum": 0},
+                           "phrases": {"type": "array", "minItems": 1, "maxItems": 8,
+                                       "items": {"type": "string", "minLength": 1, "maxLength": 160}}},
         },
         allowed_node_types=["writing", "_reviewer"],
         replayable_read=True,

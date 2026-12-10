@@ -352,7 +352,8 @@ async def run(awaitable: Awaitable[T], *, where: str, state: Any = None) -> T:
         execution = Execution()
         execution.started = True
         state.execution = execution
-    execution.owner_state = state
+    if state is not None:
+        execution.owner_state = state
     if execution.signal:
         if hasattr(awaitable, "close"):
             awaitable.close()

@@ -146,11 +146,16 @@ def compute_situation(
     `research_state_*` 由调用方传入（hook 那边已经解析过一次），避免同一份文件
     在一轮里被找两遍。
     """
-    from core.research_intake import load_intake
+    from core.research_intake import load_intake, session_human_requests
 
     goal = None
     try:
-        intake = load_intake(getattr(state, "project_root", None))
+        intake = None
+        if getattr(state, "session_id", None):
+            requests = session_human_requests(state)
+            goal = " ".join(requests[-1]["text"].split()) if requests else None
+        else:
+            intake = load_intake(getattr(state, "project_root", None))
         if isinstance(intake, dict):
             # 字段名以 `core.research_intake` 写入的那份为准：`original_text`
             # 加一条 `amendments` 修订链。**取修订链末尾**：用户后来说的话才是

@@ -57,3 +57,49 @@ export function summarizePauseFacts(facts: Record<string, unknown> | undefined, 
   }
   return out;
 }
+
+/**
+ * Extracts a concise, human-readable situation summary from `pause.context` so
+ * researchers immediately understand *what happened / what problem occurred*
+ * before choosing an option — without dumping 200+ px of raw ASCII banners or
+ * CLI reply instructions into the card.
+ *
+ * - For `permission` pauses: returns `null`, because the full command payload is
+ *   already displayed open-by-default inside `<details open>`.
+ * - For `decision` / `human_input`: strips decorative `═══` banners, `NODE COMPLETED:`
+ *   headers, and CLI-only `"批准请回复..."` / `"Reply with..."` lines, keeping the
+ *   first 1–3 substantive lines (alerts, produced takeaways, remaining issues).
+ */
+export function extractPauseBrief(
+  context: string | undefined,
+  kind: "permission" | "decision" | "human_input",
+  maxChars = 320,
+): string | null {
+  if (kind === "permission" || !context) return null;
+  const rawLines = context.split(/\r?\n/);
+  const kept: string[] = [];
+  for (const raw of rawLines) {
+    const line = raw.trim();
+    if (!line) continue;
+    // Skip ASCII box borders and redundant machine headers.
+    if (/^[═─━=\-*_]{4,}$/.test(line)) continue;
+    if (/^NODE COMPLETED:/i.test(line)) continue;
+    if (/^(?:📦\s*)?Produced\s*$/i.test(line)) continue;
+    // Skip CLI-only prompt instructions (UI already has explicit radio buttons).
+    if (/(?:\u6279\u51c6\u8bf7\u56de\u590d|\u56de\u590d\s*[\x27\x22\u201c]?(?:\u6279\u51c6|\u540c\u610f|approve)|Reply with\b)/i.test(line)) continue;
+    // Skip raw artifact slug lines like "• manuscript__Iterated-Scaffold-..." when followed by prose.
+    if (/^[•\-*]\s+[a-z0-9_]+__[A-Za-z0-9_-]{12,}$/.test(line)) continue;
+
+    const cleaned = line
+      .replace(/^[\p{Extended_Pictographic}️‍•\-*\s]+/u, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) continue;
+    kept.push(cleaned);
+    if (kept.length >= 3) break;
+  }
+  if (kept.length === 0) return null;
+  const joined = kept.join("\n");
+  if (joined.length <= maxChars) return joined;
+  return `${joined.slice(0, maxChars).trimEnd()}…`;
+}

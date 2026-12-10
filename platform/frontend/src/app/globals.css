@@ -67,15 +67,25 @@
   box-sizing: border-box;
 }
 
+html {
+  color-scheme: light dark;
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+}
+html[data-theme="light"] {
+  color-scheme: light;
+}
+
 html,
 body {
   min-height: 100%;
   margin: 0;
   color: var(--text);
   background: var(--bg);
-  font-family:
-    Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
-    sans-serif;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 :root[data-density="compact"] .app-nav-item,
@@ -345,52 +355,92 @@ button {
     "input input"
     "chips action";
   align-items: center;
-  gap: 6px 10px;
+  gap: 8px 10px;
   max-width: 760px;
   margin: 0 auto;
-  padding: 10px 12px 10px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  box-shadow: 0 1px 6px rgba(24, 33, 43, 0.06);
+  padding: 12px 12px 10px 14px;
+  background: var(--color-surface-card);
+  border: 1px solid var(--color-hairline);
+  border-radius: 20px;
+  box-shadow: var(--shadow-composer);
+  transition: border-color var(--duration-hover) ease, box-shadow var(--duration-hover) ease;
+}
+
+.composer:focus-within {
+  border-color: color-mix(in srgb, var(--color-border-strong) 72%, transparent);
+  box-shadow: var(--shadow-composer), 0 0 0 1px color-mix(in srgb, var(--color-border-strong) 24%, transparent);
 }
 
 .composer textarea { grid-area: input; }
 .composer-context { grid-area: chips; }
-.composer > button { grid-area: action; }
+.composer > .composer-actions {
+  grid-area: action;
+  display: inline-flex;
+  align-items: center;
+  justify-self: end;
+  gap: 6px;
+}
 
 .composer textarea {
   width: 100%;
   min-height: 44px;
-  max-height: 140px;
-  padding: 10px;
+  max-height: 168px;
+  padding: 6px 4px 2px;
   resize: none;
   background: transparent;
   border: none;
-  font-size: 14px;
-  line-height: 1.5;
+  outline: none;
+  color: var(--color-fg);
+  font-size: var(--font-size-control);
+  line-height: 1.55;
 }
 
-/* `> button` 而不是 `button`：这条是给**发送按钮**写的，写成后代选择器之后，
-   输入框上方控制条里的每个 chip 都被强制成 36×36 蓝色方块（实测）。
-   选择器写宽的代价不是当下出错，而是以后每加一个按钮都中招——而且是静默中招。 */
-.composer > button {
+.composer textarea::placeholder {
+  color: var(--color-fg-subtle);
+}
+
+.composer > .composer-actions > button {
   display: grid;
   place-items: center;
-  align-self: center;
-  justify-self: end;
-  width: 32px;
-  height: 32px;
-  color: #ffffff;
-  background: var(--blue);
+  width: 30px;
+  height: 30px;
   border: 0;
   border-radius: 50%;
+  cursor: pointer;
+  transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease,
+    border-color var(--duration-hover) ease, opacity var(--duration-hover) ease,
+    transform var(--duration-press) var(--ease-out);
 }
 
-.composer > button:disabled,
+.composer > .composer-actions > button:active:not(:disabled) {
+  transform: scale(var(--press-scale));
+}
+
+.composer > .composer-actions > button.composer-send {
+  color: var(--color-bg);
+  background: var(--color-fg);
+}
+
+.composer > .composer-actions > button.composer-send:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.composer > .composer-actions > button.composer-stop {
+  color: var(--color-danger);
+  background: var(--color-danger-bg);
+  border: 1px solid color-mix(in srgb, var(--color-danger) 28%, transparent);
+}
+
+.composer > .composer-actions > button.composer-stop:hover:not(:disabled) {
+  color: var(--color-bg);
+  background: var(--color-danger);
+  border-color: var(--color-danger);
+}
+
+.composer > .composer-actions > button:disabled,
 .composer textarea:disabled {
   cursor: not-allowed;
-  opacity: 0.55;
+  opacity: 0.35;
 }
 
 .cards-grid {
@@ -3542,27 +3592,36 @@ pre {
 /* ── 指令文件编辑器（RFC X2：指令是文件）──────────────────────────────── */
 .instruction-file-body {
   width: 100%;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: .84rem;
-  line-height: 1.6;
-  padding: .7rem .8rem;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.65;
+  padding: 14px 16px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 12px;
+  background: var(--color-surface-card);
+  color: var(--color-fg);
+  box-shadow: var(--shadow-sm);
   resize: vertical;
+  outline: none;
+  transition: border-color var(--duration-hover) ease, box-shadow var(--duration-hover) ease;
+}
+.instruction-file-body:focus {
+  border-color: var(--color-border-strong);
+  box-shadow: var(--shadow-sm), 0 0 0 2px color-mix(in srgb, var(--color-accent) 14%, transparent);
 }
 .instruction-file-footer {
-  display: flex; align-items: center; justify-content: space-between; gap: .8rem;
-  margin-top: .5rem;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 8px;
 }
-.instruction-file-footer code { font-size: .76rem; color: var(--muted); }
+.instruction-file-footer code { font-family: var(--font-mono); font-size: 11.5px; color: var(--color-fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .instruction-file-footer button {
-  padding: .4rem .9rem; border: 1px solid var(--line); border-radius: 6px;
-  background: var(--muted-surface); color: var(--text); cursor: pointer;
+  flex: none; min-height: 30px; padding: 0 12px; border: 1px solid var(--color-fg); border-radius: 8px;
+  background: var(--color-fg); color: var(--color-bg); font-size: 12.5px; font-weight: 550; cursor: pointer;
+  transition: opacity var(--duration-hover) ease;
 }
-.instruction-file-footer button:disabled { opacity: .55; cursor: default; }
-.instruction-file-error { color: var(--red); font-size: .86rem; }
+.instruction-file-footer button:hover:not(:disabled) { opacity: 0.88; }
+.instruction-file-footer button:disabled { background: var(--color-surface-pill); border-color: transparent; color: var(--color-fg-subtle); opacity: 1; cursor: default; }
+.instruction-file-error { color: var(--color-danger); font-size: 13px; }
 
 /* 自更新横幅：只在有新版本时出现 —— 一行字、一个按钮。查不到更新源就一个字都不画。 */
 .update-banner {
@@ -3815,18 +3874,26 @@ pre {
 :root[data-reduce-motion="true"] .update-progress .is-spinning { animation: none; }
 @keyframes update-progress-spin { to { transform: rotate(360deg); } }
 .update-banner a { color: var(--blue); text-decoration: underline; }
-.runtime-settings { max-width: 880px; }
-.runtime-card, .runtime-connection-form { border: 1px solid var(--color-border); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
-.runtime-card h2 { display: flex; align-items: center; gap: 9px; font-size: 15px; margin: 0 0 10px; }
-.runtime-card h2 small { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--color-fg-muted); }
-.runtime-card p, .runtime-connection-form p { font-size: 13px; line-height: 1.7; color: var(--color-fg-muted); }
-.runtime-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-.runtime-connection-form h2 { font-size: 17px; margin: 0 0 8px; }
-.runtime-connection-form fieldset { display: grid; gap: 15px; border: 0; padding: 12px 0 20px; margin: 0; min-width: 0; }
-.runtime-connection-form label { display: grid; gap: 7px; font-size: 13px; }
-.runtime-connection-form input:not([type="checkbox"]), .runtime-connection-form select { width: 100%; box-sizing: border-box; border: 1px solid var(--color-border); border-radius: 7px; padding: 9px 11px; color: var(--color-fg); background: var(--color-bg-input); font: inherit; }
+.runtime-settings { max-width: 820px; }
+.runtime-card, .runtime-connection-form { border: 1px solid var(--color-hairline); border-radius: 12px; padding: 18px 20px; margin-bottom: 12px; background: var(--color-surface-card); box-shadow: var(--shadow-sm); }
+.runtime-card h2 { display: flex; align-items: center; gap: 9px; font-size: 14.5px; font-weight: 580; margin: 0 0 6px; color: var(--color-fg); }
+.runtime-status-pill { margin-left: auto; padding: 2px 9px; border-radius: 999px; background: var(--color-surface-pill); color: var(--color-fg-muted); font-size: 11.5px; font-weight: 520; }
+.runtime-status-pill.is-connected { background: var(--color-success-bg); color: var(--color-success); }
+.runtime-card p, .runtime-connection-form p { margin: 0 0 6px; font-size: 13px; line-height: 1.6; color: var(--color-fg-muted); }
+.runtime-endpoint code { font-family: var(--font-mono); font-size: 12px; padding: 2px 6px; border-radius: 6px; background: var(--color-bg-elevated); color: var(--color-fg); }
+.runtime-compute-strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 14px 0 0; padding-top: 14px; border-top: 1px solid var(--color-hairline); }
+.runtime-compute-strip > div { display: grid; gap: 2px; min-width: 0; }
+.runtime-compute-strip dt { color: var(--color-fg-subtle); font-size: 11.5px; }
+.runtime-compute-strip dd { margin: 0; color: var(--color-fg); font-size: 15px; font-weight: 580; letter-spacing: -.015em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.runtime-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.runtime-models { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--color-hairline); }
+.runtime-models h3 { margin: 0 0 4px; font-size: 14px; font-weight: 580; }
+.runtime-connection-form h2 { font-size: 16px; font-weight: 580; margin: 0 0 6px; }
+.runtime-connection-form fieldset { display: grid; gap: 14px; border: 0; padding: 12px 0 18px; margin: 0; min-width: 0; }
+.runtime-connection-form label { display: grid; gap: 6px; font-size: 13px; color: var(--color-fg-muted); }
+.runtime-connection-form input:not([type="checkbox"]), .runtime-connection-form select { width: 100%; box-sizing: border-box; border: 1px solid var(--color-hairline); border-radius: 8px; padding: 8px 10px; color: var(--color-fg); background: var(--color-bg-input); font: inherit; }
 .runtime-connection-form .runtime-check { display: flex; align-items: flex-start; gap: 8px; }
-.runtime-connection-form summary { cursor: pointer; font-size: 13px; margin-bottom: 12px; }
+.runtime-connection-form summary { cursor: pointer; font-size: 13px; margin-bottom: 12px; color: var(--color-fg-muted); }
 .runtime-host-key { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--color-border); border-radius: 8px; margin-bottom: 16px; }
 .runtime-host-key code { overflow-wrap: anywhere; font-size: 12px; }
 .runtime-models { border-top: 1px solid var(--color-border); margin-top: 20px; padding-top: 16px; }

@@ -256,3 +256,59 @@ async def test_analysis_python_cannot_rewrite_original_evidence(tmp_path):
     result = await _execute_python(analysis, code=f"from pathlib import Path\nPath({str(evidence)!r}).write_text('forged')")
     assert result["returncode"] != 0, result
     assert evidence.read_text() == "Preserve these original bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_consultation,limit_scope", [(True, False), (True, True), (False, False)])
+async def test_project_replan_yields_to_parent_and_only_resumes_on_its_own_decision(tmp_path, monkeypatch, host_consultation, limit_scope):
+    from core.cancellation import current_state
+    from core.obligations import _collect_appeals
+    from core.run_history import load_runs
+    from shared.tools.run_node import _run_node_tool
+
+    parent, inputs, evidence = parent_and_inputs(tmp_path)
+    parent.hook_state["_callable_nodes"] = ["writing", "analysis"]
+    proposal = {"reason": "The control mixes two different measurement regimes.",
+                "acceptance": "Recalculate with matched controls and interpret the contrast."}
+
+    class Replan(FeedbackScript):
+        async def chat(self, messages, **kwargs):
+            state = current_state()
+            reply = await super().chat(messages, **kwargs)
+            if (state.node_type == "analysis" and not (state.hook_state.get("node_inputs") or {}).get("project_replan_source")
+                    and reply.tool_calls and reply.tool_calls[0]["function"]["name"] == "report_scientific_assessment"):
+                call = reply.tool_calls[0]["function"]
+                call["arguments"] = json.dumps({**json.loads(call["arguments"]), "project_replan": proposal})
+            return reply
+
+    script = Replan(evidence, supplement=False, pause=False, host_consultation=host_consultation)
+    monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: script)
+    first = await _run_node_tool(parent, node_type="writing", node_inputs=inputs)
+    handoff = first["project_replan_handoff"]
+    source = handoff["project_replan_source"]
+    assert handoff["owner_run_id"] == first["child_run_id"] and handoff["reason"] == proposal["reason"]
+    writer = first["child_run_id"]
+    path = parent.root.parent / writer / "writing_execution.json"
+    assert json.loads(path.read_text())["stage"] == "awaiting_project_decision"
+    prior_reviewers = set(script.ids["_reviewer"])
+    wrong = await _run_node_tool(parent, node_type="writing", resume_run_id=writer, node_inputs={
+        "project_replan_decision": {"source": source, "reassessment_id": source["artifact_id"]}})
+    assert wrong["project_replan_handoff"] == handoff
+    assert script.ids["_reviewer"] == prior_reviewers
+    if limit_scope:
+        decision = {"source": source, "limit_reason": "Deliver a limited feasibility manuscript within this task."}
+    else:
+        answer = await _run_node_tool(parent, node_type="analysis", node_inputs={
+            "task": "Check the actual matched evidence and reassess the old opinion.",
+            "project_replan_source": source})
+        assert answer["status"] == "success", answer
+        rebound = next(row for row in parent.list_artifacts("analysis_report")
+                       if row["id"] == "analysis_report__scientific_assessment_" + answer["child_run_id"])
+        decision = {"source": source, "reassessment_id": rebound["id"]}
+        appeals = _collect_appeals(parent, load_runs(parent.root.parent, project_id=parent.project_id))
+        assert any(a.extra.get("scientific_source") == source for a in appeals), appeals
+    result = await _run_node_tool(parent, node_type="writing", resume_run_id=writer,
+                                 node_inputs={"project_replan_decision": decision})
+    assert result.get("child_run_id") == writer and not result.get("project_replan_handoff"), result
+    work = json.loads(path.read_text())
+    assert work["stage"] == "done" and work["project_replan_decisions"][-1]["source"] == source

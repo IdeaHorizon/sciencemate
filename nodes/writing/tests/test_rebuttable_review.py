@@ -352,3 +352,66 @@ def test_scheduler_review_of_export_receives_the_same_prior_concerns(tmp_path):
     assert context["prior_critique"]["artifact_id"] == prior_id
     assert context["prior_critique"]["content_hash"] == prior["content_hash"]
     assert context["required_concern_ids"] == ["C1"]
+
+def test_scientific_handback_identity_survives_working_edits_and_rejects_unbound_issues(tmp_path):
+    from nodes.writing.work_owner import scientific_handback
+    author = _bound_author(tmp_path)
+    critique, record, opinion = _prior(author, scope=_scope(author))
+    action = {"critique_id": critique, "version": record["version"], "concern_ids": ["C1"]}
+    first = scientific_handback(author, {"revision_action": action})
+    assert first
+    target = manuscript_dir(author) / "sections/results.tex"
+    target.write_text(target.read_text() + "Local copy edit.")
+    assert scientific_handback(author, {"revision_action": action}) == first
+    assert not scientific_handback(author, {"revision_action": {**action, "concern_ids": ["absent"]}})
+
+@pytest.mark.parametrize("previous_stage", ["layout_revision", "final_observation", "export"])
+def test_new_bound_science_assignment_resumes_original_author_before_old_closeout(tmp_path, monkeypatch, previous_stage):
+    from core.loader import load_harness
+    from nodes.writing import agent_loop, work_owner
+    author = _bound_author(tmp_path)
+    from core.research_intake import record_intake
+    author.session_id = "scientific-handback"
+    author.project_root.mkdir(parents=True, exist_ok=True)
+    record_intake(author.project_root, "Revise the entire scientific manuscript", session_id=author.session_id)
+    critique, record, _ = _prior(author, scope=_scope(author))
+    original = {"writing_work": {"scope": "complete_manuscript", "requested_outputs": ["source", "pdf"]}}
+    owner = work_owner.accept_owner(author, original)
+    harness = load_harness("writing")
+    state = agent_loop._load(author, owner, harness)
+    state.update(stage=previous_stage, used_turns=12)
+    agent_loop._save(author, state)
+    delta = {"revision_action": {"critique_id": critique, "version": record["version"], "concern_ids": ["C1"]}}
+    author.hook_state["node_inputs"] = work_owner.continuation_inputs(author, delta)
+    class EnteredPhase(Exception):
+        pass
+    async def observe(harness, state, messages, llm, work):
+        assert state is author and work["stage"] == "author_followup"
+        assert work["followup_index"] == 1 and work["used_turns"] == 12
+        assert work["accepted_scientific_handback"] == work_owner.scientific_handback(author, delta)
+        raise EnteredPhase()
+    monkeypatch.setattr(agent_loop, "_segment", observe)
+    with pytest.raises(EnteredPhase):
+        asyncio.run(agent_loop.run_loop(harness, author, [], None))
+
+
+def test_history_references_do_not_invalidate_a_later_signed_finding():
+    from core.review_revision import _current_concerns, carry_unassessed_concerns
+
+    prior = {"concern_id": "C2", "concern_hash": "old", "severity": "major", "description": "Prior observation",
+             "unassessed_in_current_review": True, "references": [{"path": "methods.tex", "sha256": "archived"}]}
+    context = {"schema_version": 2, "prior_critique": {"version": 1, "content_hash": "abc"},
+               "prior_concerns": [prior], "required_concern_ids": ["C2"]}
+    current_ref = {"path": "measurements.txt", "sha256": "now"}
+    assessment = {"prior_concern_id": "C2", "prior_concern_hash": "old", "disposition": "maintained",
+                  "rationale": "Our current measurement also contradicts the new text", "references": [current_ref]}
+    historical, = carry_unassessed_concerns(context, [], [])
+    assert not _current_concerns(context, {"concerns": [historical]}, [])
+    maintained, = carry_unassessed_concerns(context, [], [assessment])
+    legacy = {**maintained, "concern_id": "C7", "description": assessment["rationale"], "unassessed_in_current_review": True}
+    assert not _current_concerns(context, {"concerns": [legacy]}, [assessment])
+    new = {**legacy, "references": [current_ref], "unassessed_in_current_review": False}
+    changed = {**historical, "description": "Different scientific assertion"}
+    wrong_origin = {**historical, "revision_origin": {**historical["revision_origin"], "prior_concern_hash": "different"}}
+    for row in [new, changed, wrong_origin]:
+        assert _current_concerns(context, {"concerns": [row]}, [assessment]) == [row]

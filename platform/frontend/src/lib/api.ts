@@ -1119,11 +1119,11 @@ export class ApiClient {
     return this.request<ExecutionTargetChoices>("/execution-targets");
   }
 
-  async listModelBackends() {
+  async listModelBackends(projectId?: string) {
     try {
       const response = await this.request<
         ModelBackend[] | { backends?: ModelBackend[]; items?: ModelBackend[] }
-      >("/settings/model-backends");
+      >("/settings/model-backends", {}, projectId ? { "X-Project": projectId } : undefined);
       if (Array.isArray(response)) return response;
       return response.backends ?? response.items ?? [];
     } catch (error) {

@@ -1,9 +1,9 @@
 "use client";
 
 import { useCallback } from "react";
-import { Loader2, Send, Square } from "lucide-react";
+import { ArrowUp, Loader2, Square } from "lucide-react";
 import {
-  composerPrimaryAction,
+  composerActionButtons,
   isComposerSendDisabled,
   shouldSubmitComposerKey,
 } from "../lib/composer-keyboard";
@@ -32,7 +32,7 @@ export function ChatComposer({
   disabled?: boolean;
   context?: React.ReactNode;
   disabledReason?: string;
-  /** 有正在跑的轮时传入 —— 没字可发的时候，右下角那个按钮就是它。 */
+  /** 有正在跑的轮时传入 —— 运行中始终可见，不因草稿有字而消失。 */
   onStop?: () => void;
   stopping?: boolean;
   /**
@@ -57,10 +57,11 @@ export function ChatComposer({
   // 问题）。原来它还额外吃一个 `sending` —— 而 sending 在一条流开着的整场
   // 都是真，于是发起那一轮的标签页几小时都打不了字。
   const inputDisabled = Boolean(disabled) || (Boolean(sending) && !canInterject);
-  const action = composerPrimaryAction({
+  const { showStop, showSend } = composerActionButtons({
     draft,
     running: Boolean(sending) || Boolean(onStop),
     canStop: Boolean(onStop),
+    canInterject: Boolean(canInterject),
   });
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -99,28 +100,32 @@ export function ChatComposer({
         onPaste={handlePaste}
         placeholder={placeholder}
       />
-      {action === "stop" ? (
-        <button
-          type="button"
-          className="composer-stop"
-          disabled={stopping}
-          onClick={onStop}
-          aria-label={t({ zh: "停止当前执行", en: "Stop the current execution" })}
-          title={t({ zh: "停止当前执行并保留会话", en: "Stop the current execution and keep this session" })}
-        >
-          {stopping ? <Loader2 className="spin" size={16} /> : <Square size={14} />}
-        </button>
-      ) : (
-        <button
-          type="button"
-          disabled={sendDisabled}
-          onClick={onSend}
-          aria-label={t({ zh: "发送", en: "Send" })}
-          title={canInterject && sending ? t({ zh: "助手正在执行，这条消息会直接发给它", en: "The assistant is working; this message goes straight to it" }) : t({ zh: "发送", en: "Send" })}
-        >
-          {sending && !canInterject ? <Loader2 className="spin" size={18} /> : <Send size={18} />}
-        </button>
-      )}
+      <div className="composer-actions">
+        {showStop && (
+          <button
+            type="button"
+            className="composer-stop"
+            disabled={stopping}
+            onClick={onStop}
+            aria-label={t({ zh: "停止当前执行", en: "Stop the current execution" })}
+            title={t({ zh: "停止当前执行并保留会话", en: "Stop the current execution and keep this session" })}
+          >
+            {stopping ? <Loader2 className="spin" size={14} /> : <Square size={11} fill="currentColor" />}
+          </button>
+        )}
+        {showSend && (
+          <button
+            type="button"
+            className="composer-send"
+            disabled={sendDisabled}
+            onClick={onSend}
+            aria-label={t({ zh: "发送", en: "Send" })}
+            title={canInterject && sending ? t({ zh: "助手正在执行，这条消息会直接发给它", en: "The assistant is working; this message goes straight to it" }) : t({ zh: "发送", en: "Send" })}
+          >
+            {sending && !canInterject ? <Loader2 className="spin" size={16} /> : <ArrowUp size={16} strokeWidth={2.25} />}
+          </button>
+        )}
+      </div>
     </div>
   );
 }

@@ -53,11 +53,12 @@
 
 /* ── Card ────────────────────────────────────────────────────────── */
 .ui-card {
-  background: var(--color-bg-elevated);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+  background: var(--color-surface-card);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
   overflow: hidden;
-  transition: border-color 120ms ease, transform 120ms ease;
+  transition: border-color var(--duration-hover) ease, box-shadow var(--duration-hover) ease, transform var(--duration-hover) ease;
 }
 .ui-card-interactive { cursor: pointer; }
 .ui-card-interactive:hover {
@@ -109,21 +110,28 @@
 .ui-button-md { font-size: 13px; padding: 7px 14px; }
 .ui-button-lg { font-size: 14px; padding: 10px 20px; }
 .ui-button-primary {
-  background: var(--color-accent);
-  color: white;
-  border-color: var(--color-accent);
+  background: var(--color-fg);
+  color: var(--color-bg);
+  border-color: var(--color-fg);
 }
 .ui-button-primary:hover:not(:disabled) {
-  filter: brightness(1.1);
+  opacity: 0.88;
+}
+.ui-button-primary:disabled {
+  background: var(--color-surface-pill);
+  border-color: transparent;
+  color: var(--color-fg-subtle);
+  opacity: 1;
 }
 .ui-button-secondary {
-  background: var(--color-bg-elevated);
+  background: var(--color-surface-card);
   color: var(--color-fg);
-  border-color: var(--color-border);
+  border-color: var(--color-hairline);
+  box-shadow: var(--shadow-sm);
 }
 .ui-button-secondary:hover:not(:disabled) {
-  border-color: var(--color-border-strong);
-  background: var(--color-bg-overlay);
+  border-color: var(--color-border);
+  background: var(--color-bg-elevated);
 }
 .ui-button-ghost {
   background: transparent;

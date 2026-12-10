@@ -55,6 +55,7 @@ TYPED_ONLY_ARTIFACT_OWNERS: dict[str, frozenset[str]] = {
     "latex_build_receipt": frozenset({"writing"}),
     "writing_validation_report": frozenset({"writing"}),
     "review_critique": frozenset({"_reviewer"}),
+    "project_material_scope": frozenset({"_orchestrator"}),
     # research_state 是**科学裁决凭据**（哪条假说被支持/证伪、依据是什么），
     # 不是普通文档。它的全部完整性判据（版本链、假说不得消失、裁决必须挂
     # 证据、冻结 prereg 假说必须在册）都在 update_research_state 里；若通用

@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any
 
-from core.artifact_provenance import is_imported
+from core.artifact_provenance import is_imported, true_producer
 from core.task_contract import ASSIGNMENT_EXACT, assignment_for_state
 
 from shared.lib.artifact_policy import POLICY
@@ -20,7 +21,7 @@ def study_version(artifact_id: str, record: dict) -> dict:
     body = record.get("content")
     digest = record.get("content_hash")
     matches = isinstance(body, str) and hashlib.sha256(body.encode()).hexdigest() == digest
-    return {
+    observed = {
         "artifact_id": artifact_id, "version": record.get("version"), "sha256": digest,
         "body_matches_version": matches,
         "platform_recorded_at": record.get("created_at"),
@@ -33,6 +34,9 @@ def study_version(artifact_id: str, record: dict) -> dict:
                                  "protocol_source_path", "source_sha256")
                                 if meta.get(key)},
     }
+    if record.get("type") == "research_plan":
+        observed["plan_revision"] = meta.get("plan_revision") or {"kind": "unclassified"}
+    return observed
 
 
 def pinned_protocol(state: Any, selector: dict) -> tuple[str, dict] | None:
@@ -67,6 +71,99 @@ def history_index(state: Any) -> list[dict]:
             aid = item["id"]
             result.extend(study_version(aid, record) for record in state.artifact_versions(aid))
     return result
+
+
+def _review_has_observations(opinion: dict) -> bool:
+    """Evidence of reported review coverage; a verdict or a summary alone has no scope."""
+    if not isinstance(opinion.get("summary"), str) or not opinion["summary"].strip():
+        return False
+    if isinstance(opinion.get("review_scope"), str) and opinion["review_scope"].strip():
+        return True
+    fields = {"concerns": ("description", "basis", "impact"),
+              "final_claim_checks": ("rationale",), "question_findings": ("finding", "reason")}
+    return any(isinstance(row, dict) and any(isinstance(row.get(key), str) and row[key].strip() for key in keys)
+               for group, keys in fields.items() if isinstance(opinion.get(group), list) for row in opinion[group])
+
+
+def _change_kind(row: dict, previous: dict) -> str:
+    if row.get("sha256") and row["sha256"] == previous.get("sha256"):
+        return "same_body"
+    change = (row.get("metadata") or {}).get("plan_revision") or {}
+    if (isinstance(change, dict) and change.get("kind") in ("design", "editorial") and previous.get("sha256")
+            and change.get("previous_sha256") == previous["sha256"]
+            and change.get("previous_version") == previous.get("version")
+            and isinstance(change.get("declared_reason"), str) and change["declared_reason"].strip()
+            and not is_imported(row) and true_producer(row)[0] == "analysis"):
+        return change["kind"]
+    return "unclassified"
+
+
+def _direct_plan_reviews(visible, artifact_id, versions):
+    reports = {}
+    for store, report in visible.values():
+        if report.artifact_type != "review_critique":
+            continue
+        for row in reversed(report.saves):
+            meta = row.get("metadata") or {}
+            subject = meta.get("review_subject")
+            node, run = true_producer(row)
+            if (node != "_reviewer" or not run or is_imported(row) or reports.get(run, {}).get("covered")
+                    or not isinstance(subject, dict) or subject.get("artifact_type") != "research_plan"
+                    or subject.get("artifact_id") != artifact_id or meta.get("artifact_under_review") != artifact_id
+                    or type(subject.get("version")) is not int):
+                continue
+            reviewed = versions.get(subject["version"])
+            if not reviewed or not reviewed.get("sha256") or reviewed["sha256"] != subject.get("content_hash"):
+                continue
+            # Only inspect bytes for reports on these exact plan revisions. Rematerializing
+            # unrelated historical reviews can involve Git and entire scientific artifacts.
+            try:
+                opinion = json.loads(store.body_for_save(report, row) or "")
+            except ValueError:
+                continue
+            if (not isinstance(opinion, dict) or opinion.get("_composed_by") != "compose_review_critique"
+                    or opinion.get("review_subject") != subject):
+                continue
+            covered = not meta.get("review_incomplete") and _review_has_observations(opinion)
+            reports[run] = {"run_id": run, "artifact_id": report.artifact_id, "version": int(row.get("version") or 1),
+                            "plan_version": subject["version"], "covered": covered}
+    return reports
+
+
+def plan_iteration_history(state: Any, artifact_id: str, version: int) -> dict:
+    """Observed registrations and independent reports on this exact plan through this version."""
+    from collections import Counter
+
+    visible = {}
+    for store in state._stores():
+        for aid, head in store.heads().items():
+            if head.artifact_type in {"research_plan", "review_critique"}:
+                visible.setdefault(aid, (store, head))
+    if artifact_id not in visible:
+        artifact_id = state.resolve_artifact_id(artifact_id)
+    if artifact_id not in visible:
+        return {"status": "unavailable", "reason": "The selected plan is no longer visible in the ledger."}
+    plan = visible[artifact_id][1]
+    versions = {index: row for row in plan.saves if (index := int(row.get("version") or 1)) <= version}
+    changes = Counter(_change_kind(row, versions.get(index - 1, {}))
+                      for index, row in versions.items() if index != 1)
+    reports = _direct_plan_reviews(visible, artifact_id, versions)
+    covered = sum(report["covered"] for report in reports.values())
+    return {
+        "scope": {"artifact_id": artifact_id, "through_plan_version": version,
+                  "reviews": "Currently visible authentic reports directly bound to these plan versions."},
+        "registered_versions": len(versions),
+        "author_declared_design_changes": changes["design"],
+        "author_declared_editorial_changes": changes["editorial"],
+        "same_body_registrations": changes["same_body"],
+        "unclassified_revisions": changes["unclassified"],
+        "native_review_runs": len(reports),
+        "completed_review_runs_with_reported_coverage": covered,
+        "review_runs_with_unverified_coverage": len(reports) - covered,
+        "review_examples": list(reports.values())[:3],
+        "draft_saves": {"count": None, "event": "plan_draft_saved",
+                        "scope": "Run-scoped draft events carry no registered plan ID."},
+    }
 
 
 def protocol_for_analysis(state: Any) -> dict | None:

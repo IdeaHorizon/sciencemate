@@ -490,6 +490,18 @@ class ResearchWorkspaceConflictError(ProjectRepositoryError):
     """Preserved research requires an explicit version choice."""
 
 
+class WorkspaceCatalogueError(SaidToAPerson, ProjectRepositoryError):
+    """An existing workspace catalogue cannot be read safely."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(
+            "无法读取此项目的工作区索引。请检查文件权限，或从备份恢复索引后重试。",
+            en="This project's workspace index could not be read. "
+               "Check file permissions or restore the index from a backup and retry.",
+            evidence=f" ({path})",
+        )
+
+
 class ProjectFileTooLargeError(SaidToAPerson, ProjectRepositoryError):
     """The file exists but is too big to hand to a browser in one response.
 
@@ -794,25 +806,29 @@ class GitProjectRepository:
         # the installation-local index, including after a backend restart.
         return self.locations.root(self._safe_id(project_id, "project id"))
 
-    def _project_worktrees(self, project_id: str) -> Path:
+    def _project_worktrees(self, project_id: str, *, catalogue: dict | None = None) -> Path:
         project_id = self._safe_id(project_id, "project id")
         custom = self.locations.custom_root(project_id)
         if custom:
             return custom / ".research" / "worktrees"
-        catalogue = self.project_path(project_id) / ".git/research/workspaces.json"
-        if catalogue.is_file():
-            data = json.loads(catalogue.read_text())
-            previous = data.get("worktree_root")
-            if previous:
-                previous = Path(previous)
-                if not previous.is_absolute():
-                    raise ProjectRepositoryError("Invalid project runtime address")
-                # Existing project addresses do not change with installation
-                # defaults. An explicit project relocation changes their owner
-                # root and rebases the physical directory without renaming it.
-                if Path(data.get("project_root") or self.project_path(project_id)).resolve() == self.project_path(project_id).resolve():
-                    return previous
-                return self.worktree_root / previous.name
+        project = self.project_path(project_id)
+        catalogue_path = project / ".git/research/workspaces.json"
+        if catalogue is None:
+            from app.services.research_workspaces import read_workspace_catalogue
+
+            catalogue = read_workspace_catalogue(catalogue_path)
+        if catalogue and catalogue.get("worktree_root"):
+            previous = Path(catalogue["worktree_root"])
+            if not previous.is_absolute():
+                raise WorkspaceCatalogueError(catalogue_path) from ValueError(
+                    "Project worktree root must be absolute"
+                )
+            # Existing project addresses do not change with installation
+            # defaults. An explicit project relocation changes their owner
+            # root and rebases the physical directory without renaming it.
+            if Path(catalogue.get("project_root") or project).resolve() == project.resolve():
+                return previous
+            return self.worktree_root / previous.name
         return self.worktree_root / _worktree_dir_name(project_id)
 
     def adopt_project_location(self, project_id: str, recorded_paths: Sequence[str]) -> set[str]:

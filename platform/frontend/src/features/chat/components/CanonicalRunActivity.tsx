@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
+  ArrowUpRight,
   Check,
   ChevronRight,
   FileText,
@@ -11,6 +12,7 @@ import {
   RotateCw,
 } from "lucide-react";
 import type { RunDetailResponse } from "@/lib/api";
+import type { ExecutionEvent } from "@/features/execution/lib/execution-event";
 import {
   isOpenableChange,
   useWorkspaceFileOpener,
@@ -26,7 +28,6 @@ import {
   type RunActivityWorkspaceChange,
 } from "@/features/execution/lib/run-activity-detail";
 import {
-  belongsToChildDispatch,
   buildChildTimeline,
   buildRunTimeline,
   collapseFinishedToolRuns,
@@ -37,7 +38,8 @@ import {
   withoutReplyEcho,
 } from "@/features/execution/lib/run-activity-timeline";
 import { parseRunLineage } from "@/features/execution/lib/research-map";
-import { shouldShowFailureDrawer } from "@/features/execution/lib/failure-surface";
+import { shouldShowFailureDrawer, unrecoveredFailedTools } from "@/features/execution/lib/failure-surface";
+import { summarizeChildStep } from "@/features/execution/lib/child-step-summary";
 import { GitDiffViewer, type GitDiffStat } from "@/shared/ui";
 import { RichText } from "./RichText";
 import { canonicalRunAttention, canonicalRunPause } from "../lib/canonical-run-activity";
@@ -176,15 +178,24 @@ const EDITED: Phrase = { zh: "修改", en: "Edited" };
  * 的、被整个又数了一遍。行数与正文现在同一个口径（采集端 tree↔tree），不会
  * 出现"数字说 14 个文件、正文只有 6 个"这种两份真相。
  */
-function OrchestratorSaid({ said, repeats, child, onOpen, workspaceChanges }: {
+function OrchestratorSaid({ said, repeats, child, onOpen, narration, workspaceChanges, trace }: {
   said: RunActivitySaid;
   repeats?: number;
   child?: RunActivityStep;
   onOpen?: (target: { nodeType: string; stepId?: string }) => void;
+  narration?: RunActivityNarration[];
   workspaceChanges?: RunActivityWorkspaceChange[];
+  trace?: boolean;
 }) {
   const nodeEntry = isDispatchLine(said, child) && (
-    <NodeStatusCard step={child} nodeType={said.aboutNodeType} onOpen={onOpen} workspaceChanges={workspaceChanges} />
+    <NodeStatusCard
+      step={child}
+      nodeType={said.aboutNodeType}
+      onOpen={onOpen}
+      narration={narration}
+      workspaceChanges={workspaceChanges}
+      trace={trace}
+    />
   );
   if (said.dispatch) return nodeEntry;
 
@@ -219,16 +230,30 @@ function InterjectDeferred() {
   );
 }
 
+const PREP_TOOLS = new Set([
+  "read_file",
+  "list_files",
+  "list_directory",
+  "list_workspace_files",
+  "write_scratchpad",
+  "read_scratchpad",
+  "search_files",
+  "glob",
+  "grep",
+  "extract_material",
+  "read_tool_result",
+  "read_artifact",
+]);
+
 /**
- * 「Ran N commands」—— 跑完的连续动作收成一行，点开看每一条。
- *
- * 只用于**已经跑完**的一批：正在跑的动作各自展开（收束是"这批干完了"的
- * 总结，正在跑的东西没有总结可言）。只有一条时不用这个组件 —— 那条动作
- * 自己的标题比 "Ran 1 commands" 信息多。
+ * 「Ran N commands」—— 跑完的连续内部操作收束成极轻的一行，不打断研究结论阅读。
+ * 若整批都是读文件/查阅材料类准备操作，直接说「查阅了 N 项研究材料」；否则说
+ * 「已完成 N 项内部操作」。
  */
 function RanCommands({ tools, trace }: { tools: RunActivityTool[]; trace: boolean }) {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const allPrep = tools.length > 0 && tools.every((tool) => tool.technicalName && PREP_TOOLS.has(tool.technicalName));
   return (
     <details
       className="chat-run-commands"
@@ -236,8 +261,11 @@ function RanCommands({ tools, trace }: { tools: RunActivityTool[]; trace: boolea
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary>
-        {/* 收起来的是所有已完成的工具调用，不只是命令 —— 叫「操作」。 */}
-        <span>{t({ zh: "执行了 {count} 个操作", en: "Ran {count} actions" }, { count: tools.length })}</span>
+        <span>
+          {allPrep
+            ? t({ zh: "查阅了 {count} 项工作区材料", en: "Reviewed {count} workspace items" }, { count: tools.length })
+            : t({ zh: "已完成 {count} 项内部操作", en: "Completed {count} internal actions" }, { count: tools.length })}
+        </span>
         <ChevronRight className="chat-run-tool-chevron" size={11} />
       </summary>
       <div className="chat-run-commands-body">
@@ -333,16 +361,26 @@ function WorkspaceChangeRecord({ change }: { change: RunActivityWorkspaceChange 
   );
 }
 
-export function ToolGroup({ step, trace, narration = [], workspaceChanges = [] }: { step: RunActivityStep; trace: boolean; narration?: RunActivityNarration[]; workspaceChanges?: RunActivityWorkspaceChange[] }) {
+export function ToolGroup({
+  step,
+  trace,
+  narration = [],
+  workspaceChanges = [],
+  defaultOpen,
+}: {
+  step: RunActivityStep;
+  trace: boolean;
+  narration?: RunActivityNarration[];
+  workspaceChanges?: RunActivityWorkspaceChange[];
+  defaultOpen?: boolean;
+}) {
   const t = useT();
   const lang = useLanguage();
   const { settings } = useInterfaceSettings();
-  // 在跑的子节点**也默认收起**（2026-08-17）。原来 running 强制展开，本意是
-  // "让人看见进展"，实际后果是长任务期间满屏都是节点内部独白 —— 实测一次
-  // run 51 条子节点叙述 + 190 张工具卡全部摊开，把调度器那 8 句话淹没。
-  // 进展该由 summary 那一行的 live 状态承担（下面 status + 动作计数），
-  // 展开是**用户主动要看细节**时才发生的事。
-  const shouldOpen = step.status === "completed" && !settings.auto_collapse_completed_steps;
+  // 主对话流中在跑的子节点默认收起，避免把调度器正文淹没；右栏「当前」页签可传
+  // defaultOpen={true}，让用户切去检查正在运行的节点时一眼看到实时轨迹。
+  const shouldOpen = defaultOpen
+    ?? (step.status === "completed" && !settings.auto_collapse_completed_steps);
   const [open, setOpen] = useState(shouldOpen);
   useEffect(() => setOpen(shouldOpen), [shouldOpen]);
   const recordedTitle = step.title && !step.title.toLowerCase().endsWith(" activity")
@@ -463,68 +501,240 @@ function FailedToolHistory({
   );
 }
 
-function NodeStatusCard({ step, nodeType, onOpen, workspaceChanges = [] }: {
+/**
+ * 子节点进展与结论卡：
+ * - 运行中：直接呈现子节点最新的人话意图（narration）、当前活跃动作脉冲、步数/操作进度
+ *   与最近 2–3 条里程碑，告别黑盒般的「正在分析工具结果」。
+ * - 结束后：优先呈现子节点得出的结论与关键产出文件（过滤内部记账 JSON），并支持原地展开
+ *   查看完整执行过程，或一键跳转右侧「研究进程」面板对照流程图。
+ */
+function NodeStatusCard({
+  step,
+  nodeType,
+  onOpen,
+  narration = [],
+  workspaceChanges = [],
+  trace = false,
+}: {
   step?: RunActivityStep;
   nodeType?: string;
   onOpen?: (target: { nodeType: string; stepId?: string }) => void;
+  narration?: RunActivityNarration[];
   workspaceChanges?: RunActivityWorkspaceChange[];
+  trace?: boolean;
 }) {
   const t = useT();
   const lang = useLanguage();
+  const openFile = useWorkspaceFileOpener();
+  const [expanded, setExpanded] = useState(false);
+
   const type = (step?.runId && parseRunLineage(step.runId)?.nodeType) || nodeType || step?.title || "research";
   const name = nodeDisplayName(type, lang);
   const status = step?.status;
-  const change = step && status !== "running"
-    ? workspaceChanges.findLast((item) => belongsToChildDispatch(step, item))
-    : undefined;
-  const file = change?.files.length === 1 ? change.files[0] : undefined;
-  const fileSummary = file
-    ? `${t(CHANGE_VERBS[file.status ?? ""] ?? EDITED)} ${file.path.split("/").at(-1)}`
-    : change
-      ? t({ zh: "修改了 {count} 个文件", en: "Edited {count} file{s}" }, { count: change.filesChanged, s: change.filesChanged === 1 ? "" : "s" })
-      : undefined;
-  const lastAction = step?.tools.findLast((tool) => tool.status === "completed");
-  const description = status === "running"
-    ? step?.currentStatus ?? t({ zh: "正在准备工作", en: "Getting started" })
-    : step?.summary || fileSummary || (lastAction && t(
-      { zh: "最近完成 · {action}", en: "Last completed · {action}" }, { action: lastAction.title },
-    ));
-  const className = `chat-run-node-card state-${status ?? "dispatched"}`;
+  const summary = useMemo(
+    () => summarizeChildStep(step, narration, workspaceChanges, lang),
+    [step, narration, workspaceChanges, lang],
+  );
+  const childTimeline = useMemo(
+    () => (step && expanded ? collapseFinishedToolRuns(buildChildTimeline(step, narration, workspaceChanges)) : []),
+    [step, expanded, narration, workspaceChanges],
+  );
+
+  const canExpand = Boolean(
+    step && (summary.narrationCount > 0 || summary.actionCount > 0 || summary.changedFileCount > 0),
+  );
   const openThisRun = step && onOpen ? () => onOpen({ nodeType: type, stepId: step.id }) : undefined;
-  const body = (
+
+  const metaParts: string[] = [
+    status ? t(NODE_STATUS_LABELS[status]) : t({ zh: "已派发", en: "Dispatched" }),
+  ];
+  if (step?.resumed) metaParts.push(t({ zh: "续跑", en: "Resumed" }));
+  if (summary.turnCount > 0) {
+    metaParts.push(
+      status === "running"
+        ? t({ zh: "第 {turn} 步", en: "Step {turn}" }, { turn: summary.turnCount })
+        : t({ zh: "{turn} 步", en: "{turn} steps" }, { turn: summary.turnCount }),
+    );
+  }
+  if (summary.actionCount > 0) metaParts.push(actionCount(summary.actionCount, lang));
+  if (summary.changedFileCount > 0) {
+    metaParts.push(
+      t(
+        { zh: "{count} 个文件", en: "{count} file{s}" },
+        { count: summary.changedFileCount, s: summary.changedFileCount === 1 ? "" : "s" },
+      ),
+    );
+  }
+
+  const className = `chat-run-node-card state-${status ?? "dispatched"}${expanded ? " is-expanded" : ""}`;
+  const statusGlyph = status === "completed"
+    ? <Check size={14} className="chat-run-node-glyph" aria-hidden />
+    : status === "failed" || status === "incomplete"
+      ? <AlertCircle size={14} className="chat-run-node-glyph" aria-hidden />
+      : <span className="chat-said-node-dot" aria-hidden />;
+
+  // Truly pending dispatch with no child execution yet: quiet compact line.
+  if (!step) {
+    return (
+      <div className={className}>
+        <div className="chat-run-node-bar">
+          {statusGlyph}
+          <span className="chat-run-node-content">
+            <span className="chat-run-node-heading">
+              <strong>{name}</strong>
+              <small>{metaParts.join(" · ")}</small>
+            </span>
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  const headerContent = (
     <>
-      {status === "completed" ? <Check size={14} aria-hidden />
-        : status === "failed" || status === "incomplete" ? <AlertCircle size={14} aria-hidden />
-        : <span className="chat-said-node-dot" aria-hidden />}
+      {statusGlyph}
       <span className="chat-run-node-content">
         <span className="chat-run-node-heading">
           <strong>{name}</strong>
-          <small>
-            {status ? t(NODE_STATUS_LABELS[status]) : t({ zh: "已派发", en: "Dispatched" })}
-            {step?.resumed ? ` · ${t({ zh: "续跑", en: "Resumed" })}` : ""}
-            {step && step.tools.length > 0 ? ` · ${actionCount(step.tools.length, lang)}` : ""}
-          </small>
+          <small>{metaParts.join(" · ")}</small>
         </span>
-        {description && <span className="chat-run-node-description" aria-live={status === "running" ? "polite" : undefined}>{description}</span>}
+        {summary.headline && (
+          <span
+            className="chat-run-node-description"
+            aria-live={status === "running" ? "polite" : undefined}
+          >
+            {summary.headline}
+          </span>
+        )}
+        {status === "running" && summary.liveAction && (
+          <span className="chat-run-node-live-action" aria-live="polite">
+            <Loader2 className="spin" size={11} aria-hidden />
+            <span>{summary.liveAction}</span>
+          </span>
+        )}
       </span>
-      {openThisRun && <ChevronRight className="chat-run-node-arrow" size={14} aria-hidden />}
     </>
   );
-  if (!openThisRun) return <div className={className}>{body}</div>;
+
+  // Show a compact 2-item milestone trail while running (prior context -> latest) so
+  // the user sees real forward progress inside the child node without expanding.
+  const liveTrail = status === "running" && !expanded && summary.recentMilestones.length > 1
+    ? summary.recentMilestones.slice(-3, -1)
+    : [];
+  const quickFiles = !expanded && status !== "running"
+    ? summary.meaningfulFiles.filter((f) => isOpenableChange(f.status)).slice(0, 2)
+    : [];
+
   return (
-    <button
-      type="button"
-      className={className}
-      onClick={openThisRun}
-      title={t({ zh: "查看本次节点执行详情", en: "View details for this node run" })}
-    >
-      {body}
-    </button>
+    <div className={className}>
+      <div className="chat-run-node-bar">
+        {canExpand ? (
+          <button
+            type="button"
+            className="chat-run-node-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((current) => !current)}
+            title={expanded
+              ? t({ zh: "收起节点过程", en: "Collapse node activity" })
+              : t({ zh: "展开查看子节点过程与结论", en: "Expand to inspect child node progress and details" })}
+          >
+            {headerContent}
+            <ChevronRight className="chat-run-node-chevron" size={14} aria-hidden />
+          </button>
+        ) : openThisRun ? (
+          <button
+            type="button"
+            className="chat-run-node-toggle"
+            onClick={openThisRun}
+            title={t({ zh: "查看本次节点执行详情", en: "View details for this node run" })}
+          >
+            {headerContent}
+            <ChevronRight className="chat-run-node-arrow" size={14} aria-hidden />
+          </button>
+        ) : (
+          <div className="chat-run-node-toggle">{headerContent}</div>
+        )}
+        {canExpand && openThisRun && (
+          <button
+            type="button"
+            className="chat-run-node-inspect"
+            onClick={openThisRun}
+            aria-label={t({ zh: "在右侧研究进程中查看", en: "Inspect in Research progress panel" })}
+            title={t({ zh: "在右侧研究进程中查看", en: "Inspect in Research progress panel" })}
+          >
+            <ArrowUpRight size={13} aria-hidden />
+          </button>
+        )}
+      </div>
+
+      {liveTrail.length > 0 && (
+        <ul className="chat-run-node-trail" aria-label={t({ zh: "近期进展", en: "Recent progress" })}>
+          {liveTrail.map((milestone) => (
+            <li key={milestone.id}>
+              {milestone.turn > 0 && <em>#{milestone.turn}</em>}
+              <span>{milestone.snippet}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {quickFiles.length > 0 && (
+        <div className="chat-run-node-files">
+          {quickFiles.map((file) => (
+            openFile ? (
+              <button
+                key={file.path}
+                type="button"
+                className="chat-run-node-file-chip"
+                onClick={() => openFile(file.path)}
+                title={t({ zh: `在右栏打开 ${file.path}`, en: `Open ${file.path} in the side panel` })}
+              >
+                <FileText size={11} aria-hidden />
+                <span>{file.basename}</span>
+              </button>
+            ) : (
+              <span key={file.path} className="chat-run-node-file-chip is-static" title={file.path}>
+                <FileText size={11} aria-hidden />
+                <span>{file.basename}</span>
+              </span>
+            )
+          ))}
+        </div>
+      )}
+
+      {expanded && (
+        <div className="chat-run-node-drawer">
+          {step.summary && <p className="chat-run-node-drawer-summary">{step.summary}</p>}
+          {childTimeline.map((item) => {
+            if (item.kind === "narration") {
+              return <Narration key={item.narration.id} items={[item.narration]} />;
+            }
+            if (item.kind === "workspace") {
+              return <WorkspaceChangeRecord key={item.change.id} change={item.change} />;
+            }
+            if (item.kind === "tools") {
+              return <RanCommands key={`child-cmds-${item.tools[0].id}`} tools={item.tools} trace={trace} />;
+            }
+            if (item.kind === "tool") {
+              return <ToolRecord key={item.tool.id} tool={item.tool} trace={trace} />;
+            }
+            return null;
+          })}
+          {openThisRun && (
+            <button type="button" className="chat-run-node-drawer-link" onClick={openThisRun}>
+              {t({ zh: "在右侧研究进程中查看完整轨迹", en: "Open full trace in Research progress" })}
+              <ArrowUpRight size={12} aria-hidden />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
 export function CanonicalRunActivity({
   detail,
+  fixtureEvents,
   loading,
   error,
   submitting = false,
@@ -535,6 +745,8 @@ export function CanonicalRunActivity({
   onOpenNodeDetail,
 }: {
   detail?: RunDetailResponse;
+  /** 演示态（?mode=demo）直接注入的事件流；传入后不发起网络拉取。 */
+  fixtureEvents?: readonly ExecutionEvent[];
   loading: boolean;
   error?: unknown;
   submitting?: boolean;
@@ -568,13 +780,22 @@ export function CanonicalRunActivity({
     detail?.run.sessionId ?? "",
     detail?.run.projectId ?? "",
     detail?.run.id ?? "",
-    Boolean(detail && detail.run.view.phase === "alive"),
-    Boolean(detail),
+    Boolean(detail && detail.run.view.phase === "alive" && fixtureEvents === undefined),
+    Boolean(detail && fixtureEvents === undefined),
   );
-  const activity = useMemo(
-    () => eventsQuery.data ? projectRunActivity(eventsQuery.data, detail ? (detail.run.view.phase === "interrupted" || detail.run.view.outcome === "failed" || detail.run.view.outcome === "cancelled") : undefined, lang) : undefined,
-    [eventsQuery.data, detail?.run.view.phase, detail?.run.view.outcome, lang],
-  );
+  const activity = useMemo(() => {
+    const interrupted = detail
+      ? (detail.run.view.phase === "interrupted" || detail.run.view.outcome === "failed" || detail.run.view.outcome === "cancelled" || detail.run.view.outcome === "incomplete")
+      : undefined;
+    if (eventsQuery.data) {
+      return projectRunActivity(
+        eventsQuery.data,
+        detail ? (detail.run.view.phase === "interrupted" || detail.run.view.outcome === "failed" || detail.run.view.outcome === "cancelled" || detail.run.view.outcome === "incomplete") : undefined,
+        lang,
+      );
+    }
+    return fixtureEvents ? projectRunActivity(fixtureEvents, interrupted, lang) : undefined;
+  }, [eventsQuery.data, fixtureEvents, detail, lang]);
 
   // 锚到这条消息的回执/答复（插话槽位）。判据在 saidsAnchoredTo（纯函数，
   // 拿真实事件页做变异测试）。加载/出错都保持沉默 —— 这个槽位是增强，不该在
@@ -625,19 +846,16 @@ export function CanonicalRunActivity({
   const completed = view.outcome === "ok";
   const hasTools = Boolean(activity?.toolCount);
   const retryCount = Math.max(detail.run.retryCount, activity?.retryCount ?? 0);
-  // 「N failed actions」只收**真失败**。框架按设计驳回的那些（参数不对、时机
-  // 不对、护栏拦下）是 ReAct 循环的正常一步，模型下一轮就改对了 —— 人对此做
-  // 不了任何事，摆出来只会让一次正常的研究读起来像出了事故。
-  // 判据是 harness 盖的章（errorCode），不是显示层猜的（wangd 2026-08-21）。
-  // 它们一条没删：仍在时间线的调用记录里，也仍在 ?view=execution。
-  const failedTools = activity?.steps.flatMap((step) =>
-    step.tools.filter((tool) => tool.status === "failed" && !tool.declined)) ?? [];
+  // 只收**真正未恢复的失败**。Agent Loop 在正常执行循环中遇到错误并在下一轮
+  // 自行修正的（已完成的节点、或同节点后续已有成功工具调用的），都不属于事故，
+  // 不汇总进主对话的「技术细节」抽屉。所有原始记录仍完整保留在 `?view=execution`。
+  const failedTools = activity ? unrecoveredFailedTools(activity.steps) : [];
   const failedSteps = activity?.steps.filter((step) => step.status === "failed" && step.tools.length === 0) ?? [];
   const runAttention = canonicalRunAttention(detail, activity?.primaryFailure, lang);
   const showFailureDrawer = shouldShowFailureDrawer({
     view: detail.run.view,
     hasRunFailureDetail: Boolean(runAttention?.detail),
-  });
+  }) && (Boolean(runAttention?.detail) || failedTools.length > 0 || failedSteps.length > 0);
   const persistedPause = canonicalRunPause(detail);
   const hasResults = Boolean(activity?.artifacts.length);
 
@@ -719,7 +937,9 @@ export function CanonicalRunActivity({
               repeats={item.repeats}
               child={item.child}
               onOpen={onOpenNodeDetail}
+              narration={activity?.narration}
               workspaceChanges={activity?.workspaceChanges}
+              trace={settings.execution_detail === "trace"}
             />
           );
         }
@@ -734,7 +954,16 @@ export function CanonicalRunActivity({
           );
         }
         if (item.kind === "child") {
-          return <NodeStatusCard key={item.step.id} step={item.step} onOpen={onOpenNodeDetail} workspaceChanges={activity?.workspaceChanges} />;
+          return (
+            <NodeStatusCard
+              key={item.step.id}
+              step={item.step}
+              onOpen={onOpenNodeDetail}
+              narration={activity?.narration}
+              workspaceChanges={activity?.workspaceChanges}
+              trace={settings.execution_detail === "trace"}
+            />
+          );
         }
         if (settings.execution_detail === "summary") return [];
         if (item.kind === "workspace") {
@@ -822,12 +1051,19 @@ export function CanonicalRunActivity({
       {isTailWindow && (runActive || submitting) && !attention && activeNodes
         .filter(({ sequence }) => !inWindow(sequence))
         .map(({ step }) => (
-          <NodeStatusCard key={step.id} step={step} onOpen={onOpenNodeDetail} />
+          <NodeStatusCard
+            key={step.id}
+            step={step}
+            onOpen={onOpenNodeDetail}
+            narration={activity?.narration}
+            workspaceChanges={activity?.workspaceChanges}
+            trace={settings.execution_detail === "trace"}
+          />
         ))}
       {isTailWindow && (runActive || submitting) && !attention && activeNodes.length === 0 && (
-        <div className="chat-transcript-status" role="status">
+        <div className="chat-transcript-status is-live" role="status" aria-live="polite">
           <Loader2 className="spin" size={12} aria-hidden />
-          {activity?.currentStatus ?? t({ zh: "正在处理你的请求", en: "Working on your request" })}
+          <span>{activity?.currentStatus ?? t({ zh: "正在处理你的请求", en: "Working on your request" })}</span>
         </div>
       )}
       {/* 「1 recorded retry」删掉：一个不带上下文的计数，读者做不了任何事。

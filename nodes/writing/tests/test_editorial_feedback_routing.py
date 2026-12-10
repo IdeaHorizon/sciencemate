@@ -109,3 +109,22 @@ async def test_only_a_scoped_analysis_referral_dispatches(tmp_path, monkeypatch,
             author, review=work["scientific_read"], owner_digest=phase["intent"]["request_identity"])
         assert recovered["child_run_id"] == phase["result"]["child_run_id"]
         assert len(script.analysis_calls) == calls
+
+def test_local_repair_requires_current_independent_revision_request():
+    from nodes.writing.scientific_consultation import local_revision_findings
+    current = {"severity": "minor", "description": "Table caption and main-text uncertainty differ"}
+    carried = {**current, "unassessed_in_current_review": True}
+    suggested = {**current, "severity": "suggestion"}
+    opinion = {"concerns": [carried, current, suggested], "verdict": "approve_with_revisions"}
+    assert local_revision_findings(opinion) == [current]
+    assert not local_revision_findings({**opinion, "verdict": "approve"})
+    assert not local_revision_findings({**opinion, "recommended_action": {
+        "action": "proceed", "feedback_to_next_run": "No more revision needed."}})
+
+def test_evidenced_scientific_redirect_reaches_analysis_despite_minor_label():
+    from nodes.writing.scientific_consultation import scientific_questions
+    issue = {"severity": "minor", "issue_type": "scientific", "summary": "Shared units change the estimand",
+             "references": [{"path": "study.csv", "sha256": "a"*64}]}
+    opinion = {"concerns": [issue], "recommended_action": {"action": "redirect_upstream", "target_node": "analysis"}}
+    assert scientific_questions(opinion) == [issue]
+    assert not scientific_questions({**opinion, "concerns": [{**issue, "issue_type": "presentation"}]})

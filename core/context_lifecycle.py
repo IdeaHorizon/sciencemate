@@ -126,6 +126,57 @@ def _slot(message):
     return slot
 
 
+def _project_duplicate_work_receipts(messages):
+    """Show a previous delegation's exact work-note/registration payload once.
+
+    The original typed arguments remain verbatim beside the confirmation. Only
+    framework fields with a known echo contract qualify. Keep observed results,
+    all receipt metadata, errors, pending calls and the current delegation intact.
+    """
+    boundary = next((i for i in range(len(messages) - 1, -1, -1)
+                     if messages[i].origin == "delegation" and is_primary_input(messages[i])), 0)
+    candidate = list(messages)
+    changed = False
+    fields = {"write_scratchpad": ("board", "content"),
+              "report_scientific_assessment": ("direction_choice", "direction_choice")}
+    for i in range(1, boundary):
+        call, receipt = messages[i - 1:i + 1]
+        if (call.role != "assistant" or len(call.tool_calls or []) != 1 or
+                receipt.role != "tool" or is_primary_input(receipt) or receipt.name not in fields):
+            continue
+        tool = call.tool_calls[0]
+        function = tool.get("function") or {}
+        if (not tool.get("id") or tool["id"] != receipt.tool_call_id
+                or function.get("name") != receipt.name):
+            continue
+        try:
+            result = json.loads(receipt.content)
+            arguments = json.loads(function["arguments"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not isinstance(result, dict) or result.get("status") != "success" or not isinstance(arguments, dict):
+            continue
+        result_key, argument_key = fields[receipt.name]
+        original = arguments.get(argument_key)
+        # The scratchpad writer strips edge whitespace. The scientific decision
+        # registration returns a JSON object. Match exact JSON types and values.
+        if receipt.name == "write_scratchpad" and isinstance(original, str):
+            original = original.strip()
+            source = f"{argument_key}.strip()"
+        elif receipt.name == "report_scientific_assessment" and isinstance(original, dict):
+            source = argument_key
+        else:
+            continue
+        exact = json.dumps(original, ensure_ascii=False, sort_keys=True)
+        pointer = {"exact_copy_of_preceding_call_argument": source}
+        if len(exact) <= len(json.dumps(pointer)) or exact != json.dumps(result.get(result_key), ensure_ascii=False, sort_keys=True):
+            continue
+        result[result_key] = pointer
+        candidate[i] = replace(receipt, content=json.dumps(result, ensure_ascii=False))
+        changed = True
+    return candidate if changed else None
+
+
 def _working_projection(messages, reference):
     """Retire superseded framework state and retain the last completed tool exchange.
 
@@ -298,12 +349,8 @@ def research_state_snapshot(harness, state):
     if sm.estimate_tokens([notice]) > allowance:
         # No partial JSON or rounded numeric substitute. The original owner
         # remains readable; version and digest make this a verifiable pointer.
-        notice = framework_notice(json.dumps({
-            "mode":"reference", "artifact_id":research_state_reader.HEAD_STEM,
-            "version":data["version"], "content_sha256":hashlib.sha256(data["content"].encode()).hexdigest(),
-            "read":f'read_artifact(artifact_id="{research_state_reader.HEAD_STEM}"); '
-                   "check the returned version; a newer owner revision supersedes this pointer.",
-        }, ensure_ascii=False))
+        notice = framework_notice(json.dumps(
+            research_state_reader.versioned_reference(data["version"], data["content"]), ensure_ascii=False))
     notice.context_slot = "research_state"
     return notice
 
@@ -345,6 +392,85 @@ def _refresh_derived_state(state, messages, turn, *, harness=None):
     return result
 
 
+def _with_history_reference(state, messages, reference):
+    from . import summarizer as sm
+
+    index_ref = sm._context_view_of(state).history_index_ref()
+    history_notice = framework_notice(
+        f'本次整理前的完整历史：read_tool_result(result_ref="{reference}")；'
+        "只读、可分页，不会重跑工具。\n"
+        + (f'全部历史归档目录：read_tool_result(result_ref="{index_ref}")；'
+           "可直接定位早期归档，无需逐层打开快照。" if index_ref else "")
+    )
+    history_notice.context_slot = "context_history"
+    return [m for m in messages if _slot(m) != "context_history"] + [history_notice]
+
+
+def _timed_request(state):
+    deadline = getattr(state, "research_deadline", None)
+    if not isinstance(deadline, dict) or not deadline.get("accepted_at"):
+        return None
+    return [deadline["accepted_at"], getattr(state, "platform_attempt_id", None),
+            getattr(state, "parent_dispatch_id", None)]
+
+
+def _fallback_archive_target(state, before, target, output_tokens):
+    """A failed ledger was just archived; make room for the growth actually seen since then."""
+    from . import summarizer as sm
+
+    prior = getattr(state, "hook_state", {}).get("_context_compaction") or {}
+    request = _timed_request(state)
+    if (not request or prior.get("fallback_request") != request or before <= target or not output_tokens):
+        return None
+    # The calibrated target can move after every model response, even on the
+    # same backend. Never transfer a failure across a model/window switch.
+    if prior.get("fallback_binding") != state.hook_state.get("_ctx_binding"):
+        return None
+    old_target = prior.get("target_tokens")
+    if not isinstance(old_target, int):
+        return None
+    growth = before - prior["tokens_after"]
+    allowance = output_tokens / sm.effective_calibration(state)
+    if growth <= 0 or growth + abs(target - old_target) > allowance:
+        return None
+    if target != old_target and not prior.get("fallback_binding"):
+        return None
+    return max(0, target - growth)
+
+
+def _finish_compaction(harness, state, messages, candidate, strategy, reason, reference, before, target, turn):
+    from . import summarizer as sm
+
+    after = sm.estimate_tokens(candidate)
+    if after >= before:
+        candidate, after, strategy = messages, before, "unchanged"
+        reason = reason or "no_reduction"
+    status = "ready" if after <= target else "irreducible"
+    if status == "irreducible":
+        reason = reason or "protected_context_exceeds_budget"
+    result = CompactionResult(strategy, status, before, after, target, reason, reference)
+    if state:
+        data = {**asdict(result), "target_met": result.target_met}
+        state.hook_state["_context_compaction"] = {**data, "turn": turn}
+        if status == "ready" and strategy == "archive" and reason in {"truncated", "empty", "oversized_ledger", "invalid_ledger"}:
+            state.hook_state["_context_compaction"]["fallback_request"] = _timed_request(state)
+            state.hook_state["_context_compaction"]["fallback_binding"] = state.hook_state.get("_ctx_binding")
+        state.hook_state[sm._LAST_COMPRESS_EST_KEY] = after
+        state.hook_state["_context_projection_signature"] = projection_signature(candidate, target)
+        sm.note_compress_result(state, turn=turn, tokens_before=before, tokens_after=after)
+        state.append_transcript("context_compaction", turn=turn, **data)
+        state.append_transcript(
+            "summarizer_compress",
+            turn=turn,
+            configured_strategy=harness.summarizer.strategy,
+            messages_before=len(messages),
+            messages_after=len(candidate),
+            compression_ratio=round(after / before, 4) if before else None,
+            **data,
+        )
+    return candidate
+
+
 async def compact(harness, state, messages, llm, turn, estimated_tokens, *, output_tokens=None):
     from . import summarizer as sm
 
@@ -362,6 +488,15 @@ async def compact(harness, state, messages, llm, turn, estimated_tokens, *, outp
             state.hook_state[sm._LAST_COMPRESS_EST_KEY] = before
             state.hook_state.pop("_context_projection_signature", None)
         return messages
+    if before > target and harness.summarizer.strategy == "llm":
+        projected = _project_duplicate_work_receipts(messages)
+        if projected is not None:
+            # Nothing else has been evicted. Current named snapshots and every
+            # scientific argument and observation retain their original order.
+            projected = _with_history_reference(state, normalize_request_messages(projected), reference)
+            if sm.estimate_tokens(projected) + max(1, harness.summarizer.target_tokens) <= target:
+                return _finish_compaction(harness, state, messages, projected, "receipt_echoes", None,
+                                          reference, before, target, turn)
     # Eviction and custom strategies prepare a candidate on private state.
     # The live index is reconciled only by render_context_change at commit.
     working, exchange = _working_projection(messages, reference)
@@ -381,7 +516,17 @@ async def compact(harness, state, messages, llm, turn, estimated_tokens, *, outp
     candidate = cleared
     # Respect an explicit invocation (turn-count/custom callers) even below the
     # normal threshold unless lossless eviction itself solved the pressure.
-    if exchange and sm.estimate_tokens(cleared) > target and sm.estimate_tokens(working) < before:
+    reserve_target = _fallback_archive_target(state, before, target,
+        getattr(harness, "max_output_tokens", 0) if output_tokens is None else output_tokens)
+    if reserve_target is not None and harness.summarizer.strategy == "llm" and sm.estimate_tokens(cleared) > target:
+        # The old history was archived in full in this request and the newest
+        # exchange stays verbatim. Try this reversible projection once; a new
+        # request, larger body of work or unmet budget still takes the normal path.
+        ctx = sm.SummarizerContext(harness, state, messages, before, llm, turn, context_view=planned_view)
+        projected, _, _ = _archive_projection(ctx, reference, reserve_target)
+        if sm.estimate_tokens(projected) <= reserve_target and all(message in projected for message in exchange):
+            candidate, strategy, reason = projected, "archive", "increment_since_archived_summary"
+    if strategy != "archive" and exchange and sm.estimate_tokens(cleared) > target and sm.estimate_tokens(working) < before:
         ctx = sm.SummarizerContext(harness, state, messages, before, llm, turn, context_view=planned_view)
         projected, _, _ = _archive_projection(ctx, reference, target)
         if sm.estimate_tokens(projected) <= target:
@@ -440,18 +585,7 @@ async def compact(harness, state, messages, llm, turn, estimated_tokens, *, outp
     except Exception:
         pass  # A derived filesystem snapshot cannot invalidate the projection.
     if strategy != "archive":
-        index_ref = sm._context_view_of(state).history_index_ref()
-        history_notice = framework_notice(
-            f'本次整理前的完整历史：read_tool_result(result_ref="{reference}")；'
-            "只读、可分页，不会重跑工具。\n"
-            + (f'全部历史归档目录：read_tool_result(result_ref="{index_ref}")；'
-               "可直接定位早期归档，无需逐层打开快照。" if index_ref else "")
-        )
-        history_notice.context_slot = "context_history"
-        candidate = [
-            *candidate,
-            history_notice,
-        ]
+        candidate = _with_history_reference(state, candidate, reference)
     if sm.estimate_tokens(candidate) > target:
         ctx = sm.SummarizerContext(
             harness, state, candidate, sm.estimate_tokens(candidate), llm, turn
@@ -461,31 +595,7 @@ async def compact(harness, state, messages, llm, turn, estimated_tokens, *, outp
             candidate, strategy = projected, "archive"
         else:
             reason = archive_error or reason or "protected_context_exceeds_budget"
-    after = sm.estimate_tokens(candidate)
-    if after >= before:
-        candidate, after, strategy = messages, before, "unchanged"
-        reason = reason or "no_reduction"
-    status = "ready" if after <= target else "irreducible"
-    if status == "irreducible":
-        reason = reason or "protected_context_exceeds_budget"
-    result = CompactionResult(strategy, status, before, after, target, reason, reference)
-    if state:
-        data = {**asdict(result), "target_met": result.target_met}
-        state.hook_state["_context_compaction"] = {**data, "turn": turn}
-        state.hook_state[sm._LAST_COMPRESS_EST_KEY] = after
-        state.hook_state["_context_projection_signature"] = projection_signature(candidate, target)
-        sm.note_compress_result(state, turn=turn, tokens_before=before, tokens_after=after)
-        state.append_transcript("context_compaction", turn=turn, **data)
-        state.append_transcript(
-            "summarizer_compress",
-            turn=turn,
-            configured_strategy=harness.summarizer.strategy,
-            messages_before=len(messages),
-            messages_after=len(candidate),
-            compression_ratio=round(after / before, 4) if before else None,
-            **data,
-        )
-    return candidate
+    return _finish_compaction(harness, state, messages, candidate, strategy, reason, reference, before, target, turn)
 
 
 async def prepare_request_client(harness, state, messages, source, *, turn, output_tokens):

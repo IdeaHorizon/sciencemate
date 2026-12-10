@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from core.conversation_store import write_snapshot
-from core.research_intake import load_intake
+from core.research_intake import session_human_requests as _human_requests
 from core.secrets import redact
 from core.side_effect_contract import promised_read_only
 
@@ -28,36 +28,42 @@ def _path(state) -> Path:
     return Path(state.root) / "writing_owner.json"
 
 
-def _human_requests(state) -> list[dict]:
-    """Host reads existing human intake; no paraphrase is relabelled as human."""
-    intake = load_intake(getattr(state, "project_root", None))
-    if not isinstance(intake, dict) or not state.session_id:
-        return []
-    entries = [{"text": intake.get("original_text"), "at": intake.get("recorded_at"),
-                "source": intake.get("source"), "session_id": intake.get("session_id"), "index": -1}]
-    amendments = intake.get("amendments") or []
-    if not isinstance(amendments, list):
-        return []
-    entries += [{**entry, "index": index} for index, entry in enumerate(amendments) if isinstance(entry, dict)]
-    return [{**entry, "text_sha256": hashlib.sha256(entry["text"].encode()).hexdigest()} for entry in entries
-            if entry.get("source") in {"user", "decision_note"} and entry.get("session_id") == state.session_id
-            and isinstance(entry.get("text"), str) and entry["text"].strip()]
-
-
-def direct_session_assignment(state, inputs):
+def direct_session_assignment(state, inputs, *, resumed=False):
     """Resolve an explicitly selected human brief before the child dispatch is frozen."""
     plan = (inputs or {}).get("writing_work")
     if (not isinstance(plan, dict) or plan.get("scope") != "complete_manuscript"
             or plan.get("brief_source") != "session_request"
-            or any(key in inputs for key in ("task", "research_question", "rewrite_spec"))):
+            or any(key in inputs for key in ("research_question", "rewrite_spec", "writing_owner", "writing_revision_delta"))):
         return inputs
     requests = _human_requests(state)
     if not requests:
         return inputs
     current = requests[-1]
+    resolved = {**inputs, "task": current["text"]}
+    resolved.pop("study_direction_sources", None)
+    if not resumed:
+        from shared.lib.scientific_assessments import directions_for_materials
+        sources = directions_for_materials(state, plan.get("material_paths"))
+        if sources:
+            resolved["study_direction_sources"] = sources
+    supplemental = inputs.get("task")
+    if isinstance(supplemental, str) and supplemental.strip() and supplemental != current["text"]:
+        if resumed or inputs.get("revision_action"):
+            # A native author follow-up assigns concrete work on the current
+            # version. Preserve its exact task, separately from the human aim.
+            resolved.update(task=supplemental, task_source="orchestrator",
+                            session_request={key: current[key] for key in ("source", "session_id", "index", "text_sha256")})
+        else:
+            resolved["coordinator_handoff"] = {
+                "source": "orchestrator", "instructions": supplemental,
+                "scope": "Coordination and requested checks. Verify proposed scientific interpretations or values "
+                         "against the cited Analysis, independent opinion and original evidence before use.",
+            }
     state.append_transcript("writing_dispatch_uses_session_request", session_id=state.session_id,
-                            request_index=current["index"], human_request_sha256=current["text_sha256"])
-    return {**inputs, "task": current["text"]}
+                            request_index=current["index"], human_request_sha256=current["text_sha256"],
+                            task_source=resolved.get("task_source") or current["source"],
+                            has_coordinator_handoff="coordinator_handoff" in resolved)
+    return resolved
 
 
 def load_owner(state) -> dict | None:
@@ -84,6 +90,14 @@ def load_owner(state) -> dict | None:
     return owner
 
 
+def _requested_paper(plan, requests):
+    """Explicit derived manuscript outputs under the host's user-source write protection."""
+    if not isinstance(plan, dict) or not requests or plan.get("scope") != "complete_manuscript":
+        return False
+    outputs = plan.get("requested_outputs")
+    return isinstance(outputs, list) and any(kind in outputs for kind in ("source", "pdf"))
+
+
 def accept_owner(state, node_inputs: dict | None = None) -> dict:
     """Called once by the Writing adapter, never from a manuscript/context hook."""
     if state.node_type != "writing":
@@ -104,7 +118,7 @@ def accept_owner(state, node_inputs: dict | None = None) -> dict:
         observations.append("No explicit accepted work scope; ordinary legacy author work is preserved.")
     if not requests:
         observations.append("No current-session human intake anchor; full-paper work is not inferred.")
-    if promised_read_only(state) is not None:
+    if promised_read_only(state) is not None and not _requested_paper(plan, requests):
         scope = "read_only"
         observations.append("Actual host read-only promise governs this owner.")
     projection = redact(inputs)
@@ -126,12 +140,18 @@ def accept_owner(state, node_inputs: dict | None = None) -> dict:
 
 def effective_scope(state, owner: dict | None = None) -> str:
     owner = owner or load_owner(state)
-    if promised_read_only(state) is not None:
-        return "read_only"
     if not owner:
-        return "unknown"
+        return "read_only" if promised_read_only(state) is not None else "unknown"
+    accepted = owner["accepted"]
     revisions = owner["scope_revisions"]
-    return revisions[-1]["scope"] if revisions else owner["accepted"]["scope"]
+    scope = revisions[-1]["scope"] if revisions else accepted["scope"]
+    # Older owners collapsed the host's protected user sources and the
+    # requested work in paper/ into one read-only task. Recover the original
+    # structured assignment without rewriting its frozen request or digest.
+    plan = accepted["original_node_inputs"].get("writing_work")
+    if not revisions and _requested_paper(plan, accepted["human_requests"]):
+        return "complete_manuscript"
+    return "read_only" if promised_read_only(state) is not None else scope
 
 
 def continuation_inputs(state, incoming: dict) -> dict:
@@ -166,7 +186,7 @@ def revision_action_stamp(state, delta):
     request = delta
     if isinstance(action, dict) and isinstance(action.get("critique_id"), str):
         try:
-            record, opinion = native_critique(state, action["critique_id"], action.get("version"))
+            record, opinion = native_critique(state, action["critique_id"], action.get("version"), allow_project_manuscript=True)
             available = {row["concern_id"] for row in _effective_concern_rows(
                 state, record, opinion, include_contradictions=True)}
             ids = action.get("concern_ids")
@@ -177,9 +197,40 @@ def revision_action_stamp(state, delta):
             pass  # Keep the actual instructions; an unbound reference carries no authority.
     try:
         basis = [review_source_manifest(state)["revision"], review_evidence_manifest(state)["revision"]]
+        from shared.lib.scientific_assessments import for_caller
+        assigned = [[a["artifact_id"], a["version"], a["content_hash"]]
+                    for a in for_caller(state, revision_delta=delta) if a.get("assignment")]
+        if assigned:
+            basis.append(assigned)
     except (KeyError, ValueError, TypeError, OSError):
         return None  # Unknown basis cannot establish duplicate work.
     return _digest([request, basis, [r["text_sha256"] for r in _human_requests(state)]])
+
+
+def scientific_handback(state, delta):
+    """Identify the selected independent critique of this owner's paper across draft edits."""
+    from core.artifact_provenance import true_producer
+    from core.review_revision import _record, native_critique, _effective_concern_rows
+    from shared.lib.scientific_assessments import for_caller
+
+    action = delta.get("revision_action") if isinstance(delta, dict) else None
+    assessments = sorted((a["artifact_id"], a["version"], a["content_hash"])
+                         for a in for_caller(state, revision_delta=delta) if a.get("assignment"))
+    if not isinstance(action, dict):
+        return _digest(assessments) if assessments else None
+    try:
+        record, opinion = native_critique(state, action["critique_id"], action.get("version"), allow_project_manuscript=True)
+        subject = opinion["review_subject"]
+        manuscript = _record(state, subject["artifact_id"], subject["version"])
+        if manuscript.get("type") != "manuscript" or true_producer(manuscript) != ("writing", state.run_id):
+            return None
+        known = {r["concern_id"] for r in _effective_concern_rows(state, record, opinion, include_contradictions=True)}
+        selected = action.get("concern_ids")
+        if not isinstance(selected, list) or not selected or any(k not in known for k in selected):
+            return None
+        return _digest([record["id"], record["version"], record["content_hash"], sorted(set(selected)), assessments])
+    except (KeyError, OSError, ValueError, TypeError):
+        return None
 
 
 def author_for_review(parent, action):
@@ -189,18 +240,13 @@ def author_for_review(parent, action):
     if not isinstance(action, dict):
         return None
     try:
-        _, opinion = native_critique(parent, action["critique_id"], action.get("version"))
+        _, opinion = native_critique(parent, action["critique_id"], action.get("version"), allow_project_manuscript=True)
         subject = opinion["review_subject"]
         writer, run_id = true_producer(_record(parent, subject["artifact_id"], subject["version"]))
         if writer != "writing" or not run_id or Path(run_id).name != run_id:
             return None
-        directory = (parent.root.parent / run_id).resolve()
-        if directory.parent != parent.root.parent.resolve():
-            return None
-        with (directory / "transcript.jsonl").open(encoding="utf-8") as stream:
-            birth = json.loads(stream.readline())
-        if (birth.get("event") == "run_start" and birth.get("node_type") == "writing"
-                and birth.get("parent_run_id") == parent.run_id and birth.get("session_id") == parent.session_id):
+        from shared.lib.scientific_assessments import actual_child
+        if actual_child(parent, run_id, node_type="writing"):
             return run_id
     except (TypeError, ValueError, OSError, KeyError):
         return None

@@ -29,7 +29,21 @@ def disputed_evidence(opinion):
     return grounds
 
 
-def revision_questions(opinion, record=None, *, include_unassessed_previous=False):
+def local_revision_findings(opinion):
+    """A signed request for revision may need only the author and the current data."""
+    verdict = str(opinion.get("verdict") or "").lower()
+    recommendation = opinion.get("recommended_action")
+    action = recommendation.get("action") if isinstance(recommendation, dict) else recommendation
+    if action in {"proceed", "redirect_upstream"} or (action != "revise" and verdict not in {
+            "approve_with_revisions", "minor_revision", "major_revision", "revise"}):
+        return []
+    return [row for row in opinion.get("concerns") or []
+            if isinstance(row, dict) and not row.get("unassessed_in_current_review")
+            and row.get("severity") not in {"info", "suggestion"}
+            and any(row.get(k) for k in ("description", "summary", "suggestion", "evidence"))]
+
+
+def revision_questions(opinion, record=None, *, include_unassessed_previous=False, include_minor=False):
     """Issues the author should address; neither severity nor a contradiction assigns a child."""
     concerns = opinion.get("concerns")
     rows = list(concerns) if isinstance(concerns, list) else []
@@ -48,7 +62,20 @@ def revision_questions(opinion, record=None, *, include_unassessed_previous=Fals
         and (include_unassessed_previous or row.get("unassessed_in_current_review") is not True)
         and any(isinstance(row.get(k), str) and row[k].strip()
                 for k in ("description", "title", "summary", "evidence", "basis"))
-        and str(row.get("severity") or "").lower() not in {"minor", "info", "suggestion"}
+        and str(row.get("severity") or "").lower() not in {"info", "suggestion"}
+        and (str(row.get("severity") or "").lower() != "minor" or (include_minor and row.get("references")))
+    ]
+
+
+def scientific_questions(opinion, record=None, *, include_unassessed_previous=False):
+    """Select findings that substantiate the reviewer's scoped scientific question."""
+    action = opinion.get("recommended_action")
+    directed_analysis = (isinstance(action, dict) and action.get("action") == "redirect_upstream"
+                         and action.get("target_node") == "analysis")
+    return [
+        row for row in revision_questions(opinion, record, include_unassessed_previous=include_unassessed_previous,
+                                         include_minor=directed_analysis)
+        if str(row.get("issue_type") or "").lower() not in {"exposition", "presentation", "metadata"}
     ]
 
 
@@ -67,18 +94,35 @@ def _returned_assessment(state, result, *, requested):
     response = {**result, "scientific_approval_implied": False}
     if result.get("status") != "success":
         return response
-    from shared.lib.scientific_assessments import for_caller
+    from core.artifact_provenance import true_producer
+    from shared.lib.scientific_assessments import actual_child, pinned_assessment
     child = result.get("child_run_id")
-    answer = next((row for row in for_caller(state) if row["analysis_run_id"] == child), None)
-    if answer:
-        response["assessment_record"] = {k: answer[k] for k in (
-            "artifact_id", "version", "content_hash", "analysis_run_id", "reported_disposition", "declared_basis")}
+    # Legacy phase results can also carry a versioned proposal/assessment.
+    # The live head for this child may now answer a completely different task.
+    ref = result.get("returned_assessment") or result.get("assessment_record") or result.get("scientific_replan_proposal")
+    record = pinned_assessment(state, ref)
+    meta = (record or {}).get("metadata") or {}
+    if (record and true_producer(record) == ("analysis", child) and meta.get("parent_run_id") == state.run_id
+            and actual_child(state, child, node_type="analysis")):
+        response["assessment_record"] = {"artifact_id": record["id"], "version": record["version"],
+            "content_hash": record["content_hash"], "analysis_run_id": child,
+            "reported_disposition": meta.get("disposition"), "declared_basis": meta.get("declared_basis")}
+        if meta.get("project_replan"):
+            response["project_replan"] = meta["project_replan"]
+        if meta.get("direction_choice"):
+            response["direction_choice"] = meta["direction_choice"]
         response["assessment_status"] = "recorded"
+        if meta.get("author_declared_provisional") is True:
+            response["author_declared_provisional"] = True
+        else:
+            response.pop("author_declared_provisional", None)
     else:
+        for key in ("assessment_record", "direction_choice", "project_replan", "author_declared_provisional"):
+            response.pop(key, None)
         response["assessment_status"] = "no_recorded_assessment"
         if requested:
             response.update(status="unavailable", child_execution_status=result["status"],
-                            reason="Analysis finished without returning the requested assessment. Its text and files "
+                            reason="This phase has no verifiable version of the requested Analysis assessment. Its text and files "
                                    "remain available; independently verify any inference still used in the manuscript.")
     return response
 
@@ -116,9 +160,12 @@ async def assess_reported_science(state, *, review, owner_digest, phase_key="sci
     metadata = subject.get("metadata") or {}
     identity = {"artifact_id": subject_id, "version": subject.get("version"),
                 "content_hash": subject.get("content_hash"), "evidence_revision": metadata.get("evidence_revision")}
+    concern_ids = [issue["concern_id"] for issue in scientific_questions(native, observed["artifact"])
+                   if issue.get("concern_id")]
     result = await dispatch_child(state, phase_key=phase_key,
         request_identity=owner_digest, subject_identity=identity, node_type="analysis",
         forward_artifact_ids=[subject_id, critique_id], read_only=False,
         node_inputs={"task": question, "return_artifact": "scientific_assessment",
-                     "manuscript_artifact_id": subject_id, "review_critique_id": critique_id})
+                     "manuscript_artifact_id": subject_id, "review_critique_id": critique_id,
+                     "reported_concern_ids": concern_ids})
     return _returned_assessment(state, result, requested=True)

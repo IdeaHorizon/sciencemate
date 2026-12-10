@@ -170,7 +170,7 @@ def test_validate_acyclic_gate_retry_branch_passes() -> None:
     assert ok is True, issues
 
 
-def test_validate_gate_requires_gate_section() -> None:
+def test_validate_gate_with_labeled_condition_needs_no_named_gate_section() -> None:
     content = _plan(
         "flowchart TD\n"
         '  S1 --> S2{"虚频?"}\n'
@@ -183,9 +183,8 @@ def test_validate_gate_requires_gate_section() -> None:
         ),
     )
     ok, issues, meta = validate_workflow_dag(content)
-    assert ok is False
+    assert ok and not issues
     assert "S2" in meta["gate_nodes"]
-    assert any("门控" in i for i in issues)
 
 
 def test_mermaid_syntax_rejects_unquoted_colon_label() -> None:

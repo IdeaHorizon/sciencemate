@@ -335,7 +335,22 @@ async def _web_fetch(state: State, url: str, max_chars: int = 20000,
         return {"status": "error", "error": f"HTTP {r.status_code}", "url": u}
 
     ct = (r.headers.get("content-type") or "").lower()
-    if "html" not in ct and "text" not in ct:
+    media_type = ct.partition(";")[0].strip()
+    title = None
+    if media_type in {"text/html", "application/xhtml+xml"}:
+        extractor = _TextExtractor(str(r.url))
+        try:
+            extractor.feed(r.text)
+        except Exception as e:
+            return {"status": "error", "error": f"parse failed: {type(e).__name__}: {e}", "url": u}
+        title = extractor._title
+        text = re.sub(r"[ \t]+", " ", "".join(extractor.chunks))
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    elif (media_type.startswith("text/") or media_type in {"application/json", "application/xml", "application/x-bibtex"}
+          or (media_type.startswith("application/") and media_type.endswith(("+json", "+xml")))):
+        # Keep field names, formulae, whitespace and markup as supplied by the source.
+        text = r.text
+    else:
         return {
             "status": "success",
             "url": str(r.url),
@@ -348,18 +363,6 @@ async def _web_fetch(state: State, url: str, max_chars: int = 20000,
             ),
         }
 
-    extractor = _TextExtractor(str(r.url))
-    try:
-        extractor.feed(r.text)
-    except Exception as e:
-        return {
-            "status": "error",
-            "error": f"parse failed: {type(e).__name__}: {e}",
-            "url": u,
-        }
-
-    text = re.sub(r"[ \t]+", " ", "".join(extractor.chunks))
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
     truncated = False
     if len(text) > max_chars:
         text = text[:max_chars]
@@ -374,7 +377,8 @@ async def _web_fetch(state: State, url: str, max_chars: int = 20000,
     return frame_payload({
         "status": "success",
         "url": str(r.url),
-        "title": extractor._title,
+        "title": title,
+        "content_type": ct,
         "content": text,
         "content_chars": len(text),
         "truncated": truncated,
@@ -389,7 +393,7 @@ register_tool(
             "适用：跟 web_search 配合（先 search 拿 url，再 fetch 看正文）；"
             "或 user 直接给了 url 想看内容。"
             "默认上限 20k 字符；超了截断（truncated=true）。"
-            "非 HTML（PDF / 图片 / 二进制）只返 size_bytes + content_type；"
+            "JSON、XML、BibTeX 和纯文本保留来源格式。PDF、图片等二进制只返 size_bytes + content_type；"
             "experiment 节点要落盘时用 fetch_resource。"
         ),
         parameters_schema={

@@ -131,3 +131,110 @@ def test_old_report_cannot_resurrect_a_favourable_review_after_a_new_major_conce
     assert not current.get("reused_existing_observation") and len(next_calls) == 1
     assert state.read_artifact(current["subject_artifact_id"])["metadata"]["revision_context"]["prior_critique"]["artifact_id"] == newer_id
     assert any(row["severity"] == "major" for row in current["concerns"])
+
+
+def _approved_revision(tmp_path, monkeypatch, *, concern=None, reviewer_source=False, claim_uses_reply=False):
+    from core.research_intake import record_intake
+    from nodes.writing import work_owner
+    from nodes.writing.tests.test_rebuttable_review import _prior
+
+    state = _state(tmp_path)
+    state.session_id = "approved-revision"
+    record_intake(state.project_root, "Revise this paper", session_id=state.session_id)
+    owner = work_owner.accept_owner(state, {"research_question": "Full paper",
+        "writing_work": {"scope": "complete_manuscript"}})
+    _rendered(state)
+    prior_id, _, _ = _prior(state, scope=w_referee._manuscript_scope(state))
+    reply = paper_dir(state) / "response.md"
+    reply.write_text("The denominator is the enrolled population.")
+    state.files_read.add(str(reply))
+    borrowed = None
+    if reviewer_source:
+        borrowed = state.project_worktree / "sources" / "reviewer-count.csv"
+        borrowed.write_text("control,30")
+    if claim_uses_reply:
+        from nodes.writing.tests import test_author_delivery
+        fixture_actions = test_author_delivery._fixture_scoped_review_actions
+
+        def cite_response(subject_id, subject):
+            actions = fixture_actions(subject_id, subject)
+            checks = next(row["claim_checks"] for row in actions if row.get("claim_checks"))
+            frozen = subject["metadata"]["revision_context"]["author_response"]["snapshot_path"]
+            checks[0]["references"] = [{"path": frozen, "location": "sole record of the count"}]
+            return actions
+
+        monkeypatch.setattr(test_author_delivery, "_fixture_scoped_review_actions", cite_response)
+    _native_reviewer(state, monkeypatch, child_id="review_of_repair", concern=concern, borrowed=borrowed)
+    args = {"scope": "focused", "focus": "Which population is the denominator?",
+            "paths": ["paper/manuscript/sections/results.tex"], "previous_critique_id": prior_id,
+            "response_path": "paper/response.md"}
+    first = asyncio.run(w_referee._referee_review(state, **args))
+    assert first["revision_review"]["assessments"][0]["disposition"] == "resolved"
+    if claim_uses_reply:
+        monkeypatch.setattr(test_author_delivery, "_fixture_scoped_review_actions", fixture_actions)
+    reply.write_text(reply.read_text() + "\nSee the updated response.")
+    return state, owner["accepted_digest"], args, first
+
+
+@pytest.mark.parametrize("caller", ["runtime", "author", "author_same_question"])
+def test_approved_repair_then_updated_reply_reuses_only_prior_manuscript_scope(tmp_path, monkeypatch, caller):
+    import json
+    from nodes.writing.tools.w_deliver import review_binding_errors
+    from nodes.writing.agent_loop import _revision_opinion
+
+    state, owner, args, first = _approved_revision(tmp_path, monkeypatch)
+    calls = _native_reviewer(state, monkeypatch, child_id="extra", critique_name="extra")
+    if caller == "runtime":
+        result = asyncio.run(w_referee._runtime_referee_review(state, owner_digest=owner,
+            phase_key="final_argument:1:verify:3"))
+    else:
+        kwargs = {} if caller == "author" else {**args, "response_path": "",
+                                                "previous_critique_id": first["critique_artifact_id"]}
+        result = asyncio.run(w_referee._referee_review(state, **kwargs))
+    assert not calls and result["reused_existing_observation"]
+    assert result["critique_artifact_id"] == first["critique_artifact_id"]
+    assert result["final_claim_coverage"] == first["final_claim_coverage"]
+    assert not result["full_scope_opinion_received"]
+    change = result["response_change"]
+    assert change["status"] == "unreviewed" and change["current_sha256"] != change["reviewed_sha256"]
+    assert _revision_opinion(result)["response_change"] == change
+    assert json.loads(w_referee._compact_referee_result(json.dumps(result)))["response_change"] == change
+    # Delivery still authenticates the original report against all its original inputs.
+    render = json.loads((paper_dir(state) / "render_report.json").read_text())
+    assert asyncio.run(review_binding_errors(state, first, render))
+    assert json.loads((paper_dir(state) / "referee_report.json").read_text())["round"] == first["round"]
+
+
+@pytest.mark.parametrize("change", ["response_requested", "new_question", "new_evidence",
+                                    "fresh", "unresolved_concern", "full", "wrong_prior",
+                                    "calculation_input", "forged_version", "reviewer_evidence", "reply_is_evidence"])
+def test_repair_reuse_does_not_hide_new_or_unresolved_science(tmp_path, monkeypatch, change):
+    state, owner, args, first = _approved_revision(tmp_path, monkeypatch,
+        concern="major" if change == "unresolved_concern" else None,
+        reviewer_source=change == "reviewer_evidence", claim_uses_reply=change == "reply_is_evidence")
+    calls = _native_reviewer(state, monkeypatch, child_id="extra", critique_name="extra")
+    options = {"response_requested": {"response_path": args["response_path"]},
+               "new_question": {"focus": "Does the control population exclude early dropouts?"},
+               "fresh": {"fresh_review": True}, "full": {"scope": "full"},
+               "wrong_prior": {"previous_critique_id": args["previous_critique_id"]}}.get(change, {})
+    if change == "response_requested":
+        (paper_dir(state) / "response.md").write_text("New evidence: a recount excludes five withdrawals.")
+    if change == "calculation_input":
+        state.hook_state["writing_calculation_paths"] = ["paper/response.md"]
+    if change == "forged_version":
+        from nodes.writing.tools.w_common import read_json, write_json
+        path = paper_dir(state) / "referee_report.json"
+        report = read_json(path)
+        write_json(state, path, {**report, "critique_version": report["critique_version"] + 1})
+    if change == "reviewer_evidence":
+        (state.project_worktree / "sources" / "reviewer-count.csv").write_text("control,29")
+    if change == "new_evidence":
+        data = state.project_worktree / "sources" / "corrected-count.csv"
+        data.write_text("control,29")
+        state.files_read.add(str(data))
+    result = asyncio.run(w_referee._referee_review(state, **options))
+    assert not result.get("reused_existing_observation")
+    if change == "wrong_prior":
+        assert result["status"] == "error" and not calls
+    else:
+        assert len(calls) == 1 and result["status"] == "success", result

@@ -433,7 +433,7 @@ def assess_resource_feasibility(
     issues: list[str] = []
     if not protocol:
         issues.append(
-            "检测到高成本资源承诺但缺少 ## resource_feasibility 段"
+            "尚未从当前材料里核实所需资源的可用性"
         )
     elif not rows:
         issues.append(
@@ -466,7 +466,7 @@ def assess_resource_feasibility(
         reason = (
             "资源承诺超出可执行性确认："
             + "；".join(issues[:6])
-            + "。补 ## resource_feasibility 后再预注册。"
+            + "。根据资源确认结果决定是否缩减或调整研究。"
         )
 
     return {

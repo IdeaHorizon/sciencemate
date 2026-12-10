@@ -63,6 +63,9 @@ class Obligation:
     @property
     def key(self) -> tuple:
         """去重键 —— 同一个节点欠同一样东西只算一条。"""
+        if isinstance(self.extra.get("scientific_source"), dict):
+            source = self.extra["scientific_source"]
+            return (self.kind, self.owed_by, self.source_run_id, source.get("artifact_id"), source.get("version"), source.get("content_hash"))
         return (self.kind, self.owed_by or "", self.what[:120])
 
 
@@ -112,7 +115,12 @@ def _collect_appeals(state: Any, runs: list) -> list[Obligation]:
                 and s.order_key > r.order_key
                 for s in runs
             )
-            if later_success:
+            source = a.get("scientific_source")
+            if source:
+                decision = a.get("author_returned_decision") or {}
+                if decision.get("source") == source and decision.get("decision") in {"reassessed", "limited_scope"}:
+                    continue
+            elif later_success:
                 continue
             out.append(Obligation(
                 kind=KIND_APPEAL,
@@ -122,7 +130,10 @@ def _collect_appeals(state: Any, runs: list) -> list[Obligation]:
                 acceptance=str(a.get("acceptance") or ""),
                 blocking=bool(a.get("blocking", True)),
                 source_run_id=r.run_id,
+                extra={"scientific_source": source} if source else {},
                 discharge_hint=(
+                    f"用 project_replan_source={source} 交 Analysis 复判，或说明限定交付的理由；"
+                    f"用 project_replan_decision 恢复原 Writing {r.run_id}。" if source else
                     f"用 run_node 启动 {target}，把上面的『缺什么 / 验收标准』"
                     f"原样写进 node_inputs；补齐后再重跑申诉方。"
                 ),

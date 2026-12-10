@@ -104,7 +104,8 @@ async def test_real_generic_compaction_retains_verbatim_early_setup_before_next_
 def _snapshot(messages):
     slots = [m for m in messages if m.context_slot == "writing_source_context"]
     assert len(slots) == 1
-    return json.loads(framework_notice_body(slots[0]).partition("\n")[2]), slots[0]
+    from nodes.writing.source_context import unpack_source_navigation
+    return unpack_source_navigation(json.loads(framework_notice_body(slots[0]).partition("\n")[2])), slots[0]
 
 
 async def _refresh(state, harness, messages, turn=2):
@@ -435,3 +436,24 @@ async def test_same_pdf_through_both_actual_readers_keeps_character_and_line_coo
         assert row["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
         if row["position_unit"] == "numbered_lines":
             assert row["read_end_offset"] is None and row["read_lines"] > 0
+
+@pytest.mark.asyncio
+async def test_restored_manuscript_read_and_actual_edit_receipt_survive_projection(tmp_path):
+    from shared.tools.builtin import _edit_file
+    state, _, _, harness = _fixture(tmp_path)
+    target = state.project_worktree / "paper/deliveries/fixture/inputs/paper/manuscript/main.tex"
+    target.parent.mkdir(parents=True)
+    messages = []
+    for n, content in enumerate(("first argument", "replacement", "first argument")):
+        target.write_text(content)
+        read = await w_author._read_writing_source(state, str(target))
+        _append_read(state, messages, read, call_id=f"read-{n}")
+        await _refresh(state, harness, messages, turn=n + 1)
+    # Observe a real successful author edit in its working area, as distinct from an archive.
+    working = state.project_worktree / "paper/note.tex"
+    working.write_text("draft")
+    edited = await _edit_file(state, path=str(working), old_string="draft", new_string="corrected")
+    _append_read(state, messages, edited, tool="edit_file", call_id="actual-edit")
+    snapshot, _ = await _refresh(state, harness, messages, turn=4)
+    assert [r["content"] for r in snapshot["source_excerpts"] if r["path"] == str(target)] == ["first argument"]
+    assert snapshot["recent_successful_file_operations"][-1]["path"] == str(working)

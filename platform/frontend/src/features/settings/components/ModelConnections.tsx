@@ -445,14 +445,16 @@ export function ModelConnections({ client, keys, canSelect, canAdd, newConnectio
             return (
               <div className="settings-row model-connection-row" key={backend.id}>
                 <span className={cn("model-status-dot", `status-${backend.status}`)} title={modelBackendStatusLabel(backend.status, lang)} aria-label={modelBackendStatusLabel(backend.status, lang)} />
-                <span className="model-connection-identity"><strong>{modelBackendDisplayName(backend, lang)}</strong><small>{modelBackendModelLabel(backend, lang)} · {modelBackendStatusLabel(backend.status, lang)}</small></span>
-                <span className="model-connection-fact"><small>{t({ zh: "范围", en: "Scope" })}</small><strong>{managementLabel(backend, lang)}</strong></span>
-                <span className="model-connection-fact"><small>{t({ zh: "密钥", en: "Credential" })}</small><strong><KeyRound size={11} /> {backend.has_api_key ? t({ zh: "已保存", en: "Saved" }) : t({ zh: "未保存", en: "Not saved" })}</strong></span>
-                {/* status 是判决，这里是**证据有多旧**。两个都给，人才判断得了
-                    那句 Ready 值不值得信 —— 从前只有前者，于是三周前的快照和
-                    当前事实长得一模一样。 */}
+                <span className="model-connection-identity">
+                  <strong>{modelBackendDisplayName(backend, lang)}</strong>
+                  <small>
+                    {modelBackendModelLabel(backend, lang)} · {managementLabel(backend, lang)} · <KeyRound size={11} /> {backend.has_api_key ? t({ zh: "已保存", en: "Key saved" }) : t({ zh: "未保存", en: "No key" })}
+                  </small>
+                </span>
+                {/* status 是判决，这里是**证据有多旧**。合并范围与密钥进左侧副标题后，
+                    校验状态获得充裕空间，不再被硬截断。 */}
                 <span className={cn("model-connection-fact", probeFreshness(backend, Date.now(), lang).kind === "stale" && "is-stale")}>
-                  <small>{t({ zh: "已校验", en: "Checked" })}</small>
+                  <small>{modelBackendStatusLabel(backend.status, lang)}</small>
                   <strong title={backend.last_probe_detail ?? undefined}>{probeSummary(backend, Date.now(), lang)}</strong>
                 </span>
                 {/* 能建就得能删 —— 否则一条填错的连接（provider 选错、地址

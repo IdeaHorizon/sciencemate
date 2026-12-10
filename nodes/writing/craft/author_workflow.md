@@ -10,6 +10,13 @@ Use paper/argument.md for a compact working account: question; supported advance
 locations; closest alternatives; strongest objection; scope; next unresolved question.
 Preserve original research records and explicit user requirements. Interpretations and
 labels in a source draft remain claims to check against its data, definitions and figures.
+When the contribution compares this work with a predecessor, trace the comparator
+to the predecessor's own methods and results. Its abstract, its reported analysis
+and a later reconstruction can describe different samples, quantities or checks.
+If they disagree, attribute each to its actual source and explain what remains
+comparable. When a reviewer uncovers one such mix-up, check the other claims
+about the same source across the paper in the same edit. Group the checks by
+source so a different denominator or wording still receives attention.
 The same applies to scientific answers supplied in a parent briefing, even when grouped
 under headings such as constraints, verified findings or defects to fix. Preserve the
 user's research question and actual constraints; do not make an upstream interpretation

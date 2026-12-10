@@ -155,6 +155,16 @@ export const qk = {
   settings: () => ["settings"] as const,
   interfaceSettings: () => ["settings", "interface"] as const,
   modelBackends: () => ["settings", "model-backends"] as const,
+  /**
+   * 某个项目可见的模型连接 —— 必须按项目 id 分键，且落在 `qk.modelBackends()` 前缀下。
+   *
+   * 本地项目、个人远程服务器项目、组织服务器项目各自维护自己的后端表与 UUID：
+   * - 读时各项目与本机设置页完全隔离，互不串缓存、互不借 UUID；
+   * - 写时设置页 `invalidateQueries({ queryKey: qk.modelBackends() })` 通过前缀匹配
+   *   一并令项目缓存失效，个人远程项目重新拉取时会触发桌面模型同步。
+   */
+  projectModelBackends: (projectId: string) =>
+    ["settings", "model-backends", "project", projectId] as const,
   modelRoles: () => ["settings", "model-roles"] as const,
   researchSettings: () => ["settings", "research"] as const,
   usageSettings: () => ["settings", "usage"] as const,

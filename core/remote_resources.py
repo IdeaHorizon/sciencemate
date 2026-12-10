@@ -134,5 +134,9 @@ async def wait(
         remote_state=result.get("state"),
         wait_outcome=result.get("wait_outcome"),
     )
-    job_wait.finish(state)
+    if registered:
+        job_wait.finish(state)
+    if result.get("observation_cutoff"):
+        result.update(status="incomplete", job_id=job_id, resource_id=resource_id,
+                      wait_outcome="research_deadline")
     return result

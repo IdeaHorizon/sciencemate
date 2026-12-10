@@ -10,6 +10,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from time import monotonic
 
 from .context_view import TOMBSTONE_PREFIX
 from .harness import NodeHarness
@@ -894,6 +895,17 @@ def _preserve_user_messages(
     return picked
 
 
+def _visible_completion_tokens(usage):
+    total = usage.get("completion_tokens")
+    if type(total) is not int or total <= 0:
+        return None
+    details = usage.get("completion_tokens_details")
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if type(reasoning) is int and 0 <= reasoning <= total:
+        return total - reasoning
+    return total
+
+
 async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
     """LLM 主导：把中间段交给 LLM 压缩为一段叙述。
 
@@ -985,7 +997,10 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
     minimum_budget = max(4096, min(16384, target_tokens + 2000))
     # The validity check allows up to two target lengths of visible text.
     # Reasoning shares the provider's output allowance with that visible text.
-    budget = min(16384, max(minimum_budget, 2 * target_tokens + 2000))
+    known_reasoning = (getattr(ctx.state, "hook_state", {}) or {}).get("_summary_reasoning_tokens", 0)
+    if type(known_reasoning) is not int or known_reasoning < 0:
+        known_reasoning = 0
+    budget = min(16384, max(minimum_budget, 2 * target_tokens + 2000, known_reasoning + target_tokens + 1200))
     attempt_messages = compression_messages
     summary_text = ""
     failure = None
@@ -1005,11 +1020,15 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
                                             provider_window=cap, reason=failure)
             break
         usage, finish, provider_error, provider_status = {}, None, False, None
+        started = monotonic()
         try:
             resp = await compress_llm.chat(attempt_messages, tools=None,
                                             max_tokens=budget, temperature=0.2)
             usage = resp.usage if isinstance(resp.usage, dict) else {}
             finish = resp.finish_reason
+            visible = _visible_completion_tokens(usage)
+            if visible is not None and hasattr(ctx.state, "hook_state"):
+                ctx.state.hook_state["_summary_reasoning_tokens"] = usage["completion_tokens"] - visible
             if ctx.state is not None:
                 ctx.state.tokens_used += int(usage.get("total_tokens") or 0)
             text = (resp.content or "").strip()
@@ -1023,20 +1042,20 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
                         ctx.state.append_transcript("ledger_schema_invalid", turn=ctx.turn,
                                                     missing_sections=missing, attempt=attempt + 1)
             if not failure:
-                # The provider counts the whole completion, including any reasoning.
-                # It therefore bounds this sanitized excerpt even when a different
-                # local tokenizer (or its UTF-8 fallback) overestimates its length.
-                measured = usage.get("completion_tokens")
+                # A visible continuation excludes hidden reasoning. Older usage
+                # formats still give a conservative upper bound on its size.
+                measured = _visible_completion_tokens(usage)
                 within_measured_limit = type(measured) is int and 0 < measured <= target_tokens * 2
                 if not within_measured_limit and estimate_text_tokens(text) > target_tokens * 2:
                     failure = "oversized_ledger"
         except Exception as exc:
             text, failure, provider_error = "", type(exc).__name__, True
             provider_status = getattr(exc, "status", None)
+        elapsed = monotonic() - started
         if callable(getattr(ctx.state, "append_transcript", None)):
             ctx.state.append_transcript("context_summary_attempt", turn=ctx.turn,
                 attempt=attempt + 1, status=failure or "ready", finish_reason=finish,
-                output_budget=budget, usage=usage, provider_status=provider_status)
+                output_budget=budget, usage=usage, provider_status=provider_status, duration_seconds=elapsed)
         if not failure:
             summary_text = text
             break
@@ -1044,9 +1063,28 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
             # The client has already exhausted its transport retry policy.
             # Repeating an unchanged unavailable endpoint cannot improve a ledger.
             break
-        if failure in {"empty", "truncated"}:
-            reasoning = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
-                            or usage.get("reasoning_tokens") or 0)
+        # The complete history is already archived by context_lifecycle. Avoid a
+        # second optional summary when it would consume the remaining working
+        # turn at the throughput actually observed in this request.
+        if attempt == 0 and isinstance(getattr(ctx.state, "research_deadline", None), dict):
+            from .research_deadline import remaining
+            seconds_left = remaining(ctx.state)
+            if seconds_left is not None and seconds_left <= 2 * elapsed:
+                ctx.state.append_transcript("context_summary_retry_skipped", turn=ctx.turn,
+                    reason="research_deadline", remaining_seconds=seconds_left, first_attempt_seconds=elapsed)
+                break
+        # A second try needs extra output headroom when reasoning displaced the
+        # visible ledger. When a timed run already printed its target length,
+        # more output budget rewards verbosity and consumes another work turn.
+        details = usage.get("completion_tokens_details")
+        reported_reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+        printed_target = (failure == "truncated" and bool(text)
+                          and type(reported_reasoning) is int and type(usage.get("completion_tokens")) is int
+                          and 0 <= reported_reasoning <= usage["completion_tokens"]
+                          and (visible or 0) >= target_tokens
+                          and isinstance(getattr(ctx.state, "research_deadline", None), dict))
+        if failure in {"empty", "truncated"} and not printed_target:
+            reasoning = int(reported_reasoning or usage.get("reasoning_tokens") or 0)
             budget = min(16384, max(budget * 2, reasoning + target_tokens + 2000))
         retry_reason = {
             "oversized_ledger": "上次账本超出长度；合并指向同一证据的已完成条目。",
@@ -1054,7 +1092,18 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
             "truncated": "上次输出被截断；压缩已完成事项，给未决问题与决策留出空间。",
             "empty": "上次没有返回账本正文。",
         }[failure]
-        attempt_messages = [*compression_messages, LLMMessage(role="user", content=(
+        retry_source = compression_messages
+        if failure == "oversized_ledger":
+            # The first response finished and its four sections have already
+            # passed validation. Shortening it needs that ledger, not another
+            # copy of the entire source transcript. Primary inputs and current
+            # authoritative snapshots retain their original bytes in the view.
+            retry_source = [compression_messages[0], LLMMessage(role="user", content=(
+                "这是根据归档原文生成的完整账本。只缩短重复表述，保留不同的实测结果、"
+                "分母、约束、未决分歧和证据位置。\n\n" + text))]
+        if printed_target:
+            retry_reason += " 上次可见正文已达到目标长度；优先用简短事实和原始证据位置写完四节。"
+        attempt_messages = [*retry_source, LLMMessage(role="user", content=(
             f"{retry_reason} 输出完整四节账本，目标约 {target_tokens} tokens。"
             "保留当前工作所需的证据指针、精确数值和适用条件。"))]
     if not summary_text:

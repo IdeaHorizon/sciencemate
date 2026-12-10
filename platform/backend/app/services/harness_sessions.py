@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -109,6 +109,15 @@ class HarnessSessionStaleError(HarnessSessionError):
     """The process that owned a resumable pause no longer exists."""
 
 
+class HarnessStartupExited(HarnessSessionError):
+    """The newly spawned worker exited in initialization, before binding a turn."""
+
+    def __init__(self, cause: HarnessSessionError, returncode: int) -> None:
+        super().__init__(str(cause), code=cause.code, error_type=cause.error_type, cause=cause.cause,
+                         details={**cause.details, "worker_alive": False})
+        self.returncode = returncode
+
+
 class ResetRefused(SaidToAPerson, HarnessSessionError):
     """现在不能清对话（正在跑 / 停在等人答的暂停上）—— 原话显示在界面上，两种语言都写。
 
@@ -183,6 +192,7 @@ class AppRunBinding:
     sandbox_attempt_id: str = ""
     sandbox_manifest: dict | None = None
     sandbox_manifest_hash: str = ""
+    research_deadline: dict | None = None
 
     @property
     def identity(self) -> tuple[str, str, str, str]:
@@ -1057,6 +1067,7 @@ def _restore_binding_from_activity(session: _ProjectHarnessSession, activity) ->
                 else None
             ),
             sandbox_manifest_hash=str(binding.get("sandbox_manifest_hash") or ""),
+            research_deadline=binding.get("research_deadline"),
         )
     if activity.state == "waiting_human":
         session.paused = True
@@ -1547,6 +1558,7 @@ class _ProjectHarnessSession:
                 "sandbox_attempt_id": self.binding.sandbox_attempt_id,
                 "sandbox_manifest": self.binding.sandbox_manifest,
                 "sandbox_manifest_hash": self.binding.sandbox_manifest_hash,
+                **({"research_deadline": self.binding.research_deadline} if self.binding.research_deadline else {}),
             }
 
         async with self._awaiting(
@@ -2348,6 +2360,11 @@ class HarnessSessionManager:
                 exc, control_address or "<stdio>", spawn_token[:8], process.pid,
                 process.returncode, session.stderr_tail.strip()[-500:] or "<empty>",
             )
+            if (isinstance(exc, HarnessSessionError) and exc.code == "harness_control_timeout"
+                    and process.returncode is not None):
+                # Only this new process was initialized. No research RPC can
+                # be sent before _get_or_create returns it to the caller.
+                raise HarnessStartupExited(exc, process.returncode) from exc
             raise
         return session
 
@@ -2871,6 +2888,7 @@ class HarnessSessionManager:
         on_protocol_event: ProtocolCallback,
         autonomy: object | None = None,
         sandbox_attempt: RunAttempt | None = None,
+        research_deadline: dict | None = None,
         system_continuation: bool = False,
         cancelled_run_ids: tuple[str, ...] = (),
     ) -> dict:
@@ -2900,6 +2918,7 @@ class HarnessSessionManager:
                     str(sandbox_attempt.id) if sandbox_attempt else "",
                     dict(sandbox_attempt.sandbox_manifest or {}) if sandbox_attempt else None,
                     str(sandbox_attempt.sandbox_manifest_hash or "") if sandbox_attempt else "",
+                    research_deadline,
                 ),
                 message=message,
                 on_progress=on_progress,
@@ -2925,6 +2944,7 @@ class HarnessSessionManager:
         on_protocol_event: ProtocolCallback,
         autonomy: object | None = None,
         sandbox_attempt: RunAttempt | None = None,
+        research_deadline: dict | None = None,
     ) -> dict:
         async with self._registry_lock:
             session = self._sessions.get(self._key(project_id, session_id))
@@ -2956,6 +2976,7 @@ class HarnessSessionManager:
                     str(sandbox_attempt.id) if sandbox_attempt else "",
                     dict(sandbox_attempt.sandbox_manifest or {}) if sandbox_attempt else None,
                     str(sandbox_attempt.sandbox_manifest_hash or "") if sandbox_attempt else "",
+                    research_deadline,
                 ),
                 answer=answer,
                 choice=choice,
@@ -3195,6 +3216,7 @@ async def mark_orphaned_harness_runs(
     *,
     run_ids: set[str] | None = None,
     reap_workers: bool = False,
+    exclude_project_ids: Collection[str] = (),
 ) -> int:
     """App Server 注册表丢失后，把所有需要活体进程的 Run 标成可恢复。
 
@@ -3204,6 +3226,9 @@ async def mark_orphaned_harness_runs(
     if run_ids is not None and not run_ids:
         return 0
     query = select(Run).where(Run.status.in_(_STATES_REQUIRING_LIVE_RUNTIME))
+    if exclude_project_ids:
+        # An unreadable workspace catalogue leaves the worker location unknown.
+        query = query.where(Run.project_id.not_in(exclude_project_ids))
     # ── 先接、后判（RFC 异步运行时 P0-4）─────────────────────────────────
     #
     # 原来这里的前提是"App Server 重启 ⇒ worker 必然也没了"，因为 worker 是
