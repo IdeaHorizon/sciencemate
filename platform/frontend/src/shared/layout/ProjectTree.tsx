@@ -3,37 +3,173 @@
 import { useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ChevronRight, Loader2, MoreHorizontal, Plus, Search, X } from "lucide-react";
+import {
+  Archive,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  FileArchive,
+  GitFork,
+  Link2,
+  Loader2,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from "lucide-react";
 import { type Project } from "@/lib/api";
 import { canCreateSessions, useAuth } from "@/features/auth";
-import { useProject, useProjects } from "@/features/projects/hooks/useProjects";
+import {
+  useArchiveProject,
+  useDeleteProject,
+  useProject,
+  useProjects,
+  useRenameProject,
+  useRestoreProject,
+} from "@/features/projects/hooks/useProjects";
 import { useProjectSessions, useSessionMutations, type ResearchSession } from "@/features/sessions";
+import { fetchSessionDiagnostics } from "@/features/sessions/api/session-repository";
 import { useProjectId, useSessionId } from "@/shared/routing/route-params";
-import { ContextMenu, useContextMenu } from "@/shared/ui/ContextMenu";
+import { ContextMenu, useContextMenu, type ContextMenuItem } from "@/shared/ui/ContextMenu";
 import { cn } from "@/shared/ui";
+import { saveBlobAs } from "@/shared/save-file";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
-import { useT } from "@/shared/i18n";
+import { useLanguage, useT } from "@/shared/i18n";
 import { useNotificationSettings } from "@/features/settings/useNotificationSettings";
-import { useNotifications } from "@/stores/notification";
+import { pushError, pushSuccess, useNotifications } from "@/stores/notification";
+import { useSettingsModal } from "@/stores/settings-modal";
 import { pendingReview, reviewPresentation, reviewSessionHref } from "@/features/sessions/lib/pending-review";
 import { visibleSessions } from "./project-navigation";
 
-function SessionItem({ session, selected, canArchive, mode }: {
-  session: ResearchSession; selected: boolean; canArchive: boolean; mode: "api" | "fixture";
+function SessionItem({ session, selected, canManage, mode }: {
+  session: ResearchSession; selected: boolean; canManage: boolean; mode: "api" | "fixture";
 }) {
   const t = useT();
+  const lang = useLanguage();
   const router = useRouter();
   const menu = useContextMenu();
   const mutations = useSessionMutations(session.projectId);
   const [renaming, setRenaming] = useState(false);
   const [title, setTitle] = useState(session.title);
+  const [downloadingDiag, setDownloadingDiag] = useState(false);
   const { settings: interfaceSettings } = useInterfaceSettings();
-  const review = mode === "api" ? pendingReview(session) : undefined;
+  const isArchived = session.lifecycleStatus === "archived";
+  const review = mode === "api" && !isArchived ? pendingReview(session) : undefined;
   const usage = interfaceSettings.show_run_usage && session.usage.totalTokens > 0
     ? ` · ${session.usage.totalTokens.toLocaleString()} tokens` : "";
+  const sessionHref = `/projects/${encodeURIComponent(session.projectId)}/sessions/${encodeURIComponent(session.id)}${mode === "fixture" ? "?mode=demo" : ""}`;
+
+  const copyLink = async () => {
+    try {
+      const fullUrl = typeof window !== "undefined" ? `${window.location.origin}${sessionHref}` : sessionHref;
+      await navigator.clipboard.writeText(fullUrl);
+      pushSuccess(t({ zh: "已复制会话链接", en: "Session link copied" }));
+    } catch {
+      pushError(t({ zh: "无法复制链接", en: "Could not copy link" }));
+    }
+  };
+
+  const downloadDiagnostics = async () => {
+    setDownloadingDiag(true);
+    try {
+      const pack = await fetchSessionDiagnostics(session.projectId, session.id, lang);
+      saveBlobAs(pack.blob, pack.filename);
+    } catch (error) {
+      pushError(error instanceof Error ? error.message : t({ zh: "下载诊断包失败", en: "Could not download diagnostics" }));
+    } finally {
+      setDownloadingDiag(false);
+    }
+  };
+
+  const menuItems: ContextMenuItem[] = [];
+  if (mode === "api" && canManage) {
+    if (isArchived) {
+      menuItems.push({
+        label: t({ zh: "恢复会话", en: "Restore session" }),
+        icon: <RotateCcw size={14} />,
+        disabled: mutations.restore.isPending,
+        onSelect: () => mutations.restore.mutate(session.id),
+      });
+    }
+    menuItems.push({
+      label: t({ zh: "重命名", en: "Rename" }),
+      icon: <Pencil size={14} />,
+      disabled: mutations.rename.isPending,
+      onSelect: () => {
+        setTitle(session.title);
+        setRenaming(true);
+      },
+    });
+    menuItems.push({
+      label: t({ zh: "分叉研究 (Fork)", en: "Fork session" }),
+      icon: <GitFork size={14} />,
+      disabled: mutations.fork.isPending,
+      onSelect: () => {
+        mutations.fork.mutate(
+          { sessionId: session.id },
+          {
+            onSuccess: (forked) => {
+              router.push(`/projects/${encodeURIComponent(session.projectId)}/sessions/${encodeURIComponent(forked.id)}`);
+            },
+          },
+        );
+      },
+    });
+    menuItems.push({
+      label: t({ zh: "复制链接", en: "Copy link" }),
+      icon: <Link2 size={14} />,
+      onSelect: () => void copyLink(),
+    });
+    if (!isArchived) {
+      menuItems.push({
+        label: downloadingDiag
+          ? t({ zh: "正在打包诊断…", en: "Packing diagnostics…" })
+          : t({ zh: "下载诊断包", en: "Download diagnostics" }),
+        icon: <FileArchive size={14} />,
+        disabled: downloadingDiag,
+        onSelect: () => void downloadDiagnostics(),
+      });
+      menuItems.push({
+        label: t({ zh: "归档会话", en: "Archive session" }),
+        icon: <Archive size={14} />,
+        separatorBefore: true,
+        disabled: mutations.archive.isPending,
+        confirm: t({ zh: "归档「{name}」？有内容的会话会收进归档并可随时恢复，空会话会被直接移除。", en: "Archive '{name}'? Sessions with content are archived and can be restored; empty ones are removed." }, { name: session.title }),
+        onSelect: () => mutations.archive.mutate(session.id, {
+          onSuccess: () => {
+            if (selected) router.push(`/projects/${encodeURIComponent(session.projectId)}/chat`);
+          },
+        }),
+      });
+    }
+    menuItems.push({
+      label: t({ zh: "永久删除会话", en: "Delete session permanently" }),
+      icon: <Trash2 size={14} />,
+      separatorBefore: isArchived,
+      danger: true,
+      disabled: mutations.remove.isPending,
+      confirm: t({ zh: "永久删除会话「{name}」及其所有对话和运行记录？此操作不可撤销。", en: "Permanently delete '{name}' and all its messages and runs? This cannot be undone." }, { name: session.title }),
+      onSelect: () => mutations.remove.mutate(session.id, {
+        onSuccess: () => {
+          if (selected) router.push(`/projects/${encodeURIComponent(session.projectId)}/chat`);
+        },
+      }),
+    });
+  } else {
+    menuItems.push({
+      label: t({ zh: "复制链接", en: "Copy link" }),
+      icon: <Link2 size={14} />,
+      onSelect: () => void copyLink(),
+    });
+  }
+
   return (
     <div className={cn("project-tree-session-row", selected && "is-selected")} data-menu-open={menu.at ? "true" : undefined}
-      onContextMenu={canArchive ? menu.onContextMenu : undefined}>
+      onContextMenu={menu.onContextMenu}>
       {renaming ? <form className="project-tree-session-rename" onSubmit={(event) => {
         event.preventDefault();
         const next = title.trim();
@@ -49,8 +185,7 @@ function SessionItem({ session, selected, canArchive, mode }: {
             if (event.key === "Escape") { event.preventDefault(); setRenaming(false); }
           }} />
       </form> : <Link
-        href={review ? reviewSessionHref(session, review)
-          : `/projects/${encodeURIComponent(session.projectId)}/sessions/${encodeURIComponent(session.id)}${mode === "fixture" ? "?mode=demo" : ""}`}
+        href={review ? reviewSessionHref(session, review) : sessionHref}
         className="project-tree-session"
         aria-current={selected ? "page" : undefined}
         title={`${session.title} · ${session.execution.label}${usage}`}
@@ -61,27 +196,12 @@ function SessionItem({ session, selected, canArchive, mode }: {
           {t(review.kind === "permission" ? { zh: "待授权", en: "Approval needed" } : { zh: "待审核", en: "Needs review" })}
         </small>}
       </Link>}
-      {canArchive && !renaming && <button type="button" className="project-tree-session-menu" aria-haspopup="menu" aria-expanded={Boolean(menu.at)}
+      {!renaming && <button type="button" className="project-tree-session-menu" aria-haspopup="menu" aria-expanded={Boolean(menu.at)}
         aria-label={t({ zh: "{name} 的会话菜单", en: "Session menu for {name}" }, { name: session.title })}
         onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); menu.openAt(rect.left, rect.bottom); }}>
         <MoreHorizontal size={14} />
       </button>}
-      {canArchive && <ContextMenu at={menu.at} onClose={menu.close} items={[{
-        label: t({ zh: "重命名", en: "Rename" }),
-        disabled: mutations.rename.isPending,
-        onSelect: () => {
-          setTitle(session.title);
-          setRenaming(true);
-        },
-      }, {
-        label: t({ zh: "归档 / 删除会话", en: "Archive or delete session" }),
-        danger: true,
-        disabled: mutations.archive.isPending,
-        confirm: t({ zh: `归档或删除「${session.title}」？有内容的会话会被归档，空会话会被直接删除。`, en: `Archive or delete "${session.title}"? Empty sessions are deleted; others are archived.` }),
-        onSelect: () => mutations.archive.mutate(session.id, { onSuccess: () => {
-          if (selected) router.push(`/projects/${encodeURIComponent(session.projectId)}/chat`);
-        } }),
-      }]} />}
+      <ContextMenu at={menu.at} onClose={menu.close} items={menuItems} />
     </div>
   );
 }
@@ -146,7 +266,14 @@ function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnab
   const [watched, setWatched] = useState(project.id === activeProjectId);
   const [limit, setLimit] = useState(6);
   const [showArchived, setShowArchived] = useState(false);
+  const [renamingProject, setRenamingProject] = useState(false);
+  const [projectNameDraft, setProjectNameDraft] = useState(project.name);
   const menu = useContextMenu();
+  const openProjectSettings = useSettingsModal((s) => s.openProjectSettings);
+  const renameProject = useRenameProject();
+  const archiveProject = useArchiveProject();
+  const restoreProject = useRestoreProject();
+  const deleteProject = useDeleteProject();
   const active = project.id === activeProjectId;
   const open = expanded || Boolean(query.trim());
   const mode = process.env.NEXT_PUBLIC_SESSION_MODE === "demo" ? "fixture" : "api";
@@ -160,6 +287,8 @@ function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnab
   const drivesThisProject = project.capabilities?.includes("drive") ?? false;
   const canCreate = canCreateSessions(user) && mode === "api" && drivesThisProject && project.status !== "archived";
   const canArchive = canCreate;
+  const canManageSettings = mode === "api" && Boolean(project.capabilities?.includes("manage_settings"));
+  const canArchiveProject = mode === "api" && Boolean(project.can_archive);
   const root = `/projects/${encodeURIComponent(project.id)}`;
   const projectMatches = project.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   const needle = projectMatches ? "" : query;
@@ -187,42 +316,134 @@ function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnab
 
   if (query.trim() && !projectMatches && sessions.data && rows.length === 0 && archivedRows.length === 0) return null;
 
+  const projectMenuItems: ContextMenuItem[] = [];
+  if (canCreate) {
+    projectMenuItems.push({
+      label: t({ zh: "新建会话", en: "New session" }),
+      icon: <Plus size={14} />,
+      disabled: mutations.create.isPending,
+      onSelect: () => void createSession(),
+    });
+  }
+  if (canManageSettings && project.status !== "archived") {
+    projectMenuItems.push({
+      label: t({ zh: "重命名项目", en: "Rename project" }),
+      icon: <Pencil size={14} />,
+      disabled: renameProject.isPending,
+      onSelect: () => {
+        setProjectNameDraft(project.name);
+        setRenamingProject(true);
+      },
+    });
+  }
+  projectMenuItems.push({
+    label: t({ zh: "项目设置", en: "Project settings" }),
+    icon: <SlidersHorizontal size={14} />,
+    onSelect: () => openProjectSettings(project.id),
+  });
+  projectMenuItems.push({
+    label: t(showArchived ? { zh: "隐藏已归档会话", en: "Hide archived sessions" } : { zh: "显示已归档会话", en: "Show archived sessions" }),
+    icon: showArchived ? <EyeOff size={14} /> : <Eye size={14} />,
+    separatorBefore: true,
+    onSelect: () => { setExpanded(true); setShowArchived(!showArchived); },
+  });
+  if (canArchiveProject) {
+    if (project.status === "archived") {
+      projectMenuItems.push({
+        label: t({ zh: "恢复项目", en: "Restore project" }),
+        icon: <RotateCcw size={14} />,
+        separatorBefore: true,
+        disabled: restoreProject.isPending,
+        onSelect: () => restoreProject.mutate(project.id),
+      });
+    } else {
+      projectMenuItems.push({
+        label: t({ zh: "归档项目", en: "Archive project" }),
+        icon: <Archive size={14} />,
+        separatorBefore: true,
+        disabled: archiveProject.isPending,
+        confirm: t({ zh: "归档项目「{name}」？归档后变为只读并停止后台任务，随时可恢复。", en: "Archive project '{name}'? It becomes read-only and can be restored anytime." }, { name: project.name }),
+        onSelect: () => archiveProject.mutate(project.id),
+      });
+    }
+  }
+  if (canManageSettings) {
+    projectMenuItems.push({
+      label: t({ zh: "删除项目", en: "Delete project" }),
+      icon: <Trash2 size={14} />,
+      separatorBefore: !canArchiveProject,
+      danger: true,
+      disabled: deleteProject.isPending,
+      confirm: t({ zh: "永久删除项目「{name}」及其所有会话、文件和产物？此操作不可撤销。", en: "Permanently delete project '{name}' and all its sessions, files and outputs? This cannot be undone." }, { name: project.name }),
+      onSelect: () => deleteProject.mutate(project.id, {
+        onSuccess: () => {
+          if (active) router.push("/projects");
+        },
+      }),
+    });
+  }
+
   return (
     <section className={cn("project-tree-branch", active && "is-active")}>
       <div className="project-tree-heading" data-menu-open={menu.at ? "true" : undefined} onContextMenu={menu.onContextMenu}>
         <button type="button" className="project-tree-disclosure" aria-expanded={open} aria-controls={childrenId}
           aria-label={t({ zh: "展开或收起 {name}", en: "Expand or collapse {name}" }, { name: project.name })}
           onClick={() => setExpanded(!open)}><ChevronRight size={13} className={open ? "is-open" : ""} /></button>
-        <Link href={`${root}/chat`} className="project-tree-name" title={project.name} onClick={() => setExpanded(true)}>{project.name}</Link>
-        {!open && pendingCount > 0 && (
+        {renamingProject ? (
+          <form
+            className="project-tree-project-rename"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const next = projectNameDraft.trim();
+              if (!next) return;
+              if (next === project.name) { setRenamingProject(false); return; }
+              renameProject.mutate({ id: project.id, name: next }, { onSuccess: () => setRenamingProject(false) });
+            }}
+          >
+            <input
+              autoFocus
+              value={projectNameDraft}
+              onChange={(event) => setProjectNameDraft(event.target.value)}
+              aria-label={t({ zh: "项目名称", en: "Project name" })}
+              title={t({ zh: "Enter 保存，Esc 取消", en: "Enter to save, Esc to cancel" })}
+              disabled={renameProject.isPending}
+              onFocus={(event) => event.currentTarget.select()}
+              onBlur={() => setRenamingProject(false)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") { event.preventDefault(); setRenamingProject(false); }
+              }}
+            />
+          </form>
+        ) : (
+          <Link href={`${root}/chat`} className="project-tree-name" title={project.name} onClick={() => setExpanded(true)}>{project.name}</Link>
+        )}
+        {!open && !renamingProject && pendingCount > 0 && (
           <small className="project-tree-review-label">
             {t({ zh: "{count} 项待处理", en: "{count} pending" }, { count: pendingCount })}
           </small>
         )}
-        <div className="project-tree-actions">
-          {canCreate && <button type="button" onClick={() => void createSession()} disabled={mutations.create.isPending}
-            aria-label={t({ zh: "在 {name} 新建会话", en: "New session in {name}" }, { name: project.name })}>
-            {mutations.create.isPending ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}
-          </button>}
-          <button type="button" aria-haspopup="menu" aria-expanded={Boolean(menu.at)} aria-label={t({ zh: "{name} 的项目菜单", en: "Project menu for {name}" }, { name: project.name })}
-            onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); menu.openAt(rect.left, rect.bottom); }}>
-            <MoreHorizontal size={14} />
-          </button>
-        </div>
+        {!renamingProject && (
+          <div className="project-tree-actions">
+            {canCreate && <button type="button" onClick={() => void createSession()} disabled={mutations.create.isPending}
+              aria-label={t({ zh: "在 {name} 新建会话", en: "New session in {name}" }, { name: project.name })}>
+              {mutations.create.isPending ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}
+            </button>}
+            <button type="button" aria-haspopup="menu" aria-expanded={Boolean(menu.at)} aria-label={t({ zh: "{name} 的项目菜单", en: "Project menu for {name}" }, { name: project.name })}
+              onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); menu.openAt(rect.left, rect.bottom); }}>
+              <MoreHorizontal size={14} />
+            </button>
+          </div>
+        )}
       </div>
-      <ContextMenu at={menu.at} onClose={menu.close} items={[
-        { label: t({ zh: "项目设置", en: "Project settings" }), onSelect: () => router.push(`${root}/settings`) },
-        { label: t(showArchived ? { zh: "隐藏已归档会话", en: "Hide archived sessions" } : { zh: "显示已归档会话", en: "Show archived sessions" }),
-          onSelect: () => { setExpanded(true); setShowArchived(!showArchived); } },
-      ]} />
+      <ContextMenu at={menu.at} onClose={menu.close} items={projectMenuItems} />
       {open && <div className="project-tree-sessions" id={childrenId}>
         {sessions.isLoading && !sessions.data && <p className="project-tree-message">{t({ zh: "加载会话…", en: "Loading sessions…" })}</p>}
         {sessions.isError && <button type="button" className="project-tree-more" onClick={() => void sessions.refetch()}>{t({ zh: "加载失败，点击重试", en: "Could not load. Retry" })}</button>}
-        {rows.map((session) => <SessionItem key={session.id} session={session} selected={active && session.id === selectedId} canArchive={canArchive} mode={mode} />)}
+        {rows.map((session) => <SessionItem key={session.id} session={session} selected={active && session.id === selectedId} canManage={canArchive} mode={mode} />)}
         {!query.trim() && live.length > rows.length && <button type="button" className="project-tree-more" onClick={() => setLimit(limit + 12)}>{t({ zh: "显示更多会话", en: "Show more sessions" })}</button>}
         {(showArchived || selectedArchived || Boolean(query.trim())) && archivedRows.length > 0 && <>
           <span className="project-tree-archived-label">{t({ zh: "已归档", en: "Archived" })}</span>
-          {archivedRows.map((session) => <SessionItem key={session.id} session={session} selected={active && session.id === selectedId} canArchive={false} mode={mode} />)}
+          {archivedRows.map((session) => <SessionItem key={session.id} session={session} selected={active && session.id === selectedId} canManage={canArchive} mode={mode} />)}
         </>}
         {sessions.data && live.length === 0 && !(showArchived || selectedArchived || query.trim()) && <Link href={`${root}/chat`} className="project-tree-more">{t({ zh: "开始新的研究", en: "Start new research" })}</Link>}
       </div>}

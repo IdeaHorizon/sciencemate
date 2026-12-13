@@ -14,10 +14,13 @@ export function ChatComposer({
   draft,
   setDraft,
   onSend,
+  onQueue,
   sending,
   placeholder,
   disabled,
   context,
+  attachments,
+  uploadingFiles,
   disabledReason,
   onStop,
   stopping,
@@ -27,10 +30,13 @@ export function ChatComposer({
   draft: string;
   setDraft: (v: string) => void;
   onSend: () => void;
+  onQueue?: () => void;
   sending?: boolean;
   placeholder: string;
   disabled?: boolean;
   context?: React.ReactNode;
+  attachments?: React.ReactNode;
+  uploadingFiles?: boolean;
   disabledReason?: string;
   /** 有正在跑的轮时传入 —— 运行中始终可见，不因草稿有字而消失。 */
   onStop?: () => void;
@@ -51,6 +57,7 @@ export function ChatComposer({
 }) {
   const t = useT();
   const sendDisabled = disabled
+    || uploadingFiles
     || isComposerSendDisabled(draft, sending, canInterject)
     || draftHasPendingPaste(draft);
   // 输入框只在**真的不该打字**的时候灰掉（只读 / 状态未知 / 等你回答上面的
@@ -86,6 +93,7 @@ export function ChatComposer({
 
   return (
     <div className="composer">
+      {attachments && <div className="composer-attachments">{attachments}</div>}
       {(context || disabledReason) && (
         <div className="composer-context">
           {context}
@@ -113,6 +121,11 @@ export function ChatComposer({
             {stopping ? <Loader2 className="spin" size={14} /> : <Square size={11} fill="currentColor" />}
           </button>
         )}
+        {onQueue && draft.trim() && (
+          <button type="button" className="btn-secondary" disabled={sendDisabled} onClick={onQueue}>
+            {t({ zh: "本轮结束后发送", en: "Send after this turn" })}
+          </button>
+        )}
         {showSend && (
           <button
             type="button"
@@ -120,7 +133,7 @@ export function ChatComposer({
             disabled={sendDisabled}
             onClick={onSend}
             aria-label={t({ zh: "发送", en: "Send" })}
-            title={canInterject && sending ? t({ zh: "助手正在执行，这条消息会直接发给它", en: "The assistant is working; this message goes straight to it" }) : t({ zh: "发送", en: "Send" })}
+            title={stopping ? t({ zh: "排到停止后的下一轮", en: "Queue for the turn after stopping" }) : canInterject && sending ? t({ zh: "助手正在执行，这条消息会直接发给它", en: "The assistant is working; this message goes straight to it" }) : t({ zh: "发送", en: "Send" })}
           >
             {sending && !canInterject ? <Loader2 className="spin" size={16} /> : <ArrowUp size={16} strokeWidth={2.25} />}
           </button>

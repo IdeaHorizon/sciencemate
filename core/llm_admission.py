@@ -22,7 +22,9 @@ acquire = 对某个槽位文件拿到排他锁，release = 释放锁。进程崩
 优先级两档：
   normal —— 前台（用户在等的 run）：可用全部槽位。
   low    —— 后台代谢（curator dreaming）：多个槽位时给前台预留余量。
-            单槽部署中，前台和后台共用唯一槽位。
+            单槽时共享同一个入口锁与请求槽。等候者拿着入口锁等请求槽，
+            拿到请求槽就放开入口。这样同一进程连续调用时不会越过已经
+            在等待请求槽的项目。入口的竞争不保证严格的先来先得。
 
 配置：HARNESS_LLM_MAX_CONCURRENT 默认 1。每个端点独立，可按实测容量调大。
 显式配置 0 可关闭准入。
@@ -35,7 +37,7 @@ import logging
 import os
 import random
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import IO
 
@@ -149,14 +151,12 @@ def _allowed_slots(cap: int, priority: str) -> range:
     return range(cap)
 
 
-def _try_acquire(endpoint: str, cap: int, priority: str) -> tuple[IO | None, int]:
+def _try_acquire(paths: list[Path]) -> tuple[IO | None, int]:
     """Distinguish busy slots from a failure to open any usable slot."""
-    d = _slots_dir(endpoint)
-    slots = list(_allowed_slots(cap, priority))
-    random.shuffle(slots)  # 别让所有进程都从 slot-0 开始挤
+    random.shuffle(paths)
     usable = 0
-    for i in slots:
-        fh = _open_slot(d / f"slot-{i}.lock")
+    for path in paths:
+        fh = _open_slot(path)
         if fh is None:
             continue
         usable += 1
@@ -172,21 +172,15 @@ class LLMAdmissionUnavailable(RuntimeError):
     """The endpoint's shared admission slots could not be opened."""
 
 
-@asynccontextmanager
-async def llm_slot(endpoint: str, *, priority: str = "normal", configured: str | None = None):
-    """Hold a shared endpoint slot from request start through transport cleanup."""
-    cap = capacity(configured)
-    if cap == 0:
-        yield None
-        return
+async def _wait_for_lock(paths: list[Path], cap: int, priority: str) -> IO:
     fh = None
     waited_s = 0.0
     warned = False
     while fh is None:
-        fh, usable = _try_acquire(endpoint, cap, priority)
+        fh, usable = _try_acquire(paths)
         if fh is None and usable == 0:
             raise LLMAdmissionUnavailable(
-                f"Cannot open shared model concurrency slots in {_slots_dir(endpoint)}"
+                f"Cannot open shared model concurrency slots in {paths[0].parent}"
             )
         if fh is None:
             delay = _POLL_BASE_S + random.uniform(0, 0.3)
@@ -200,6 +194,25 @@ async def llm_slot(endpoint: str, *, priority: str = "normal", configured: str |
                 )
             from core.cancellation import run
             await run(asyncio.sleep(delay), where="llm.admission")
+    return fh
+
+
+@asynccontextmanager
+async def llm_slot(endpoint: str, *, priority: str = "normal", configured: str | None = None):
+    """Hold a shared endpoint slot from request start through transport cleanup."""
+    cap = capacity(configured)
+    if cap == 0:
+        yield None
+        return
+    directory = _slots_dir(endpoint)
+    paths = [directory / f"slot-{i}.lock" for i in _allowed_slots(cap, priority)]
+    # Release the single-slot entrance as soon as a request starts, so a
+    # waiting project can reserve the next turn while that request is in flight.
+    # Multiple slots retain their independent foreground/background pools.
+    turn = (await _wait_for_lock([directory / "next.lock"], cap, priority)
+            if cap == 1 else nullcontext())
+    with turn:
+        fh = await _wait_for_lock(paths, cap, priority)
     try:
         yield fh
     finally:

@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+from coordinator_turn_fixture import settle
+
 import asyncio
 import json
 import time
@@ -106,34 +108,12 @@ def test_unreadable_mtime_reports_infinite_quiet():
 
 # ── 退避：自身空转才等 ──────────────────────────────────────────────────────
 
-def test_agent_sets_its_own_check_in():
-    """等多久由 agent 在状态行里说了算 —— 框架不再写死阶梯。"""
-    assert chat_mod._continuous_check_in(
-        "CONTINUOUS_STATUS: continue check_in=3600") == (3600.0, None)
-    # 没写 → 用默认
-    assert chat_mod._continuous_check_in("CONTINUOUS_STATUS: continue") == (None, None)
-
-
-def test_check_in_bounds_are_told_not_silently_applied():
-    """越界要**如实告知**，不能悄悄改掉它设的值。"""
-    secs, note = chat_mod._continuous_check_in(
-        "CONTINUOUS_STATUS: continue check_in=5")
-    assert secs is None and note and "忽略" in note, "太短要说明为什么忽略"
-
-    secs, note = chat_mod._continuous_check_in(
-        "CONTINUOUS_STATUS: continue check_in=999999")
-    assert secs == chat_mod._CHILD_WAIT_MAX_S
-    assert note and "截断" in note, "截断了必须告诉它"
-
-
-def test_status_line_still_parses_without_check_in():
-    """老格式必须照旧работать（别把既有契约改坏）。"""
-    for line, want in (("CONTINUOUS_STATUS: continue", "continue"),
-                       ("CONTINUOUS_STATUS: complete", "complete"),
-                       ("CONTINUOUS_STATUS: blocked", "blocked")):
-        assert chat_mod._continuous_status(line) == want
-    assert chat_mod._continuous_status(
-        "CONTINUOUS_STATUS: continue check_in=900") == "continue"
+@pytest.mark.parametrize("requested,actual", [(3600, 3600), (5, 30), (999999, 21600)])
+def test_observation_tool_returns_actual_check_in(tmp_path, requested, actual):
+    state = _state(tmp_path)
+    receipt = settle(state, observation=False, seconds=requested)
+    assert receipt["observation"]["check_in_seconds"] == actual
+    assert state.hook_state["continuous_check_in_s"] == actual
 
 
 def test_no_inflight_child_means_no_waiting(tmp_path, monkeypatch):
@@ -303,7 +283,7 @@ def test_wait_note_tells_the_model_time_passed(tmp_path, monkeypatch):
     assert any("框架已代你等待" in p for p in prompts)
     assert any("不消耗你的轮次" in p for p in prompts)
     assert any("writing" in p for p in prompts), "要指名在等谁"
-    assert any("check_in=" in p for p in prompts), \
+    assert any("observe_later" in p for p in prompts), \
         "没设 check_in 时要就地教它怎么设（在它正要决定的那一刻）"
 
 
@@ -369,6 +349,7 @@ def test_agent_check_in_controls_how_long_we_wait(tmp_path, monkeypatch):
         # 第一轮建立基线
         await chat_mod._queue_continuous_followup(
             st, cs, WAITING_REPLY, reason="turn_finished")
+        st.hook_state["continuous_check_in_s"] = 1
         t0 = time.time()
         await chat_mod._queue_continuous_followup(
             st, cs, "在等。\nCONTINUOUS_STATUS: continue check_in=1",

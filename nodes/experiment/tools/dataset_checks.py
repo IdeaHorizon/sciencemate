@@ -115,10 +115,17 @@ def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
     undeclared: list[str] = []
     ambiguous: list[str] = []
     requested = list(required_assets)
+    external_owner_assets: list[dict[str, str]] = []
     for asset in requested:
         name = asset.get("name") if isinstance(asset, Mapping) else None
         if not isinstance(name, str) or not name:
             errors.append("required_asset_invalid")
+            continue
+        owner = str(asset.get("materialization_owner") or "data").strip().lower()
+        if owner in {"experiment_runtime", "external_user"}:
+            # Assets owned by experiment_runtime or external_user are not expected to
+            # be materialized inside Data's delivery package (#1189).
+            external_owner_assets.append({"name": name, "materialization_owner": owner})
             continue
         wanted = tuple(name.replace(chr(92), "/").split("/"))
         matches = [fact for fact, original, actual in candidates
@@ -145,12 +152,30 @@ def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
     parents = [str(Path(item["path"]).parent) for item in observed if item.get("hash_matches")]
     package = (str(manifest.resolve().parent) if manifest is not None and manifest.is_file()
                else os.path.commonpath(parents) if parents else None)
+    handoff_receipt = view.get("data_handoff") if isinstance(view.get("data_handoff"), Mapping) else None
+    if isinstance(handoff_receipt, Mapping):
+        bound_formal = bool(handoff_receipt.get("spec_id")) or handoff_receipt.get("delivery_kind") in {
+            "schema_only",
+            "acquisition_plan",
+            "needs_input",
+            "externally_blocked",
+            "fatal",
+        }
+        if bound_formal or handoff_receipt.get("explicit_delivery_kind"):
+            if handoff_receipt.get("delivery_kind") != "dataset_materialized":
+                errors.append(f"handoff_not_materialized:{handoff_receipt.get('delivery_kind')}")
+            if handoff_receipt.get("satisfies_formal_spec") is not True:
+                errors.append("handoff_does_not_satisfy_formal_spec")
     result = _result(passed=not errors and not missing_assets and not ambiguous,
         missing=errors, undeclared=undeclared, missing_assets=missing_assets,
         package_dir=package, manifest_path=str(manifest) if manifest is not None else None,
         artifact_identity=_identity(record))
     result.update(inspection_kind="data_file_identity", files=observed, file_bindings=bindings,
-        ambiguous_requested_assets=ambiguous, quality_status="unverified",
+        ambiguous_requested_assets=ambiguous, external_owner_assets=external_owner_assets,
+        delivery_kind=(handoff_receipt or {}).get("delivery_kind") or view.get("delivery_kind"),
+        satisfies_formal_spec=(handoff_receipt or {}).get("satisfies_formal_spec"),
+        data_handoff=dict(handoff_receipt) if isinstance(handoff_receipt, Mapping) else None,
+        quality_status="unverified",
         scientific_verification="not_performed", task_fit="not_evaluated",
         producer_task_outcome=view.get("task_outcome"), findings=view.get("findings") or [],
         limitations=["file_hashes_and_requested_names_only", "scientific_applicability_not_evaluated",

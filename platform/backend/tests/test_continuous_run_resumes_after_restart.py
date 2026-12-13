@@ -42,7 +42,7 @@ async def _seed(
     rid = f"run_{uuid4().hex}"
     db.add(User(id=uid, email=f"{uid}@e.local", hashed_password="x", display_name="D"))
     db.add(Project(id=pid, name="P", owner_id=uid))
-    # 档位真相源：autonomous + 预授权全部高危 "*" = continuous。
+    # Legacy encoding: autonomous + explicit "*" keeps its restart behavior.
     db.add(ProjectConfig(
         project_id=pid,
         operation_mode=OperationMode.AUTONOMOUS if continuous else OperationMode.ASSISTED,
@@ -84,6 +84,20 @@ async def test_interrupted_continuous_run_is_resumable(db_session):
     rid = await _seed(db_session)
     targets = await find_resumable_continuous_runs(db_session)
     assert [t.run_id for t in targets] == [rid]
+
+
+@pytest.mark.parametrize("mode", [OperationMode.AUTONOMOUS, OperationMode.UNATTENDED])
+async def test_only_unattended_restarts_without_explicit_grants(db_session, mode):
+    from sqlalchemy import update
+
+    rid = await _seed(db_session)
+    await db_session.execute(update(ProjectConfig).values(
+        operation_mode=mode, autonomous_authorized_risk_classes=[],
+    ))
+    await db_session.commit()
+    targets = await find_resumable_continuous_runs(db_session)
+    expected = [rid] if mode == OperationMode.UNATTENDED else []
+    assert [t.run_id for t in targets] == expected
 
 
 async def test_assisted_run_is_not_resumed(db_session):

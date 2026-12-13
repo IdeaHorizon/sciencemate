@@ -16,7 +16,7 @@ import { useT, useLanguage } from "@/shared/i18n";
 
 //: 本机的那一份。角色目录来自 API（`api.listModelRoles()`）—— 前端不枚举角色。
 const THIS_MACHINE: ModelsClient = {
-  list: () => api.listModelBackends(),
+  list: () => api.listLocalModelBackends(),
   save: (data, id) => api.saveModelBackend(data, id),
   remove: (id) => api.deleteModelBackend(id),
   probe: (id) => api.probeModelBackend(id),

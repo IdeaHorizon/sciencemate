@@ -1,11 +1,13 @@
 "use client";
 
+import type { InputTarget } from "@/lib/generated/chat-request";
+import { InputReceipt } from "./InputReceipt";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Archive, Eraser, FileArchive, GitBranch, Info, Square, Check, ChevronLeft, History, MoreHorizontal, Pencil, Route, Undo2 } from "lucide-react";
+import { Archive, Eraser, FileArchive, GitBranch, Info, Square, Check, ChevronLeft, History, MoreHorizontal, Paperclip, Pencil, Route, Undo2 } from "lucide-react";
 import {
   useAuth,
 } from "@/features/auth";
@@ -28,15 +30,17 @@ import type { ExecutionEvent } from "@/features/execution/lib/execution-event";
 import { showcaseRunBundle } from "../fixtures/showcase-runs";
 import { isImeHandledKey } from "@/shared/keyboard";
 import { qk } from "@/lib/query/keys";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   modelBackendDisplayName,
   modelBackendModelLabel,
 } from "@/features/settings/lib/model-backend-presentation";
 import {
   addFileToSession,
+  getSessionProjectTree,
   fetchSessionDiagnostics,
   interruptRun,
+  withdrawQueuedInput,
   resumeSessionCompletion,
   recoverSessionPause,
   resetSessionConversation,
@@ -45,10 +49,12 @@ import {
 } from "../api/session-repository";
 import { ResearchWorkspaces } from "./ResearchWorkspaces";
 import { saveBlobAs } from "@/shared/save-file";
+import { formatBytes } from "@/shared/format/numbers";
 import { ContractViolation } from "@/shared/contract-violation";
 import { budgetEndTime, confirmedDeadline, type ResearchTimeBudget } from "../lib/research-time-budget";
-import { SessionComposerBar, type OperationMode }
-  from "./SessionComposerBar";
+import { useScienceGoal } from "../hooks/useScienceGoal";
+import { SessionComposerBar } from "./SessionComposerBar";
+import { projectApproval, type OperationMode } from "@/lib/operation-mode";
 import { modelSwitchNotice } from "../lib/model-switch-notice";
 import { SessionAboutDrawer } from "@/features/instructions";
 import { Skeleton } from "@/shared/ui";
@@ -69,7 +75,7 @@ import {
   sessionAboutFacts,
 } from "../lib/session-presentation";
 import type { ResearchSession } from "../types";
-import { canUseComposer, sessionInputPlan } from "../lib/answer-affordance";
+import { canUseComposer, composerTargets, sessionInputPlan } from "../lib/answer-affordance";
 import { projectSessionLiveBanner } from "../lib/session-live-banner";
 import { pendingReview, reviewPresentation } from "../lib/pending-review";
 import { latestContextWindow } from "../lib/context-window";
@@ -81,7 +87,10 @@ import { WorkspaceFileOpenerProvider } from "@/features/file-preview/components/
 import { stageSessionDraft, readSessionDraft, clearSessionDraft } from "../lib/session-draft";
 import { OUTPUTS_TAB_ID, RESEARCH_TAB_ID, useWorkspacePanel } from "@/stores/workspace-panel";
 import { SessionChangesPanel } from "./SessionChangesPanel";
+import { SessionFilesPanel } from "./SessionFilesPanel";
 import { SessionInspectorPanel } from "./SessionInspectorPanel";
+import { SessionMemoryPanel } from "./SessionMemoryPanel";
+import { SessionProgressPanel } from "./SessionProgressPanel";
 import { composeText, type Answer } from "@/features/chat/lib/answer";
 import { cleanAssistantDisplayText } from "@/features/chat/lib/chat-message-hygiene";
 import {
@@ -283,33 +292,15 @@ export function SessionWorkspace({
   const projectQuery = useProject(mode === "api" ? projectId : undefined);
   const headerSlot = useProjectHeaderSlot();
   const queryClient = useQueryClient();
-  // UI 三档 ⇄ 存储两态。「连续」= 自主 + 预授权全部高危类别（`"*"`）。
-  // 这一层翻译只在这里做一次；后端和运行时看到的仍是既有的两个概念。
-  const projectConfig = (projectQuery.data?.config as Record<string, unknown> | null) ?? null;
-  const storedMode = projectConfig?.operation_mode as
-    | "assisted"
-    | "autonomous"
-    | undefined;
-  const authorizedClasses = Array.isArray(projectConfig?.autonomous_authorized_risk_classes)
-    ? (projectConfig.autonomous_authorized_risk_classes as string[])
-    : [];
-  const operationMode: OperationMode | null =
-    storedMode === "autonomous"
-      ? authorizedClasses.includes("*")
-        ? "continuous"
-        : "autonomous"
-      : (storedMode ?? null);
+  const projectConfig = projectQuery.data?.config;
+  const approval = projectApproval(projectConfig);
   const modeMutation = useMutation({
-    mutationFn: (next: OperationMode) =>
-      api.updateProjectConfig(projectId, {
-        operation_mode: next === "assisted" ? "assisted" : "autonomous",
-        // 每次都显式写全，包括切回「自主」时把授权清空 —— 只写"想开的那一半"
-        // 会让上一次的授权留在库里，于是 UI 显示「自主」而实际仍是全授权。
-        autonomous_authorized_risk_classes: next === "continuous" ? ["*"] : [],
-      }),
+    // A mode-only PATCH revokes any wildcard server-side. Replaying cached grants
+    // here could restore a specific permission another session has revoked.
+    mutationFn: (next: OperationMode) => api.updateProjectConfig(projectId, { operation_mode: next }),
     onError: (error) =>
       pushError(error instanceof Error ? error.message : t({ zh: "切换模式失败", en: "Could not switch the mode" })),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: qk.project(projectId) }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: qk.project(projectId) }),
   });
   // 执行位置（项目级）：本机 / WSL 发行版。可选项由这台机器答（只有 Windows 上会多出 WSL）。
   const executionTargetsQuery = useQuery({
@@ -388,7 +379,10 @@ export function SessionWorkspace({
       }
       void queryClient.invalidateQueries({ queryKey: qk.sessionsPrefix(projectId) });
     },
-    onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "切换模型失败", en: "Could not switch the model" })),
+    onError: (error) => {
+      pushError(error instanceof Error ? error.message : t({ zh: "切换模型失败", en: "Could not switch the model" }));
+      void queryClient.invalidateQueries({ queryKey: qk.projectModelBackends(projectId) });
+    },
   });
   const modelDefaultMutation = useMutation({
     mutationFn: (backendId: string) => setProjectDefaultModel(projectId, backendId),
@@ -422,16 +416,17 @@ export function SessionWorkspace({
   });
   const stopMutation = useMutation({
     mutationFn: (runId: string) => interruptRun(runId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: qk.session(projectId, sessionId, "api") });
-      // 不弹提示：停止的结果**就在同一屏上** —— 按钮变回发送、状态徽标
-      // 从「运行中」消失。再弹一句"已投递"是拿 toast 复述屏幕上的事。
-    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: qk.session(projectId, sessionId, "api") }),
     onError: (error) => {
       pushError(error instanceof Error ? error.message : t({ zh: "停止失败", en: "Could not stop the run" }));
     },
   });
   // CLI 里一直有、UI 上一直没有的三件：撤销上一次写 / 清对话 / 跳过 dreaming。
+  const withdrawMutation = useMutation({
+    mutationFn: (id: string) => withdrawQueuedInput(projectId, sessionId, id),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: qk.sessionMessages(projectId, sessionId, "api") }),
+    onError: (error) => pushError(error.message),
+  });
   // 三个都做成"要么真能操作，要么别放这个按钮"——`stoppableRunId` 那个注释里
   // 记着的教训：端点在、前端从没调过，等于没有。
   const undoMutation = useMutation({
@@ -478,17 +473,28 @@ export function SessionWorkspace({
   // 「跳过本次 KB 整理」不在这里了 —— 它调的是 `skipProjectDreaming(projectId)`，
   // 是**项目级**动作，挂在会话菜单里意味着从任何一个会话点它都会影响别的会话。
   // 现在在项目设置的「知识库整理」里（ProjectDreamingPanel）。
-  // 交一份文件进这个会话的工作区。**只有一个入口、一个落点** —— 老实现在这里
-  // 有两个（会话附件 + 一键晋升成项目材料），落在两个地方，各覆盖一半场景。
-  //
-  // 成功后**不动用户的草稿**。老实现往草稿开头塞一行「📎 附件：路径」当作
-  // 告知模型的通道：用户一删就没人知道这文件存在过。现在模型每轮由框架把
-  // 「用户交来了哪些文件」当机械事实拿到（user_files hook），界面这边只需要
-  // 让人知道东西上去了、在哪儿。
+  const session = sessionQuery.data;
+  const science = useScienceGoal(projectId, sessionId, session);
+  const materialsQuery = useQuery({
+    queryKey: qk.sessionProjectTree(projectId, sessionId, "sources"),
+    queryFn: () => getSessionProjectTree(projectId, sessionId, "sources"),
+    enabled: mode === "api" && session?.source === "canonical",
+  });
+  const materials = (materialsQuery.data?.entries ?? []).filter((entry) => entry.sha256 && !entry.missing);
+  const refreshSessionFiles = async () => {
+    const queryKey = qk.sessionProjectTreeRoot(projectId, sessionId);
+    // An in-flight listing may have read the tree before the upload committed.
+    await queryClient.cancelQueries({ queryKey });
+    void queryClient.invalidateQueries({ queryKey });
+  };
+  const uploadKey = ["session-file-upload", projectId, sessionId];
+  const uploadingFiles = useIsMutating({ mutationKey: uploadKey }) > 0;
   const addFileMutation = useMutation({
+    mutationKey: uploadKey,
+    scope: { id: `session-file-upload:${projectId}:${sessionId}` },
     mutationFn: (file: File) => addFileToSession(projectId, sessionId, file, "", lang),
     onSuccess: (result) => {
-      void queryClient.invalidateQueries({ queryKey: qk.projectFileTree(projectId) });
+      void refreshSessionFiles();
       pushSuccess(
         result.committed
           ? t({ zh: "「{name}」已上传到 {path}，助手可以直接读取", en: "\"{name}\" was uploaded to {path}. The assistant can read it." }, { name: result.name, path: result.path })
@@ -497,12 +503,27 @@ export function SessionWorkspace({
     },
     // 失败必须吵。这里原先只有 onSuccess —— 2026-09-04 同事传一个 800MB 的包，
     // 后端 413 拒了，界面一声不响，于是他以为传上去了，agent 找了半天。
-    onError: (error) =>
-      pushError(error instanceof Error ? error.message : t({ zh: "上传失败", en: "Upload failed" })),
+    onError: (error, file) =>
+      pushError(
+        error instanceof Error ? error.message : t({ zh: "上传失败", en: "Upload failed" }),
+        t({ zh: "无法上传「{name}」", en: "Could not upload {name}" }, { name: file.name }),
+      ),
   });
+  const maxFileBytes = session?.materialMaxBytes;
+  const addFiles = (files: File[]) => {
+    for (const file of files) {
+      if (maxFileBytes && file.size > maxFileBytes) {
+        pushError(t({
+          zh: "「{name}」大小为 {size}，超过单个文件的上限 {limit}。更大的数据请放在算力端，由助手直接读取。",
+          en: '"{name}" is {size}, over the {limit} per-file limit. Keep larger data on the compute side for the assistant to read in place.',
+        }, { name: file.name, size: formatBytes(file.size), limit: formatBytes(maxFileBytes) }));
+        continue;
+      }
+      addFileMutation.mutate(file);
+    }
+  };
   const mutations = useSessionMutations(projectId);
   const refreshAfterTerminal = useSessionTerminalRefresh(projectId, sessionId);
-  const session = sessionQuery.data;
   const [draft, setDraft] = useState("");
   const [budgetDraft, setBudgetDraft] = useState<{ sessionId: string; value: ResearchTimeBudget } | null>(null);
   const timeBudget = budgetDraft?.sessionId === sessionId ? budgetDraft.value : null;
@@ -537,7 +558,7 @@ export function SessionWorkspace({
       lang,
     ).then(
       (result) => {
-        void queryClient.invalidateQueries({ queryKey: qk.projectFileTree(projectId) });
+        void refreshSessionFiles();
         setDraft((current) => replaceToken(current, token, pastedFileReference(result.path, lines, lang)));
       },
       (error) => {
@@ -597,6 +618,8 @@ export function SessionWorkspace({
         ? cleanAssistantDisplayText(message.content)
         : message.content,
       runId: message.runId,
+      inputStatus: message.inputStatus,
+      commandId: message.commandId,
       // 这条消息是不是某一次呈递的持久形态。是的话，能点的那张卡片就画在它
       // 的位置上（见 pauseAnchorMessageId）。
       offerId: message.offerId,
@@ -605,6 +628,16 @@ export function SessionWorkspace({
       sequence: message.sequence,
     }));
   }, [messageQuery.data]);
+
+  const savedMessages = useMemo(() => new Map(messageQuery.data?.map(message => [message.id, message])), [messageQuery.data]);
+  const latestStarted = initialMessages.findLast(message => message.inputStatus === "started")?.runId;
+  const previousStart = useRef(latestStarted);
+  useEffect(() => {
+    if (latestStarted && latestStarted !== previousStart.current) {
+      void queryClient.invalidateQueries({ queryKey: qk.session(projectId, sessionId, mode) });
+    }
+    previousStart.current = latestStarted;
+  }, [latestStarted, mode, projectId, queryClient, sessionId]);
 
   const chat = useChat({
     timeBudget: session?.execution.phase === "alive" || session?.execution.waitingOn ? null : timeBudget,
@@ -774,8 +807,12 @@ export function SessionWorkspace({
   useEffect(() => {
     if (!headerSlot) return;
     headerSlot.setHasSessionHeader(hasReadySessionHeader);
-    return () => headerSlot.setHasSessionHeader(false);
-  }, [headerSlot, hasReadySessionHeader]);
+    headerSlot.setDrawerEnabled(hasReadySessionHeader && mode === "api");
+    return () => {
+      headerSlot.setHasSessionHeader(false);
+      headerSlot.setDrawerEnabled(false);
+    };
+  }, [headerSlot, hasReadySessionHeader, mode]);
 
   if ((sessionQuery.isLoading && !session) || (messageQuery.isLoading && !messageQuery.data)) {
     return (
@@ -825,11 +862,14 @@ export function SessionWorkspace({
    * 事：这个标签页此刻正在发送（`chat.sending`）。
    */
   const view = session.execution;
+  const stopping = Boolean(view.stopping || (view.phase === "alive" && view.runId &&
+    stopMutation.variables === view.runId && (stopMutation.isPending || stopMutation.isSuccess)));
   const pauseRecovery = view.pauseRecovery;
   const waitingForInput = view.waitingOn?.kind === "human"
     || view.waitingOn?.kind === "permission";
+  const targets = composerTargets(view, waitingForInput, stopping);
   const backgroundRunActive = Boolean(
-    !chat.sending && !waitingForInput && view.phase === "alive",
+    !chat.sending && (stopping || !waitingForInput) && view.phase === "alive",
   );
   /**
    * 「这一轮在跑」—— 不分是这个标签页发起的（chat.sending）还是别处发起的
@@ -899,18 +939,17 @@ export function SessionWorkspace({
    * 返回类型非 void：每条分支都要交出一个结果，裸 `return;` 是编译错误；
    * 不是 `sent` 的结果都当场说出来，没有"点了没反应"这一种。
    */
-  const dispatch = async (answer: Answer): Promise<SubmitOutcome> => {
+  const dispatch = async (answer: Answer, target?: InputTarget): Promise<SubmitOutcome> => {
     if (!canCompose) return { kind: "locked" };
     // 「先拿驾驶权」这一步随租约一起删了（2026-09-05）：没有可拿的东西了。
     // `driver_unavailable` 这个结果因此不再产生 —— 它留在 SubmitOutcome 里
     // 只是为了让别的调用点不必同时改形状。
-    // 单一路径（2026-08-17 定案）：忙不忙、这句话该开新轮还是进正在跑的
-    // 收件箱，是**后端**按活体进程机械分流的事，客户端不猜。分流结果由
-    // done 帧的 routed 字段回告，useChat 负责呈现。
-    return { kind: "sent", dispatch: chat.send(answer) };
+    // The displayed turn is part of the user's intent. The server admits
+    // it under the session lock and returns its durable receipt.
+    return { kind: "sent", dispatch: chat.send(answer, target) };
   };
 
-  const send = async () => {
+  const send = async (target?: InputTarget) => {
     // 输入框在等人回答时本来就灰着（sessionInputPlan）；发送键在草稿为空时
     // 也灰着（isComposerSendDisabled）。这两句只是把"够不着"变成"响"。
     // 这里问的是"构造函数造出来了没有"，不是自己再看一眼字符串。
@@ -923,7 +962,7 @@ export function SessionWorkspace({
       pushError(t({ zh: "截止时间已过，请重新设置。", en: "The selected deadline has passed. Set a new time." }));
       return;
     }
-    const outcome = await dispatch(composed);
+    const outcome = await dispatch(composed, target);
     if (outcome.kind === "sent") {
       setDraft("");
       setBudgetDraft(null);
@@ -956,7 +995,7 @@ export function SessionWorkspace({
    * 由 `pauseAnchorMessageId` 决定；画不画是**入口**问题，由 plan 决定。
    * 这两件事此前搅在一起，各写一遍，其中一遍是坏的。
    */
-  const answerPrompt = inputPlan?.kind === "prompt" ? (
+  const answerPrompt = !stopping && inputPlan?.kind === "prompt" ? (
     <div ref={reviewRef} tabIndex={-1}>
       <HumanInputPrompt
         key={`pause-${inputPlan.pause.offerId ?? inputPlan.anchorMessageId ?? "tail"}`}
@@ -1122,15 +1161,28 @@ export function SessionWorkspace({
         projectId={projectId}
         enabled={mode === "api"}
         mainClassName="session-document-canvas"
+        filesTab={{
+          render: () => (
+            <SessionFilesPanel
+              projectId={projectId}
+              sessionId={sessionId}
+              onOpenFile={openWorkspaceFile}
+            />
+          ),
+        }}
         outputsTab={{ render: (active) => <SessionOutputsPanel key={`${projectId}:${sessionId}`}
           projectId={projectId} sessionId={sessionId} active={active} onOpenFile={openWorkspaceFile} /> }}
+        progressTab={{ render: () => <SessionProgressPanel projectId={projectId} /> }}
+        memoryTab={{ render: () => <SessionMemoryPanel projectId={projectId} /> }}
         researchTab={{
           render: () => (
             <SessionInspectorPanel
+              projectId={projectId}
               sessionId={sessionId}
               rootRunIds={inspectorRootRunIds}
               interruptedRunIds={interruptedRunIds}
               focus={inspectorFocus}
+              onOpenFile={openWorkspaceFile}
             />
           ),
         }}
@@ -1182,27 +1234,44 @@ export function SessionWorkspace({
           messages={chat.messages}
           draft={draft}
           setDraft={setDraft}
-          onSend={() => void send()}
+          onSend={() => void send(targets.send)}
           sending={chat.sending || false}
           greeting={t({ zh: "这个会话要研究什么？", en: "What should this research session accomplish?" })}
           emptyDescription={turnRunning
             ? t({ zh: "这个会话正在后台运行，进展会自动显示在这里。", en: "This session is running in the background. Progress will appear here automatically." })
             : undefined}
-          placeholder={turnRunning
+          placeholder={stopping
+            ? t({ zh: "正在停止。现在发送的消息将开启下一轮", en: "Stopping. Send a message for the next turn" })
+            : turnRunning
             ? t({ zh: "正在执行，可以继续发消息调整方向或询问进度", en: "Running. Send a message to steer it or ask about progress" })
             : t({ zh: "描述下一步研究任务，或提一个问题", en: "Describe the next research task or ask a question" })}
           error={chat.error}
-          onStop={turnRunning && canCompose && stoppableRunId
-            ? () => stopMutation.mutate(stoppableRunId!)
+          onStop={view.phase === "alive" && canCompose && (stoppableRunId || (stopping && view.runId))
+            ? () => stopMutation.mutate((stoppableRunId ?? view.runId)!)
             : undefined}
-          stopping={stopMutation.isPending}
+          stopping={stopping && (!view.canStop || stopMutation.isPending || stopMutation.isSuccess)}
           // 后端一直支持中途插话（同一入口机械分流成 routed=interject）。
           // 这条路以前只有换个标签页/刷新之后才走得通 —— 发起那一轮的页面
           // 自己被 sending 锁着。接上。
           canInterject={mode === "api" && canCompose}
+          onQueue={canCompose && targets.queue ? () => void send(targets.queue) : undefined}
           onLongPaste={mode === "api" && canCompose ? pasteAsFile : undefined}
+          onDropFiles={canCompose ? addFiles : undefined}
+          uploadingFiles={uploadingFiles}
+          composerAttachments={materials.length > 0 && (
+            <ul aria-label={t({ zh: "会话附件", en: "Session attachments" })}>
+              {materials.map((file) => (
+                <li key={file.path}>
+                  <button type="button" title={file.path} onClick={() => openWorkspaceFile(file.path)}>
+                    <Paperclip size={13} aria-hidden="true" />
+                    <span>{file.name}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           // 输入框开不开、为什么不开：同一个 plan，一个答案。
-          composerDisabled={!canUseComposer(inputPlan)}
+          composerDisabled={!(stopping && canCompose) && !canUseComposer(inputPlan)}
           composerDisabledReason={
             inputPlan?.kind === "locked"
               ? inputPlan.reason
@@ -1216,7 +1285,13 @@ export function SessionWorkspace({
             // 走到后者，于是缺陷藏了 5 天，直到一次 request_human_input 撞上。
             const pausePrompt = message.id === pauseAnchorMessageId ? answerPrompt : null;
             const segments = runSegmentsByMessage.get(message.id);
-            if (!segments?.length) return pausePrompt;
+            const saved = savedMessages.get(message.id);
+            const status = saved?.inputStatus ?? message.inputStatus;
+            const commandId = saved?.commandId ?? message.commandId;
+            const receipt = <InputReceipt key={message.id} status={status}
+              onWithdraw={canCompose && commandId && (!saved || saved.actorUserId === user?.id) ? () => withdrawMutation.mutate(commandId) : undefined}
+              onEdit={canCompose ? () => setDraft(current => current ? current + "\n" + message.text : message.text) : undefined} />;
+            if (!segments?.length || status === "queued" || status === "withdrawn" || status === "unused") return <>{receipt}{pausePrompt}</>;
             // 插话消息**是** run 的挂载点（messageRunSegments 把 run 名下每条消息
             // 都当挂载点 —— 之后的活动才渲染在它下面）。这里曾经另有一条"没有
             // segment 的用户消息"槽位分支去画它的回执/答复，可带 runId 的消息
@@ -1241,28 +1316,40 @@ export function SessionWorkspace({
                   showStreamingDraft={!chat.sending}
                 />
               );
-            }), pausePrompt];
+            }), receipt, pausePrompt];
           }}
           composerContext={(
             <SessionComposerBar
+              science={science}
               timeBudget={timeBudget}
               activeDeadline={turnRunning ? acceptedDeadline : null}
               onTimeBudgetChange={mode === "api" && canCompose && !turnRunning && !waitingForInput ? (value) =>
                 setBudgetDraft(value ? { sessionId, value } : null) : undefined}
-              mode={operationMode}
+              mode={approval.mode}
+              wildcard={approval.wildcard}
               onModeChange={(next) => modeMutation.mutate(next)}
               modeBusy={modeMutation.isPending || projectQuery.isLoading}
               canChangeMode={mode === "api" && (session.capabilities ?? []).includes("manage_settings")}
               modelLabel={session.modelBackendName ?? null}
               modelId={session.modelBackendId ?? null}
-              models={(modelBackendsQuery.data ?? []).map((backend) => ({
-                id: backend.id,
-                label: modelBackendDisplayName(backend, lang),
-                detail: [modelBackendModelLabel(backend, lang), backend.base_url ?? t({ zh: "托管", en: "Managed" })]
-                  .filter(Boolean)
-                  .join(" · "),
-                ready: backend.status === "ready",
-              }))}
+              models={(modelBackendsQuery.data ?? [])
+                .filter((backend) => (
+                  backend.id === session.modelBackendId
+                  || !backend.roles
+                  || backend.roles.length === 0
+                  || backend.roles.includes("reasoning")
+                ))
+                .map((backend) => ({
+                  id: backend.id,
+                  label: modelBackendDisplayName(backend, lang),
+                  detail: [modelBackendModelLabel(backend, lang), backend.base_url ?? t({ zh: "托管", en: "Managed" })]
+                    .filter(Boolean)
+                    .join(" · "),
+                  ready: backend.status === "ready",
+                }))}
+              modelSyncState={api.lastModelSyncState(projectId)}
+              modelListError={modelBackendsQuery.isError}
+              onRefreshModels={() => void modelBackendsQuery.refetch()}
               onModelChange={(backendId) => modelMutation.mutate(backendId)}
               modelBusy={modelMutation.isPending || modelBackendsQuery.isLoading}
               onUseModelAsProjectDefault={mode === "api" && session.modelBackendId && session.capabilities.includes("manage_settings")
@@ -1288,12 +1375,12 @@ export function SessionWorkspace({
               }}
               onOpenOutputs={mode === "api" ? () => outputsOpen ? closePanel() : activatePanelTab(OUTPUTS_TAB_ID) : undefined}
               outputsOpen={outputsOpen}
-              onAddFile={(file) => addFileMutation.mutate(file)}
-              addingFile={addFileMutation.isPending}
+              onAddFiles={addFiles}
+              addingFile={uploadingFiles}
               canAddFile={mode === "api" && canCompose}
               maxFileBytes={session.materialMaxBytes}
               state={
-                waitingForInput
+                stopping ? { kind: "stopping" } : waitingForInput
                   ? { kind: "answering" }
                   : turnRunning
                     ? { kind: "running" }
@@ -1304,13 +1391,19 @@ export function SessionWorkspace({
             />
           )}
         >
+          {canCompose && view.outcome === "cancelled" && view.runId && !chat.sending && !initialMessages.some(message => message.inputStatus === "queued") && (
+            <button type="button" className="btn-secondary" onClick={() => {
+              const answer = composeText(t({ zh: "继续上次任务，先核对已有成果和已提交作业。", en: "Continue the previous task. Check existing results and submitted jobs first." }));
+              if (answer && view.runId) void dispatch(answer, { mode: "continue", run_id: view.runId });
+            }}>{t({ zh: "继续上次任务", en: "Continue previous task" })}</button>
+          )}
           {pauseRecovery && (
             <div className="chat-inline-error" role="status">
               <strong>{t({ zh: "原审核已中断", en: "Review interrupted" })}</strong>
               <span>{pauseRecovery.message}</span>
               <button type="button" className="btn-secondary" disabled={pauseRecoveryMutation.isPending}
                 onClick={() => pauseRecoveryMutation.mutate(pauseRecovery.id)}>
-                {t({ zh: "继续此会话", en: "Continue this session" })}
+                {t({ zh: "清理失效审核", en: "Clear expired review" })}
               </button>
             </div>
           )}
@@ -1321,7 +1414,7 @@ export function SessionWorkspace({
               {!completion.recoverable && <small>{t({ zh: "现场保存失败；保持当前运行，恢复存储后重试。", en: "Saving failed. Keep this runtime open and retry after restoring storage." })}</small>}
               {completion.canResume && <button type="button" className="btn-secondary" disabled={completionMutation.isPending}
                 onClick={() => completionMutation.mutate(completion.runId)}>
-                {t({ zh: "继续处理", en: "Continue" })}
+                {t({ zh: "继续核实交付", en: "Resume delivery verification" })}
               </button>}
             </div>
           ))}

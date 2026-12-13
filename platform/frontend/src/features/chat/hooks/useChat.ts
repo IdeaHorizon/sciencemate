@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { nanoid } from "nanoid";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, type ConceptAnnotation } from "@/lib/api";
@@ -88,6 +88,11 @@ export function useChat({
   const [activities, setActivities] = useState<ChatActivity[]>([]);
   const [terminal, setTerminal] = useState<ChatTerminalState>(EMPTY_CHAT_TERMINAL);
   const abortRef = useRef<(() => void) | null>(null);
+  // Leaving a session releases its observer socket while server execution continues.
+  useEffect(() => () => {
+    abortRef.current?.();
+    abortRef.current = null;
+  }, []);
   // 失败 toast 上的「重试」要在 send 定义之前就被 onError 闭包引用 —— 走 ref，
   // 每次渲染后指向最新的 send。
   const sendRef = useRef<(answer: Answer) => SendDispatch>(() => ({ kind: "streaming" }));
@@ -104,7 +109,7 @@ export function useChat({
   }, []);
 
   const send = useCallback(
-    (answer: Answer): SendDispatch => {
+    (answer: Answer, target?: ChatRequest["target"]): SendDispatch => {
       // 这里曾经有一句 `if (!text.trim()) return;` —— 第四道各自为政的"有没有
       // 东西可发"闸。8-31 让"选了选项时附言可空"通过了卡片和 workspace 那两道，
       // 这一道原样留着：只点选项不写附言 → 静默 return → 请求根本没出浏览器
@@ -149,6 +154,7 @@ export function useChat({
 
       // 线格式只有一处组装（answer.ts），目标类型从后端模型生成。
       const req = buildChatRequest(answer, { history, conversationId: conversationId ?? null,
+        inputId: userMsg.id, target,
         timeBudget: !secondary && answer.kind === "text" ? timeBudget : null,
       });
 
@@ -175,6 +181,9 @@ export function useChat({
         // 插话那条流的事件不进实时活动列表：那一栏说的是"**正在跑的那一轮**
         // 此刻在干什么"，掺进另一条流的事件就成了两件事挤在一行。
         if (secondary) return;
+        if (event.event === "run.started" && scope.kind === "project" && conversationId) {
+          void queryClient.invalidateQueries({ queryKey: qk.session(scope.projectId, conversationId, "api") });
+        }
         setActivities((current) => {
           const next = activityFromEvent(event, current.length, lang);
           const existing = current.findIndex((item) => item.id === next.id);
@@ -189,6 +198,9 @@ export function useChat({
         // 认不出的失败 → 什么都不显示，也不改终态（改了别处会跟着画红/弹通知）。
         // 会话没死：磁盘上的记录一个字没变，下一条消息照常从断点接着跑。
         // 见 presentChatFailure 的说明（wangd 2026-08-18 第三次指着同一条）。
+        if (scope.kind === "project" && conversationId) {
+          void queryClient.invalidateQueries({ queryKey: qk.sessionsPrefix(scope.projectId) });
+        }
         const structured = presentStructuredChatFailure(detail);
         const presented = structured ?? presentChatFailure(err, lang);
         // 入口 409：这张卡背后已经没有停着的 pause，或呈递换了。屏幕上那张卡
@@ -196,7 +208,7 @@ export function useChat({
         const code = typeof detail?.code === "string" ? detail.code : "";
         if (
           scope.kind === "project"
-          && (code === "no_pause_to_answer" || code === "offer_superseded")
+          && (code === "no_pause_to_answer" || code === "offer_superseded" || code === "approval_expired")
         ) {
           void queryClient.invalidateQueries({ queryKey: qk.sessionsPrefix(scope.projectId) });
         }
@@ -236,27 +248,17 @@ export function useChat({
         }
       };
       const onDone = (meta: Record<string, unknown>) => {
-        if (meta.routed === "interject") {
-          // 后端判定会话正忙，把这句话分流进了正在跑的调度器的收件箱
-          // （单一入口的机械分流）。这一轮**没有**新的 assistant 回复 ——
-          // 撤掉占位气泡；user 消息归属到正在跑的 run，让它挂进正确的
-          // 时序窗口。回应稍后以时间线事件的形式出现（决策轮的答复）。
+        if (typeof meta.routed === "string") {
           setMessages((current) => reconcileInterjection(current, userMsg.id, assistantId, meta));
           if (!secondary) {
             setTerminal(EMPTY_CHAT_TERMINAL);
             setSending(false);
             abortRef.current = null;
           }
-          // 「已送达」不弹：这句话的气泡已经在对话里了，屏幕自己说明了它发出去。
-          // 只有"执行进程当前不在线、要等会话续跑才会被处理"是**看不出来**的
-          // 事实 —— 那一支留着。
-          if (meta.liveness === "unbound") {
-            pushInfo(
-              t({ zh: "消息已排队，会话恢复执行后会处理。", en: "Message queued. It will be handled when the session resumes." }),
-              t({ zh: "已排队", en: "Queued" }),
-            );
+          if (scope.kind === "project" && conversationId) {
+            void queryClient.invalidateQueries({ queryKey: qk.sessionMessages(scope.projectId, conversationId, "api") });
+            void queryClient.invalidateQueries({ queryKey: qk.session(scope.projectId, conversationId, "api") });
           }
-          if (!secondary) onStreamDone?.(EMPTY_CHAT_TERMINAL, meta);
           return;
         }
         if (secondary) {

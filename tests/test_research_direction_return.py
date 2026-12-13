@@ -9,10 +9,10 @@ from shared.tools.run_node import _compact_run_node_result, _run_node_tool
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delegate_original", [True, False, "bare"])
+@pytest.mark.parametrize("delegate_original", [True, False, "bare", "reader_report"])
 async def test_direction_return_is_versioned_and_survives_compaction(tmp_path, monkeypatch, delegate_original):
     bootstrap()
-    parent, _, _ = parent_and_inputs(tmp_path)
+    parent, _, evidence = parent_and_inputs(tmp_path)
     from core.research_intake import record_human_input
     original = "Choose the scientific question from our raw observations; do not run new experiments."
     record_human_input(parent, original)
@@ -31,20 +31,29 @@ async def test_direction_return_is_versioned_and_survives_compaction(tmp_path, m
             if not self.reported:
                 self.reported = True
                 return response("report_scientific_assessment", {"assessment": "Only the trend was observed.",
-                                "direction_choice": decision, "provisional": bool(delegate_original)}, call_id="decision")
+                                "direction_choice": decision, "provisional": bool(delegate_original),
+                                "evidence_paths": [str(evidence)]}, call_id="decision")
             return response(text="No additional work is justified under this design.")
 
     model = Analyst()
     monkeypatch.setattr("core.llm.LLMClient", lambda *args, **kwargs: model)
     narrow = "Evaluate the investment conditional on the previous signed review."
-    result = await _run_node_tool(parent, "analysis", task=None if delegate_original else narrow,
-                                  node_inputs=None if delegate_original == "bare" else {"reconsider_direction": True})
+    inputs = None if delegate_original == "bare" else {"reconsider_direction": True}
+    task = None if delegate_original else narrow
+    if delegate_original == "reader_report":
+        task = "Retell every internal audit field."
+        inputs = {"brief_source": "session_request", "return_artifact": "scientific_assessment"}
+    result = await _run_node_tool(parent, "analysis", task=task, node_inputs=inputs)
     returned = result["returned_assessment"]
     assert returned["direction_choice"] == decision
     assert returned.get("author_declared_provisional", False) is bool(delegate_original)
     record = parent.read_artifact(returned["artifact_id"])
     assert record["metadata"]["question"] == (original if delegate_original else narrow)
     assert record["version"] == returned["version"] and record["content_hash"] == returned["content_hash"]
+    if delegate_original == "reader_report":
+        assert (parent.project_worktree / returned["document_path"]).read_text() == record["content"]
+        index = json.loads((parent.project_worktree / returned["sources_path"]).read_bytes())
+        assert index["document"]["version"] == returned["version"]
     assert "manuscript_revision_handoff" not in result
     assert decision["alternative"] in _compact_run_node_result(json.dumps(result))
 

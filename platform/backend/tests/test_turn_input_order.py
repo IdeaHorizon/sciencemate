@@ -1,0 +1,329 @@
+"""Public stop and chat endpoints must agree on which turn owns each input."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from sqlalchemy import select
+
+from app.models.execution import Command, ExecutionEvent, Run, SessionMessage
+from app.services import turn_dispatch
+from app.services.execution_ingest import ExecutionIngestService
+from app.services.harness_sessions import harness_session_manager as manager
+from tests.test_interjection_releases_the_writer import prepare
+from tests.test_local_runtime_api import runtime_client as runtime_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_first", [True, False])
+async def test_after_stop_never_reaches_old_worker(runtime_client, monkeypatch, stop_first):
+    monkeypatch.setattr(turn_dispatch, "schedule", lambda *_: None)
+    client, factory = runtime_client
+    headers, ctx = await prepare(client, factory)
+    monkeypatch.setattr(manager, "has_live_runtime", lambda *_: True)
+    monkeypatch.setattr(manager, "is_occupied", lambda *_: True)
+    monkeypatch.setattr(manager, "interrupt_run", AsyncMock(return_value={"occupancy": "working"}))
+    deliver = AsyncMock(return_value={"occupancy": "working", "item_id": "old"})
+    monkeypatch.setattr(manager, "deliver", deliver)
+    chat = f"/api/v1/chat/projects/{ctx.project_id}/stream"
+    payload = {
+        "conversation_id": ctx.session_id,
+        "input_id": "once",
+        "target": {"mode": "after_stop", "run_id": ctx.run_id},
+        "answer": {"kind": "text", "text": "use existing samples"},
+    }
+
+    async def stop():
+        response = await client.post(
+            f"/api/v1/runs/{ctx.run_id}/interrupt", headers=headers, json={}
+        )
+        assert response.status_code == 200
+
+    if stop_first:
+        await stop()
+    for _ in range(2):
+        response = await client.post(chat, headers=headers, json=payload)
+        assert response.status_code == 200, response.text
+        end = [
+            json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+        ][-1]
+        assert end["routed"] == "queued"
+    if not stop_first:
+        await stop()
+    deliver.assert_not_called()
+    async with factory() as db:
+        messages = (
+            await db.scalars(select(SessionMessage).where(SessionMessage.role == "user"))
+        ).all()
+        assert len(messages) == 1 and messages[0].run_id != ctx.run_id
+        command = await db.get(Command, messages[0].command_id)
+        assert command.kind == "turn.pending"
+        assert (await db.get(Run, ctx.run_id)).summary["interruptionRequestedAt"]
+
+
+def done(response):
+    assert response.status_code == 200, response.text
+    return [
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+    ][-1]
+
+
+@pytest.mark.asyncio
+async def test_recovered_queue_runs_only_surviving_input_once(runtime_client, monkeypatch):
+    client, factory = runtime_client
+    headers, ctx = await prepare(client, factory)
+    session_url = f"/api/v1/projects/{ctx.project_id}/sessions/{ctx.session_id}"
+    chat = f"/api/v1/chat/projects/{ctx.project_id}/stream"
+
+    async def submit(mode, key):
+        return done(
+            await client.post(
+                chat,
+                headers=headers,
+                json={
+                    "conversation_id": ctx.session_id,
+                    "input_id": key,
+                    "target": {"mode": mode, "run_id": ctx.run_id},
+                    "answer": {"kind": "text", "text": key},
+                },
+            )
+        )
+
+    interrupt = AsyncMock(return_value={"occupancy": "working"})
+    monkeypatch.setattr(manager, "interrupt_run", interrupt)
+    with monkeypatch.context() as running:
+        # Simulate the first server exiting immediately after recording the queue.
+        running.setattr(turn_dispatch, "schedule", lambda *_: None)
+        running.setattr(manager, "has_live_runtime", lambda *_: True)
+        running.setattr(manager, "is_occupied", lambda *_: True)
+        before = await submit("next", "on normal completion")
+        undo = await submit("next", "withdraw this")
+        for _ in range(2):
+            assert (
+                await client.delete(
+                    f"{session_url}/queued-inputs/{undo['commandId']}", headers=headers
+                )
+            ).status_code == 204
+        for _ in range(2):
+            stop = await client.post(
+                f"/api/v1/runs/{ctx.run_id}/interrupt", headers=headers, json={}
+            )
+            assert stop.status_code == 200, stop.text
+        interrupt.assert_awaited_once()
+        late = await submit("next", "late next")
+        assert late["status"] == "unused"
+        keep = await submit("after_stop", "check existing samples")
+        assert keep["status"] == "queued"
+        rows = (await client.get(f"{session_url}/messages", headers=headers)).json()["items"]
+        assert {r["commandId"]: r["inputStatus"] for r in rows} == {
+            before["commandId"]: "unused",
+            undo["commandId"]: "withdrawn",
+            late["commandId"]: "unused",
+            keep["commandId"]: "queued",
+        }
+
+    async with factory() as db:
+        assert keep["runId"] is None
+        successor = (await db.get(Command, keep["commandId"])).run_id
+        raw = {"event": "run_end", "status": "cancelled", "at": datetime.now(UTC).isoformat()}
+        await ExecutionIngestService().ingest_raw_record(
+            db,
+            context=ctx,
+            file_identity="test-stop",
+            byte_offset=0,
+            raw_line=json.dumps(raw).encode(),
+            raw=raw,
+            adapter_state={},
+        )
+        await db.commit()
+    await asyncio.gather(turn_dispatch.recover(factory), turn_dispatch.recover(factory))
+    async with asyncio.timeout(15):
+        while True:
+            async with factory() as db:
+                new = await db.get(Run, successor)
+                if new and new.status == "completed":
+                    break
+            await asyncio.sleep(0.05)
+    assert (await submit("after_stop", "check existing samples"))["commandId"] == keep["commandId"]
+    assert (await submit("steer", "old tab"))["status"] == "unused"
+    async with factory() as db:
+        assert set(await db.scalars(select(Run.id))) == {ctx.run_id, successor}
+        starts = list(
+            await db.scalars(select(ExecutionEvent).where(ExecutionEvent.kind == "run.started"))
+        )
+        assert [e.run_id for e in starts] == [successor]
+        msgs = list(
+            await db.scalars(
+                select(SessionMessage).where(SessionMessage.command_id == keep["commandId"])
+            )
+        )
+        assert [m.content for m in msgs if m.role == "user"] == ["check existing samples"]
+    drainer = turn_dispatch._drainers.get(ctx.session_id)
+    if drainer:
+        await asyncio.wait_for(drainer.task, 2)
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_rechecks_if_input_arrives_as_it_releases_the_session():
+    releasing, released = asyncio.Event(), asyncio.Event()
+    database = Mock()
+    database.execute = AsyncMock(return_value=Mock(first=lambda: None))
+
+    @asynccontextmanager
+    async def factory():
+        yield database
+        if not releasing.is_set():
+            releasing.set()
+            await released.wait()
+
+    key = "waking-session"
+    turn_dispatch.schedule(factory, key, "waking-project")
+    drainer = turn_dispatch._drainers[key]
+    await asyncio.wait_for(releasing.wait(), 2)
+    turn_dispatch.schedule(factory, key, "waking-project")
+    released.set()
+    await asyncio.wait_for(drainer.task, 2)
+    assert database.execute.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_receipt_survives_reload_and_late_ack(runtime_client, monkeypatch):
+    client, factory = runtime_client
+    headers, ctx = await prepare(client, factory)
+    monkeypatch.setattr(manager, "is_occupied", lambda *_: True)
+
+    async def deliver(**payload):
+        assert payload["run_id"] == ctx.run_id
+        async with factory() as db:
+            service = ExecutionIngestService()
+            for i, name in enumerate(
+                ["interrupt_deferred", "inbox_item_consumed", "inbox_item_superseded"]
+            ):
+                raw = {
+                    "event": name,
+                    "at": datetime.now(UTC).isoformat(),
+                    "message_id": payload["message_id"],
+                }
+                await service.ingest_raw_record(
+                    db,
+                    context=ctx,
+                    file_identity="receipts",
+                    byte_offset=i,
+                    raw_line=json.dumps(raw).encode(),
+                    raw=raw,
+                    adapter_state={},
+                )
+            await db.commit()
+        return {"item_id": "ack", "occupancy": "working"}
+
+    monkeypatch.setattr(manager, "deliver", deliver)
+    response = await client.post(
+        f"/api/v1/chat/projects/{ctx.project_id}/stream",
+        headers=headers,
+        json={
+            "conversation_id": ctx.session_id,
+            "input_id": "addition",
+            "target": {"run_id": ctx.run_id, "mode": "steer"},
+            "answer": {"kind": "text", "text": "read this"},
+        },
+    )
+    ack = done(response)
+    assert ack["status"] == "read" and ack["deliveredAt"] == "ack"
+    rows = (
+        await client.get(
+            f"/api/v1/projects/{ctx.project_id}/sessions/{ctx.session_id}/messages", headers=headers
+        )
+    ).json()["items"]
+    assert [(r["id"], r["inputStatus"]) for r in rows] == [(ack["messageId"], "read")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("initial_receipt", "http_status", "error_code"), [
+    (TimeoutError("lost ack"), 409, "execution_conflict"),
+    ({"result": {"status": "working"}}, 502, "invalid_interrupt_receipt"),
+])
+async def test_recovery_redelivers_unconfirmed_stop_to_its_original_run(
+    runtime_client, monkeypatch, initial_receipt, http_status, error_code
+):
+    from app.services.turn_stop import recover_stops
+
+    client, factory = runtime_client
+    headers, ctx = await prepare(client, factory)
+    monkeypatch.setattr(manager, "has_live_runtime", lambda *_: True)
+    deliver = AsyncMock(side_effect=[initial_receipt, {"occupancy": "working"}])
+    monkeypatch.setattr(manager, "interrupt_run", deliver)
+    stop = await client.post(f"/api/v1/runs/{ctx.run_id}/interrupt", headers=headers, json={})
+    assert stop.status_code == http_status
+    assert stop.json()["code"] == error_code
+    for _ in range(2):
+        await recover_stops(factory)
+    assert [call.kwargs["run_id"] for call in deliver.await_args_list] == [ctx.run_id, ctx.run_id]
+    async with factory() as db:
+        assert (await db.get(Run, ctx.run_id)).summary["interruptionDeliveredAt"]
+        requests = list(
+            await db.scalars(
+                select(ExecutionEvent).where(ExecutionEvent.kind == "run.interrupt_requested")
+            )
+        )
+        assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_id", ["resume-once", "another-tab"])
+async def test_continue_starts_one_successor_in_same_workspace(
+    runtime_client, monkeypatch, second_id
+):
+    from app.models.execution import SessionProjection
+
+    client, factory = runtime_client
+    headers, ctx = await prepare(client, factory)
+    monkeypatch.setattr(
+        manager, "interrupt_run", AsyncMock(return_value={"result": {"status": "cancelled"}})
+    )
+    stop = await client.post(f"/api/v1/runs/{ctx.run_id}/interrupt", headers=headers, json={})
+    assert stop.json()["status"] == "cancelled"
+    async with factory() as db:
+        workspace = (await db.get(SessionProjection, ctx.session_id)).git_worktree_path
+    payload = {
+        "conversation_id": ctx.session_id,
+        "input_id": "resume-once",
+        "target": {"mode": "continue", "run_id": ctx.run_id},
+        "answer": {"kind": "text", "text": "Check existing results before resuming."},
+    }
+    responses = await asyncio.gather(
+        *(
+            client.post(
+                f"/api/v1/chat/projects/{ctx.project_id}/stream",
+                headers=headers,
+                json={**payload, "input_id": input_id},
+            )
+            for input_id in ("resume-once", second_id)
+        )
+    )
+    assert all(response.status_code == 200 for response in responses)
+    async with asyncio.timeout(10):
+        while True:
+            async with factory() as db:
+                runs = list(await db.scalars(select(Run).where(Run.session_id == ctx.session_id)))
+                if len(runs) == 2 and {r.status for r in runs} == {"completed", "cancelled"}:
+                    assert (
+                        await db.get(SessionProjection, ctx.session_id)
+                    ).git_worktree_path == workspace
+                    assert {r.id for r in runs if r.status == "cancelled"} == {ctx.run_id}
+                    messages = list(
+                        await db.scalars(
+                            select(SessionMessage).where(SessionMessage.role == "user")
+                        )
+                    )
+                    assert len(messages) == len({"resume-once", second_id})
+                    assert len([message for message in messages if message.run_id]) == 1
+                    for message in messages:
+                        if not message.run_id:
+                            assert (await db.get(Command, message.command_id)).result[
+                                "status"
+                            ] == "unused"
+                    break
+            await asyncio.sleep(0.05)

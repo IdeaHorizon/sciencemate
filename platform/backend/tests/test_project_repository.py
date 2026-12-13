@@ -373,20 +373,21 @@ def test_live_diff_and_completed_node_checkpoint_include_small_scripts(tmp_path:
     assert repository.session_status("project-workspace", "session-workspace").clean is True
 
 
-def test_orchestrator_checkpoints_its_exact_root_delivery(tmp_path: Path) -> None:
+@pytest.mark.parametrize("target", ["handoff [T2].md", "results/handoff [T2].md"])
+def test_orchestrator_checkpoints_its_exact_root_delivery(tmp_path: Path, target: str) -> None:
     repository = _repository(tmp_path)
     project = repository.initialize_project(project_id="root-delivery", name="Delivery", description=None,
                                             research_domain=None, owner_id="owner")
     session = repository.ensure_session_workspace(project_id="root-delivery", session_id="handoff",
                                                   base_commit=project.head_commit, title="Handoff", created_by="owner")
     root = Path(session.path)
-    target = "handoff [T2].md"
+    (root / "results").mkdir()
     (root / target).write_text("result")
     (root / "handoff T.md").write_text("unrelated")
     args = dict(project_id="root-delivery", session_id="handoff", node_type="_orchestrator",
                 run_id="run-delivery", run_status="completed", workspace_prefix="notes",
                 expected_head_commit=session.head_commit)
-    for protected in ("project.yaml", "MEMORY.md", ".gitignore"):
+    for protected in ("project.yaml", "MEMORY.md", ".gitignore", *(["results/handoff [T2].md"] if "/" in target else [])):
         with pytest.raises(ProjectRepositoryError):
             repository.checkpoint_session_workspace(**args, paths=[protected])
     other = "other.md"

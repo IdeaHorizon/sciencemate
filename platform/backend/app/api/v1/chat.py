@@ -11,7 +11,6 @@ Two scopes are intentionally separate:
 
 import json
 import logging
-import re
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal, assert_never
 
@@ -20,19 +19,16 @@ from fastapi.responses import StreamingResponse
 
 from app.services.sse import sse_response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import delete as sql_delete, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.auth import get_current_user
-from app.services.user_interface import language_for, said_of
-from app.config import settings
+from app.services.user_interface import language_for
 from app.database import get_db
-from app.models.execution import Run, SessionMessage, SessionProjection
+from app.models.execution import Run, SessionProjection
 from app.models.project import Project
 from app.models.user import User
-from app.policies import can_access_project, has_project_capability
-from app.services import refusals, run_failures
-from app.services.app_events import record_app_event
+from app.policies import can_access_project
+from app.services import refusals, run_failures, turn_dispatch, turn_inputs
 from app.services.sessions import (
     create_session,
     get_session,
@@ -131,6 +127,8 @@ def freeze_deadline(budget: DurationBudget | AbsoluteBudget, received: datetime,
 
 class ChatRequest(BaseModel):
     answer: Answer
+    input_id: str | None = Field(None, min_length=1, max_length=80)
+    target: turn_inputs.InputTarget | None = None
     time_budget: DurationBudget | AbsoluteBudget | None = None
     history: list[ChatMessageIn] = []
     conversation_id: str | None = None
@@ -239,6 +237,54 @@ def _say(phrase: dict[str, str], lang: str) -> str:
 # ── Streaming chat endpoints ─────────────────────────────────────
 
 
+def _admitted_response(
+    db, project, conversation, user, data, admitted, deadline, abandoned_pause=None
+):
+    if admitted.route == "start":
+        return _local_execution_stream(
+            db=db,
+            project=project,
+            conversation=conversation,
+            user=user,
+            data=data,
+            deadline=deadline,
+            abandoned_pause=abandoned_pause,
+            command_id=admitted.command.id,
+        )
+    if admitted.route == "queued":
+        turn_dispatch.schedule(
+            async_sessionmaker(db.bind, expire_on_commit=False), conversation.session_id, project.id
+        )
+    receipt = admitted.receipt()
+    lang = language_for(user)
+
+    async def events():
+        if receipt["routed"] == "interject" and receipt["deliveredAt"]:
+            for event, detail in [
+                (
+                    "interject.delivered",
+                    {"zh": "补充已送达本轮。", "en": "Input delivered to this turn."},
+                ),
+                (
+                    "interject.occupancy",
+                    {"zh": "当前执行仍在进行。", "en": "The turn is still running."}
+                    if receipt.get("occupancy") == "working"
+                    else {"zh": "助手已接收。", "en": "The assistant received your input."},
+                ),
+            ]:
+                yield (
+                    "data: "
+                    + json.dumps(
+                        {"type": "progress", "event": event, "detail": _say(detail, lang)},
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
+                )
+        yield "data: " + json.dumps(receipt, ensure_ascii=False) + "\n\n"
+
+    return sse_response(events(), release=db)
+
+
 def _local_execution_stream(
     *,
     data: ChatRequest,
@@ -247,12 +293,12 @@ def _local_execution_stream(
     conversation: SessionProjection,
     project: Project,
     abandoned_pause: str | None = None,
+    command_id: str | None = None,
+    answer_run_id: str | None = None,
     deadline: dict | None = None,
 ) -> StreamingResponse:
     """Start a server-owned durable execution and expose SSE as one observer."""
     import asyncio
-
-    from sqlalchemy.ext.asyncio import async_sessionmaker
 
     from app.services.local_execution import (
         execute_local_turn,
@@ -315,16 +361,35 @@ def _local_execution_stream(
                 worker_project = await worker_db.get(Project, project_id)
                 if not worker_user or not worker_conversation or not worker_project:
                     raise RuntimeError("Detached execution context is no longer available")
-                result = await execute_local_turn(
-                    worker_db,
-                    user=worker_user,
-                    conversation=worker_conversation,
-                    message=message,
-                    project=worker_project,
-                    on_progress=on_progress,
-                    choice=choice_payload,
-                    **({"research_deadline": deadline} if deadline else {}),
-                )
+                if command_id:
+                    result = await turn_dispatch.run_ready(
+                        worker_db,
+                        user=worker_user,
+                        project=worker_project,
+                        conversation=worker_conversation,
+                        command_id=command_id,
+                        on_progress=on_progress,
+                    )
+                    if result is None:
+                        receipt = await turn_inputs.current_receipt(
+                            worker_db, session_id, command_id
+                        )
+                        if receipt["status"] == "queued":
+                            turn_dispatch.schedule(worker_sessions, session_id, project_id)
+                        await emit(receipt)
+                        return
+                else:
+                    result = await execute_local_turn(
+                        worker_db,
+                        user=worker_user,
+                        conversation=worker_conversation,
+                        message=message,
+                        project=worker_project,
+                        on_progress=on_progress,
+                        choice=choice_payload,
+                        **({"answer_run_id": answer_run_id} if answer_run_id else {}),
+                        **({"research_deadline": deadline} if deadline else {}),
+                    )
             platform_failure = result.pop("platform_failure", None)
             if isinstance(platform_failure, dict):
                 # 整份摊开，不逐个字段手抄。手抄的那份必然比源头少几个字段
@@ -367,6 +432,9 @@ def _local_execution_stream(
             )
         except Exception as exc:
             logger.exception("Local execution failed")
+            if command_id:
+                async with worker_sessions() as recovery_db:
+                    await turn_inputs.close_failed_input(recovery_db, command_id)
             # 这里原来是 `{"type": "error", "message": str(exc)}` —— 兜底路径
             # 反而是全流程**唯一一处连脱敏都没有**的用户可见出口：任何在
             # `execute_local_turn` 之外炸的异常，连同它字符串里可能夹带的路径
@@ -403,8 +471,9 @@ def _local_execution_stream(
             # the reconnect/polling path while the task continues.
             observer_attached = False
 
-    # 这条流一整轮都在通过 `db` 写账（run/attempt/消息），会话要活到流结束。
-    return sse_response(event_gen(), release=None)
+    # The detached worker opens its own short-lived database sessions; release
+    # the request Session so multi-hour SSE streams never pin a DB connection.
+    return sse_response(event_gen(), release=db)
 
 
 @router.post("/global/stream")
@@ -450,12 +519,20 @@ async def project_chat_stream(
         assert_conversation_runtime_available,
         harness_session_manager as _hsm,
     )
+    paused = None
     if conversation is not None:
         await require_drive_access(db, user=user, project=project, session_id=conversation.session_id)
         worker = (str(project.id), str(conversation.session_id))
         # Resolve the original worker before deciding where to send the answer.
         if not _hsm.has_live_runtime(*worker):
             await _hsm.adopt_live_worker(*worker, owner_user_id=user.id)
+
+        paused = _hsm.paused_binding(*worker)
+        if paused and not data.target:
+            await turn_inputs.lock_inputs(db, conversation)
+            owner = await db.get(Run, paused.run_id, populate_existing=True)
+            if owner and (owner.summary or {}).get("interruptionRequestedAt"):
+                paused = None
 
     # ── 先按「这次提交是什么」分派，再看别的 ───────────────────────────────
     #
@@ -467,9 +544,9 @@ async def project_chat_stream(
             # 的 worker；没有就响亮地 409 —— 这张卡已经过期（重启、别人先答了、
             # 会话没了）。此前这条路排在占用分流**之后**：worker 在飞时人点的
             # 选项会被当成插话文案投进收件箱，choice_id 原地丢失，卡片原样留着。
-            if conversation is None or _hsm.paused_binding(
-                str(project.id), str(conversation.session_id)
-            ) is None:
+            if data.target:
+                raise HTTPException(422, "A choice must address the original question")
+            if paused is None:
                 raise HTTPException(
                     status_code=409,
                     detail={
@@ -491,8 +568,29 @@ async def project_chat_stream(
             # 但那时答复已经排进队、等到锁空才被拒，人看到的是空气泡加同一张卡。
             # 入口就核，用运行时报上来的活呈递身份，一分钟前的卡当场 409。
             live_offer = _hsm.paused_offer_id(str(project.id), str(conversation.session_id))
+            expired_offers = _hsm.paused_expired_offer_ids(str(project.id), str(conversation.session_id))
             answered_offer = (data.answer.offer_id or "").strip()
             if answered_offer and live_offer and answered_offer != live_offer:
+                if answered_offer in expired_offers:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            **run_failures.copy_for("approval_expired", lang),
+                            "message": _say(
+                                {
+                                    "zh": "上次确认已超时，原操作尚未执行。请核对并确认当前审批卡。",
+                                    "en": (
+                                        "Your previous approval timed out before the operation ran. "
+                                        "Review and confirm the renewed card."
+                                    ),
+                                },
+                                lang,
+                            ),
+                            "sessionId": data.conversation_id,
+                            "answeredOfferId": answered_offer,
+                            "currentOfferId": live_offer,
+                        },
+                    )
                 raise HTTPException(
                     status_code=409,
                     detail={
@@ -525,231 +623,62 @@ async def project_chat_stream(
                     summary=None,
                     model_backend_id=None,
                 )
-                await require_drive_access(db, user=user, project=project, session_id=conversation.session_id)
+                await require_drive_access(
+                    db, user=user, project=project, session_id=conversation.session_id
+                )
         case _:  # pragma: no cover - 穷举由类型检查保证
             assert_never(data.answer)
-    active_run = await db.scalar(
-        select(Run)
-        .where(
-            Run.tenant_id == conversation.tenant_id,
-            Run.project_id == str(project.id),
-            Run.session_id == str(conversation.session_id),
-            # 只看**顶层** run。子节点 run 的生命周期由父 run 驱动，它们从来不会
-            # 被单独推到终态 —— 一次派发之后就永远停在 `queued`。
-            #
-            # 2026-08-12 实测（E2E v26）：父 run 正确地停在 waiting_permission
-            # 等人批准一次真实作业提交，而 6 条子节点 run 全挂在 `queued`，
-            # 于是这道闸恒为真：
-            #
-            #     409 session_run_active
-            #     runId: run_53ac…/_orchestrator->_curator@d1   ← 子节点
-            #
-            # 人再也答不了那个 pause，研究永久卡死。
-            #
-            # 「顶层 run」和「子节点 run」是两种东西 —— 前者回答"这个会话在不在
-            # 忙"，后者只是前者内部的一段。同一族问题今天已经在孤儿扫描上踩过
-            # 一次（那次是误杀正在干活的子进程）。
-            Run.parent_run_id.is_(None),
-            Run.status.in_(
-                [
-                    "queued",
-                    "dispatching",
-                    "running",
-                    "waiting_compute",
-                    "retrying",
-                ]
-            ),
-        )
-        .order_by(Run.created_at.desc())
-    )
-    # 「这个会话现在能不能开新一轮」**只有一个判据**（RFC D10，2026-08-23
-    # 删除清单）。
-    #
-    # 8-21 那次是两个真相源方向相反地各错一边：run 行说空闲（它早被平台盖成
-    # `incomplete`），内存锁说忙（worker 停靠在 4 小时复查间隔上还攥着）。
-    # 当时的止血是"两个都问，任一为真就走插话" —— 那让**症状**消失了，可
-    # 两个真相源还在，只是暂时不打架。
-    #
-    # 现在拆掉那个第二源。判据是 `is_occupied()`：它自己已经是"本进程的锁
-    # **或** worker 落在盘上的自报活动"，两者都是**现场**；run 行是平台对
-    # worker 的转述，转述和现场分叉时永远听现场的。
-    #
-    # 拿掉 run 行之后反而修好了一类：run 行是 `running` 而 worker 其实早没了
-    # （重启、接不回来）—— 从前那会被判成"忙"→ 走插话 → 送不到 → 409 把用户
-    # 的话弹回去。现在它如实是空闲，这句话开一条新 run 从 checkpoint 续跑。
-    #
-    # `active_run` 保留，但只做它本来的事：给这条消息挂上归属的 run_id。
-    #
-    # 占用分流只对**一句话**成立（开新轮还是插话）。点选项的提交在上面已经
-    # 按命令类型分派走了 answer 路 —— 它不受占用影响：worker 在飞时答复排队
-    # （会话锁由 `claim()` 持有），不是被翻译成另一种东西。
-    if (isinstance(data.answer, TextAnswer)
-        and _hsm.paused_binding(str(project.id), str(conversation.session_id)) is None
-        and _hsm.is_occupied(
-        str(project.id), str(conversation.session_id)
-    )):
-        # ── 单一入口，机械分流（2026-08-17）─────────────────────────────────
-        #
-        # 会话正忙时，这句话是**插话**，不是新一轮：落 user 消息行 + 投收件箱，
-        # 正在跑的 harness 进程用同一份决策轮逻辑处理（问进度就查进度答复、
-        # 调方向就 inject、要停就 cancel）。
-        #
-        # 以前这里直接 409，前端被迫自己分叉一条 /interrupt 路径，并因为一个
-        # 多余的 isDriver 检查把用户的话静默吞掉（实测：能打字、点发送无声
-        # 无息）。"忙不忙、话该走哪"是后端的事实判断，不该由客户端猜。
-        #
-        # **插话永远承接，不看进程死活**（wangd 2026-08-17：「我在插话，为什么
-        # 会得到 409？不应该是调度器能很好的承接吗」）。收件箱是 worktree 里
-        # 的文件，取件的是 worker 自己轮询 —— 投递本来就不依赖后端内存里那张
-        # 绑定表。进程真死了也不会产生死信：孤儿扫描会把无主 run 标 stale，
-        # 下一条消息触发续跑，续跑的 drain 循环把排队的插话按 deferred 取走。
-        # 走到这里 = `is_occupied()` 为真 = **确实有人在跑**。所以这里不再
-        # 各自推断"活没活着"：从前那两个字段（`live` 由 live_binding 推、
-        # `session_occupied` 由上面的分流判据推）在这个分支里恒为真，说的却
-        # 像是两个独立事实。现在只留一个，而且来自**现场**——worker 在回执里
-        # 自己报的当下状态。
-        from app.services.sessions import interject_active_session
-
-        # run 行可能已经不在了（占用由现场认定）—— 那这条插话就没有归属 run，
-        # `interject_active_session` 的 `run_id` 本来就允许 None。**别为了填这个
-        # 字段去编一个 id**：消息行挂错 run 比不挂更难查（决策呈递那次的教训）。
-        active_run_id = str(active_run.id) if active_run else None
-        try:
-            delivered, interjected_message_id, occupancy = await interject_active_session(
-                db,
-                session=conversation,
-                text=data.answer.text,
-                author_user_id=user.id,
-                run_id=active_run_id,
-            )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "interject_undeliverable",
-                    "message": said_of(exc, lang, otherwise={
-                        "zh": "消息发送失败，请稍后重试。", "en": "Could not send the message. Try again later."}),
-                    "runId": active_run_id,
-                },
-            ) from exc
-        # ── 回执留痕（RFC P1）────────────────────────────────────────────
-        #
-        # 下面那三句 `progress` 帧是**流内的**：断流即失，刷新页面、换设备、
-        # 事后复盘都看不到平台当时答了什么。而用户那句话是持久化的
-        # （`SessionMessage`）—— 于是同一次交互里"人说了什么"留下了、
-        # "平台答了什么"没留下，事后只能看到一句没有回音的话。
-        #
-        # 事实进事实流；`progress` 帧保留，它负责的是**这一刻的即时反馈**。
-        # 两者不是重复：一个回答"现在怎么样了"，一个回答"当时发生过什么"。
-        await record_app_event(
-            db,
-            session_id=str(conversation.session_id),
-            kind="interject.queued",
-            run_id=active_run_id,
-            payload={
-                "messageId": interjected_message_id,
-                # 送达 ≠ 已处理。两件事分开记，别让读的人自己脑补。
-                "delivery": "delivered_to_live_runtime",
-                "occupancy": occupancy,
-                "text": data.answer.text[:280],
-            },
-            dedupe_key=interjected_message_id,
-        )
-        await db.commit()
-        interjected_message = await db.get(SessionMessage, interjected_message_id)
-        interject_frames = (
-            {
-                "type": "progress",
-                "event": "interject.delivered",
-                "detail": _say({
-                    "zh": "已发送给助手，它会在当前步骤完成后处理。",
-                    "en": "Sent to the assistant. It will handle this after the current step.",
-                }, lang),
-            },
-            {
-                # 收下 ≠ 马上被处理。ack 必须**同时**说这两句 ——「永远收下」
-                # 如果不配一句诚实的现状，入队黑洞比一个响亮的 409 更糟
-                # （409 至少是响的）。RFC D10 可寻址那一维的配套。
-                "type": "progress",
-                "event": "interject.occupancy",
-                "detail": _say({
-                    "zh": "当前执行仍在进行，助手会在当前步骤完成后读到这条消息。",
-                    "en": "A run is still in progress. The assistant will read this after the current step.",
-                } if occupancy == "working" else {
-                    "zh": "助手当前空闲，会立即处理这条消息。",
-                    "en": "The assistant is idle and will handle this right away.",
-                }, lang),
-            },
-            {
-                # 如实回执：**已投递**，不是"已处理"。回应会以时间线事件的
-                # 形式出现（决策轮的答复 → agent.message）。liveness 让前端
-                # 把预期时延讲真话，而不是决定收不收。
-                "type": "done",
-                "routed": "interject",
-                "status": "delivered",
-                "occupancy": occupancy,
-                "runId": active_run_id,
-                "messageId": interjected_message_id,
-                "messageSequence": interjected_message.sequence if interjected_message else None,
-                "deliveredAt": delivered,
-                "reply": "",
-                "created_project": None,
-                "executed_actions": [],
-                "concept_annotations": [],
-            },
-        )
-
-        async def _interject_stream():
-            for event in interject_frames:
-                yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
-
-        return sse_response(_interject_stream(), release=db)
-
-    # ── Session 没有「关了」这个状态 ────────────────────────────────────────
-    #
-    # 会话真正的载体在磁盘上：worktree、分支、以及 `agent_loop` 每一轮都在写的
-    # `messages_checkpoint.json`。worker 进程只是缓存 —— 没了就再起一个，`op=init`
-    # 会无条件把 checkpoint 读回来，还会 `recover_interrupted_decision_actions`
-    # 修被打断的决策。**续跑一直是完整实现的。**
-    #
-    # 原来这里 409，把用户导向"开一个新 Session"。而新 Session 意味着新
-    # session_id，state root 的路径按 session_id 拼 —— 新 worker 去新目录找
-    # checkpoint，当然是空的。2026-08-13 实测：老 Session 的 checkpoint
-    # （15 条消息 / 152KB）好端端在磁盘上，agent 却从零重读文件定位，重启前刚
-    # 测出来的性能数据和成本估算全部重做。
-    #
-    # worker 死掉，死的是**那个挂起的询问**（进程内存里，真没了）。对话不在
-    # 内存里。用不可恢复的那一半判可恢复的那一半死刑 —— 又是两件事一条规则。
-    #
-    # 所以：把死掉的询问就地作废（并在流里告诉用户），然后照常开一轮新的。
-    # 「开新 Session」仍然保留，但那是人主动甩掉一段上下文时的选择，不是平台
-    # 重启之后的唯一出路。
+    answers_pause = paused is not None and data.target is None
     abandoned_pause: str | None = None
-    try:
-        await assert_conversation_runtime_available(
-            db,
-            project_id=str(project.id),
-            conversation_id=str(conversation.session_id),
-            user_id=user.id,
-        )
-    except HarnessSessionStaleError as error:
-        from app.services.sessions import PAUSE_RECOVERY_MESSAGE, resume_stale_session
+    worker = (str(project.id), str(conversation.session_id))
+    if answers_pause or (data.target is None and not _hsm.is_occupied(*worker)):
+        try:
+            await assert_conversation_runtime_available(
+                db,
+                project_id=str(project.id),
+                conversation_id=str(conversation.session_id),
+                user_id=user.id,
+            )
+        except HarnessSessionStaleError as error:
+            from app.services.sessions import PAUSE_RECOVERY_MESSAGE, resume_stale_session
 
-        recovery = error.details.get("pauseRecovery")
-        if recovery and recovery["recorded"]:
-            raise HTTPException(409, detail={
-                "code": "pause_recovery_required",
-                "message": _say(PAUSE_RECOVERY_MESSAGE, lang),
-                "sessionId": conversation.session_id,
-            }) from error
-        _, abandoned = await resume_stale_session(
-            db, user=user, project=project, session_id=str(conversation.session_id)
+            recovery = error.details.get("pauseRecovery")
+            if recovery and recovery["recorded"]:
+                raise HTTPException(
+                    409,
+                    detail={
+                        "code": "pause_recovery_required",
+                        "message": _say(PAUSE_RECOVERY_MESSAGE, lang),
+                        "sessionId": conversation.session_id,
+                    },
+                ) from error
+            _, abandoned = await resume_stale_session(
+                db, user=user, project=project, session_id=str(conversation.session_id)
+            )
+            abandoned_pause = abandoned[0] if abandoned else None
+    if not answers_pause:
+        admitted = await turn_inputs.admit(
+            db,
+            conversation,
+            user,
+            data.answer.text,
+            input_id=data.input_id,
+            target=data.target,
+            deadline=deadline,
         )
-        abandoned_pause = abandoned[0] if abandoned else None
+        return _admitted_response(
+            db, project, conversation, user, data, admitted, deadline, abandoned_pause
+        )
     # The detached worker uses its own short-lived database Session. Publish
     # any newly created Session/snapshot/driver state before it reloads them.
     await db.commit()
     return _local_execution_stream(
-        data=data, user=user, db=db, conversation=conversation, project=project,
-        abandoned_pause=abandoned_pause, deadline=deadline,
+        data=data,
+        user=user,
+        db=db,
+        conversation=conversation,
+        project=project,
+        abandoned_pause=abandoned_pause,
+        deadline=deadline,
+        answer_run_id=paused.run_id if paused else None,
     )

@@ -589,3 +589,146 @@
 .language-switch-option:hover { color: var(--color-fg); }
 .language-switch-option.is-active { color: var(--color-fg); background: var(--color-bg-input); font-weight: 560; }
 
+/* ── 弹窗式设置中心 & 项目设置（叠加在工作区之上，不打断当前对话） ────────── */
+.settings-modal-backdrop {
+  position: fixed;
+  z-index: 85;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(15, 17, 21, 0.36);
+  backdrop-filter: blur(6px);
+  animation: settings-modal-fade 140ms ease-out;
+}
+:root[data-theme="dark"] .settings-modal-backdrop {
+  background: rgba(0, 0, 0, 0.56);
+}
+.settings-modal-dialog {
+  position: relative;
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  width: min(1080px, 94vw);
+  height: min(760px, 86vh);
+  overflow: hidden;
+  border: 1px solid var(--color-hairline);
+  border-radius: 16px;
+  background: var(--color-bg);
+  box-shadow: 0 24px 72px rgba(0, 0, 0, 0.22), 0 4px 16px rgba(0, 0, 0, 0.08);
+  animation: settings-modal-pop 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.settings-modal-dialog.is-project {
+  grid-template-columns: minmax(0, 1fr);
+  width: min(820px, 90vw);
+  height: min(720px, 85vh);
+}
+.settings-modal-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 12px 16px;
+  border-right: 1px solid var(--color-hairline);
+  background: var(--color-bg-elevated);
+  overflow-y: auto;
+}
+.settings-modal-sidebar-head {
+  padding: 0 8px 2px;
+}
+.settings-modal-sidebar-head strong {
+  color: var(--color-fg);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.settings-modal-sidebar nav {
+  display: grid;
+  gap: 2px;
+}
+.settings-modal-sidebar .settings-nav-link {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.settings-modal-main {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg);
+}
+.settings-modal-close {
+  position: absolute;
+  z-index: 4;
+  top: 14px;
+  right: 16px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: var(--color-fg-subtle);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+.settings-modal-close:hover {
+  color: var(--color-fg);
+  border-color: var(--color-hairline);
+  background: var(--color-surface-pill);
+}
+.settings-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 26px 32px 40px;
+}
+.settings-modal-body .settings-page,
+.settings-modal-body .project-settings-page {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.settings-modal-body .settings-row {
+  grid-template-columns: minmax(180px, 1fr) minmax(220px, .85fr);
+  gap: 16px;
+}
+.settings-modal-body .model-connection-row {
+  grid-template-columns: 8px minmax(170px, 1.15fr) minmax(165px, 1fr) auto;
+  gap: 10px;
+}
+.settings-modal-body .settings-toggle-row {
+  grid-template-columns: minmax(180px, 1fr) auto;
+}
+.settings-modal-body .settings-page-header {
+  padding-right: 36px;
+}
+@keyframes settings-modal-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes settings-modal-pop {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@media (max-width: 760px) {
+  .settings-modal-backdrop { padding: 8px; }
+  .settings-modal-dialog {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+    width: 100%;
+    height: 92vh;
+  }
+  .settings-modal-sidebar {
+    border-right: 0;
+    border-bottom: 1px solid var(--color-hairline);
+    max-height: 180px;
+  }
+  .settings-modal-body { padding: 20px 18px 28px; }
+}

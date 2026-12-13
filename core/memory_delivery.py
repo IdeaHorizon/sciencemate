@@ -104,6 +104,12 @@ def situation_block(state: Any, node_type: str) -> str | None:
             and getattr(state, "project_root", None) is None:
         return None
 
+    if node_type == "_orchestrator":
+        # The turn hook owns the changing research view. Only deliver historical
+        # rationale here, with its actual author, including in a fresh session.
+        narrative = M.read_section(state, M.SECTION_NARRATIVE).strip()
+        return _truncate("## 调度器历史决策与理由\n\n" + narrative, SITUATION_BYTE_CAP) if narrative else None
+
     lines: list[str] = []
     try:
         from core.research_situation import (

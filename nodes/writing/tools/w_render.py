@@ -114,6 +114,7 @@ async def _stage_figures(state: Any, outline: dict | None, *, refresh_figures: b
     root = worktree_root(state)
     dossier = build_dossier(state)
     by_id = {f["id"]: f for f in dossier.get("figures", [])}
+    by_path = {f["path"]: f for f in dossier.get("figures", []) if f.get("path")}
     by_name = {f["name"]: f for f in dossier.get("figures", [])}
     for f in dossier.get("figures", []):
         by_name.setdefault(f["name"].rsplit(".", 1)[0], f)   # 不带后缀也认（优先 pdf，字典序）
@@ -122,7 +123,7 @@ async def _stage_figures(state: Any, outline: dict | None, *, refresh_figures: b
     cache_path = paper_dir(state) / "figure_staging.json"
     cache = read_json(cache_path) or {}
     source_paths = state.hook_state.setdefault("writing_figure_source_paths", [])
-    staged, missing, converted, preserved = [], [], [], []
+    staged, missing, converted, preserved, unstaged_external = [], [], [], [], []
 
     def author_owns(source: Path, destination: Path, *, converted_svg: bool = False) -> bool:
         if refresh_figures or not destination.is_file() or source.resolve() == destination.resolve():
@@ -146,11 +147,27 @@ async def _stage_figures(state: Any, outline: dict | None, *, refresh_figures: b
         for g in re.findall(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]*)\}", p.read_text(encoding="utf-8")):
             wanted.append(g.split("/")[-1])
     for src in dict.fromkeys(wanted):
-        f = by_id.get(src) or by_name.get(src) or by_name.get(Path(src).name) or by_name.get(Path(src).stem)
+        norm_src = str(src).replace("\\", "/").lstrip("./")
+        f = (
+            by_id.get(src)
+            or by_path.get(norm_src)
+            or by_name.get(src)
+            or by_name.get(Path(src).name)
+            or by_name.get(Path(src).stem)
+        )
         if not f or root is None:
             # 已在 figures/ 目录里的也算
             if (mdir / "figures" / Path(src).name).is_file():
                 staged.append(Path(src).name)
+            elif root is not None and not Path(src).is_absolute() and ".." not in Path(src).parts and (root / norm_src).is_file():
+                # File exists in the project worktree (e.g. experiments/diag.png)
+                # but is outside indexed publication figures (#1476): report it
+                # distinctly rather than misleadingly calling it missing.
+                unstaged_external.append({
+                    "path": norm_src,
+                    "reason": "exists_outside_indexed_publication_figures",
+                    "hint": "This file exists in the worktree (e.g., an experiment diagnostic plot) and was not auto-staged as a publication figure. Request a publication figure via request_figures or explicitly import/copy a vetted source figure.",
+                })
             else:
                 missing.append(src)
             continue
@@ -205,6 +222,7 @@ async def _stage_figures(state: Any, outline: dict | None, *, refresh_figures: b
             write_text(state, p, t2)
             rewritten.append(p.name)
     return {"staged": staged, "missing": missing, "converted": converted,
+            "unstaged_external_figures": unstaged_external,
             "svg_rewritten_in": rewritten, "preserved_author_figures": preserved,
             "auto_layout": auto_layout}
 
@@ -940,7 +958,7 @@ def _timed_review_handoff(state, subject, critique, preview, current):
             "removed_passage_digests": len(previous_passages - current_passages), "candidate_pdf": preview["pdf_sha256"]}
 
 
-async def _checkpoint_author_render(state, report, *, recovering=False):
+async def _checkpoint_author_render(state, report, *, recovering=False, prior_render=None):
     segment = state.hook_state.get("_node_work_segment") or {}
     stage = str(segment.get("stage", "")).partition(":")[0]
     author_stage = stage in {"author_draft", "author_revision", "layout_revision", "author_followup", "final_repair"}
@@ -979,6 +997,25 @@ async def _checkpoint_author_render(state, report, *, recovering=False):
         preview = {"kind": "compiled_preview", "status": "success", "run_id": state.run_id,
                    **{k: snapshot[k] for k in ("source_revision", "pdf_sha256", "source_bundle_sha256")},
                    **{k: str(root / snapshot[k]) for k in ("pdf_path", "source_path", "source_bundle_path")}}
+        previous = read_report_observation(state.root / "writing_compiled_preview.json")
+        if (previous.get("source_revision"), previous.get("pdf_sha256")) != (preview["source_revision"], preview["pdf_sha256"]):
+            changes = {}
+            if (previous and prior_render and prior_render.get("source_revision") == previous.get("source_revision")
+                    and all(r.get("source_manifest", {}).get("dependency_mode") == "tex_recorder"
+                            for r in (prior_render, report))):
+                def figures(render):
+                    return {row["path"]: row["sha256"] for row in (render.get("source_manifest") or {}).get("files", [])
+                            if row.get("sha256") and Path(row["path"]).suffix.lower() in
+                            {".pdf", ".png", ".svg", ".eps", ".jpg", ".jpeg"}}
+                before, after = figures(prior_render), figures(report)
+                changes = {"previous_revision": previous["source_revision"],
+                           "changed_figure_files": sorted(path for path in before.keys() | after.keys()
+                                                          if before.get(path) != after.get(path))}
+            preview.update(changes)
+            state.append_transcript("writing_preview_preserved", source_revision=preview["source_revision"],
+                pdf_sha256=preview["pdf_sha256"], path=Path(preview["pdf_path"]).relative_to(root).as_posix(), **changes)
+        else:
+            preview.update({key: previous[key] for key in ("previous_revision", "changed_figure_files") if key in previous})
         write_snapshot(state.root / "writing_compiled_preview.json", preview)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
         preview = {"kind": "compiled_preview", "status": "unavailable", "error": str(exc)}
@@ -1076,7 +1113,17 @@ async def render_current(state: Any, rebuild_main=False, auto_layout=False, refr
                        "hint": res.get("recovery") or (
                            "编译超时：稿件太大，或第一次编译取宏包太慢；稍后再 render_manuscript。"
                            if res.get("status") == "timeout" else "看 log_tail 找原因。")})
-        for key in ("error_code", "toolchain", "failure_kind", "missing_dependencies", "stderr_tail", "log_path"):
+        for key in (
+            "error_code",
+            "toolchain",
+            "failure_kind",
+            "missing_dependencies",
+            "stderr_tail",
+            "log_path",
+            "execution_target",
+            "recovery",
+            "blocker_owner",
+        ):
             if res.get(key):
                 report[key] = res[key]
         write_json(state, paper_dir(state) / "render_report.json", report)
@@ -1164,6 +1211,18 @@ async def render_current(state: Any, rebuild_main=False, auto_layout=False, refr
         if omissions:
             report["source_prose_omissions"] = omissions
             report["diagnostics"].append({"check": "source_prose_omissions", "blocking": False, "findings": omissions})
+        from .w_question_crosswalk import audit_question_crosswalk
+        crosswalk_audit = audit_question_crosswalk(state, brief=brief, outline=outline, tex_sources=tex)
+        report["question_crosswalk_audit"] = crosswalk_audit
+        if crosswalk_audit.get("findings"):
+            report["diagnostics"].append({
+                "check": "question_crosswalk_consistency",
+                "blocking": False,
+                "findings": crosswalk_audit["findings"],
+                "scope": crosswalk_audit["scope"],
+            })
+    from .w_deliver import read_report_observation
+    prior_render = read_report_observation(paper_dir(state) / "render_report.json") if checkpoint else None
     try:
         write_json(state, paper_dir(state) / "render_report.json", report)
     except Exception as exc:
@@ -1179,7 +1238,7 @@ async def render_current(state: Any, rebuild_main=False, auto_layout=False, refr
         report.setdefault("recording_observations", []).append(f"{type(exc).__name__}: {exc}")
     try:
         if checkpoint:
-            await _checkpoint_author_render(state, report)
+            await _checkpoint_author_render(state, report, prior_render=prior_render)
     except Exception as exc:
         # Return the real files even when an optional report/observation cannot
         # be persisted. Core's actual tool result remains the execution owner.

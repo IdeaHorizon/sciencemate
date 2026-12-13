@@ -61,9 +61,13 @@ class ReportingLevel(str, enum.Enum):
 
 
 class OperationMode(str, enum.Enum):
-    """Dual mode: assisted vs autonomous (whitepaper §2)."""
-    ASSISTED = "assisted"      # human-led, system reports at key nodes
-    AUTONOMOUS = "autonomous"  # system-led, pauses only at high-risk points
+    """Who handles decisions. This neither grants resources nor defines a research goal."""
+    ASSISTED = "assisted"
+    AUTONOMOUS = "autonomous"
+    UNATTENDED = "unattended"
+
+
+AUTOMATIC_MODES = frozenset({OperationMode.AUTONOMOUS, OperationMode.UNATTENDED})
 
 
 class EntryType(str, enum.Enum):
@@ -196,15 +200,14 @@ class ProjectConfig(Base):
 
     # Operation mode
     operation_mode: Mapped[OperationMode] = mapped_column(
-        _StrEnum(OperationMode), nullable=False, default=OperationMode.ASSISTED
+        _StrEnum(OperationMode), nullable=False, default=OperationMode.AUTONOMOUS
     )
     reporting_level: Mapped[ReportingLevel] = mapped_column(
         _StrEnum(ReportingLevel), nullable=False, default=ReportingLevel.MEDIUM
     )
     #: 无人值守时**预先授权**的高危类别（`match_high_risk` 返回的那些标签）。
     #:
-    #: 只在 operation_mode == AUTONOMOUS 时生效。NULL / [] = 每个高危点都停下
-    #: 问人 —— 这必须是默认：授权范围只能由人显式给出，框架不替他推断。
+    #: 自主、无人值守下有效。NULL / [] 表示未预授任何类别，协作下忽略。
     #:
     #: 这里存的是**授权声明**，不是判决；类别词表的真相源是
     #: `shared/lib/dangerous_commands`，这里只引用标签，不另抄一份。
@@ -246,3 +249,10 @@ class ProjectConfig(Base):
 
     # Relationship
     project: Mapped["Project"] = relationship(back_populates="config")
+
+    @property
+    def deliverable_target(self) -> dict | None:
+        intent = self.research_intent
+        if isinstance(intent, dict) and isinstance(intent.get("deliverable_target"), dict):
+            return dict(intent["deliverable_target"])
+        return None

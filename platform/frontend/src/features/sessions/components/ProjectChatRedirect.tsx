@@ -2,9 +2,10 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowRight, FlaskConical, Loader2 } from "lucide-react";
+import { ArrowRight, Loader2 } from "lucide-react";
 import { canCreateSessions, useAuth } from "@/features/auth";
 import { useProject } from "@/features/projects/hooks/useProjects";
+import { BrandIcon } from "@/shared/BrandIcon";
 import { Skeleton } from "@/shared/ui";
 import { latestSessionId, recalledProjectSession, type SessionDataMode } from "../api/session-repository";
 import { useProjectSessions, useSessionMutations } from "../hooks/useSessions";
@@ -62,7 +63,7 @@ export function ProjectChatRedirect({ projectId, mode = "api" }: { projectId: st
   return (
     <div className="project-start">
       <div className="project-start-content">
-        <FlaskConical size={27} strokeWidth={1.4} />
+        <BrandIcon size={28} />
         <h1>{t({ zh: "从一个研究问题开始", en: "Start with a research question" })}</h1>
         <p>{t({ zh: "描述你想解决的问题，会话会出现在左侧这个项目下。", en: "Describe what you want to work on. Your session will appear under this project in the sidebar." })}</p>
         {canCreate ? <form onSubmit={(event) => void start(event)}>

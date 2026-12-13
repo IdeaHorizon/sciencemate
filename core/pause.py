@@ -311,6 +311,18 @@ def list_active_runs() -> list[ActiveRunInfo]:
     return list(_ACTIVE_RUNS.values())
 
 
+def belongs_to(parent, child, parent_run_id=None):
+    if (child is parent or getattr(parent, "project_id", None) != getattr(child, "project_id", None)
+            or getattr(parent, "session_id", None) != getattr(child, "session_id", None)):
+        return False
+    return ((parent_run_id or getattr(child, "parent_run_id", None)) == parent.run_id or
+            (parent.execution.contains(child.execution) and parent.execution is not child.execution))
+
+
+def active_children(parent):
+    return [r for r in list_active_runs() if belongs_to(parent, r.state, r.parent_run_id)]
+
+
 def find_child_state(run_id: str):
     """统一查询：先 active 再 paused，返 State 或 None。
 

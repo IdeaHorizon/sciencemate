@@ -406,6 +406,7 @@ export function ToolGroup({
             {/* 「完成 · Interrupted」自相矛盾 —— 被打断就是被打断，用同一张
                 状态词表说话（2026-08-18 实测右栏显示成「完成 · Interrupted」）。*/}
             {t(NODE_STATUS_LABELS[step.status])}
+            {step.deliveryOutcomeLabel ? ` · ${step.deliveryOutcomeLabel}` : ""}
             {` · ${actionCount(step.tools.length, lang)}`}
           </small>
         </span>
@@ -548,6 +549,7 @@ function NodeStatusCard({
   const metaParts: string[] = [
     status ? t(NODE_STATUS_LABELS[status]) : t({ zh: "已派发", en: "Dispatched" }),
   ];
+  if (step?.deliveryOutcomeLabel) metaParts.push(step.deliveryOutcomeLabel);
   if (step?.resumed) metaParts.push(t({ zh: "续跑", en: "Resumed" }));
   if (summary.turnCount > 0) {
     metaParts.push(
@@ -567,9 +569,10 @@ function NodeStatusCard({
   }
 
   const className = `chat-run-node-card state-${status ?? "dispatched"}${expanded ? " is-expanded" : ""}`;
-  const statusGlyph = status === "completed"
+  const hasUnmetDelivery = Boolean(step?.deliveryOutcomeLabel);
+  const statusGlyph = status === "completed" && !hasUnmetDelivery
     ? <Check size={14} className="chat-run-node-glyph" aria-hidden />
-    : status === "failed" || status === "incomplete"
+    : status === "failed" || status === "incomplete" || hasUnmetDelivery
       ? <AlertCircle size={14} className="chat-run-node-glyph" aria-hidden />
       : <span className="chat-said-node-dot" aria-hidden />;
 

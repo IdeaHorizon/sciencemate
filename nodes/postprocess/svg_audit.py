@@ -32,8 +32,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from defusedxml import ElementTree as ET
-
 from . import svg_vocab
 from .contracts import VisualContractError
 from .figure_contract import MEDIA, font_floor_pt, text_policy_failures
@@ -65,7 +63,19 @@ def _local(tag: str) -> str:
 
 
 def parse_svg(svg_text: str) -> Any:
-    """解析 SVG 文本为 DOM 根。不合法 = 矛盾级拒绝（附带行列位置）。"""
+    """解析 SVG 文本为 DOM 根。不合法 = 矛盾级拒绝（附带行列位置）。
+
+    Lazy-imports defusedxml so non-SVG figure rendering stays bootable even if
+    defusedxml is absent on an older host venv, while NEVER falling back to
+    unsafe stdlib xml.etree.ElementTree (#1476).
+    """
+    try:
+        from defusedxml import ElementTree as ET
+    except ModuleNotFoundError as exc:
+        raise VisualContractError(
+            "defusedxml is not installed in this Python runtime; install defusedxml "
+            "to parse and audit SVG figures safely."
+        ) from exc
 
     try:
         root = ET.fromstring(svg_text)

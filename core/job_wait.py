@@ -20,6 +20,40 @@ _POLL_BACKOFF = (0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
 _CANCEL_CHECK_S = 0.2
 
 
+def interruption(result):
+    """Distinguish a failed workload from a successful observation of that workload."""
+    if not isinstance(result, dict):
+        return None
+    if result.get("execution_outcome") == "unconfirmed" or result.get("do_not_resubmit"):
+        return "unconfirmed"
+    if result.get("wait_outcome") == "connection_unconfirmed" or result.get("observation_cutoff"):
+        return "observation_ended"
+    if result.get("job_id") and result.get("state") == "failed":
+        return "failed"
+    if result.get("status") == "timeout":
+        return "timeout"
+    return None
+
+
+def explain_interruption(result):
+    """Keep native status and explicitly expose what happened to the operation."""
+    cause = interruption(result)
+    if cause == "failed":
+        advice = ("The job failed even if its status query succeeded. Inspect the original "
+                  "exit facts and partial outputs. Change the failure condition before retrying.")
+    elif cause == "observation_ended":
+        advice = "Resolve the original job by identity. A wait ending does not confirm termination."
+    elif cause == "unconfirmed":
+        advice = "Reconcile the original operation and its effects before any further submission."
+    elif cause == "timeout":
+        advice = ("Inspect partial results and the last valid checkpoint. Resume only compatible "
+                  "work. For a new attempt, explain what changed and why replay is safe. "
+                  "Use an owned job for long work where available.")
+    else:
+        return result
+    return {"execution_outcome": cause, **result, "safe_to_retry": False, "recovery": advice}
+
+
 def _path(state) -> Path:
     return Path(state.root) / "job_wait.json"
 
@@ -34,7 +68,9 @@ def load(state) -> dict | None:
     arguments = value["arguments"]
     tool = value["tool"]
     if not (
-        (
+        (tool == "run_bash" and arguments == {} and
+         all(value["identity"].get(k) for k in ("name", "id", "ledger")))
+        or (
             tool == "remote_job"
             and arguments.get("action") == "wait"
             and arguments.get("resource_id") == value["identity"].get("resource_id")
@@ -169,7 +205,11 @@ async def resume(state, messages, *, turn: int) -> None:
         from core import tool_registry
         from core.agent_loop import _inject_notice, _persist_messages_checkpoint
 
-        result = await tool_registry.execute(value["tool"], state, **value["arguments"])
+        if value["tool"] == "run_bash":
+            from core.managed_command import observe
+            result = explain_interruption(await observe(state, value["identity"]))
+        else:
+            result = await tool_registry.execute(value["tool"], state, **value["arguments"])
         if call_id and call_id in unresolved:
             from core.llm import LLMMessage
 

@@ -171,3 +171,19 @@ def test_reviewer_whole_argument_and_methods_survive_real_compaction(tmp_path, l
     assert "The comparison has an explicitly conditional interpretation." in retained, [(row["offset"], row["content"][:120]) for row in json.loads(retained.partition("\n")[2])["source_excerpts"]]
     assert '"role": "manuscript_read"' in retained
     assert len(compacted) < len(messages)
+
+
+def test_current_finding_on_one_comparison_brings_other_manuscript_claims_back_into_view(tmp_path):
+    from nodes.writing.revision_context import author_revision_context
+    from nodes.writing.tools.w_claims import build_final_claim_targets
+    from nodes.writing.tools.w_project import project_spec
+    author, _, _ = _state(tmp_path)
+    answer = {"artifact_id": "analysis_report__paired", "version": 2, "reported_disposition": "revise",
+              "finding": "Seven independent batches support this comparison.", "reasoning_excerpt": "Full audit",
+              "manuscript_implications": ["Revise Figure 1"], "evidence_observations": []}
+    view = author_revision_context(author, build_final_claim_targets(author), project_spec(author), answers=[answer])
+    rows = view["current_manuscript_passages"]
+    assert {"abstract", "result_or_interpretation", "caption", "table", "conclusion"} <= {row["kind"] for row in rows}
+    assert view["assessments"][0]["reasoning"] == answer["finding"]
+    for row in rows:
+        assert row["excerpt"] and (author.project_worktree / row["path"]).is_file() and row["line"] > 0

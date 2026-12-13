@@ -4,7 +4,7 @@ from datetime import datetime
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.project import (
     EntryType,
@@ -13,6 +13,15 @@ from app.models.project import (
     ReflectionMode,
     ReportingLevel,
 )
+
+
+class DeliverableTarget(BaseModel):
+    """Structured final deliverable target for a research project (#1528)."""
+
+    kind: Literal["research_paper", "research_report", "brief", "unspecified"] = "unspecified"
+    source: Literal["user", "project_default"] = "project_default"
+    target_venue: str | None = Field(None, max_length=200)
+    language: str | None = Field(None, max_length=32)
 
 
 class ProjectCreate(BaseModel):
@@ -30,9 +39,10 @@ class ProjectCreate(BaseModel):
     root_folder: str | None = Field(None, min_length=1, max_length=4096)
 
     # Optional config overrides at creation time
-    operation_mode: OperationMode = OperationMode.ASSISTED
+    operation_mode: OperationMode = OperationMode.AUTONOMOUS
     reporting_level: ReportingLevel = ReportingLevel.MEDIUM
     preferred_model: str | None = None
+    deliverable_target: DeliverableTarget | None = None
 
 
 class ProjectUpdate(BaseModel):
@@ -50,8 +60,7 @@ class ProjectUpdate(BaseModel):
 class ProjectConfigUpdate(BaseModel):
     operation_mode: OperationMode | None = None
     #: 无人值守时预授权的高危类别（`match_high_risk` 返回的标签）。
-    #: 只在 operation_mode == AUTONOMOUS 时生效；[] / None = 每个高危点都停下
-    #: 问人。默认必须是"都停"——授权范围只能由人显式给出。
+    #: 在自主和无人值守下生效。[] / None 表示没有预授权。
     autonomous_authorized_risk_classes: list[str] | None = None
     #: 模型命令在哪里跑：``local`` / ``wsl:<发行版>``。写法与可用性在接口里核。
     execution_target: str | None = Field(None, max_length=80)
@@ -61,6 +70,14 @@ class ProjectConfigUpdate(BaseModel):
     max_concurrent_branches: int | None = None
     cycle_soft_limit: int | None = None
     cycle_hard_limit: int | None = None
+    deliverable_target: DeliverableTarget | None = None
+
+    @field_validator("operation_mode")
+    @classmethod
+    def require_mode_when_provided(cls, value: OperationMode | None) -> OperationMode:
+        if value is None:
+            raise ValueError("operation_mode must be a valid approval mode")
+        return value
 
 
 class ProjectResponse(BaseModel):
@@ -120,13 +137,14 @@ class ProjectConfigResponse(BaseModel):
     cycle_soft_limit: int
     cycle_hard_limit: int
     #: 无人值守时预授权的高危类别（`match_high_risk` 的标签）。
-    #: None / [] = 每个高危点都停下问人。
+    #: None / [] 表示没有预授权。
     autonomous_authorized_risk_classes: list[str] | None = None
     #: 模型命令在哪里跑；None = 本机。
     execution_target: str | None = None
     reflection_mode: ReflectionMode | None = None
     harness_overrides: dict | None = None
     research_intent: dict | None = None
+    deliverable_target: dict | None = None
     notification_channels: list | None = None
 
     model_config = {"from_attributes": True}

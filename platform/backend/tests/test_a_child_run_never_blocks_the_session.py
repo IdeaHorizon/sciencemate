@@ -125,33 +125,23 @@ async def test_a_real_top_level_run_still_blocks(db_session) -> None:
     assert [r.id for r in blocking] == ["run_live"]
 
 
-def test_the_guard_in_chat_actually_filters_children() -> None:
-    """接线：`chat.py` 那道闸真的带了 `parent_run_id IS NULL`。
+@pytest.mark.asyncio
+async def test_input_uses_the_root_even_when_a_child_is_newer(db_session, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.services import turn_inputs
 
-    只测上面两条等于测我自己写的查询 —— 得确认**真实那道闸**也这么写
-    （"写了没人调"今天已经栽过好几次）。
-    """
-    import ast
-    import inspect
-
-    from app.api.v1 import chat
-
-    src = inspect.getsource(chat)
-    tree = ast.parse(src)
-    found = False
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        rendered = ast.unparse(node)
-        # 2026-08-17 起"忙"不再 409：分流成插话（interject_active_session）。
-        # 判据本身没变 —— 仍然只看顶层 run；这条测试守的就是这个组合：
-        # 闸在、且闸只认顶层。
-        if "interject_active_session" in rendered:
-            found = True
-    assert found, "忙时分流（interject_active_session）不见了 —— 忙会话的消息没有去处"
-    assert "Run.parent_run_id.is_(None)" in src, (
-        "会话忙判据没有排除子节点 run —— 子节点永远停在 queued，人会答不了 pause"
-    )
+    project, session, user = await _session_fixture(db_session, "input")
+    for name, parent in [("parent", None), ("newer-child", "parent")]:
+        db_session.add(Run(id=name, parent_run_id=parent, tenant_id=session.tenant_id,
+                           project_id=project.id, workspace_id=session.workspace_id,
+                           session_id=session.session_id, status="running"))
+        await db_session.flush()
+    monkeypatch.setattr(turn_inputs.runtime, "is_occupied", lambda *_: True)
+    deliver = AsyncMock(return_value={"item_id": "receipt"})
+    monkeypatch.setattr(turn_inputs.runtime, "deliver", deliver)
+    admitted = await turn_inputs.admit(db_session, session, user, "Use the new sample")
+    assert admitted.message.run_id == "parent"
+    assert deliver.await_args.kwargs["run_id"] == "parent"
 
 
 @pytest.mark.asyncio

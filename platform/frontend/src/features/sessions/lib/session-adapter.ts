@@ -13,6 +13,7 @@ import type {
 } from "../types";
 
 export interface CanonicalSessionPayload {
+  scienceGoal?: ResearchSession["scienceGoal"];
   id: string;
   projectId: string;
   title: string;
@@ -58,6 +59,7 @@ export interface CanonicalMessagePayload {
   role: "user" | "assistant" | "system";
   content: string;
   commandId?: string | null;
+  inputStatus?: string | null;
   runId?: string | null;
   offerId?: string | null;
   createdAt: string;
@@ -148,6 +150,7 @@ export function adaptExecutionView(raw: unknown): SessionExecutionView {
         canResume: item.canResume === true, recoverable: item.recoverable === true }];
     }) : [],
     canStop: value.canStop === true,
+    stopping: value.stopping === true,
     answer: adaptAnswerAffordance(value.answer),
     pauseRecovery: typeof recovery?.id === "string" && typeof recovery.message === "string"
       ? { id: recovery.id, message: recovery.message } : undefined,
@@ -198,6 +201,7 @@ export function adaptCanonicalSession(
   return {
     id: payload.id,
     projectId: payload.projectId,
+    scienceGoal: payload.scienceGoal,
     title: payload.title || say({ zh: "未命名的研究", en: "Untitled research" }, lang),
     summary: payload.summary ?? null,
     createdByUserId: payload.createdByUserId ?? null,
@@ -242,6 +246,7 @@ export function adaptCanonicalMessages(messages: CanonicalMessagePayload[]): Ses
       role: message.role,
       content: message.content,
       commandId: message.commandId ?? null,
+      inputStatus: message.inputStatus,
       runId: message.runId ?? null,
       offerId: message.offerId ?? null,
       createdAt: message.createdAt,

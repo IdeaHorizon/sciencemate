@@ -361,6 +361,9 @@ def build(
     status = observed_status
     phase = phase_of(status)
     waiting = _waiting_on(status, was_waiting_on=was_waiting_on)
+    stopping = bool(phase == PHASE_ALIVE and (run.summary or {}).get("interruptionRequestedAt"))
+    if stopping:
+        waiting = None
     outcome = _OUTCOME.get(status) if phase == PHASE_ENDED else None
 
     # 出错信息只在"结局不干净"或"被打断"时呈现。干净收尾的 run 即使 summary
@@ -376,11 +379,11 @@ def build(
         "error": failure if (show_error and failure) else None,
         # 能不能停，只问「现在有没有活体运行时」+「这个人有没有资格驱动」。
         # 不看状态长相：一条 status 说 running 而进程早没了的 run，停不了。
-        "canStop": bool(live_runtime and may_drive),
+        "stopping": stopping,
+        "canStop": bool(live_runtime and may_drive and not (stopping and run.summary.get("interruptionDeliveredAt"))),
         # 「能不能发」不在这里 —— 见模块头：那是 `answer` 回答的问题，而且它
         # 必须和"让位给谁"一起回答，否则就会重演把人锁在中间的那 6 小时。
-        "label": ("Stopping" if phase == PHASE_ALIVE and
-                  (run.summary or {}).get("interruptionRequestedAt")
+        "label": (_say({"zh": "正在停止", "en": "Stopping"}, lang) if stopping
                   else _label(phase, outcome, waiting)),
         "runId": run.id,
         "since": _iso(run.started_at or run.created_at),

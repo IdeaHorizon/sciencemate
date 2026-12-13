@@ -21,7 +21,7 @@ class InspectingModel:
     async def chat(self, messages, **kwargs):
         self.requests.append((list(messages), kwargs))
         assert messages[0].role == "system"
-        assert "resource(action=connect)" in messages[0].content
+        assert "discover_tools" in messages[0].content
         assert "OLD-RELEASE-CANNOT-SSH" not in messages[0].content
         assert len([m for m in messages if m.role == "system"]) == 1
         assert any(m.content == "Keep my research context" for m in messages)
@@ -30,7 +30,8 @@ class InspectingModel:
         assert call.tool_calls[0]["id"] == result.tool_call_id
         assert result.content == "old result"
         tools = {t["function"]["name"] for t in kwargs["tools"]}
-        assert {"resource", "remote_exec", "remote_file", "remote_job"} <= tools
+        assert "discover_tools" in tools
+        assert {"remote_exec", "remote_file", "remote_job"}.isdisjoint(tools)
         return LLMResponse(content="Ready", tool_calls=[], finish_reason="stop",
                            usage={"total_tokens": 1})
 

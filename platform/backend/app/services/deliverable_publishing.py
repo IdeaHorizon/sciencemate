@@ -550,7 +550,7 @@ async def reconcile_pending_deliveries(db, *, limit: int = 20) -> list[dict[str,
 
     from app.config import data_root
     from app.models.execution import Run, RunStatus, SessionProjection
-    from app.models.project import OperationMode, Project, ProjectConfig
+    from app.models.project import AUTOMATIC_MODES, Project, ProjectConfig
     from app.models.user import User
     from app.services.project_repository import get_project_repository
 
@@ -601,7 +601,7 @@ async def reconcile_pending_deliveries(db, *, limit: int = 20) -> list[dict[str,
         config = await db.scalar(
             select(ProjectConfig).where(ProjectConfig.project_id == project_id)
         )
-        if not config or config.operation_mode != OperationMode.AUTONOMOUS:
+        if not config or config.operation_mode not in AUTOMATIC_MODES:
             continue
         project = await db.get(Project, project_id)
         session = await db.scalar(

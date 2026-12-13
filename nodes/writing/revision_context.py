@@ -261,7 +261,7 @@ def _assigned_assessments(answers):
     """Reserve the existing revision view for the assessments selected for this assignment."""
     result = []
     for a in answers:
-        text = a["reasoning_excerpt"]
+        text = a.get("finding") or a["reasoning_excerpt"]
         implications = [str(item) for item in a["manuscript_implications"]]
         body_limit = 8192 // len(answers)
         impact_budget = 4096 // len(answers)
@@ -272,8 +272,9 @@ def _assigned_assessments(answers):
         result.append({
             "id": a["artifact_id"], "version": a["version"], "content_hash": a["content_hash"],
             "analysis_run_id": a["analysis_run_id"], "assignment": a["assignment"], "disposition": a["reported_disposition"],
+            **({"user_question": a["user_question"]} if a.get("user_question") else {}),
             "reasoning": _excerpt(text, body_limit) if body_limit >= 32 else "",
-            "reasoning_truncated": a["reasoning_truncated"] or len(text) > body_limit or body_limit < 32,
+            "reasoning_truncated": (not a.get("finding") and a["reasoning_truncated"]) or len(text) > body_limit or body_limit < 32,
             "implications": quoted, "implication_count": len(implications),
             "implications_truncated": quoted != implications,
             "read": {"artifact_id": a["artifact_id"], "version": a["version"]},
@@ -296,13 +297,14 @@ def author_revision_context(state, targets, spec, *, offset=None, expected_revis
         answers = for_author_revision(state)
     assigned = [answer for answer in answers if answer.get("assignment")]
     relevant = assigned or answers[-2:]
-    if not directories and not review and not zipped and not assigned and not any(a.get("direction_choice") for a in relevant):
+    if not directories and not review and not zipped and not assigned and not any(a.get("direction_choice") or a.get("finding") for a in relevant):
         return {}
     metadata = subject.get("metadata") or {}
     snapshots = {f["path"]: f for f in (metadata.get("delivery_snapshot") or {}).get("source_files") or []
                  if isinstance(f, dict) and f.get("path") and f.get("snapshot_path") and f.get("sha256")}
     assessments = [{"id": a["artifact_id"], "version": a["version"], "disposition": a["reported_disposition"],
-                    "reasoning": a["reasoning_excerpt"][:750], "implications": [str(i)[:300] for i in a["manuscript_implications"][:5]],
+                    "reasoning": a.get("finding") or a["reasoning_excerpt"][:750], "implications": [str(i)[:300] for i in a["manuscript_implications"][:5]],
+                    **({"user_question": a["user_question"]} if a.get("user_question") else {}),
                     "evidence": a["evidence_observations"][:5],
                     **({"author_declared_provisional": True} if a.get("author_declared_provisional") else {}),
                     **({"direction_choice": a["direction_choice"], "read": {"artifact_id": a["artifact_id"], "version": a["version"]}}
@@ -375,9 +377,19 @@ def author_revision_context(state, targets, spec, *, offset=None, expected_revis
         if row.get("figure_inputs"):
             row["artwork"] = [art.get(path, {"path": path, "current_read": "unavailable"}) for path in row["figure_inputs"]]
     rows.sort(key=lambda row: _rank(row, terms))
-    if not rows and not review and not assigned:
+    # Let the author read what the current manuscript actually says at the
+    # other ends of the argument, including passages untouched by a local edit.
+    current_passages = {}
+    if any(a.get("finding") for a in relevant):
+        for target in targets:
+            location = target["location"]
+            kind = location["kind"]
+            if kind in {"abstract", "formal_statement", "result_or_interpretation", "table", "caption", "conclusion"} and kind not in current_passages:
+                current_passages[kind] = {"kind": kind, "path": location["path"], "line": location["start_line"],
+                                          "excerpt": _excerpt(target["text"], 240), "target_id": target["id"]}
+    if not rows and not review and not assigned and not current_passages:
         return {}
-    comparison_inputs = [compared, review, assessments, evidence, rows]
+    comparison_inputs = [compared, review, assessments, evidence, rows, list(current_passages.values())]
     if assigned:
         comparison_inputs.append([(a["artifact_id"], a["version"], a["content_hash"]) for a in assigned])
     revision = hashlib.sha256(json.dumps(comparison_inputs, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
@@ -428,6 +440,7 @@ def author_revision_context(state, targets, spec, *, offset=None, expected_revis
     if assigned:
         assessments = _assigned_assessments(assigned)
     return {"revision": revision, "comparison_count": len(rows), "passages": visible,
+            **({"current_manuscript_passages": list(current_passages.values())} if current_passages else {}),
             "next_revision_offset": (0 if len(rows) > len(visible) else None) if offset is None else
                                     (offset + len(visible) if offset + len(visible) < len(rows) else None),
             "review": review, "assessments": assessments, "evidence": evidence, "source_pairs": len(compared),

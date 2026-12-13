@@ -34,6 +34,7 @@ from app.auth import hash_password
 from app.database import Base, get_db
 from app.main import app
 from app.models.execution import (
+    Command,
     ExecutionEvent,
     Run,
     RunStatus,
@@ -41,6 +42,8 @@ from app.models.execution import (
     SessionProjection,
 )
 from app.models.project import Project, ProjectMembership
+from types import SimpleNamespace
+
 from app.models.user import User
 from tests._authentication_tables import AUTHENTICATION_TABLES
 
@@ -48,7 +51,7 @@ PASSWORD = "OccupiedSession2026!"
 
 _TABLES = [
     *AUTHENTICATION_TABLES, Project.__table__,    ProjectMembership.__table__, Run.__table__, ExecutionEvent.__table__,
-    SessionProjection.__table__, SessionMessage.__table__,
+    SessionProjection.__table__, SessionMessage.__table__, Command.__table__,
 ]
 
 
@@ -164,7 +167,7 @@ async def test_a_parked_worker_gets_the_message_instead_of_an_internal_error(
     monkeypatch.setattr(
         harness_session_manager, "is_occupied", lambda *_a, **_k: True)
     monkeypatch.setattr(
-        harness_session_manager, "live_binding", lambda *_a, **_k: object())
+        harness_session_manager, "live_binding", lambda *_a, **_k: SimpleNamespace(run_id="run_parked"))
     # 投递面 2026-08-23 起是 socket（P1-2）：这里没有真 worker 进程，所以把
     # **送达**这一步替掉。回执里的 occupancy 是 worker 自己报的 —— 那正是
     # 这条测试要看到的东西（收下了，而且如实说上一轮还占着）。

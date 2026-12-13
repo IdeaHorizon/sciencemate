@@ -8,6 +8,7 @@ import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import { availabilityPollInterval, type RemoteAvailability } from "@/lib/remote-runtime";
 import { Button } from "@/shared/ui";
+import { useSettingsModal } from "@/stores/settings-modal";
 import { useLanguage, useT } from "@/shared/i18n";
 
 export function RemoteConnectionStatus({ projectId, serverId, name }: {
@@ -34,6 +35,7 @@ export function RemoteConnectionStatus({ projectId, serverId, name }: {
         // Resume reads, never replay a submit/stop command after a network failure.
         void cache.invalidateQueries({ queryKey: qk.project(projectId) });
         void cache.invalidateQueries({ queryKey: qk.sessionsPrefix(projectId) });
+        void cache.invalidateQueries({ queryKey: qk.projectModelBackends(projectId) });
         void cache.invalidateQueries({ queryKey: qk.projects() });
       }
     }
@@ -64,6 +66,16 @@ export function RemoteConnectionStatus({ projectId, serverId, name }: {
       onClick={() => void connection.refetch()}>
       {connection.isFetching ? t({ zh: "正在检查…", en: "Checking…" }) : t({ zh: "立即重试", en: "Retry now" })}
     </Button>}
-    <Link href="/settings/runtimes">{t({ zh: "管理连接", en: "Manage connection" })}</Link>
+    <Link
+      href="/settings/runtimes"
+      onClick={(event) => {
+        if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+          event.preventDefault();
+          useSettingsModal.getState().openSettings("runtimes");
+        }
+      }}
+    >
+      {t({ zh: "管理连接", en: "Manage connection" })}
+    </Link>
   </div>;
 }

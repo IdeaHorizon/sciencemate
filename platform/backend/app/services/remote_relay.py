@@ -130,10 +130,11 @@ class PersonalProjectsRelay:
                     status=409,
                 )
             base = await tunnels.endpoint(record)
+            sync_status: str | None = None
             if _needs_model_sync(scope["method"], scope["path"]):
                 from app.services.remote_models import ensure_desktop_defaults
 
-                await ensure_desktop_defaults(server_id)
+                sync_status = await ensure_desktop_defaults(server_id)
             token = remote_servers.credentials_for(server_id)["api_token"]
             body = bytearray()
             while True:
@@ -167,16 +168,28 @@ class PersonalProjectsRelay:
                         .lower()
                         .startswith("text/event-stream")
                     )
+                    response_headers = [
+                        (key.encode("latin-1"), value.encode("latin-1"))
+                        for key, value in response.headers.multi_items()
+                        if key.lower() not in _RESPONSE_HOP_HEADERS
+                        and not key.lower().startswith("access-control-")
+                    ]
+                    if sync_status and scope["path"].startswith("/api/v1/settings/model-"):
+                        response_headers.append((b"x-model-sync-state", sync_status.encode("latin-1")))
+                    if (
+                        response.status_code == 404
+                        and sync_status == "current"
+                        and scope["method"] == "PATCH"
+                        and "/sessions/" in scope["path"]
+                    ):
+                        from app.services.remote_models import clear_delivered
+
+                        clear_delivered(server_id)
                     await send(
                         {
                             "type": "http.response.start",
                             "status": response.status_code,
-                            "headers": [
-                                (key.encode("latin-1"), value.encode("latin-1"))
-                                for key, value in response.headers.multi_items()
-                                if key.lower() not in _RESPONSE_HOP_HEADERS
-                                and not key.lower().startswith("access-control-")
-                            ],
+                            "headers": response_headers,
                         }
                     )
                     started = True

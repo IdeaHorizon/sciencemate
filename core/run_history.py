@@ -171,6 +171,8 @@ class RunRecord:
     """有 transcript / messages_checkpoint 但没有 summary.json —— 正在跑，或者
     跑到一半进程没了。两者在磁盘上无法区分，由调用方按新鲜度自行判断。"""
     has_pause: bool = False
+    project_id_known: bool = True
+    session_id: str | None = None
     raw: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -371,7 +373,8 @@ def _to_record(d: Path) -> RunRecord | None:
         checkpoint = d / "messages_checkpoint.json"
         if not (transcript.exists() or checkpoint.exists() or has_pause):
             return None                      # 不是一个 run 目录
-        node_type = project_id = None
+        node_type = project_id = session_id = None
+        project_id_known = False
         # transcript 首行的 run_start 带 node_type —— 在飞 run 唯一的身份来源
         if transcript.exists():
             try:
@@ -380,7 +383,10 @@ def _to_record(d: Path) -> RunRecord | None:
                 head = json.loads(first) if first.strip() else {}
                 if isinstance(head, dict):
                     node_type = head.get("node_type")
-                    project_id = head.get("project_id")
+                    session_id = head.get("session_id")
+                    if "project_id" in head:
+                        project_id = head.get("project_id")
+                        project_id_known = True
             except (OSError, ValueError, TypeError):
                 pass
         return RunRecord(
@@ -388,6 +394,7 @@ def _to_record(d: Path) -> RunRecord | None:
             project_id=project_id, status=None,
             finished_at=max(_mtime(transcript), _mtime(checkpoint)),
             in_flight=True, has_pause=has_pause,
+            project_id_known=project_id_known, session_id=session_id,
         )
 
     def _tup(key: str) -> tuple:
@@ -404,7 +411,7 @@ def _to_record(d: Path) -> RunRecord | None:
         run_id=d.name,
         state_dir=d,
         node_type=s.get("node_type"),
-        project_id=s.get("project_id"),
+        project_id=s.get("project_id"), session_id=s.get("session_id"),
         status=s.get("status"),
         missing_required_outputs=tuple(
             str(x) for x in _tup("missing_required_outputs")),
@@ -426,6 +433,7 @@ def load_runs(
     base_dir: Path | None,
     *,
     project_id: str | None,
+    session_id: str | None = None,
     exclude_run_id: str | None = None,
     node_type: str | None = None,
     include_in_flight: bool = False,
@@ -455,10 +463,13 @@ def load_runs(
             continue
         if rec.in_flight and not include_in_flight:
             continue
-        # 在飞 run 的 project_id 可能读不到（transcript 首行没带）——
-        # 不能因此把它当成"别的项目的"丢掉，否则进度判定又瞎了。
+        # Never leak another project's or explicitly anonymous (project_id: null) in-flight
+        # runs when scoped to project_id; only preserve truly unreadable transcripts (#1383 Item E).
+        if session_id and rec.session_id != session_id:
+            continue
         if rec.project_id != project_id and not (
-                rec.in_flight and rec.project_id is None):
+            rec.in_flight and not rec.project_id_known
+        ):
             continue
         if node_type is not None and not same_node(rec.node_type, node_type):
             continue
@@ -609,13 +620,13 @@ class ChildActivity:
 
 
 def child_activity(base_dir: Path | None, *, project_id: str | None,
-                   exclude_run_id: str | None = None) -> ChildActivity:
+                   session_id: str | None = None, exclude_run_id: str | None = None) -> ChildActivity:
     """在飞子 run 现在在干什么。
 
     进度指纹和调度器的机械等待都用这一个 —— 两处各自 glob 一遍
     "有 transcript 没 summary" 就是第二个事实来源。
     """
-    runs = [r for r in load_runs(base_dir, project_id=project_id,
+    runs = [r for r in load_runs(base_dir, project_id=project_id, session_id=session_id,
                                  exclude_run_id=exclude_run_id,
                                  include_in_flight=True, limit=0)
             if r.in_flight]
@@ -633,11 +644,15 @@ def child_activity(base_dir: Path | None, *, project_id: str | None,
                          total_bytes=total, last_write_ns=latest)
 
 
-def orphaned_runs(base_dir: Path | None, current_run_id: str) -> list[RunRecord]:
+def orphaned_runs(
+    base_dir: Path | None,
+    current_run_id: str,
+    *,
+    project_id: str | None = None,
+) -> list[RunRecord]:
     """上次会话崩溃遗留的 run：等答复中断的，或跑一半进程没了的。
 
-    不按 project 过滤 —— 启动扫描时还不知道自己属于哪个项目，而且遗留 run 本
-    来就该全报。
+    传入 project_id 时仅返回该项目的遗留 run，防止共享 STATE_DIR 下跨项目串扰 (#1383 Item E)。
     """
     if base_dir is None or not base_dir.exists():
         return []
@@ -651,5 +666,7 @@ def orphaned_runs(base_dir: Path | None, current_run_id: str) -> list[RunRecord]
             continue
         rec = _to_record(d)
         if rec is not None and rec.in_flight:
+            if project_id is not None and rec.project_id != project_id:
+                continue
             out.append(rec)
     return out

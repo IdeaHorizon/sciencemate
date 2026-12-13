@@ -28,9 +28,7 @@ inbox_item_quarantined = 0
 """
 from __future__ import annotations
 
-import ast
 import inspect
-import pathlib
 
 import pytest
 
@@ -63,15 +61,29 @@ def test_the_final_drain_cannot_kill_the_turn():
     assert "inbox_final_drain_failed" in window, "排空失败没有留下可送达的痕迹"
 
 
-def test_stop_already_had_this_rule():
-    """对照：stop 那条路本来就守着这条规矩 —— 这里补的是另一条路。"""
-    import platform_runtime
+@pytest.mark.asyncio
+async def test_stop_during_a_claim_only_discards_unread_messages(tmp_path):
+    import asyncio
 
-    owner = next(
-        o for _, o in vars(platform_runtime).items()
-        if inspect.isclass(o) and hasattr(o, "stop_now")
-    )
-    src = inspect.getsource(owner.stop_now)
-    # 规矩写在函数体的注释里（不是 docstring）
-    assert "每条消息必有终局" in src, "规矩的出处变了，这条测试要跟着改"
-    assert "drain_pending" in src and "inbox_item_superseded" in src
+    from core.cancellation import RunCancelled
+    from platform_runtime import PlatformSession
+    from tests.test_session_inbox import _msg, _stop_probe, _transcript
+
+    session, state, _ = _stop_probe(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def handle(item):
+        entered.set()
+        await release.wait()
+        raise RunCancelled("input")
+
+    session._handle_drained_interrupt = handle
+    for key in ("claimed", "unread"):
+        session._inbox.put(_msg(key, message_id=key))
+    task = asyncio.create_task(PlatformSession.consume_inbox(session))
+    await asyncio.wait_for(entered.wait(), 2)
+    session.stop_now(author="user")
+    release.set()
+    await asyncio.wait_for(task, 2)
+    terminal = [(r["message_id"], r["event"]) for r in _transcript(state)
+                if r.get("message_id")]
+    assert terminal == [("unread", "inbox_item_superseded"), ("claimed", "inbox_item_interrupted")]

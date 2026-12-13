@@ -111,7 +111,7 @@ async def find_resumable_continuous_runs(
         ):
             continue
         policy = await project_autonomy_policy(db, project)
-        if not (policy.unattended and "*" in policy.authorized_risk_classes):
+        if not policy.resume_after_restart:
             continue
         live = harness_session_manager.has_live_runtime(run.project_id, run.session_id)
         idle_provider = False
@@ -150,6 +150,12 @@ async def find_resumable_continuous_runs(
         )
         if command is None:
             continue  # no durable execution intent; an old status alone is not work
+        if command.payload.get("scienceGoalId"):
+            from app.services.science_goals import matches_revision, read_goal
+
+            if (not matches_revision(session.science_goal, command.payload)
+                    or (await read_goal(session)).status != "running"):
+                continue
         pending = command.result is None and command.error is None
         if not pending and not recoverable:
             continue
@@ -254,6 +260,15 @@ async def _claim_continuation(db, target, session, user):
         return None
     predecessor = await db.get(Run, target.run_id)
     deadline = (predecessor.summary or {}).get("researchDeadline") if predecessor else None
+    source = await db.scalar(select(Command).where(
+        Command.run_id == target.run_id, Command.session_id == session.session_id,
+        Command.kind.like("run.%"),
+    ).order_by(Command.created_at.desc()).limit(1))
+    goal = {
+        key: source.payload[key]
+        for key in ("scienceGoalId", "scienceGoalRevision", "originRunId")
+        if source and key in source.payload
+    }
     command = Command(
         tenant_id=session.tenant_id,
         workspace_id=session.workspace_id,
@@ -263,7 +278,8 @@ async def _claim_continuation(db, target, session, user):
         kind="run.continue",
         idempotency_key=key,
         run_id="run_" + uuid5(NAMESPACE_URL, key).hex,
-        payload={"predecessorRunId": target.run_id, **({"researchDeadline": deadline} if deadline else {})},
+        payload={"predecessorRunId": target.run_id, **goal,
+                 **({"researchDeadline": deadline} if deadline else {})},
         updated_at=now,
     )
     db.add(command)

@@ -148,6 +148,7 @@ async def test_inject_into_node_writes_hook_state(tmp_path: Path):
     """orchestrator state 调 inject_into_node → 写 child state.hook_state['injected_messages']。"""
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -175,6 +176,7 @@ async def test_inject_into_node_finds_paused_child(tmp_path: Path):
     )
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_pause(PausedRunContext(
         run_id=child.run_id, state=child, messages=[],
         harness=MagicMock(), llm=MagicMock(),
@@ -225,6 +227,7 @@ async def test_inject_into_node_empty_content_errors(tmp_path: Path):
 async def test_cancel_node_writes_kill_signal(tmp_path: Path):
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -258,6 +261,7 @@ async def test_cancel_node_requires_reason(tmp_path: Path):
 async def test_cancel_via_tool_causes_next_turn_exit(state, harness, tmp_path):
     """parent 用 cancel_node 写 child kill_signal → child run_loop 下轮退出 cancelled。"""
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
+    state.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=state.run_id, node_type="literature", state=state,
     ))

@@ -153,19 +153,56 @@ async def _refuse_to_serve_a_schema_we_were_not_written_for() -> None:
     )
 
 
+def _logical_path(value: str | Path) -> Path:
+    """Normalize a path without dereferencing junctions or symlinks."""
+    import os
+
+    return Path(os.path.normpath(os.path.abspath(str(value))))
+
+
+def _compare_path(path: Path) -> Path:
+    """Case-normalize on case-insensitive filesystems (Windows) while keeping POSIX exact."""
+    import os
+
+    return Path(os.path.normcase(str(path)))
+
+
+def _is_under_root(candidate: str | Path, *, logical_root: Path, resolved_root: Path) -> bool:
+    """Return True if candidate is strictly beneath root either logically or after resolving links."""
+    cand_logical = _compare_path(_logical_path(candidate))
+    root_logical = _compare_path(logical_root)
+    if cand_logical != root_logical and cand_logical.is_relative_to(root_logical):
+        return True
+    cand_resolved = _compare_path(Path(candidate).resolve())
+    root_resolved = _compare_path(resolved_root)
+    return cand_resolved != root_resolved and cand_resolved.is_relative_to(root_resolved)
+
+
+def _extract_worktree_root(path: Path) -> Path:
+    """Extract the worktrees root for both legacy `<root>/<proj>/<sess>` and nested `<root>/<proj>/workspaces/<ws>`."""
+    if path.parent.name == "workspaces":
+        return path.parent.parent.parent
+    return path.parent.parent
+
+
 def stranded_by_root(configured: Path, recorded: Iterable[str | None]) -> dict[str, int]:
     """记录在案的 worktree 里，有多少不在 `configured` 这个根下（按根分组计数）。
 
     抽成纯函数是为了让判据本身可被变异测试打到：读库那半段在测试里容易被
     替身遮住，而"根一样算不算搁浅"正是这道闸的全部内容。
     """
+    configured_logical = _logical_path(configured)
+    configured_resolved = configured.resolve()
     stranded: dict[str, int] = {}
     for path in recorded:
         if not path:
             continue
-        root = str(Path(path).parent.parent)
-        if root != str(configured):
-            stranded[root] = stranded.get(root, 0) + 1
+        if _is_under_root(
+            path, logical_root=configured_logical, resolved_root=configured_resolved
+        ):
+            continue
+        root = str(_extract_worktree_root(Path(path)))
+        stranded[root] = stranded.get(root, 0) + 1
     return stranded
 
 
@@ -215,7 +252,9 @@ async def _refuse_to_serve_where_the_data_is_not() -> set[str]:
     from app.database import get_session_factory
 
     try:
-        configured = data_root("worktrees").resolve()
+        configured_raw = data_root("worktrees")
+        configured_logical = _logical_path(configured_raw)
+        configured = configured_raw.resolve()
     except DataRootError as exc:
         raise RuntimeError(f"Refusing to start — {exc}") from exc
 
@@ -227,7 +266,9 @@ async def _refuse_to_serve_where_the_data_is_not() -> set[str]:
                     await db.execute(
                         text(
                             "SELECT project_id, session_id, git_worktree_path FROM sessions "
-                            "WHERE archived_at IS NULL AND git_worktree_path IS NOT NULL"
+                            "WHERE archived_at IS NULL "
+                            "AND (lifecycle_status IS NULL OR lifecycle_status != 'archived') "
+                            "AND git_worktree_path IS NOT NULL"
                         )
                     )
                 ).all()
@@ -261,26 +302,48 @@ async def _refuse_to_serve_where_the_data_is_not() -> set[str]:
         custom = repository.locations.custom_root(project_id)
         catalogue = catalogues[project_id]
         if catalogue is None:
-            known_root = (
-                repository._project_worktrees(project_id, catalogue={}).resolve() if custom else configured
-            )
-            if recorded_path != known_root and recorded_path.is_relative_to(known_root):
+            known_raw = repository._project_worktrees(project_id, catalogue={}) if custom else configured_raw
+            if _is_under_root(
+                path, logical_root=_logical_path(known_raw), resolved_root=known_raw.resolve()
+            ):
                 continue
         else:
             binding = catalogue.get("sessions", {}).get(session_id, {})
             workspace = catalogue.get("workspaces", {}).get(binding.get("workspace_id"))
-            if workspace and (custom or recorded_path.is_relative_to(configured)):
-                if recorded_path == Path(workspace["path"]).resolve():
+            if workspace:
+                project_wt_dir = repository._project_worktrees(project_id, catalogue=catalogue)
+                project_wt_under_configured = _is_under_root(
+                    project_wt_dir, logical_root=configured_logical, resolved_root=configured
+                )
+                under_configured_or_project = (
+                    bool(custom)
+                    or _is_under_root(
+                        path, logical_root=configured_logical, resolved_root=configured
+                    )
+                    or (
+                        project_wt_under_configured
+                        and _is_under_root(
+                            path,
+                            logical_root=_logical_path(project_wt_dir),
+                            resolved_root=project_wt_dir.resolve(),
+                        )
+                    )
+                )
+                if under_configured_or_project and recorded_path == Path(workspace["path"]).resolve():
                     continue
+                # Catalogue-bound session does not match its registered workspace or root.
+                root = str(_extract_worktree_root(Path(path)))
+                stranded[root] = stranded.get(root, 0) + 1
+                continue
             # Pre-catalogue sessions retain their original worktree addresses.
             if custom is None:
                 default_paths.append(path)
                 continue
             if not catalogue and recorded_path == repository.session_path(project_id, session_id).resolve():
                 continue
-        root = str(Path(path).parent.parent)
+        root = str(_extract_worktree_root(Path(path)))
         stranded[root] = stranded.get(root, 0) + 1
-    for root, count in stranded_by_root(configured, default_paths).items():
+    for root, count in stranded_by_root(configured_raw, default_paths).items():
         stranded[root] = stranded.get(root, 0) + count
     if not stranded:
         return {project_id for project_id, catalogue in catalogues.items() if catalogue is None}

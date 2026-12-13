@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 from core.artifact_provenance import true_producer
 from core.project_workspace import ProjectWorkspaceError, resolve_tool_path
@@ -129,6 +130,8 @@ def _evidence(state, paths, artifact_ids):
                 raise ValueError("Sensitive evidence path")
             size = path.stat().st_size
             row = {"path": str(path), "bytes": size, "status": "available"}
+            if state.project_worktree and path.is_relative_to(root := Path(state.project_worktree).resolve()):
+                row["project_path"] = path.relative_to(root).as_posix()
             if size <= 16 * 1024 * 1024:
                 row["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
             else:
@@ -142,17 +145,20 @@ def _evidence(state, paths, artifact_ids):
             observations.append({"artifact_id": identifier, "status": "unverified", "error": "Artifact unavailable"})
             continue
         observations.append({"artifact_id": identifier, "version": record.get("version"),
-            "content_hash": record.get("content_hash"), "producer": true_producer(record),
+            "content_hash": record.get("content_hash"), "producer": list(true_producer(record)),
             "status": "available"})
     return observations
 
 
-async def _report_scientific_assessment(state, assessment, disposition="unresolved",
+async def _report_scientific_assessment(state, assessment=None, disposition="unresolved",
         basis="insufficient_evidence", manuscript_implications=None,
         evidence_paths=None, artifact_ids=None, project_replan=None, study_dispatch_id=None,
-        study_dispatch_ids=None, direction_choice=None, provisional=False, **_):
+        study_dispatch_ids=None, direction_choice=None, provisional=False, finding=None,
+        responds_to_message_id=None, **_):
+    if assessment is None:
+        assessment = finding
     if not isinstance(assessment, str) or not assessment.strip():
-        return {"status": "error", "error": "Provide the actual scientific reasoning, including its limits."}
+        return {"status": "error", "error": "Provide a finding or an assessment with the scientific reasoning and its limits."}
     inputs = state.hook_state.get("node_inputs") or {}
     question = assessment_question(inputs)
     unverified = {}
@@ -186,9 +192,23 @@ async def _report_scientific_assessment(state, assessment, disposition="unresolv
         "manuscript_implications": manuscript_implications or [], "evidence_observations": evidence,
         "scientific_approval_implied": False,
         "note": "An Analysis opinion for its actual task. Existing evidence can suffice; new research is not required. Available bytes do not certify the scientific reasoning."}
+    if isinstance(finding, str) and finding.strip():
+        metadata["finding"] = finding.strip()
+    delivered = state.hook_state.get("delivered_research_messages", {})
+    if isinstance(responds_to_message_id, str) and responds_to_message_id in delivered:
+        notice = delivered[responds_to_message_id]
+        dispatch = notice.get("dispatch_id") if isinstance(notice, dict) else notice
+        if dispatch == state.parent_dispatch_id:
+            metadata["responds_to_message_id"] = responds_to_message_id
+            if isinstance(notice, dict) and notice.get("text"):
+                metadata["user_question"] = notice["text"]
+    elif isinstance(responds_to_message_id, str) and responds_to_message_id:
+        from core.research_intake import forwarded_questions_for
+        notice = next((row for row in forwarded_questions_for(state) if row["id"] == responds_to_message_id), None)
+        if notice:
+            metadata.update(responds_to_message_id=notice["id"], user_question=notice["text"])
     if provisional is True:
         metadata["author_declared_provisional"] = True
-        assessment = "Provisional scientific assessment.\n\n" + assessment
     if inputs.get("manuscript_artifact_id"):
         metadata["manuscript_artifact_id"] = inputs["manuscript_artifact_id"]
     if state.parent_dispatch_id:
@@ -199,29 +219,6 @@ async def _report_scientific_assessment(state, assessment, disposition="unresolv
         except ValueError as exc:
             return {"status": "error", "error": str(exc)}
         metadata["direction_choice"] = choice
-        # The ordinary versioned report is what the coordinator and original
-        # author actually read. Keep the decision adjacent to its reasoning.
-        lines = [f"## Research direction: {choice['action']}", choice["selected_course"],
-                 "Competing course: " + choice["alternative"], "Basis: " + choice["rationale"]]
-        if "distinguishing_evidence" in choice:
-            lines.append("Distinguishing evidence: " + choice["distinguishing_evidence"])
-        if premise := choice.get("decisive_premise"):
-            lines.extend([premise["interpretation"], "If this premise fails, " + premise["if_wrong"]])
-            observation = premise["source"]
-            if observation["status"] == "located":
-                lines.append(f"Source lines {observation['start_line']}–{observation['end_line']} "
-                             f"in {observation['path']} (SHA-256 {observation['sha256']}).")
-            else:
-                lines.append("A supporting source passage was not located for this premise.")
-            paired = premise.get("paired_measurement", {})
-            if paired.get("status") == "counted":
-                counts = paired["counts"]
-                lines.append(f"Paired observations in {paired['path']} over {paired['cases']} supplied cases: "
-                             f"both {counts['both']}, {paired['left']} alone {counts['left_only']}, "
-                             f"{paired['right']} alone {counts['right_only']}, neither {counts['neither']}.")
-            elif paired:
-                lines.append(f"Paired observations unavailable: {paired['reason']}")
-        assessment = "\n\n".join([*lines, assessment])
     if study_dispatch_ids is not None and not isinstance(study_dispatch_ids, list):
         return {"status": "error", "error": "Provide study_dispatch_ids as a list of returned dispatch IDs."}
     dispatches = ([study_dispatch_id] if study_dispatch_id is not None else []) + (study_dispatch_ids or [])
@@ -244,7 +241,7 @@ async def _report_scientific_assessment(state, assessment, disposition="unresolv
         metadata["reassesses_project_replan"] = source
     name = "scientific_assessment_" + state.run_id
     previous_id = "analysis_report__" + name
-    previous = state.read_artifact(previous_id) if receipts or direction_choice is not None or provisional is True else None
+    previous = state.read_artifact(previous_id)
     if (previous and true_producer(previous) == ("analysis", state.run_id)
             and previous.get("content") == assessment and (previous.get("metadata") or {}) == metadata):
         saved = {"id": previous_id, "path": state._artifact_display_path(state.find_artifact_path(previous_id)),
@@ -252,6 +249,12 @@ async def _report_scientific_assessment(state, assessment, disposition="unresolv
     else:
         saved = state.save_artifact("analysis_report", name, assessment, metadata=metadata)
     state._reported_assessment_version = saved["version"]
+    if (inputs.get("mode") == "reader_edition" and not provisional and state.project_worktree
+            and inputs.get("return_artifact") == "scientific_assessment"):
+        state.hook_state["reader_edit_target"] = {"path": saved["path"], "artifact_id": saved["id"],
+            "version": saved["version"], "sha256": hashlib.sha256(assessment.encode()).hexdigest(),
+            "finding": metadata.get("finding"), "sources": [r.get("project_path") or r.get("path")
+                for r in evidence if r.get("path")]}
     if receipts:
         adjudicated = state.hook_state.setdefault("assessed_study_dispatches", {})
         for receipt in receipts:
@@ -277,8 +280,10 @@ register_tool(ToolDefinition(
     name="report_scientific_assessment",
     description="Save a reasoned scientific answer to the actual task, including whether a claim can be retained, revised or remains unresolved. Use existing evidence when sufficient. If supplemental work was necessary, first obtain and interpret its actual results through normal tools; do not report a plan as executed. This optional analysis_report is an opinion, not a permit for Writing or task completion.",
     parameters_schema={"type": "object", "properties": {
+        "finding": {"type": "string", "description": "Optional reader-facing finding in the user's language. Lead with the answer in one or two sentences, including the measured change and its scope. An unresolved counterexample can be the finding. Link an existing report or result with evidence_paths. Use assessment for additional reasoning when useful."},
+        "responds_to_message_id": {"type": "string", "description": "Only when this analysis specifically addresses a delivered user correction, cite the message ID printed with the user's words."},
         "provisional": {"type": "boolean", "description": "Mark a current, source-based working opinion that may be updated as the assignment continues. Recording an opinion does not complete the task."},
-        "assessment": {"type": "string", "description": "For each disputed inference, distinguish the measurement from the rule used to interpret it. Identify the original location, population and direction of an explicit rule. If inferred, state what changes under the other plausible reading and which evidence could distinguish them."},
+        "assessment": {"type": "string", "description": "The text the reader opens. Answer the research question, explain the decisive comparison and its scope. When an interpretation is disputed, explain how another reading changes the result. Keep source locators and execution records in their separate fields."},
         "disposition": {"type": "string", "description": "retain, revise or unresolved; an unknown label remains unverified without discarding the reasoning."},
         "basis": {"type": "string", "description": "existing_evidence, supplemented_evidence or insufficient_evidence. Reading archived results or deriving their implications uses existing evidence. Disclose any newly generated synthetic observations as such, even for seeded code; separate them from new empirical measurements. A label alone does not verify execution."},
         "manuscript_implications": {"type": "array", "items": {"type": "string"}},
@@ -302,4 +307,4 @@ register_tool(ToolDefinition(
                            "properties": {"reason": {"type": "string"}, "acceptance": {"type": "string", "description": "What evidence or comparison would let Analysis adjudicate the question, or what scope decision would settle the deliverable?"}},
                            "required": ["reason", "acceptance"], "additionalProperties": False},
         "artifact_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32}},
-        "required": ["assessment"]}, allowed_node_types=["analysis"]), _report_scientific_assessment)
+        }, allowed_node_types=["analysis"]), _report_scientific_assessment)

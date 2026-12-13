@@ -160,7 +160,8 @@ async def test_child_completion_resumes_the_scheduler_with_pending_user_work(tmp
         }])
 
     parent = _parent(tmp_path / "parent")
-    child = State.new("_curator", tmp_path / "child")
+    child = State.new("_curator", tmp_path / "child", project_id=parent.project_id, session_id=parent.session_id)
+    child.execution.attach(parent.execution)
     started, release = asyncio.Event(), asyncio.Event()
 
     async def slow_execute(**kwargs):

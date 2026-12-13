@@ -496,26 +496,64 @@ def _relative_candidates(
 
 def ordinary_project_root_file(root: Path, target: Path) -> bool:
     """Shared file boundary for an orchestrator delivery and its Git checkpoint."""
-    import stat
+    return target.parent == root and ordinary_workspace_file(root, target)
+
+
+def ordinary_workspace_file(root: Path, target: Path, *, source: bool = False) -> bool:
+    """A single project file with an ordinary, portable name and no redirected parents."""
     import ntpath
+    import stat
     from pathlib import PureWindowsPath
     from core.secrets import is_sensitive_path
     from shared.lib.dangerous_commands import match_protected_file_path
 
-    if target.parent != root or target.is_symlink():
-        return False
-    name = target.name
-    reserved = ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else PureWindowsPath(name).is_reserved()
-    if (name.startswith(".") or ":" in name
-            or name.rstrip(". ") != name or reserved or is_sensitive_path(target)
-            or match_protected_file_path(name + "/", ignore_case=True)
-            or any(name.casefold() == owned.casefold() for owned in _NODE_WORKSPACES.values())):
-        return False
     try:
-        entry = target.lstat()
-    except FileNotFoundError:
-        return True
-    return stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1
+        rel = target.relative_to(root)
+    except ValueError:
+        return False
+    if not rel.parts or is_sensitive_path(target):
+        return False
+    reserved = {"access", "runs", "uploads", "sessions", "releases"}
+    if not source:
+        reserved.update({"sources", *(name.casefold() for name in _NODE_WORKSPACES.values())})
+    if rel.parts[0].casefold() in reserved or match_protected_file_path(rel.as_posix() + "/", ignore_case=True):
+        return False
+    current = root
+    for part in rel.parts:
+        if (part.startswith(".") or part.rstrip(" .") != part or any(c in part for c in '\\:*?"<>|')
+                or any(ord(c) < 32 for c in part)
+                or (ntpath.isreserved(part) if hasattr(ntpath, "isreserved") else PureWindowsPath(part).is_reserved())):
+            return False
+        current = current / part
+        try:
+            entry = current.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & 0x400:
+            return False
+        if current != target:
+            if not stat.S_ISDIR(entry.st_mode):
+                return False
+        elif not stat.S_ISREG(entry.st_mode) or (not source and entry.st_nlink != 1):
+            return False
+    if not source:
+        from core.ledger import workspace_store
+        for head in workspace_store(root).heads().values():
+            if head.path.casefold() == rel.as_posix().casefold():
+                return False
+            if head.artifact_type == "manuscript" and target in _manuscript_sources(root, head):
+                return False
+    return True
+
+
+def _manuscript_sources(root, head):
+    metadata = head.metadata or {}
+    snapshot = metadata.get("delivery_snapshot") or {}
+    names = [row["path"] for row in snapshot.get("source_files", ())
+             if isinstance(row, dict) and isinstance(row.get("path"), str)]
+    if not names and isinstance(metadata.get("source_path"), str):
+        names.append(metadata["source_path"])
+    return [(root / name).resolve() for name in names if (root / name).resolve().is_relative_to(root)]
 
 
 def manuscript_publication_paths(state: Any) -> tuple[Path, ...]:
@@ -570,11 +608,11 @@ def resolve_tool_path(state: Any, value: str, *, write: bool = False, publish_ma
             if (root_file and same_node(state.node_type, "_orchestrator")
                     and (path.parts == ("project", path.name)
                          or (path.is_absolute() and path.parent.resolve() == project_root))):
-                from core.sandbox import manifest_mount_paths
+                from core.sandbox import delivery_path_authorized
                 writable = (state.hook_state.get("_deliverable_writes", False)
                             and resolved == project_root / path.name
                             and ordinary_project_root_file(project_root, resolved)
-                            and not any(resolved.is_relative_to(m) for m in manifest_mount_paths(state, "ro")))
+                            and delivery_path_authorized(state, project_root, resolved))
         if publish_manuscript:
             if not path.is_absolute() or resolved != path:
                 raise ProjectWorkspaceError("A manuscript export destination was redirected")
@@ -772,9 +810,10 @@ def _delegated_workspaces(state: Any) -> list[Path]:
 #: Docker 的只读 bind/rootfs 通常报 EROFS，也可能由内核权限报 EPERM/EACCES。
 #: 三种都识别，错误翻译不能依赖某个容器运行时的单一措辞。
 _DENIED = re.compile(
-    r"(?:Permission denied|Operation not permitted|Read-only file system|EACCES|errno 13)",
+    r"(?:Permission denied|Operation not permitted|Read-only file system|EACCES|EROFS|errno 13|errno 30)",
     re.IGNORECASE,
 )
+_EROFS = re.compile(r"(?:Read-only file system|EROFS|errno 30)", re.IGNORECASE)
 
 
 def explain_permission_denied(state: Any, text: str) -> str | None:
@@ -796,6 +835,13 @@ def explain_permission_denied(state: Any, text: str) -> str | None:
         return None
     root_value = getattr(state, "project_worktree", None)
     if root_value is None:
+        if _EROFS.search(text):
+            writable_dir = working_directory(state, create=False)
+            scratch_dir = run_scratch_directory(state)
+            return (
+                f"目标路径位于只读文件系统（EROFS / errno 30）。"
+                f"请将写入与临时文件改放到本节点可写工作目录 `{writable_dir}` 或临时目录 `{scratch_dir}`。"
+            )
         return None
     root = Path(root_value)
     owned = str(getattr(state, "workspace_relative_path", "") or "")
@@ -816,6 +862,13 @@ def explain_permission_denied(state: Any, text: str) -> str | None:
                 f"你只能写自己的作用域 `{owned}`。要改 {owner} 的东西：用 "
                 f"run_node 起 {owner}，把要求写进 node_inputs 让它自己改。"
             )
+    if _EROFS.search(text):
+        writable_dir = working_directory(state, create=False)
+        scratch_dir = run_scratch_directory(state)
+        return (
+            f"目标路径位于只读文件系统（EROFS / errno 30）。"
+            f"请将写入与临时文件改放到本节点可写工作目录 `{writable_dir}` 或临时目录 `{scratch_dir}`。"
+        )
     return None
 
 
@@ -864,7 +917,9 @@ def record_root_delivery(state: Any, path: Path, data: bytes) -> None:
     """Remember exactly the bytes delivered by this run for its completion checkpoint."""
     if not same_node(state.node_type, "_orchestrator"):
         return
-    state.hook_state.setdefault("_project_root_deliveries", {})[path.name] = hashlib.sha256(data).hexdigest()
+    root = getattr(state, "project_worktree", None)
+    name = path.relative_to(Path(root).resolve()).as_posix() if root else path.name
+    state.hook_state.setdefault("_project_root_deliveries", {})[name] = hashlib.sha256(data).hexdigest()
 
 
 def _content_signature(target: Path) -> str:
@@ -1337,7 +1392,7 @@ def workspace_snapshot(state: Any) -> dict[str, Any] | None:
     selected = [relative]
     for name, digest in state.hook_state.get("_project_root_deliveries", {}).items():
         target = root / name
-        if (ordinary_project_root_file(root, target) and target.is_file()
+        if (ordinary_workspace_file(root, target) and target.is_file()
                 and _content_signature(target) == digest):
             selected.append(name)
     paths = _status_paths(_git(
@@ -1496,6 +1551,8 @@ def observe_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
 def request_completion_checkpoint(state: Any, status: str) -> dict[str, Any] | None:
     """Ask the owning Platform to checkpoint a completed node's dirty paths."""
     from core.workspace_runtime import identity
+    from core.workspace_files import recover
+    recover(state)
     root = getattr(state, "project_worktree", None)
     if root is not None:
         # Project knowledge is a workspace view, checkpointed independently of

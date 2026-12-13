@@ -16,9 +16,6 @@ async def test_framework_continuation_preserves_user_identity_and_request_replay
     state = State.new("_orchestrator", tmp_path / "runs", project_id="recovery")
     messages = [LLMMessage(role="user", content="the actual human task")]
     harness = NodeHarness(node_type="_orchestrator", system_prompt="test", tools=[], max_turns=2)
-    async def no_snapshot(*args, **kwargs):
-        return None
-    monkeypatch.setattr(chat, "_inject_status_snapshot", no_snapshot)
     class LLM:
         async def chat(self, messages, **kwargs):
             assert [m.content for m in messages if m.role == "user" and m.origin != "framework"] == [

@@ -207,6 +207,15 @@ class SandboxCeiling:
         )
 
 
+def command_walltime(timeout: int | None) -> int:
+    """A shell operation has no implicit scientific deadline.
+
+    The sandbox independently enforces its operator ceiling, and the task's
+    own deadline may end a wait earlier. Never widen a caller-supplied limit.
+    """
+    return SandboxCeiling.from_environment().walltime_seconds if timeout is None else timeout
+
+
 def limits_for_profile(profile: str | None, *, walltime_seconds: int) -> SandboxLimits:
     """Translate the model-visible initial-size choice into finite limits."""
     name = str(profile or "standard").strip().lower()
@@ -451,6 +460,19 @@ def manifest_mount_paths(state: Any, mode: str) -> list[Path]:
     return out
 
 
+def delivery_path_authorized(state, root, target):
+    """Host publication authority is separate from the child process's read-only project mount."""
+    if not isinstance(getattr(state, "sandbox_manifest", None), Mapping):
+        return True
+    mounts = [(path, mode) for mode in ("ro", "rw") for path in manifest_mount_paths(state, mode)]
+    local = state.hook_state.get("_local_workspace_manifest")
+    if isinstance(local, dict) and local["hash"] == getattr(state, "sandbox_manifest_hash", None):
+        mounts = [(path, mode) for path, mode in mounts if path != root]
+        mounts.append((root, "rw"))
+        mounts.extend((Path(path), "ro") for path in local["readonly"])
+    return _effective_mode(mounts, target) == "rw"
+
+
 def write_roots_for(state: Any) -> list[Path]:
     """Return the node-owned workspace and run-owned state directory (+ explicit rw resources)."""
     roots: list[Path] = []
@@ -505,7 +527,11 @@ def _work_roots(state: Any) -> tuple[list[Path], list[Path]]:
         workspace = Path(worktree) / relative
     scratch = run_scratch_directory(state)
     writable = []
-    declared_roots = (workspace, scratch) if file_scoped else (workspace, workdir, scratch)
+    extra_roots: list[Path] = []
+    cli_workdir = (getattr(state, "hook_state", None) or {}).get("_cli_workdir")
+    if isinstance(cli_workdir, str) and cli_workdir.strip():
+        extra_roots.append(Path(cli_workdir).expanduser())
+    declared_roots = (workspace, scratch, *extra_roots) if file_scoped else (workspace, workdir, scratch, *extra_roots)
     for declared in dict.fromkeys(declared_roots):
         raw = Path(declared).absolute()
         if raw.is_symlink():
@@ -543,7 +569,17 @@ def model_tool_roots(state: Any) -> tuple[list[Path], list[Path]]:
     """File editors and process tools see published manuscript versions read-only."""
     from core.project_workspace import manuscript_publication_paths
     writable, readonly = _work_roots(state)
-    managed = manuscript_publication_paths(state)
+    managed = list(manuscript_publication_paths(state))
+    # A source used to read or summarize someone else's paper remains read-only.
+    project = getattr(state, "project_worktree", None)
+    if project and getattr(state, "node_type", None) == "writing":
+        from core.ledger import workspace_store
+        root = Path(project).resolve()
+        for head in workspace_store(root).heads().values():
+            if head.artifact_type != "manuscript" or head.produced_by_run_id == state.run_id:
+                continue
+            from core.project_workspace import _manuscript_sources
+            managed.extend(_manuscript_sources(root, head))
     writable = [path for path in writable if not any(path.is_relative_to(root) for root in managed)]
     readonly.extend(path for path in managed if path.exists() and not path.is_symlink())
     return writable, _minimal_roots(readonly, carve_outs=writable)
@@ -703,6 +739,15 @@ def manifest_for(
     if not isinstance(raw, Mapping):
         setattr(state, "sandbox_manifest", manifest.canonical_payload())
         setattr(state, "sandbox_manifest_hash", manifest.sha256)
+        if isinstance(getattr(state, "hook_state", None), dict):
+            project = getattr(state, "project_worktree", None)
+            if project is not None:
+                root = Path(project).resolve()
+                # Command roots are minimized below the project-wide read-only probe mount.
+                # Preserve any narrower explicit project restrictions for named host deliveries.
+                state.hook_state["_local_workspace_manifest"] = {
+                    "hash": manifest.sha256, "readonly": [str(path) for path in raw_readonly
+                                                         if path != root and path.is_relative_to(root)]}
     declared_hash = str(getattr(state, "sandbox_manifest_hash", "") or "")
     if declared_hash and declared_hash != manifest.sha256:
         raise SandboxContractError("sandbox manifest identity mismatch")
@@ -1087,10 +1132,16 @@ def prepare_launch(
     network_access: bool = False,
     environment: Mapping[str, str] | None = None,
     detached: bool = False,
+    managed_command: bool = False,
     stdout_path: Path | str | None = None,
     stderr_path: Path | str | None = None,
     gpus: int = 0,
     gpu_lease: Any = None,
+    state: Any = None,
+    job_key: str | None = None,
+    budget_cores: float = 1.0,
+    budget_walltime_hours: float = 0.0,
+    budget_disk_bytes: int = 0,
 ):
     """兼容入口：前台取物命令走原生后端；detached 作业走原生作业进程组。
 
@@ -1131,20 +1182,36 @@ def prepare_launch(
             readonly_roots=readonly_roots, limits=limits, network_access=network_access,
             environment=environment, capabilities=opened,
         )
-    if stdout_path is None or stderr_path is None:
+    if not managed_command and (stdout_path is None or stderr_path is None):
         raise SandboxContractError("detached jobs need stdout_path and stderr_path")
     inner = _native_launch(
-        payload_argv, state=None, cwd=cwd, writable_roots=writable_roots,
+        payload_argv, state=state if managed_command else None, cwd=cwd, writable_roots=writable_roots,
         readonly_roots=readonly_roots, limits=limits, network_access=network_access,
         environment=environment, capabilities=opened,
     )
     name = f"hf-job-{secrets.token_hex(8)}"
+    if state is not None:
+        from core import resource_budget
+
+        exhausted = resource_budget.reserve(
+            state,
+            job_key=job_key or name,
+            cores=budget_cores,
+            walltime_hours=budget_walltime_hours,
+            disk_bytes=budget_disk_bytes,
+            source="sandbox.prepare_launch",
+        )
+        if exhausted is not None:
+            raise resource_budget.ResourceBudgetExhaustedError(exhausted)
     runtime_id = secrets.token_hex(32)
     control_dir = _jobs_root() / name
     from shared.lib.private_files import mkdir_private
 
     mkdir_private(control_dir, exist_ok=False)   # Windows 上 mkdir(0o700) 只认 owner（见 mkdir_private）
+    if managed_command:
+        stdout_path, stderr_path = control_dir / "stdout", control_dir / "stderr"
     (control_dir / "launch.json").write_text(json.dumps({
+        "execution_limit": limits.walltime_seconds if managed_command and limits else None,
         "argv": list(inner.argv),
         "cwd": str(getattr(inner, "cwd", None) or cwd),
         "env": dict(getattr(inner, "env", None) or os.environ),

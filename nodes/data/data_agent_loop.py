@@ -758,14 +758,17 @@ def _build_service_task_context(state, messages: list[LLMMessage], *, use_bound_
                                   if m.role == "user" and not is_framework_notice(m)
                                   and str(m.content or "").strip() in recorded_texts), "")
     if structured is not None:
+        from shared.lib.data_handoff_contract import is_structured_caller_data_request
+
         source_authority = _json_object(_json_object(structured.get("preprocessing_request")).get("authority"))
         bound_plan = structured.get("source_prereg_artifact_id") or (
             source_authority.get("artifact_id")
             if source_authority.get("kind") in {"pre_registration", "research_plan"} else None)
-        if not authoritative_request or bound_plan:
-            # Experiment/service contracts without a directly bound human
-            # request, and explicit plan bindings validated by the request
-            # normalizer, retain their structured authority.
+        typed_caller_request = is_structured_caller_data_request(structured)
+        if not authoritative_request or bound_plan or typed_caller_request:
+            # Typed Experiment/service contracts (including data_handoff.v1 envelopes
+            # and preprocessing_service_request / formal_input_preparation) retain their
+            # structured caller authority and are never overridden by chat intake (#1189).
             return {
                 "service_scope": "Produce only the assets in this immutable structured caller request.",
                 "node_inputs": structured,

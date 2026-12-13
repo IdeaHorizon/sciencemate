@@ -416,7 +416,9 @@ async def test_normal_render_preserves_each_requested_revision_with_protected_or
     assert "_node_work_owner" not in author.hook_state and "_node_work_segment" not in author.hook_state
     original = author.project_worktree / "sources" / "original"
     original.mkdir()
-    tex = r"\documentclass{article}\begin{document}First estimate.\end{document}"
+    from PIL import Image
+    Image.new("RGB", (16, 16), "blue").save(original / "memory.png")
+    tex = r"\documentclass{article}\usepackage{graphicx}\begin{document}First estimate.\includegraphics{memory.png}\end{document}"
     (original / "main.tex").write_text(tex)
     project = await execute("configure_manuscript_project", author, source_path=str(original),
                             working_root="paper/revision", main_tex="main.tex", engine="pdflatex")
@@ -435,6 +437,14 @@ async def test_normal_render_preserves_each_requested_revision_with_protected_or
         assert file_sha(Path(capture["pdf_path"])) == capture["pdf_sha256"]
         with zipfile.ZipFile(capture["source_bundle_path"]) as bundle:
             assert bundle.read("main.tex").decode() == expected
+    Image.new("RGB", (16, 16), "red").save(source.parent / "memory.png")
+    third = await execute("render_manuscript", author)
+    assert third["compiled_preview"]["status"] == "success"
+    events = [row for row in map(json.loads, author.transcript_path.read_text().splitlines())
+              if row.get("event") == "writing_preview_preserved"]
+    assert len(events) == 3 and "changed_figure_files" not in events[0]
+    assert events[1]["changed_figure_files"] == []
+    assert [Path(p).name for p in events[2]["changed_figure_files"]] == ["memory.png"]
     assert (original / "main.tex").read_text() == tex
 
 

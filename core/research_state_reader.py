@@ -143,3 +143,64 @@ def read_for_state(state: Any, version: int | None = None) -> dict[str, Any]:
         "completed_experiments":meta.get("completed_experiments") or [],
         "content":str(record.get("content") or ""),
     }
+
+
+def judgment_from_row(version, protocol, row):
+    """The scientific owner's opinion, separate from a KB lifecycle decision."""
+    return {"version": version, "status": row.get("status"), "question": row.get("id"),
+            "protocol_version": protocol or {}, "proposition": row.get("proposition"),
+            "note": row.get("note"), "evidence": row.get("evidence") or [],
+            "scope_dimensions": row.get("scope_dimensions") or {}}
+
+
+def current_claim_views(state, claims):
+    """Resolve project hypotheses against this workspace, including delayed projections."""
+    hypotheses = [c for c in claims if c.get("claim_type") == "hypothesis" and c.get("scope") != "org"]
+    if not hypotheses:
+        return claims
+    wanted = {(c.get("prereg_artifact_id"), c.get("working_study_scope"), str(c.get("hypothesis_id")).upper())
+              for c in hypotheses}
+    decisions = {}
+    worktree = getattr(state, "project_worktree", None)
+    if worktree:
+        from core.ledger import workspace_store
+        head = workspace_store(worktree).head(HEAD_STEM)
+        records = head.saves if head and canonical_node_type(head.produced_by_node_type) in ANALYSIS_NODES else []
+    else:
+        records = state.artifact_versions(HEAD_STEM) if callable(getattr(state, "artifact_versions", None)) else []
+    for record in sorted(records, key=version_of):
+        version = version_of(record)
+        metadata = metadata_of(record)
+        protocol = metadata.get("protocol_version") or {}
+        scope = metadata.get("working_study_scope")
+        if not protocol and not scope and not getattr(state, "session_id", None):
+            scope = getattr(state, "project_id", None)
+        for row in metadata.get("hypotheses") or []:
+            if not isinstance(row, dict):
+                continue
+            key = (protocol.get("artifact_id"), None if protocol else scope, str(row.get("id")).upper())
+            if key in wanted:
+                decisions[key] = judgment_from_row(version, protocol, row)
+    views = []
+    for claim in claims:
+        key = (claim.get("prereg_artifact_id"), claim.get("working_study_scope"), str(claim.get("hypothesis_id")).upper())
+        if claim.get("scope") == "org" or claim.get("claim_type") != "hypothesis":
+            views.append(claim)
+            continue
+        decision = decisions.get(key)
+        projected = claim.get("research_judgment")
+        if not decision:
+            # A cached project-level opinion can be from an unmerged worktree.
+            views.append({**claim, "status": "needs_review"} if projected else claim)
+            continue
+        view = {**claim, "research_judgment": decision}
+        if decision.get("proposition"):
+            view["claim_text"] = decision["proposition"]
+        if decision.get("scope_dimensions"):
+            view["scope_dimensions"] = decision["scope_dimensions"]
+        if projected != decision and claim.get("status") == "validated":
+            view["status"] = "provisional"
+        if decision["status"] == "withdrawn" or (decision["status"] != "supported" and claim.get("status") == "validated"):
+            view["status"] = "needs_review"
+        views.append(view)
+    return views

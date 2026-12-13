@@ -516,6 +516,7 @@ register_tool(
         },
         allowed_node_types=["literature"],
         risk_level="low",
+        required_runtime_capability="external_retrieval",
         interrupted_recovery=_recover_interrupted_search,
     ),
     _dispatch_search_papers,

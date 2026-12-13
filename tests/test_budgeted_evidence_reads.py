@@ -223,3 +223,60 @@ def test_eviction_after_restoring_a_page_keeps_the_original_receipt(tmp_path):
     assert evicted.startswith(context_view.TOMBSTONE_PREFIX)
     assert reference in evicted
     assert json.loads(view.read_receipt(reference)["content"]) == result
+
+
+def test_old_pagination_progress_is_not_a_claim_of_current_visibility(tmp_path):
+    from core import read_progress
+    state = State.new("writing", tmp_path)
+    page = dict(historical=True, result_ref="original-page", field="content",
+                offset=40, content="retained", status="success")
+    read = LLMMessage(role="tool", name="read_tool_result", tool_call_id="a", content=json.dumps(page))
+    records = [{"name": read.name, "args": {"offset": 40}, "result": page}]
+    visible = read_progress.acknowledge(state, [read])
+    assert read_progress.unchanged_batch(state, records, delivered=visible, workspace_changed=False)
+    other = LLMMessage(role="tool", name="read_tool_result", tool_call_id="b",
+                       content=json.dumps(dict(page, offset=80)))
+    only_other = read_progress.acknowledge(state, [other])
+    records[0]["args"]["limit"] = 8
+    assert not read_progress.unchanged_batch(state, records, delivered=only_other, workspace_changed=False)
+    assert read_progress.next_unread_position(state, "original-page", "content", 40, 90) == 48
+
+
+def test_archived_history_page_can_be_reopened_without_a_reference_loop(tmp_path):
+    from core import tool_call_cache as cache
+
+    state = State.new("writing", tmp_path)
+    args = {"result_ref": "history", "offset": 15, "field": "content"}
+    result = dict(args, status="success", content="reading", historical=True)
+    cache.store(state, "read_tool_result", args, result, turn=1)
+    cache.attach_receipt(state, "read_tool_result", args, "another")
+    # A live page has a cursor. With the body discarded, read the old page itself.
+    assert cache.lookup(state, "read_tool_result", args, is_live=True)["result_ref"] == "history"
+    assert cache.lookup(state, "read_tool_result", args, is_live=False) is None
+
+
+@pytest.mark.asyncio
+async def test_overfull_protected_input_still_delivers_the_requested_page(tmp_path):
+    # This caller is bigger than the soft target. The provider can accept the request.
+    state = State.new("writing", tmp_path / "runs")
+    harness = NodeHarness(node_type="writing", tools=["read_file"], max_turns=4,
+                          max_output_tokens=1024,
+                          summarizer=SummarizerConfig(strategy="archive"), max_context_tokens=10000)
+    source = tmp_path / "note"
+    source.write_text("x." * 800 + " measured boundary")
+    seen = []
+
+    class Reader:
+        async def chat(self, messages, **kwargs):
+            seen.append(list(messages))
+            if len(seen) == 1:
+                return _reply("read_file", {"path": str(source)})
+            return _reply()
+
+    original = LLMMessage(role="user", content="study " * 14000, origin="caller")
+    await run_loop(harness, state, [original], Reader())
+    assert len(seen) == 2
+    assert original in seen[-1]
+    raw = json.loads(_latest_result(seen[-1], "read_file").content)
+    assert raw["status"] == "success"
+    assert "x.x.x." in raw.get("result_page", raw)["content"]

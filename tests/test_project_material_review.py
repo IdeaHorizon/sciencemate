@@ -213,3 +213,33 @@ async def test_coordinator_discovers_saved_working_manuscript_or_the_original_au
         bind(parent, {"review_subject": current["review_subject"]})
     broken = await _submit_scientific_review(reviewer(parent, latest), {"summary": "Damaged archive."})
     assert broken["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_focused_review_binds_working_text_before_start_and_keeps_its_version(project, monkeypatch):
+    note = project.project_worktree / "findings.md"
+    note.write_text("Observed in nine days, with 21 unknown.")
+    sent = []
+
+    async def dispatch(_state, _node_type, node_inputs, *args, **kwargs):
+        sent.append(node_inputs)
+        return {"status": "success"}
+
+    monkeypatch.setattr("shared.tools.run_node._run_child_dispatch", dispatch)
+    missing = await _run_node_tool(project, "_reviewer", task="Challenge the estimate in findings.md.")
+    assert missing["review_started"] is False and not sent
+    inputs = {"task": "Challenge the estimate.", "review_target": "findings.md"}
+    result = await _run_node_tool(project, "_reviewer", node_inputs=inputs)
+    assert result["status"] == "success" and len(sent) == 1
+    first = sent[0]["review_subject"]
+    assert project.read_artifact(first["artifact_id"])["content"] == note.read_text()
+
+    note.write_text("The estimate needs an assumption about the 21 missing days.")
+    peer = reviewer(project, sent[0])
+    received = await _submit_scientific_review(peer, {"summary": "The initial wording omitted the identifying assumption."},
+                                              artifact_under_review="findings.md")
+    assert received["status"] == "success", received
+    assert peer.read_artifact(received["artifact_id"])["metadata"]["review_subject"]["artifact_id"] == first["artifact_id"]
+    await _run_node_tool(project, "_reviewer", node_inputs=inputs)
+    assert sent[-1]["review_subject"]["artifact_id"] != first["artifact_id"]
+    assert project.read_artifact(first["artifact_id"])["content"] == "Observed in nine days, with 21 unknown."

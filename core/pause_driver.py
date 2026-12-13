@@ -55,12 +55,75 @@ FinalizeFn = Callable[..., Awaitable[dict]]
 
 
 class AutomaticAnswer(str):
-    """没有人答、由档位按推荐项**替人**给出的答复。
+    """运行时根据审批模式作出的选择，保留自动来源。
 
     和人打出来的是同一个字符串（下游照常比较、照常回填），但来历不同：能力授权卡
     被替人拒掉，是「没有人在所以没批」，要记成被挡住的前提（RFC D6）；人亲手点的
     拒绝是一个决定，不记。来历只在这一处能确知 —— 结算时只剩一个字符串。
     """
+
+
+class Unanswered(AutomaticAnswer):
+    """A missing human decision, never an offered choice."""
+
+
+class ReviewedChoice(dict):
+    """An independently selected option with no human directive."""
+
+
+def uses_independent_review() -> bool:
+    return AUTO_APPROVE_ENABLED and _APPROVAL_POLICY in {"autonomous", "unattended"}
+
+
+def unattended() -> bool:
+    return AUTO_APPROVE_ENABLED and _APPROVAL_POLICY == "unattended"
+
+
+async def _review_or_defer(event: PauseEvent, manual_ask: AskFn) -> AnswerValue:
+    """A reviewer can resolve routine workflow choices but cannot mint grants."""
+    from core import approvals, automatic_review
+
+    ctx = get_paused_run(event.asking_run_id)
+    kind = (event.metadata or {}).get("type")
+    reason = needs_a_person(event)
+    candidate = None
+    if kind in approvals.PERMISSION_TYPES:
+        # The operation ledger already checked both category and session grants.
+        reason = "操作超出当前授权范围"
+    elif not reason and ctx is not None and ctx.pause_event is event:
+        policy, offer = _APPROVAL_POLICY, event.offer_id
+        verdict = await automatic_review.review(ctx)
+        if (get_paused_run(ctx.run_id) is not ctx or ctx.pause_event is not event
+                or event.offer_id != offer):
+            from core.session_driver import AdditionalPauseRequired
+            raise AdditionalPauseRequired
+        reason = verdict.reason
+        if policy != _APPROVAL_POLICY or not uses_independent_review():
+            reason = "审核期间审批模式已变更"
+        elif offer and verdict.choice_id in event.choice_ids():
+            candidate = ReviewedChoice(offer_id=offer, choice_id=verdict.choice_id)
+    no_person = unattended()
+    if ctx is not None:
+        outcome = "selected" if candidate else "deferred"
+        if no_person and not candidate:
+            outcome = "denied" if kind in approvals.PERMISSION_TYPES else "unanswered"
+        ctx.state.append_transcript(
+            "automatic_review", policy=_APPROVAL_POLICY, offer_id=event.offer_id,
+            tool_call_id=event.pending_tool_call_id, kind=kind,
+            reason=reason or "缺少决策依据",
+            outcome=outcome,
+            choice_id=candidate["choice_id"] if candidate else None,
+        )
+    if candidate:
+        return candidate
+    if not no_person:
+        return _clean_answer(await manual_ask(event))
+    if kind in approvals.PERMISSION_TYPES:
+        return AutomaticAnswer("deny")
+    return Unanswered(
+        "无人值守，未获得人工答复或新授权。保留原始目标，跳过依赖该决定的工作，"
+        "尝试已授权的替代方案。没有可行方案时交付已有结果并说明阻碍，不要重复询问。"
+    )
 
 
 def auto_approve_answer(pause_event: PauseEvent) -> str:
@@ -69,16 +132,7 @@ def auto_approve_answer(pause_event: PauseEvent) -> str:
 
 
 def _auto_approve_text(pause_event: PauseEvent) -> str:
-    """Return the answer selected by auto-approve for a pause event.
-
-    Decision packages carry a 0-indexed recommended option in metadata.  Other
-    human-input pauses keep the historical policy: choose the first option, or
-    provide a generic "use your judgement" answer when no options exist.
-
-    Keeping this policy independent from stdin is important: ``chat.py`` uses
-    an asyncio queue for interactive input, while ``run_node.py`` uses stdin.
-    Both frontends must resolve the same pause in the same way.
-    """
+    """仅供旧版预设使用。常规审批档通过 resolve_pause_answer 复核。"""
     # structured_question 一并读推荐项：request_human_input 现在强制要求它
     # （台账 #3）。此前只有 decision_package 走这条，裸提问落到"选第一个"——
     # 那是任意值，实测选中过 "A: 等平台修复合约门"，autonomous 自己选了停摆。
@@ -156,10 +210,9 @@ async def resolve_pause_answer(
 ) -> AnswerValue:
     """Resolve a pause consistently for stdin, chat queues, and future UIs.
 
-    With auto-approve disabled, this simply awaits ``manual_ask``.  With it
-    enabled, decision packages retain a short override window and then select
-    the reviewer's recommended action.  Generic pauses resolve immediately
-    using :func:`auto_approve_answer`.
+    Assisted delegates to the user. Autonomous and unattended independently
+    review eligible decisions. Only legacy presets can use a recommendation
+    as the answer without review.
 
     返回值可能是 str，也可能是 `{offer_id, choice_id, note}` —— 后者是人点
     按钮时的**主路径**，必须原样交给 `resolve_answer` 做集合成员判定。
@@ -176,6 +229,8 @@ async def resolve_pause_answer(
     if _rid:
         _pause.claim_driver(_rid)
     try:
+        if uses_independent_review():
+            return await _review_or_defer(pause_event, manual_ask)
         if not AUTO_APPROVE_ENABLED or must_ask_a_person(pause_event):
             return _clean_answer(await manual_ask(pause_event))
 
@@ -218,8 +273,13 @@ class _LeftForAPerson(Exception):
         self.run_id = run_id
 
 
-async def _answer_unless_a_person_must(pause_event) -> str:
-    if needs_a_person(pause_event):
+async def _answer_unless_a_person_must(pause_event) -> AnswerValue:
+    async def _leave_for_user(event):
+        raise _LeftForAPerson(event.asking_run_id)
+
+    if uses_independent_review():
+        return await resolve_pause_answer(pause_event, _leave_for_user)
+    if must_ask_a_person(pause_event) or _APPROVAL_POLICY == "assisted":
         raise _LeftForAPerson(getattr(pause_event, "asking_run_id", "") or "")
     return auto_approve_answer(pause_event)
 
@@ -252,30 +312,19 @@ async def resolve_orphan_pauses(state, orphans: list) -> bool:
         return False
     ids = [c.run_id for c in orphans]
     waiting = [c.run_id for c in orphans
-               if needs_a_person(getattr(c, "pause_event", None))]
+               if not unattended() and (needs_a_person(getattr(c, "pause_event", None))
+                                        or _APPROVAL_POLICY == "assisted")]
     if waiting:
         _t(state, "orphan_pause_left_for_a_person", paused_runs=waiting)
         return False
-    _t(state, "orphan_pause_detected", paused_runs=ids,
-       note="无人在等答复，用 auto-approve 自动答复")
+    _t(state, "orphan_pause_detected", paused_runs=ids, policy=_APPROVAL_POLICY)
     try:
-        prev = AUTO_APPROVE_ENABLED
-        set_auto_approve(True, 0)          # 无人值守：不留倒计时
-        try:
-            from core.executor import finalize_run
+        from core.executor import finalize_run
 
-            await asyncio.wait_for(
-                drive_pause_chain(
-                    ask_fn=_answer_unless_a_person_must,
-                    # 跟正常路径同一套收尾：resume 完的 run 必须跟一次跑完的
-                    # 写出一样的 summary，否则收拾掉孤儿
-                    # 之后留下的是半截 run。
-                    finalize_fn=finalize_run,
-                ),
-                timeout=ORPHAN_PAUSE_RESOLVE_MAX_S,
-            )
-        finally:
-            set_auto_approve(prev, 5)
+        await asyncio.wait_for(
+            drive_pause_chain(ask_fn=_answer_unless_a_person_must, finalize_fn=finalize_run),
+            timeout=ORPHAN_PAUSE_RESOLVE_MAX_S,
+        )
         _t(state, "orphan_pause_resolved", paused_runs=ids)
         return True
     except _LeftForAPerson as left:
@@ -287,6 +336,15 @@ async def resolve_orphan_pauses(state, orphans: list) -> bool:
            error=str(exc)[:300], do_not_resubmit=True)
         return False  # Original physical/dispatch owner remains unresolved.
     except Exception as e:
+        if uses_independent_review():
+            from core.research_deadline import ResearchTimeExpired
+            from core.session_driver import AdditionalPauseRequired
+            if isinstance(e, ResearchTimeExpired):
+                raise
+            if isinstance(e, AdditionalPauseRequired):
+                return False
+            _t(state, "orphan_pause_resolve_failed", paused_runs=ids, error=type(e).__name__)
+            return False
         # 兜底：无论如何把注册表清干净，否则下一轮又被同一批孤儿卡住
         for rid in ids:
             _pause.clear_pause(rid)
@@ -353,7 +411,7 @@ async def _default_ask(pause_event: PauseEvent) -> str:
 
     if needs_a_person(pause_event):
         print(f"⏸ 这一问要你本人答：{needs_a_person(pause_event)}")
-    elif AUTO_APPROVE_ENABLED and not _is_high_risk(pause_event):
+    elif AUTO_APPROVE_ENABLED and not uses_independent_review() and not _is_high_risk(pause_event):
         picked = auto_approve_answer(pause_event)
         print(f"⚡ AUTO-APPROVE ON. 自动回复：{picked}")
 
@@ -368,11 +426,10 @@ async def _default_ask(pause_event: PauseEvent) -> str:
 
 # ── decision_package 特化路径（auto-approve countdown）──────────────────────
 
-# 进程级开关：chat.py / run_node.py 直接设；平台侧走 HARNESS_AUTO_APPROVE 环境
-# 变量（子进程起来时读一次）——平台从来没有过设置它的路径，于是 UI 上的
-# "Autonomous" 只影响自动 publish 版本，决策包照旧每个都停人。
+# 每个 worker 只运行一个会话。建连和切档时由 session_driver.apply_autonomy 更新。
 AUTO_APPROVE_ENABLED: bool = os.getenv("HARNESS_AUTO_APPROVE", "").strip() in {"1", "true", "yes"}
 AUTO_APPROVE_COUNTDOWN_SEC: int = 5
+_APPROVAL_POLICY = "legacy"
 
 # **永不自动放行**的暂停类型。autonomous 的语义是"system-led, pauses only at
 # high-risk points"（v21-collaboration-model.md），不是"什么都不问"。
@@ -382,25 +439,7 @@ NEVER_AUTO_APPROVE_TYPES = frozenset({"highrisk_confirm", "permission"})
 
 
 def _is_high_risk(pause_event) -> bool:
-    """这个暂停是不是"永不自动放行"那一类 —— **连续档除外**。
-
-    ## 为什么连续档能放行高危
-
-    三档语义（UI 侧的翻译见 SessionWorkspace）：
-
-        assisted    常问
-        autonomous  只在高危点停          ← NEVER_AUTO_APPROVE_TYPES 在这里生效
-        连续        不停，直到研究真正结束
-
-    「连续」在配置里就是 `autonomous + 预授权全部高危类别（"*"）` —— 用户已经
-    逐类授权过了，再停下来问是自相矛盾。wangd 2026-08-19：「连续模式下，就不
-    应该出现任何需要人操作的行为，必须连续进行下去，除非彻底结束完整的研究了，
-    才能停止。」
-
-    判据不是新开关，是**用户已经声明的那份全类别授权**（`BYPASS_ENABLED` 由
-    `session_driver.apply_continuous_mode` 按 state 每轮施加）。autonomous 档
-    没有 `"*"`，走到这里仍然为真、仍然停人 —— 那一档一个字没动。
-    """
+    """高危操作由操作账本核对授权。只有旧版全授权预设可绕过此检查。"""
     from shared.lib import dangerous_commands as _dc
 
     if getattr(_dc, "BYPASS_ENABLED", False):
@@ -411,6 +450,15 @@ def _is_high_risk(pause_event) -> bool:
 #: pause metadata 里的这个键 = 「这一问只能由人本人答」，值是给人看的理由。
 #: 建卡的那一方按盘上事实写它（见下），自动作答的各条路只读它，不再各判一次。
 NEEDS_A_PERSON_KEY = "needs_a_person"
+
+
+class NonInteractiveHumanInputRequired(RuntimeError):
+    """Raised in non-interactive runs when a pause genuinely requires a human (#1383)."""
+
+    def __init__(self, pause_event: Any, reason: str = "") -> None:
+        self.pause_event = pause_event
+        self.reason = reason or getattr(pause_event, "question", "") or "human input required"
+        super().__init__(self.reason)
 
 
 def needs_a_person(pause_event) -> str | None:
@@ -439,16 +487,7 @@ def must_ask_a_person(pause_event) -> bool:
 
 
 def _a_grant_waits_for_its_person(pause_event) -> bool:
-    """能力授权卡（出网主机 / GPU）在**有人的档位**里留给人答。
-
-    这张卡的推荐项是「拒绝」—— 那是给「没人答」准备的安全默认（RFC D6），不是替人做的
-    判断。协作档和自主档里人就在跟前：自主档按推荐项替人点掉它，等于人还没看见就被拒了。
-    #1254（0.5.6 Windows，自主档）：experiment 申请连 repo.msys2.org，卡片 1.2 秒内被替人
-    拒掉，人在旁边连打六次「允许」都落空，子节点在没有授权的情况下又跑了一个小时。
-
-    只有连续档（真没人在，`BYPASS_ENABLED` 由同一份档位声明推出）才按推荐项拒，并把这件
-    事记成 blocker（`capability_grants.record_not_granted`）。
-    """
+    """能力授权需要本人批准。无人值守时按未授权处理，旧版 bypass 保留原有规则。"""
     if (getattr(pause_event, "metadata", None) or {}).get("type") != "capability_grant":
         return False
     from shared.lib import dangerous_commands as _dc
@@ -456,14 +495,15 @@ def _a_grant_waits_for_its_person(pause_event) -> bool:
     return not getattr(_dc, "BYPASS_ENABLED", False)
 
 
-def set_auto_approve(enabled: bool, countdown_sec: int = 5) -> None:
+def set_auto_approve(enabled: bool, countdown_sec: int = 5, *, policy: str = "legacy") -> None:
     """设置"要不要自动放行"这个进程级开关。
 
     **唯一合法的调用方是 `session_driver.apply_autonomy`** —— 它按会话声明的
     档位推导这个值。别的地方直接调，就等于绕开档位另开一个真相源（那正是
     `/auto_approve` 这条命令被删掉的原因）。
     """
-    global AUTO_APPROVE_ENABLED, AUTO_APPROVE_COUNTDOWN_SEC
+    global AUTO_APPROVE_ENABLED, AUTO_APPROVE_COUNTDOWN_SEC, _APPROVAL_POLICY
+    _APPROVAL_POLICY = policy
     AUTO_APPROVE_ENABLED = bool(enabled)
     AUTO_APPROVE_COUNTDOWN_SEC = max(1, int(countdown_sec))
 
@@ -490,7 +530,7 @@ async def _ask_decision_package(pause_event: PauseEvent) -> str:
     if needs_a_person(pause_event):
         print()
         print(f"⏸ 这张卡要你本人选：{needs_a_person(pause_event)}")
-    elif AUTO_APPROVE_ENABLED:
+    elif AUTO_APPROVE_ENABLED and not uses_independent_review():
         # 倒计时 + 自动选 recommended（user 按 enter 立刻执行，按数字 override）
         print()
         print(f"⚡ AUTO-APPROVE ON. Auto-selecting [{recommended_number}] {recommended_label} in "
@@ -506,7 +546,7 @@ async def _ask_decision_package(pause_event: PauseEvent) -> str:
             return ""
 
     answer = await resolve_pause_answer(pause_event, ask_stdin)
-    if (AUTO_APPROVE_ENABLED and not needs_a_person(pause_event)
+    if (AUTO_APPROVE_ENABLED and not uses_independent_review() and not needs_a_person(pause_event)
             and answer == str(recommended_number)):
         print(f"  → auto-executing [{recommended_number}]")
     return answer
@@ -541,6 +581,7 @@ async def execute_authorized_action(state, entry: dict | None) -> dict | None:
     # 两份分开标注、不混成一句：人的指示优先级高于 reviewer 建议，
     # 节点必须能分辨谁说的。
     human_note = str(entry.get("human_note") or "").strip()
+    orchestrator_reasoning = str(entry.get("orchestrator_reasoning") or "").strip()
     if human_note:
         feedback = (
             "【课题负责人的直接指示 —— 优先级高于下面的 reviewer 意见，必须逐条落到产物里】\n"
@@ -548,6 +589,14 @@ async def execute_authorized_action(state, entry: dict | None) -> dict | None:
             "【reviewer 意见】\n"
             f"{feedback}"
         )
+    elif orchestrator_reasoning:
+        parts = [
+            "【编排方返修依据（协调者自主判断，非用户直接指令，不得冒充人类授权或扩大任务权限）】\n"
+            f"{orchestrator_reasoning}"
+        ]
+        if feedback:
+            parts.append(f"【reviewer 意见】\n{feedback}")
+        feedback = "\n\n".join(parts)
 
     def _note_dispatch_failure(reason: str) -> dict:
         # 名字刻意不叫 `_failed`：拒绝点扫盘（scripts/scan_refusal_sites.py）按
@@ -578,6 +627,7 @@ async def execute_authorized_action(state, entry: dict | None) -> dict | None:
         "mode": "revise",
         "reviewer_feedback": str(feedback)[:4000],
         "human_directive": human_note[:2000],
+        **({"orchestrator_reasoning": orchestrator_reasoning[:2000]} if orchestrator_reasoning else {}),
     }
     inherited = {}
     from core.naming import same_node
@@ -714,6 +764,8 @@ def _resolve_offered_choice(
 def _answer_text(answer: AnswerValue) -> str:
     """resume 回填给 LLM 的必须是文本。结构化答复在这里收敛 —— 权威动作由
     describe_recorded_decision 单独带过去，LLM 不需要再解读一遍。"""
+    if isinstance(answer, AutomaticAnswer):
+        return answer
     if isinstance(answer, dict):
         return " ".join(
             x for x in (str(answer.get("choice_id") or ""),
@@ -742,6 +794,8 @@ async def _settle_decision_answer(
     from core.pause_dialogue import discuss_pause, exact_pause_answer
 
     while isinstance(answer, str) and exact_pause_answer(ctx.pause_event, answer) is None:
+        if isinstance(answer, Unanswered):
+            return answer, None, False
         selection, _ = await discuss_pause(
             ctx.state, ctx.harness, ctx.llm, ctx.pause_event, answer,
         )
@@ -754,10 +808,17 @@ async def _settle_decision_answer(
 
     payload = ctx.pause_event.to_dict()
     for attempt in range(_DECISION_REASK_MAX):
+        if isinstance(answer, Unanswered):
+            return answer, None, False
         try:
-            entry = record_decision_answer(ctx.state, payload, answer)
+            if isinstance(answer, (ReviewedChoice, AutomaticAnswer)):
+                entry = record_decision_answer(ctx.state, payload, answer, decided_by="auto")
+            else:
+                entry = record_decision_answer(ctx.state, payload, answer)
         except Exception as e:          # 记账炸了不该把 run 拖下水
             log.warning("record_decision_answer failed: %s", e)
+            if isinstance(answer, ReviewedChoice):
+                return "", None, False
             return answer, None, True
         rejection = (entry or {}).get("decision_rejection")
         if not rejection:
@@ -824,6 +885,8 @@ async def _settle_decision_answer(
                 return answer, None, False
             # resume 回填给 LLM 的必须是文本。结构化答复在这里收敛 —— 权威动作
             # 由 describe_recorded_decision 单独带过去，LLM 不需要再解读一遍。
+            if isinstance(answer, ReviewedChoice):
+                return AutomaticAnswer(_answer_text(answer)), recorded, True
             answer = _answer_text(answer)
             return answer, recorded, True
 
@@ -984,8 +1047,11 @@ async def drive_pause_chain(
                     offered=list(ctx.pause_event.choice_ids()),
                 )
                 return final_text
-            answer, _authoritative = _resolved
-        if _meta.get("type") == "decision_package":
+            if isinstance(answer, ReviewedChoice):
+                answer = AutomaticAnswer(_resolved[0])
+            else:
+                answer, _authoritative = _resolved
+        if _meta.get("type") == "decision_package" and not isinstance(answer, Unanswered):
             answer, _authoritative, _accepted = await _settle_decision_answer(ctx, ask, answer)
             if not _accepted:
                 # 答复没被受理（不在本次呈递的选项集里 / 回答的是上一次呈递）。
@@ -994,7 +1060,11 @@ async def drive_pause_chain(
                 # 那正是 2026-08-19 死循环的形状：答复被静默丢弃，run 照样往下走，
                 # 走到同一个收尾点再呈递一次，人再点一次再丢一次。
                 # 决定没做出来，就该如实停在"等人"上。
-                return final_text
+                if not unattended():
+                    return final_text
+                answer = Unanswered(
+                    "自动审核未能完成这项决策。不得视为用户批准，请交代障碍和已有结果。"
+                )
         # pause 类型 writing_gate_override 已随 writing-gate 整套退场（判决拆除第三波）。
 
         # 答复已受理：沿途转发这张卡的祖先先收起「等人」（#1254），再去续跑叶子。

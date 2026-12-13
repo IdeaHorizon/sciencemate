@@ -98,8 +98,9 @@ def test_orchestrator_guidance_tells_to_forward():
     """prompt 指引也要同步（机械兜底 + 指引双保险）。"""
     from core.loader import load_harness
     sp = load_harness("_orchestrator").system_prompt
-    assert "forward_artifact_ids" in sp
-    assert "可复用" in sp
+    from core.tool_registry import get_tool
+    assert "forward_artifact_ids" in get_tool("run_node").parameters_schema["properties"]
+    assert "可追溯的路径或版本传递" in sp
 
 
 # ── 修好之后：receipt 应判整合成功 ─────────────────────────────────────────

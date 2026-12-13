@@ -304,3 +304,54 @@ def test_finalize_run_calls_the_projector(tmp_path):
     assert claim["status"] == "validated"
     assert claim["hypothesis_id"] == "Q1"
     assert summary["kb_claim_projection"][0]["claim_id"] == claim["id"]
+
+
+@pytest.mark.parametrize("revised", ["withdrawn", "inconclusive", "supported"])
+def test_revised_judgment_survives_delayed_projection_and_stale_replay(tmp_path, revised):
+    from core.knowledge_retrieval import retrieve
+
+    st = _analysis_state(tmp_path, verdicts=[
+        {"id": "Q1", "status": "supported", "evidence": ["experiment_log__q1"]}])
+    first = st.read_artifact("research_state__research_state")
+    claim_id = _run(st)[0]["claim_id"]
+    meta = {**first["metadata"], "version": 4, "hypotheses": [
+        {"id": "Q1", "status": revised, "note": "Restricted to early observations",
+         "scope_dimensions": {"period": "early"}, "evidence": ["experiment_log__q1"]}]}
+    save_typed_artifact(st, artifact_type="research_state", name="research_state",
+                        content="The later comparison", metadata=meta)
+    def read(include_invalid=False):
+        return retrieve(st, "claims", "", include_invalid=include_invalid, semantic=False)["records"]
+    for project_now in (False, True):
+        if project_now:
+            _run(st)
+            asyncio.run(project_research_state_to_kb(st, first))
+        records = read()
+        assert any(r["id"] == claim_id for r in records) == (revised == "supported")
+        current = next(r for r in read(True) if r["id"] == claim_id)
+        assert current["research_judgment"]["status"] == revised
+        assert current["scope_dimensions"] == {"period": "early"}
+    assert first["metadata"]["hypotheses"][0]["status"] == "supported"
+
+
+def test_changed_opinion_rechecks_support_and_preserves_independent_claim(tmp_path):
+    st = _analysis_state(tmp_path, verdicts=[{"id": "Q1", "status": "supported", "evidence": ["experiment_log__q1"]}])
+    original = st.read_artifact("research_state__research_state")
+    claim_id = _run(st)[0]["claim_id"]
+    from shared.tools.library.kb import write_claim
+    other = asyncio.run(write_claim(
+        st, claim_text="Separate comparison", claim_type="hypothesis",
+        hypothesis_id="Q8", orphan_reason="Independent measurement", predicted_outcome="Separate comparison",
+        falsification_criteria_text="Opposite outcome"))
+    assert other["status"] == "success"
+    independent = st.get_kb_record("claims", other["id"])
+    changed = {"metadata": {**original["metadata"], "version": 4,
+        "hypotheses": [{"id": "Q1", "status": "supported", "evidence": [], "note": "Basis changed"}]}}
+    projected = asyncio.run(project_research_state_to_kb(st, changed))[0]
+    assert projected["landed_status"] == "provisional"
+    record = st.get_kb_record("claims", claim_id)
+    assert record["review_history"][-1]["research_judgment"]["version"] == 4
+    assert st.get_kb_record("claims", other["id"]) == independent
+    with pytest.raises(ValueError):
+        st.update_lifecycle("claims", claim_id, status_change={"to_status": "validated"},
+                            research_judgment={**record["research_judgment"], "version": 3})
+    assert st.get_kb_record("claims", claim_id)["status"] == "provisional"

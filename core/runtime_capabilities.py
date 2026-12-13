@@ -28,6 +28,8 @@ RUNTIME_CAPABILITIES_ENV = "HARNESS_TEST_CAPABILITIES"
 TEST_RUNTIME_PROFILE = "test"
 
 WRITING_FIXTURE_DELIVERY_CAPABILITY = "writing_fixture_delivery"
+EXTERNAL_RETRIEVAL_CAPABILITY = "external_retrieval"
+EXTERNAL_DOWNLOAD_CAPABILITY = "external_download"
 
 KNOWN_TEST_CAPABILITIES = frozenset({WRITING_FIXTURE_DELIVERY_CAPABILITY})
 
@@ -64,6 +66,15 @@ def apply_env_runtime_capabilities(state: object) -> None:
 def has_runtime_capability(state: object, capability: str | None) -> bool:
     if not capability:
         return True
+    if capability == EXTERNAL_RETRIEVAL_CAPABILITY:
+        from core import task_constraints
+
+        return task_constraints.load(state).external_retrieval
+    if capability == EXTERNAL_DOWNLOAD_CAPABILITY:
+        from core import task_constraints
+
+        tc = task_constraints.load(state)
+        return tc.external_download and tc.external_retrieval
     if capability.startswith(MODEL_ROLE_PREFIX):
         # **现算**，不进 state 的快照集合：绑定活在 core.model_roles 那一份里，
         # 抄一份到 state 上就会有两个采样时刻（state 在 run 开始时造，角色配置
@@ -77,6 +88,16 @@ def has_runtime_capability(state: object, capability: str | None) -> bool:
 
 def capability_absence_reason(capability: str) -> str:
     """能力不在场时，对**能解决它的那个人**说人话。"""
+    if capability == EXTERNAL_RETRIEVAL_CAPABILITY:
+        return (
+            "当前任务约束禁止外部文献/网络检索（external_retrieval=false）。"
+            "请仅使用本地知识库和工作区工具（如 search_kb / read_file）。"
+        )
+    if capability == EXTERNAL_DOWNLOAD_CAPABILITY:
+        return (
+            "当前任务约束禁止外部网络抓取或下载（external_download=false）。"
+            "请仅使用已提供的本地数据与工作区文件。"
+        )
     if capability.startswith(MODEL_ROLE_PREFIX):
         from core import model_roles
 

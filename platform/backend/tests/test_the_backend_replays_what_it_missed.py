@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base
-from app.models.execution import EXECUTION_TABLES, ExecutionEvent
+from app.models.execution import EXECUTION_TABLES, ExecutionEvent, SessionMessage
 from app.services.execution_ingest import ExecutionIngestService, IngestContext
 from app.services.session_event_replay import replay_missed_events
 
@@ -39,7 +39,7 @@ async def execution_db() -> AsyncSession:
     )
     async with engine.begin() as connection:
         await connection.run_sync(
-            lambda sync: Base.metadata.create_all(sync, tables=EXECUTION_TABLES)
+            lambda sync: Base.metadata.create_all(sync, tables=[*EXECUTION_TABLES, SessionMessage.__table__])
         )
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as session:

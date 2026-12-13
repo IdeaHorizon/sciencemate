@@ -74,17 +74,58 @@ def bind(state: State, harness: NodeHarness) -> None:
                                 if isinstance(previous, dict) else None)
 
 
+def narrow(
+    state: State,
+    *,
+    allowed: list[str] | tuple[str, ...] | None = None,
+    disallowed: list[str] | tuple[str, ...] = (),
+) -> None:
+    """Monotonically narrow callable nodes for ``state`` (never widens)."""
+    allowed_norm = _nodes(list(allowed)) if allowed is not None else None
+    disallowed_norm = set(_nodes(list(disallowed)))
+    if allowed_norm is None and not disallowed_norm:
+        return
+    record = state.hook_state.get(_CONTRACT)
+    if isinstance(record, dict):
+        current = effective(state)
+        next_allowed = current
+        if allowed_norm is not None:
+            next_allowed = _narrow(next_allowed, allowed_norm)
+        if disallowed_norm:
+            next_allowed = [n for n in next_allowed if n not in disallowed_norm]
+        updated = {
+            **record,
+            "limit": next_allowed,
+            "source": record.get("source") if record.get("source") == "legacy_unverified" else "explicit",
+        }
+        state.hook_state[_CONTRACT] = updated
+        if updated != record:
+            state.hook_state.pop("_callee_contracts_shown", None)
+
+
 def effective(state: State) -> list[str]:
+    from core import task_constraints
+
     record = state.hook_state.get(_CONTRACT)
     explicit = getattr(state, "_parent_callable_nodes", None)
     if not isinstance(record, dict):
         # Direct callers that do not enter an agent loop can still supply their
         # own bounds. They have no implicit grant from a harness.
-        return _nodes(explicit if explicit is not None else state.hook_state.get(_LEGACY))
-    declaration = _nodes(record.get("declaration"))
-    limit = record.get("limit")
-    allowed = declaration if limit is None else _narrow(declaration, _nodes(limit))
-    return allowed if explicit is None else _narrow(allowed, _nodes(explicit))
+        allowed = _nodes(explicit if explicit is not None else state.hook_state.get(_LEGACY))
+    else:
+        declaration = _nodes(record.get("declaration"))
+        limit = record.get("limit")
+        allowed = declaration if limit is None else _narrow(declaration, _nodes(limit))
+        if explicit is not None:
+            allowed = _narrow(allowed, _nodes(explicit))
+
+    tc = task_constraints.load(state)
+    if tc.allowed_callees is not None:
+        allowed = _narrow(allowed, _nodes(list(tc.allowed_callees)))
+    excluded = set(tc.effective_disallowed_callees())
+    if excluded:
+        allowed = [node for node in allowed if node not in excluded]
+    return allowed
 
 
 def legacy_migration_blocked(state: State, callee: str) -> bool:

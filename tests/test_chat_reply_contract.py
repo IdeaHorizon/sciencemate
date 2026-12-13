@@ -247,17 +247,19 @@ async def test_continuous_slash_toggle_and_idle_stop(tmp_path):
     try:
         pause_driver.set_auto_approve(False)
         dc.set_bypass_mode(False)
+        state.hook_state.update(autonomy_mode="assisted", authorized_risk_classes=[])
         await chat_mod._handle_slash("/continuous on", state, [])
         assert state.hook_state["continuous_loop"] is True
         assert state.hook_state["continuous_kick_requested"] is True
-        assert pause_driver.AUTO_APPROVE_ENABLED is True
-        assert dc.bypass_enabled() is True
+        assert pause_driver.AUTO_APPROVE_ENABLED is False
+        assert dc.bypass_enabled() is False
 
         await chat_mod._handle_slash("/stop", state, [])
         assert state.hook_state["continuous_loop"] is False
         assert state.hook_state["continuous_phase"] == "stopped"
         # /stop 停的是**这一轮**，不是档位 —— 档位由 /autonomy 管。
-        assert state.hook_state["authorized_risk_classes"] == ["*"]
+        assert state.hook_state["autonomy_mode"] == "assisted"
+        assert state.hook_state["authorized_risk_classes"] == []
     finally:
         pause_driver.set_auto_approve(old_auto)
         dc.set_bypass_mode(old_bypass)

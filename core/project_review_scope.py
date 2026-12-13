@@ -1,13 +1,16 @@
-"""Bind the object of a project synthesis before dispatching its reviewer."""
+"""Bind the actual project or working-file subject before dispatching its reviewer."""
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tarfile
 import zipfile
 from pathlib import Path
 
 from core import materials
+from core.paths import home
+from shared.lib.filelock import exclusive
 from core.artifact_capabilities import save_typed_artifact
 from core.ledger import sha256_text
 
@@ -86,6 +89,59 @@ def manuscript_review_options(state, manuscripts):
                         "continue its existing Writing author to recover or register the current files."}
 
 
+def bind_focused(state, inputs, forwarded=None):
+    """A coordinator can request an opinion on a saved record or a specific working note."""
+    from core.project_workspace import ordinary_workspace_file
+    from shared.lib.filesystem import open_regular_input
+
+    inputs = dict(inputs)
+    target = inputs.get("artifact_id") or inputs.get("review_target")
+    selected = forwarded or inputs.get("selected_input_ids") or []
+    if not target and len(selected) == 1:
+        target = selected[0]
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("Select the object of this review before dispatch. Set node_inputs.artifact_id "
+                         "to its saved record, or node_inputs.review_target to the project-relative "
+                         "path of the working text. Other files in the task are supporting evidence.")
+    aid = state.resolve_artifact_id(target)
+    if not aid:
+        if inputs.get("review_target") != target or inputs.get("artifact_id"):
+            raise ValueError("The selected artifact does not exist. For a working text, supply its "
+                             "project-relative path in node_inputs.review_target.")
+        root = Path(state.project_worktree).resolve()
+        path = root / target
+        if Path(target).is_absolute() or not ordinary_workspace_file(root, path, source=True):
+            raise ValueError("Select a readable project-relative working text as the review_target.")
+        with os.fdopen(open_regular_input(path), "rb") as source:
+            before = os.fstat(source.fileno())
+            try:
+                content = source.read().decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("For a binary document select its registered artifact or uploaded original.") from exc
+            after = os.fstat(source.fileno())
+            if (before.st_size, before.st_ctime_ns, before.st_mtime_ns) != (after.st_size, after.st_ctime_ns, after.st_mtime_ns):
+                raise ValueError("The working file changed while it was being read. Select the current version again.")
+        if not content.strip() or "\x00" in content:
+            raise ValueError("The review_target must contain reviewable text.")
+        relative = path.relative_to(root).as_posix()
+        name = sha256_text(json.dumps([relative, sha256_text(content)]))
+
+        with exclusive(home() / "locks" / "material-review" / name):
+            aid = "review_input__" + name
+            existing = state.read_artifact(aid)
+            if existing is None:
+                aid = state.save_artifact("review_input", name, content,
+                                          metadata={"reviewed_working_path": relative})["id"]
+            elif existing.get("content") != content or (existing.get("metadata") or {}).get("reviewed_working_path") != relative:
+                raise ValueError("The saved review input conflicts with the selected working file.")
+    record = state.read_artifact(aid)
+    if not record:
+        raise ValueError("The selected review record is unavailable.")
+    inputs["artifact_id"] = aid
+    inputs["review_subject"] = _identity(aid, record)
+    return bind(state, inputs, selected)
+
+
 def bind(state, inputs, forwarded=None):
     """Bind the selected native subject or uploaded originals. Forwarded records provide context."""
     inputs = dict(inputs)
@@ -124,8 +180,6 @@ def bind(state, inputs, forwarded=None):
         content = json.dumps({"scope": "uploaded_originals", "sources": sources}, ensure_ascii=False, sort_keys=True)
         name = "intake_" + sha256_text(content)[:48]
         aid = SCOPE_TYPE + "__" + name
-        from core.paths import home
-        from shared.lib.filelock import exclusive
         with exclusive(home() / "locks" / "material-review" / name):
             current = state.read_artifact(aid)
             if current is None:

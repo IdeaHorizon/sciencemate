@@ -310,6 +310,7 @@ async def spawn_and_wait(
     sandbox_environment: "dict[str, str] | None" = None,
     sandbox_home: str = "host",
     sandbox_ephemeral: bool = False,
+    sandbox_private_cache: bool = False,
     owner_action_id: str | None = None,
 ) -> tuple[str, int | None, bytes, bytes]:
     """起子进程并等它**退出**。返回 (status, returncode, stdout, stderr)。
@@ -384,6 +385,7 @@ async def spawn_and_wait(
                 network_access=bool(network_access),
                 capabilities=frozenset({"gpu_runtime"}) if lease is not None else frozenset(),
                 ephemeral=bool(sandbox_ephemeral),
+                private_cache=sandbox_private_cache,
             )
             # 这条 run 跑在什么墙后面 —— 第一条命令之前记一次，进 transcript。
             # 记账层永不杀轮：记不上吵一声，命令照起（墙在 prepare 里，不在账本里）。

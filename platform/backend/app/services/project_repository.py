@@ -2368,6 +2368,7 @@ class GitProjectRepository:
         run_id: str,
         workspace_prefix: str,
         paths: list[str],
+        root_file_hashes: dict[str, str] | None = None,
     ) -> CheckpointSelection:
         node_type = NODE_TYPE_ALIASES.get(node_type, node_type)
         canonical = self.project_path(project_id)
@@ -2414,8 +2415,9 @@ class GitProjectRepository:
             parsed = PurePosixPath(relative)
             candidate = root / relative
             if not any(parsed.is_relative_to(prefix) for prefix in prefixes):
-                if not (policy_node == "orchestrator" and len(parsed.parts) == 1
-                        and candidate.is_file() and harness_module("core.project_workspace").ordinary_project_root_file(root, candidate)):
+                if not (policy_node == "orchestrator" and candidate.is_file()
+                        and (len(parsed.parts) == 1 or relative in (root_file_hashes or {}))
+                        and harness_module("core.project_workspace").ordinary_workspace_file(root, candidate)):
                     raise ProjectRepositoryError(
                         f"Node workspace change escaped its owned Project directory: {relative}"
                     )
@@ -2615,14 +2617,21 @@ class GitProjectRepository:
                 continue
             sha, committer_email, body = parts[0], parts[1], parts[2]
             descriptor = root / ".research/workspace.json"
-            attributed = f"Session-ID: {session_id}" in body
+            attributed = f"Session-ID: {session_id}" in body if session_id else False
             if descriptor.is_file():
                 workspace_id = json.loads(descriptor.read_text())["workspace_id"]
                 catalogue_path = json.loads(descriptor.read_text()).get("runtime_catalogue")
                 bindings = json.loads(Path(catalogue_path).read_text()).get("sessions", {}) if catalogue_path else {}
-                attributed = (f"Workspace-ID: {workspace_id}" in body or any(
-                    f"Session-ID: {actor}" in body and binding["workspace_id"] == workspace_id
-                    for actor, binding in bindings.items()))
+                attributed = (
+                    f"Workspace-ID: {workspace_id}" in body
+                    or (workspace_id == "primary" and "Operation-ID: " in body)
+                    or any(
+                        f"Session-ID: {actor}" in body and binding["workspace_id"] == workspace_id
+                        for actor, binding in bindings.items()
+                    )
+                )
+            elif "Operation-ID: " in body or "Workspace-ID: primary" in body:
+                attributed = True
             platform_made = committer_email == self.PLATFORM_COMMITTER_EMAIL and attributed
             if not platform_made:
                 foreign.append(f"{sha[:12]} by {committer_email or '<unknown>'}")
@@ -2768,12 +2777,13 @@ class GitProjectRepository:
                 run_id=run_id,
                 workspace_prefix=workspace_prefix,
                 paths=paths,
+                root_file_hashes=root_file_hashes,
             )
             safe_paths = list(selection.paths)
             root_blobs = {}
             if node_type in {"orchestrator", "_orchestrator"}:
                 for name in selection.paths:
-                    if name == workspace_prefix or len(PurePosixPath(name).parts) != 1:
+                    if PurePosixPath(name).is_relative_to(PurePosixPath(workspace_prefix)):
                         continue
                     blob = self._root_delivery_blob(root, name, (root_file_hashes or {}).get(name))
                     if blob:
@@ -2909,7 +2919,8 @@ class GitProjectRepository:
         if not expected_digest:
             return None
         target = root / name
-        with target.open("rb") as stream:
+        open_input = harness_module("shared.lib.filesystem").open_regular_input
+        with os.fdopen(open_input(target), "rb") as stream:
             mode = "100755" if os.fstat(stream.fileno()).st_mode & 0o100 else "100644"
             data = stream.read(settings.project_git_max_blob_bytes + 1)
         if len(data) > settings.project_git_max_blob_bytes or hashlib.sha256(data).hexdigest() != expected_digest:
@@ -2955,6 +2966,7 @@ class GitProjectRepository:
         if any(PurePosixPath(path).parts[0] not in allowed_roots for path in safe_files):
             raise ProjectRepositoryError("Project metadata update escaped governed roots")
         with self._project_lock(project_id):
+            self._configure_identity(repo)
             existing = self._git(
                 repo,
                 "log",
@@ -2970,23 +2982,67 @@ class GitProjectRepository:
                 return existing.splitlines()[0]
             head = self._git(repo, "rev-parse", DEFAULT_BRANCH)
             if head != expected_main_commit:
-                raise ProjectRepositoryError("Project Git head changed during metadata update")
-            if self._git(repo, "status", "--porcelain"):
-                raise ProjectRepositoryError("Canonical Project worktree is not clean")
-            for relative, content in safe_files.items():
-                self._write(repo, relative, content)
-            self._git(repo, "add", "--", *safe_files)
-            if not self._git(repo, "diff", "--cached", "--name-only"):
+                foreign = self._commits_not_made_by_platform(
+                    repo, expected=expected_main_commit, current=head, session_id=""
+                )
+                if foreign:
+                    raise ProjectRepositoryError("Project Git head changed during metadata update")
+            import tempfile
+
+            blobs: dict[str, str] = {}
+            with tempfile.TemporaryDirectory(prefix="project-governance-") as directory:
+                index_env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+                self._git(repo, "read-tree", head, env=index_env)
+                for relative, content in safe_files.items():
+                    blob = self._git_binary(
+                        repo, "hash-object", "-w", "--stdin", data=content.encode("utf-8")
+                    )
+                    if blob.returncode:
+                        raise ProjectRepositoryError("Could not store project metadata blob")
+                    oid = blob.stdout.decode("ascii").strip()
+                    blobs[relative] = oid
+                    self._git(
+                        repo,
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        f"100644,{oid},{relative}",
+                        env=index_env,
+                    )
+                tree = self._git(repo, "write-tree", env=index_env)
+            current_tree = self._git(repo, "rev-parse", f"{head}^{{tree}}")
+            if tree == current_tree:
                 return head
-            self._git(
+            trailers = (
+                f"Operation-ID: {operation_id}\n"
+                f"Actor-ID: {actor_id}\n"
+                "Workspace-ID: primary"
+            )
+            new_commit = self._git(
                 repo,
-                "commit",
+                "commit-tree",
+                tree,
+                "-p",
+                head,
                 "-m",
                 message[:500],
                 "-m",
-                f"Operation-ID: {operation_id}\nActor-ID: {actor_id}",
+                trailers,
             )
-            return self._git(repo, "rev-parse", "HEAD")
+            self._git(repo, "update-ref", f"refs/heads/{DEFAULT_BRANCH}", new_commit, head)
+            symbolic_head = self._git(repo, "symbolic-ref", "-q", "HEAD", check=False)
+            if symbolic_head == f"refs/heads/{DEFAULT_BRANCH}":
+                for relative, content in safe_files.items():
+                    self._write(repo, relative, content)
+                    oid = blobs[relative]
+                    self._git(
+                        repo,
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        f"100644,{oid},{relative}",
+                    )
+            return new_commit
 
     def publish_linear(
         self,

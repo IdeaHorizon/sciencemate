@@ -107,6 +107,7 @@ def measure_with_tex(
     估窄了会挤 —— 与原估算器同一个安全方向。
     """
 
+    from core import execution_target
     from shared.tools.library import latex
 
     wanted = sorted({(str(text or ""), round(float(size), 2)) for text, size in items})
@@ -119,10 +120,14 @@ def measure_with_tex(
             "no TeX engine on this host (" + " / ".join(latex.absent_compilers())
             + " not found); box sizes are estimated, not measured"
         )
-    compiler, binary = latex._resolve_compiler()
+    target = execution_target.current()
+    if target.kind == "wsl":
+        compiler, binary = target.spec, target.spec
+    else:
+        compiler, binary = latex._resolve_compiler()
 
     key = hashlib.sha256(
-        (binary + "\n--\n" + preamble + "\n--\n" + repr(wanted)).encode("utf-8")
+        (target.spec + "\n--\n" + binary + "\n--\n" + preamble + "\n--\n" + repr(wanted)).encode("utf-8")
     ).hexdigest()
     if key in _MEMO:
         return dict(_MEMO[key]), f"measured by {compiler} (cached)"

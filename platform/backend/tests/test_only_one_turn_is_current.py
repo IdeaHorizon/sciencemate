@@ -27,13 +27,16 @@ summary。而"当前这一轮"的判据是"顶层 run 里 `updated_at` 最新的
 """
 from __future__ import annotations
 
-import inspect
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 
 from app.config import settings
 from app.models.execution import Run, RunStatus, SessionProjection
-from app.services import sessions as sessions_service
+from app.models.project import Project
+from app.models.user import User
+from app.services.sessions import session_execution_view
 
 
 def _run(run_id: str, status: str, *, parent: str | None = None) -> Run:
@@ -44,33 +47,34 @@ def _run(run_id: str, status: str, *, parent: str | None = None) -> Run:
     )
 
 
-def test_the_current_turn_is_the_last_one_started() -> None:
-    """判据钉在 `started_at` 上，不许回到 `updated_at`。
-
-    只扫**唯一那份 view 生产者**里挑 `current_run` 的那一句 —— 别的地方按
-    `updated_at` 排序是正当的（"最近动过的"确实是个合法问题）。
-
-    2026-09-01：这段代码从 `session_response` 搬进了 `session_execution_view`
-    （REST payload 与流式终帧从此共用同一份局面）。判据跟着搬，不是放宽。
-    """
-    source = inspect.getsource(sessions_service.session_execution_view)
-    marker = "current_run = await db.scalar("
-    assert marker in source, "view 生产者不再自己挑当前一轮了？先看它搬去哪了"
-    block = source[source.index(marker):]
-    block = block[: block.index(")\n", block.index("limit(1)"))]
-    assert "Run.started_at" in block, (
-        "当前一轮必须问 started_at —— updated_at 回答的是「谁最近被写过」，"
-        "而被顶掉的尸体会一直被触碰"
+@pytest.mark.asyncio
+async def test_the_current_turn_is_the_last_one_started(db_session) -> None:
+    user = User(id=str(uuid4()))
+    project = Project(id=str(uuid4()), owner_id=user.id)
+    session = SessionProjection(
+        tenant_id=settings.runtime_tenant_id, workspace_id="w",
+        project_id=project.id, session_id="s", title="Current turn",
     )
-    assert "Run.updated_at" not in block, (
-        "updated_at 又回来了：被顶掉的旧 run 会稳定赢下这个排序（e46448f0 实测）"
-    )
+    first = datetime(2026, 8, 23, 13, tzinfo=UTC)
+    old = _run("old", RunStatus.COMPLETED.value)
+    current = _run("current", RunStatus.COMPLETED.value)
+    child = _run("child", RunStatus.COMPLETED.value, parent=current.id)
+    for run in (old, current, child):
+        run.project_id = project.id
+    current.started_at = current.updated_at = first + timedelta(minutes=1)
+    old.started_at = first
+    old.updated_at = first + timedelta(minutes=2)
+    child.started_at = child.updated_at = first + timedelta(minutes=3)
+    db_session.add_all([session, old, current, child])
+    await db_session.flush()
+
+    owner, _, view = await session_execution_view(db_session, user=user, project=project, session=session)
+    assert owner.id == view["runId"] == current.id
 
 
 @pytest.mark.asyncio
 async def test_a_new_turn_ends_the_previous_one(db_engine) -> None:
     """新的顶层 run 一开跑，上一轮（含它的子孙）立刻收终态。"""
-    from datetime import UTC, datetime
 
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -124,7 +128,6 @@ async def test_a_new_turn_ends_the_previous_one(db_engine) -> None:
 @pytest.mark.asyncio
 async def test_a_late_run_started_never_kills_the_live_turn(db_engine) -> None:
     """迟到的补摄取不能把真正在跑的那条判死 —— 只顶掉**更早开始**的。"""
-    from datetime import UTC, datetime
 
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import async_sessionmaker

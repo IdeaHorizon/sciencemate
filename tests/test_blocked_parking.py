@@ -10,6 +10,8 @@ blocked = 停靠 + 按退避复查 + BLOCKED.md 呼救。人工介入能加速�
 """
 from __future__ import annotations
 
+from coordinator_turn_fixture import settle
+
 import asyncio
 
 import pytest
@@ -29,6 +31,7 @@ BLOCKED_REPLY = ("16 次尝试每次死在不同的框架问题上，需要 fram
 def _state(tmp_path):
     st = chat_mod._make_or_load_orchestrator_state(None, tmp_path)
     st.hook_state.update(continuous_loop=True, continuous_phase="running")
+    settle(st, observation=True)
     return st
 
 
@@ -77,6 +80,7 @@ def test_probe_interval_backs_off_and_caps(tmp_path):
 def test_agent_sets_its_own_probe_interval(tmp_path):
     """agent 可以自定复查间隔 —— 只有它知道等的是什么。"""
     st = _state(tmp_path)
+    settle(st, observation=True, seconds=7200)
     _, d = chat_mod._continuous_followup(
         st, "等 HPC 队列。\nCONTINUOUS_STATUS: blocked check_in=7200",
         reason="turn_finished")
@@ -89,6 +93,7 @@ def test_unblocking_stamps_resolution(tmp_path):
     chat_mod._continuous_followup(st, BLOCKED_REPLY, reason="turn_finished")
     assert st.hook_state.get("continuous_blocked_probes") == 1
 
+    settle(st, observation=False)
     chat_mod._continuous_followup(
         st, "端点恢复了，继续推进。\nCONTINUOUS_STATUS: continue",
         reason="turn_finished")
@@ -102,6 +107,7 @@ def test_unblocking_stamps_resolution(tmp_path):
 def test_complete_is_still_terminal(tmp_path):
     """别把唯一合法的终态也改没了。"""
     st = _state(tmp_path)
+    settle(st)
     prompt, _ = chat_mod._continuous_followup(
         st, "交付物齐全。\nCONTINUOUS_STATUS: complete", reason="turn_finished")
     assert prompt is None
@@ -131,23 +137,16 @@ def test_long_probe_delay_is_interruptible(tmp_path):
     assert elapsed < 10, f"必须秒级中断，实际 {elapsed:.1f}s（复查间隔是 1800s）"
 
 
-# ── 零产出截断归 infra 账 ───────────────────────────────────────────────────
+@pytest.mark.parametrize("text,detail", [
+    ("", "zero_output_truncation"), ("partial", "partial_output_truncation"),
+])
+def test_output_limit_is_not_a_blank_stop_or_a_retryable_transport_error(text, detail):
+    from core.agent_loop import LoopResult
+    from core.executor import _classify_incomplete_failure_detail
+    from shared.tools.run_node import _is_retryable_infra_failure
 
-def test_zero_output_truncation_is_infra_not_node_failure():
-    """连续撞满预算零产出 = provider 瞬态故障（判决性重放证明），归 infra 账。
-
-    infra 类 run：派发层机械重派（换个时刻本身就是对瞬态故障的有效扰动），
-    不进节点的卡死统计。
-    """
-    from shared.tools.run_node import _INFRA_FAILURE_CATEGORIES
-
-    assert "provider_tool_call_protocol_error" in _INFRA_FAILURE_CATEGORIES
-    # 归类接线：hook_state 标记 → executor 写 FAILURE_CATEGORY_PROTOCOL
-    import inspect
-
-    from core import executor
-    src = inspect.getsource(executor)
-    assert "_zero_output_truncation" in src, "executor 必须消费零产出标记"
-    from core import agent_loop
-    src2 = inspect.getsource(agent_loop)
-    assert "_zero_output_truncation" in src2, "agent_loop 必须打零产出标记"
+    result = LoopResult(final_text=text, turns=3, status="incomplete", terminal_cause="output_limit")
+    category, cause = _classify_incomplete_failure_detail(result, missing_required_outputs=["log"])
+    assert (category, cause) == ("output_limit", detail)
+    assert not _is_retryable_infra_failure(dict(status=result.status, failure_category=category,
+                                                 produced_artifact_types=[]))

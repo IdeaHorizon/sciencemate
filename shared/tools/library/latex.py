@@ -500,10 +500,19 @@ def _launch_failure(
     if run.execution_target:
         missing = run.toolchain_missing
         program = run.commands[-1][0] if run.commands else run.argv0
+        recovery = (
+            f"在执行目标 {run.execution_target} 内安装 Linux 原生 TeX 工具链（如 `sudo apt install texlive-xetex latexmk biber`），"
+            "或将项目执行目标切换回已安装编译器的环境；不要改写稿件内容或改派 Experiment 代替 Writing 出稿。"
+            if missing
+            else f"检查执行目标 {run.execution_target} 中 {program} 的受管启动日志（stderr_tail）；"
+                 "这是执行环境/隔离启动故障，不是稿件源码错误。"
+        )
         return _error(
             f"{run.execution_target} 未找到所选 TeX 工具链（需要 {program}）。" if missing
             else f"{run.execution_target} 无法启动 {program}，请查看受管执行回执。",
             error_code=_errs.TOOLCHAIN_MISSING if missing else _errs.COMMAND_FAILED,
+            blocker_owner="environment",
+            recovery=recovery,
             stderr_tail=stderr_text[-1500:],
             execution_target=run.execution_target,
             **common,
@@ -518,6 +527,7 @@ def _launch_failure(
                 f"已检测到 TeX 引擎 {', '.join(engines)}；本次所需程序 {failed!r} 未能启动。"
                 "这是所选引擎或参考文献依赖缺失，不能解释为机器没有 LaTeX。",
                 error_code=_errs.TOOLCHAIN_MISSING,
+                blocker_owner="environment",
                 recovery=f"在同一 TeX 发行版中安装或修复 {failed}，保留稿件与文献后端后重新编译。",
                 available_engines=engines, missing_program=failed,
                 stderr_tail=tail, **common,
@@ -529,6 +539,7 @@ def _launch_failure(
             "**这与稿件内容无关**——改 LaTeX 源码不会让它变好，重试也不会。"
             "把这一条当作环境 blocker 上报，别继续尝试编译。",
             error_code=_errs.TOOLCHAIN_MISSING,
+            blocker_owner="environment",
             recovery="需要在运行 harness 的机器上装 LaTeX："
                      "Linux `apt install texlive-full latexmk`，"
                      "或把 tectonic 放进 PATH。装好后重新编译即可。",
@@ -540,6 +551,7 @@ def _launch_failure(
         f"编译器 {run.argv0!r} 没能启动（隔离后端/沙箱问题，不是稿件问题）："
         + (tail.strip().splitlines() or [""])[-1][:300],
         error_code=_errs.COMMAND_FAILED,
+        blocker_owner="environment",
         recovery="这是平台侧的执行环境故障，改稿件无用；请把 stderr_tail 交给平台维护者。",
         available_compilers=[n for n in _COMPILERS if n not in absent],
         stderr_tail=tail,
@@ -720,13 +732,14 @@ async def run_tex(
         stderr_parts.append(stderr)
         return status, returncode
 
+    wsl_programs: dict[str, str] = {}
     if target.kind == "wsl":
         if host_tools is not None:
             return CompileRun("spawn_failed", None, [], b"",
                               b"The execution target changed after host TeX selection.",
                               host_tools.kind, host_tools.binary,
                               workdir=str(compile_dir), execution_target=target.spec)
-        names = (*_COMPILERS, *_TEX_ENGINES)
+        names = (*_COMPILERS, *_TEX_ENGINES, "biber", "bibtex")
         probe = [
             "python3", "-I", "-c",
             "import json, os, shutil, sys; "
@@ -754,6 +767,7 @@ async def run_tex(
             if isinstance((path := observed.get(name)), str)
             and path.startswith("/") and not path.lower().endswith(".exe")
         }
+        wsl_programs = programs
         kind, binary = _resolve_compiler(engine, which=programs.get)
         if kind not in programs:
             return CompileRun("spawn_failed", None, [], b"", b"", kind, binary,
@@ -799,7 +813,11 @@ async def run_tex(
                 # biblatex compatibility. Never silently rewrite the manuscript.
                 # Every pass uses the same PATH, including helpers started by
                 # latexmk, tectonic, or the selected engine itself.
-                helper_binary = host_tools.helper(helper) if host_tools and target.kind != "wsl" else None
+                helper_binary = (
+                    wsl_programs.get(helper)
+                    if target.kind == "wsl"
+                    else (host_tools.helper(helper) if host_tools else None)
+                )
                 status, returncode = await run([helper_binary or helper, Path(tex_name).stem])
             # Cross-references and bibliography need repeated TeX passes. Bound
             # convergence by the same deadline and record every actual command.

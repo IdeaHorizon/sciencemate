@@ -229,6 +229,11 @@ class CommandSpec:
     #: （linux 的 ``gpu_runtime``：``/proc`` 可写，CUDA 运行时要写线程名，#1174）；不批不开。
     capabilities: frozenset[str] = frozenset()
     ephemeral: bool = False
+    private_cache: bool = False
+
+    @property
+    def persistent_cache(self) -> bool:
+        return not (self.ephemeral or self.private_cache)
 
     def __post_init__(self) -> None:
         if not self.argv or any(not isinstance(part, str) or "\x00" in part for part in self.argv):

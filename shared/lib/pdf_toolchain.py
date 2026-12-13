@@ -474,6 +474,8 @@ def describe(record: dict[str, Any] | None) -> str:
     tools = ident.get("compiler") or "?"
     if ident.get("compiler") == "tectonic":
         tools += " + biber" if ident.get("biber") else "（没有 biber）"
+    if ident.get("execution_target"):
+        tools += f" @ {ident['execution_target']}"
     if record.get("works"):
         return f"{WHAT}：实测可用（{tools}）。"
     return (f"{WHAT}：实测**不可用**（{tools}）—— {record.get('reason') or '原因没留下'}。"

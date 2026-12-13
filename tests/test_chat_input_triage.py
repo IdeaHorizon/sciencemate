@@ -74,13 +74,13 @@ def test_long_paste_gets_data_frame(tmp_path):
 
 # ── 3) 多意图提示 ────────────────────────────────────────────────────────────
 
-def test_multi_intent_hint_injected(tmp_path):
+def test_conjunctions_do_not_inject_a_task_workflow(tmp_path):
     state = _state(tmp_path)
     messages: list[LLMMessage] = []
     chat_mod._preprocess_user_input(
         state, messages,
         "先停掉现在的实验，另外帮我查一下 LJ 截断的最佳实践，顺便看看 proposal 队列")
-    assert any("多个独立请求" in (m.content or "") for m in messages)
+    assert not any("多个独立请求" in (m.content or "") for m in messages)
 
 
 def test_single_intent_no_hint(tmp_path):

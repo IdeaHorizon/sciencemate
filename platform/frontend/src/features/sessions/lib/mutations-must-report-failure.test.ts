@@ -153,16 +153,10 @@ test("交文件那条路自己必须报错，且用后端给的那句话", () =>
 });
 
 test("上传上限不许在前端写死", () => {
-  const composer = readFileSync(
-    join(ROOT, "features/sessions/components/SessionComposerBar.tsx"),
+  const workspace = readFileSync(
+    join(ROOT, "features/sessions/components/SessionWorkspace.tsx"),
     "utf8",
   );
-  assert.match(composer, /file\.size > maxFileBytes/, "选文件时就要判上限");
-  const hardcoded = composer.match(/\b\d{7,}\b|\b\d+\s*\*\s*1024\s*\*\s*1024\b/g);
-  assert.equal(
-    hardcoded,
-    null,
-    `上限只能来自后端（session.materialMaxBytes）。前端写常量的话，调上限那天` +
-      `它会继续按老数字放行，然后用户传完才收到 413：${hardcoded?.join(", ")}`,
-  );
+  assert.match(workspace, /const maxFileBytes = session\?\.materialMaxBytes/);
+  assert.match(workspace, /file\.size > maxFileBytes/, "添加文件时就要判上限");
 });

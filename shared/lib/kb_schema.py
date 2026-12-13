@@ -499,7 +499,7 @@ _FIELDS: dict[str, dict[str, set[str]]] = {
         },
         "derived": {
             "subject_concept_id", "mentioned_concept_ids",
-            "support_count", "verdict_at", "verdict_reasoning",
+            "support_count", "verdict_at", "verdict_reasoning", "research_judgment",
             "tested_by_experiment_ids", "supporting_claim_ids",
             "refuting_claim_ids",
             # ── 知识卡草稿区（原「承重层」，2026-08-21 合并）───────────────

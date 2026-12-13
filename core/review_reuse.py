@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import ntpath
 import os
 import re
 import stat
@@ -18,67 +17,10 @@ from typing import Any
 
 ROLES = ("proof", "data", "definitions", "criteria", "use")
 STATUSES = ("verified", "carried_forward", "reopened", "unverified")
-_WINDOWS = os.name == "nt"
-
-
-def _windows_fd_path(fd: int) -> str:
-    """Query the opened handle, not its potentially replaced input pathname."""
-    import ctypes
-    from ctypes import wintypes
-    from msvcrt import get_osfhandle
-
-    # https://learn.microsoft.com/windows/win32/api/fileapi/
-    # nf-fileapi-getfinalpathnamebyhandlew (normalized DOS/UNC path, flags=0).
-    query = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
-    query.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
-    query.restype = wintypes.DWORD
-    handle = get_osfhandle(fd)
-    size = 512
-    while True:
-        buffer = ctypes.create_unicode_buffer(size)
-        length = query(handle, buffer, size, 0)
-        if not length:
-            raise ctypes.WinError(ctypes.get_last_error())
-        if length < size:
-            return buffer.value
-        size = length + 1
-
-
-def _windows_path_key(path: str) -> str:
-    if path.startswith("\\\\?\\UNC\\"):
-        path = "\\\\" + path[8:]
-    elif path.startswith("\\\\?\\"):
-        path = path[4:]
-    return ntpath.normcase(ntpath.normpath(path))
-
-
-def _open_dependency(path: Path) -> int:
-    """No bytes are read until this exact descriptor is verified."""
-    if _WINDOWS:
-        fd = os.open(path, os.O_RDONLY | os.O_BINARY)
-        try:
-            if _windows_path_key(_windows_fd_path(fd)) != _windows_path_key(str(path)):
-                raise ValueError("dependency opened handle escaped its validated path")
-            return fd
-        except BaseException:
-            os.close(fd)
-            raise
-    # Walk from a stable filesystem root. O_NOFOLLOW on *every* component
-    # closes parent-directory symlink/ABA windows, not only leaf substitution.
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(path.anchor, directory_flags)
-    try:
-        for part in path.parts[1:-1]:
-            child = os.open(part, directory_flags, dir_fd=parent)
-            os.close(parent)
-            parent = child
-        return os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    finally:
-        os.close(parent)
-
 
 def _file_hash(path: Path) -> str:
-    fd = _open_dependency(path)
+    from shared.lib.filesystem import open_regular_input
+    fd = open_regular_input(path)
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode):
@@ -145,6 +87,40 @@ def _question(record: dict, question_id: str) -> dict:
     if len(found) != 1:
         raise ValueError(f"missing or ambiguous question identity: {question_id}")
     return found[0]
+
+
+def _question_lineage(row: dict) -> dict | None:
+    """Extract optional provenance identity (canonical_id / origin_question_ids) for a question."""
+    lineage: dict[str, Any] = {}
+    canonical = row.get("canonical_id")
+    if isinstance(canonical, str) and canonical.strip():
+        lineage["canonical_id"] = canonical.strip()
+    origins = row.get("origin_question_ids")
+    if isinstance(origins, list):
+        cleaned = sorted({str(item).strip() for item in origins if isinstance(item, str) and item.strip()})
+        if cleaned:
+            lineage["origin_question_ids"] = cleaned
+    return lineage or None
+
+
+def _has_recycled_question_collision(record: dict, question_id: str, row: dict) -> bool:
+    """Detect when another hypothesis claims this question_id as its origin while this row changed lineage."""
+    own_lineage = _question_lineage(row) or {}
+    own_origins = set(own_lineage.get("origin_question_ids") or ())
+    if own_origins and question_id not in own_origins:
+        return True
+    rows = (record.get("metadata") or {}).get("hypotheses") or []
+    for other in rows:
+        if not isinstance(other, dict) or other.get("id") == question_id:
+            continue
+        other_lineage = _question_lineage(other) or {}
+        if question_id in (other_lineage.get("origin_question_ids") or ()):
+            # Another question claims our current label as its upstream origin:
+            # unless our own row explicitly preserves itself as an origin (e.g. split Q1 -> Q1, Q1b),
+            # the label was recycled for a different question.
+            if question_id not in own_origins:
+                return True
+    return False
 
 
 def _selected(record: dict, reference: dict) -> Any:
@@ -259,6 +235,7 @@ def snapshot(
             checked.append(_dependency(state, {"role": "data", "path": evidence}))
     comparable = [{k: v for k, v in item.items() if k != "version"} for item in checked]
     comparable.sort(key=lambda item: json.dumps(item, sort_keys=True))
+    lineage = _question_lineage(row)
     binding = {
         "binding_version": 1,
         "scope": _scope(state),
@@ -268,12 +245,14 @@ def snapshot(
         "intended_use": intended_use.strip(),
         "standards": standards,
         "dependencies": comparable,
+        **({"question_lineage": lineage} if lineage else {}),
     }
     return {
         **binding,
         "subject_version": subject["version"],
         "subject_content_hash": subject["content_hash"],
         "dependency_versions": checked,
+        "recycled_question_collision": _has_recycled_question_collision(subject, question_id, row),
         "fingerprint": _hash(binding),
     }
 
@@ -416,6 +395,10 @@ def assess(state, subject_id: str, prior: dict, *, propagate_io_errors: bool = F
         return {**result, "status": "reopened", "reasons": [str(exc)]}
     old = prior.get("snapshot") or {}
     reasons = []
+    if old.get("question_lineage") != current.get("question_lineage") or current.get(
+        "recycled_question_collision"
+    ):
+        reasons.append("question identity remapped/renumbered")
     for key in ("question_hash", "standards", "intended_use", "scope"):
         if old.get(key) != current.get(key):
             reasons.append(f"{key} changed")

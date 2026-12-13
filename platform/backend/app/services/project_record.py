@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.project import Project, ProjectConfig, ProjectMembership
+from app.models.project import AUTOMATIC_MODES, Project, ProjectConfig, ProjectMembership
 from app.models.resource import ProjectResource
 from app.models.user import User
 from app.services.user_interface import language_for, said_of
@@ -111,7 +111,7 @@ async def commit_project_record(
                 "default_branch": "main",
                 "publication_mode": (
                     "continuous"
-                    if config and config.operation_mode.value == "autonomous"
+                    if config and config.operation_mode in AUTOMATIC_MODES
                     else "interactive"
                 ),
             }
@@ -168,9 +168,15 @@ async def commit_project_record(
     except ProjectRepositoryError as exc:
         raise HTTPException(
             status_code=409,
-            detail={"code": "project_governance_commit_failed", "message": said_of(
-                exc, language_for(user), otherwise={
-                    "zh": "保存项目设置失败，请稍后重试。", "en": "Could not save the project settings. Try again later."})},
+            detail={
+                "code": "project_governance_commit_failed",
+                "message": said_of(
+                    exc, language_for(user), otherwise={
+                        "zh": "保存项目设置失败，请稍后重试。",
+                        "en": "Could not save the project settings. Try again later.",
+                    },
+                ),
+            },
         ) from exc
     if commit == git_base_commit:
         # 什么都没变 —— `commit_main_files` 幂等返回同一个 sha。

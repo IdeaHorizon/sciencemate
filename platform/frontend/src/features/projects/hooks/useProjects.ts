@@ -4,7 +4,7 @@ import { skipToken, useQuery, useMutation, useQueryClient } from "@tanstack/reac
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import { useT } from "@/shared/i18n";
-import { pushError, pushSuccess } from "@/stores/notification";
+import { pushError } from "@/stores/notification";
 
 /**
  * 我的项目 —— 自己建的、是成员的（服务器的 `GET /projects/` 只答这些，管理员也一样）。
@@ -56,6 +56,48 @@ export function useDeleteProject() {
     },
     onError: (err) =>
       pushError(err instanceof Error ? err.message : t({ zh: "删除失败", en: "Delete failed" })),
+  });
+}
+
+export function useRenameProject() {
+  const qc = useQueryClient();
+  const t = useT();
+  return useMutation({
+    mutationFn: ({ id, name }: { id: string; name: string }) => api.updateProject(id, { name }),
+    onSuccess: (updated) => {
+      void qc.invalidateQueries({ queryKey: qk.projects() });
+      void qc.invalidateQueries({ queryKey: qk.project(updated.id) });
+    },
+    onError: (err) =>
+      pushError(err instanceof Error ? err.message : t({ zh: "重命名项目失败", en: "Could not rename project" })),
+  });
+}
+
+export function useArchiveProject() {
+  const qc = useQueryClient();
+  const t = useT();
+  return useMutation({
+    mutationFn: (id: string) => api.archiveProject(id),
+    onSuccess: (updated) => {
+      void qc.invalidateQueries({ queryKey: qk.projects() });
+      void qc.invalidateQueries({ queryKey: qk.project(updated.id) });
+    },
+    onError: (err) =>
+      pushError(err instanceof Error ? err.message : t({ zh: "归档项目失败", en: "Could not archive project" })),
+  });
+}
+
+export function useRestoreProject() {
+  const qc = useQueryClient();
+  const t = useT();
+  return useMutation({
+    mutationFn: (id: string) => api.restoreProject(id),
+    onSuccess: (updated) => {
+      void qc.invalidateQueries({ queryKey: qk.projects() });
+      void qc.invalidateQueries({ queryKey: qk.project(updated.id) });
+    },
+    onError: (err) =>
+      pushError(err instanceof Error ? err.message : t({ zh: "恢复项目失败", en: "Could not restore project" })),
   });
 }
 

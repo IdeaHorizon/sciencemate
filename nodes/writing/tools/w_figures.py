@@ -28,17 +28,43 @@ def _figure_sources(state: Any, identities: list[str], dossier: dict, file_paths
     hashes = {}
     # A GUI upload is a project file, not necessarily a ledger artifact. Pass
     # a locator plus the identity of its bytes; never forward a path as an ID.
+    _ALLOWED_SOURCE_ROOTS = (
+        "sources",
+        "experiments",
+        "data",
+        "analysis",
+        "derivation",
+        "observation",
+        "literature",
+        "figures",
+    )
     for identity in dict.fromkeys([*file_paths, *identities]):
-        if identity in file_paths or Path(identity).is_absolute() or identity.startswith(("sources/", "sources\\")):
+        norm_id = str(identity).replace("\\", "/")
+        looks_like_path = (
+            identity in file_paths
+            or Path(identity).is_absolute()
+            or "/" in norm_id
+            or ".." in Path(identity).parts
+            or any(norm_id.startswith(f"{prefix}/") for prefix in _ALLOWED_SOURCE_ROOTS)
+        )
+        if looks_like_path:
             from core.secrets import is_sensitive_path
 
             if not root:
                 raise ValueError("Figure source files require a project workspace")
-            path = (root / identity).resolve()
-            if (not path.is_relative_to(root.resolve() / "sources") or is_sensitive_path(path)
+            if ".." in Path(identity).parts:
+                raise ValueError("Figure source paths may not traverse parent directories ('..')")
+            root_resolved = root.resolve()
+            path = (root_resolved / identity).resolve()
+            allowed = any(
+                path.is_relative_to(root_resolved / prefix) for prefix in _ALLOWED_SOURCE_ROOTS
+            )
+            if (not allowed or is_sensitive_path(path)
                     or path.suffix.lower() == ".ref" or not path.is_file()):
-                raise ValueError("Use an uploaded file under sources/ or an existing artifact ID")
-            context.append({"source_path": path.relative_to(root.resolve()).as_posix(),
+                raise ValueError(
+                    "Use a project evidence/source file (e.g. under sources/, experiments/, data/, analysis/) or an existing artifact ID"
+                )
+            context.append({"source_path": path.relative_to(root_resolved).as_posix(),
                             "source_sha256": hash_file(path)[0]})
             continue
         if identity == "user_prompt":

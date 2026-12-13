@@ -592,6 +592,7 @@ async def _update_claim_status(
     evidence_ids: list[str] | None = None,
     hypothesis_id: str | None = None,
     superseded_by_claim_id: str | None = None,
+    research_judgment: dict | None = None,
     **_: Any,
 ) -> dict:
     # reasoning 非空由 parameters_schema 声明（minLength:1），派发口核一次。
@@ -759,6 +760,7 @@ async def _update_claim_status(
             "claims", claim_id,
             status_change=status_change,
             reasoning=reasoning,
+            **({"research_judgment": research_judgment} if research_judgment is not None else {}),
         )
     except ValueError as e:
         return {"status": "error", "error": str(e)}
@@ -821,6 +823,12 @@ async def _update_claim_status(
     return result
 
 
+async def _user_update_claim_status(state, **arguments):
+    # Scientific projections originate in deposited Analysis records.
+    arguments.pop("research_judgment", None)
+    return await _update_claim_status(state, **arguments)
+
+
 register_tool(
     ToolDefinition(
         name="update_claim_status",
@@ -876,7 +884,7 @@ register_tool(
         },
         risk_level="medium",
     ),
-    _update_claim_status,
+    _user_update_claim_status,
 )
 
 
@@ -909,6 +917,9 @@ async def _search_kb(
         return frame_payload(await _kb_overview(state, recent_n=recent_n), via="kb")
     # entity_type / projection 的枚举由 parameters_schema 声明，派发口核一次。
     records = state.list_kb(entity_type, scope_filter=scope)
+    if entity_type == "claims":
+        from core.research_state_reader import current_claim_views
+        records = current_claim_views(state, records)
     # A request for the review queue is an explicit historical/governance read,
     # not an invitation to put these claims back into normal task context.
     review_queue = status_filter == "needs_review"
@@ -957,7 +968,7 @@ async def _search_kb(
 
     from core.knowledge_retrieval import retrieve
     found = retrieve(state, entity_type, query, records=out, limit=limit,
-                     scope=scope, include_invalid=include_invalid or review_queue, conditions=conditions)
+                     scope=scope, include_invalid=include_invalid or review_queue, conditions=conditions, current_view=True)
     out = found["records"]
 
     # 有界投影 + token 预算：保证单次结果与 KB 总量无关（根因修复 2026-07 —— curator
@@ -2483,7 +2494,8 @@ register_tool(
 _VERDICT_TO_CLAIM_STATUS = {
     "supported": "validated",
     "refuted": "refuted",
-    "inconclusive": None,          # 立 claim（open），不翻
+    "inconclusive": None,          # A first inconclusive result remains open.
+    "withdrawn": "needs_review",
 }
 
 
@@ -2536,7 +2548,12 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
     rows = (meta or {}).get("hypotheses") if isinstance(meta, dict) else None
     if not isinstance(rows, list) or not rows:
         return []
-    version = (meta or {}).get("version")
+    from core.research_state_reader import judgment_from_row, version_of
+
+    version = version_of(research_state)
+    if version < 1:
+        state.append_transcript("kb_claim_projection_skipped", reason="source_version_unavailable")
+        return []
 
     selector = meta.get("protocol_version") or {}
     selected = pinned_protocol(state, selector) if selector else None
@@ -2559,18 +2576,6 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
         if bound and not prereg_chunk:
             outcomes.append({**outcome, "action": "skipped", "reason": "selected_version_not_chunked"})
             continue
-        if not proposition or verdict not in _VERDICT_TO_CLAIM_STATUS:
-            # 不带命题的问题没有 claim 可立；withdrawn 等不是裁决。
-            outcome["action"] = "skipped"
-            outcome["reason"] = ("no_proposition" if not proposition
-                                 else f"verdict_{verdict or 'empty'}_not_projected")
-            outcomes.append(outcome)
-            state.append_transcript("kb_claim_projected", **outcome)
-            continue
-
-        # 已存在就不重写：结构化身份 (预注册身份, qid) 唯一，重写同一条会走
-        # merge 路径把 status 按 confidence 重算 —— 一条已 validated 的 claim
-        # 会被自己的投影静默打回 provisional（第一版幂等测试抓到的）。
         existing = next(
             (c for c in state.list_kb("claims")
              if c.get("claim_type") == "hypothesis"
@@ -2579,6 +2584,16 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
                   c.get("working_study_scope") == working_study_scope(state))),
             None,
         )
+        if verdict not in _VERDICT_TO_CLAIM_STATUS or (not existing and (not proposition or verdict == "withdrawn")):
+            outcome.update(action="skipped", reason="no_proposition" if not proposition else f"verdict_{verdict}_not_projected")
+            outcomes.append(outcome)
+            state.append_transcript("kb_claim_projected", **outcome)
+            continue
+        judgment = judgment_from_row(version, selector, row)
+        previous = (existing or {}).get("research_judgment") or {}
+        if previous.get("version", 0) > (version or 0):
+            outcomes.append({**outcome, "action": "skipped", "reason": "newer_judgment"})
+            continue
         criteria = ("\n".join(item.describe() for item in q.closure) if bound else "") or str(row.get("falsification_criteria") or "")
         created = {"status": "success", "id": existing["id"], "created": False} if existing else await write_claim(
             state,
@@ -2607,7 +2622,16 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
 
         target = _VERDICT_TO_CLAIM_STATUS[verdict]
         current = (state.get_kb_record("claims", claim_id) or {}).get("status")
-        if target is None or current == target:
+        if verdict == "inconclusive" and current in {"validated", "provisional", "needs_review"}:
+            target = "needs_review"
+        if previous == judgment:
+            outcome["landed_status"] = current
+            outcomes.append(outcome)
+            state.append_transcript("kb_claim_projected", **outcome)
+            continue
+        if target is None:
+            # The initial open opinion has no scientific status transition.
+            state.update_lifecycle("claims", claim_id, research_judgment=judgment)
             outcome["landed_status"] = current
             outcomes.append(outcome)
             state.append_transcript("kb_claim_projected", **outcome)
@@ -2617,13 +2641,17 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
         note = str(row.get("note") or "").strip()
         flipped = await _update_claim_status(
             state, claim_id=claim_id, new_status=target, hypothesis_id=qid,
-            evidence_ids=evidence_ids,
+            evidence_ids=evidence_ids, research_judgment=judgment,
             reasoning=(f"框架自 research_state v{version} 机械投影："
                        f"{qid}={verdict}。{note}"),
         )
         if flipped.get("status") == "success":
             outcome["action"] = "flipped"
             outcome["landed_status"] = flipped.get("new_status")
+            changed_scope = previous and previous.get("scope_dimensions") != judgment["scope_dimensions"]
+            if verdict in {"withdrawn", "inconclusive"} or changed_scope:
+                from core.kb_edges import propagate_refutation
+                propagate_refutation(state, claim_id, reason=f"research_state v{version}: {verdict}")
             if flipped.get("authority_note"):
                 outcome["authority_note"] = str(flipped["authority_note"])[:600]
         else:

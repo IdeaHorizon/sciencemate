@@ -151,7 +151,7 @@ def test_no_new_tools_were_added():
     from shared.tools.library import runtime_control as rc
     assert "tail_file" not in rc._RC_ACTIONS
     assert set(rc._RC_ACTIONS) == {
-        "inject", "cancel", "list_active", "progress", "jobs", "answer"}
+        "inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later"}
 
 
 def test_every_action_param_is_declared_in_schema():

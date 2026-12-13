@@ -6,7 +6,6 @@ import { usePathname } from "next/navigation";
 import {
   Boxes,
   Cpu,
-  FlaskConical,
   FolderKanban,
   LogOut,
   Newspaper,
@@ -14,12 +13,16 @@ import {
   Settings,
   type LucideIcon,
 } from "lucide-react";
+import { BrandIcon } from "@/shared/BrandIcon";
 import { cn } from "@/shared/ui";
 import { ProjectTree } from "./ProjectTree";
 import { useProjectId } from "@/shared/routing/route-params";
 import { governanceKindLabel, roleLabel, useAuth } from "@/features/auth";
 import { useHasCapability } from "@/features/capabilities";
 import { FirstRun, MissingModelBanner, ProjectGuide } from "@/features/onboarding";
+import { SettingsModal } from "@/features/settings/components/SettingsModal";
+import { ProjectSettingsModal } from "@/features/projects/components/ProjectSettingsModal";
+import { useSettingsModal } from "@/stores/settings-modal";
 import { AppVersion } from "@/features/update/AppVersion";
 import { UpdateBanner } from "@/features/update/UpdateBanner";
 import { GLOBAL_NAVIGATION, extraNavigation, workspaceDisplayName, type NavigationEntry } from "./navigation-state";
@@ -155,12 +158,14 @@ function GatedNavLink({ item, pathname }: { item: NavItem; pathname: string }) {
 
 function GlobalNavigation({ pathname }: { pathname: string }) {
   const t = useT();
+  const openSettings = useSettingsModal((s) => s.openSettings);
+  const settingsOpen = useSettingsModal((s) => s.open);
   const computeItems = decorate(GLOBAL_NAVIGATION.more);
   const extraItems = decorate(extraNavigation());
   return (
     <>
       <div className="app-brand" data-mark={PRODUCT_MARK}>
-        <FlaskConical size={18} />
+        <BrandIcon />
         <div><strong>{PRODUCT_NAME}</strong></div>
       </div>
       <WorkspaceScope />
@@ -171,7 +176,18 @@ function GlobalNavigation({ pathname }: { pathname: string }) {
       <ProjectTree />
       <div className="app-sidebar-bottom">
         <div className="app-sidebar-utility-bar">
-          <Link href={GLOBAL_NAVIGATION.settings.href} aria-label={t(GLOBAL_NAVIGATION.settings.label)} title={t(GLOBAL_NAVIGATION.settings.label)} className={cn("app-nav-item app-sidebar-settings-link", pathname.startsWith("/settings") && "app-nav-item-active")}>
+          <Link
+            href={GLOBAL_NAVIGATION.settings.href}
+            aria-label={t(GLOBAL_NAVIGATION.settings.label)}
+            title={t({ zh: "设置（⌘,）", en: "Settings (⌘,)" })}
+            className={cn("app-nav-item app-sidebar-settings-link", (settingsOpen || pathname.startsWith("/settings")) && "app-nav-item-active")}
+            onClick={(event) => {
+              if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                event.preventDefault();
+                openSettings();
+              }
+            }}
+          >
             <Settings size={15} /><span>{t(GLOBAL_NAVIGATION.settings.label)}</span>
           </Link>
           <div className="app-sidebar-utility-actions">
@@ -212,6 +228,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     document.addEventListener("keydown", close);
     return () => document.removeEventListener("keydown", close);
   }, [sidebarOpen]);
+  useEffect(() => {
+    const onShortcut = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+        event.preventDefault();
+        const store = useSettingsModal.getState();
+        if (store.open) store.closeSettings();
+        else store.openSettings();
+      }
+    };
+    document.addEventListener("keydown", onShortcut);
+    return () => document.removeEventListener("keydown", onShortcut);
+  }, []);
   if (pathname.startsWith("/settings")) return <>{children}</>;
 
   return (
@@ -223,6 +251,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <AppVersion />
       </aside>
       <section className="app-main"><UpdateBanner /><MissingModelBanner />{children}</section>
+      <SettingsModal />
+      <ProjectSettingsModal />
       {/* 开场浮在整个工作区上 —— 它是一层，不是一个页面。 */}
       <FirstRun />
       {/* 项目引导贴在统一侧栏与工作区工具栏上。 */}

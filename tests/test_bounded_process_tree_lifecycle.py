@@ -83,7 +83,11 @@ async def test_observed_env_cleared_detached_child_is_settled_before_return(
         "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'], "
         "env={}, start_new_session=True, stdin=subprocess.DEVNULL, "
         "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"Path({str(child_pid_file)!r}).write_text(str(child.pid))\n"
+        # Existence signals readiness. Publish only after closing the complete PID.
+        f"pid_path=Path({str(child_pid_file)!r})\n"
+        "tmp=pid_path.with_suffix('.pending')\n"
+        "tmp.write_text(str(child.pid))\n"
+        "tmp.replace(pid_path)\n"
         f"time.sleep({0.4 if finish == 'done' else 60})\n"
     )
     state = State()

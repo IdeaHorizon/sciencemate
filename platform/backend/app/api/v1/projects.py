@@ -1,7 +1,10 @@
 """Project management API endpoints."""
 
+import hashlib
+import json
 import logging
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -187,6 +190,11 @@ async def create_project(
             preferred_model=data.preferred_model,
             lang=lang,
             root_folder=data.root_folder,
+            deliverable_target=(
+                data.deliverable_target.model_dump(exclude_none=True)
+                if data.deliverable_target is not None
+                else None
+            ),
         )
     except ProjectLocationError as exc:
         raise HTTPException(status_code=422, detail=exc.said_in(lang)) from exc
@@ -393,11 +401,127 @@ async def get_project_catalog(
     }
 
 
+_CONCERN_SEVERITY_RANK = {"critical": 0, "high": 0, "major": 1, "moderate": 2, "minor": 3, "low": 3}
+
+
+def _extract_review_detail(body: str | None, metadata: dict) -> dict | None:
+    """从 review_critique 的 JSON 正文 + metadata 提炼结构化审稿摘要（供研究流程图展示）。"""
+    parsed: dict = {}
+    if isinstance(body, str) and body.strip():
+        try:
+            obj = json.loads(body)
+            if isinstance(obj, dict):
+                parsed = obj
+        except (ValueError, TypeError):
+            parsed = {}
+    meta = metadata if isinstance(metadata, dict) else {}
+    verdict = str(parsed.get("verdict") or meta.get("verdict") or "").strip()
+    summary = str(parsed.get("summary") or "").strip()
+    rec_raw = parsed.get("recommended_action")
+    rec_action = ""
+    rec_target = ""
+    if isinstance(rec_raw, dict):
+        rec_action = str(rec_raw.get("action") or "").strip()
+        rec_target = str(rec_raw.get("target_node") or "").strip()
+    elif isinstance(rec_raw, str):
+        rec_action = rec_raw.strip()
+    if not rec_action:
+        rec_action = str(meta.get("recommended_action") or "").strip()
+    if not rec_target:
+        rec_target = str(meta.get("recommended_target_node") or "").strip()
+
+    raw_concerns = parsed.get("concerns")
+    concerns: list[dict] = []
+    if isinstance(raw_concerns, list):
+        for item in raw_concerns:
+            if not isinstance(item, dict):
+                continue
+            sev = str(item.get("severity") or "major").strip().lower()
+            title = str(item.get("title") or item.get("summary") or "").strip()
+            desc = str(item.get("description") or item.get("suggestion") or "").strip()
+            if not title and not desc:
+                continue
+            concerns.append({
+                "severity": sev,
+                "title": (title or desc)[:180],
+                "description": desc[:280] if title else "",
+            })
+        concerns.sort(key=lambda c: _CONCERN_SEVERITY_RANK.get(c["severity"], 2))
+
+    n_concerns = len(concerns) if concerns else int(meta.get("n_concerns") or 0)
+    n_critical = (
+        sum(1 for c in concerns if c["severity"] in {"critical", "high"})
+        if concerns
+        else int(meta.get("n_critical_concerns") or 0)
+    )
+    if parsed.get("_composed_by") == "reviewer_critique_lands_hook":
+        review_incomplete = True
+    else:
+        review_incomplete = bool(parsed.get("review_incomplete", meta.get("review_incomplete")))
+    if not verdict and not summary and not concerns and not rec_action and not review_incomplete:
+        return None
+    return {
+        "verdict": verdict,
+        "summary": summary[:600],
+        "recommendedAction": rec_action,
+        "recommendedTargetNode": rec_target,
+        "nConcerns": n_concerns,
+        "nCriticalConcerns": n_critical,
+        "reviewIncomplete": review_incomplete,
+        "topConcerns": concerns[:3],
+    }
+
+
+def _current_evidence_path(root, ref, digests):
+    """Offer the working file as evidence only while its bytes match the observation."""
+    from core.closing_manifest import _relative_to_workspace
+    from core.secrets import is_sensitive_path
+
+    if not isinstance(ref, dict) or ref.get("status") != "available" or not isinstance(ref.get("path"), str):
+        return None
+    expected = ref.get("sha256")
+    if not isinstance(expected, str) or not expected:
+        return None
+    path = _relative_to_workspace(ref["path"], root)
+    if not path or is_sensitive_path(path):
+        return None
+    if path not in digests:
+        try:
+            file = root / path
+            if not file.is_file() or file.stat().st_size > 16 * 1024 * 1024:
+                return None
+            with file.open("rb") as stream:
+                digests[path] = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError:
+            return None
+    return path if digests[path] == expected.removeprefix("sha256:") else None
+
+
+def _flow_metadata(kind, meta):
+    """The session inspector needs a brief for each save. Detail remains in the repository."""
+    fields = ["parent_dispatch_id"]
+    if kind == "analysis_report":
+        fields += ["record", "finding", "responds_to_message_id", "author_declared_provisional"]
+    elif kind == "research_state":
+        fields += ["version", "parent_version", "verdict", "change_reason", "plan_version", "hypotheses",
+                   "completed_experiments", "gaps", "next_steps", "research_question"]
+    elif kind == "manuscript":
+        fields.append("snapshot_for_run_id")
+    result = {key: meta[key] for key in fields if key in meta}
+    if kind == "manuscript" and isinstance(meta.get("scientific_assignment_responses"), list):
+        result["scientific_assignment_responses"] = [
+            {key: row[key] for key in ("artifact_id", "version", "content_hash", "response_status", "reported_action")
+             if key in row} for row in meta["scientific_assignment_responses"] if isinstance(row, dict)]
+    return result
+
+
 @router.get("/{project_id}/repository/records", response_model=dict)
 async def get_project_records(
     project_id: str,
     session_id: str | None = Query(default=None, alias="sessionId"),
     artifact_type: str | None = Query(default=None, alias="type"),
+    include_history: bool = Query(default=False, alias="includeHistory"),
+    view: Literal["flow"] | None = Query(default=None),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db), lang: Language = Depends(language_on_screen),
 ) -> dict:
@@ -407,6 +531,9 @@ async def get_project_records(
     `/repository/raw?path=`，**事实**走这里：正文文件本身不带类型、版本、出处，
     也不带 research_state 那种结构化 metadata（假说裁决表）。界面此前按文件名
     正则去猜 head 在哪、再拆 JSON 信封拿 metadata —— 两个都不该由界面猜。
+
+    `includeHistory=true` 时附带每条记录的完整版本历史（`head.saves`）以及
+    `review_critique` 的结构化审稿摘要，供研究流程图还原版本跃迁与审稿打回因果。
 
     判读全在 harness（`core.ledger`），后端只鉴权 + 端出去。
     """
@@ -445,12 +572,17 @@ async def get_project_records(
         ) from exc
 
     def _read() -> dict:
-        heads = ledger.workspace_store(root).heads()
+        store = ledger.workspace_store(root)
+        workspace_path = Path(root)
+        heads = store.heads()
+        from core.review_observations import manuscript_review_history, manuscript_review_status
+        reviews = manuscript_review_history(store, heads) if include_history else {}
+        evidence_digests = {}
         rows = []
         for head in heads.values():
             if artifact_type and head.artifact_type != artifact_type:
                 continue
-            rows.append({
+            item: dict = {
                 "id": head.artifact_id,
                 "type": head.artifact_type,
                 "name": head.name,
@@ -462,8 +594,68 @@ async def get_project_records(
                 "createdAt": head.created_at,
                 "producedByNodeType": head.produced_by_node_type,
                 "producedByRunId": head.produced_by_run_id,
-                "metadata": head.metadata,
-            })
+                "contentHash": head.sha256,
+                "metadata": _flow_metadata(head.artifact_type, head.metadata) if view == "flow" else head.metadata,
+            }
+            if include_history:
+                history: list[dict] = []
+                for save in head.saves:
+                    save_version = int(save.get("version") or 1)
+                    save_meta = dict(save.get("metadata") or {})
+                    entry: dict = {
+                        "version": save_version,
+                        "createdAt": str(save.get("created_at") or ""),
+                        "path": str(save.get("path") or head.path),
+                        "producedByNodeType": str(
+                            save.get("produced_by_node_type") or ""
+                        ),
+                        "producedByRunId": str(
+                            save.get("produced_by_run_id") or ""
+                        ),
+                        "metadata": _flow_metadata(head.artifact_type, save_meta) if view == "flow" else save_meta,
+                        "contentHash": save.get("sha256"),
+                    }
+                    if head.artifact_type in {"analysis_report", "manuscript"}:
+                        from core.closing_manifest import _relative_to_workspace
+                        if save_meta.get("record") == "scientific_assessment":
+                            paths = []
+                            for ref in save_meta.get("evidence_observations") or []:
+                                path = _current_evidence_path(workspace_path, ref, evidence_digests)
+                                if path and path not in paths:
+                                    paths.append(path)
+                            entry["evidencePaths"] = paths
+                        elif head.artifact_type == "manuscript":
+                            snapshot = save_meta.get("delivery_snapshot") or {}
+                            directory = snapshot.get("root") if isinstance(snapshot, dict) else None
+                            if isinstance(directory, str):
+                                name = "manuscript.pdf" if save_meta.get("pdf_sha256") else "manuscript-source.zip"
+                                path = _relative_to_workspace(str(PurePosixPath(directory) / name), workspace_path)
+                                if path and (workspace_path / path).is_file():
+                                    entry["openablePath"] = path
+                    if head.artifact_type == "manuscript":
+                        linked = reviews.get((head.artifact_id, save_version, save.get("sha256")), [])
+                        entry["reviewHistory"] = linked
+                        entry["reviewAtSave"] = manuscript_review_status(
+                            save_meta, [row for row in linked if row["at"] <= entry["createdAt"]])
+                    if view != "flow" and isinstance(save.get("amendment"), dict):
+                        entry["amendment"] = save["amendment"]
+                    if head.artifact_type == "review_critique":
+                        review_detail = _extract_review_detail(
+                            store.body_for_save(head, save), save_meta
+                        )
+                        if review_detail is not None:
+                            entry["reviewDetail"] = review_detail
+                    history.append(entry)
+                item["history"] = history
+                if head.artifact_type == "review_critique":
+                    head_detail = (
+                        history[-1].get("reviewDetail")
+                        if history
+                        else _extract_review_detail(None, head.metadata)
+                    )
+                    if head_detail is not None:
+                        item["reviewDetail"] = head_detail
+            rows.append(item)
         rows.sort(key=lambda r: (r["createdAt"], r["id"]))
         return {"records": rows}
 
@@ -688,12 +880,23 @@ async def update_project_config(
             detail=say(refusals.missing_capability("manage_settings"), language_for(user)),
         )
 
-    result = await db.execute(select(ProjectConfig).where(ProjectConfig.project_id == project_id))
+    result = await db.execute(
+        select(ProjectConfig).where(ProjectConfig.project_id == project_id).with_for_update()
+    )
     config = result.scalar_one_or_none()
     if not config:
         raise HTTPException(status_code=404, detail=say({"zh": "找不到项目设置", "en": "Project config not found"}, language_for(user)))
 
     update_data = data.model_dump(exclude_unset=True)
+    previous_approval = (config.operation_mode, config.autonomous_authorized_risk_classes)
+    if "operation_mode" in update_data and "autonomous_authorized_risk_classes" not in update_data:
+        # A mode-only choice revokes the legacy wildcard even when selecting
+        # unattended. Keep the narrow grants in the DB, not a stale UI copy.
+        grants = config.autonomous_authorized_risk_classes
+        if isinstance(grants, list) and any(str(c).strip() == "*" for c in grants):
+            update_data["autonomous_authorized_risk_classes"] = [
+                c for c in grants if str(c).strip() != "*"
+            ]
     if "execution_target" in update_data:
         # 写法与「这台机器上有没有」在这里核；存进去一个起不来的目标，症状要到下一条命令
         # 才出现，而且是在 worker 里（RFC_WINDOWS_EXECUTION_TARGETS D2）。
@@ -706,8 +909,19 @@ async def update_project_config(
                 normalise, update_data["execution_target"])
         except TargetRejectedError as exc:
             raise HTTPException(status_code=422, detail=exc.said_in(language_for(user))) from exc
+    if "deliverable_target" in update_data:
+        dt = update_data.pop("deliverable_target")
+        intent = dict(config.research_intent or {})
+        if dt is None:
+            intent.pop("deliverable_target", None)
+        else:
+            intent["deliverable_target"] = {k: v for k, v in dict(dt).items() if v is not None}
+        config.research_intent = intent or None
     for field, value in update_data.items():
         setattr(config, field, value)
+    approval_changed = previous_approval != (
+        config.operation_mode, config.autonomous_authorized_risk_classes,
+    )
     await db.flush()
     from app.services.project_record import commit_project_record
 
@@ -730,20 +944,15 @@ async def update_project_config(
     # 那些**立刻**跟上。
     from app.services.harness_sessions import harness_session_manager
     from app.services.local_execution import (
-        answer_pending_decisions_with_recommendation,
         project_autonomy_policy,
+        review_pending_decisions,
     )
 
     await db.commit()
     policy = await project_autonomy_policy(db, project)
     await harness_session_manager.broadcast_autonomy(str(project.id), policy, db=db)
-    # 连续档还要多做一步：**已经**停在屏幕上的那张决策卡也替人点掉（推荐项）。
-    # broadcast 只改变以后的决策点；停着的那张 worker 攥着 pause 在等一次
-    # answer 派发，开关翻了它也不会自己走 —— 用户看到的就是"切了连续，卡还在"
-    # （2026-08-24 实测）。判据与 harness 侧同源：连续 = 预授权覆盖全部类别。
-    # 自主 / 连续都替人点掉已经停在屏幕上的那张（非高危；高危审批那条路不碰）。
-    if policy.mode != "assisted":
-        answer_pending_decisions_with_recommendation(str(project.id))
+    if approval_changed and policy.mode != "assisted":
+        review_pending_decisions(str(project.id))
     return {"status": "updated"}
 
 

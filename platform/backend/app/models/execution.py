@@ -270,6 +270,8 @@ class SessionProjection(Base):
         String(64), nullable=True, index=True
     )
     research_settings_snapshot: Mapped[dict | None] = mapped_column(_json_type(), nullable=True)
+    # Session-local user intent. Never copied to a fork or shared at project scope.
+    science_goal: Mapped[dict | None] = mapped_column(_json_type(), nullable=True)
     model_backend_id: Mapped[str | None] = mapped_column(Uuid(as_uuid=False), nullable=True)
     platform_context_snapshot: Mapped[dict | None] = mapped_column(_json_type(), nullable=True)
     knowledge_read_watermark: Mapped[dict | None] = mapped_column(_json_type(), nullable=True)

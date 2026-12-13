@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import type { DragEvent, ReactNode } from "react";
 import { ChatMessages } from "./ChatMessages";
 import { ChatComposer } from "./ChatComposer";
 import type { ChatMessage, ArtifactLinkContext } from "../types";
@@ -27,6 +28,7 @@ export function ChatPage({
   draft,
   setDraft,
   onSend,
+  onQueue,
   sending,
   artifacts,
   onArtifactClick,
@@ -37,6 +39,8 @@ export function ChatPage({
   children,
   error,
   composerContext,
+  composerAttachments,
+  uploadingFiles,
   composerDisabled,
   composerDisabledReason,
   renderMessageAccessory,
@@ -45,12 +49,14 @@ export function ChatPage({
   stopping,
   canInterject,
   onLongPaste,
+  onDropFiles,
 }: {
   sessionKey: string;
   messages: ChatMessage[];
   draft: string;
   setDraft: (v: string) => void;
   onSend: () => void;
+  onQueue?: () => void;
   sending?: boolean;
   onConceptClick?: (conceptId: string) => void;
   greeting: string;
@@ -59,6 +65,8 @@ export function ChatPage({
   children?: React.ReactNode;
   error?: ChatFailurePresentation | null;
   composerContext?: React.ReactNode;
+  composerAttachments?: ReactNode;
+  uploadingFiles?: boolean;
   composerDisabled?: boolean;
   composerDisabledReason?: string;
   renderMessageAccessory?: (message: ChatMessage) => React.ReactNode;
@@ -68,10 +76,12 @@ export function ChatPage({
   stopping?: boolean;
   canInterject?: boolean;
   onLongPaste?: (text: string, selection: { start: number; end: number }) => void;
+  onDropFiles?: (files: File[]) => void;
 } & ArtifactLinkContext) {
   const t = useT();
   // Avoid hydration mismatch when checking emptiness
   const [mounted, setMounted] = useState(false);
+  const [draggingFiles, setDraggingFiles] = useState(false);
   useEffect(() => {
     setMounted(true);
   }, []);
@@ -79,8 +89,34 @@ export function ChatPage({
   const realMessages = messages.filter((m) => m.id !== "welcome");
   const isEmpty = mounted && realMessages.length === 0;
 
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = onDropFiles ? "copy" : "none";
+    setDraggingFiles(Boolean(onDropFiles));
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    const next = event.relatedTarget;
+    if (next instanceof Node && event.currentTarget.contains(next)) return;
+    setDraggingFiles(false);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    setDraggingFiles(false);
+    const files = Array.from(event.dataTransfer.files);
+    if (files.length === 0) return;
+    event.preventDefault();
+    onDropFiles?.(files);
+  };
+
   return (
-    <div className="chat-area">
+    <div
+      className={`chat-area${draggingFiles && onDropFiles ? " is-dragging-files" : ""}`}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <ChatMessages
         key={sessionKey}
         sessionKey={sessionKey}
@@ -105,10 +141,13 @@ export function ChatPage({
           draft={draft}
           setDraft={setDraft}
           onSend={onSend}
+          onQueue={onQueue}
           sending={sending}
           placeholder={placeholder}
           disabled={composerDisabled}
           context={composerContext}
+          attachments={composerAttachments}
+          uploadingFiles={uploadingFiles}
           disabledReason={composerDisabledReason}
           onStop={onStop}
           stopping={stopping}

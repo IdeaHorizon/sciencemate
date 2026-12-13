@@ -254,3 +254,26 @@ async def test_recall_returns_every_layer(st):
     assert "先读研究局面块" in res["law"]
     assert "A 路线" in res["narrative"]
     assert any("RECALLME" in e["text"] for e in res["manual"])
+
+
+@pytest.mark.asyncio
+async def test_temporary_delivery_and_permanent_goal_revision_survive_reopen(st):
+    from core.research_intake import record_human_input
+
+    st.session_id = "goal-session"
+    original = "最终交一篇论文"
+    brief = "这次只给一页简报"
+    revised = "项目最终改为只交简报"
+    for text in [original, brief, revised]:
+        ref = record_human_input(st, text)
+        assert ref
+        _said(st, text)
+        kwargs = {"goal_scope": "project", "previous_goal": original if text == revised else ""} if text != brief else {}
+        result = await run_tool("memory_write", st, section="goal", text=text, derived_from=[text], **kwargs)
+        assert result["status"] == "success"
+        reopened = State.new("_orchestrator", st.root.parent, project_id=st.project_id,
+                             session_id="reopened", project_worktree=st.project_worktree)
+        assert M.read_section(reopened, M.SECTION_GOAL) == (revised if text == revised else original)
+    conflict = await run_tool("memory_write", st, section="goal", text=revised, derived_from=[revised],
+                              goal_scope="project", previous_goal=original)
+    assert conflict["status"] == "error"

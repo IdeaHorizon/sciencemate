@@ -566,7 +566,7 @@ DENY_OPTION = "拒绝"
 HIGHRISK_OPTIONS = [APPROVE_OPTION, DENY_OPTION]
 
 def build_pause_payload(state, *, tool: str, text: str, category: str,
-                         preview: str) -> dict:
+                         preview: str, reusable_scope: dict | None = None) -> dict:
     """Describe a permission boundary. Core binds and resumes the original call."""
     from core.decision_offer import Choice, Offer, PAUSE_OFFER_KEY
     offer = Offer(
@@ -576,9 +576,16 @@ def build_pause_payload(state, *, tool: str, text: str, category: str,
         context=f"工具：{tool}\n命中类别：{category}\n{_preview_block(preview)}",
         choices=(Choice(id="approve", label=APPROVE_OPTION), Choice(id="deny", label=DENY_OPTION)),
     ).to_pause_payload()
+    metadata = {
+        "type": "highrisk_confirm",
+        "tool": tool,
+        "category": category,
+        "authorization_key": text,
+    }
+    if isinstance(reusable_scope, dict) and reusable_scope:
+        metadata["reusable_scope"] = dict(reusable_scope)
     return {"status": "pause", "executed": False, "pause_event": {
         **offer, PAUSE_OFFER_KEY: offer,
         "asking_node_type": state.node_type, "asking_run_id": state.run_id,
-        "metadata": {"type": "highrisk_confirm", "tool": tool,
-                     "category": category, "authorization_key": text},
+        "metadata": metadata,
     }}

@@ -252,7 +252,7 @@ def _locked(state: Any):
 # ── 节写入（所有制核对在调用方 core.memory_tools，这里是机制）────────────────
 
 
-def write_section(state: Any, name: str, body: str) -> dict:
+def write_section(state: Any, name: str, body: str, *, expected: str | None = None) -> dict:
     """覆写一节。**手册两节不走这里** —— 它们只能经 append_manual 追加。"""
     if name not in SECTIONS:
         raise MemoryError_(f"未知节 {name!r}，合法值：{list(SECTIONS)}")
@@ -273,7 +273,11 @@ def write_section(state: Any, name: str, body: str) -> dict:
             f"这一节长到这个程度说明写进了不属于它的东西："
             f"经过程细节属手册（memory_note），现状属局面（框架现算，不落盘）。")
     with _locked(state):
-        _write_document(state, _render(read_document(state), name, body))
+        document = read_document(state)
+        prior = _block_re(name).search(document)
+        if expected is not None and (prior.group("body").strip() if prior else "") != expected:
+            raise MemoryError_("项目目标与读取时不同，请核对当前目标和本次委托。")
+        _write_document(state, _render(document, name, body))
     return {"status": "success", "section": name, "bytes": n}
 
 

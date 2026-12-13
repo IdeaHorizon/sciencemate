@@ -47,6 +47,13 @@ def _current_working_context(ctx: HookContext):
     state = ctx.state
     if state.node_type != "writing":
         return None
+    # Standalone documents open with their own task and assigned sources. A
+    # different manuscript in the same project is still available on demand.
+    inputs = state.hook_state.get("node_inputs") or {}
+    from core.context_engine import has_assigned_document_materials
+    if (has_assigned_document_materials(inputs) and not inputs.get("writing_revision_delta")
+            and not state.hook_state.get("writing_active_claim_context")):
+        return None
     paper = paper_dir(state)
     brief = load_brief(state) or {}
     active = state.hook_state.get("writing_active_claim_context") or {}

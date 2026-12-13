@@ -63,6 +63,9 @@ from typing import Any, TextIO
 _HARNESS_ROOT = str(Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.append(_HARNESS_ROOT)
+_HARNESS_VENDOR = Path(__file__).resolve().parent / "_vendor"
+if _HARNESS_VENDOR.is_dir() and str(_HARNESS_VENDOR) not in sys.path:
+    sys.path.append(str(_HARNESS_VENDOR))
 
 #: 协议帧的版本（RFC 异步运行时 D8）。App Server 与 worker 可能跑不同版本的
 #: 代码（drain 换代：老 session 钉死老代码直到自然终结）——注册表里记下它，
@@ -1385,6 +1388,8 @@ def _project_lock(state_root: Path) -> Iterator[None]:
                 "protocol_version": PROTOCOL_VERSION,
                 "model_binding_scope": "request",
                 "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION,
+                "supports_review_pending": True,
+                "supports_science_goal": True,
                 "events_path": str(session_events_path(state_root)),
                 # 命令面地址。reattach 的新后端靠它接回来（P0-4）——
                 # 空串 = 这个 worker 跑在 stdio 老路上，接不回来。
@@ -3532,6 +3537,8 @@ class PlatformSession:
             from core.runtime_build import facts
 
             payload["runtime_build"] = {"codeVersion": _code_version(), **facts(components=True)}
+            payload["supports_review_pending"] = True
+            payload["supports_science_goal"] = True
         self._event_sink(event_type, **payload)
         # ── 心跳（D10）──────────────────────────────────────────────────────
         #
@@ -4040,7 +4047,10 @@ class PlatformSession:
         if self._tailer is not None:
             self._tailer.drain()
         from core.cancellation import begin
-        begin(self.state, request_id, resume=operation == "answer")
+        # A paused execution keeps its original cancellation identity. An answer
+        # and its inner follow-ups share that execution but have a new RPC id.
+        follow_up = self._suppress_terminal_result and self.request_id == request_id
+        begin(self.state, request_id, resume=operation == "answer" or follow_up)
         self.request_id = request_id
         before_artifacts = _artifact_snapshot(self.base_dir)
         self.state.append_transcript(
@@ -4082,7 +4092,8 @@ class PlatformSession:
     ) -> dict[str, Any]:
         import chat
 
-        if status == "paused" and not dialogue_only:
+        goal = getattr(self.state, "science_goal", None)
+        if status == "paused" and not dialogue_only and not (goal and goal.halted):
             # **pause 的归宿只在这一个出口判一次**：给人，还是按档位在进程内消化。
             # 每一种操作（turn / answer / run_unattended / rejoin）都从这里出去，
             # 所以新增的操作自动带上，不需要各自记得判。从前这个判断散在三处
@@ -4096,6 +4107,8 @@ class PlatformSession:
                 resumed = await self._auto_resume_pauses()
                 if resumed is not None:
                     status, final_text = resumed
+                    if self.state.hook_state.get("_unattended_stop"):
+                        status = "incomplete"
             except ResearchTimeExpired:
                 status, final_text = "incomplete", await finish_session(self.state, self.messages)
         # 只读约束在场时回复末尾附三类改动（#973）。答复暂停后续跑出来的回复
@@ -4130,9 +4143,12 @@ class PlatformSession:
         if self.state.execution.signal:
             await self.state.execution.join_children()
             status, final_text = "cancelled", "本轮已停止。"
-        checkpoint_session(self.state, self.messages, status)
         if not self._suppress_terminal_result:
             self.state.execution.finish(status)
+            if self.state.execution.ended is not None:
+                from core.session_inbox import discard_unread_notices
+                discard_unread_notices(self.state)
+        checkpoint_session(self.state, self.messages, status)
         if status == "cancelled":
             self.state.append_transcript("run_end", status="cancelled", execution_id=self.state.execution.id)
         self.state.append_transcript(
@@ -4174,6 +4190,10 @@ class PlatformSession:
                             ((pause_event.get("offer") or {}) if isinstance(pause_event, dict) else {})
                             .get("offer_id") or ""
                         ),
+                        "expired_offer_ids": list(
+                            ((pause_event.get("metadata") or {}) if isinstance(pause_event, dict) else {})
+                            .get("approval_renewed_from_offer_ids") or []
+                        ),
                     },
                 )
             elif not self._suppress_terminal_result:
@@ -4203,6 +4223,8 @@ class PlatformSession:
 
         if self.state.execution.ended is not None and not self._operation_active:
             return
+        from core.session_inbox import discard_unread_notices
+        discard_unread_notices(self.state)
         await fail_execution(self.state, self.messages, error)
         self._last_result = None
         self._operation_active = False
@@ -4317,9 +4339,7 @@ class PlatformSession:
             if self._inbox_consumers == 0 and hasattr(self, "_inbox_consumer_stop"):
                 self._inbox_consumer_stop.set()
             if task is not None:
-                # Finish the current reply/tool once before draining again.
-                # Cancelling it mid-effect and immediately taking the same item
-                # again can execute a write twice (Inbox.take is a peek).
+                # Let a claimed handler finish before closing its turn.
                 try:
                     await task
                 except _asyncio.CancelledError:
@@ -4330,24 +4350,6 @@ class PlatformSession:
                     self.state.append_transcript(
                         "inbox_consumer_failed", error=f"{type(exc).__name__}: {exc}"[:300],
                     )
-                # ── 收尾前把邮箱清空 —— 每条消息必有终局 ────────────────────
-                #
-                # `stop_now` 的 docstring 早就把这条规矩写下来了：
-                # 「排队还没被取走的话，是说给"这一轮"听的；……**每条消息必有终局，
-                #   作废也要说出口**」，它也确实 drain_pending + 记
-                # `inbox_item_superseded`。但**正常收尾这条路没有这个保证** ——
-                # 后台 drain 任务被 cancel 之后，还排在队里的话就那么留着，
-                # 既没被处理、也没被作废、也没人告诉用户。
-                #
-                # 2026-08-31 实测（本机跑真课题）：`inbox_item_received=5 /
-                # consumed=2 / superseded=0 / quarantined=0` —— 3 条插话凭空消失，
-                # 其中两条是改变实验设计的科研指令（换效应量尺子、机制改 ensemble）。
-                # run 直接 `completed`，没有任何一处显示它们被丢了。
-                # 后端每次都如实回「已送达」—— 送到了，只是没人会来取。
-                #
-                # 所以在消费者退出后**再排空一次**：这一刻操作还没返回，
-                # 待命轮照常能跑、能回答、能 inject_into_node。处理失败仍走既有的
-                # 隔离/重试路径，不会在这里静默。
                 try:
                     await self.consume_inbox()
                 except Exception as exc:      # noqa: BLE001 - 收尾不该反过来炸掉这一轮
@@ -4357,26 +4359,7 @@ class PlatformSession:
                     )
 
     async def _drain_interrupts_forever(self) -> None:
-        """跑轮期间在后台捡人插的话，交给**与 CLI 同一份**的决策逻辑。
-
-        为什么是轮询文件而不是一个 RPC：`--serve` 的请求循环严格串行（读一行 →
-        await 这一轮 → 才读下一行），App Server 那侧也是单读者按 request_id 过滤
-        —— 走 RPC 就得先把协议改成多路复用。而需求本身是"投递一句话给正在跑的
-        进程"，不是 RPC。投递面按前端不同（CLI 用 stdin，平台用 HTTP→文件），
-        决策逻辑只有一份：`chat._handle_interrupt`。
-
-        这个任务**只在一次操作期间存活**，操作结束就取消 —— 没有常驻线程，
-        也就没有"谁来关它"的问题。
-
-        ## 从轮询文件改成消费进程内邮箱（P1-2）
-
-        从前话经**文件收件箱**投递：App Server 写进工作区，这里每秒轮询。
-        那是补偿机制 —— 补的是"协议不能多路复用"。多路复用做完了（P1-1），
-        话经 socket 直达本进程，所以这里改成消费一个进程内队列。
-
-        持久化没有丢：入队/消费/隔离三种终局全部落在**会话事实流**里
-        （transcript），与对话共用同一份日志 —— 消费指针与效果同一持久化域。
-        """
+        """Service input until the outer operation finishes."""
         import asyncio
 
         while self._inbox_consumers > 0:
@@ -4397,54 +4380,43 @@ class PlatformSession:
         """
         import asyncio
 
-        # Both the background consumer and wake-up path can drain this inbox.
-        # A peeked item must have only one handler, including across awaits.
+        from core.cancellation import RunCancelled
+
         if not hasattr(self, "_inbox_consume_lock"):
             self._inbox_consume_lock = asyncio.Lock()
         async with self._inbox_consume_lock:
             consumed_any = False
             while (item := self._inbox.take()) is not None:
+                consumed_any = True
+                identity = {"item_id": item.item_id, "message_id": item.message_id, "kind": item.kind}
+                if self.state.execution.ended or self.state.execution.signal:
+                    self.state.append_transcript("inbox_item_superseded", **identity)
+                    continue
                 try:
                     await self._handle_drained_interrupt(item)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    # ── 毒丸熔断（D12）：熔断就在**消费路径**上 ────────────────
-                    #
-                    # PR#553 的教训：熔断器挂在账本上，而失败那条路绕过了账本，
-                    # 于是熔断器"存在但不在场"。这里的计数由邮箱自己维护。
-                    if self._inbox.failed(item):
-                        self.state.append_transcript(
-                            "inbox_item_quarantined",
-                            item_id=item.item_id, kind=item.kind,
-                            author=item.author, message_id=item.message_id,
-                            error=f"{type(exc).__name__}: {exc}"[:300],
-                        )
-                        self.emit(
-                            "progress", request_id=self.request_id,
-                            event="inbox.quarantined",
-                            detail="这条插话反复处理失败，已隔离；本轮继续",
-                        )
-                    else:
-                        break   # 还没到阈值：留着下一轮再试，别在这里空转
-                    continue
-                self._inbox.consumed(item)
-                self.state.append_transcript(
-                    "inbox_item_consumed", item_id=item.item_id, kind=item.kind)
-                consumed_any = True
+                except (RunCancelled, asyncio.CancelledError) as exc:
+                    self.state.append_transcript("inbox_item_interrupted", **identity)
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                except Exception as exc:
+                    self.state.append_transcript("user_interrupt_failed", **identity,
+                                                 error=type(exc).__name__)
+                else:
+                    pending = self.state.hook_state.get("injected_messages", [])
+                    if not any(item.message_id and n.get("pending_input_id") == item.message_id for n in pending):
+                        self.state.append_transcript("inbox_item_consumed", **identity)
             return consumed_any
 
     def stop_now(self, *, author: str) -> str:
         """Request interruption of the current owned execution, without queuing."""
         import chat
 
-        # 排队还没被取走的话，是说给"这一轮"听的；这一轮马上就没了，它们也
-        # 就没了对象。每条消息必有终局 —— 作废也要说出口。
+        from core.session_inbox import discard_unread_notices
+
         for gone in self._inbox.drain_pending():
-            self.state.append_transcript(
-                "inbox_item_superseded", item_id=gone.item_id,
-                by="stop", reason="stop_cancels_queued_messages",
-            )
+            self.state.append_transcript("inbox_item_superseded", item_id=gone.item_id,
+                                         message_id=gone.message_id, by="stop", reason="stop_cancels_queued_messages")
+        discard_unread_notices(self.state)
         n_children = chat._do_stop_signal(
             self.state,
             reason="用户请求停止当前轮（平台停止按钮）",
@@ -4558,6 +4530,10 @@ class PlatformSession:
         if item.message_id:
             self.state.submission_id = item.message_id
 
+        goal = getattr(self.state, "science_goal", None)
+        if goal:
+            goal.note_input(item.text)
+
         # 说什么话（开场白/答复）归模型 —— 谁也不冒充谁。
         self.state.append_transcript(
             "user_interrupt_received",
@@ -4571,14 +4547,9 @@ class PlatformSession:
             event="user.interrupt",
             detail=f"收到你的插话，正在决定如何处理：{item.text[:120]}",
         )
-        try:
-            await chat._handle_interrupt(
-                self.state, self.harness, self.client, item.text,
-                reply_to_message_id=item.message_id or None)
-        except Exception as exc:  # noqa: BLE001
-            self.state.append_transcript(
-                "user_interrupt_failed",
-                error=f"{type(exc).__name__}: {exc}")
+        await chat._handle_interrupt(
+            self.state, self.harness, self.client, item.text,
+            reply_to_message_id=item.message_id or None)
 
     async def reset(self, request_id: str) -> dict[str, Any]:
         """清空对话历史，保留 memory / KB / 产物。
@@ -4653,6 +4624,7 @@ class PlatformSession:
         *,
         max_turns: int = 200,
         system_continuation: bool = False,
+        pending_answer: dict | None = None,
     ) -> dict[str, Any]:
         """无人值守：一次调用，跑到真正做完（或需要人）为止。
 
@@ -4674,6 +4646,7 @@ class PlatformSession:
         import asyncio
 
         import chat
+        from core import cancellation
         from core.session_driver import next_action
         from core.research_deadline import ResearchTimeExpired, remaining, finish_session
 
@@ -4709,6 +4682,9 @@ class PlatformSession:
         #
         # 同时压住内层的终止事件（见 _operation_end）：终止只能有一个。
         self._suppress_terminal_result = True
+        goal = getattr(self.state, "science_goal", None)
+        started_tokens = self.state.tokens_used
+        artifacts = set()
         turns = 0
         result: dict[str, Any] = {}
         # 消费者要盖住**整趟**，不只是内层某一轮：轮与轮之间还有 `next_action`
@@ -4716,15 +4692,21 @@ class PlatformSession:
         # 内层 `turn` 用同一个上下文管理器，按计数认出自己不是最外层。
         try:
             async with self._inbox_consumer():
-                result = await self.turn(
-                    request_id, message,
-                    **({"system_continuation": True} if system_continuation else {}),
-                )
+                if pending_answer is not None:
+                    result = await self.answer(request_id, **pending_answer)
+                else:
+                    result = await self.turn(
+                        request_id, message,
+                        **({"system_continuation": True} if system_continuation else {}),
+                    )
                 turns = 1
+                artifacts.update(result.get("artifact_paths") or [])
                 while turns < max_turns:
                     status = str(result.get("status") or "")
-                    if status == "paused" or status == "incomplete":
+                    if status == "paused" or result.get("dialogue_only"):
                         # 高风险确认之类：必须回到人手上。这不是失败，是设计。
+                        break
+                    if status in {"incomplete", "cancelled"}:
                         break
                     action = await next_action(
                         self.state, str(result.get("final_text") or ""),
@@ -4833,8 +4815,15 @@ class PlatformSession:
                                 if action.reason == "research_deadline":
                                     raise ResearchTimeExpired()
                                 break
+                    if goal and goal.halted:
+                        break
                     turns += 1
-                    result = await self.turn(request_id, action.prompt)
+                    if goal and goal.running:
+                        result = await self.turn(
+                            request_id, action.prompt, system_continuation=True)
+                    else:
+                        result = await self.turn(request_id, action.prompt)
+                    artifacts.update(result.get("artifact_paths") or [])
                 else:
                     self.state.append_transcript(
                         "unattended_loop_bounded", turns=turns, max_turns=max_turns)
@@ -4844,7 +4833,15 @@ class PlatformSession:
                 final_text=await finish_session(self.state, self.messages),
                 before_artifacts=_artifact_snapshot(self.base_dir), tokens_used_before=self.state.tokens_used,
             )
+        except cancellation.RunCancelled:
+            if not self.state.execution.signal:
+                raise
+        except RequestError:
+            # A stale answer must leave the live decision card and its goal intact.
+            raise
         except BaseException as exc:
+            if goal and goal.running:
+                goal.block("运行异常中断。请核对已提交作业和已有结果后恢复。")
             await self._operation_error("run_unattended", exc)
             raise
         finally:
@@ -4868,7 +4865,18 @@ class PlatformSession:
             self._suppress_terminal_result = False
             self.state.execution.finish("cancelled")
         else:
+            if goal and goal.engaged:
+                goal.finish(result, bounded=turns >= max_turns)
             self.state.execution.finish(str(result.get("status") or "completed"))
+        if goal and goal.engaged:
+            if self.state.execution.signal:
+                goal.block("运行已停止，恢复前需核对在途作业。")
+            artifacts.update(result.get("artifact_paths") or [])
+            result.update(science_goal=goal.status(), tokens_used=self.state.tokens_used,
+                          tokens_used_delta=self.state.tokens_used - started_tokens,
+                          artifact_paths=sorted(artifacts))
+            self._last_result = result
+            goal.engaged = False
         if self._activity is not None:
             self._activity.set_state(
                 "waiting_human" if result.get("status") == "paused" else "idle"
@@ -4883,6 +4891,8 @@ class PlatformSession:
         pause_id: str,
         answer: str,
         choice: dict[str, Any] | None = None,
+        *,
+        review_pending: bool = False,
     ) -> dict[str, Any]:
         """`choice` = `{offer_id, choice_id}`，人点的那个按钮的**身份**。
 
@@ -4916,6 +4926,8 @@ class PlatformSession:
                 "pause_id does not match the current in-memory pause",
                 details=self._current_pause_details(),
             )
+        if review_pending and (answer or choice is not None):
+            raise RequestError("invalid_answer", "A policy recheck cannot include a user answer")
         before, tokens_used_before = self._operation_start(request_id, "answer")
         self.state.submission_id = request_id
         consumed = False
@@ -4960,6 +4972,23 @@ class PlatformSession:
             async with self._inbox_consumer():
                 if closing(self.state):
                     raise ResearchTimeExpired()
+                goal = getattr(self.state, "science_goal", None)
+                if (goal and goal.pending_card == (goal.data["goal_id"], pause_id)
+                        and goal.data["status"] == "paused"):
+                    # A mode recheck or a click on an old card cannot resume a
+                    # suspended study. Keep the original pending offer intact.
+                    return await self._operation_end(
+                        operation="answer", status="paused", dialogue_only=True,
+                        final_text="科学增强已暂停。重新开启后可继续处理这项待确认的决定。",
+                        before_artifacts=before, tokens_used_before=tokens_used_before,
+                    )
+                if review_pending:
+                    # Keep the live pause and its original offer. The ordinary
+                    # terminal handler applies the latest policy exactly once.
+                    return await self._operation_end(
+                        operation="answer", status="paused", final_text="",
+                        before_artifacts=before, tokens_used_before=tokens_used_before,
+                    )
                 dialogue_only = False
                 final_text = ""
                 if choice is None:
@@ -5223,6 +5252,10 @@ async def serve_jsonl(
         assert session is not None
         try:
             binding = raw.get("app_binding") or {}
+            if op == "answer" and (session.state.execution.signal or
+                    (binding.get("run_id") and binding["run_id"] != session._app_binding.get("run_id"))):
+                raise RequestError("pause_conflict", "The original pause is no longer active")
+            _apply_request_scope(session, raw)
             # Queue admission cannot update the deadline of the turn still running.
             if op in {"turn", "run_unattended"} or (op == "answer" and binding):
                 session.state.research_deadline = binding.get("research_deadline")
@@ -5232,6 +5265,12 @@ async def serve_jsonl(
                     from core.conversation_store import retire_cancelled_dispatches
                     retire_cancelled_dispatches(session.state, session.messages,
                                                 set(raw["cancelled_run_ids"]) - {binding["run_id"]})
+            goal = getattr(session.state, "science_goal", None)
+            if goal:
+                try:
+                    goal.begin(raw.get("science_goal"), op, raw.get("system_continuation") is True)
+                except ValueError as exc:
+                    raise RequestError("invalid_request", str(exc)) from exc
             if op == "turn":
                 message = raw.get("message")
                 if not isinstance(message, str) or not message.strip():
@@ -5272,9 +5311,19 @@ async def serve_jsonl(
                 if choice is not None and not isinstance(choice, dict):
                     raise RequestError("invalid_choice", "choice must be {offer_id, choice_id}")
                 # 带了 choice 时 answer 允许为空 —— 点按钮不写附言是常态。
-                if not isinstance(answer, str) or (not answer.strip() and not choice):
+                recheck = raw.get("review_pending", False)
+                if not isinstance(recheck, bool):
+                    raise RequestError("invalid_answer", "review_pending must be a boolean")
+                if not isinstance(answer, str) or not (answer.strip() or choice or recheck):
                     raise RequestError("invalid_answer", "answer must be a non-empty string")
-                await session.answer(request_id, pause_id.strip(), answer, choice=choice)
+                if goal and goal.running:
+                    await session.run_unattended(request_id, "", pending_answer={
+                        "pause_id": pause_id.strip(), "answer": answer,
+                        "choice": choice, "review_pending": recheck,
+                    })
+                else:
+                    await session.answer(request_id, pause_id.strip(), answer, choice=choice,
+                                         **({"review_pending": True} if recheck else {}))
         except RequestError as exc:
             _emit_error(request_id, exc.code, type(exc).__name__, str(exc), identity, exc.details, exc=exc)
         except ProjectBusyError as exc:
@@ -5516,6 +5565,8 @@ async def serve_jsonl(
                         "protocol_version": PROTOCOL_VERSION,
                         "model_binding_scope": "request",
                         "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION,
+                        "supports_review_pending": True,
+                        "supports_science_goal": True,
                         "code_version": _code_version(),
                         "spawn_token": os.environ.get("HARNESS_SPAWN_TOKEN", ""),
                     }
@@ -5537,16 +5588,14 @@ async def serve_jsonl(
                         "not_initialized", "the first --serve request must use op=init"
                     )
 
-                # 授权范围与派活方绑定都挂在这个**必经点**上，不逐个 op 补 ——
-                # 那是"护栏写成名单"，明天新加的 op 默认又漏。
-                #
-                # 2026-08-13 实测的死循环：只有 `run_unattended` 解析授权，
-                # `answer` 不解析 → 空授权起跑的 run 停在高危点上，事后把项目
-                # 改成「连续」再答复也没用，手里仍是出发时那份空的。
-                _apply_request_scope(session, raw)
-
                 if op in _MANAGEMENT_OPS:
-                    # 管理面：就地办，毫秒级，不排在对话后面。
+                    # Controls address the current owner. A queued conversation
+                    # acquires its binding only when its execution actually begins.
+                    if op == "sync":
+                        binding = raw.get("app_binding") or {}
+                        if binding and session._operation_active and binding.get("run_id") != session._app_binding.get("run_id"):
+                            raise RequestError("execution_conflict", "The target execution is no longer current")
+                        _apply_request_scope(session, raw)
                     await _handle_management_op(session, op, raw, request_id)
                     continue
 
@@ -5714,6 +5763,41 @@ def _apply_request_scope(session: "PlatformSession", raw: dict) -> None:
         ):
             session.declare_authorization(declared, mode)
     _apply_execution_target(session, raw, present)
+    if "resource_budget" in raw and isinstance(raw.get("resource_budget"), dict):
+        from core import resource_budget as _resource_budget
+
+        try:
+            _resource_budget.declare(
+                session.state,
+                raw["resource_budget"],
+                declared_by="platform_dispatch",
+            )
+        except ValueError as exc:
+            raise RequestError("invalid_resource_budget", str(exc)) from exc
+    if "deliverable_target" in raw:
+        dt = raw.get("deliverable_target")
+        if isinstance(dt, dict) and dt:
+            session.state.hook_state["deliverable_target"] = dict(dt)
+        elif dt is None:
+            session.state.hook_state.pop("deliverable_target", None)
+    if raw.get("science_goal") is not None:
+        from core.science_goal import ScienceGoal
+
+        try:
+            goal = getattr(session.state, "science_goal", None)
+            if goal is None:
+                expected = session.config.get("state_dir")
+                if expected and Path(expected).resolve() != session.base_dir.resolve():
+                    raise ValueError("Science goals require persistent session storage")
+                goal = session.state.science_goal = ScienceGoal(
+                    session.state, session.client, session.base_dir,
+                )
+            previous = goal.data["revision"]
+            goal.declare(raw["science_goal"])
+            if goal.engaged and previous != goal.data["revision"]:
+                session._wake_signal().set()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise RequestError("invalid_request", "Invalid science goal or checkpoint") from exc
 
 
 def _apply_execution_target(session: "PlatformSession", raw: dict, present: tuple) -> None:
@@ -5780,14 +5864,18 @@ async def _handle_management_op(
             # 如实回报施加之后的档位，让调用方能断言"送到了"而不是"发出去了"。
             authorized_risk_classes=list(session._authorized_risk_classes),
             autonomy_mode=getattr(session, "_autonomy_mode", None),
+            supports_review_pending=True,
+            supports_science_goal=True,
             occupancy="working" if session._operation_active else "idle",
         )
         return
 
+    target = raw.get("run_id")
+    app_run = session._app_binding.get("run_id")
+    # Standalone workers expose the native run ID. A platform binding takes precedence.
+    current_run = app_run or session.state.run_id
     if op == "stop":
-        expected_run = str(raw.get("run_id") or "")
-        bound_run = str(session._app_binding.get("run_id") or "")
-        if bound_run and expected_run != bound_run:
+        if (target or app_run) and target != current_run:
             raise RequestError("execution_conflict", "the requested execution is no longer current")
         settled = None
         if session.state.execution.ended is None:
@@ -5811,6 +5899,10 @@ async def _handle_management_op(
         )
         return
 
+    if target and (target != current_run
+                   or session.state.execution.signal or session.state.execution.ended
+                   or not getattr(session, "_inbox_consumers", 0)):
+        raise RequestError("execution_conflict", "The target turn no longer accepts input")
     try:
         item = session_inbox.make(
             session_inbox.KIND_MESSAGE,

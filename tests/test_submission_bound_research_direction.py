@@ -61,3 +61,27 @@ def test_resumed_owner_gets_the_actual_task_and_the_human_words_have_independent
         delta = continuation_inputs(author, current)["writing_revision_delta"]
         assert delta["task"] == delegated
         assert delegated not in [row["text"] for row in session_human_requests(host)]
+
+
+def test_forwarded_question_survives_later_dispatch_only_for_its_assignment_and_role(tmp_path):
+    from core.research_intake import forwarded_questions_for, record_forwarded_question, render_intake_section
+    host = State.new("_orchestrator", tmp_path / "runs", session_id="same")
+    host.project_root = tmp_path
+    host.submission_id = "first"
+    record_human_input(host, "Compare sea ice estimates.")
+    ref = host.hook_state["human_intake_ref"]
+    for role in ("analysis", "analysis"):
+        record_forwarded_question(host, "m1", "What remains after removing the trend?", role)
+    def material(role, binding=ref):
+        return render_intake_section(tmp_path, "same", request=binding, role=role)
+    assert material("analysis").count("[m1]") == 1
+    assert "[m1]" in material("_orchestrator") and "[m1]" not in material("_reviewer")
+    child = State.new("analysis", tmp_path / "runs", session_id="same")
+    child.project_root = tmp_path
+    child.hook_state["human_intake_ref"] = dict(ref)
+    assert [r["id"] for r in forwarded_questions_for(child)] == ["m1"]
+    child.session_id = "different"
+    assert not forwarded_questions_for(child)
+    host.submission_id = "next"
+    record_human_input(host, "Compare sea ice estimates.")
+    assert "[m1]" not in material("analysis", host.hook_state["human_intake_ref"])

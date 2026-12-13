@@ -149,6 +149,20 @@ class HarnessAnswerSupersededError(HarnessSessionError):
         self.live = live
 
 
+class HarnessApprovalExpiredError(HarnessSessionError):
+    """答复指向的是同一操作因超时续发前的旧呈递（不是新问题顶替）。"""
+
+    code = "approval_expired"
+
+    def __init__(self, *, answered: str, live: str | None) -> None:
+        super().__init__(
+            "This approval expired and was renewed with a fresh offer "
+            f"(answered {answered}, live {live or 'unknown'})"
+        )
+        self.answered = answered
+        self.live = live
+
+
 def current_pause_result(details: dict | None) -> dict | None:
     """Validate one runtime snapshot before replacing an addressable pause."""
     if not isinstance(details, dict):
@@ -203,6 +217,17 @@ class AppRunBinding:
         就被判成"没有可寻址的 pause"（2026-09-09 node20）。
         """
         return (self.user_id, self.conversation_id, self.run_id, self.session_id)
+
+
+@dataclass(frozen=True, slots=True)
+class PendingReview:
+    """A request to reconsider exactly one live pause, without choosing for the user."""
+
+    binding: AppRunBinding
+    pause_id: str
+    offer_id: str | None
+    mode: str
+    authorized_risk_classes: tuple[str, ...]
 
 
 #: 角色 → 这次会话为它解析出的后端。key 取自 shared/model_roles.yaml。
@@ -857,6 +882,10 @@ async def reattach_session(
         model_binding_scope=str(row.get("model_binding_scope") or "worker"),
     )
 
+    # Busy and paused workers reattach from their activity without a status
+    # handshake. Older registry rows have no approval capability declaration.
+    session.legacy_approval_worker = row.get("supports_review_pending") is not True
+    session.supports_science_goal = row.get("supports_science_goal") is True
     activity = read_worker_activity(project_id, session_id)
     if activity is None:
         # 老 worker（不写活动文件）：退回 status 探针。它跑轮中答不上来，
@@ -1039,6 +1068,8 @@ async def _probe_worker_status(session: _ProjectHarnessSession) -> dict | None:
         )
         if int(status.get("sandbox_protocol_version") or 0) != SANDBOX_PROTOCOL_VERSION:
             return None
+        session.legacy_approval_worker = status.get("supports_review_pending") is not True
+        session.supports_science_goal = status.get("supports_science_goal") is True
         return status
     except (HarnessSessionError, OSError, asyncio.IncompleteReadError):
         return None
@@ -1073,6 +1104,12 @@ def _restore_binding_from_activity(session: _ProjectHarnessSession, activity) ->
         session.paused = True
         session.pause_id = str(activity.detail.get("pause_id") or "") or None
         session.offer_id = str(activity.detail.get("offer_id") or "") or None
+        raw_expired = activity.detail.get("expired_offer_ids")
+        session.expired_offer_ids = (
+            tuple(str(item) for item in raw_expired if str(item).strip())
+            if isinstance(raw_expired, list)
+            else ()
+        )
     # 在飞那一轮的身份（P0-4 另一半，issue #785）：worker 自报 working / parked
     # 时 `turn_id` 就是它正在跑的那次 RPC 的 request_id。接回来只装 binding 而
     # 不记这个 id，等于知道"它在为谁跑"却不知道"它在跑哪一轮" —— 那一轮的
@@ -1300,6 +1337,7 @@ class _ProjectHarnessSession:
         #: 这次呈递的身份（`core.decision_offer.Offer.offer_id`）。与 pause_id
         #: 一起只从运行时的结果 / 自报里来，平台不自己编。
         self.offer_id: str | None = None
+        self.expired_offer_ids: tuple[str, ...] = ()
         self.closed = False
         #: 这个会话当下预授权的高危类别。真相源是库里的
         #: `project_configs.autonomous_authorized_risk_classes`，每次派发前由
@@ -1307,8 +1345,29 @@ class _ProjectHarnessSession:
         self.authorized_risk_classes: list[str] = []
         #: 显式档位，随每条请求送到 worker。
         self.autonomy_mode: str = "assisted"
+        self.supports_review_pending = False
+        self.legacy_approval_worker = False
+        self.supports_science_goal = False
+        self.science_goal: dict | None = None
         #: 模型命令在哪里跑（`project_configs.execution_target`），随每条请求送到 worker。
         self.execution_target: str = "local"
+        #: 结构化项目最终交付目标（#1528），随每条请求送到 worker。
+        self.deliverable_target: dict | None = None
+
+    def apply_science_goal(self, goal: dict | None) -> None:
+        """Accept newer session controls. Intake and resumption are single-use turn flags."""
+        if not goal:
+            return
+        if not self.supports_science_goal or self.private_runtime_root is not None:
+            if goal["enabled"]:
+                raise HarnessSessionError(
+                    "Restart the worker with persistent scientific goal support",
+                    code="science_goal_worker_required",
+                )
+            return
+        if self.science_goal and self.science_goal["revision"] > goal["revision"]:
+            return
+        self.science_goal = {**goal, "resume": False, "allow_intake": False}
 
     def _authorize(self, autonomy: object | None) -> None:
         """把这次派发读到的授权范围记在会话上。
@@ -1322,7 +1381,20 @@ class _ProjectHarnessSession:
             getattr(autonomy, "authorized_risk_classes", ()) or ()
         )
         self.autonomy_mode = str(getattr(autonomy, "mode", "") or "assisted")
+        if self.autonomy_mode in {"autonomous", "unattended"} and self.legacy_approval_worker:
+            # The old worker rejects the whole scope update on an unknown mode,
+            # leaving even revoked grants in effect. Send the new, frozen scope
+            # under its conservative policy until this worker is restarted.
+            # Its old autonomous tier could also accept a recommendation alone.
+            self.autonomy_mode = "assisted"
+            logger.warning(
+                "Session %s needs a worker restart to enable automatic decisions. "
+                "Using assisted decisions with the current explicit grants.",
+                self.session_id,
+            )
         self.execution_target = str(getattr(autonomy, "execution_target", "") or "local")
+        dt = getattr(autonomy, "deliverable_target", None)
+        self.deliverable_target = dict(dt) if isinstance(dt, dict) else None
 
     @property
     def alive(self) -> bool:
@@ -1544,7 +1616,10 @@ class _ProjectHarnessSession:
             **payload,
             "authorized_risk_classes": list(self.authorized_risk_classes),
             "autonomy_mode": self.autonomy_mode,
+            **({"science_goal": payload.get("science_goal") or self.science_goal}
+               if self.science_goal else {}),
             "execution_target": self.execution_target,
+            **({"deliverable_target": dict(self.deliverable_target)} if self.deliverable_target else {}),
         }
         if include_binding and self.binding is not None:
             # worker 把它写进自己的活动文件 —— 那是**后端重启后**重建"这条 run
@@ -1813,6 +1888,8 @@ class _ProjectHarnessSession:
                 timeout_seconds=settings.harness_timeout_seconds,
             )
             self.model_binding_scope = str(ready.get("model_binding_scope") or "worker")
+            self.legacy_approval_worker = ready.get("supports_review_pending") is not True
+            self.supports_science_goal = ready.get("supports_science_goal") is True
             if int(ready.get("sandbox_protocol_version") or 0) != SANDBOX_PROTOCOL_VERSION:
                 await self._kill()
                 raise HarnessSessionError(
@@ -1858,6 +1935,7 @@ class _ProjectHarnessSession:
         unattended: bool = False,
         system_continuation: bool = False,
         max_turns: int = 200,
+        science_goal: dict | None = None,
         cancelled_run_ids: tuple[str, ...] = (),
     ) -> dict:
         """一次平台操作。
@@ -1885,6 +1963,13 @@ class _ProjectHarnessSession:
         # 占用由调用方的 `claim()` 持有 —— 这里不再自己加锁、也没有标志要清。
         if cancelled_run_ids:
             op_payload["cancelled_run_ids"] = list(cancelled_run_ids)
+        if science_goal and self.science_goal:
+            if self.science_goal["revision"] == science_goal["revision"]:
+                op_payload["science_goal"] = science_goal
+            elif science_goal.get("resume"):
+                raise HarnessSessionStaleError(
+                    "This goal revision is no longer active", code="review_superseded",
+                )
         if system_continuation:
             op_payload["system_continuation"] = True
         if self.paused:
@@ -1951,6 +2036,8 @@ class _ProjectHarnessSession:
         worker 侧 `sync` 自己什么都不做：档位随**每条**请求挂在必经点上，
         这条请求存在的意义就是让那个必经点被走一次（见 `_handle_management_op`）。
         """
+        # Never submit an empty answer to a worker that predates review_pending.
+        self.supports_review_pending = False
         terminal = await self._rpc_locked(
             {
                 "op": "sync",
@@ -1963,6 +2050,7 @@ class _ProjectHarnessSession:
             conversation=False,
             include_binding=include_binding,
         )
+        self.supports_review_pending = terminal.get("supports_review_pending") is True
         applied = terminal.get("authorized_risk_classes")
         return [str(item) for item in applied] if isinstance(applied, list) else []
 
@@ -1994,17 +2082,33 @@ class _ProjectHarnessSession:
             data = terminal.get("data")
             return data if isinstance(data, dict) else {"status": "completed"}
 
+    def pending_review(self) -> PendingReview | None:
+        if (not self.supports_review_pending or not self.paused or not self.binding
+                or not self.pause_id or self.autonomy_mode not in {"autonomous", "unattended"}):
+            return None
+        return PendingReview(
+            self.binding, self.pause_id, self.offer_id, self.autonomy_mode,
+            tuple(self.authorized_risk_classes),
+        )
+
     async def answer(
         self,
         *,
         binding: AppRunBinding,
         answer: str,
         choice: dict | None = None,
+        review_pending: PendingReview | None = None,
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
     ) -> dict:
         # 占用由调用方的 `claim()` 持有 —— 同 turn：取得和释放在一个 with 里，
         # 这里不再自己加锁，也没有标志要清。
+        if review_pending is not None and (
+            answer or choice is not None or self.pending_review() != review_pending
+        ):
+            raise HarnessSessionStaleError(
+                "The original pause or its approval settings have changed", code="review_superseded"
+            )
         if (
             not self.paused
             or self.binding is None
@@ -2016,16 +2120,14 @@ class _ProjectHarnessSession:
             )
         answered = str((choice or {}).get("offer_id") or "").strip()
         if answered and self.offer_id and answered != self.offer_id:
+            if answered in self.expired_offer_ids:
+                raise HarnessApprovalExpiredError(answered=answered, live=self.offer_id)
             raise HarnessAnswerSupersededError(answered=answered, live=self.offer_id)
-        consumed = (self.pause_id, self.offer_id)
-        # 答复一派发，这个 pause 就被消费了 —— 同一张卡不可能被答两次。此前这里
-        # 要等结果回来才翻标志，于是 RPC 在飞的几分钟里 `paused` 仍是 True：第二个
-        # 答复过了入口的闸、在锁上排队，等到锁空时 pause 已经换成下一张，它带着
-        # 旧 offer 被运行时拒掉，人看到的是空气泡加同一张卡（2026-09-09 node20）。
-        # worker 没收下（拒了 / 传输炸了）就不算消费：它手里那个 pause 还在，还回去。
+        consumed = (self.pause_id, self.offer_id, self.expired_offer_ids)
         self.paused = False
         self.pause_id = None
         self.offer_id = None
+        self.expired_offer_ids = ()
         try:
             terminal = await self._rpc_locked(
                 {
@@ -2033,6 +2135,7 @@ class _ProjectHarnessSession:
                     "request_id": f"answer-{uuid4().hex}",
                     "pause_id": consumed[0],
                     "answer": answer,
+                    **({"review_pending": True} if review_pending is not None else {}),
                     # 人点的那个按钮的**身份**。带上它，harness 侧判定答复是一次
                     # 集合成员检查；不带才回落到按文案解析 —— 而文案解析正是
                     # 2026-08-19 静默丢弃人工授权的那条路。
@@ -2049,7 +2152,7 @@ class _ProjectHarnessSession:
             if current is not None:
                 await self._apply_result_pause(current)
                 raise
-            self.pause_id, self.offer_id = consumed
+            self.pause_id, self.offer_id, self.expired_offer_ids = consumed
             self.paused = True
             raise
         result = terminal.get("data")
@@ -2064,6 +2167,7 @@ class _ProjectHarnessSession:
             self.paused = False
             self.pause_id = None
             self.offer_id = None
+            self.expired_offer_ids = ()
             self.binding = None
             return
         pause_event = result.get("pause_event")
@@ -2083,6 +2187,15 @@ class _ProjectHarnessSession:
             str(offer["offer_id"])
             if isinstance(offer, dict) and str(offer.get("offer_id") or "").strip()
             else None
+        )
+        meta = pause_event.get("metadata") if isinstance(pause_event, dict) else None
+        raw_expired = (
+            meta.get("approval_renewed_from_offer_ids") if isinstance(meta, dict) else None
+        )
+        self.expired_offer_ids = (
+            tuple(str(item) for item in raw_expired if str(item).strip())
+            if isinstance(raw_expired, list)
+            else ()
         )
         self.pause_id = event_pause_id
         self.paused = True
@@ -2607,21 +2720,41 @@ class HarnessSessionManager:
             return None
         return session.offer_id
 
-    def paused_bindings_for_project(self, project_id: str) -> list[AppRunBinding]:
-        """这个项目下**所有**停下来等人的活会话 —— 切档即答（升档路径）用。
+    def paused_expired_offer_ids(self, project_id: str, session_id: str) -> tuple[str, ...]:
+        """当前审批呈递续发自哪些已过期的 offer_id（用于区分超时续发与新问题顶替）。"""
+        session = self._sessions.get(self._key(project_id, session_id))
+        if not (session and session.alive and session.paused):
+            return ()
+        return tuple(getattr(session, "expired_offer_ids", ()) or ())
 
-        判据与 `paused_binding` 同一份（alive + paused），只是不需要调用方
-        先知道 session_id：切档发生在项目层，它面对的问题是"这个项目现在有
-        谁停着"。挑选按会话自记的 project_id，不解析注册表 key（同
-        `broadcast_autonomy` 的理由）。"""
+    def pending_reviews_for_project(self, project_id: str) -> list[PendingReview]:
+        """Only workers acknowledging support on sync can receive review requests."""
         return [
-            session.binding
+            target
             for session in list(self._sessions.values())
             if session.project_id == project_id
             and session.alive
-            and session.paused
-            and session.binding is not None
+            and (target := session.pending_review()) is not None
         ]
+
+    def science_goal_worker(self, project_id: str, session_id: str):
+        session = self._sessions.get(self._key(project_id, session_id))
+        return session if session and session.alive else None
+
+    async def sync_science_goal(
+        self, project_id: str, session_id: str, goal: dict, autonomy: object,
+    ) -> None:
+        """Management RPC, without waiting for or consuming the active turn."""
+        # If a worker is starting, let it register before the immediate update.
+        async with self._registry_lock:
+            session = self.science_goal_worker(project_id, session_id)
+        if session is None:
+            return
+        session.apply_science_goal(goal)
+        session._authorize(autonomy)
+        await session.sync_scope(
+            include_binding=session.paused or self.is_occupied(project_id, session_id)
+        )
 
     def is_occupied(self, project_id: str, session_id: str) -> bool:
         """这个会话此刻**有没有一次操作在飞** —— 从锁推导，全平台一个真相源。
@@ -2686,6 +2819,7 @@ class HarnessSessionManager:
         text: str,
         author: str = "user",
         message_id: str = "",
+        run_id: str = "",
     ) -> dict:
         """把一句话送给这个会话正在跑的那一轮（P1-2）。
 
@@ -2696,8 +2830,10 @@ class HarnessSessionManager:
         session = self._sessions.get(self._key(project_id, session_id))
         if session is None or not session.alive:
             raise NothingRunning("当前没有正在运行的执行。", en="Nothing is running in this Session.")
+        if run_id and (not session.binding or session.binding.run_id != run_id):
+            raise ValueError("The target execution is no longer current")
         return await session.deliver(
-            kind=kind, text=text, author=author, message_id=message_id
+            kind=kind, text=text, author=author, message_id=message_id, run_id=run_id
         )
 
     async def resume_completion(self, *, project_id: str, session_id: str, run_id: str) -> None:
@@ -2887,6 +3023,7 @@ class HarnessSessionManager:
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
         autonomy: object | None = None,
+        science_goal: dict | None = None,
         sandbox_attempt: RunAttempt | None = None,
         research_deadline: dict | None = None,
         system_continuation: bool = False,
@@ -2895,7 +3032,7 @@ class HarnessSessionManager:
         # 一个对象带两个事实（要不要无人值守 / 预授权哪些高危类别），
         # 因为它们来自**同一次**配置读取。拆成两个参数就会出现"模式开着、
         # 授权范围丢了"这种半开状态，而两边都不报错。
-        autonomous = bool(getattr(autonomy, "unattended", False))
+        continue_turns = bool(getattr(autonomy, "unattended", False))
         session = await self._get_or_create(
             user=user,
             project_id=project_id,
@@ -2906,7 +3043,8 @@ class HarnessSessionManager:
             on_protocol_event=on_protocol_event,
         )
         session._authorize(autonomy)
-        # 占用取得和释放在**同一个 with** 里 —— 不存在"忘了清"这条路径。
+        if science_goal:
+            session.apply_science_goal(science_goal)
         # 占用取得和释放在**同一个 with** 里 —— 不存在"忘了清"这条路径。
         async with session.claim():
             return await session.turn(
@@ -2923,9 +3061,10 @@ class HarnessSessionManager:
                 message=message,
                 on_progress=on_progress,
                 on_protocol_event=on_protocol_event,
-                # autonomous 的完整语义 = 自动批准 **且** 自己往下推。
-                # 只接前半句，就是 UI 上写着"自主"而实际每轮等人推。
-                unattended=autonomous,
+                # run_unattended drives continuation. The worker still applies
+                # the separately declared approval mode at every decision.
+                unattended=continue_turns,
+                **({"science_goal": science_goal} if science_goal else {}),
                 system_continuation=system_continuation,
                 **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),
             )
@@ -2940,9 +3079,11 @@ class HarnessSessionManager:
         session_id: str,
         answer: str,
         choice: dict | None = None,
+        review_pending: PendingReview | None = None,
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
         autonomy: object | None = None,
+        science_goal: dict | None = None,
         sandbox_attempt: RunAttempt | None = None,
         research_deadline: dict | None = None,
     ) -> dict:
@@ -2965,7 +3106,11 @@ class HarnessSessionManager:
         # 答复也是一次派发 —— 同样按**这一刻**库里的授权范围来。人答复的这一刻
         # 恰恰是人在场、能改授权的一刻；把它排除在外，一个空授权起跑的 run
         # 就永远拿不到后来给的授权。
-        session._authorize(autonomy)
+        # A queued review must never overwrite a newer settings broadcast.
+        if review_pending is None:
+            session._authorize(autonomy)
+        if science_goal:
+            session.apply_science_goal(science_goal)
         async with session.claim():
             return await session.answer(
                 binding=AppRunBinding(
@@ -2980,6 +3125,7 @@ class HarnessSessionManager:
                 ),
                 answer=answer,
                 choice=choice,
+                **({"review_pending": review_pending} if review_pending is not None else {}),
                 on_progress=on_progress,
                 on_protocol_event=on_protocol_event,
             )
@@ -3045,6 +3191,21 @@ class HarnessSessionManager:
             if activity is None or activity.state != "idle" or existing.conversation_in_flight or existing.paused:
                 return
             await existing.terminate()
+            self._sessions.pop(key, None)
+
+    async def terminate_session(self, project_id: str, session_id: str) -> None:
+        """Terminate a single session's worker (if running) without retiring sibling sessions."""
+        async with self._registry_lock:
+            key = self._key(project_id, session_id)
+            existing = self._sessions.get(key)
+            if existing is None:
+                existing = await self._adopt_locked(project_id, session_id, owner_user_id="")
+            if existing is None:
+                return
+            try:
+                await asyncio.wait_for(existing.terminate(), timeout=15)
+            except TimeoutError:
+                await existing._kill()
             self._sessions.pop(key, None)
 
     async def terminate_all(self) -> None:

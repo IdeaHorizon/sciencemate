@@ -41,6 +41,7 @@ type RegistryEntry = {
   listeners: Set<(snapshot: RunEventRegistrySnapshot) => void>;
   controller: AbortController;
   running: boolean;
+  idleTimer?: ReturnType<typeof globalThis.setTimeout>;
   /**
    * 连续失败的次数，**挂在条目上而不是一次 follow 的局部变量上**。
    * 从前每次 follow 从 0 数起：五次失败进 error 之后，任何一次重渲染的 acquire
@@ -62,17 +63,48 @@ function defaultReconnectDelay(attempt: number, signal: AbortSignal) {
 }
 
 /**
- * App-lifetime registry for active durable Run subscriptions. Releasing a page
- * listener never owns or aborts the transport, so ordinary route changes keep
- * the same observer and the Query cache continues receiving in-memory events.
+ * App-lifetime registry for active durable Run subscriptions.
+ *
+ * Brief unmounts (StrictMode double-mount, quick route toggles) keep the stream
+ * alive during `idleGraceMs` with zero reconnects, while leaving a session for
+ * good or switching to another active session releases the idle transport socket
+ * so browser HTTP/1.1 connection pools are never exhausted. Cached events stay
+ * in memory so returning resumes cleanly from the last cursor.
  */
 export class CanonicalRunEventRegistry {
   private entries = new Map<string, RegistryEntry>();
+  private readonly idleGraceMs: number;
+
+  constructor(options?: { idleGraceMs?: number }) {
+    this.idleGraceMs = options?.idleGraceMs ?? 2_000;
+  }
+
+  private clearIdleTimer(entry: RegistryEntry) {
+    if (entry.idleTimer !== undefined) {
+      globalThis.clearTimeout(entry.idleTimer);
+      entry.idleTimer = undefined;
+    }
+  }
+
+  private pauseIdleEntry(entry: RegistryEntry, reason: string) {
+    this.clearIdleTimer(entry);
+    if (entry.running) {
+      entry.controller.abort(new DOMException(reason, "AbortError"));
+      entry.running = false;
+    }
+  }
 
   acquire(
     options: RunEventRegistryOptions,
     listener: (snapshot: RunEventRegistrySnapshot) => void,
   ) {
+    // Switching to another active run frees any idle observer socket immediately.
+    for (const [otherKey, other] of this.entries.entries()) {
+      if (otherKey !== options.key && other.listeners.size === 0 && other.running) {
+        this.pauseIdleEntry(other, "run-event-observer-superseded");
+      }
+    }
+
     let entry = this.entries.get(options.key);
     if (!entry) {
       const events = mergeCanonicalRunEvents(
@@ -96,6 +128,7 @@ export class CanonicalRunEventRegistry {
       };
       this.entries.set(options.key, entry);
     } else {
+      this.clearIdleTimer(entry);
       entry.options = options;
       entry.snapshot = {
         ...entry.snapshot,
@@ -122,8 +155,23 @@ export class CanonicalRunEventRegistry {
       void this.follow(entry);
     }
 
+    const currentEntry = entry;
     return () => {
-      entry?.listeners.delete(listener);
+      currentEntry.listeners.delete(listener);
+      if (currentEntry.listeners.size === 0 && currentEntry.running) {
+        this.clearIdleTimer(currentEntry);
+        if (this.idleGraceMs <= 0) {
+          this.pauseIdleEntry(currentEntry, "run-event-observer-idle");
+        } else {
+          currentEntry.idleTimer = globalThis.setTimeout(() => {
+            currentEntry.idleTimer = undefined;
+            if (currentEntry.listeners.size === 0 && currentEntry.running) {
+              this.pauseIdleEntry(currentEntry, "run-event-observer-idle");
+            }
+          }, this.idleGraceMs);
+          (currentEntry.idleTimer as { unref?: () => void }).unref?.();
+        }
+      }
     };
   }
 
@@ -133,7 +181,9 @@ export class CanonicalRunEventRegistry {
 
   stopAll(reason = "Run event registry stopped") {
     for (const entry of this.entries.values()) {
+      this.clearIdleTimer(entry);
       entry.controller.abort(new DOMException(reason, "AbortError"));
+      entry.running = false;
     }
     this.entries.clear();
   }

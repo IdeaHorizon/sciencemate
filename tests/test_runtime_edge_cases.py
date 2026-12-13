@@ -187,6 +187,7 @@ async def test_two_injects_then_loop_consumes_both(tmp_path: Path):
     state = State.new(node_type="literature", base_dir=tmp_path)
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     from core.pause import ActiveRunInfo, register_active
+    state.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=state.run_id, node_type="literature", state=state,
     ))

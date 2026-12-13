@@ -66,6 +66,7 @@ export interface RunExecutionView {
   error: Record<string, unknown> | null;
   /** 与 `/stop` 端点**同一个谓词**：亮着就一定停得掉。 */
   canStop: boolean;
+  stopping?: boolean;
   label: string;
   runId: string | null;
   since: string | null;
@@ -139,6 +140,8 @@ export interface SessionPendingApproval {
 }
 
 export interface ResearchSession {
+  /** Included by the session detail endpoint when this server supports science goals. */
+  scienceGoal?: import("./lib/science-goal").ScienceGoal | null;
   id: string;
   projectId: string;
   title: string;
@@ -192,6 +195,7 @@ export interface SessionMessage {
   role: "user" | "assistant" | "system";
   content: string;
   commandId: string | null;
+  inputStatus?: string | null;
   runId: string | null;
   /** 这条消息**就是**哪一次呈递。有值时，待答卡片渲染在它的位置上。 */
   offerId: string | null;

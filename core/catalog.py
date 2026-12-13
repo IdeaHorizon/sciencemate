@@ -90,6 +90,7 @@ class CatalogEntry:
     #: Factual working-source/PDF currency; a saved pair remains available when False.
     working_copy_matches: bool | None = None
     content_revision: str = ""
+    independent_review: str = ""
 
     @property
     def is_deliverable(self) -> bool:
@@ -161,7 +162,10 @@ def build(worktree: Path | str | None) -> list[CatalogEntry]:
 
     store = workspace_store(root)
     entries: list[CatalogEntry] = []
-    for head in store.heads().values():
+    from core.review_observations import manuscript_review_history, manuscript_review_status
+    heads = store.heads()
+    reviews = manuscript_review_history(store, heads)
+    for head in heads.values():
         if not (root / head.path).is_file():
             # 账本里有、盘上没有：目录页列一条点开 404 的"交付物"，正是要修的毛病
             # （与 closing_manifest.frozen_deliverables 同一条规则）。
@@ -219,6 +223,9 @@ def build(worktree: Path | str | None) -> list[CatalogEntry]:
                 quality_status=registration["stage"] if registration["registered"] else "",
                 delivery_errors=registration["errors"],
                 working_copy_matches=registration.get("working_copy_matches"),
+                independent_review=(manuscript_review_status(head.metadata,
+                    reviews.get((head.artifact_id, head.version, head.sha256), [])) if kind == "manuscript"
+                    and (basis != "frozen" or head.version == head.frozen_version) else ""),
                 content_revision=str(head.metadata.get("content_revision") or "") if kind == "manuscript" else "",
             )
         )

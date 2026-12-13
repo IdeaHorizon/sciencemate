@@ -114,9 +114,9 @@ test("线类型是生成的，api.ts 不许再手写一份", () => {
 });
 
 test("命令处理函数的返回类型非 void：沉默返回是编译错误，不是写法选项", () => {
-  assert.match(read("features/chat/hooks/useChat.ts"), /\(answer: Answer\): SendDispatch =>/);
+  assert.match(read("features/chat/hooks/useChat.ts"), /\(answer: Answer[^)]*\): SendDispatch =>/);
   assert.match(read("features/sessions/components/SessionWorkspace.tsx"),
-    /const dispatch = async \(answer: Answer\): Promise<SubmitOutcome> =>/);
+    /const dispatch = async \(answer: Answer[^)]*\): Promise<SubmitOutcome> =>/);
   assert.match(read("features/chat/components/HumanInputPrompt.tsx"),
     /onAnswer: \(answer: Answer\) => void;/);
   // 卡片把"能不能发"和"发什么"绑在同一个构造结果上：按钮亮着就一定有东西可发。

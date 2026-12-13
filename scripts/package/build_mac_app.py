@@ -422,20 +422,18 @@ def build_the_shell(app: Path) -> None:
          str(SHELL / "Shell.swift"), str(SHELL / "Installation.swift"), "-o", str(binary)])
 
 
-def draw_the_icon(app: Path) -> None:
-    """图标。
-
-    没有图标的应用在 Dock 里是一张白纸，看起来像装坏了 —— 而这是用户看到的
-    第一样东西。用 CoreGraphics 现画，不往仓库里塞二进制。
-    """
-    step("画图标")
-    source = SHELL / "MakeIcon.swift"
+def build_the_icon(app: Path) -> None:
+    """从品牌原稿生成 macOS 的标准与 Retina 图标。"""
+    step("生成应用图标")
+    source = SHELL / "AppIcon.png"
     iconset = DIST / "AppIcon.iconset"
     shutil.rmtree(iconset, ignore_errors=True)
     iconset.mkdir(parents=True)
-    tool = DIST / "makeicon"
-    run(["swiftc", "-O", "-framework", "AppKit", str(source), "-o", str(tool)])
-    run([str(tool), str(iconset)])
+    for points in (16, 32, 128, 256, 512):
+        for scale, suffix in ((1, ""), (2, "@2x")):
+            pixels = str(points * scale)
+            dest = iconset / f"icon_{points}x{points}{suffix}.png"
+            run(["sips", "--resampleHeightWidth", pixels, pixels, str(source), "--out", str(dest)])
     icns = app / "Contents" / "Resources" / "AppIcon.icns"
     icns.parent.mkdir(parents=True, exist_ok=True)
     run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)])
@@ -1020,7 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
         # git 跟踪的东西"）——它们拦对了。
         unstage_from_the_package()
     install_the_runtime(app, wheel)
-    draw_the_icon(app)
+    build_the_icon(app)
     write_the_plist(app)
     # 发行写在签名之前：它是 bundle 的一部分，签完再写会破签名。
     payload_release.write_the_edition(app / "Contents" / "Resources", args.edition, args.update_source)

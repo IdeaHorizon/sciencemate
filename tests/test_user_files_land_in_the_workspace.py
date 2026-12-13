@@ -424,12 +424,15 @@ def test_the_size_limit_reaches_the_caller():
         "上限要由后端发给前端 —— 前端自己写常量，调上限那天它会继续按老数字放行"
     )
 
-    composer = (
-        REPO / "platform/frontend/src/features/sessions/components/SessionComposerBar.tsx"
+    workspace = (
+        REPO / "platform/frontend/src/features/sessions/components/SessionWorkspace.tsx"
     ).read_text(encoding="utf-8")
-    assert "maxFileBytes" in composer and "file.size > maxFileBytes" in composer, (
+    assert "const maxFileBytes = session?.materialMaxBytes" in workspace
+    assert "file.size > maxFileBytes" in workspace, (
         "前端要在**开始传**之前判上限，别让用户传完 3 GiB 才收到 413"
     )
+    assert "onAddFiles={addFiles}" in workspace
+    assert "onDropFiles={canCompose ? addFiles : undefined}" in workspace
 
 
 def test_the_backend_never_imports_core_at_module_level() -> None:

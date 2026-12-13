@@ -52,6 +52,8 @@ export const qk = {
   projectFileTree: (projectId: string) => ["projects", projectId, "file-tree"] as const,
   projectRecords: (projectId: string, sessionId = "") =>
     ["projects", projectId, "records", sessionId] as const,
+  projectRecordsHistory: (projectId: string, sessionId = "") =>
+    ["projects", projectId, "records-history", sessionId] as const,
   /**
    * 这个会话的整棵文件树 —— **前缀**，不带层。
    *

@@ -163,3 +163,21 @@ def test_pdf_format_does_not_promote_other_task_scopes(tmp_path, scope):
     record_intake(state.project_root, "Work only on the assigned document", session_id="current")
     work_owner.accept_owner(state, {"writing_work": {"scope": scope, "requested_outputs": ["pdf"]}})
     assert work_owner.effective_scope(state) == scope
+
+
+def test_author_accepts_paper_once_and_brief_keeps_its_own_assignment(tmp_path):
+    paper = author(tmp_path)
+    record_intake(paper.project_root, "Prepare a full paper on this comparison.", session_id="current")
+    original = work_owner.accept_owner(paper, {"task": "Write from the deposited evidence."})
+    revised = work_owner.begin_manuscript(paper)
+    assert revised["accepted_digest"] == original["accepted_digest"]
+    assert work_owner.begin_manuscript(paper) == revised
+    assert work_owner.effective_scope(paper) == "complete_manuscript"
+    brief = author(tmp_path)
+    record_intake(brief.project_root, "For now just summarize the uncertainty.", session_id="current")
+    brief.hook_state["deliverable_target"] = {"kind": "research_paper"}
+    inputs = work_owner.direct_session_assignment(brief, {"task": "A paragraph for the reader."})
+    work_owner.accept_owner(brief, inputs)
+    assert work_owner.effective_scope(brief) == "unknown"
+    assert work_owner.effective_scope(paper) == "complete_manuscript"
+    assert work_owner.load_owner(paper)["accepted"]["human_requests"][-1]["text"].startswith("Prepare a full paper")

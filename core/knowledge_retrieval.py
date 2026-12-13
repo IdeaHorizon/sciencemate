@@ -155,9 +155,12 @@ def evidence_view(state, record):
 
 
 def retrieve(state, entity, query, *, limit=20, records=None, scope=None, conditions=None,
-             include_invalid=False, semantic=True, min_cosine=.70):
+             include_invalid=False, semantic=True, min_cosine=.70, current_view=False):
     if records is None:
         records = state.list_kb(entity, scope_filter=scope) if scope else state.list_kb(entity)
+    if entity == "claims" and not current_view:
+        from core.research_state_reader import current_claim_views
+        records = current_claim_views(state, records)
     records = [r for r in records if include_invalid or is_current(r)]
     lexical = lexical_rank(records, query)
     health = {"mode": "lexical", "semantic": "disabled", "scopes": {}, "record_count": len(records)}

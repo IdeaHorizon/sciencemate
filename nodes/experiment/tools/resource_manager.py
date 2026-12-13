@@ -4440,6 +4440,11 @@ class _NativeLocalJobLaunchAdapter:
             stderr_path=spec["stderr_path"],
             gpus=spec["gpus"],
             gpu_lease=spec.get("gpu_lease"),
+            state=spec.get("state"),
+            job_key=spec.get("job_key"),
+            budget_cores=spec.get("budget_cores", 1.0),
+            budget_walltime_hours=spec.get("budget_walltime_hours", 0.0),
+            budget_disk_bytes=spec.get("budget_disk_bytes", 0),
         )
         return _PreparedSubmissionLaunch(
             intent_fields={
@@ -5132,8 +5137,19 @@ def _submit_sync_impl(
                 "stderr_path": err,
                 "gpus": gpus,
                 "gpu_lease": _gpu_lease_for(state, gpus),
+                "state": state,
+                "job_key": submission_nonce,
+                "budget_cores": float(max(1, int(mpi_ranks)) * max(1, int(cpus_per_rank))),
+                "budget_walltime_hours": (
+                    float(the_local_walltime_seconds(walltime_minutes, hard_deadline_s)) / 3600.0
+                ),
+                "budget_disk_bytes": int(max(0.0, float(storage_gb or 0.0)) * (1024 ** 3)),
             })
         except Exception as exc:
+            from core.resource_budget import ResourceBudgetExhaustedError
+
+            if isinstance(exc, ResourceBudgetExhaustedError):
+                return dict(exc.payload)
             # prepare 失败发生在 intent 与 launch 之前：零执行的准入拒绝，
             # 用可识别 reason 让路线层写可恢复 outcome 而非永久 failed。
             return {
@@ -7986,9 +8002,19 @@ async def _submit_job(
                     + ("未核验" if normalized_expected_termination.get('task_anchor_verified') is False else "来源已核对")
                     + "）\n"
                     if normalized_expected_termination else "")
+                _submit_scope_target = (
+                    f"ssh:{slurm_target.get('host') or slurm_target.get('resource_id') or 'remote'}"
+                    if remote and isinstance(slurm_target, dict)
+                    else (f"namespace:{namespace}" if scheduler == "kubernetes" and namespace else f"local:{scheduler}")
+                )
                 return _danger.build_pause_payload(
                     state, tool="submit_job", text=approval_text,
                     category=category,
+                    reusable_scope={
+                        "kind": "external_job_submit",
+                        "scheduler": scheduler,
+                        "target": _submit_scope_target,
+                    },
                     preview=(
                         f"scheduler={scheduler}\njob_name={job_name}\n"
                         f"slurm_target={json.dumps(slurm_target, ensure_ascii=False) if remote else 'local CLI'}\n"
@@ -8044,6 +8070,32 @@ async def _submit_job(
     submission_nonce = str(
         (route_binding or {}).get("attempt_id") or uuid.uuid4().hex
     )
+    budget_reserved = False
+    if not dry_run:
+        from core import resource_budget as _resource_budget
+
+        _budget_cores = float(max(1, int(mpi_ranks)) * max(1, int(cpus_per_rank)))
+        _budget_walltime_h = (
+            float(the_local_walltime_seconds(walltime_minutes, hard_deadline_s)) / 3600.0
+            if scheduler == "local"
+            else (float(walltime_minutes) / 60.0 if walltime_minutes is not None else 0.0)
+        )
+        _budget_disk_bytes = int(max(0.0, float(storage_gb or 0.0)) * (1024 ** 3))
+        _budget_exhausted = _resource_budget.reserve(
+            state,
+            job_key=submission_nonce,
+            cores=_budget_cores,
+            walltime_hours=_budget_walltime_h,
+            disk_bytes=_budget_disk_bytes,
+            source=f"submit_job:{scheduler}",
+        )
+        if _budget_exhausted is not None:
+            if route_binding is not None:
+                _finish_submission_route_attempt(
+                    state, route_binding, result=_budget_exhausted,
+                )
+            return _budget_exhausted
+        budget_reserved = True
     try:
         result = _submit_sync(
             experiment_output_dir(state, "runtime", create=True),
@@ -8068,6 +8120,16 @@ async def _submit_job(
             input_observation=input_observation,
             **({"slurm_target": slurm_target, "slurm_probe": slurm_probe} if remote else {}),
         )
+        if budget_reserved and result.get("status") not in {
+            "success",
+            "submitted_needs_recovery",
+            "accepted_identity_unresolved",
+            "submission_outcome_unknown",
+        }:
+            from core import resource_budget as _resource_budget
+
+            _resource_budget.release(state, job_key=submission_nonce, aborted=True)
+            budget_reserved = False
         result["formal_input_gate"] = formal_input_gate
         try:
             action_census = _finish_submission_action_census(
@@ -14145,8 +14207,22 @@ async def _cancel_job(
         state.append_transcript("job_cancel_confirmed", scheduler=scheduler, job_id=job_id)
     else:
         state.append_transcript("job_cancel_blocked_pending_confirm", scheduler=scheduler, job_id=job_id)
+        _cancel_scope_target = (
+            f"ssh:{(record.get('slurm_target') or {}).get('host') or 'remote'}"
+            if isinstance(record.get("slurm_target"), dict)
+            else (
+                f"namespace:{record.get('namespace')}"
+                if scheduler == "kubernetes" and record.get("namespace")
+                else f"local:{scheduler}"
+            )
+        )
         return _danger.build_pause_payload(
             state, tool="cancel_job", text=confirmation, category=category,
+            reusable_scope={
+                "kind": "cancel_job",
+                "scheduler": scheduler,
+                "target": _cancel_scope_target,
+            },
             preview=(f"identity={json.dumps(identity, ensure_ascii=False, sort_keys=True)}\n"
                      f"reason={reason}\nsuperseded_by={superseded_by or ''}\n"
                      f"已运行时长={_cancel_elapsed_runtime_preview(record.get('submitted_at'))}\n"
@@ -14390,14 +14466,14 @@ register_tool(
             '\n'
             f'**关键参数**：scheduler=auto/local/slurm/pbs（auto 只选择可用的本地 CPU；显式 Slurm 真实提交目前限单节点、单任务、0 或 1 张 GPU，单任务不承诺任意 payload 的 OS 进程树；须提供计算节点可见的 workdir 和 output_dir 并经一次外部作业确认；GPU 请求不证明分配、实算或设备隔离，远端写入/网络/设备隔离不保证；PBS 只支持 dry_run；Kubernetes 缺 PVC/volume 契约时拒绝）；command；workdir（本地省略=本 run 的 run_root）；output_paths（作业会写到哪，省略=workdir）；mpi_ranks/cpus_per_rank/gpus/memory_gb；walltime_minutes 是硬性墙钟上限，**本地作业也算**：省略时本地按 {_LOCAL_WALLTIME_SAFETY_DEFAULT_MINUTES} 分钟的平台安全上限执行、到点杀进程，长作业请显式给足；expected_termination（可选：成功时的退出码或 stdout 标记，让终态判定不只看 exit 0）。\n'
             '\n'
-            '提交前框架先记下意图与 correlation key 再提交，ACK 丢了也不会重复提交；提交后用 job_status / wait_for_external_job 看它，cancel_job 停它。本地受管提交通过实际路径、能力、沙箱与资源约束后直接继续，不因代码词语另行确认；真实外部提交、取消与越出授权资源包络分别使用对应权限。资源建议本身不授予权限，也不证明实际启动成功。'
+            '提交前框架先记下意图与 correlation key 再提交，ACK 丢了也不会重复提交；提交后用 job_status / wait_for_external_job 看它，cancel_job 停它。本地受管提交通过实际路径、能力、沙箱与资源约束后直接继续，不因代码词语另行确认；真实外部提交、取消与越出授权资源包络分别使用对应权限。若当前 run 声明了 run 级资源预算（resource_budget：concurrent_jobs / core_hours / disk_bytes），超出预算时返回 status="budget_exhausted" 与实际已用/上限数字，零副作用且不把 run 标为 blocked（等待已有作业结束或扩大预算后重试）。资源建议本身不授予权限，也不证明实际启动成功。'
         ),
         parameters_schema={
             "type": "object",
             "properties": _submit_job_properties({
                 "slurm_target": _SLURM_TARGET_SCHEMA,
                 "resource_id": {"type": "string", "minLength": 1, "description": "Registered SSH resource from discover_resources. Selects the SSH account supervisor."},
-                "command": {"type": "string", "minLength": 1, "description": "Command payload to run inside the job."},
+                "command": {"type": "string", "minLength": 1, "description": "Job command. Managed SSH uses Bash with set -eo pipefail. Handle expected nonzero exits explicitly, e.g. in an if condition."},
                 "scheduler": {
                     "type": "string",
                     "enum": list(SUBMIT_SCHEDULERS),
@@ -14727,6 +14803,83 @@ register_tool(
     _finalize_external_job,
 )
 
+async def _recheck_expired_cancel_job(arguments: dict, *, state: State) -> dict | None:
+    """Read-only liveness check before renewing an expired cancel_job approval.
+
+    If the target job already finished naturally (or was already settled) while
+    the approval card sat unanswered, settle and return that honest receipt so
+    the user is never asked to confirm cancelling an already-ended job.
+    """
+    scheduler = str(arguments.get("scheduler") or "")
+    job_id = str(arguments.get("job_id") or "")
+    namespace = arguments.get("namespace")
+    submission_nonce = arguments.get("submission_nonce")
+    if not scheduler or not job_id:
+        return None
+    if scheduler == "ssh":
+        from .managed_ssh import _ACTIVE as _SSH_ACTIVE, status as ssh_status
+
+        res = await ssh_status(state, job_id, submission_nonce, cancel_reason=None)
+        if (
+            isinstance(res, dict)
+            and res.get("status") in {"completed", "failed", "cancelled", "timeout", "already_ended"}
+        ) or (
+            isinstance(res, dict)
+            and isinstance(res.get("terminal_settlement"), dict)
+            and res["terminal_settlement"].get("settled") is True
+        ):
+            return {"result": {**res, "status": "already_ended", "cancelled": False}}
+        if isinstance(res, dict) and res.get("state") and res.get("state") not in _SSH_ACTIVE:
+            return {"result": {**res, "status": "already_ended", "cancelled": False}}
+        return None
+    try:
+        record = _external_job_record(
+            state, scheduler, job_id, namespace, current_run_only=True,
+            **_nonce_kwargs(submission_nonce),
+        )
+    except SubmissionLedgerError:
+        return None
+    if record is None:
+        return None
+    lifecycle_resolution = lifecycle_for_submission(state, record)
+    lifecycle_status = lifecycle_resolution.get("status")
+    if (
+        lifecycle_status is not None
+        and lifecycle_status not in _ACTIVE_JOB_STATES
+        and lifecycle_status not in _CANCELLED_JOB_STATES
+    ):
+        return {
+            "result": _cancel_already_ended_response(
+                record,
+                lifecycle_status=lifecycle_status,
+                observed={"source": "lifecycle", "state": lifecycle_status},
+            )
+        }
+    ended = await _observed_job_end(state, record)
+    if ended is None:
+        return None
+    state.append_transcript(
+        "job_cancel_skipped_already_ended",
+        scheduler=scheduler,
+        job_id=job_id,
+        observed=ended,
+        skipped_before_renewal=True,
+    )
+    settled = _settle_if_terminal(
+        state,
+        record,
+        scheduler_result=None,
+        evidence=ended if ended.get("source") != "operation_closure_receipt" else None,
+        observed_by="cancel_job",
+    )
+    response = _cancel_already_ended_response(
+        record, lifecycle_status=lifecycle_status, observed=ended
+    )
+    if settled is not None:
+        response["terminal_settlement"] = {k: v for k, v in settled.items() if k != "record"}
+    return {"result": response}
+
+
 register_tool(
     ToolDefinition(
         name="cancel_job",
@@ -14747,6 +14900,7 @@ register_tool(
         },
         allowed_node_types=["experiment"],
         risk_level="high",
+        expired_approval_recheck=_recheck_expired_cancel_job,
     ),
     _cancel_job,
 )

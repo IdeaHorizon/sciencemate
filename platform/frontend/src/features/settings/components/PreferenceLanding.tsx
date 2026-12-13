@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect } from "react";
+import { BrandIcon } from "@/shared/BrandIcon";
 import { useRouter } from "next/navigation";
-import { FlaskConical } from "lucide-react";
 import { authSlots, useAuth } from "@/features/auth";
 import { useHasCapability } from "@/features/capabilities";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
@@ -43,5 +43,5 @@ export function PreferenceLanding() {
     return () => { active = false; };
   }, [needsAuthentication, auth.authenticated, auth.ready, preference.ready, preference.settings.default_landing, router]);
 
-  return <main className="auth-loading" aria-label={t({ zh: "正在打开你的工作区", en: "Opening your workspace" })}><FlaskConical size={19} /><span>{t({ zh: "正在打开工作区…", en: "Opening workspace…" })}</span></main>;
+  return <main className="auth-loading" aria-label={t({ zh: "正在打开你的工作区", en: "Opening your workspace" })}><BrandIcon /><span>{t({ zh: "正在打开工作区…", en: "Opening workspace…" })}</span></main>;
 }

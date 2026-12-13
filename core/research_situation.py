@@ -1,42 +1,7 @@
-"""调度器的路由仪表盘 —— 机械算出"这个项目现在处在什么位置"。
-
-## 缺的是什么
-
-调度器每轮拿到的局面注入（`_situation` hook）只回答"**流程**走到哪了"：收尾
-三步欠不欠账、有没有 research_state。它回答不了"**研究**走到哪了"：
-
-  - 用户最初要的是什么（`research_intake.json` 在盘上，从没进过注入）
-  - 承诺的闭合条件兑现了几条、还欠哪几类
-  - 盘上到底有没有证据、有多少
-
-2026-08-18 英国饮食那趟的现场：调度器把一份 S0-S17 全是文献裁决的
-research_plan 派给了计算实验节点，而"literature/data 只有 README、零证据产物"
-这个致命事实，是 experiment 进场之后自己翻盘发现的。**那本该是派发前就该知道
-的事**：证据只有 7 件、一手史料 0 件，此时派裁决必然 inconclusive。
-
-统筹者看不见局面，就只能按默认剧本办事 —— 这就是"官僚"的机械成因，不是模型
-不聪明。
-
-## 兑现进度不在这里算
-
-「闭合条目兑现了几条」由 `core.prereg_commitments.closure_tally` 给 —— 那是账本
-自己的实现。这里曾经复制过一份同样的循环，两份"怎么算兑现"迟早分叉，而分叉时
-两边都不报错。
-
-## 为什么单独一个模块
-
-计算与渲染分离：本模块只**算事实**（可单测，不依赖 hook / prompt），
-`loop_hooks_builtin` 只负责把它渲染成注入文本。往 hook 里堆领域逻辑会让"项目
-处在什么位置"这个问题散进注入代码里 —— 而它显然是个领域问题。
-
-## 一条硬约束：只出计数与单行摘要
-
-调度器上下文是全系统最稀缺的资源（800KB 衰减是实测硬墙），而它每轮都吃这段
-注入。所以这里**永远不返回产物正文**，只返回数字和一行摘要 —— 要细节调度器
-自己去 read_file，坐标本模块会给。
-"""
+"""Bounded factual projections of the current request, obligations and evidence."""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,6 +51,7 @@ class ResearchSituation:
     #: 有用户给的文件。一个模型忘掉用户传过文件，跟没传过没有区别。
     user_file_count: int = 0
     user_files_dir: str | None = None
+    deliverable_target: dict[str, Any] | None = None
 
 
 def _evidence_inventory(state: Any) -> EvidenceInventory:
@@ -185,6 +151,9 @@ def compute_situation(
         except Exception:
             user_files = []
 
+    raw_dt = getattr(state, "hook_state", {}).get("deliverable_target")
+    deliverable_target = dict(raw_dt) if isinstance(raw_dt, dict) and raw_dt else None
+
     return ResearchSituation(
         goal=goal,
         closure=closure_tally(state),
@@ -195,7 +164,47 @@ def compute_situation(
         user_files_dir=(
             str(user_files[0].absolute_path.parent) if user_files else None
         ),
+        deliverable_target=deliverable_target,
     )
+
+
+def manuscript_facts(state: Any) -> list[str]:
+    """Report an opinion only against its actual manuscript and version."""
+    worktree = getattr(state, "project_worktree", None)
+    if not worktree:
+        return []
+    from core.ledger import workspace_store
+    from core.paths import project_run_path
+    from core.review_observations import manuscript_review_history, manuscript_review_status, review_status_text
+
+    store = workspace_store(worktree)
+    heads = store.heads()
+    editions = [h for h in heads.values() if h.artifact_type == "manuscript"
+                and h.produced_by_node_type == "writing"
+                and not (h.metadata or {}).get("snapshot_for_run_id")]
+    if not editions:
+        return []
+    history = manuscript_review_history(store, heads)
+    lines = []
+    for head in sorted(editions, key=lambda h: h.created_at, reverse=True)[:3]:
+        observations = history.get((head.artifact_id, head.version, head.sha256), [])
+        status = manuscript_review_status(head.metadata, observations)
+        lines.append(f"- 稿件 {head.artifact_id} v{head.version}（{head.produced_by_run_id}）：{review_status_text(status)}。")
+        author = project_run_path(state, head.produced_by_run_id)
+        if not author:
+            continue
+        try:
+            preview = json.loads((author / "writing_compiled_preview.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(preview, dict) or preview.get("run_id") != head.produced_by_run_id:
+            continue
+        if preview.get("source_revision") and preview.get("previous_revision"):
+            files = preview.get("changed_figure_files")
+            if isinstance(files, list):
+                lines.append(f"- 作者编译记录 {preview['previous_revision']} → {preview['source_revision']}，"
+                             f"图文件改动 {len(files)} 项：" + json.dumps(files[:8], ensure_ascii=False))
+    return lines
 
 
 def render_situation_facts(situation: ResearchSituation) -> list[str]:
@@ -206,7 +215,21 @@ def render_situation_facts(situation: ResearchSituation) -> list[str]:
         goal = situation.goal
         if len(goal) > 120:
             goal = goal[:117].rstrip() + "…"
-        lines.append(f"- 🎯 用户目标：{goal}")
+        lines.append(f"- 🎯 本轮用户委托：{goal}")
+
+    dt = situation.deliverable_target
+    if isinstance(dt, dict) and dt.get("kind"):
+        kind_labels = {
+            "research_paper": "完整研究论文",
+            "research_report": "独立研究报告",
+            "brief": "简报/摘要",
+            "unspecified": "未指定体裁",
+        }
+        kind = str(dt.get("kind"))
+        label = kind_labels.get(kind, kind)
+        venue = f"；目标期刊/会议：{dt['target_venue']}" if dt.get("target_venue") else ""
+        source = f"；来源：{dt['source']}" if dt.get("source") else ""
+        lines.append(f"- 📄 项目交付目标：{label}{venue}{source}")
 
     closure = situation.closure
     if closure is not None:
@@ -219,27 +242,20 @@ def render_situation_facts(situation: ResearchSituation) -> list[str]:
         else:
             detail += "（全部兑现）"
         lines.append(detail)
-        if closure.all_open_are_statements:
-            lines.append(
-                "  ⚠️ 还欠的账**全是陈述条** —— 这类条目靠系统性取证与论证兑现，"
-                "不是靠新跑一次计算实验。派发前先确认这一趟真需要算东西。"
-            )
-
     if situation.user_file_count and situation.user_files_dir:
         lines.append(
             f"- 📎 用户交来 {situation.user_file_count} 份文件，"
-            f"在 `{situation.user_files_dir}`（绝对路径，read_file / run_bash 直接用）。"
-            "别叫用户再把文件放到别处。"
+            f"在 `{situation.user_files_dir}`。"
         )
 
     evidence = situation.evidence
     if not evidence.observed:
-        lines.append("- 已登记执行记录的盘点未完成，数量未知；原始材料是否支持当前论断仍需实际读取，不能据此认定无证据。")
+        lines.append("- 已登记执行记录的盘点未完成，数量未知；原始材料未纳入本次盘点。")
     elif evidence.is_empty:
         lines.append(
             "- 📭 已登记研究执行记录 **0 份**"
             f"（支撑材料 {evidence.supporting} 份，带锚点 claim {evidence.anchored_claims} 条）。"
-            "这是平台记录数，不代表用户材料、数据或源码缺失，也不是 Analysis/Writing 的准入条件；先读取实际来源再判断证据。"
+            "该计数不代表用户材料、数据或源码缺失。"
         )
     else:
         summary = "、".join(

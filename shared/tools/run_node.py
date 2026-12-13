@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -880,19 +881,25 @@ async def _execute_one(state: State, node_type: str, exec_kwargs: dict,
         }
 
 
-def _resumable_writing_generation(state, node_type, exec_kwargs, summary):
-    """A settled author turn can continue its original dispatch after a model read timeout."""
+def _resumable_generation(state, node_type, exec_kwargs, summary):
+    """Only continue an interrupted model call from the same settled dispatch."""
     interrupted = summary.get("interrupted_model_request") or {}
     run_id = exec_kwargs.get("resume_run_id")
-    if (node_type != "writing" or summary.get("failure_category") != "provider_unavailable"
-            or summary.get("error_type") != "ReadTimeout" or not summary.get("has_checkpoint")
+    if (summary.get("failure_category") != "provider_unavailable" or not isinstance(interrupted, dict)
+            or summary.get("error_type") not in {"ReadTimeout", "ReadError", "RemoteProtocolError"}
+            or not summary.get("has_checkpoint")
             or not run_id or summary.get("run_id") != run_id or interrupted.get("run_id") != run_id):
         return False
     try:
         saved = json.loads((state.root.parent / run_id / "messages_checkpoint.json").read_text(encoding="utf-8"))
-        owner = (saved.get("hook_state") or {}).get("_node_work_owner") or {}
-        return (owner.get("node_type") == "writing" and bool(owner.get("request_identity"))
-                and saved.get("run_id") == run_id and saved.get("session_id") == state.session_id
+        dispatch = exec_kwargs.get("parent_dispatch_id")
+        if not dispatch or saved.get("settled_parent_dispatch_id") != dispatch or saved.get("node_type") != node_type:
+            return False
+        if node_type == "writing":
+            owner = (saved.get("hook_state") or {}).get("_node_work_owner") or {}
+            if owner.get("node_type") != "writing" or not owner.get("request_identity"):
+                return False
+        return (saved.get("run_id") == run_id and saved.get("session_id") == state.session_id
                 and saved.get("project_id") == state.project_id and type(saved.get("turn")) is int
                 and interrupted.get("turn") == saved["turn"] + 1 and bool(saved.get("messages"))
                 and not saved.get("tool_dispatch") and not saved.get("tool_dispatches")
@@ -906,8 +913,8 @@ async def _execute_with_infra_retry_inner(
 ) -> dict:
     summary = await _execute_one(state, node_type, exec_kwargs, execute_node, 0)
     for attempt in range(1, _INFRA_RETRY_MAX + 1):
-        resume_author = attempt == 1 and _resumable_writing_generation(state, node_type, exec_kwargs, summary)
-        if not resume_author and not _is_retryable_infra_failure(summary):
+        resume_generation = attempt == 1 and _resumable_generation(state, node_type, exec_kwargs, summary)
+        if not resume_generation and not _is_retryable_infra_failure(summary):
             break
         # A host-owned read that already performed real operations and exhausted
         # the agent loop's blank-response retries has an observed terminal result.
@@ -936,10 +943,14 @@ async def _execute_with_infra_retry_inner(
             node_type=node_type,
             attempt=attempt,
             failed_run_id=summary.get("run_id"),
-            continued_settled_writing_turn=resume_author,
+            continued_settled_turn=resume_generation,
             failure_subcategory=summary.get("failure_subcategory"),
         )
         summary = await _execute_one(state, node_type, exec_kwargs, execute_node, attempt)
+        # Per-invocation tool counters reset on resume. A second disconnect
+        # before the next tool must not masquerade as an empty first attempt.
+        if resume_generation:
+            break
     if summary.get("failure_category") == "provider_unavailable":
         # 归因句由框架定死，不留给模型发挥。2026-08-20 实测：结果里明明带着
         # failure_category=provider_unavailable，调度器仍向用户转述成"被框架
@@ -1014,8 +1025,11 @@ async def _run_node_tool(
     planned_stop_note: str = "",
     read_only: bool = False,
     read_only_note: str = "",
+    task_constraints: dict | None = None,
     task_instance_uuid: str | None = None,
     task_contract_digest: str | None = None,
+    resource_budget: dict | None = None,
+    verification_depth: str | None = None,
     **_: Any,
 ) -> dict:
     """工具实现。延迟 import 避免循环依赖。"""
@@ -1042,6 +1056,11 @@ async def _run_node_tool(
 
     # Recover the accepted dispatch before rereading a mutable/deleted source
     # file. Accepted bytes already belong to its normal dispatch checkpoint.
+    if verification_depth:
+        from core.delegation_inputs import field_conflict
+        if conflict := field_conflict(node_inputs, "verification_depth", verification_depth):
+            return conflict
+        node_inputs = {**(node_inputs or {}), "verification_depth": verification_depth}
     requested_input_source = {"node_inputs": node_inputs, "task": task,
                               "node_inputs_file": node_inputs_file}
     recovering_call = getattr(state, "_recovering_child_call", None)
@@ -1110,16 +1129,21 @@ async def _run_node_tool(
     # A bare delegation of an existing human request needs no routing label.
     # Never fill over a scoped scientific, planning or consultation assignment.
     direct_inputs = node_inputs or {}
+    original_report = (direct_inputs.get("brief_source") == "session_request"
+                       and direct_inputs.get("return_artifact") == "scientific_assessment"
+                       and not any(direct_inputs.get(k) for k in ("research_question", "scientific_issue", "research_goal", "goals")))
+    original_question = ((direct_inputs.get("reconsider_direction") is True
+                          or set(direct_inputs) <= {"material_paths", "artifact_ids"})
+                         and not any(direct_inputs.get(k) for k in ("task", "research_question", "scientific_issue", "research_goal", "goals")))
     if (node_type == "analysis" and state.node_type == "_orchestrator"
-            and state.hook_state.get("human_intake_ref")
-            and (direct_inputs.get("reconsider_direction") is True or
-                 set(direct_inputs) <= {"material_paths", "artifact_ids"})
-            and not any(direct_inputs.get(k) for k in ("task", "research_question", "scientific_issue", "research_goal", "goals"))):
+            and state.hook_state.get("human_intake_ref") and (original_report or original_question)):
         from core.research_intake import session_human_requests
         human_requests = session_human_requests(state)
         if human_requests:
             actual_question = human_requests[-1]
             node_inputs = {**direct_inputs, "task": actual_question["text"]}
+            if original_report and not direct_inputs.get("mode") and direct_inputs.get("material_paths"):
+                node_inputs["mode"] = "reader_edition"
             state.append_transcript("research_direction_question_from_user", request_index=actual_question["index"],
                                     text_sha256=actual_question["text_sha256"], session_id=state.session_id)
 
@@ -1144,6 +1168,19 @@ async def _run_node_tool(
             and not recovering_call):
         from nodes.writing.work_owner import direct_session_assignment
         node_inputs = direct_session_assignment(state, node_inputs, resumed=resume_run_id not in (None, "", "fresh"))
+
+    if (not recovering_call and _LEGACY_DECISION.get() is None
+            and node_type != "_reviewer"
+            and resume_run_id in (None, "", "fresh")):
+        _redispatch_block = _check_no_redispatch_guard(
+            state,
+            node_type=node_type,
+            node_inputs=node_inputs,
+            forward_artifact_ids=forward_artifact_ids,
+            task_instance_uuid=task_instance_uuid,
+        )
+        if _redispatch_block is not None:
+            return _redispatch_block
 
     if (node_type == "writing" and state.node_type == "_orchestrator" and state.project_worktree
             and not read_only and not recovering_call):
@@ -1208,9 +1245,49 @@ async def _run_node_tool(
                state.hook_state.get("pending_post_node_flow") or []):
         authorized_flow_entry = None
 
-    from core import callee_policy
+    from core import callee_policy, task_constraints as _tc
 
+    # Monotonically inherit parent task constraints and narrow with any structured
+    # declaration supplied on this dispatch (#1338, #1383 Item D).
+    parent_tc = _tc.load(state)
+    requested_tc = _tc.TaskConstraints()
+    _ni_map = node_inputs if isinstance(node_inputs, dict) else {}
+    if isinstance(task_constraints, dict):
+        requested_tc = _tc.narrow(
+            requested_tc,
+            _tc.compile_constraints(task_constraints, source="run_node.task_constraints"),
+        )
+    if isinstance(_ni_map.get("task_constraints"), (dict, list, str)):
+        requested_tc = _tc.narrow(
+            requested_tc,
+            _tc.compile_constraints(_ni_map.get("task_constraints"), source="node_inputs.task_constraints"),
+        )
+    if isinstance(_ni_map.get("research_goal"), dict) and _ni_map["research_goal"].get("constraints") is not None:
+        requested_tc = _tc.narrow(
+            requested_tc,
+            _tc.compile_constraints(_ni_map["research_goal"]["constraints"], source="research_goal.constraints"),
+        )
+    child_tc = _tc.narrow(parent_tc, requested_tc)
+    if child_tc.is_constrained():
+        node_inputs = {**_ni_map, "task_constraints": child_tc.to_dict()}
+
+    # A dispatch narrows this branch only. Parent-wide limits were bound at
+    # intake. A wildcard harness still has to honor a specific exclusion.
     parent_callable = callee_policy.effective(state)
+    if (node_type in child_tc.effective_disallowed_callees()
+            or (child_tc.allowed_callees is not None
+                and not _is_allowed_callee(list(child_tc.allowed_callees), node_type))):
+        return {
+            "status": "error",
+            "error_code": "callee_disallowed_by_task_constraints",
+            "error": (
+                f"当前任务约束禁止调起 {node_type!r}"
+                + (f"（原因：{child_tc.reason}）" if child_tc.reason else "")
+                + "。请使用当前允许的本地/分析/审阅节点完成核验，不要派发受限节点。"
+            ),
+            "parent_callable_nodes": parent_callable,
+            "task_constraints": child_tc.to_dict(),
+        }
     if not _is_allowed_callee(parent_callable, node_type):
         if callee_policy.legacy_migration_blocked(state, node_type):
             return {"status": "error", "error_code": "legacy_callee_authority_unverified",
@@ -1274,17 +1351,22 @@ async def _run_node_tool(
                          f"{' 或 '.join(task_fields)}。",
                 "task_input_fields": task_fields,
             }
-    if (node_type == "_reviewer" and ((node_inputs or {}).get("source_node_type") == "_project"
-                                      or (node_inputs or {}).get("review_subject") is not None)
-            and resume_run_id in (None, "", "fresh")):
-        from core.project_review_scope import bind
-        try:
-            node_inputs = bind(state, node_inputs, forward_artifact_ids)
-        except (ValueError, OSError) as exc:
-            return {"status": "error", "error_code": "project_review_subject_unavailable",
-                    "error": str(exc), "review_started": False}
-        if not state.project_worktree:
-            forward_artifact_ids = list(dict.fromkeys([*(forward_artifact_ids or []), node_inputs["artifact_id"]]))
+    if node_type == "_reviewer" and resume_run_id in (None, "", "fresh"):
+        from core import project_review_scope
+
+        inputs = node_inputs or {}
+        project_review = inputs.get("source_node_type") == "_project" or inputs.get("review_subject") is not None
+        focused = (state.node_type == "_orchestrator" and state.project_worktree
+                   and not inputs.get("source_node_type") and not inputs.get("producer_run_id"))
+        if project_review or focused:
+            try:
+                binder = project_review_scope.bind if project_review else project_review_scope.bind_focused
+                node_inputs = binder(state, inputs, forward_artifact_ids)
+            except (ValueError, OSError) as exc:
+                return {"status": "error", "error_code": "project_review_subject_unavailable",
+                        "error": str(exc), "review_started": False}
+            if not state.project_worktree:
+                forward_artifact_ids = list(dict.fromkeys([*(forward_artifact_ids or []), node_inputs["artifact_id"]]))
     state.hook_state["_dispatched_any_child"] = True
 
     # ── 服务节点不许异步（2026-08-04 e2e8 实测）────────────────────────────
@@ -1431,6 +1513,10 @@ async def _run_node_tool(
             ),
         }
 
+    if node_type in {"writing", "_reviewer"} and selected_input_ids:
+        from shared.lib.scientific_assessments import pin_selected_assessments
+        node_inputs = pin_selected_assessments(state, selected_input_ids, node_inputs or {})
+
     # ── 输出目录：父 state.root 的兄弟（output/<child_run>/）─────────────────
     base_dir = state.root.parent
 
@@ -1518,6 +1604,21 @@ async def _run_node_tool(
             return {"status": "error",
                     "error": "deliverable 要给全两个字段："
                              '{"artifact_type": <节点会产的类型>, "path": <用户点名的文件>}'}
+        if node_type == "experiment" and (
+            _dl_type == "manuscript"
+            or _dl_path.replace("\\", "/").lstrip("./").startswith(("paper/", "writing/"))
+        ):
+            return {
+                "status": "error",
+                "error_code": "experiment_cannot_own_manuscript_deliverable",
+                "suggested_owner": "writing",
+                "error": (
+                    "最终稿件与论文 PDF 交付归 Writing 节点负责，Experiment 不得承接 "
+                    "artifact_type='manuscript' 或 paper/ 目录下的主交付（#1476）。"
+                    "若需排查或准备 TeX 环境，请仅派 Experiment 做环境核验/准备，"
+                    "随后回到 Writing 完成正式编译与交付。"
+                ),
+            }
         _root = getattr(state, "project_worktree", None)
         if _root is not None:
             try:
@@ -1609,6 +1710,7 @@ async def _run_node_tool(
         task_contract_revision=(_identity or {}).get("task_contract_revision"),
         task_contract_digest=(_identity or {}).get("task_contract_digest"),
         parent_dispatch_id=_dispatch_id,
+        **({"resource_budget": dict(resource_budget)} if isinstance(resource_budget, dict) and resource_budget else {}),
         **({"human_intake_ref": state.hook_state["human_intake_ref"]} if state.hook_state.get("human_intake_ref") else {}),
         **({"research_deadline": state.research_deadline} if getattr(state, "research_deadline", None) else {}),
     )
@@ -1831,6 +1933,18 @@ def _report_background_done(parent_state: State, node_type: str, summary: dict, 
     imported_ids = [
         a.get("id") for a in (out.get("imported_artifacts") or []) if isinstance(a, dict)
     ]
+    _outcome_summary_tail = ""
+    if out.get("redispatch_required") is False or out.get("dispatch_feedback"):
+        _bg_receipt = {
+            k: out[k]
+            for k in ("dispatch_action", "redispatch_required", "artifact_id", "dispatch_feedback", "resume_contract")
+            if k in out and out[k] not in (None, "", [])
+        }
+        if isinstance(out.get("node_task_outcome"), dict):
+            _bg_receipt.setdefault("outcome", out["node_task_outcome"].get("outcome"))
+        _outcome_summary_tail = (
+            "\n[节点结构化回执] " + json.dumps(_bg_receipt, ensure_ascii=False, default=str)[:4000]
+        )
     _inject_to_parent(
         parent_state,
         f"[后台子节点回报] {node_type}[{run_id}] 已结束，status={status}，"
@@ -1840,6 +1954,7 @@ def _report_background_done(parent_state: State, node_type: str, summary: dict, 
         f"向用户汇报结果时引用真实产出，不要凭记忆编。"
         # 只读派发的三类改动（#973）—— 后台跑完也要交到调度器手上，与前台同一句。
         + (f"\n{out['side_effect_note']}" if out.get("side_effect_note") else "")
+        + _outcome_summary_tail
         + ("\n[计划任务 proposal] " + json.dumps(out["task_proposals"], ensure_ascii=False)
            if isinstance(out.get("task_proposals"), dict) else ""),
         "background_child",
@@ -1856,6 +1971,8 @@ def _report_background_done(parent_state: State, node_type: str, summary: dict, 
             # "后台跑的"和"前台跑的"在父侧是两种语义。
             "child_obligation_effect": summary.get("child_obligation_effect"),
             "node_task_outcome": summary.get("node_task_outcome"),
+            "dispatch_feedback": out.get("dispatch_feedback"),
+            "redispatch_required": out.get("redispatch_required"),
             "task_proposals": summary.get("task_proposals"),
         }
     )
@@ -2001,6 +2118,155 @@ def _curator_integration_verdict(summary: dict, ni: dict) -> tuple[bool, str, di
     if n_un > 0:
         return False, (receipt.get("reason") or f"{n_un} 个目标 artifact 未完成读取+扫描"), receipt
     return True, "", receipt
+
+
+def _human_intake_digest(state: State) -> str:
+    ref = state.hook_state.get("human_intake_ref")
+    if not ref:
+        return ""
+    return hashlib.sha256(
+        json.dumps(ref, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _artifact_snapshot(state: State, artifact_id: str | None) -> tuple[Any, Any]:
+    if not artifact_id:
+        return None, None
+    try:
+        rec = state.read_artifact(str(artifact_id))
+    except Exception:
+        return None, None
+    if not isinstance(rec, dict):
+        return None, None
+    return rec.get("version"), rec.get("content_hash")
+
+
+def _record_no_redispatch_receipt(
+    state: State,
+    node_type: str,
+    summary: dict,
+    *,
+    autoresolved_note: dict | None = None,
+) -> None:
+    outcome = summary.get("node_task_outcome")
+    if not isinstance(outcome, dict) or outcome.get("redispatch_required") is not False:
+        return
+    artifact_id = outcome.get("artifact_id")
+    version, content_hash = _artifact_snapshot(state, artifact_id)
+    selected_ids = sorted(
+        str(x)
+        for x in ((autoresolved_note or {}).get("selected_input_ids") or [])
+        if str(x).strip()
+    )
+    dispatch_contract = summary.get("dispatch_contract") if isinstance(summary.get("dispatch_contract"), dict) else {}
+    receipt = {
+        "node_type": canonical_node_type(node_type),
+        "child_run_id": summary.get("run_id"),
+        "outcome": outcome.get("outcome"),
+        "dispatch_action": outcome.get("dispatch_action"),
+        "redispatch_required": False,
+        "artifact_id": artifact_id,
+        "artifact_version": version,
+        "artifact_content_hash": content_hash,
+        "dispatch_feedback": outcome.get("dispatch_feedback"),
+        "detail": outcome.get("detail"),
+        "resume_contract": outcome.get("resume_contract"),
+        "retry_target": outcome.get("retry_target"),
+        "human_intake_digest": _human_intake_digest(state),
+        "forward_artifact_ids": selected_ids,
+        "task_instance_uuid": dispatch_contract.get("task_instance_uuid"),
+        "recorded_at": datetime.now(UTC).isoformat(),
+    }
+    receipts = [
+        item
+        for item in (state.hook_state.get("_no_redispatch_receipts") or [])
+        if isinstance(item, dict)
+        and not (
+            item.get("node_type") == receipt["node_type"]
+            and item.get("child_run_id") == receipt["child_run_id"]
+        )
+    ]
+    receipts.append(receipt)
+    state.hook_state["_no_redispatch_receipts"] = receipts[-32:]
+
+
+_NEW_BASIS_INPUT_KEYS = frozenset({
+    "review_feedback",
+    "revision_action",
+    "scientific_assessment_refs",
+    "project_replan_decision",
+    "project_replan_source",
+    "human_directive",
+    "orchestrator_reasoning",
+    "defect_evidence",
+    "new_evidence",
+    "artifact_changed",
+})
+
+
+def _check_no_redispatch_guard(
+    state: State,
+    *,
+    node_type: str,
+    node_inputs: dict | None,
+    forward_artifact_ids: list[str] | None,
+    task_instance_uuid: str | None,
+) -> dict | None:
+    """Enforce #1382: after a child returns redispatch_required=False with
+    reuse_delivery, repeating the same node without a new user turn, artifact
+    change, new forwarded inputs, or structured review/evidence basis is blocked.
+    """
+    if state.node_type not in {"_orchestrator", "orchestrator"}:
+        return None
+    canonical = canonical_node_type(node_type)
+    receipts = [
+        item
+        for item in (state.hook_state.get("_no_redispatch_receipts") or [])
+        if isinstance(item, dict)
+        and item.get("node_type") == canonical
+        and item.get("redispatch_required") is False
+        and item.get("dispatch_action") == "reuse_delivery"
+    ]
+    if not receipts:
+        return None
+    latest = receipts[-1]
+    if _human_intake_digest(state) != (latest.get("human_intake_digest") or ""):
+        return None
+    if task_instance_uuid and task_instance_uuid != latest.get("task_instance_uuid"):
+        return None
+    inputs = node_inputs if isinstance(node_inputs, dict) else {}
+    if any(inputs.get(k) not in (None, "", [], {}) for k in _NEW_BASIS_INPUT_KEYS):
+        return None
+    if forward_artifact_ids:
+        requested_fwd = sorted(str(x) for x in forward_artifact_ids if str(x).strip())
+        if requested_fwd != list(latest.get("forward_artifact_ids") or []):
+            return None
+    artifact_id = latest.get("artifact_id")
+    if artifact_id:
+        cur_ver, cur_hash = _artifact_snapshot(state, artifact_id)
+        if (cur_ver, cur_hash) != (latest.get("artifact_version"), latest.get("artifact_content_hash")):
+            return None
+    state.append_transcript(
+        "run_node_redispatch_blocked_by_receipt",
+        node_type=canonical,
+        prior_child_run_id=latest.get("child_run_id"),
+        dispatch_action=latest.get("dispatch_action"),
+        artifact_id=artifact_id,
+    )
+    return {
+        "status": "error",
+        "error_code": "redispatch_blocked_by_child_receipt",
+        "new_child_started": False,
+        "existing_receipt": latest,
+        "error": (
+            f"上一轮 {canonical}[{latest.get('child_run_id')}] 已返回结构化回执"
+            "（dispatch_action='reuse_delivery', redispatch_required=false），"
+            "且当前没有新的真实用户修订、受审产物版本变化、新增 forward_artifact_ids "
+            "或结构化 review_feedback/新缺陷证据。本次未启动新子节点。"
+            "请依据 existing_receipt 与原始用户要求更新判断，不要因调度偏好重复重派；"
+            "确有新证据或新缺陷时，请通过 review_feedback 或变更后的产物再发起复核/派发。"
+        ),
+    }
 
 
 def _finish_child(
@@ -2301,9 +2567,13 @@ def _finish_child(
         if stage:
             out["review_stage_handoff"] = stage
             out["review_status"] = "scoped_finding_returned"
+    if summary.get("reader_document"):
+        out["reader_document"] = summary["reader_document"]
     if node_type == "analysis" and summary.get("returned_assessment"):
         assessment = summary["returned_assessment"]
         out["returned_assessment"] = assessment
+        if assessment.get("finding"):
+            out["final_text_preview"] = assessment["finding"][:500]
         if state.node_type == "_orchestrator":
             from shared.lib.scientific_assessments import manuscript_revision_handoff
             handoff = manuscript_revision_handoff(state, returned_assessment=assessment)
@@ -2339,9 +2609,19 @@ def _finish_child(
             out["stopped_author"] = stopped
     if isinstance(summary.get("node_task_outcome"), dict):
         out["node_task_outcome"] = summary["node_task_outcome"]
-        for key in ("dispatch_action", "redispatch_required", "resume_contract", "retry_target"):
+        for key in (
+            "dispatch_action",
+            "redispatch_required",
+            "artifact_id",
+            "dispatch_feedback",
+            "resume_contract",
+            "retry_target",
+        ):
             if key in summary["node_task_outcome"]:
                 out[key] = summary["node_task_outcome"][key]
+        _record_no_redispatch_receipt(
+            state, node_type, summary, autoresolved_note=autoresolved_note
+        )
     # 失败原因三元组过投影。这张"给 LLM 看的精简返回"是按名点收的 ——
     # 不点名，summary 里写得再清楚的 failure_category/failure_human 也到不了
     # 调度器嘴边，它就只能自己造句（实测造出"被框架错误打断"）。
@@ -2650,7 +2930,7 @@ def _compact_run_node_result(content: str) -> str:
         "next_action",
         "stopped_author",
         "study_comparison_result",
-        "returned_assessment",
+        "returned_assessment", "reader_document",
         "review_stage_handoff",
         "project_replan_handoff",
         "new_child_dispatched",
@@ -2672,6 +2952,8 @@ def _compact_run_node_result(content: str) -> str:
         "task_proposals",
         "dispatch_action",
         "redispatch_required",
+        "artifact_id",
+        "dispatch_feedback",
         "resume_contract",
         "retry_target",
         "blockers",
@@ -2919,10 +3201,22 @@ def _resume_background_dispatch(state, record):
     task.set_name(name)
 
 
+_DISPATCH_CONSTRAINTS_SCHEMA = {
+    "type": "object",
+    "description": (
+        "Limits for this assignment and its descendants only. Parent restrictions still apply. "
+        "{external_retrieval: bool, external_download: bool, new_experiment_execution: bool, "
+        "disallowed_callees: [node_type], allowed_callees: [node_type], reason: str}."
+    ),
+}
+
 _DELEGATED_INPUTS_SCHEMA = {
     "type": "object",
     "description": "Optional node-specific fields alongside the task or an existing file.",
-    "properties": {"artifact_id": {"type": "string", "description": "Primary native review object when assigning a reviewer."},
+    "properties": {
+        "return_artifact": {"type": "string", "description": "Select scientific_assessment when Analysis should deliver a versioned report of its findings."},
+        "brief_source": {"type": "string", "enum": ["session_request"], "description": "Pass the human's original question to Analysis when that question is the assigned report."},
+        "artifact_id": {"type": "string", "description": "Primary native review object when assigning a reviewer."},
         "review_subject": {"type": "object", "description": "Optionally pin the primary review object to a saved version, including a revised manuscript.",
             "properties": {"artifact_id": {"type": "string"}, "version": {"type": "integer", "minimum": 1},
                            "content_hash": {"type": "string"}}, "required": ["artifact_id", "version", "content_hash"]},
@@ -2965,6 +3259,25 @@ _DELEGATED_INPUTS_SCHEMA = {
 }
 
 
+# Publish and forward the same assignment fields on both dispatch paths.
+_ASSIGNMENT_FIELDS = {
+    "node_type": {"type": "string", "minLength": 1, "description": (
+        "Choose by the missing evidence. Literature checks prior work. Data prepares sources. "
+        "Observation extracts traceable observations from primary records. Analysis compares existing evidence "
+        "and revises interpretations. Derivation develops proofs or counterexamples. Experiment generates "
+        "new measurements or simulations. Postprocess makes figures. Writing owns the manuscript, figures "
+        "and sources. Use _reviewer for an independent challenge."
+    )},
+    "task": {"type": "string", "description": (
+        "State the question and the result needed back. For uncertain work identify the first finding or "
+        "obstacle that would change the plan. The child has access to the project and original request."
+    )},
+    "verification_depth": {"type": "string", "description": (
+        "Checks that matter to this decision, proportional to the claim. Forwarded to this child."
+    )},
+}
+
+
 register_tool(
     ToolDefinition(
         name="run_node",
@@ -2978,8 +3291,7 @@ register_tool(
         parameters_schema={
             "type": "object",
             "properties": {
-                "node_type": {"type": "string", "description": "Responsible node: literature, analysis, data, derivation, observation, experiment, postprocess or writing. Internal reviewer/curator when actually requested."},
-                "task": {"type": "string", "description": "Short plain-language instruction. Existing project material and human intake need not be copied here."},
+                **_ASSIGNMENT_FIELDS,
                 "node_inputs_file": {"type": "string", "description": "Optional existing JSON/YAML object file, using ordinary readable project coordinates. Runtime reads the exact data and checkpoints accepted inputs."},
                 "node_inputs": _DELEGATED_INPUTS_SCHEMA,
                 "forward_artifact_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit selection of existing artifacts. Project source files remain readable directly."},
@@ -2991,8 +3303,18 @@ register_tool(
                 "deliverable": {"type": "object", "properties": {"artifact_type": {"type": "string"}, "path": {"type": "string"}}, "required": ["artifact_type", "path"], "description": "Optional user-requested output projection. Actual path and ownership boundaries apply."},
                 "read_only": {"type": "boolean", "description": "Honor the user's no-source-modification requirement for this child and descendants. Existing evidence/record writes remain accurately reported."},
                 "read_only_note": {"type": "string", "description": "Optional original user wording for the read-only requirement."},
+                "task_constraints": _DISPATCH_CONSTRAINTS_SCHEMA,
                 "planned_stop_authorized": {"type": "boolean", "description": "Whether the actual user authorizes stopping running jobs as part of this task. This does not grant other permissions."},
                 "planned_stop_note": {"type": "string", "description": "Original user basis for an authorized planned stop."},
+                "resource_budget": {
+                    "type": "object",
+                    "description": "Optional run-level resource envelope (concurrent_jobs, core_hours, disk_bytes). Inherited across the run tree; exhaustion returns budget_exhausted without blocking.",
+                    "properties": {
+                        "concurrent_jobs": {"type": "integer", "minimum": 1},
+                        "core_hours": {"type": "number", "exclusiveMinimum": 0},
+                        "disk_bytes": {"type": "integer", "minimum": 1},
+                    },
+                },
             },
             "required": ["node_type"],
         },
@@ -3042,10 +3364,9 @@ async def _run_nodes_parallel(
                     **(
                         await _run_node_tool(
                             state,
-                            node_type=job["node_type"],
+                            **{key: job[key] for key in _ASSIGNMENT_FIELDS if key in job},
                             _call_slot=idx,
                             node_inputs=job.get("node_inputs") or {},
-                            task=job.get("task"),
                             node_inputs_file=job.get("node_inputs_file"),
                             forward_artifact_ids=job.get("forward_artifact_ids") or [],
                             # 并行派发也要带任务身份（#1080 第 3 条）：漏传的话
@@ -3057,6 +3378,7 @@ async def _run_nodes_parallel(
                             # 只读约束同理（#973）：并行与串行同一语义。
                             read_only=bool(job.get("read_only")),
                             read_only_note=str(job.get("read_only_note") or ""),
+                            task_constraints=job.get("task_constraints"),
                         )
                     ),
                 }
@@ -3161,10 +3483,10 @@ register_tool(
                     "items": {
                         "type": "object",
                         "properties": {
-                            "node_type": {"type": "string", "minLength": 1},
-                            "task": {"type": "string"},
+                            **_ASSIGNMENT_FIELDS,
                             "node_inputs_file": {"type": "string"},
                             "node_inputs": _DELEGATED_INPUTS_SCHEMA,
+                            "task_constraints": _DISPATCH_CONSTRAINTS_SCHEMA,
                             "forward_artifact_ids": {
                                 "type": "array",
                                 "items": {"type": "string"},

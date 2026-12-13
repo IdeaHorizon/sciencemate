@@ -43,7 +43,6 @@ def test_order_is_delivery_order() -> None:
     seen = []
     while (item := inbox.take()) is not None:
         seen.append(item.text)
-        inbox.consumed(item)
     assert seen == ["先别用 CNKI", "补充：优先英文库", "再补一句"]
 
 
@@ -89,67 +88,35 @@ def test_message_id_is_carried_all_the_way() -> None:
 
 # ── 每条消息必有终局（D12）──────────────────────────────────────────────────
 
-def test_draining_pending_clears_their_poison_counters_too() -> None:
-    """条目离开队列，它的毒丸计数也得走 —— 留着就是一个没有主人的账。
-
-    `drain_pending` 现在有两个调用点（轮结束收尾、施加停止时作废排队的话），
-    两处都是"这些条目从此与本队列无关"。
-    """
-    inbox = Inbox(poison_threshold=2)
-    item = _msg("先别用 CNKI")
-    inbox.put(item)
-    assert inbox.failed(item) is False          # 记了一次
-    assert [i.text for i in inbox.drain_pending()] == ["先别用 CNKI"]
-    inbox.put(item)                              # 同一条又进来
-    assert inbox.failed(item) is False, "计数没跟着条目一起走，第二次就被误判成毒丸"
-
-
-def test_a_consumed_item_is_gone() -> None:
-    """插话是一次性指令，不是要重放的证据（证据在 transcript 里）。"""
+def test_claim_transfers_ownership_before_any_work_begins():
     inbox = Inbox()
-    item = _msg()
-    inbox.put(item)
-    inbox.consumed(item)
-    assert inbox.take() is None
-
-
-# ── 毒丸熔断在消费路径上（D12）──────────────────────────────────────────────
-
-def test_a_message_that_keeps_crashing_is_quarantined() -> None:
-    """毒丸只能隔离不能预防 —— 但它必须**被**隔离，不能无限重拉。
-
-    熔断的计数由邮箱自己维护，不经过任何外部账本。PR#553 的教训：熔断器挂在
-    账本上，而失败那条路绕过了账本记账，于是熔断器"存在但不在场"。
-    """
-    inbox = Inbox(poison_threshold=2)
-    item = _msg("这句话会让消费方崩")
-    inbox.put(item)
-    assert inbox.failed(item) is False, "第一次崩可能是偶发，还该再试一次"
-    assert inbox.take() is item, "还没到阈值就不许把它丢掉"
-    assert inbox.failed(item) is True, "到阈值就该隔离"
-    assert inbox.take() is None
-    assert [i.item_id for i in inbox.quarantined()] == [item.item_id]
-
-
-def test_a_healthy_message_after_a_poison_pill_still_gets_through() -> None:
-    """隔离的是**那一条**，不是整个邮箱 —— 否则一句坏话能让会话哑掉。"""
-    inbox = Inbox(poison_threshold=1)
-    bad, good = _msg("毒丸"), _msg("正常的话")
-    inbox.put(bad)
-    inbox.put(good)
-    assert inbox.failed(bad) is True
-    assert inbox.take() is good
-
-
-def test_the_failure_count_is_per_item_not_global() -> None:
-    """两条各崩一次 ≠ 一条崩两次。计数按 item_id，否则第二条会被前一条连坐。"""
-    inbox = Inbox(poison_threshold=2)
-    first, second = _msg("一"), _msg("二")
+    first, second = _msg("first"), _msg("second")
     inbox.put(first)
     inbox.put(second)
-    assert inbox.failed(first) is False
-    assert inbox.failed(second) is False
-    assert len(inbox) == 2
+    assert inbox.take() is first
+    assert inbox.drain_pending() == [second]
+    assert inbox.take() is None
+
+
+@pytest.mark.asyncio
+async def test_failed_effect_is_not_replayed_and_next_message_runs(tmp_path):
+    from platform_runtime import PlatformSession
+
+    session, state, _ = _stop_probe(tmp_path)
+    writes = []
+    async def handle(item):
+        writes.append(item.message_id)
+        if item.message_id == "first":
+            raise ValueError("failure after write")
+
+    session._handle_drained_interrupt = handle
+    for key in ("first", "next"):
+        session._inbox.put(_msg(key, message_id=key))
+    await PlatformSession.consume_inbox(session)
+    assert writes == ["first", "next"]
+    assert [(r["event"], r["message_id"]) for r in _transcript(state)
+            if r["event"] in {"user_interrupt_failed", "inbox_item_consumed"}] == [
+                ("user_interrupt_failed", "first"), ("inbox_item_consumed", "next")]
 
 
 # ── 停止：到达即生效，不依赖任何消费者（platform_runtime）───────────────────
@@ -450,3 +417,22 @@ async def test_background_and_wake_drains_cannot_handle_the_same_message_twice(t
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+
+
+@pytest.mark.asyncio
+async def test_scoped_steering_refuses_the_previous_or_stopping_turn(tmp_path):
+    from platform_runtime import _handle_management_op, RequestError, PlatformSession
+
+    session, state, _ = _stop_probe(tmp_path)
+    session.receive = types.MethodType(PlatformSession.receive, session)
+    session._inbox_consumers = 1
+    async def steer(target):
+        await _handle_management_op(session, "interject", {"run_id": target, "text": "note"}, "msg")
+    with pytest.raises(RequestError, match="no longer accepts"):
+        await steer("previous")
+    await steer("run-1")
+    assert len(session._inbox) == 1
+    session.stop_now(author="user")
+    with pytest.raises(RequestError, match="no longer accepts"):
+        await steer("run-1")
+    assert not session._inbox

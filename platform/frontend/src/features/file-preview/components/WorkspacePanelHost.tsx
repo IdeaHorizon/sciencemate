@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { FileText, Package, Route, X } from "lucide-react";
+import { BookMarked, FileText, FolderTree, Package, Route, Target, X } from "lucide-react";
 
 import {
   clampInspectorWidth,
@@ -14,8 +14,11 @@ import {
 import {
   fileTabId,
   fileTabsForProject,
-  RESEARCH_TAB_ID,
+  FILES_TAB_ID,
+  MEMORY_TAB_ID,
   OUTPUTS_TAB_ID,
+  PROGRESS_TAB_ID,
+  RESEARCH_TAB_ID,
   useWorkspacePanel,
 } from "@/stores/workspace-panel";
 
@@ -45,6 +48,9 @@ export type WorkspacePanelHostProps = {
   /** 会话页提供；文件页没有这一栏。 */
   researchTab?: { render: () => ReactNode };
   outputsTab?: { render: (active: boolean) => ReactNode };
+  filesTab?: { render: () => ReactNode };
+  progressTab?: { render: () => ReactNode };
+  memoryTab?: { render: () => ReactNode };
   /**
    * 关掉整栏（demo/fixture 模式）。给 false 时连分栏容器都不建，
    * 行为与这栏出现之前完全一致。
@@ -59,6 +65,9 @@ export function WorkspacePanelHost({
   projectId,
   researchTab,
   outputsTab,
+  filesTab,
+  progressTab,
+  memoryTab,
   enabled = true,
   mainClassName = "",
   children,
@@ -66,6 +75,7 @@ export function WorkspacePanelHost({
   const t = useT();
   const open = useWorkspacePanel((state) => state.open);
   const activeTabId = useWorkspacePanel((state) => state.activeTabId);
+  const returnTabId = useWorkspacePanel((state) => state.returnTabId);
   const files = useWorkspacePanel((state) => state.files);
   const activate = useWorkspacePanel((state) => state.activate);
   const closeTab = useWorkspacePanel((state) => state.closeTab);
@@ -146,10 +156,30 @@ export function WorkspacePanelHost({
   const resolvedTabId = resolveActiveTab(activeTabId, {
     hasResearch: Boolean(researchTab),
     hasOutputs: Boolean(outputsTab),
+    hasFiles: Boolean(filesTab),
+    hasProgress: Boolean(progressTab),
+    hasMemory: Boolean(memoryTab),
     fileIds: projectFiles.map(fileTabId),
   });
   const activeFile = projectFiles.find((file) => fileTabId(file) === resolvedTabId);
-  const showPanel = open && (Boolean(researchTab) || Boolean(outputsTab) || projectFiles.length > 0);
+  const sectionTabId = activeFile
+    ? resolveActiveTab(returnTabId, {
+        hasResearch: Boolean(researchTab),
+        hasOutputs: Boolean(outputsTab),
+        hasFiles: Boolean(filesTab),
+        hasProgress: Boolean(progressTab),
+        hasMemory: Boolean(memoryTab),
+        fileIds: [],
+      })
+    : resolvedTabId;
+  const showPanel = open && (
+    Boolean(researchTab)
+    || Boolean(outputsTab)
+    || Boolean(filesTab)
+    || Boolean(progressTab)
+    || Boolean(memoryTab)
+    || projectFiles.length > 0
+  );
 
   return (
     <div
@@ -196,12 +226,33 @@ export function WorkspacePanelHost({
           >
             <header className="workspace-panel-tabbar">
               <div className="workspace-panel-tabs" role="tablist">
-                {outputsTab && <button type="button" role="tab" aria-selected={resolvedTabId === OUTPUTS_TAB_ID}
+                {filesTab && sectionTabId === FILES_TAB_ID && (
+                  <button type="button" role="tab" aria-selected={resolvedTabId === FILES_TAB_ID}
+                    className={resolvedTabId === FILES_TAB_ID ? "is-active" : ""}
+                    onClick={() => activate(FILES_TAB_ID)}>
+                    <FolderTree size={12} />{t({ zh: "文件", en: "Files" })}
+                  </button>
+                )}
+                {outputsTab && sectionTabId === OUTPUTS_TAB_ID && <button type="button" role="tab" aria-selected={resolvedTabId === OUTPUTS_TAB_ID}
                   className={resolvedTabId === OUTPUTS_TAB_ID ? "is-active" : ""}
                   onClick={() => activate(OUTPUTS_TAB_ID)}>
                   <Package size={12} />{t({ zh: "产物", en: "Outputs" })}
                 </button>}
-                {researchTab && (
+                {progressTab && sectionTabId === PROGRESS_TAB_ID && (
+                  <button type="button" role="tab" aria-selected={resolvedTabId === PROGRESS_TAB_ID}
+                    className={resolvedTabId === PROGRESS_TAB_ID ? "is-active" : ""}
+                    onClick={() => activate(PROGRESS_TAB_ID)}>
+                    <Target size={12} />{t({ zh: "进展", en: "Progress" })}
+                  </button>
+                )}
+                {memoryTab && sectionTabId === MEMORY_TAB_ID && (
+                  <button type="button" role="tab" aria-selected={resolvedTabId === MEMORY_TAB_ID}
+                    className={resolvedTabId === MEMORY_TAB_ID ? "is-active" : ""}
+                    onClick={() => activate(MEMORY_TAB_ID)}>
+                    <BookMarked size={12} />{t({ zh: "记忆", en: "Memory" })}
+                  </button>
+                )}
+                {researchTab && sectionTabId === RESEARCH_TAB_ID && (
                   <button
                     type="button"
                     role="tab"
@@ -257,18 +308,24 @@ export function WorkspacePanelHost({
                   {outputsTab.render(resolvedTabId === OUTPUTS_TAB_ID)}
                 </div>
               )}
-              {activeFile
-                ? (
-                  <FilePreview
-                    // key 让换文件时组件重建：不重建的话上一份 blob 的 object
-                    // URL 还挂在 img 上，切过去会先闪一眼旧图。
-                    key={fileTabId(activeFile)}
-                    projectId={activeFile.projectId}
-                    sessionId={activeFile.sessionId}
-                    path={activeFile.path}
-                  />
-                )
-                : resolvedTabId !== OUTPUTS_TAB_ID ? researchTab?.render() : null}
+              {activeFile ? (
+                <FilePreview
+                  // key 让换文件时组件重建：不重建的话上一份 blob 的 object
+                  // URL 还挂在 img 上，切过去会先闪一眼旧图。
+                  key={fileTabId(activeFile)}
+                  projectId={activeFile.projectId}
+                  sessionId={activeFile.sessionId}
+                  path={activeFile.path}
+                />
+              ) : resolvedTabId === FILES_TAB_ID ? (
+                filesTab?.render()
+              ) : resolvedTabId === PROGRESS_TAB_ID ? (
+                progressTab?.render()
+              ) : resolvedTabId === MEMORY_TAB_ID ? (
+                memoryTab?.render()
+              ) : resolvedTabId === RESEARCH_TAB_ID ? (
+                researchTab?.render()
+              ) : null}
             </div>
           </aside>
         </>

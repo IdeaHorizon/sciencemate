@@ -17,6 +17,8 @@ completed 却根本没冻结、v29 卡死一个字都没有。
 """
 from __future__ import annotations
 
+from coordinator_turn_fixture import settle
+
 from pathlib import Path
 
 import pytest
@@ -244,7 +246,7 @@ def test_actual_files_are_appended_idempotently_without_review_claim(tmp_path):
     pdf.write_bytes(b"%PDF")
     _freeze(ws, node="writing", artifact_id="manuscript__paper", metadata={"pdf_path": str(pdf)})
     state = _ctx(ws, "").state
-    original = "研究结论及限制。\nCONTINUOUS_STATUS: complete"
+    original = "研究结论及限制。"
     out = cm.append_to_reply(state, original)
     assert original in out and "[main.pdf](paper/main.pdf)" in out
     assert "不表示科学审读通过" in out
@@ -256,7 +258,7 @@ def test_an_observation_failure_never_swallows_the_original_reply(tmp_path, monk
     def fail(_):
         raise OSError("ledger unavailable")
     monkeypatch.setattr(cm, "frozen_deliverables", fail)
-    reply = "已完成草稿。\nCONTINUOUS_STATUS: complete"
+    reply = "已完成草稿。"
     assert cm.append_to_reply(state, reply) == reply
 
 
@@ -285,8 +287,10 @@ def _ctx(ws: Path, assistant_text: str):
         def append_transcript(self, *_a, **_k):
             return None
 
+    state = _State()
+    settle(state)
     return HookContext(
-        harness=None, state=_State(), turn=3,
+        harness=None, state=state, turn=3,
         messages=[
             LLMMessage(role="user", content="继续"),
             LLMMessage(role="assistant", content=assistant_text),
@@ -316,12 +320,12 @@ def test_registered_draft_links_keep_the_stage_without_freeze_or_another_author_
         produced_by_node_type="writing", produced_by_run_id=author.run_id,
         by_node="writing", by_run=author.run_id)
     state = _ctx(ws, "").state
-    reply = "已有研究草稿，科学缺口尚未解决。\nCONTINUOUS_STATUS: complete"
+    reply = "已有研究草稿，科学缺口尚未解决。"
 
     output = cm.append_to_reply(state, reply)
 
     assert reply in output
-    assert "[draft.pdf](paper/draft.pdf)（draft）" in output
+    assert "[draft.pdf](paper/draft.pdf)（作者标记 draft，未查到同版独审意见）" in output
     assert cm.append_to_reply(state, output) == output
     assert not workspace_store(ws).head("manuscript__draft").frozen
 
@@ -330,7 +334,7 @@ def test_a_real_unregistered_draft_link_needs_no_submission_to_preserve_the_repl
     ws = _workspace(tmp_path)
     (ws / "paper/draft.tex").write_text("An existing source draft")
     state = _ctx(ws, "").state
-    reply = "已有[源码草稿](paper/draft.tex)，本轮仍有未完成项。\nCONTINUOUS_STATUS: complete"
+    reply = "已有[源码草稿](paper/draft.tex)，本轮仍有未完成项。"
 
     assert cm.append_to_reply(state, reply) == reply
 
@@ -457,7 +461,7 @@ def test_final_pair_supersedes_only_other_observations_of_the_same_manuscript(tm
 
     older, newer = versions
     # An author can explicitly select an earlier version even when a newer one exists.
-    reply = f"[PDF]({older['pdf_path']}) [Source]({older['source_bundle_path']})\nCONTINUOUS_STATUS: complete"
+    reply = f"[PDF]({older['pdf_path']}) [Source]({older['source_bundle_path']})"
     other_version = {"kind": "pdf", "path": newer["pdf_path"], "sha256": newer["pdf_sha256"],
                      "current": True, "basis": "submitted_snapshot"}
     state.append_transcript("subagent_call_end", child_run_id="writer",
@@ -465,7 +469,45 @@ def test_final_pair_supersedes_only_other_observations_of_the_same_manuscript(tm
     result = cm.append_to_reply(state, reply)
     assert older["pdf_path"] in result and older["source_bundle_path"] in result
     assert newer["pdf_path"] not in result and unrelated.name in result
+    assert "paper v1 · 未查到同版独审意见" in result and "paper v2" not in result
+    assert cm.append_to_reply(state, result).count("paper v1 ·") == 1
+    pdf_only = f"[PDF]({newer['pdf_path']})"
+    assert "paper v2 · 未查到同版独审意见" in cm.append_to_reply(state, pdf_only)
     assert cm.append_to_reply(state, "Follow-up") == "Follow-up"
     (ws / older["source_bundle_path"]).write_bytes(b"different source")
     selected, covered = cm._linked_manuscript_versions(ws, cm._markdown_targets(reply))
     assert not selected and not covered
+
+
+def test_working_pdf_registration_is_checked_against_actual_bytes_and_author_history(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+    from core.artifact_delivery import SUBMISSION_FIELD, submission_receipt
+
+    ws = _workspace(tmp_path)
+    working = ws / "paper/manuscript.pdf"
+    working.write_bytes(b"first PDF")
+    state = _ctx(ws, "").state
+    reply = "登记主稿 [PDF](paper/manuscript.pdf)"
+    note = "项目中未查到与这份 PDF 同版的作者提交回执"
+    assert note in cm.append_to_reply(state, reply)
+    assert cm.append_to_reply(state, cm.append_to_reply(state, reply)).count(note) == 1
+
+    other = ws / "paper/notes.pdf"
+    other.write_bytes(working.read_bytes())
+    ordinary = "[Notes](paper/notes.pdf)"
+    assert cm.append_to_reply(state, ordinary) == ordinary
+
+    author = SimpleNamespace(node_type="writing", run_id="author")
+    for version in ("first", "second"):
+        content = version + " PDF"
+        meta = {"pdf_path": "paper/manuscript.pdf", "deliverable": True,
+                "pdf_sha256": "sha256:" + hashlib.sha256(content.encode()).hexdigest()}
+        meta[SUBMISSION_FIELD] = submission_receipt(author, content, meta)
+        workspace_store(ws).save(artifact_id="manuscript__paper", artifact_type="manuscript", name="paper",
+            content=content, metadata=meta, directory=ws / "paper", created_at=version,
+            provenance=produced("writing", author.run_id), produced_by_node_type="writing",
+            produced_by_run_id=author.run_id, by_node="writing", by_run=author.run_id)
+    assert note not in cm.append_to_reply(state, reply)
+    working.write_bytes(b"independently edited after submission")
+    assert note in cm.append_to_reply(state, reply)

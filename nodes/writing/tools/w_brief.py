@@ -361,6 +361,8 @@ register_tool(
             "这里只选择现有成果的稿件去向，不删原材料、不替Analysis立题。"
             "brief有required_questions时用question_coverage:"
             "{Q1:{placement:'body|appendix',part:'results|appendix',reason}}逐项指向真实部件；"
+            "拆分/合并/重编上游问题编号时可用可选question_crosswalk:"
+            "[{paper_id:'Q1',source_ids:['Q1'],mapping:'identity|renumber|split|merge|dropped',part:'results',counting_basis:'...'}]声明来源与计数口径；"
             "不按题数配章节或图。"
         ),
         parameters_schema={

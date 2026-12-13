@@ -208,8 +208,20 @@ class WslBackend:
         elif sys.executable and _DRIVE.match(first) and same(first, sys.executable):
             out.append("python3")                 # 发行版自己的解释器，不是平台的 Windows Python
         elif _DRIVE.match(first) or _UNC.match(first):
+            if Path(first).suffix.lower() in {".exe", ".bat", ".cmd", ".com"}:
+                raise IsolationContractError(
+                    f"WSL target {self.target_spec!r} cannot run host Windows binary {first!r} "
+                    f"(WSL interop is disabled to preserve write/network isolation); "
+                    f"resolve a Linux-native binary inside distro {self.distro!r}."
+                )
             out.append(self.to_linux(first))
         else:
+            if Path(first).suffix.lower() in {".exe", ".bat", ".cmd", ".com"}:
+                raise IsolationContractError(
+                    f"WSL target {self.target_spec!r} cannot run host Windows binary {first!r} "
+                    f"(WSL interop is disabled to preserve write/network isolation); "
+                    f"resolve a Linux-native binary inside distro {self.distro!r}."
+                )
             out.append(first)
         for arg in rest:
             # 整个参数就是一个 Windows 绝对路径时才翻（脚本路径之类）；命令正文不动。
@@ -301,6 +313,7 @@ class WslBackend:
             "home": spec.home,
             "capabilities": sorted(spec.capabilities),
             "ephemeral": bool(spec.ephemeral),
+            "private_cache": spec.private_cache,
         }
         handoff = Path(tempfile.mkdtemp(prefix="hf-wsl-"))
         spec_file = handoff / "spec.json"

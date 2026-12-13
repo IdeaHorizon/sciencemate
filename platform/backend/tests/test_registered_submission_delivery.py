@@ -15,7 +15,7 @@ from .test_local_runtime_api import _headers, _token, runtime_client  # noqa: F4
 from .test_the_catalog_endpoint_shows_the_paper import _open_session, _worktree
 
 
-async def _submit(root, tmp_path, monkeypatch, stage, *, verdict="approve"):
+async def _submit(root, tmp_path, monkeypatch, stage, *, verdict="approve", author=None):
     from core.bootstrap import bootstrap
     from core.state import State
     from core.loader import load_harness
@@ -28,9 +28,13 @@ async def _submit(root, tmp_path, monkeypatch, stage, *, verdict="approve"):
     (manuscript / "sections").mkdir(parents=True, exist_ok=True)
     (manuscript / "figures").mkdir(exist_ok=True)
     (paper / "brief.yaml").write_text("genre: sci_article_zh\ntitle: Catalog contract\n")
-    (manuscript / "sections/results.tex").write_text(r"\section{Results} Catalog delivery fixture.")
+    results = r"\section{Results} Catalog delivery fixture."
+    if author is not None:
+        results += " Revised analysis requires an independent comparison."
+    (manuscript / "sections/results.tex").write_text(results)
     (manuscript / "figures/sample.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>')
-    author = State.new("writing", tmp_path / "runs", project_worktree=root)
+    if author is None:
+        author = State.new("writing", tmp_path / "runs", project_worktree=root)
     author.hook_state["_callable_nodes"] = list(load_harness("writing").callable_nodes)
     _rendered(author)
     if stage == "ready":
@@ -202,9 +206,9 @@ async def test_old_selected_delivery_cannot_receive_a_new_head_receipt(runtime_c
     token = await _token(client, "researcher@atrium.local")
     project, session = await _open_session(client, token)
     root = await _worktree(project, session)
-    await _submit(root, tmp_path, monkeypatch, "draft")
+    author, _ = await _submit(root, tmp_path, monkeypatch, "draft")
     [old] = read_frozen_deliverables(root)
-    await _submit(root, tmp_path, monkeypatch, "needs_research")
+    await _submit(root, tmp_path, monkeypatch, "needs_research", author=author)
     [current] = read_frozen_deliverables(root)
     assert current["artifact_id"] == old["artifact_id"] and current["version"] > old["version"]
     receipts, missing = plan_receipts(old, root)

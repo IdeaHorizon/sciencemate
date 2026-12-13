@@ -37,7 +37,7 @@ async def test_direction_survives_in_versioned_report_without_creating_a_plan(tm
     assert first["version"] == again["version"] == 1 and again["reused"]
     assert record["metadata"]["direction_choice"] == choice()
     assert record["metadata"]["manuscript_artifact_id"] == "manuscript__draft"
-    assert choice()["selected_course"] in record["content"] and inputs["assessment"] in record["content"]
+    assert record["content"] == inputs["assessment"]
     assert _return_requested_assessment(ctx) is None
     assert not state.list_artifacts("research_plan") and not state.hook_state.get("scientific_replan_proposal")
     state.hook_state["node_inputs"]["task"] = "Reassess for the newly available cohort."
@@ -147,7 +147,8 @@ async def test_paired_definitions_are_counted_from_the_same_cases_without_droppi
     assert comparison["counts"] == {"both": 1, "left_only": 1, "right_only": 0, "neither": 0}
     assert comparison["disagreements"]["left_only"] == [{"line": 1, "case_id": "test:1"}]
     record = current_assessment_record(state)
-    assert "in_set alone 1" in record["content"]
+    assert record["content"] == "Compare the scores."
+    assert record["metadata"]["direction_choice"]["decisive_premise"]["paired_measurement"] == comparison
     assert result["scientific_approval_implied"] is False
 
 

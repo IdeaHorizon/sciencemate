@@ -69,10 +69,8 @@ model_window = wall_window
 def closeout_text(state) -> str:
     contract = state.research_deadline
     if contract.get("language") == "en":
-        return (f"This task has reached closeout for its {contract['deadline_at']} deadline. "
-                "The requested work is incomplete. Outstanding checks remain unverified.")
-    return (f"本次任务已进入收尾，截止时间为 {contract['deadline_at']}。"
-            "委托工作未全部完成，尚未完成的检查仍未核实。")
+        return f"Work stopped at the task cutoff ({contract['deadline_at']})."
+    return f"本轮已到时收尾（截止时间 {contract['deadline_at']}）。"
 
 
 def _issued_by_this_task(state, item) -> bool:
@@ -99,6 +97,63 @@ def _issued_by_this_task(state, item) -> bool:
     return owner == state.research_deadline
 
 
+def _task_activity(state, english):
+    """Name the last observed handoff inside this session's bound task."""
+    import json
+    path = state.transcript_path
+    bound = False
+    last = None
+    handoffs = ("subagent_call_start", "subagent_call_end", "subagent_call_paused")
+    events = ("platform_request_start", "run_start", *handoffs, "child_workspace_changed")
+    changed = {}
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if not any(f'"{kind}"' in line for kind in events):
+                    continue
+                row = json.loads(line)
+                kind = row.get("event")
+                if row.get("session_id") != state.session_id:
+                    continue
+                if kind in events[:2]:
+                    bound = row.get("research_deadline") == state.research_deadline
+                    if not bound:
+                        last = None
+                        changed.clear()
+                elif bound and kind in handoffs and row.get("child_node_type"):
+                    last = (kind, row["child_node_type"])
+                elif bound and kind == "child_workspace_changed":
+                    for name in row.get("paths") or []:
+                        if isinstance(name, str):
+                            changed[name] = None
+    except (OSError, ValueError):
+        return "", []
+    if not last:
+        return "", list(changed)
+    kind, node = last
+    verbs = {"subagent_call_start": ("已派发", "dispatched"), "subagent_call_end": ("已返回", "returned"),
+             "subagent_call_paused": ("已暂停", "paused")}
+    status = verbs[kind][int(english)]
+    brief = f" Last recorded step: {node} ({status})." if english else f" 最后记录的步骤是 {node}（{status}）。"
+    return brief, list(changed)
+
+
+def _available_working_files(workspace, changed):
+    from pathlib import Path
+    from core.closing_manifest import _presentability_rank, _relative_to_workspace
+    from core.secrets import is_sensitive_path
+    from core.project_workspace import BOOKKEEPING, classify_project_path
+
+    paths = set()
+    for name in changed:
+        path = _relative_to_workspace(name, workspace)
+        if (path and not any(part.startswith(".") for part in Path(path).parts)
+                and not is_sensitive_path(path) and classify_project_path(path) != BOOKKEEPING
+                and (workspace / path).is_file()):
+            paths.add(path)
+    return sorted(paths, key=_presentability_rank)[:4]
+
+
 def observed_closeout(state) -> str:
     import json
     from pathlib import Path
@@ -106,15 +161,20 @@ def observed_closeout(state) -> str:
 
     reply = closeout_text(state)
     workspace = getattr(state, "project_worktree", None)
-    if not workspace:
-        return reply
+    english = state.research_deadline.get("language") == "en"
+    activity, changed = _task_activity(state, english)
+    reply += activity
+    unavailable = " The output record could not be verified." if english else " 当前无法核实交付记录。"
+    if not workspace or not Path(workspace).is_dir():
+        return reply + unavailable
     try:
         candidates = build(Path(workspace))
     except (OSError, ValueError, TypeError) as exc:
         state.append_transcript("research_deadline_catalog_unavailable", error=str(exc)[:300])
-        return reply
+        return reply + unavailable
     lines = []
     jobs = []
+    unknown_owner = False
     for item in candidates:
         if not item.is_deliverable and item.kind != "job_submission":
             continue
@@ -122,6 +182,7 @@ def observed_closeout(state) -> str:
             if not _issued_by_this_task(state, item):
                 continue
         except (OSError, ValueError, TypeError, KeyError):
+            unknown_owner = True
             continue
         if item.kind == "job_submission":
             from nodes.experiment.tools.resource_manager import closeout_job_observation
@@ -135,9 +196,13 @@ def observed_closeout(state) -> str:
                                         record_path=item.record_path, error_type=type(exc).__name__)
         if not item.is_deliverable:
             continue
-        for path in item.files or [item.record_path]:
+        from core.review_observations import review_status_text
+        detail = review_status_text(item.independent_review, english) if item.independent_review else ""
+        paths = item.files or [item.record_path]
+        for index, path in enumerate(paths):
             if (Path(workspace) / path).is_file():
-                lines.append(f"- [{Path(path).name}]({path}) · {item.artifact_id} v{item.version}")
+                lines.append(f"- [{Path(path).name}]({path}) · v{item.version}"
+                             + (f" · {detail}" if detail and index == 0 else ""))
     if lines:
         title = "Registered outputs from this task" if state.research_deadline.get("language") == "en" else "本次任务已登记的文件"
         reply += "\n\n" + title + "\n" + "\n".join(lines)
@@ -145,6 +210,17 @@ def observed_closeout(state) -> str:
         title = ("Recorded job observations" if state.research_deadline.get("language") == "en"
                  else "本次任务的作业观测")
         reply += "\n\n" + title + "\n" + "\n".join(jobs)
+    if not lines:
+        paths = _available_working_files(Path(workspace), changed)
+        if paths:
+            title = ("Files changed during this task, available in the workspace" if english
+                     else "本轮改动过、目前可打开的工作文件")
+            reply += "\n\n" + title + "\n" + "\n".join(f"- [{Path(p).name}]({p})" for p in paths)
+    if not lines and not jobs:
+        if unknown_owner:
+            return reply + unavailable
+        separator = "\n\n" if paths else " "
+        return reply + separator + ("No registered output was found for this task." if english else "本轮未查到已登记的交付文件。")
     return reply
 
 

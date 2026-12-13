@@ -31,6 +31,7 @@ import os
 import shutil
 import socket
 import sqlite3
+from contextlib import closing
 import stat
 import struct
 import sys
@@ -346,7 +347,7 @@ def _inventory(db: Path) -> dict[str, Any]:
     out: dict[str, Any] = {"projects": [], "sessions": [], "runs": []}
     if not db.is_file():
         return out
-    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         tables = {row[0] for row in con.execute("select name from sqlite_master where type='table'")}
         if "projects" in tables:
@@ -480,8 +481,18 @@ def capture(data_root: Path, out: Path, *, version: str) -> dict[str, Any]:
         if source.is_dir():
             copy_tree(source, out / name)
         elif source.is_file():
-            shutil.copy2(source, out / name)
-            total += source.stat().st_size
+            target = out / name
+            if name == "db.sqlite":
+                # Copying the main file alone loses committed rows still in the WAL.
+                # Snapshot through SQLite. Never checkpoint or scrub the live database.
+                with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                    with closing(sqlite3.connect(target)) as snapshot:
+                        db.backup(snapshot)
+                        snapshot.execute("pragma journal_mode=delete")
+                shutil.copystat(source, target)
+            else:
+                shutil.copy2(source, target)
+            total += target.stat().st_size
     (out / "logs").mkdir(exist_ok=True)
     for name in CARRIED_LOGS:
         source = data_root / "logs" / name

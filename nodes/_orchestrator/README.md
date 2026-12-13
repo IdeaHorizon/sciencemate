@@ -1,35 +1,7 @@
-# _orchestrator 节点 ★ Framework 基础设施
+# 科研平台调度器
 
-**Owner**: wangd
+维护者为 wangd。会话入口在 `chat.py`，根提示、可用节点和工具白名单在本目录的 `harness.yaml`。调度器对本轮交付和长期研究方向负责。它根据证据、用户授权、运行状态与预算决定直答、在项目副本中完成普通文件任务、派单、等待、调整研究方向，或请用户作出取舍。
 
-跟 user 长期对话的主 agent；判断 user 意图 + 用 `run_node` 调起合适子节点 + 协调 pipeline。**同事不该改这个节点**。
+运行时按当前授权挂载常用工具和已绑定的远端资源。其余工具可以按能力组一次发现。子节点通过实际委托、执行身份和交付版本交接。协调者可从项目的研究状态、Memory、KB 和原件恢复已有判断。当前任务的终态以运行时回执为准。
 
-## 性质
-
-下划线 `_` 前缀 = framework 基础设施。跟 `_curator` 一样不开放给同事 owner。
-
-## 跟 chat.py 关系
-
-- `chat.py` REPL 是 user 入口，每个用户消息会过 orchestrator
-- orchestrator 长期对话状态在 `~/.harness-framework/runs/orchestrator__<project_id>/conversation.json`
-- 跑得动 `run_node` / `query_project_status` / propose 处理 / memory wet-ledger 维护
-
-## 不开放给同事的原因
-
-- pipeline 路由策略改 = 全 framework 行为改
-- callable_nodes 白名单是 orchestrator 的特权（可调任意节点）
-- profile_update / project_update 走 orchestrator —— 涉及 user 长期偏好
-
-## 同事如何"曲线影响" orchestrator
-
-- 同事节点 / orchestrator 写 `memory_write(section='law', text)` → 即时进 `memory/directives.md`，下轮全节点 system_prompt 注入
-- 同事节点 PR 上线后 orchestrator 自动可调（已注册到 callable_nodes）
-- 同事可写 `propose(...)` 进 inbox → orchestrator 触发审批流
-
-## 给 wangd（自己）的备忘
-
-orchestrator 维护点：
-- chat.py 整合点（conversation persistence / pause-resume / `/status` 等命令）
-- harness.yaml 工具白名单含 run_node / propose / profile_update / memory ops
-- pause/resume cascade（多级 sub-run 暂停传播）
-- 跟 _curator 的协调（producing 节点跑完 → 调 curator 整合）
+普通数据处理或小脚本修复可使用 `run_bash(workspace=...)`。科研派单给出需要解决的科学分歧、输入、预期输出和验证深度，执行约束单独传递。完整流程与各角色的验收依据见[研究循环](../../docs/research-loop.md)。

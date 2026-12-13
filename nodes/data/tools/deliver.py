@@ -20,7 +20,8 @@ def _sha(path: Path) -> str:
 
 
 async def deliver_data(state: Any, files: list[str] | None = None, summary: str = "",
-                       findings: list[str] | None = None, outcome: str = "success", **_: Any) -> dict:
+                       findings: list[str] | None = None, outcome: str = "success",
+                       delivery_kind: str | None = None, **_: Any) -> dict:
     """Copy available files and write a manifest plus dataset/document record.
 
     This is persistent publication, including when files name unchanged originals.
@@ -32,8 +33,16 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
     from shared.tools.builtin import _resolve_path
     from nodes.data.workspace import require_writable_output
 
+    from shared.lib.data_handoff_contract import (
+        DELIVERY_KINDS,
+        build_delivery_receipt,
+        extract_request_envelope,
+    )
+
     if outcome not in {"success", "partial", "failed"}:
         return {"status": "error", "error": "outcome must be success, partial or failed"}
+    if delivery_kind is not None and delivery_kind not in DELIVERY_KINDS:
+        return {"status": "error", "error": f"delivery_kind must be one of {sorted(DELIVERY_KINDS)}"}
     workspace = working_directory(state).resolve()
     project = getattr(state, "project_worktree", None)
     roots = [Path(state.root).resolve(), workspace]
@@ -74,10 +83,29 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
     observations = [str(f) for f in findings or []] + missing
     if missing:
         outcome = "partial" if materialized else "failed"
+    node_inputs = state.hook_state.get("node_inputs") or {}
+    envelope = extract_request_envelope(node_inputs)
+    handoff_receipt = build_delivery_receipt(
+        envelope=envelope,
+        child_run_id=str(getattr(state, "run_id", "") or ""),
+        outcome=outcome,
+        files=materialized,
+        missing_files=missing,
+        requested_delivery_kind=delivery_kind,
+        summary=summary,
+    )
+    effective_outcome = outcome
+    if envelope is not None and not handoff_receipt["satisfies_formal_spec"] and effective_outcome == "success":
+        # Non-materialized handoff (schema_only / acquisition_plan / partial) must not
+        # masquerade as a satisfied formal dataset delivery (#1189, #1096).
+        effective_outcome = "partial" if materialized else "failed"
     payload = {
-        "schema_version": 1, "record": "data_file_delivery", "request": state.hook_state.get("node_inputs") or {},
+        "schema_version": 1, "record": "data_file_delivery", "request": node_inputs,
         "summary": summary, "files": materialized, "findings": observations,
-        "quality_status": "unverified", "task_outcome": outcome,
+        "quality_status": "unverified", "task_outcome": effective_outcome,
+        "delivery_kind": handoff_receipt["delivery_kind"],
+        "satisfies_formal_spec": handoff_receipt["satisfies_formal_spec"],
+        "data_handoff": handoff_receipt,
         "note": "Files and byte hashes are observed; scientific checks are not certified by publication.",
     }
     manifest = destination / "manifest.json"
@@ -90,17 +118,44 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
         json.dumps(payload, ensure_ascii=False, indent=2), metadata={
             "format": "json", "record": "data_file_delivery", "schema_version": 1,
             "files": materialized, "manifest_path": str(manifest),
-            "quality_status": "unverified", "delivery_complete": outcome == "success",
-            "task_outcome": outcome, "deliverable": True,
+            "quality_status": "unverified",
+            "delivery_complete": handoff_receipt["satisfies_formal_spec"],
+            "delivery_kind": handoff_receipt["delivery_kind"],
+            "satisfies_formal_spec": handoff_receipt["satisfies_formal_spec"],
+            "data_handoff": handoff_receipt,
+            "task_outcome": effective_outcome, "deliverable": True,
         })
-    state.hook_state["data_delivery"] = {"artifact_id": artifact["id"], "outcome": outcome,
-                                        "files": materialized, "manifest_path": str(manifest)}
-    record_task_outcome(state, outcome, detail=summary or "Data file delivery", reported_by="deliver_data")
-    state.append_transcript("data_files_delivered", artifact_id=artifact["id"],
-                            files=len(materialized), outcome=outcome, quality_status="unverified")
-    return {"status": "success", "artifact": artifact, "files": materialized,
-            "manifest_path": str(manifest), "findings": observations, "task_outcome": outcome,
-            "quality_status": "unverified"}
+    state.hook_state["data_delivery"] = {
+        "artifact_id": artifact["id"], "outcome": effective_outcome,
+        "delivery_kind": handoff_receipt["delivery_kind"],
+        "satisfies_formal_spec": handoff_receipt["satisfies_formal_spec"],
+        "data_handoff": handoff_receipt,
+        "files": materialized, "manifest_path": str(manifest),
+    }
+    record_task_outcome(
+        state,
+        effective_outcome,
+        detail=summary or f"Data delivery ({handoff_receipt['delivery_kind']})",
+        reported_by="deliver_data",
+    )
+    state.append_transcript(
+        "data_files_delivered",
+        artifact_id=artifact["id"],
+        files=len(materialized),
+        outcome=effective_outcome,
+        delivery_kind=handoff_receipt["delivery_kind"],
+        satisfies_formal_spec=handoff_receipt["satisfies_formal_spec"],
+        quality_status="unverified",
+    )
+    return {
+        "status": "success", "artifact": artifact, "files": materialized,
+        "manifest_path": str(manifest), "findings": observations,
+        "task_outcome": effective_outcome,
+        "delivery_kind": handoff_receipt["delivery_kind"],
+        "satisfies_formal_spec": handoff_receipt["satisfies_formal_spec"],
+        "data_handoff": handoff_receipt,
+        "quality_status": "unverified",
+    }
 
 
 async def _report_missing_delivery(ctx, loop_result=None):
@@ -132,7 +187,20 @@ register_tool(ToolDefinition(
         "files": {"type": "array", "items": {"type": "string"},
                   "description": "Available files to copy into this requested persistent delivery; passing original inputs creates copies, not just source links."},
         "summary": {"type": "string", "description": "Summary saved in the persistent delivery manifest and record; ordinary read-only answers do not need this tool."}, "findings": {"type": "array", "items": {"type": "string"}},
-        "outcome": {"type": "string", "enum": ["success", "partial", "failed"]}},
+        "outcome": {"type": "string", "enum": ["success", "partial", "failed"]},
+        "delivery_kind": {
+            "type": "string",
+            "enum": [
+                "dataset_materialized",
+                "partial_dataset",
+                "schema_only",
+                "acquisition_plan",
+                "needs_input",
+                "externally_blocked",
+                "fatal",
+            ],
+            "description": "Typed delivery classification (mechanically verified against actual files; dataset_materialized requires materialized files with zero missing items).",
+        }},
         "required": ["summary"]}, allowed_node_types=["data"]), deliver_data)
 
 register_loop_hook(LoopHook(name="data_delivery_observation",

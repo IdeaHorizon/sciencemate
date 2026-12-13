@@ -167,6 +167,7 @@ async def test_e2e_external_cancel_during_run(tmp_path: Path, monkeypatch):
     harness.tools = ["list_artifacts"]
 
     summary = await execute_node(
+        parent_state=parent_state,
         node_type="literature",
         state_dir=tmp_path / "child",
         llm=llm,
@@ -230,6 +231,7 @@ async def test_e2e_external_inject_during_run(tmp_path: Path, monkeypatch):
     )
 
     summary = await execute_node(
+        parent_state=parent_state,
         node_type="literature",
         state_dir=tmp_path / "c",
         llm=llm,
@@ -279,6 +281,7 @@ async def test_e2e_multiple_injects_consumed_in_order(tmp_path: Path,
     )
 
     summary = await execute_node(
+        parent_state=parent_state,
         node_type="literature", state_dir=tmp_path / "c", llm=llm,
     )
     assert summary["status"] == "completed"
@@ -316,7 +319,9 @@ async def test_e2e_paused_child_still_inject_addressable(tmp_path: Path,
         ],
     )
 
+    parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     summary = await execute_node(
+        parent_state=parent,
         node_type="literature", state_dir=tmp_path, llm=llm,
     )
     assert summary["status"] == "paused"
@@ -325,7 +330,6 @@ async def test_e2e_paused_child_still_inject_addressable(tmp_path: Path,
     # （find_child_state 会双查）
     assert find_child_state(child_run_id) is not None
     # inject 仍能写入
-    parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     result = await execute_tool(
             "runtime_control", parent,
             action="inject",
@@ -370,6 +374,7 @@ async def test_e2e_cancel_does_not_leak_active_registry(tmp_path: Path,
             on_turn={1: turn1_cancel},
         )
         s = await execute_node(
+            parent_state=parent,
             node_type="literature",
             state_dir=tmp_path / f"r{i}",
             llm=llm,
@@ -399,6 +404,7 @@ async def test_runtime_control_progress_returns_recent_events(tmp_path: Path):
                                     state=child, started_at="2026-07-14T05:00:00Z"))
 
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "parent")
+    child.execution.attach(parent.execution)
     result = await execute_tool(
         "runtime_control", parent,
         action="progress", child_run_id=child.run_id, n=5,

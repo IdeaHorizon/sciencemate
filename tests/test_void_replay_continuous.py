@@ -85,7 +85,8 @@ def test_sentinel_survives_strip():
 
 def test_void_reply_is_not_parsed_as_status(tmp_path):
     """空轮散文不含 CONTINUOUS_STATUS —— 断言它不会被误读成 blocked/complete。"""
-    assert chat_mod._continuous_status(VOID_REPLY) is None
+    state = _state(tmp_path)
+    assert chat_mod._turn_disposition(state) == "continue"
 
 
 def test_sentinel_reaches_queue_undecorated(tmp_path, monkeypatch):

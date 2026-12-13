@@ -14,12 +14,15 @@
  *    能做什么"就变成了一次跳转。
  */
 
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 export type ContextMenuItem = {
   label: string;
+  icon?: ReactNode;
   onSelect: () => void;
+  /** 在此项上方绘制分组分隔线。 */
+  separatorBefore?: boolean;
   /** 破坏性：红色显示。配合 confirm 使用。 */
   danger?: boolean;
   /** 确认文案（应包含被操作对象的名字）；省略则不确认。 */
@@ -67,9 +70,10 @@ export function ContextMenu({ at, onClose, items }: {
     };
   }, [at, onClose]);
 
-  if (!at) return null;
-  const width = 210;
-  const height = 12 + items.length * 30;
+  if (!at || items.length === 0) return null;
+  const width = 224;
+  const dividers = items.filter((item) => item.separatorBefore).length;
+  const height = 14 + items.length * 33 + dividers * 9;
   return createPortal(
     <div
       ref={ref}
@@ -77,26 +81,29 @@ export function ContextMenu({ at, onClose, items }: {
       role="menu"
       // 贴着光标，但不许溢出视口 —— 屏幕边缘右键会让整条菜单看不见。
       style={{
-        left: Math.max(4, Math.min(at.x, (globalThis.innerWidth ?? at.x) - width)),
-        top: Math.max(4, Math.min(at.y, (globalThis.innerHeight ?? at.y) - height)),
+        left: Math.max(8, Math.min(at.x, (globalThis.innerWidth ?? at.x) - width - 8)),
+        top: Math.max(8, Math.min(at.y, (globalThis.innerHeight ?? at.y) - height - 8)),
       }}
     >
-      {items.map((item) => (
-        <button
-          key={item.label}
-          type="button"
-          role="menuitem"
-          className={item.danger ? "is-danger" : ""}
-          disabled={item.disabled}
-          title={item.disabled ? item.disabledReason : undefined}
-          onClick={() => {
-            onClose();
-            if (item.confirm && !globalThis.confirm(item.confirm)) return;
-            item.onSelect();
-          }}
-        >
-          {item.label}
-        </button>
+      {items.map((item, index) => (
+        <Fragment key={item.label}>
+          {item.separatorBefore && index > 0 && <hr className="context-menu-divider" role="separator" />}
+          <button
+            type="button"
+            role="menuitem"
+            className={item.danger ? "is-danger" : ""}
+            disabled={item.disabled}
+            title={item.disabled ? item.disabledReason : undefined}
+            onClick={() => {
+              onClose();
+              if (item.confirm && !globalThis.confirm(item.confirm)) return;
+              item.onSelect();
+            }}
+          >
+            {item.icon && <span className="context-menu-icon" aria-hidden="true">{item.icon}</span>}
+            <span>{item.label}</span>
+          </button>
+        </Fragment>
       ))}
     </div>, document.body,
   );

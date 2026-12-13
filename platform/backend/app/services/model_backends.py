@@ -151,6 +151,21 @@ async def get_visible_backend(db: AsyncSession, user: User, backend_id: str) -> 
             _visible_clause(user),
         )
     )
+    if not config and settings.remote_runtime_token:
+        # Personal remote runtimes assign their own row UUIDs to models synced from
+        # desktop, recording the desktop UUID in `inherited_backend_id`. Resolve by
+        # that stable alias so stale desktop IDs from caches/profiles map cleanly.
+        config = await db.scalar(
+            select(ModelBackendConfig)
+            .where(
+                ModelBackendConfig.inherited_backend_id == str(backend_id),
+                _visible_clause(user),
+            )
+            .order_by(
+                ModelBackendConfig.is_enabled.desc(),
+                ModelBackendConfig.updated_at.desc(),
+            )
+        )
     if not config:
         raise HTTPException(status_code=404, detail=_backend_not_found(user))
     return config
@@ -339,7 +354,16 @@ async def resolve_session_role_bindings(db, user, session):
     """Resolve the current session selection and auxiliary roles together."""
     bindings = await resolve_role_bindings(db, user)
     if session.model_backend_id:
-        bindings[REASONING_ROLE] = await get_visible_backend(db, user, session.model_backend_id)
+        try:
+            selected = await get_visible_backend(db, user, session.model_backend_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            selected = None
+        if selected is not None and selected.is_enabled is not False:
+            bindings[REASONING_ROLE] = selected
+        elif REASONING_ROLE not in bindings:
+            bindings[REASONING_ROLE] = await effective_backend(db, user)
     elif REASONING_ROLE not in bindings:
         bindings[REASONING_ROLE] = await effective_backend(db, user)
     return bindings

@@ -8,7 +8,9 @@ import { WhereItLives } from "@/features/projects/WhereItLives";
 import { ProjectRootFolder } from "@/features/projects/ProjectRootFolder";
 import { otherHomes } from "@/features/projects/homes";
 import { useCreateProject } from "@/features/projects/hooks/useProjects";
-import { api } from "@/lib/api";
+import {
+  APPROVAL_MODE_LABEL, DEFAULT_OPERATION_MODE, MODE_HINT, MODE_LABEL, OPERATION_MODES, type OperationMode,
+} from "@/lib/operation-mode";
 import { changeProjectRuntime } from "@/lib/remote-runtime";
 import { Button } from "@/shared/ui";
 import { useT } from "@/shared/i18n";
@@ -17,7 +19,7 @@ const INITIAL_FORM = {
   name: "",
   description: "",
   research_domain: "",
-  operation_mode: "assisted",
+  operation_mode: DEFAULT_OPERATION_MODE,
   //: 放在哪：空串 = 本机。**默认必须是空的** —— 一个只想在自己电脑上开个课题的人
   //: 不该先回答"你属于哪个组织"。
   home: "",
@@ -46,27 +48,14 @@ function ProjectsContent() {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    // UI 三档 ⇄ 存储两态（同 SessionWorkspace）：「连续」= 自主 + 预授权全部高危
-    // 类别（"*"）。创建端点只收 assisted/autonomous，所以连续档先按自主建，再补
-    // 一刀 config 把授权写全。少了这一步，用户在创建时选不到真正 hands-off 的档。
-    const isContinuous = form.operation_mode === "continuous";
     const created = await createProject.mutateAsync({
       ...form,
       root_folder: form.home && !form.home.startsWith("remote:") ? undefined : form.root_folder?.trim() || undefined,
-      operation_mode: isContinuous ? "autonomous" : form.operation_mode,
       description: form.description.trim() || undefined,
       research_domain: form.research_domain.trim() || undefined,
     }).catch(() => undefined);
     // The mutation displays the server's error; keep the form and chosen path for retry.
     if (!created) return;
-    // 连续档那一刀只补得了**本机**的项目：组织项目的 config 在那台服务器上，而
-    // `updateProjectConfig` 走的是带 id 的路径，转交那一层会把它送对地方。
-    if (isContinuous) {
-      await api.updateProjectConfig(created.id, {
-        operation_mode: "autonomous",
-        autonomous_authorized_risk_classes: ["*"],
-      });
-    }
     setForm(INITIAL_FORM);
     setOpen(false);
     router.push(`/projects/${created.id}/chat`);
@@ -113,12 +102,18 @@ function ProjectsContent() {
                 serverId={form.home || undefined}
                 onChange={(root_folder) => setForm((current) => ({ ...current, root_folder }))}
                 disabled={createProject.isPending} />}
-              <details className="project-create-advanced">
-                <summary>{t({ zh: "高级", en: "Advanced" })}</summary>
-                <div className="project-create-grid">
-                  <label><span>{t({ zh: "工作模式", en: "Operation mode" })}</span><select value={form.operation_mode} onChange={(e) => setForm({ ...form, operation_mode: e.target.value })}><option value="assisted">{t({ zh: "协作：每一步都先征求你的意见", en: "Assisted: asks you at each step" })}</option><option value="autonomous">{t({ zh: "自主：只在高风险操作前停下来询问", en: "Autonomous: stops only before high-risk actions" })}</option><option value="continuous">{t({ zh: "连续：不再询问，一直执行到完成", en: "Continuous: runs to completion without asking" })}</option></select></label>
-                </div>
-              </details>
+              <label htmlFor="project-approval-mode">
+                <span>{t(APPROVAL_MODE_LABEL)}</span>
+                <select
+                  id="project-approval-mode"
+                  aria-describedby="project-approval-hint"
+                  value={form.operation_mode}
+                  onChange={(e) => setForm({ ...form, operation_mode: e.target.value as OperationMode })}
+                >
+                  {OPERATION_MODES.map(value => <option key={value} value={value}>{t(MODE_LABEL[value])}</option>)}
+                </select>
+                <small id="project-approval-hint" aria-live="polite">{t(MODE_HINT[form.operation_mode])}</small>
+              </label>
               <div className="project-create-actions"><Button type="button" variant="ghost" size="sm" onClick={dismiss}>{t({ zh: "取消", en: "Cancel" })}</Button><Button type="submit" variant="primary" size="sm" loading={createProject.isPending}>{t({ zh: "创建并打开", en: "Create and open" })}</Button></div>
             </form>
           </section>

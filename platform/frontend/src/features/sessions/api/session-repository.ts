@@ -6,7 +6,8 @@ import {
   type CanonicalSessionPayload,
 } from "../lib/session-adapter";
 import { sessionFixtures, sessionMessageFixtures } from "../fixtures/session-fixtures";
-import { projectSessionsCollectionPath } from "../lib/session-paths";
+import type { ScienceGoal, ScienceGoalPatch } from "../lib/science-goal";
+import { projectSessionsCollectionPath, scienceGoalPath } from "../lib/session-paths";
 import {
   adaptSessionCandidate,
   adaptSessionChangeSet,
@@ -80,6 +81,13 @@ export async function getProjectSession(
   return adaptCanonicalSession(payload, lang, currentUser);
 }
 
+export function updateScienceGoal(projectId: string, sessionId: string, patch: ScienceGoalPatch) {
+  return requestJson<ScienceGoal>(scienceGoalPath(projectId, sessionId), {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
 export async function listSessionMessages(
   projectId: string,
   sessionId: string,
@@ -87,10 +95,21 @@ export async function listSessionMessages(
   mode: SessionDataMode = "api",
 ): Promise<SessionMessage[]> {
   if (mode === "fixture") return sessionMessageFixtures(sessionId, lang);
-  const payload = await requestJson<CanonicalMessagePayload[] | { items: CanonicalMessagePayload[] }>(
-    `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/messages?afterSequence=0`,
-  );
-  return adaptCanonicalMessages(payloadItems(payload));
+  const messages: CanonicalMessagePayload[] = [];
+  let cursor = 0;
+  const path = projectSessionsCollectionPath(projectId) + "/" + encodeURIComponent(sessionId) + "/messages";
+  while (true) {
+    const page = await requestJson<CanonicalMessagePayload[] | { items: CanonicalMessagePayload[] }>(
+      path + "?limit=500&afterSequence=" + cursor,
+    );
+    const items = payloadItems(page);
+    messages.push(...items);
+    if (Array.isArray(page) || items.length < 500) break;
+    const next = items[items.length - 1].sequence;
+    if (next <= cursor) throw new ContractViolation("Session message cursor did not advance.");
+    cursor = next;
+  }
+  return adaptCanonicalMessages(messages);
 }
 
 /** 标题由调用方按界面语言给 —— 它会存进库，此后谁打开都是这几个字。 */
@@ -160,6 +179,41 @@ export async function archiveProjectSession(projectId: string, sessionId: string
   return requestJson<{ outcome: "archived" | "deleted"; session: CanonicalSessionPayload | null }>(
     `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/archive`,
     { method: "POST" },
+  );
+}
+
+/** 恢复已归档会话，使其重新回到活跃列表。 */
+export async function restoreProjectSession(projectId: string, sessionId: string) {
+  return requestJson<CanonicalSessionPayload>(
+    `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/restore`,
+    { method: "POST" },
+  );
+}
+
+/** 从现有会话分叉出一个独立研究分支与新会话（复制历史对话，保留原会话不变）。 */
+export async function forkProjectSession(
+  projectId: string,
+  sessionId: string,
+  options?: { title?: string; forkWorkspace?: boolean },
+) {
+  return requestJson<CanonicalSessionPayload>(
+    `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/fork`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        title: options?.title,
+        forkWorkspace: options?.forkWorkspace ?? true,
+      }),
+    },
+  );
+}
+
+/** 显式永久删除会话（含非空会话）。 */
+export async function deleteProjectSession(projectId: string, sessionId: string, force = true) {
+  const query = force ? "?force=true" : "";
+  return requestJson<void>(
+    `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}${query}`,
+    { method: "DELETE" },
   );
 }
 
@@ -295,6 +349,10 @@ export async function interruptRun(runId: string) {
     `/runs/${encodeURIComponent(runId)}/interrupt`,
     { method: "POST", body: JSON.stringify({}) },
   );
+}
+
+export async function withdrawQueuedInput(projectId: string, sessionId: string, commandId: string) {
+  return requestJson<void>(`/projects/${projectId}/sessions/${sessionId}/queued-inputs/${commandId}`, { method: "DELETE" });
 }
 
 export async function getSessionChangeSet(projectId: string, sessionId: string): Promise<SessionChangeSet | null> {

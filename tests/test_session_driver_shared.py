@@ -96,13 +96,13 @@ def test_check_in_takes_effect_in_the_same_round(monkeypatch) -> None:
     import chat as chat_mod
 
     monkeypatch.setattr(chat_mod, "_continuous_running", lambda s: True)
-    monkeypatch.setattr(chat_mod, "_continuous_check_in", lambda r: (3600.0, "已截断到 1h"))
     monkeypatch.setattr(chat_mod, "_wait_for_child_progress",
                         lambda s: asyncio.sleep(0, result=None))
     monkeypatch.setattr(chat_mod, "_continuous_followup",
                         lambda s, r, *, reason: ("继续", 30.0))
 
     state = _State()
+    state.hook_state.update(continuous_check_in_s=3600.0, continuous_check_in_note="已截断到 1h")
     action = _run(state)
     assert state.hook_state["continuous_check_in_s"] == 3600.0
     assert "已截断到 1h" in action.prompt
@@ -114,13 +114,14 @@ def test_void_replay_prompt_is_never_decorated(monkeypatch) -> None:
     import chat as chat_mod
 
     monkeypatch.setattr(chat_mod, "_continuous_running", lambda s: True)
-    monkeypatch.setattr(chat_mod, "_continuous_check_in", lambda r: (None, "注记"))
     monkeypatch.setattr(chat_mod, "_wait_for_child_progress",
                         lambda s: asyncio.sleep(0, result={"finished": ["c"]}))
     monkeypatch.setattr(chat_mod, "_continuous_followup",
                         lambda s, r, *, reason: (chat_mod._VOID_RETRY_PROMPT, 5.0))
 
-    action = _run(_State(), reason="void_turn")
+    state = _State()
+    state.hook_state["continuous_check_in_note"] = "注记"
+    action = _run(state, reason="void_turn")
     assert action.prompt == chat_mod._VOID_RETRY_PROMPT
 
 

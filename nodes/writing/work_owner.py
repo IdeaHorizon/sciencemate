@@ -29,8 +29,31 @@ def _path(state) -> Path:
 
 
 def direct_session_assignment(state, inputs, *, resumed=False):
-    """Resolve an explicitly selected human brief before the child dispatch is frozen."""
-    plan = (inputs or {}).get("writing_work")
+    """Bind source material, delegated work and the actual user intake independently."""
+    inputs = inputs or {}
+    plan = dict(inputs.get("writing_work") or {})
+    if not plan.get("scope") and (inputs.get("complete_manuscript") is True or inputs.get("edit_target")):
+        if inputs.get("complete_manuscript") is True:
+            plan["scope"] = "complete_manuscript"
+        plan["brief_source"] = "session_request"
+        if inputs.get("material_paths"):
+            plan.setdefault("material_paths", inputs["material_paths"])
+        if inputs.get("edit_target"):
+            plan["edit_target"] = inputs["edit_target"]
+        inputs = {**inputs, "writing_work": plan}
+    target = state.hook_state.get("deliverable_target")
+    if isinstance(target, dict) and target:
+        inputs = {**inputs, "deliverable_target": dict(target)}
+    if (not plan.get("scope") and inputs.get("scientific_assessment_refs") and
+            inputs.get("material_paths") and not resumed and not inputs.get("mode")):
+        inputs = {**inputs, "mode": "reader_edition"}
+    # A short user-selected edit of a named Analysis version is already an
+    # editorial assignment, including dispatches from older coordinators.
+    if (isinstance(plan, dict) and plan.get("scope") in {"standalone_document", "focused_edit"}
+            and plan.get("brief_source") == "session_request" and not inputs.get("mode")
+            and (inputs.get("scientific_assessment_refs") or plan.get("material_paths")) and not inputs.get("writing_revision_delta")
+            and not resumed and _human_requests(state)):
+        inputs = {**inputs, "mode": "reader_edition"}
     if (not isinstance(plan, dict) or plan.get("scope") != "complete_manuscript"
             or plan.get("brief_source") != "session_request"
             or any(key in inputs for key in ("research_question", "rewrite_spec", "writing_owner", "writing_revision_delta"))):
@@ -56,8 +79,8 @@ def direct_session_assignment(state, inputs, *, resumed=False):
         else:
             resolved["coordinator_handoff"] = {
                 "source": "orchestrator", "instructions": supplemental,
-                "scope": "Coordination and requested checks. Verify proposed scientific interpretations or values "
-                         "against the cited Analysis, independent opinion and original evidence before use.",
+                "scope": "Implementation details and material to check. The reader, length and content requested "
+                         "by the user govern the document. Check scientific suggestions against original evidence.",
             }
     state.append_transcript("writing_dispatch_uses_session_request", session_id=state.session_id,
                             request_index=current["index"], human_request_sha256=current["text_sha256"],
@@ -251,6 +274,26 @@ def author_for_review(parent, action):
     except (TypeError, ValueError, OSError, KeyError):
         return None
     return None
+
+
+def begin_manuscript(state):
+    """The current author can take responsibility for a newly commissioned paper."""
+    owner = load_owner(state)
+    if not owner or not owner["accepted"]["human_requests"]:
+        raise ValueError("A manuscript needs the actual human intake")
+    scope = effective_scope(state, owner)
+    if scope == "complete_manuscript":
+        return owner
+    if scope != "unknown" or promised_read_only(state) is not None:
+        raise ValueError("The accepted assignment already has an explicit scope")
+    request = owner["accepted"]["human_requests"][-1]
+    payload = {"parent_digest": owner["accepted_digest"], "scope": "complete_manuscript",
+               "human_request": request, "source": "author",
+               "turn": int(state.hook_state.get("_current_turn") or 0)}
+    owner["scope_revisions"].append({**payload, "digest": _digest(payload)})
+    write_snapshot(_path(state), owner)
+    state.append_transcript("author_began_manuscript", owner_digest=owner["accepted_digest"])
+    return owner
 
 
 def amend_scope(state, *, scope: str, human_amendment_index: int) -> dict:

@@ -511,9 +511,25 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
         return {"status": "error", "error": f"Cannot prepare evidence-bound review: {exc}"}
     rounds = int(state.hook_state.get("writing_referee_rounds") or 0) + 1
     state.hook_state["writing_referee_rounds"] = rounds
+    outline_meta = _optional_metadata(state, load_outline)
+    crosswalk_audit = render.get("question_crosswalk_audit")
+    if crosswalk_audit is None:
+        from .w_project import project_tex_sources
+        from .w_question_crosswalk import audit_question_crosswalk
+        root_dir = (worktree_root(state) or paper_dir(state).parent).resolve()
+        tex_pairs = []
+        for tex_path in project_tex_sources(state, render=render):
+            try:
+                rel = str(tex_path.relative_to(root_dir)) if tex_path.is_relative_to(root_dir) else str(tex_path)
+                tex_pairs.append((rel, tex_path.read_text(encoding="utf-8", errors="replace")))
+            except OSError:
+                continue
+        crosswalk_audit = audit_question_crosswalk(
+            state, brief=brief, outline=outline_meta, tex_sources=tex_pairs
+        )
     metadata = {"format": "latex", "deliverable": False, "quality_status": "review_snapshot",
                 "source_revision": render["source_revision"], "source_manifest": render["source_manifest"],
-                "brief": brief, "outline": _optional_metadata(state, load_outline), "mechanical_checks": render.get("hard_lines"),
+                "brief": brief, "outline": outline_meta, "mechanical_checks": render.get("hard_lines"),
                 "bibliography_verification": bibliography.get("entries", []),
                 "figure_crosswalk": _figure_crosswalk(state, render=render),
                 "visual_review": "unverified", "review_focus": focus, "snapshot_for_run_id": state.run_id,
@@ -615,6 +631,14 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
     if render.get("source_prose_omissions"):
         subject_hint += (" The frozen render records source_prose_omissions with TeX lines and physical PDF pages. "
                          "Compare those manuscript passages with the printed conclusions.")
+    if isinstance(outline_meta, dict) and outline_meta.get("question_crosswalk"):
+        metadata["question_crosswalk"] = outline_meta["question_crosswalk"]
+    if (crosswalk_audit or {}).get("findings"):
+        metadata["question_crosswalk_audit"] = crosswalk_audit
+        subject_hint += (" Inspect metadata.question_crosswalk_audit (and outline.question_crosswalk if declared) "
+                         "for per-question count mismatches across manuscript tables or against upstream research_state, "
+                         "and for any recycled or remapped question labels (e.g. Q1–Q5). Verify the counting basis and "
+                         "ensure no recycled label silently transfers a verdict across distinct questions.")
     if evidence_manifest.get("analysis_file_sources"):
         subject_hint += ("evidence_manifest.analysis_file_sources links the Analysis answer to its input and output files. "
                          "For a disputed decision, check which rule the original source actually specifies, the population "

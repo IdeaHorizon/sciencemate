@@ -64,7 +64,7 @@ def test_an_aborted_loop_carries_the_real_reason_out(tmp_path):
 
 def test_a_completed_loop_is_told_apart_from_an_aborted_one(tmp_path):
     action = _stopped_action(tmp_path, phase="complete", detail="")
-    assert action.reason == "research_complete", "做完和卡死不能报成同一件事"
+    assert action.reason == "current_request_complete", "做完和卡死不能报成同一件事"
 
 
 # 平台侧那一半（"这条事件到不到得了人"）在

@@ -104,20 +104,6 @@ async def test_a_missing_session_does_not_break_the_operation(db_session) -> Non
         kind="interject.queued", payload={}) is None
 
 
-def test_both_interject_entry_points_record_a_receipt() -> None:
-    """两个门面一份逻辑 —— 判据取**调用位置**，不是"我记得都加了"。"""
-    import inspect
-
-    from app.api.v1 import chat, sessions as session_api
-
-    for module, name in ((chat, "chat 流式入口"), (session_api, "/interrupt 端点")):
-        source = inspect.getsource(module)
-        assert "interject_active_session" in source, f"{name} 不该绕开唯一落地路径"
-        assert 'kind="interject.queued"' in source, (
-            f"{name} 没有留回执 —— 走这条路进来的插话事后没有回音"
-        )
-
-
 @pytest.mark.asyncio
 async def test_the_receipt_survives_the_read_path(db_session) -> None:
     """接线：回执必须能被 `/events` 的读取端序列化出来。

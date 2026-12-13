@@ -63,6 +63,55 @@ def test_status_reads_the_completed_receipt_when_the_supervisor_exits_during_pol
     assert read_job(tmp_path)["state"] == "succeeded"
 
 
+@pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="Linux CPU affinity")
+def test_running_cpu_snapshot_follows_worker_threads_only_within_job(remote):
+    import shlex
+
+    key = uuid4().hex
+    script = """
+import os, threading, subprocess, time
+os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+def start():
+    subprocess.run(["python3", "-c", "while True: pass"])
+workers = [threading.Thread(target=start) for _ in range(2)]
+for worker in workers:
+    worker.start()
+for worker in workers:
+    worker.join()
+"""
+    params = dict(job_id=key, command="exec python3 -c " + shlex.quote(script), timeout=15)
+    remote("submit", **params)
+    try:
+        for action in ("status", "lookup"):
+            until = time.monotonic() + 5
+            while True:
+                job = remote(action, **(params if action == "lookup" else dict(job_id=key)))
+                sample = job.get("cpu_activity", {})
+                if sample.get("sampled_threads", 0) >= 5 and sample.get("runnable_threads") == 2:
+                    break
+                if time.monotonic() >= until:
+                    break
+                time.sleep(0.05)
+            assert sample["sampled_threads"] >= 5
+            assert sample["runnable_threads"] == 2
+            assert sample["eligible_logical_cpus_for_runnable_threads"] == 1
+        assert "cpu_activity" not in remote("jobs")["jobs"][0]
+        assert "error" in remote("lookup", **{**params, "command": "false"})
+    finally:
+        remote("cancel", job_id=key)
+    assert "cpu_activity" not in terminal(remote, key)
+
+
+def test_cpu_snapshot_optional_and_identity_bound(monkeypatch):
+    observe = runpy.run_path(str(AGENT))["with_cpu_activity"]
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda tid: pytest.fail("unverified process"), raising=False
+    )
+    for state, token in [("running", None), ("running", "other-boot"), ("succeeded", "token")]:
+        record = dict(state=state, pid=os.getpid(), process_identity=token)
+        assert observe(record) is record
+
+
 def test_reconnect_and_replay_do_not_duplicate_a_job(remote):
     key = uuid4().hex
     command = "echo one >> count.txt; sleep .3; printf done > result.txt; echo finished"

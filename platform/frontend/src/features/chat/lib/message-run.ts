@@ -11,7 +11,9 @@ export function reconcileInterjection(
     if (message.id !== optimisticId) return message;
     return {
       ...message,
-      interjection: true,
+      interjection: receipt.routed === "interject" || receipt.routed === undefined,
+      ...(typeof receipt.commandId === "string" && { commandId: receipt.commandId }),
+      ...(typeof receipt.status === "string" && { inputStatus: receipt.status }),
       id: typeof receipt.messageId === "string" && receipt.messageId ? receipt.messageId : message.id,
       runId: typeof receipt.runId === "string" && receipt.runId ? receipt.runId : message.runId,
       sequence: typeof receipt.messageSequence === "number" ? receipt.messageSequence : message.sequence,

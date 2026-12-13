@@ -241,29 +241,17 @@ def render_markdown(
     gaps: list[str],
     next_steps: list[str],
 ) -> str:
-    lines = [
-        f"# Research State v{version}",
-        "",
-        f"- **verdict**: `{verdict}`",
-        f"- parent: {'v' + str(parent_version) if parent_version else '(首版)'}",
-        f"- research_plan: {plan_version or '(未记录)'}",
-    ]
+    lines = [f"# {research_question.strip() or 'Research state'}", ""]
     if change_reason.strip():
-        lines += ["", "## change_reason", "", change_reason.strip()]
-    if research_question.strip():
-        lines += ["", "## research_question", "", research_question.strip()]
-
-    lines += ["", "## hypotheses", "", "| id | status | evidence | note |", "|---|---|---|---|"]
+        lines += [change_reason.strip(), ""]
     for row in hypotheses:
-        evidence = row.get("evidence")
-        evidence_text = ", ".join(str(x) for x in evidence) if isinstance(evidence, list) else ""
-        note = str(row.get("note") or row.get("withdrawn_reason") or "").replace("|", "\\|")
-        lines.append(
-            f"| {row.get('id')} | {row.get('status')} | {evidence_text or '—'} | {note or '—'} |"
-        )
-
+        proposition = row.get("proposition") or row.get("id")
+        note = row.get("note") or row.get("withdrawn_reason")
+        lines.append(f"- **{proposition}** ({row.get('status')})" + (f" — {note}" if note else ""))
+        if row.get("evidence"):
+            lines.append("  " + ", ".join(str(x) for x in row["evidence"]))
     if completed_experiments:
-        lines += ["", "## completed_experiments", ""]
+        lines += ["", "## Experiments", ""]
         for row in completed_experiments:
             ref = row.get("run_id") or row.get("artifact_id") or "?"
             lines.append(
@@ -271,9 +259,15 @@ def render_markdown(
                 + (f" — {row['note']}" if row.get("note") else "")
             )
     if gaps:
-        lines += ["", "## gaps", ""] + [f"- {item}" for item in gaps]
+        lines += ["", "## Open questions", ""] + [f"- {item}" for item in gaps]
     if next_steps:
-        lines += ["", "## next_steps", ""] + [f"- {item}" for item in next_steps]
+        lines += ["", "## Next steps", ""] + [f"- {item}" for item in next_steps]
+    references = [f"Research State v{version}", verdict]
+    if parent_version:
+        references.append(f"previous v{parent_version}")
+    if plan_version:
+        references.append(f"plan {plan_version}")
+    lines += ["", " · ".join(references)]
     return "\n".join(lines) + "\n"
 
 
@@ -346,11 +340,14 @@ async def _update_research_state(
         gaps=gap_list,
         next_steps=step_list,
     )
+    from core.study_history import working_study_scope
     metadata = {
         "version": version,
         "parent_version": parent_version,
         "protocol_version": selector,
         "change_reason": change_reason,
+        "research_question": research_question,
+        "working_study_scope": working_study_scope(state),
         "verdict": verdict,
         "hypotheses": rows,
         "plan_version": plan_version,
@@ -361,6 +358,18 @@ async def _update_research_state(
         # 降格项的如实记录（判决拆除批 3w）：未过项随版本落盘，reviewer 可见。
         "advisories": advisories,
     }
+    # Pin opinions actually cited by the hypotheses, including their version at this save.
+    from shared.lib.scientific_assessments import pinned_assessment
+    pins = []
+    for identifier in dict.fromkeys(ref for row in rows for ref in (row.get("evidence") or [])
+                                    if isinstance(ref, str) and ref.startswith("analysis_report__")):
+        opinion = state.read_artifact(identifier)
+        if opinion:
+            pin = {"artifact_id": identifier, "version": opinion.get("version"), "content_hash": opinion.get("content_hash")}
+            if pinned_assessment(state, pin):
+                pins.append(pin)
+    if pins:
+        metadata["scientific_assessment_refs"] = pins
     # 走 typed 写入口：research_state 是裁决凭据，通用 save_artifact 造不出来。
     from core.artifact_capabilities import save_typed_artifact
 

@@ -94,12 +94,15 @@ register_tool(
                     "type": "string",
                     "enum": ["reference", "dataset", "parameters", "archive", "structure", "geometry_or_mesh"],
                 },
+                "expected_filename": {"type": "string"},
+                "expected_revision": {"type": "string"},
             },
             "required": ["query"],
             "additionalProperties": True,
         },
         allowed_node_types=["data"],
         risk_level="low",
+        required_runtime_capability="external_retrieval",
     ),
     _lazy("data_web_search"),
 )
@@ -145,6 +148,7 @@ register_tool(
         },
         allowed_node_types=["data"],
         risk_level="medium",
+        required_runtime_capability="external_download",
     ),
     _lazy("data_web_download"),
 )

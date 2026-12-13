@@ -342,6 +342,31 @@ def grants_ledger(state: Any) -> list[dict[str, Any]]:
     return [g.as_dict() for _, g in sorted(_grants(state).items())]
 
 
+def mint_dispatch_egress_grants(
+    state: Any, hosts: list[str] | tuple[str, ...], *, basis: str = "dispatch_prereg"
+) -> list[str]:
+    """Mint descendant-scoped egress grants for pre-declared hosts at dispatch time (RFC D7)."""
+    grants = _grants(state)
+    minted: list[str] = []
+    for raw in hosts:
+        host = normalize_host(raw)
+        if not host or host in grants:
+            continue
+        grants[host] = NetworkGrant(
+            host=host,
+            reason="Pre-authorized at dispatch from bound preregistration/dispatch policy",
+            source="dispatch",
+            asked_by_node_type=getattr(state, "node_type", "") or "",
+            asked_by_run_id=getattr(state, "run_id", "") or "",
+            scope="descendants",
+            basis=basis,
+        )
+        minted.append(host)
+    if minted:
+        _save_grants(state, grants)
+    return sorted(minted)
+
+
 def inherit_network_grants(state: Any, parent: Any) -> list[str]:
     """A run-only decision, including a historical protocol-based grant, ends at that run."""
     grants = _grants(state)
@@ -461,6 +486,8 @@ def require(state: Any, kind: str, subject: Any, *, reason: str = "") -> dict[st
     """
     if kind != GPU_CAPABILITY:
         raise ValueError(f"capability {kind!r} has no require() path yet")
+    from core import approvals as _approvals
+    from core import execution_target as _execution_target
     from core.sandbox import gpu_capability
 
     gpus = max(1, int(subject or 1))
@@ -472,6 +499,29 @@ def require(state: Any, kind: str, subject: Any, *, reason: str = "") -> dict[st
         return {"status": "error", "error_code": "capability_not_enforceable",
                 "capability": GPU_CAPABILITY, "error": cap.sentence(), "gpu": cap.as_dict(),
                 "side_effects": "none"}
+    target = _execution_target.current().spec
+    session_match = _approvals.match_session_grant(
+        state,
+        {
+            "kind": "capability_grant",
+            "capability": GPU_CAPABILITY,
+            "execution_target": target,
+            "max_gpus": gpus,
+        },
+        execution_target=target,
+    )
+    if session_match is not None:
+        if grant_gpu_from_answer(state, gpus, "approve", reason=reason, target=target):
+            if gpu_lease(state) is not None and len(gpu_lease(state).indices) >= gpus:
+                state.append_transcript(
+                    "capability_grant_answered",
+                    capability=GPU_CAPABILITY,
+                    gpus=gpus,
+                    granted=True,
+                    answered_by="session_grant",
+                    source_operation_id=session_match.get("source_operation_id"),
+                )
+                return None
     return request_gpu_grant(state, gpus, reason)
 
 

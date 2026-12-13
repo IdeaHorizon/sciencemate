@@ -232,6 +232,7 @@ register_tool(
             "required": ["query"],
         },
         risk_level="low",
+        required_runtime_capability="external_retrieval",
     ),
     _web_search,
 )
@@ -414,6 +415,7 @@ register_tool(
             "required": ["url"],
         },
         risk_level="low",
+        required_runtime_capability="external_download",
     ),
     _web_fetch,
 )

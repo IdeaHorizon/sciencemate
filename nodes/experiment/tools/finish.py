@@ -31,6 +31,7 @@ from core.tool_registry import ToolDefinition, register_tool
 
 try:
     from . import capture as _capture
+    from . import comparison_attribution as _comparison_attribution
     from . import delivery_transaction as _delivery_transaction
     from . import ledger as _ledger
     from . import obligations as _obligations
@@ -39,6 +40,7 @@ try:
     from . import task_verification as _task_verification
 except ImportError:  # pragma: no cover - standalone node bootstrap
     from tools import capture as _capture  # type: ignore
+    from tools import comparison_attribution as _comparison_attribution  # type: ignore
     from tools import delivery_transaction as _delivery_transaction  # type: ignore
     from tools import ledger as _ledger  # type: ignore
     from tools import obligations as _obligations  # type: ignore
@@ -1442,6 +1444,7 @@ def _triplet_contents(
                 "required_total", "required_satisfied",
                 "execution_lineage",
                 "task_verification",
+                "comparison_attribution",
             )
         },
         "jobs": _external_job_refs(records),
@@ -1477,6 +1480,7 @@ def _triplet_contents(
         "",
         delivery.get("next_step") or "No next step specified.",
         "",
+        *_comparison_attribution.render_markdown_section(evaluation.get("comparison_attribution")),
         "## Write boundary disclosure",
         "",
         "```json",
@@ -1735,12 +1739,13 @@ async def _finish(
     next_step: str = "",
     blocker: dict[str, Any] | None = None,
     verification: list[dict[str, Any]] | None = None,
+    comparisons: list[dict[str, Any]] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     result = await _seal_finish(
         state, outcome, summary, deliverables=deliverables,
         limitations=limitations, next_step=next_step, blocker=blocker,
-        verification=verification, **kwargs,
+        verification=verification, comparisons=comparisons, **kwargs,
     )
     _record_core_delivery(state, result)
     return result
@@ -1755,6 +1760,7 @@ async def _seal_finish(
     next_step: str = "",
     blocker: dict[str, Any] | None = None,
     verification: list[dict[str, Any]] | None = None,
+    comparisons: list[dict[str, Any]] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     # Incomplete transaction recovery owns precedence over new arguments.
@@ -1766,6 +1772,7 @@ async def _seal_finish(
     request = {"outcome": outcome, "summary": summary,
                "deliverables": deliverables or [], "limitations": limitations or [],
                "next_step": next_step, "blocker": blocker, "verification": verification or [],
+               **({"comparisons": comparisons} if comparisons is not None else {}),
                **kwargs}
     if persisted is not None:
         led, ledger_error = _owner_ledger(state)
@@ -1839,19 +1846,26 @@ async def _seal_finish(
     try:
         evaluation = await evaluate(state, led, verification, deliverables)
         records = led.records()
+        comparison_audit = _comparison_attribution.audit_comparisons(comparisons, records)
+        evaluation["comparison_attribution"] = comparison_audit
         authority = _project_authority(records)
+        merged_limitations = list(limitations or [])
+        for disclosure in comparison_audit.get("disclosures") or []:
+            if disclosure not in merged_limitations:
+                merged_limitations.append(disclosure)
         # A submitted report is a snapshot. An outstanding writer can limit
         # its claim, while the runtime keeps custody of the original work.
         pending = [item for item in evaluation["contradictions"]
                    if item["name"] in {"jobs_open", "jobs_unknown", "action_open"}]
         if pending and outcome in {"success", "cancelled"}:
             outcome = "partial"
-            limitations = [*(limitations or []),
-                           "交付时仍有执行状态未确认，已有材料按部分结果保存。原操作由运行时继续持有。"]
+            merged_limitations.append(
+                "交付时仍有执行状态未确认，已有材料按部分结果保存。原操作由运行时继续持有。"
+            )
         effective_blocker = _effective_blocker(outcome, blocker, authority)
         delivery, evaluation = _delivery_and_evaluation(
             state, outcome=outcome, summary=summary.strip(),
-            limitations=list(limitations or []), next_step=next_step,
+            limitations=merged_limitations, next_step=next_step,
             blocker=effective_blocker, authority=authority, records=records,
             evaluation=evaluation,
         )
@@ -1971,12 +1985,13 @@ async def _finish_for_model(
     next_step: str = "",
     blocker: dict[str, Any] | None = None,
     verification: list[dict[str, Any]] | None = None,
+    comparisons: list[dict[str, Any]] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     result = await _finish(
         state, outcome, summary, deliverables=deliverables,
         limitations=limitations, next_step=next_step, blocker=blocker,
-        verification=verification, **kwargs,
+        verification=verification, comparisons=comparisons, **kwargs,
     )
     return _model_finish_receipt(result, state=state)
 
@@ -2035,6 +2050,7 @@ register_tool(
                 "outcome": {"type": "string", "enum": list(OUTCOMES)},
                 "summary": {"type": "string", "minLength": 1},
                 "verification": _task_verification.SCHEMA,
+                "comparisons": _comparison_attribution.SCHEMA,
                 "deliverables": {"type": "array", "items": {"type": "object", "properties": {
                     "path": {"type": "string"}, "obligation_id": {"type": "string"}, "note": {"type": "string"}},
                     "additionalProperties": False}},

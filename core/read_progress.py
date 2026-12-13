@@ -139,14 +139,21 @@ def acknowledge(state, messages):
         ledger["scope"] = scope
         ledger.pop("unchanged_batches", None)
         ledger.pop("last_read_queries", None)
-    coverage = ledger.setdefault("coverage", {})
-    receipts = ledger.setdefault("receipts", {})
-    previews = ledger.setdefault("previews", {})
     # Only the latest exchange can add a freshly requested page. Older
     # exchanges, including compaction notices, cannot restart coverage.
     latest = next((i for i in range(len(messages) - 1, -1, -1)
                    if messages[i].role == "assistant"), -1)
-    for message in messages[latest + 1:]:
+    _record(view, messages[latest + 1:], ledger)
+    # Freeze the accepted view before a tool response mutates the canonical list.
+    # Retain only references to messages, never persist a second copy of evidence.
+    return tuple(m for m in messages if m.role == "tool")
+
+
+def _record(view, messages, ledger):
+    coverage = ledger.setdefault("coverage", {})
+    receipts = ledger.setdefault("receipts", {})
+    previews = ledger.setdefault("previews", {})
+    for message in messages:
         name = message.name
         if message.role != "tool" or not name:
             continue
@@ -185,9 +192,7 @@ def acknowledge(state, messages):
             receipts[reference] = True
 
 
-def unchanged_batch(state, records, *, workspace_changed):
-    """Classify a whole batch using acknowledged evidence, independent of cache generations."""
-    ledger = state.hook_state.setdefault(_STATE, {})
+def _covered_queries(ledger, records, workspace_changed):
     coverage = ledger.get("coverage", {})
     receipts = ledger.get("receipts", {})
     previews = ledger.get("previews", {})
@@ -209,25 +214,33 @@ def unchanged_batch(state, records, *, workspace_changed):
         query_key = canonical_key(name, record.get("args"))
         queries.append(query_key)
         if "repeat_count" in result and result.get("result_ref"):
-            reads.append(result["result_ref"] in receipts)
+            reads.append(result.get("already_in_context") is not False and result["result_ref"] in receipts)
         elif name != "read_tool_result" and _observation_key(name, result, query_key) in previews:
             reads.append(True)
         else:
             spans = list(_spans(name, result, query_key))
             reads.append(bool(spans) and all(_covered(coverage, span) for span in spans))
     else:
-        previous_queries = ledger.get("last_read_queries")
-        ledger["last_read_queries"] = sorted(queries)
         if reads and all(reads):
-            if (ledger["last_read_queries"] == previous_queries
-                    and all(record["name"] not in _COMPUTE for record in records)):
-                # Identical cacheable batches already have a terminal path for
-                # repeated calls. Track cross-query repetition separately.
-                return 0
+            return sorted(queries)
+    return None
+
+
+def unchanged_batch(state, records, *, workspace_changed, delivered):
+    """Historical coverage guides pagination. Only currently visible data can indicate a stall."""
+    ledger = state.hook_state.setdefault(_STATE, {})
+    queries = _covered_queries(ledger, records, workspace_changed)
+    if queries and delivered:
+        # Resolve expensive source spans only on a candidate duplicate.
+        visible = {}
+        _record(get(state), delivered, visible)
+        if _covered_queries(visible, records, workspace_changed):
+            previous = ledger.get("last_read_queries")
+            ledger["last_read_queries"] = queries
+            if queries == previous and all(r["name"] not in _COMPUTE for r in records):
+                return 0  # Exact calls already have their own cache handling.
             ledger["unchanged_batches"] = ledger.get("unchanged_batches", 0) + 1
             return ledger["unchanged_batches"]
-        ledger.pop("unchanged_batches", None)
-        return 0
     ledger.pop("last_read_queries", None)
     ledger.pop("unchanged_batches", None)
     return 0
