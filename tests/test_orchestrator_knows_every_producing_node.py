@@ -109,5 +109,6 @@ def test_the_three_evidence_modalities_are_distinguished():
     """
     prompt = _orchestrator_prompt()
     for node in ("experiment", "observation", "derivation"):
-        assert f"`{node}`" in prompt, f"{node} 没有出现在模态对照里"
-    assert "原罪" in prompt, "要写清每种模态的闸专门防什么，否则区分不出种差"
+        assert node in prompt, f"{node} 没有出现在模态对照里"
+    for activity in ("可重复测量", "可追溯的观测", "前提与推导"):
+        assert activity in prompt

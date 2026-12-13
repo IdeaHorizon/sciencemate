@@ -34,7 +34,8 @@ def _err(code: str, msg: str, **extra: Any) -> dict:
 
 async def _memory_write(state: Any, section: str, text: str = "",
                         derived_from: list | None = None,
-                        retire: str | None = None, **_: Any) -> dict:
+                        retire: str | None = None, goal_scope: str | None = None,
+                        previous_goal: str | None = None, **_: Any) -> dict:
     # section 的合法值只在 schema enum 里声明（手册节不在其中——整节覆写会把别人
     # 写的教训一次抹掉，去处见 description）；派发口按 schema 核，这里不再手写。
     section = str(section or "").strip()
@@ -97,6 +98,25 @@ async def _memory_write(state: Any, section: str, text: str = "",
                         "这些片段在本 session 的用户消息里找不到。",
                         not_found=[s[:80] for s in missing])
 
+        if goal_scope != "project":
+            # The host has already preserved the current commission. Saving a
+            # short-lived delivery must not mutate the shared project goal.
+            return {"status": "success", "scope": "request", "project_goal_updated": False}
+        from core.research_intake import session_human_requests
+        request = state.hook_state.get("human_intake_ref")
+        if request:
+            entries = session_human_requests(state)
+            if not entries or not all(_norm_quote(src) in _norm_quote(entries[-1]["text"]) for src in srcs):
+                return _err("goal_revision_source_mismatch", "修订项目目标需引用本次委托中的长期目标。")
+        old_goal = previous_goal or ""
+        try:
+            result = M.write_section(state, section, str(text or ""), expected=old_goal)
+        except M.MemoryError_ as exc:
+            return _err("refused", str(exc))
+        state.append_transcript("memory_goal_written", previous_goal=old_goal, goal=text,
+                                derived_from=srcs, human_intake_ref=request)
+        return {**result, "scope": "project", "project_goal_updated": True}
+
     owner = M.SECTION_OWNER[section]
     if owner not in ("user", "*") and state.node_type != owner:
         return _err(
@@ -152,7 +172,8 @@ register_tool(
             "撤也只有用户说了才算。\n\n"
             "## `goal`（研究目标）\n"
             "课题是什么只有用户说了算，同样必须给 `derived_from`。"
-            "整节覆写。\n\n"
+            "临时交付保留在本轮委托中。用户明确指定或更改长期目标时，传 goal_scope=project，"
+            "引用支持长期改向的原话，并在 previous_goal 中传入看到的完整旧目标。\n\n"
             "## `narrative`（叙事）\n"
             "只有调度器能写，**覆写**语义（一块板子，不是一本日志）。只写盘面"
             "推不出来的东西：为什么走这条路、放弃了什么、下一步。什么冻了 / "
@@ -175,6 +196,9 @@ register_tool(
                     "type": "array", "items": {"type": "string"},
                     "description": "law/goal 必填：用户说过的原话片段（可多条、"
                                    "可跨轮）。框架核验它们真出自本 session"},
+                "goal_scope": {"type": "string", "enum": ["request", "project"],
+                               "description": "goal 的适用范围，默认只在本轮有效。"},
+                "previous_goal": {"type": "string", "description": "更改项目目标时读取的旧目标；首次留空。"},
                 "retire": {"type": "string",
                            "description": "law: 撤一条铁律，给正文前缀"},
             },

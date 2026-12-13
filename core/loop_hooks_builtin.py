@@ -165,6 +165,8 @@ def _scratchpad_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
     from core import whiteboard
 
     board = ctx.state.scratchpad
+    if not board and ctx.state.node_type == "_orchestrator":
+        return None
 
     # 首次且空 → 注入完整引导（每 state 只一次，不按 turn）
     if not board and not ctx.state.hook_state.get(_SCRATCHPAD_INTRO_KEY):
@@ -480,10 +482,9 @@ def _dispatch_receipt_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None
             if not isinstance(outcome, dict) or outcome.get("redispatch_required") is not False:
                 continue
             action = outcome.get("dispatch_action")
-            if action not in {"reuse_delivery", "resume_saved_stage", "resolve_review_blocker"}:
-                continue
             receipt = {key: outcome[key] for key in (
                 "outcome", "dispatch_action", "redispatch_required", "artifact_id",
+                "dispatch_feedback", "detail",
                 "request_authority", "review_scope", "retry_target", "resume_contract",
             ) if key in outcome}
             encoded = json.dumps(receipt, ensure_ascii=False, sort_keys=True, default=str)
@@ -503,11 +504,16 @@ def _dispatch_receipt_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None
                     "回执只确认已有内容可复用，原任务未确认成功。保留实际的部分完成或受阻状态，"
                     "说明仍缺什么；不要将已有报告或可复用文件提升为整个任务成功。"
                 )
-            else:
+            elif action in {"resume_saved_stage", "resolve_review_blocker"}:
                 guidance = (
                     "按回执恢复已有工作或解决审核阻塞，保留原始要求和成功产物。"
                     "换 spec、目录或 child ID 不会解除该恢复条件，也不产生新预算。"
                     "审核服务不可用不证明产物有缺陷。"
+                )
+            else:
+                guidance = (
+                    "子节点明确声明本次无需重复重派（redispatch_required=false）。"
+                    "先核对回执中的 dispatch_feedback / detail 与原始用户要求，不要无新依据重复派同一任务。"
                 )
             excerpt = encoded[:6000]
             if len(encoded) > 6000:
@@ -1384,36 +1390,36 @@ def _latest_research_state(state) -> tuple[str | None, str | None]:
 
 def _detect_situation(state) -> tuple[str, list[str]]:
     """机械判定当前局面。返回 (situation_key, 注入正文行)。"""
-    lines: list[str] = []
-
-    # Review/decision history is feedback, not a situation that can seize
-    # control of new work. Explicit user pauses have their own durable driver.
-    # Registered state is a fact; absent metadata cannot decide user intent.
     rs_path, verdict = _latest_research_state(state)
+    deadline = (getattr(state, "research_deadline", None) or {}).get("deadline_at")
+    lines = [f"- 本次授权的截止时间：{deadline}"] if deadline else []
+    from core.research_situation import manuscript_facts
+    from core.resource_budget import usage
+
+    if budget := usage(state):
+        lines.append("- 本执行树的资源账：" + json.dumps(budget, ensure_ascii=False))
+    lines.extend(manuscript_facts(state))
     if rs_path is None:
-        lines.append("本项目尚无已登记的 research_state；用户原有研究、源码与材料可能已经存在。")
-        lines.append(
-            "- 按用户当前主交付和指定顺序派发：已有材料的完整论文/改稿→writing；"
-            "真正要求新开题或科学判断→analysis；literature/data 按具体需要调用。"
-            "不要因 fresh 或缺少 research_state 把写作重新开题、先冻结预注册或先铺 landscape 综述。"
-        )
-        lines.append("- 用户明确只要一次独立服务（调研/画图/备数据）→ 直接调对应 service 节点。")
-        lines.append("- 外部材料可直接读取；仅需登记来源时才用 `import_artifact`，不为补元数据重做研究。")
-        lines.append("- Writing 的科学争议可在原作者内咨询 Analysis，由它判断现有证据或必要补研究，复判后返回同一作者。")
-        lines.append("- 闲聊 / 问答 / 状态查询 → 直接回答，不起节点。")
-        lines.extend(_research_facts(state))
+        lines.append("本项目尚无已登记的 research_state。")
         return "fresh", lines
 
-    lines.append("研究进行中（research_state 已存在"
-                 + (f"，verdict={verdict}" if verdict else "") + "）。")
-    lines.append("- research_state 的 verdict / next_steps 是既有研究上下文；按当前用户交付和指定顺序行动，不按固定管线。")
-    lines.append("- 按本轮主交付选承办节点：文献全文取证/补检→literature，正式数据准备→data，"
-                 "科学裁决→analysis，论文→writing；实际构建/执行/测量/机械核验→experiment。")
-    lines.append("- 计划中的服务阶段可直接派服务；实验仅缺方法或数据时仍派 experiment，由它按需取。"
-                 "续派不沿用错派的承办节点，转交已有产物与缺口；仅改元数据时复用证据，不重做旧动作。")
-    hint = "" if rs_path.startswith("artifact:") else "（read_file 可读）"
-    lines.append(f"- 最新 research_state：`{rs_path}`{hint}")
-    lines.append("- 涉及科学结论的实验由原 Analysis 读取结果复判；Writing 内的咨询返回原作者，不重复另起已经完成的判断或替代作者。")
+    from core.research_state_reader import HEAD_STEM, metadata_of
+
+    lines.append(f"- 最新 research_state：`{rs_path}`" + (f"（verdict={verdict}）" if verdict else ""))
+    record = state.read_artifact(HEAD_STEM) or {}
+    meta = metadata_of(record)
+    version = meta.get("version") or record.get("version")
+    if version:
+        lines.append(f"- 研究判断 v{version}，记录者：{record.get('produced_by_run_id') or '来源未登记'}")
+    for name, value in (("科学问题", meta.get("research_question")),
+                        ("修订依据", meta.get("change_reason")),
+                        ("未决分歧", meta.get("gaps"))):
+        if value:
+            lines.append(f"- {name}：" + json.dumps(value, ensure_ascii=False)[:400])
+    for row in (meta.get("hypotheses") or [])[:6]:
+        if isinstance(row, dict):
+            item = {k: row[k] for k in ("id", "status", "proposition", "note", "evidence") if row.get(k)}
+            lines.append("- 研究意见：" + json.dumps(item, ensure_ascii=False)[:480])
     lines.extend(_research_facts(state, rs_path=rs_path, verdict=verdict))
     return "in_research", lines
 
@@ -1444,51 +1450,69 @@ def _research_facts(state, *, rs_path: str | None = None,
 def _situation_overlays(state) -> list[str]:
     """跨局面的附加事实（后台子节点 / continuous），都便宜、都机械。"""
     out: list[str] = []
+    from core.session_driver import autonomy_mode
+    mode = autonomy_mode(state)
+    guidance = {
+        "assisted": "协作。已授权的工作直接做。尚未确定的关键研究方向、重要方案取舍和核心结论，"
+                    "用 request_human_input 请用户确认。常规计算、调试和核对无需逐步确认。",
+        "autonomous": "自主。自行决定委托范围内的研究步骤和返修。需本人选择或新增授权时，"
+                      "用 request_human_input 的 human_decision_reason 标明原因。"
+                      "自动审核不能代替用户扩大委托。",
+        "unattended": "无人值守。不要等待或假设用户答复。限于既有目标、权限和预算，"
+                      "缺少决定或授权时跳过相关步骤，尝试范围内的替代方法。确实无法推进时报告已有结果、"
+                      "缺口和恢复条件并结束，不重复申请，不把人工决定登记为可轮询的外部事件。",
+    }.get(mode)
+    if guidance:
+        out.append(f"- 审批策略不改变任务范围。{guidance}")
+        out.append("- 按当前委托确定交付物。只要求制图、查资料或写代码时，完成即止。"
+                   "仅在委托包含完整研究目标时持续推进实验或写作。")
+    science = getattr(state, "science_goal", None)
+    if science and science.engaged:
+        out.append(science.guidance())
     try:
-        from core.pause import list_active_runs
+        from core.pause import active_children
 
-        others = [r for r in list_active_runs()
-                  if getattr(r, "run_id", None) != state.run_id]
+        others = active_children(state)
         if others:
             kinds = ", ".join(sorted({r.node_type for r in others}))
-            out.append(f"- ⏳ {len(others)} 个子节点还在跑（{kinds}）—— 不要重复起同类节点，不要轮询。")
+            out.append(f"- ⏳ {len(others)} 个子节点还在跑（{kinds}）。")
     except Exception:
         pass
     if (state.hook_state.get("continuous_loop")
             and state.hook_state.get("continuous_phase", "running") == "running"):
         from core.research_situation import research_under_way
 
-        if research_under_way(state):
-            out.append("- ♾️ continuous mode 生效：按协议推进，每轮末尾单独一行 CONTINUOUS_STATUS。")
-        else:
-            # 机制在 chat._nothing_to_continue / builtin._only_the_user_can_answer；
-            # 这里只把它说给模型听，免得它照「连续档别停」的协议去替用户开题。
-            out.append(
-                "- ♾️ continuous mode 已开，但项目里还没有研究可续：连续档只接着跑"
-                "已经开始的研究。用户说了要研究什么 → 照常起节点；没说（问候、闲聊、"
-                "问问题）→ 直接答、等用户说，不要替用户选方向开题。这时框架不会自动续轮，"
-                "`request_human_input` 也会真的停下来等人答。")
+        observed = "已发现项目研究记录" if research_under_way(state) else "未发现可续办的项目研究记录"
+        out.append(f"- 自动续办已启用，{observed}。")
     return out
+
+
+def current_situation_notice(state) -> tuple[str, str]:
+    situation, lines = _detect_situation(state)
+    lines += _situation_overlays(state)
+    from shared.lib.scientific_assessments import manuscript_revision_handoff
+    if handoff := manuscript_revision_handoff(state):
+        lines.append("- 当前委托绑定的稿件与 Analysis 意见：" + json.dumps(
+            {key: handoff[key] for key in ("manuscript", "author_run_id", "assessment_sources")},
+            ensure_ascii=False))
+    return situation, f"{_SITUATION_MARKER}（`{situation}`）\n" + "\n".join(lines)
 
 
 def _situation_router_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
     state = ctx.state
     if state.node_type != "_orchestrator":
         return None
-    if ctx.turn != 1:          # 每条用户消息只路由一次；工具轮之间不动 messages（保 cache）
+    # Only a live policy change justifies refreshing the prompt between tool rounds.
+    mode = state.hook_state.get("autonomy_mode")
+    science = getattr(state, "science_goal", None)
+    revision = science.context_version if science and science.engaged else None
+    if (ctx.turn != 1 and state.hook_state.get("_routed_approval_mode") == mode
+            and state.hook_state.get("_routed_science_revision") == revision):
         return None
 
-    situation, lines = _detect_situation(state)
-    lines += _situation_overlays(state)
-    from shared.lib.scientific_assessments import manuscript_revision_handoff
-    if handoff := manuscript_revision_handoff(state):
-        lines.append("- 本次请求有指定的 Analysis 裁决可交回这份实稿的原作者，本次尚无对应修订派发记录。若本轮要修订并审修后稿，"
-                     "现在可直接恢复原作者，已有独审意见随稿交回；修后独审绑定新的实稿。"
-                     "若用户要求的是先审当前稿、盲审或只读，请按原请求直接独审。"
-                     + json.dumps(handoff, ensure_ascii=False))
-    text = (f"{_SITUATION_MARKER}（框架机械判定：`{situation}`）\n"
-            + "\n".join(lines))
-
+    situation, text = current_situation_notice(state)
+    state.hook_state["_routed_approval_mode"] = mode
+    state.hook_state["_routed_science_revision"] = revision
     current = [m for m in ctx.messages
                if (is_framework_notice(m) or m.role == "system")
                and framework_notice_body(m).startswith(_SITUATION_MARKER)]
@@ -1507,7 +1531,7 @@ def _situation_router_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None
     ]
     render_context_change(state, ctx.messages, updated, turn=ctx.turn, source="situation_router")
     state.append_transcript("situation_routed", situation=situation)
-    return [LLMMessage(role="system", content=text)]
+    return [LLMMessage(role="system", content=text, context_slot="research_situation")]
 
 
 register_loop_hook(LoopHook(
@@ -1529,72 +1553,16 @@ def _integration_targets(artifact_ids: list[str]) -> list[str]:
     return integration_targets(list(artifact_ids or []))
 
 
-# ── closing_manifest（2026-08-23：收尾时把交付物清单递到手上）───────────────
-#
-# 缺口与分工见 `core/closing_manifest.py` 的模块说明。这里只解决"什么时候递"。
-#
-# ## 为什么触发条件是「它自己宣称做完了」
-#
-# `on_before_finish` 对 continuous orchestrator 来说**每一次回用户话都会跑**
-# （不调工具就是一次 finish）。而框架侧的闸只放一次
-# （`_finish_gate_used`，且只在 hook 真的返回了消息时置位）。两件事合起来：
-# 判据一旦选宽了，它就会在研究中段某次普通回复上把这唯一一次机会烧掉，
-# 真正的收尾反而拿不到清单 —— 而且不报错。
-#
-# 所以判据取**它自己写下的终态声明** `CONTINUOUS_STATUS: complete`：这是
-# 调度器机器可读的"我做完了"，chat.py 的终态门禁本来就按它判
-# （那道门是否定向的：闭环账不干净就驳回这句声明）。两道合起来才完整 ——
-# 一道管"没做完不许说完成"，一道管"说了完成就得把东西交出来"。
-#
-# ⚠️ 非 continuous 的会话没有这个标记，因而拿不到清单。这是**已知边界**，
-# 不是漏判：那种会话里"做完了"只是一句自然语言，机械地认它就要去正则匹配
-# 中文措辞 —— 那正是[[框架在制造症状]]反过来的一半（模型能判断的事别硬编码）。
-# 收尾模板仍在 prompt 里对两种模式都生效，只是少了这道机械送达。
 
-_CLOSING_COMPLETE_RE = __import__("re").compile(
-    r"(?im)^\s*(?:[-*]\s*)?CONTINUOUS_STATUS\s*:\s*complete\b"
-)
-
-
-def _outgoing_text(ctx: HookContext) -> str:
-    """本轮**即将交出去**的正文。
-
-    `agent_loop` 在跑收尾闸之前已经把这条 assistant 消息 append 进去了，
-    所以取最后一条 assistant 即可 —— 不能取 `ctx.messages[-1]`：hook 之间
-    会互相追加 system 消息。
-    """
-    for message in reversed(ctx.messages):
-        if getattr(message, "role", "") == "assistant":
-            return getattr(message, "content", "") or ""
-    return ""
-
-
-# Delivery facts are projected at the user-facing reply boundary. Keeping
-# these names loadable does not let an observation veto a model's final turn.
 register_loop_hook(LoopHook(name="closing_manifest",
     description="Delivery links are appended deterministically to the final reply."))
 register_loop_hook(LoopHook(name="presentation_gate",
     description="Unpresentable links are disclosed in the final reply, without a rewrite veto."))
 
 
-# ── 做完了就交给组织（2026-09-24，RFC_ORGANISATION_PAGE C 批）─────────────────
-#
-# 晋升的判据（到终态了吗 / 证据冻了吗 / 知识卡写得出来吗）全是机械的，唯一入口
-# `kb_promotion.offer_to_the_organisation`。它从前只挂在 curator 的 dreaming 上 ——
-# 而 dreaming 由调度器**决定要不要跑**：跑不跑、什么时候跑是模型的事，于是一个做完
-# 了的项目，它的死路和结论进不进组织，取决于模型那一轮想没想起来。[[框架在制造症状]]：
-# 框架能机械答的别交给模型。
-#
-# 触发与 closing_manifest 同一个判据（它自己写下的 `CONTINUOUS_STATUS: complete`），
-# 理由也一样。终态闸在函数里面（`check_terminal_batch` 读冻结事实），所以说早了
-# 什么都不会发生；说了好几次也只交一次（出处判重）。
-#
-# 只交不拦、不回话：交出去的是组织的事（机械车道直落，人批车道等管理员），不该
-# 让调度器为它再多跑一轮。出了错也只留痕 —— 收尾不能被组织知识卡住。
-
-
 def _offer_to_the_organisation_on_end(ctx: HookContext, _result=None) -> None:
-    if not _CLOSING_COMPLETE_RE.search(_outgoing_text(ctx)):
+    from core.coordinator_turn import completed, current
+    if not completed(ctx.state) or not current(ctx.state).get("delivery"):
         return None
     project_id = str(getattr(ctx.state, "project_id", "") or "")
     if not project_id:
@@ -1626,7 +1594,7 @@ def _offer_to_the_organisation_on_end(ctx: HookContext, _result=None) -> None:
 register_loop_hook(LoopHook(
     name="offer_to_the_organisation",
     description=(
-        "宣称完成（`CONTINUOUS_STATUS: complete`）时跑一次终态晋升："
+        "调度器正常交付时跑一次终态晋升："
         "书目与死路直落组织知识，验证结论与方法配方进组织的待审（管理员裁）。"
         "终态判据读冻结事实，说早了什么都不发生；重复宣称只交一次。只交不拦、不回话。"
     ),

@@ -29,6 +29,7 @@
 
 .workspace-panel-tabs > button,
 .workspace-panel-tab > button {
+  flex: 0 0 auto;
   display: inline-flex; align-items: center; gap: 5px;
   max-width: 190px; padding: 5px 8px;
   border: 0; border-bottom: 2px solid transparent; background: transparent;
@@ -41,7 +42,7 @@
 .workspace-panel-tab.is-active > button { color: var(--color-fg); border-bottom-color: var(--color-fg); }
 
 /* 关闭按钮和切换按钮是两个兄弟，共享一条底边 —— 套起来的话点关闭会先切过去。 */
-.workspace-panel-tab { display: inline-flex; align-items: center; border-bottom: 2px solid transparent; }
+.workspace-panel-tab { flex: 0 0 auto; display: inline-flex; align-items: center; border-bottom: 2px solid transparent; }
 .workspace-panel-tab.is-active { border-bottom-color: var(--color-fg); }
 .workspace-panel-tab > button { border-bottom: 0; padding-right: 2px; }
 .workspace-panel-tab-close {
@@ -60,6 +61,58 @@
 .workspace-panel-outputs { display: flex; flex: 1; min-height: 0; }
 .workspace-panel-outputs[hidden] { display: none; }
 .session-inspector-content { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+
+/* ── 右侧抽屉内容面板（文件 / 进展 / 记忆） ───────────────────────────── */
+.workspace-drawer-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 10px;
+}
+.workspace-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 2px 8px;
+  border-bottom: 1px solid var(--color-hairline);
+}
+.workspace-drawer-head h2 {
+  margin: 0;
+  color: var(--color-fg);
+  font-size: var(--font-size-label);
+  font-weight: 600;
+}
+.workspace-drawer-head p {
+  margin: 2px 0 0;
+  color: var(--color-fg-subtle);
+  font-size: var(--font-size-caption);
+  line-height: 1.4;
+}
+.workspace-drawer-popout {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--color-fg-subtle);
+  text-decoration: none;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.workspace-drawer-popout:hover {
+  color: var(--color-fg);
+  background: var(--color-surface-pill);
+}
+.workspace-drawer-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+  padding-bottom: 18px;
+}
 
 /* ── 文件预览 ─────────────────────────────────────────────────────────── */
 
@@ -84,6 +137,8 @@
 @keyframes file-preview-spin { to { transform: rotate(360deg); } }
 
 .file-preview-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding-bottom: 16px; }
+.file-preview-body code,
+.file-preview-body pre { overflow-wrap: anywhere; word-break: break-word; }
 
 /* 图按栏宽缩放，不裁切。棋盘底色让透明 PNG 的边界看得见 —— 白底白图在暗色
  * 主题下会变成"什么都没有"。 */

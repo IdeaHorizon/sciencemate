@@ -21,6 +21,7 @@ core.bootstrap.bootstrap() 来 import 本模块，把所有共享工具注册进
   library.artifacts_extra —— freeze_artifact + freeze_and_register
 """
 from . import builtin                          # noqa: F401
+from . import document_sources                 # noqa: F401
 from . import papers                           # noqa: F401
 from . import web                              # noqa: F401  web_search + web_fetch (Bing)
 from . import run_node                         # noqa: F401

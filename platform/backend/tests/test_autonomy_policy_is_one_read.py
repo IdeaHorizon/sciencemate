@@ -21,7 +21,6 @@ from types import SimpleNamespace
 import pytest
 
 from app.models.project import OperationMode
-
 from app.services import local_execution
 
 
@@ -79,17 +78,28 @@ async def test_a_machine_without_a_boundary_downgrades_the_policy(monkeypatch) -
     assert "不会自动开始下一次" in policy.blocked_reason
 
 
-def test_not_autonomous_means_no_authorization() -> None:
-    """非自主模式下，授权范围一律为空。
+@pytest.mark.parametrize("stored, grants, mode, authorized, restart", [
+    (OperationMode.ASSISTED, ["*", "compute"], "assisted", (), False),
+    (OperationMode.AUTONOMOUS, ["compute"], "autonomous", ("compute",), False),
+    (OperationMode.UNATTENDED, [], "unattended", (), True),
+    (OperationMode.UNATTENDED, ["compute"], "unattended", ("compute",), True),
+    (OperationMode.AUTONOMOUS, [" * "], "unattended", ("*",), True),
+])
+async def test_continuation_is_independent_of_approval_and_explicit_grants(
+    monkeypatch, stored, grants, mode, authorized, restart
+) -> None:
+    class _Db:
+        async def scalar(self, _query):
+            return SimpleNamespace(
+                operation_mode=stored, autonomous_authorized_risk_classes=grants,
+            )
 
-    否则一个项目从 autonomous 切回 assisted 之后，那份声明还在配置里躺着，
-    下次不知怎么就生效了。授权跟着模式走。
-    """
-    source = inspect.getsource(local_execution.project_autonomy_policy)
-    idx_guard = source.index("operation_mode == OperationMode.AUTONOMOUS")
-    idx_read = source.index("autonomous_authorized_risk_classes")
-    assert idx_guard < idx_read, "必须先确认是自主模式，再读授权范围"
-    assert "return AutonomyPolicy()" in source
+    monkeypatch.setattr(local_execution, "_machine_missing_for_unattended", lambda: [])
+    policy = await local_execution.project_autonomy_policy(_Db(), SimpleNamespace(id="p1"))
+    assert policy.mode == mode
+    assert policy.unattended is True
+    assert policy.resume_after_restart is restart
+    assert policy.authorized_risk_classes == authorized
 
 
 def test_failure_to_read_config_does_not_change_failure_shape() -> None:

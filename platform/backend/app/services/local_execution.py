@@ -25,7 +25,7 @@ from app.models.execution import (
     RunStatus,
     SessionProjection,
 )
-from app.models.project import OperationMode, Project, ProjectConfig
+from app.models.project import AUTOMATIC_MODES, OperationMode, Project, ProjectConfig, ProjectStatus
 from app.models.resource import ProjectResource
 from app.models.user import User
 from app.services import run_failures
@@ -46,6 +46,7 @@ from app.services.harness_sessions import (
     AppRunBinding,
     HarnessStartupExited,
     HarnessSessionStaleError,
+    PendingReview,
     current_pause_result,
     harness_session_manager,
     reasoning_backend,
@@ -400,6 +401,7 @@ async def _open_command_for_run(db: AsyncSession, *, run_id: str) -> "Command | 
         .where(
             Command.tenant_id == settings.runtime_tenant_id,
             Command.run_id == run_id,
+            Command.kind.in_(("run.start", "run.answer", "run.continue")),
             Command.result.is_(None),
             Command.error.is_(None),
         )
@@ -542,7 +544,7 @@ async def _validate_resume_binding(
     #   · CANCELLED —— 人按过停止，续跑违背它；
     #   · COMPLETED —— 与"还在等答复"真矛盾（pause 注册表才是坏的），续跑
     #     会在一个已冻结的结论后面接着写。
-    if run.status in {RunStatus.CANCELLED.value, RunStatus.COMPLETED.value}:
+    if (run.summary or {}).get("interruptionRequestedAt") or run.status in {RunStatus.CANCELLED.value, RunStatus.COMPLETED.value}:
         raise HarnessSessionStaleError(
             "The live pause addresses a Run that a human already closed "
             f"({run.status}); answering it would contradict that decision"
@@ -620,10 +622,10 @@ class AutonomyPolicy:
     停"，正是 2026-08-10 那次静默挂两小时的形状）。
     """
 
+    #: Whether the runtime can start another turn automatically, in any mode.
     unattended: bool = False
     authorized_risk_classes: tuple[str, ...] = ()
-    #: UI 上的三档，原样送到 worker：assisted / autonomous / continuous。自主档不预
-    #: 授权任何类别时列表是空的，与协作在 worker 眼里没有区别 —— 档位要显式说。
+    #: Who resolves pending decisions. No mode implies blanket grants.
     mode: str = "assisted"
     #: 想无人值守但这台机器守不住 —— 给人看的一句话（缺什么、还能怎么办）。
     #: 非空 ⇒ `unattended` 已经被降回 False。
@@ -633,6 +635,11 @@ class AutonomyPolicy:
     #: 模型命令在哪里跑（``project_configs.execution_target``）。与档位无关，但与档位一样是
     #: **每次派发**读一次、随每条请求送到 worker 的会话属性，所以放在同一份投影里。
     execution_target: str = "local"
+    deliverable_target: dict | None = None
+
+    @property
+    def resume_after_restart(self) -> bool:
+        return self.unattended and self.mode == OperationMode.UNATTENDED
 
 
 async def project_autonomy_policy(
@@ -659,12 +666,20 @@ async def project_autonomy_policy(
         # `failure["code"]` 直接消失（test_failed_formal_turn_survives_reload
         # 立刻变红）。读不到 = 不是 autonomous，就这么简单。
         return AutonomyPolicy()
-    target = str(getattr(config, "execution_target", None) or "local") if config else "local"
-    if not (config and config.operation_mode == OperationMode.AUTONOMOUS):
-        return AutonomyPolicy(execution_target=target)
-    raw = config.autonomous_authorized_risk_classes or []
-    classes = tuple(str(c).strip() for c in raw if isinstance(c, str) and str(c).strip())
-    mode = "continuous" if "*" in classes else "autonomous"
+    if config is None:
+        return AutonomyPolicy()
+    target = str(getattr(config, "execution_target", None) or "local")
+    deliverable_target = getattr(config, "deliverable_target", None)
+    mode = OperationMode(config.operation_mode)
+    classes: tuple[str, ...] = ()
+    if mode in AUTOMATIC_MODES:
+        raw = config.autonomous_authorized_risk_classes
+        if isinstance(raw, list):
+            classes = tuple(c.strip() for c in raw if isinstance(c, str) and c.strip())
+        # Older clients stored their "continuous" tier as autonomous + '*'.
+        # Keep that explicit grant, but never synthesize one from a mode.
+        if mode == OperationMode.AUTONOMOUS and "*" in classes:
+            mode = OperationMode.UNATTENDED
 
     # 这台机器守不守得住"放着不管地跑"。`missing_for_unattended` 从执行器分档
     # 那天起就一直在算，却**没有任何人读它做决定**（issue #798）——一个算出来
@@ -679,14 +694,14 @@ async def project_autonomy_policy(
         lang=lang,
     )
     if not verdict.allowed:
-        # 降的是"无人值守续轮"，不是档位：决策卡仍按自主 / 连续自动放行。
+        # A weak execution boundary disables only the continuation loop.
         return AutonomyPolicy(
             unattended=False, authorized_risk_classes=classes, blocked_reason=verdict.reason,
-            mode=mode, execution_target=target,
+            mode=mode.value, execution_target=target, deliverable_target=deliverable_target,
         )
     return AutonomyPolicy(
         unattended=True, authorized_risk_classes=classes, resource_wall_note=verdict.note,
-        mode=mode, execution_target=target,
+        mode=mode.value, execution_target=target, deliverable_target=deliverable_target,
     )
 
 
@@ -707,97 +722,50 @@ def _machine_missing_for_unattended() -> list[str]:
     return [str(item) for item in (record.get("missing_for_unattended") or [])]
 
 
-def answer_pending_decisions_with_recommendation(project_id: str) -> int:
-    """切成连续档的那一刻，替人点掉**已经挂在屏幕上**的推荐项。
+def review_pending_decisions(project_id: str) -> None:
+    """Ask the worker to reconsider each existing pause under its new policy.
 
-    切档送达（broadcast_autonomy → sync）只改变"以后的决策点要不要停"。
-    切的那一刻已经停着的那张卡，worker 只是攥着 pause 等一次 answer 派发 ——
-    开关翻了它也不会自己走。2026-08-24 现场：人对着 post_node 决策卡把档位
-    切成「连续」，卡还在，一切照旧等人；对用户来说就是"连续模式不生效"。
-
-    只替人点**呈递方自己声明过推荐**的那一项，且只在 `waiting_human` 上：
-
-    - `waiting_permission`（高危审批）不碰。连续档对高危点的放行发生在执行
-      那一刻的 bypass；回头把一条已经拍在人脸上的高危命令自动批掉，是拿两个
-      各自无害的机制组合出销毁。
-    - 没有推荐项的问题不猜。
-
-    作答走 `execute_local_turn` —— 和人点按钮**同一条路**：决策落账、消息
-    落盘、run 状态推进全部沿用既有路径，不另起一套"自动答复"。
-
-    返回排出去的任务数（每个停着的会话一个；条件复核在任务里做，因为它要
-    读库，而调用方在一个刚 commit 完的请求事务里）。
+    A recommendation in a decision card is neither an approval nor a human
+    instruction. Only the worker owns the context to decide or to abstain.
     """
-    scheduled = 0
-    for binding in harness_session_manager.paused_bindings_for_project(project_id):
-        task = asyncio.create_task(_answer_with_recommendation(binding))
+    for target in harness_session_manager.pending_reviews_for_project(project_id):
+        task = asyncio.create_task(_review_pause(project_id, target))
         retain_detached_execution(task, project_id=project_id)
-        scheduled += 1
-    return scheduled
 
 
-async def _answer_with_recommendation(binding: "AppRunBinding") -> None:
+async def _review_pause(project_id: str, target: PendingReview) -> None:
     from app.database import get_session_factory
-    from app.models.execution import Decision, DecisionStatus
 
+    binding = target.binding
     async with get_session_factory()() as db:
         run = await db.get(Run, binding.run_id)
-        if run is None or run.status != RunStatus.WAITING_HUMAN.value:
+        if not run or run.project_id != project_id or run.session_id != binding.session_id:
             return
-        decision = await db.scalar(
-            select(Decision)
-            .where(
-                Decision.run_id == binding.run_id,
-                Decision.status == DecisionStatus.PENDING,
-            )
-            .order_by(Decision.created_at.desc())
-        )
-        if decision is None or not decision.recommended_choice_id:
-            return
-        recommended = str(decision.recommended_choice_id)
-        # 替人点的也是**这一张卡**：答复必须带这次呈递的身份。此前这里发的是
-        # `offer_id=None`，运行时无从判它答的是哪一张，于是它落在了人没看见的
-        # 下一张卡上（2026-09-09 node20）。没有身份的卡不替人答。
-        offer_id = str((decision.context or {}).get("offerId") or "").strip()
-        if not offer_id:
-            return
-        label = next(
-            (
-                str(choice.get("label") or "").strip()
-                for choice in (decision.choices or [])
-                if isinstance(choice, dict) and choice.get("choiceId") == recommended
-            ),
-            None,
-        )
-        if not label:
-            # 推荐了一个不在选项集里的 id —— 呈递自身不一致，不猜，留给人。
+        if run.status != RunStatus.WAITING_HUMAN.value and not (
+            run.status == RunStatus.WAITING_PERMISSION.value and target.mode == "unattended"
+        ):
             return
         user = await db.get(User, binding.user_id)
         conversation = await db.get(SessionProjection, binding.session_id)
-        project = await db.get(Project, decision.project_id)
-        if user is None or conversation is None or project is None:
+        project = await db.get(Project, project_id)
+        if (user is None or conversation is None or project is None
+                or conversation.archived_at or conversation.lifecycle_status != "active"
+                or project.status == ProjectStatus.ARCHIVED or project.deletion_requested_at):
             return
-        # 出手前最后一刻还停着才答，把"与人同时点按钮"的窗口收到最小。
-        # （真撞上也只是两个一模一样的答复走同一把会话锁，后到的那个照
-        # 决策账本的"已答"处理 —— 与两个人同时点按钮完全同形。）
-        if (
-            harness_session_manager.paused_binding(str(project.id), str(conversation.session_id))
-            is None
-        ):
+        if harness_session_manager.paused_binding(project_id, binding.session_id) != binding:
             return
 
         async def _no_observer(_event: dict) -> None:
             return None
 
-        await execute_local_turn(
-            db,
-            user=user,
-            conversation=conversation,
-            message=label,
-            project=project,
-            on_progress=_no_observer,
-            choice={"offer_id": offer_id, "choice_id": recommended},
-        )
+        try:
+            await execute_local_turn(
+                db, user=user, conversation=conversation, project=project, message="",
+                on_progress=_no_observer, answer_run_id=binding.run_id, review_pending=target,
+            )
+        except HarnessSessionStaleError:
+            # The owner already handled this pause or the worker was replaced.
+            return
 
 
 def rejoin_adopted_session(session: "_ProjectHarnessSession") -> None:
@@ -1079,7 +1047,9 @@ async def _model_reply(
     on_protocol_event: ProgressCallback,
     sandbox_attempt: RunAttempt | None = None,
     autonomy: "AutonomyPolicy | None" = None,
+    science_goal: dict | None = None,
     choice: dict | None = None,
+    review_pending: PendingReview | None = None,
     rejoin: "RejoinTarget | None" = None,
     language: str = "zh",
     system_continuation: bool = False,
@@ -1114,6 +1084,8 @@ async def _model_reply(
             session_id=session_id,
             answer=message,
             choice=choice,
+            **({"science_goal": science_goal} if science_goal else {}),
+            **({"review_pending": review_pending} if review_pending is not None else {}),
             on_progress=on_progress,
             on_protocol_event=on_protocol_event,
             # 答复也是一次派发，同样从库里取当下的授权范围。少了这一句，
@@ -1152,6 +1124,7 @@ async def _model_reply(
             session_id=session_id,
             message=message,
             role_bindings=role_bindings,
+            **({"science_goal": science_goal} if science_goal else {}),
             platform_context_snapshot=platform_context_snapshot,
             on_progress=on_progress,
             on_protocol_event=on_protocol_event,
@@ -1214,9 +1187,12 @@ async def execute_local_turn(
     project: Project | None,
     on_progress: ProgressCallback,
     choice: dict | None = None,
+    review_pending: PendingReview | None = None,
     system_continuation: bool = False,
     rejoin: "RejoinTarget | None" = None,
     continuation: Command | None = None,
+    admitted_command: Command | None = None,
+    answer_run_id: str | None = None,
     research_deadline: dict | None = None,
 ) -> dict:
     """`system_continuation=True`：这一轮不是用户开口，是平台自己接着跑（重启后
@@ -1305,9 +1281,17 @@ async def execute_local_turn(
     # 由 worker 的 result 说了算，run 的身份由接回来的绑定给定。
     paused_binding = (
         None
-        if rejoin is not None
+        if rejoin is not None or admitted_command is not None
         else harness_session_manager.paused_binding(project_id, str(conversation.session_id))
     )
+    if review_pending is not None and (
+        paused_binding != review_pending.binding or message or choice is not None
+    ):
+        raise HarnessSessionStaleError(
+            "The original pause is no longer active", code="review_superseded",
+        )
+    if answer_run_id and (paused_binding is None or paused_binding.run_id != answer_run_id):
+        raise HarnessSessionStaleError("The original pause is no longer active", code="no_pause_to_answer")
     if paused_binding:
         await _validate_resume_binding(
             db,
@@ -1319,6 +1303,8 @@ async def execute_local_turn(
     is_answer = paused_binding is not None
     if rejoin is not None:
         run_id = rejoin.run_id
+    elif admitted_command is not None:
+        run_id = str(admitted_command.run_id)
     elif continuation is not None:
         run_id = str(continuation.run_id)
     else:
@@ -1337,7 +1323,10 @@ async def execute_local_turn(
         recorded = continuation.payload if continuation else prior
         research_deadline = recorded.get("researchDeadline")
         if research_deadline is None:
-            predecessor = continuation.payload["predecessorRunId"] if continuation else run_id
+            predecessor = (
+                continuation.payload.get("originRunId") or continuation.payload["predecessorRunId"]
+                if continuation else run_id
+            )
             research_deadline = await _recorded_research_deadline(
                 db, tenant_id=settings.runtime_tenant_id, session_id=session_id, run_id=predecessor,
             )
@@ -1364,7 +1353,7 @@ async def execute_local_turn(
     state: dict = {}
     harness_states: dict[str, dict] = {}
     offset = 0
-    command: Command | None = continuation
+    command: Command | None = admitted_command or continuation
 
     async def ingest(raw: dict) -> None:
         nonlocal context, offset
@@ -1648,6 +1637,11 @@ async def execute_local_turn(
     # 记录失败的写入跟着变形，`failure["code"]` 直接消失
     # （test_failed_formal_turn_survives_reload_and_can_retry 立刻变红）。
     autonomy = await project_autonomy_policy(db, project, lang=language)
+    if review_pending is not None and (
+        autonomy.mode != review_pending.mode
+        or autonomy.authorized_risk_classes != review_pending.authorized_risk_classes
+    ):
+        raise HarnessSessionStaleError("Approval settings changed", code="review_superseded")
     if autonomy.blocked_reason or autonomy.resource_wall_note:
         # 说出来。一个只写进日志的判决，对用户等于没发生 —— 他会一直以为
         # 自主档开着，然后奇怪为什么每个决策点都停下来问他。
@@ -1662,6 +1656,15 @@ async def execute_local_turn(
     sandbox_attempt: RunAttempt | None = None
     try:
         persisted_user_message = message
+        if admitted_command is not None:
+            admitted_command.payload = {
+                **admitted_command.payload,
+                "message": DEFAULT_REDACTION_POLICY.sanitize(message).value,
+                "modelBackendId": backend.id,
+                "researchDeadline": research_deadline,
+                "researchSettingsSnapshot": research_settings_ref,
+                "platformContextVersion": (platform_context_snapshot or {}).get("version"),
+            }
         if is_answer and choice:
             answer_run = await db.get(Run, run_id)
             persisted_user_message = _display_content_for_choice_answer(
@@ -1701,18 +1704,23 @@ async def execute_local_turn(
                 if sandbox_attempt is not None:
                     context = replace(context, attempt_no=int(sandbox_attempt.attempt_no or 1))
                 await db.commit()
-            await ingest({"event": "session_message", "role": incoming_role, "content": persisted_user_message})
-            await ingest({"event": "loop_resume"})
-            await on_progress(
-                {
-                    "event": "run.resumed",
-                    "detail": "Resuming the live Harness pause",
-                    "iteration": 1,
-                    "runId": run_id,
-                    "sessionId": session_id,
-                    "projectId": project_id,
-                }
-            )
+            if review_pending is None:
+                await ingest({
+                    "event": "session_message",
+                    "role": incoming_role,
+                    "content": persisted_user_message,
+                })
+                await ingest({"event": "loop_resume"})
+                await on_progress(
+                    {
+                        "event": "run.resumed",
+                        "detail": "Resuming the live Harness pause",
+                        "iteration": 1,
+                        "runId": run_id,
+                        "sessionId": session_id,
+                        "projectId": project_id,
+                    }
+                )
         else:
             if continuation is not None and await db.get(Run, run_id) is None:
                 db.add(Run(
@@ -1753,13 +1761,18 @@ async def execute_local_turn(
         if continuation is not None and research_deadline:
             continuation.payload = {**continuation.payload, "researchDeadline": research_deadline}
         if rejoin is None:
-            command = continuation or await service.create_command(
+            command = admitted_command or continuation or await service.create_command(
                 db,
                 context=context,
                 kind="run.answer" if is_answer else "run.start",
                 idempotency_key=f"chat:{conversation.session_id}:{operation_id}",
                 payload={
-                    "message": message,
+                    **({"scienceGoalId": conversation.science_goal["goal_id"],
+                        "scienceGoalRevision": conversation.science_goal["revision"]}
+                       if conversation.science_goal and conversation.science_goal["enabled"]
+                       else {}),
+                    **({"reviewPending": review_pending.pause_id}
+                       if review_pending else {"message": message}),
                     **({"researchDeadline": research_deadline} if research_deadline else {}),
                     "modelBackendId": backend.id,
                     "researchSettingsSnapshot": research_settings_ref,
@@ -1771,29 +1784,30 @@ async def execute_local_turn(
                 },
             )
             await db.commit()
-            # Persist the command immediately.  A Research Session is a durable
-            # record, so leaving or reloading the page must not make an in-flight
-            # request disappear until the Harness produces its final response.
-            await append_session_message(
-                db,
-                session_id=session_id,
-                role=incoming_role,
-                content=persisted_user_message,
-                actor_user_id=incoming_actor,
-                command_id=command.id,
-                run_id=run_id,
-            )
-            set_session_title_from_first_message(conversation, message)
-            await db.commit()
-            # 机械标题只是兜底 —— 它是"这段话的开头"，不是"这是什么课题"。真正的
-            # 短标题在后台跟这一轮并行地起（研究要几分钟，命名一秒回来），等这一轮
-            # 收尾时前端本来就会重取会话，正好拿到。命名失败无声保留机械标题。
-            await schedule_session_autoname(
-                user_id=actor_user_id,
-                project_id=project_id,
-                session_id=session_id,
-                backend=backend,
-            )
+            if review_pending is None:
+                # Persist the command immediately.  A Research Session is a durable
+                # record, so leaving or reloading the page must not make an in-flight
+                # request disappear until the Harness produces its final response.
+                await append_session_message(
+                    db,
+                    session_id=session_id,
+                    role=incoming_role,
+                    content=persisted_user_message,
+                    actor_user_id=incoming_actor,
+                    command_id=command.id,
+                    run_id=run_id,
+                )
+                set_session_title_from_first_message(conversation, message)
+                await db.commit()
+                # 机械标题只是兜底 —— 它是"这段话的开头"，不是"这是什么课题"。真正的
+                # 短标题在后台跟这一轮并行地起（研究要几分钟，命名一秒回来），等这一轮
+                # 收尾时前端本来就会重取会话，正好拿到。命名失败无声保留机械标题。
+                await schedule_session_autoname(
+                    user_id=actor_user_id,
+                    project_id=project_id,
+                    session_id=session_id,
+                    backend=backend,
+                )
             if not is_answer:
                 await ingest({"event": "session_message", "role": incoming_role, "content": persisted_user_message})
                 await on_progress(
@@ -1806,10 +1820,20 @@ async def execute_local_turn(
                         "projectId": project_id,
                     }
                 )
+        async def cancel_superseded():
+            await ingest({"event": "run_end", "status": "cancelled"})
+            await service.complete_command(
+                db, tenant_id=settings.runtime_tenant_id, command_id=continuation.id,
+                error={"code": "cancelled", "message": "Continuation superseded before dispatch"},
+            )
+            await db.commit()
+            return {"reply": "Continuation superseded before dispatch.", "status": "cancelled",
+                    "run_id": run_id, "command_id": continuation.id, "session_id": session_id}
+
         if continuation is not None:
             from app.models.execution import ASSERTS_ACTIVE_WORK
-            from app.models.project import ProjectStatus
             from app.services.restart_resume import _latest_runs
+            from app.services.science_goals import matches_revision
 
             latest = next((r for r in await _latest_runs(db)
                            if r.session_id == session_id and r.project_id == project_id), None)
@@ -1823,16 +1847,12 @@ async def execute_local_turn(
                     or conversation.archived_at is not None
                     or conversation.lifecycle_status != "active"
                     or project.status == ProjectStatus.ARCHIVED
-                    or not current_policy.unattended
-                    or "*" not in current_policy.authorized_risk_classes):
-                await ingest({"event": "run_end", "status": "cancelled"})
-                await service.complete_command(
-                    db, tenant_id=settings.runtime_tenant_id, command_id=continuation.id,
-                    error={"code": "cancelled", "message": "Continuation superseded before dispatch"},
-                )
-                await db.commit()
-                return {"reply": "Continuation superseded before dispatch.", "status": "cancelled",
-                        "run_id": run_id, "command_id": continuation.id, "session_id": session_id}
+                    or (not current_policy.unattended
+                        if continuation.payload.get("scienceGoalResume")
+                        else not current_policy.resume_after_restart)
+                    or (continuation.payload.get("scienceGoalId")
+                        and not matches_revision(conversation.science_goal, continuation.payload))):
+                return await cancel_superseded()
             await db.commit()
         # Cancellation is terminal in the App ledger even when killing the worker
         # prevented its native checkpoint from recording a terminal child receipt.
@@ -1848,6 +1868,27 @@ async def execute_local_turn(
                 )))
         if research_deadline:
             await on_progress({"event": "research.deadline", "research_deadline": research_deadline})
+        from app.services.science_goals import matches_revision, wire_control
+
+        goal_control = None
+        science_continuation = bool(continuation and continuation.payload.get("scienceGoalId"))
+        if rejoin is None and (conversation.science_goal or science_continuation):
+            await db.refresh(conversation, ["science_goal"])
+            if science_continuation and not matches_revision(
+                conversation.science_goal, continuation.payload,
+            ):
+                # A late pause, end or amendment must cancel the old dispatch.
+                # Dropping only its resume bit would send it as a normal task.
+                return await cancel_superseded()
+            goal_control = wire_control(
+                conversation.science_goal, can_continue=autonomy.unattended,
+                resume=bool(continuation and continuation.payload.get("scienceGoalResume")),
+                intake=bool(
+                    not is_answer and not system_continuation and admitted_command
+                    and matches_revision(conversation.science_goal, admitted_command.payload)
+                ),
+            )
+            await db.commit()
         reply, usage, harness_result = await _model_reply(
             role_bindings,
             message,
@@ -1864,6 +1905,8 @@ async def execute_local_turn(
             sandbox_attempt=sandbox_attempt,
             autonomy=autonomy,
             choice=choice,
+            **({"science_goal": goal_control} if goal_control else {}),
+            **({"review_pending": review_pending} if review_pending is not None else {}),
             rejoin=rejoin,
             language=language,
             system_continuation=system_continuation,
@@ -1983,6 +2026,16 @@ async def execute_local_turn(
         pause_reason = _pause_status(pause)
         if harness_paused:
             projected_status = pause_reason
+            if (review_pending and pause.get("pending_tool_call_id") == review_pending.pause_id
+                    and _offer_id(pause) == review_pending.offer_id):
+                # An abstention leaves the very same question pending. Do not
+                # post a duplicate message, manufacture a resume or close it.
+                await service.complete_command(
+                    db, tenant_id=settings.runtime_tenant_id, command_id=command.id,
+                    result={"runId": run_id, "status": projected_status, "review": "abstained"},
+                )
+                await db.commit()
+                return {"run_id": run_id, "status": projected_status}
 
         # 交付（referee approve 即自动 publish，wangd 2026-08-23）：本轮就完成的 run
         # （demo / 单轮课题，projected_status 这一轮就是 completed）在这里即时发，好让
@@ -2000,7 +2053,7 @@ async def execute_local_turn(
         if (
             project
             and _config
-            and _config.operation_mode == OperationMode.AUTONOMOUS
+            and _config.operation_mode in AUTOMATIC_MODES
             and projected_status == "completed"
         ):
             from app.config import data_root
@@ -2133,6 +2186,7 @@ async def execute_local_turn(
                 # 决定行为的事实必须跟着它影响的那次执行一起落盘 —— 否则事后
                 # 复盘只能靠猜（判决可以现算，事实不行）。
                 "drive": "unattended" if (autonomy and autonomy.unattended) else "assisted",
+                "approvalMode": autonomy.mode,
                 "harnessRunId": harness_result.get("run_id") if harness_result else None,
                 "pause": pause if harness_paused else None,
                 "researchSettingsSnapshot": research_settings_ref,
@@ -2183,7 +2237,8 @@ async def execute_local_turn(
         # Persist the user-facing Session identity in the same transaction as
         # the terminal execution state.  Streaming response cleanup must not
         # be able to cancel this update after the terminal event is queued.
-        if rejoin is None and set_session_title_from_first_message(conversation, message):
+        if (rejoin is None and review_pending is None
+                and set_session_title_from_first_message(conversation, message)):
             await db.execute(
                 update(SessionProjection)
                 .where(SessionProjection.session_id == session_id)
@@ -2234,6 +2289,14 @@ async def execute_local_turn(
         # 里才会这样，所以"模型调用失败"那类测试一直是绿的。
         command_id = sa_inspect(command).identity[0] if command is not None else None
         await db.rollback()
+        if review_pending is not None and isinstance(exc, HarnessSessionStaleError):
+            if command_id is not None:
+                await service.complete_command(
+                    db, tenant_id=settings.runtime_tenant_id, command_id=command_id,
+                    error={"code": "review_superseded", "message": "Pause is no longer current"},
+                )
+                await db.commit()
+            raise
         current = (current_pause_result(getattr(exc, "details", None))
                    if getattr(exc, "code", "") == "pause_conflict" else None)
         live_binding = harness_session_manager.paused_binding(project_id, session_id)
@@ -2496,6 +2559,7 @@ async def execute_local_turn(
                         failure=failure, exc=exc,
                     ),
                     "drive": ("unattended" if (autonomy and autonomy.unattended) else "assisted"),
+                    "approvalMode": autonomy.mode,
                     "researchSettingsSnapshot": research_settings_ref,
                 }
             if rejoin is None:

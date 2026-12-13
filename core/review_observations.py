@@ -4,6 +4,87 @@ from __future__ import annotations
 import json
 
 
+def manuscript_review_history(store, heads):
+    """Index native reviewer saves by the exact manuscript version and body hash."""
+    # Reviewers often read a frozen copy with its own artifact ID. Match only
+    # the same author, manuscript scope, compiled source and rendered bytes.
+    editions = {}
+    aliases = {}
+    for head in heads.values():
+        if head.artifact_type != "manuscript":
+            continue
+        for save in head.saves:
+            meta = save.get("metadata") or {}
+            scope = meta.get("manuscript_scope") or {}
+            if not isinstance(scope, dict) or save.get("produced_by_node_type") != "writing":
+                continue
+            source, pdf = meta.get("source_revision"), meta.get("pdf_sha256")
+            author = save.get("produced_by_run_id")
+            identity = (author, scope.get("project_id"), scope.get("session_id"), scope.get("manuscript_path"), source, pdf)
+            if not all(isinstance(v, str) and v for v in identity):
+                continue
+            pin = (head.artifact_id, save["version"], save.get("sha256"))
+            if meta.get("snapshot_for_run_id") == author:
+                aliases[pin] = identity
+            else:
+                editions.setdefault(identity, []).append(pin)
+    history = {}
+    for head in heads.values():
+        if head.artifact_type != "review_critique":
+            continue
+        for save in head.saves:
+            if save.get("produced_by_node_type") != "_reviewer":
+                continue
+            subject = (save.get("metadata") or {}).get("review_subject")
+            if not isinstance(subject, dict):
+                continue
+            key = (subject.get("artifact_id"), subject.get("version"), subject.get("content_hash"))
+            if not isinstance(key[0], str) or type(key[1]) is not int or not isinstance(key[2], str):
+                continue
+            status = "unverified"
+            try:
+                opinion = json.loads(store.body_for_save(head, save) or "null")
+            except (OSError, ValueError):
+                opinion = None
+            if isinstance(opinion, dict) and opinion.get("review_subject") == subject:
+                if opinion.get("_composed_by") == "compose_review_critique":
+                    status = "partial_opinion" if opinion.get("review_incomplete") else "submitted"
+                elif opinion.get("_composed_by") == "reviewer_critique_lands_hook":
+                    status = "observations_only"
+            observation = {"status": status, "at": save["created_at"], "id": head.artifact_id, "version": save["version"]}
+            for pin in [key, *editions.get(aliases.get(key), [])]:
+                history.setdefault(pin, []).append(observation)
+    return history
+
+
+def manuscript_review_status(metadata, observations):
+    # A later partial read can coexist with an earlier opinion on identical bytes.
+    states = {row["status"] for row in observations}
+    native = metadata.get("native_review") or {}
+    if not states and metadata.get("review_status") == "bound":
+        # Older reviews may be stored with the independent reader. The author
+        # can carry the authenticated receipt from that reader at submission.
+        if (isinstance(native, dict) and all(native.get(field) for field in
+                ("artifact_id", "version", "content_hash", "reviewer_run_id", "review_subject"))
+                and isinstance(native.get("review_incomplete"), bool)):
+            states.add("partial_opinion" if native["review_incomplete"] else "submitted")
+        else:
+            states.add("unverified")
+    return next((s for s in ("submitted", "partial_opinion", "unverified", "observations_only")
+                 if s in states), "no_record")
+
+
+def review_status_text(status, english=False):
+    labels = {
+        "submitted": ("已有同版独审意见", "Independent opinion submitted for this version"),
+        "partial_opinion": ("已有同版独审意见，部分范围未核查", "Independent opinion submitted with unchecked scope"),
+        "observations_only": ("独审留下了阶段记录，尚未提交最终意见", "Reviewer observations saved; final opinion pending"),
+        "no_record": ("未查到同版独审意见", "No independent opinion on record for this version"),
+        "unverified": ("无法核实同版独审状态", "Independent review status unavailable"),
+    }
+    return labels[status][int(english)]
+
+
 def _excerpt(value, length):
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     return value if len(text) <= length else text[:length] + "…"

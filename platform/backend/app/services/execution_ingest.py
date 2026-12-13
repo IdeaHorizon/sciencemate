@@ -589,6 +589,11 @@ class TranscriptAdapter:
         at = _parse_time(raw.get("at"))
         attempt_no = int(raw.get("attempt_no") or context.attempt_no)
 
+        if (raw_event == "interrupt_control" and raw.get("action") == "inject"
+                and raw.get("status") == "success" and raw.get("replies_to_message_id")
+                and raw.get("child_run_id")):
+            return EventDraft("run.injected", EventVisibility.STANDARD,
+                {"messageId": raw["replies_to_message_id"], "childRunId": raw["child_run_id"]}, at)
         if raw_event == "interrupt_tool":
             # Standby observations are atomic legacy records. Reuse the same
             # tool lifecycle, in isolated adapter state: the foreground call
@@ -640,6 +645,10 @@ class TranscriptAdapter:
                 "attemptNo": attempt_no,
                 "owningRun": owning,
             }
+            if raw.get("runtime_run_id"):
+                payload["runtimeRunId"] = str(raw["runtime_run_id"])
+            if raw.get("parent_run_id"):
+                payload["parentRuntimeRunId"] = str(raw["parent_run_id"])
             if raw.get("model_backend_name"):
                 payload["modelBackendName"] = str(raw["model_backend_name"])
             if raw.get("parent_dispatch_id"):
@@ -690,7 +699,9 @@ class TranscriptAdapter:
             # 只在码本身说不清为什么时（熔断、认不出的码）跟在后面，并原样留在 `detail`。
             detail = str(raw.get("detail") or "").strip()
             code = str(raw.get("reason") or "")
-            if code == "research_complete":
+            if code == "current_request_complete":
+                content = in_either_language({"zh": "本轮委托已交付。", "en": "The current request has been delivered."})
+            elif code == "research_complete":
                 content = in_either_language({"zh": "✅ 自主研究已完成。",
                                               "en": "✅ Autonomous research is complete."})
             elif code in _LOOP_STOPPED_BECAUSE:
@@ -722,6 +733,13 @@ class TranscriptAdapter:
                 },
                 at,
             )
+        if raw_event == "writing_preview_preserved" and raw.get("pdf_sha256") and raw.get("source_revision"):
+            return EventDraft("research.checkpoint", EventVisibility.STANDARD, {
+                "kind": "compiled_manuscript", "path": raw.get("path"), "pdfSha256": raw["pdf_sha256"],
+                "sourceRevision": raw["source_revision"],
+                **({"previousRevision": raw["previous_revision"], "changedFigureFiles": raw["changed_figure_files"]}
+                   if raw.get("previous_revision") and isinstance(raw.get("changed_figure_files"), list) else {}),
+            }, at)
         if raw_event == "artifact_created":
             return EventDraft(
                 "artifact.created",
@@ -781,6 +799,16 @@ class TranscriptAdapter:
                     payload["taskOutcomeDetail"] = str(_outcome["detail"])[:500]
             else:
                 payload["taskOutcome"] = None
+            _delivery = adapter_state.get("dataDelivery")
+            if isinstance(_delivery, dict):
+                if _delivery.get("delivery_kind"):
+                    payload["deliveryKind"] = str(_delivery["delivery_kind"])
+                if "satisfies_formal_spec" in _delivery:
+                    payload["satisfiesFormalSpec"] = bool(_delivery["satisfies_formal_spec"])
+            elif raw.get("delivery_kind"):
+                payload["deliveryKind"] = str(raw["delivery_kind"])
+                if "satisfies_formal_spec" in raw:
+                    payload["satisfiesFormalSpec"] = bool(raw["satisfies_formal_spec"])
             return EventDraft(kind, EventVisibility.SUMMARY, payload, at)
         if raw_event == "root_step_start":
             # 算法只有一份，见 `_root_step_id`（父子不同 id + 同节点再次派发
@@ -864,6 +892,14 @@ class TranscriptAdapter:
             # 同理：这一步的开始与结束都由子 transcript 自己声明
             #（它的 root_step_end 会发 step.completed / step.failed）。
             # 父侧再发一次就是同一个 step 两个结束事件。
+            return None
+        if raw_event == "data_files_delivered":
+            adapter_state["dataDelivery"] = {
+                "delivery_kind": raw.get("delivery_kind"),
+                "satisfies_formal_spec": raw.get("satisfies_formal_spec"),
+                "outcome": raw.get("outcome"),
+                "files": raw.get("files"),
+            }
             return None
         if raw_event == "data_progress" and adapter_state.get("nodeType") == "data":
             stage, status = raw.get("stage"), raw.get("status")
@@ -1059,7 +1095,7 @@ class TranscriptAdapter:
         if raw_event == "execution_interrupt_requested":
             return EventDraft("run.interrupt_requested", EventVisibility.SUMMARY,
                               {"reason": str(raw.get("reason") or "interrupted"),
-                               "requestedAt": at.isoformat()}, at)
+                               "requestedAt": at.isoformat(), "requestedBy": raw.get("requested_by")}, at)
         if raw_event == "loop_cancelled":
             return EventDraft(
                 "run.cancelled",
@@ -1822,6 +1858,8 @@ class ExecutionIngestService:
 
         emitted_ids: list[str] = []
         raw_event_name = sanitized.get("event")
+        from app.services.turn_inputs import record_worker_receipt
+        await record_worker_receipt(db, context.session_id, context.run_id, sanitized)
         if raw_event_name in {"tool_call", "interrupt_tool"}:
             root = await self._ensure_root_step(
                 db,

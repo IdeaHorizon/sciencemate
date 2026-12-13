@@ -18,7 +18,7 @@ from app.services import model_backends, remote_servers
 from app.services.model_role_catalog import catalog
 
 _locks = WeakValueDictionary()
-_delivered: dict[tuple[str, str], str] = {}
+_delivered: dict[tuple[str, str], tuple[str, str]] = {}
 
 
 class InheritedModel(BaseModel):
@@ -116,6 +116,15 @@ def _wire(bundle: DesktopModels) -> dict:
     return value
 
 
+def clear_delivered(server_id: str | None = None) -> None:
+    """Drop cached desktop-to-remote sync fingerprints so the next call re-syncs."""
+    if server_id is None:
+        _delivered.clear()
+        return
+    for key in [k for k in _delivered if k[0] == server_id]:
+        _delivered.pop(key, None)
+
+
 async def ensure_desktop_defaults(server_id: str, *, force=False) -> str:
     # A shared backend must never export another user's credentials, and a
     # headless runtime must not recursively publish to other machines.
@@ -136,7 +145,8 @@ async def ensure_desktop_defaults(server_id: str, *, force=False) -> str:
         payload = _wire(bundle)
         identity = (server_id, str(bundle.source_desktop_id))
         fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-        if not force and _delivered.get(identity) == fingerprint:
+        cached = _delivered.get(identity)
+        if not force and cached == ("full", fingerprint):
             return "current"
         try:
             async with asyncio.timeout(10):
@@ -157,10 +167,13 @@ async def ensure_desktop_defaults(server_id: str, *, force=False) -> str:
                             "/api/v1/remote-runtime/models",
                             json=legacy_payload,
                         )
-                    _delivered[identity] = fingerprint
-                    return "synchronized"
+                    legacy_fp = hashlib.sha256(
+                        json.dumps(legacy_payload, sort_keys=True).encode()
+                    ).hexdigest()
+                    _delivered[identity] = ("legacy_defaults_only", legacy_fp)
+                    return "legacy_defaults_only"
             raise
-        _delivered[identity] = fingerprint
+        _delivered[identity] = ("full", fingerprint)
         return "synchronized"
 
 

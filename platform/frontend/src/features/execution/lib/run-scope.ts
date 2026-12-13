@@ -21,9 +21,14 @@
  * 放宽 ≠ 取消。别人家的 run 混进来照样要吵 —— 那说明后端过滤错了，是真 bug，
  * 不该被悄悄咽掉。
  */
+/** Match the producing execution itself, for versioned deposits and individual dispatches. */
+export function sameRun(actual: unknown, expected: unknown): boolean {
+  return typeof actual === "string" && actual.length > 0 && actual === expected;
+}
+
 export function belongsToRun(
   event: { runId?: string | null; parentRunId?: string | null },
   runId: string,
 ): boolean {
-  return event.runId === runId || event.parentRunId === runId;
+  return sameRun(event.runId, runId) || sameRun(event.parentRunId, runId);
 }

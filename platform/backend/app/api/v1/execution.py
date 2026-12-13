@@ -8,7 +8,7 @@ import binascii
 import json
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
@@ -442,57 +442,29 @@ async def interrupt_run(
     user: User = Depends(get_current_user),
     tenant_id: str = Depends(get_runtime_tenant_id),
     db: AsyncSession = Depends(get_db),
+    lang: Language = Depends(language_on_screen),
 ) -> dict | JSONResponse:
     """Interrupt one exact execution. The worker owns its terminal result."""
-    from app.services.harness_sessions import HarnessSessionError, harness_session_manager
+    from app.services.harness_sessions import HarnessSessionError
     from app.services.sessions import get_session, require_drive_access
+    from app.services.turn_stop import request_stop
+
     run = await db.scalar(select(Run).where(Run.tenant_id == tenant_id, Run.id == run_id))
     if not run or not await _session_authorized(db, tenant_id=tenant_id,
                                                session_id=run.session_id, user=user):
         return _error(404, "not_found", "Run not found.")
     if run.status not in {status.value for status in CANCELLABLE_RUN_STATUSES}:
         return {"runId": run.id, "status": run.status}
-    project, _ = await get_session(db, user, run.project_id, run.session_id)
+    project, session = await get_session(db, user, run.project_id, run.session_id)
     await require_drive_access(db, user=user, project=project, session_id=run.session_id)
-    # Persist user intent before delivery, so a crash cannot auto-resume stopped work.
-    from datetime import UTC, datetime
-
-    from app.services.execution_ingest import ExecutionIngestService, IngestContext
-    raw = {"event": "execution_interrupt_requested", "at": datetime.now(UTC).isoformat(),
-           "reason": payload.reason, "requested_by": str(user.id)}
-    await ExecutionIngestService().ingest_raw_record(db,
-        context=IngestContext(tenant_id=run.tenant_id, workspace_id=run.workspace_id,
-            project_id=run.project_id, session_id=run.session_id, run_id=run.id,
-            actor_user_id=str(user.id)),
-        file_identity=f"interrupt:{run.id}", byte_offset=0,
-        raw_line=json.dumps(raw).encode(), raw=raw, adapter_state={})
-    await db.commit()
     try:
-        receipt = await harness_session_manager.interrupt_run(
-            user_id=str(user.id), project_id=str(run.project_id),
-            session_id=str(run.session_id), run_id=str(run.id), reason=payload.reason)
-    except (ValueError, HarnessSessionError) as exc:
+        status = await request_stop(db, session, run, str(user.id), payload.reason)
+    except (ValueError, OSError, HarnessSessionError) as exc:
+        if getattr(exc, "code", "") == "invalid_interrupt_receipt":
+            failure = run_failures.copy_for(exc.code, lang)
+            return JSONResponse(status_code=502, content={**failure, "message": failure["body"]})
         return _error(409, "execution_conflict", str(exc))
-    settled = receipt.get("result")
-    if isinstance(settled, dict):
-        # A paused worker has no in-flight turn RPC to deliver its terminal
-        # result. Project that same worker-confirmed receipt through the common
-        # ingester; the API never invents cancellation or kills the worker.
-        status = str(settled.get("status") or "")
-        if status not in {"cancelled", "completed", "failed", "void"}:
-            return _error(
-                502, "invalid_interrupt_receipt", "Worker returned an invalid terminal result"
-            )
-        raw = {"event": "run_end", "at": datetime.now(UTC).isoformat(), "status": status}
-        await ExecutionIngestService().ingest_raw_record(db,
-            context=IngestContext(tenant_id=run.tenant_id, workspace_id=run.workspace_id,
-                project_id=run.project_id, session_id=run.session_id, run_id=run.id,
-                actor_user_id=str(user.id)),
-            file_identity=f"worker-interrupt-result:{run.id}", byte_offset=0,
-            raw_line=json.dumps(raw).encode(), raw=raw, adapter_state={})
-        await db.commit()
-        return {"runId": run.id, "status": status}
-    return {"runId": run.id, "status": "interrupt_requested"}
+    return {"runId": run.id, "status": status}
 
 
 @router.get(
@@ -706,6 +678,128 @@ async def get_session_observation(
     }
 
 
+async def _iter_local_run_stream_frames(
+    follower_sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: str,
+    session_id: str,
+    run_id: str,
+    after_sequence: int,
+    lang: Language,
+):
+    """Yield canonical `(event_type, payload)` frames for a local durable Run."""
+    terminal_statuses = {status.value for status in STREAM_TERMINAL_RUN_STATUSES}
+    cursor = after_sequence
+    revision = execution_event_revision()
+    transient_queue = subscribe_run_transients(
+        tenant_id=tenant_id,
+        session_id=session_id,
+        run_id=run_id,
+    )
+
+    def normalize_transient(event: dict) -> tuple[str, dict]:
+        if event.get("type") == "token" and isinstance(event.get("text"), str):
+            return "token", {"runId": run_id, "text": event["text"]}
+        return "token-gap", {"runId": run_id, "recovery": "assistant_message"}
+
+    try:
+        while True:
+            while not transient_queue.empty():
+                yield normalize_transient(transient_queue.get_nowait())
+
+            async with follower_sessions() as follower_db:
+                events = list(
+                    (
+                        await follower_db.scalars(
+                            select(ExecutionEvent)
+                            .where(
+                                ExecutionEvent.tenant_id == tenant_id,
+                                ExecutionEvent.session_id == session_id,
+                                # 与分页读取同一条边界：这条 run 和它派出去
+                                # 的子节点。流里不带的话，子节点跑的事要等
+                                # 下一次全量拉取才出现 —— 正在跑的时候恰好
+                                # 是最需要看到它的时候。
+                                or_(
+                                    ExecutionEvent.run_id == run_id,
+                                    ExecutionEvent.parent_run_id == run_id,
+                                ),
+                                ExecutionEvent.sequence > cursor,
+                            )
+                            .order_by(ExecutionEvent.sequence)
+                            .limit(200)
+                        )
+                    ).all()
+                )
+                run_status = await follower_db.scalar(
+                    select(Run.status).where(
+                        Run.tenant_id == tenant_id,
+                        Run.id == run_id,
+                        Run.session_id == session_id,
+                    )
+                )
+                active_command = await follower_db.scalar(
+                    select(Command.id).where(
+                        Command.tenant_id == tenant_id,
+                        Command.run_id == run_id,
+                        # 「这条命令还没有结果」—— 读事实，不读状态词。
+                        Command.result.is_(None),
+                        Command.error.is_(None),
+                    )
+                )
+            for event in events:
+                cursor = event.sequence
+                payload = _event_response(event, lang).model_dump(
+                    mode="json", by_alias=True, exclude_none=True
+                )
+                yield "execution", payload
+            if len(events) == 200:
+                continue
+
+            # A token may have arrived while the durable query was in flight.
+            # Flush it before emitting the terminal boundary.
+            while not transient_queue.empty():
+                yield normalize_transient(transient_queue.get_nowait())
+            if run_status in terminal_statuses and active_command is None:
+                yield "end", {
+                    "runId": run_id,
+                    "status": run_status,
+                    "nextAfterSequence": cursor,
+                }
+                break
+
+            durable_wait = asyncio.create_task(
+                wait_for_execution_events(revision, timeout=15)
+            )
+            transient_wait = asyncio.create_task(transient_queue.get())
+            activity_tasks = {durable_wait, transient_wait}
+            done: set[asyncio.Task] = set()
+            try:
+                done, _pending = await asyncio.wait(
+                    activity_tasks,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for task in activity_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*activity_tasks, return_exceptions=True)
+            if transient_wait in done:
+                yield normalize_transient(transient_wait.result())
+            if durable_wait in done:
+                try:
+                    revision = durable_wait.result()
+                except TimeoutError:
+                    revision = execution_event_revision()
+                    yield "keepalive", {}
+    finally:
+        unsubscribe_run_transients(
+            transient_queue,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            run_id=run_id,
+        )
+
+
 @router.get("/sessions/{session_id}/events/stream", response_model=None)
 async def stream_session_events(
     session_id: str,
@@ -733,144 +827,317 @@ async def stream_session_events(
     if db.bind is None:
         return _error(503, "service_unavailable", "Database is not available.")
     follower_sessions = async_sessionmaker(db.bind, expire_on_commit=False)
-    terminal_statuses = {status.value for status in STREAM_TERMINAL_RUN_STATUSES}
 
     async def event_generator():
-        cursor = after_sequence
-        revision = execution_event_revision()
-        transient_queue = subscribe_run_transients(
+        async for frame_type, payload in _iter_local_run_stream_frames(
+            follower_sessions,
             tenant_id=tenant_id,
             session_id=session_id,
             run_id=run_id,
-        )
-
-        def format_transient(event: dict) -> str:
-            if event.get("type") == "token" and isinstance(event.get("text"), str):
-                payload = {"runId": run_id, "text": event["text"]}
-                return (
-                    "event: token\n"
+            after_sequence=after_sequence,
+            lang=lang,
+        ):
+            if frame_type == "keepalive":
+                yield ": keepalive\n\n"
+            elif frame_type == "execution":
+                seq = payload.get("sequence", 0)
+                yield (
+                    f"id: {seq}\n"
+                    "event: execution\n"
                     f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
                 )
-            payload = {
-                "runId": run_id,
-                "recovery": "assistant_message",
-            }
-            return (
-                "event: token-gap\n"
-                f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
-            )
-
-        try:
-            while True:
-                while not transient_queue.empty():
-                    yield format_transient(transient_queue.get_nowait())
-
-                async with follower_sessions() as follower_db:
-                    events = list(
-                        (
-                            await follower_db.scalars(
-                                select(ExecutionEvent)
-                                .where(
-                                    ExecutionEvent.tenant_id == tenant_id,
-                                    ExecutionEvent.session_id == session_id,
-                                    # 与分页读取同一条边界：这条 run 和它派出去
-                                    # 的子节点。流里不带的话，子节点跑的事要等
-                                    # 下一次全量拉取才出现 —— 正在跑的时候恰好
-                                    # 是最需要看到它的时候。
-                                    or_(
-                                        ExecutionEvent.run_id == run_id,
-                                        ExecutionEvent.parent_run_id == run_id,
-                                    ),
-                                    ExecutionEvent.sequence > cursor,
-                                )
-                                .order_by(ExecutionEvent.sequence)
-                                .limit(200)
-                            )
-                        ).all()
-                    )
-                    run_status = await follower_db.scalar(
-                        select(Run.status).where(
-                            Run.tenant_id == tenant_id,
-                            Run.id == run_id,
-                            Run.session_id == session_id,
-                        )
-                    )
-                    active_command = await follower_db.scalar(
-                        select(Command.id).where(
-                            Command.tenant_id == tenant_id,
-                            Command.run_id == run_id,
-                            # 「这条命令还没有结果」—— 读事实，不读状态词。
-                            # 原先这里是 IN (accepted, queued, running)，而
-                            # queued/running **从来没有被写过**：那是 == accepted
-                            # 的三值拼法，而 accepted 的含义正是"还没收尾"。
-                            Command.result.is_(None),
-                            Command.error.is_(None),
-                        )
-                    )
-                for event in events:
-                    cursor = event.sequence
-                    payload = _event_response(event, lang).model_dump(
-                        mode="json", by_alias=True, exclude_none=True
-                    )
-                    yield (
-                        f"id: {cursor}\n"
-                        "event: execution\n"
-                        "data: "
-                        f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
-                    )
-                if len(events) == 200:
-                    continue
-
-                # A token may have arrived while the durable query was in flight.
-                # Flush it before emitting the terminal boundary.
-                while not transient_queue.empty():
-                    yield format_transient(transient_queue.get_nowait())
-                if run_status in terminal_statuses and active_command is None:
-                    end = {
-                        "runId": run_id,
-                        "status": run_status,
-                        "nextAfterSequence": cursor,
-                    }
-                    yield (
-                        f"id: {cursor}\n"
-                        "event: end\n"
-                        f"data: {json.dumps(end, separators=(',', ':'))}\n\n"
-                    )
-                    break
-
-                durable_wait = asyncio.create_task(
-                    wait_for_execution_events(revision, timeout=15)
+            elif frame_type == "end":
+                seq = payload.get("nextAfterSequence", 0)
+                yield (
+                    f"id: {seq}\n"
+                    "event: end\n"
+                    f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
                 )
-                transient_wait = asyncio.create_task(transient_queue.get())
-                activity_tasks = {durable_wait, transient_wait}
-                done: set[asyncio.Task] = set()
+            else:
+                yield (
+                    f"event: {frame_type}\n"
+                    f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                )
+
+    return sse_response(event_generator(), release=db)
+
+
+async def _authenticate_ws_user(
+    websocket: WebSocket, token: str | None, db: AsyncSession
+) -> User:
+    from app.auth import (
+        _the_user_this_token_belongs_to,
+        implicit_local_user,
+    )
+
+    override = websocket.app.dependency_overrides.get(get_current_user)
+    if override is implicit_local_user:
+        return await implicit_local_user(db)
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+    if not token and settings.debug:
+        return await implicit_local_user(db)
+    return await _the_user_this_token_belongs_to(token, db)
+
+
+async def _iter_remote_sse_frames(
+    server_id: str,
+    *,
+    project_id: str,
+    session_id: str,
+    run_id: str,
+    after_sequence: int,
+    language: str,
+):
+    """Stream SSE frames from a personal remote runtime over its SSH tunnel."""
+    from urllib.parse import urlencode
+    import httpx
+
+    from app.services import remote_servers, tunnels
+
+    record = remote_servers.get(server_id)
+    if record is None:
+        raise RuntimeError("Remote server connection is missing")
+    base = await tunnels.endpoint(record)
+    token = remote_servers.credentials_for(server_id)["api_token"]
+    query = urlencode({"runId": run_id, "afterSequence": max(0, int(after_sequence))})
+    url = f"{base}/api/v1/sessions/{session_id}/events/stream?{query}"
+    headers = {
+        "Accept": "text/event-stream",
+        "Authorization": f"Bearer {token}",
+        "X-Project": project_id,
+        "X-Interface-Language": language,
+    }
+    timeout = httpx.Timeout(None, connect=10)
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        async with client.stream("GET", url, headers=headers) as response:
+            if response.status_code != 200:
+                raise RuntimeError(f"Remote event stream returned HTTP {response.status_code}")
+            event_name = "message"
+            data_lines: list[str] = []
+            async for raw_line in response.aiter_lines():
+                line = raw_line.rstrip("\r")
+                if line == "":
+                    if data_lines:
+                        raw_data = "\n".join(data_lines)
+                        try:
+                            parsed = json.loads(raw_data)
+                        except json.JSONDecodeError:
+                            parsed = {"raw": raw_data}
+                        yield event_name, parsed
+                        if event_name == "end":
+                            return
+                    event_name = "message"
+                    data_lines = []
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip() or "message"
+                elif line.startswith("data:"):
+                    value = line[5:]
+                    data_lines.append(value[1:] if value.startswith(" ") else value)
+
+
+@router.websocket("/events/ws")
+async def stream_multiplexed_events(websocket: WebSocket) -> None:
+    """Multiplex durable Run event streams over one WebSocket per browser tab.
+
+    Browsers cap HTTP/1.1 connections at 6 per origin. Carrying Run event streams
+    over one WebSocket keeps all 6 HTTP/1.1 slots free for control requests and
+    remote availability checks, including when streaming from remote SSH runtimes.
+    """
+    from app.database import get_session_factory
+    from app.services import project_homes, remote_servers
+    from app.services.lifecycle import is_shutting_down, wait_for_shutdown
+
+    await websocket.accept()
+    send_lock = asyncio.Lock()
+    tasks: dict[str, asyncio.Task] = {}
+    auth_token: str | None = None
+    watch_shutdown = not is_shutting_down()
+
+    async def send_frame(payload: dict) -> None:
+        async with send_lock:
+            await websocket.send_json(payload)
+
+    async def cancel_sub(sub_id: str) -> None:
+        task = tasks.pop(sub_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def run_subscription(
+        *,
+        sub_id: str,
+        project_id: str,
+        session_id: str,
+        run_id: str,
+        after_sequence: int,
+        language: Language,
+    ) -> None:
+        try:
+            home = project_homes.where_this_project_lives(project_id) if project_id else ""
+            if home.startswith(remote_servers.PREFIX):
+                server_id = home.removeprefix(remote_servers.PREFIX)
+                async for frame_type, data in _iter_remote_sse_frames(
+                    server_id,
+                    project_id=project_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    after_sequence=after_sequence,
+                    language=language,
+                ):
+                    await send_frame({"subId": sub_id, "type": frame_type, "data": data})
+                return
+
+            factory = get_session_factory()
+            async with factory() as db:
                 try:
-                    done, _pending = await asyncio.wait(
-                        activity_tasks,
-                        return_when=asyncio.FIRST_COMPLETED,
+                    user = await _authenticate_ws_user(websocket, auth_token, db)
+                except HTTPException as exc:
+                    await send_frame({
+                        "subId": sub_id,
+                        "type": "error",
+                        "status": exc.status_code,
+                        "detail": str(exc.detail),
+                    })
+                    return
+                tenant_id = settings.runtime_tenant_id
+                if not await _session_authorized(
+                    db, tenant_id=tenant_id, session_id=session_id, user=user
+                ):
+                    await send_frame({
+                        "subId": sub_id,
+                        "type": "error",
+                        "status": 404,
+                        "detail": "Session not found.",
+                    })
+                    return
+                matching_run = await db.scalar(
+                    select(Run.id).where(
+                        Run.tenant_id == tenant_id,
+                        Run.id == run_id,
+                        Run.session_id == session_id,
                     )
-                finally:
-                    for task in activity_tasks:
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(*activity_tasks, return_exceptions=True)
-                if transient_wait in done:
-                    yield format_transient(transient_wait.result())
-                if durable_wait in done:
-                    try:
-                        revision = durable_wait.result()
-                    except TimeoutError:
-                        revision = execution_event_revision()
-                        yield ": keepalive\n\n"
-        finally:
-            unsubscribe_run_transients(
-                transient_queue,
+                )
+                if not matching_run:
+                    await send_frame({
+                        "subId": sub_id,
+                        "type": "error",
+                        "status": 404,
+                        "detail": "Run not found.",
+                    })
+                    return
+                bind = db.bind
+                if bind is None:
+                    await send_frame({
+                        "subId": sub_id,
+                        "type": "error",
+                        "status": 503,
+                        "detail": "Database is not available.",
+                    })
+                    return
+                follower_sessions = async_sessionmaker(bind, expire_on_commit=False)
+
+            async for frame_type, data in _iter_local_run_stream_frames(
+                follower_sessions,
                 tenant_id=tenant_id,
                 session_id=session_id,
                 run_id=run_id,
-            )
+                after_sequence=after_sequence,
+                lang=language,
+            ):
+                if frame_type == "keepalive":
+                    continue
+                await send_frame({"subId": sub_id, "type": frame_type, "data": data})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            try:
+                await send_frame({
+                    "subId": sub_id,
+                    "type": "error",
+                    "status": 502,
+                    "detail": said_of(
+                        exc,
+                        language,
+                        otherwise={
+                            "zh": "执行事件流暂时不可用，请重试。",
+                            "en": "Execution event stream is temporarily unavailable. Try again.",
+                        },
+                    ),
+                })
+            except Exception:
+                pass
+        finally:
+            tasks.pop(sub_id, None)
 
-    return sse_response(event_generator(), release=db)
+    try:
+        while True:
+            if watch_shutdown and is_shutting_down():
+                await websocket.close(code=1001)
+                break
+            if watch_shutdown:
+                receive_task = asyncio.create_task(websocket.receive_json())
+                stop_task = asyncio.create_task(wait_for_shutdown())
+                done, _ = await asyncio.wait(
+                    {receive_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if stop_task in done:
+                    if not receive_task.done():
+                        receive_task.cancel()
+                    await asyncio.gather(receive_task, stop_task, return_exceptions=True)
+                    await websocket.close(code=1001)
+                    break
+                stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
+                message = receive_task.result()
+            else:
+                message = await websocket.receive_json()
+            if not isinstance(message, dict):
+                continue
+            op = message.get("op")
+            if op == "auth":
+                token_value = message.get("token")
+                auth_token = str(token_value) if isinstance(token_value, str) and token_value else None
+            elif op == "subscribe":
+                sub_id = str(message.get("subId") or "").strip()
+                session_id = str(message.get("sessionId") or "").strip()
+                run_id = str(message.get("runId") or "").strip()
+                project_id = str(message.get("projectId") or "").strip()
+                if not sub_id or not session_id or not run_id:
+                    continue
+                await cancel_sub(sub_id)
+                raw_after = message.get("afterSequence", 0)
+                after_seq = max(0, int(raw_after)) if isinstance(raw_after, (int, float)) else 0
+                raw_lang = str(message.get("language") or "zh").strip().lower()
+                lang: Language = "en" if raw_lang.startswith("en") else "zh"
+                tasks[sub_id] = asyncio.create_task(
+                    run_subscription(
+                        sub_id=sub_id,
+                        project_id=project_id,
+                        session_id=session_id,
+                        run_id=run_id,
+                        after_sequence=after_seq,
+                        language=lang,
+                    )
+                )
+            elif op == "unsubscribe":
+                sub_id = str(message.get("subId") or "").strip()
+                if sub_id:
+                    await cancel_sub(sub_id)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        for task in list(tasks.values()):
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+        tasks.clear()
 
 
 @router.get(

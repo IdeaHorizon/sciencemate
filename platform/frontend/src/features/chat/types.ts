@@ -5,6 +5,8 @@ export type ChatMessage = {
   role: "user" | "assistant" | "system";
   text: string;
   runId?: string | null;
+  commandId?: string | null;
+  inputStatus?: string | null;
   /** The server routed this optimistic message into an existing run. */
   interjection?: boolean;
   /**

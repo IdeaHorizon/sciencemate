@@ -68,6 +68,31 @@ async def test_approval_executes_frozen_call_and_duplicate_answer_replays_receip
 
 
 @pytest.mark.asyncio
+async def test_unattended_denies_new_permissions_without_prompting(operation, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from core import pause_driver, session_driver
+
+    state, effects = operation
+    for name in ("AUTO_APPROVE_ENABLED", "AUTO_APPROVE_COUNTDOWN_SEC", "_APPROVAL_POLICY"):
+        monkeypatch.setattr(pause_driver, name, getattr(pause_driver, name))
+    state.hook_state.update(autonomy_mode="unattended", authorized_risk_classes=["other"])
+    session_driver.apply_autonomy(state)
+    payload = await pending(state)
+    event = pause.PauseEvent.from_payload(payload, pending_tool_call_id="original")
+    ask = AsyncMock()
+    answer = await pause_driver.resolve_pause_answer(event, ask)
+    ask.assert_not_called()
+    assert isinstance(answer, pause_driver.AutomaticAnswer)
+    choice = approvals.choice_for(payload, answer)
+    assert choice == "deny"
+    record = approvals.decide(state, payload, choice, answered_by="auto")
+    result = await approvals.run_approved(state, record["operation_id"])
+    assert result["error_code"] == "approval_denied" and not result["executed"]
+    assert not effects and not danger.BYPASS_ENABLED
+
+
+@pytest.mark.asyncio
 async def test_denial_never_dispatches(operation):
     state, effects = operation
     record = approve(state, await pending(state), "deny")

@@ -1757,34 +1757,45 @@ def _canonical_json(value: Any) -> str:
     )
 
 
-def _data_dispatch_material(spec_id: str, request: dict[str, Any]) -> dict[str, Any]:
+def _data_dispatch_material(
+    spec_id: str,
+    request: dict[str, Any],
+    *,
+    spec_revision: int = 1,
+    dispatch_id: str = "",
+    attempt_id: str = "",
+) -> dict[str, Any]:
     """Build the exact Data input and digest it before the managed dispatch.
 
     The receipt belongs to the existing input-delivery ledger.  It binds an
     actual Data child return to this already validated request, rather
     than trusting a later free-form child id or transcript preview.
     """
+    from shared.lib.data_handoff_contract import build_request_envelope
+
     payload = _compose_data_request_payload(request)
+    request_sha256 = hashlib.sha256(_canonical_json(request).encode("utf-8")).hexdigest()
+    payload_sha256 = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    envelope = build_request_envelope(
+        spec_id=spec_id,
+        spec_revision=spec_revision,
+        dispatch_id=f"{spec_id}:r{spec_revision}",
+        attempt_id="",
+        request_sha256=request_sha256,
+        purpose=str(request.get("purpose") or ""),
+        request_kind=str(request.get("request_kind") or "formal_input_preparation"),
+        required_assets=request.get("required_assets") or (),
+    )
     return {
         "schema_version": _DATA_DISPATCH_RECEIPT_SCHEMA,
         "spec_id": spec_id,
-        "request_sha256": hashlib.sha256(_canonical_json(request).encode("utf-8")).hexdigest(),
-        "payload_sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
-        # Preserve the established Data-node input shape.  The wrapper, not a
-        # new payload protocol, is the authority that binds this exact call.
-        #
-        # 结构化请求原样带上（main 1197482e）。data 的入口分类器现在**原生认得
-        # experiment 的请求词表** —— `request_kind` / `source_prereg_artifact_id` /
-        # `required_assets` / `acceptance` 都是它显式读的键。只发下面那份 Markdown
-        # 伪计划的后果实测过：`formal_input_preparation` 会被判成
-        # authority.kind=user_request / review_profile=request_bound —— **冻结预注册
-        # 的科学权威在跨节点这一步丢掉**，而两边都不报错。带上之后是
-        # pre_registration / plan_bound。Markdown 那份继续发：它是给人看的，也是
-        # data 的 caller_request_text 的来源。
-        #
-        # 必须补在这里而不是下游的返回值上：payload_sha256 与真正的 run_node 调用
-        # 都读这一份，只补返回值等于发出去的仍然只有散文。
-        "node_inputs": {"spec": payload, **request},
+        "spec_revision": int(spec_revision),
+        "dispatch_id": dispatch_id or f"{spec_id}:r{spec_revision}",
+        "attempt_id": attempt_id or "att_1",
+        "request_sha256": request_sha256,
+        "payload_sha256": payload_sha256,
+        "handoff_envelope": envelope,
+        "node_inputs": {"spec": payload, "handoff_envelope": envelope, **request},
     }
 
 
@@ -1899,6 +1910,15 @@ async def _validate_data_request_spec(
                 asset_path = Path(asset["name"])
                 if asset_path.is_absolute() or ".." in asset_path.parts:
                     errors.append(f"required_assets[{i}].name must be a package-relative file name")
+                raw_owner = asset.get("materialization_owner")
+                if raw_owner is not None:
+                    from shared.lib.data_handoff_contract import MATERIALIZATION_OWNERS
+                    if not isinstance(raw_owner, str) or raw_owner.strip().lower() not in MATERIALIZATION_OWNERS:
+                        errors.append(
+                            f"required_assets[{i}].materialization_owner must be one of {sorted(MATERIALIZATION_OWNERS)}"
+                        )
+                    else:
+                        asset["materialization_owner"] = raw_owner.strip().lower()
                 _normalize_acquisition_reference(asset, i, errors)
         # 判决拆除（ca:1077 删，2026-08-31）：acceptance 四字段逐字抄 true 是纯
         # 仪式 —— 框架不验其真伪，真验收在下游 verify_dataset_consumption。
@@ -1953,6 +1973,7 @@ async def _validate_data_request_spec(
 
     changed = False
     if not isinstance(existing, dict):
+        prev_rev = int(((old or {}).get("delivery") or {}).get("spec_revision") or 0) if isinstance(old, dict) else 0
         specs[spec_id] = {
             "request": request,
             "lifecycle_status": "active",
@@ -1962,6 +1983,8 @@ async def _validate_data_request_spec(
                 "provider": None,
                 "verified": False,
                 "data_terminally_blocked": False,
+                "spec_revision": prev_rev + 1,
+                "attempts": [],
                 "request_kind": request.get("request_kind"),
                 "scientific_authority": scientific_authority,
                 "source_prereg_artifact_id": request.get("source_prereg_artifact_id"),
@@ -2174,6 +2197,21 @@ def _inspect_delivered_dataset(
     if not isinstance(record, dict) or record.get("type") != "dataset":
         return {"status": "error", "error": "dataset_artifact_id must identify dataset"}
     checked = inspect_dataset_package(record, required_assets=spec["required_assets"])
+    # Verify typed data_handoff.v1 receipt when the dispatch issued an envelope (#1189).
+    receipt_obj = delivery.get("data_dispatch_receipt") if isinstance(delivery, dict) else None
+    envelope = receipt_obj.get("handoff_envelope") if isinstance(receipt_obj, dict) else None
+    handoff_echo = checked.get("data_handoff")
+    if isinstance(envelope, dict) and isinstance(handoff_echo, dict):
+        from shared.lib.data_handoff_contract import verify_delivery_receipt
+
+        handoff_errors = verify_delivery_receipt(
+            envelope,
+            handoff_echo,
+            expected_child_run_id=str(receipt_obj.get("child_run_id") or "").strip() or None,
+        )
+        if handoff_errors:
+            checked["passed"] = False
+            checked["handoff_errors"] = handoff_errors
     passed = checked["passed"]
     result = {"status": "success" if passed else "error", "dataset_artifact_id": dataset_artifact_id,
               "spec_id": spec_id, **checked}
@@ -2515,12 +2553,17 @@ def _data_blocked_report_errors(
     report: dict[str, Any] | None,
     child_run_id: str,
 ) -> list[str]:
-    """Validate the terminal blocker shape independent of how its id was found."""
+    """Validate the terminal blocker shape independent of how its id was found.
+
+    Accepts both legacy ``preprocessing_blocked_report`` and Data v3.0
+    ``deliver_data`` non-materialized outcomes (``preprocessing_document`` or
+    partial/blocked ``data_file_delivery`` with ``satisfies_formal_spec=False``)
+    so Experiment retry unlocks cleanly without deadlocking (#1189, #1096).
+    """
     if not isinstance(report, dict):
         return ["data_blocked_report_unreadable_from_managed_child"]
     errors: list[str] = []
-    if report.get("type") != "preprocessing_blocked_report":
-        errors.append("data_blocked_report_type_invalid")
+    report_type = report.get("type")
     if str(report.get("produced_by_run_id") or "") != child_run_id:
         errors.append("data_blocked_report_run_mismatch")
     producer = report.get("produced_by_node_type") or (
@@ -2532,10 +2575,28 @@ def _data_blocked_report_errors(
         payload = json.loads(report.get("content") or "{}")
     except (TypeError, json.JSONDecodeError):
         payload = {}
+    is_v3_non_materialized = (
+        report_type in {"preprocessing_document", "dataset"}
+        and isinstance(payload, dict)
+        and payload.get("record") == "data_file_delivery"
+        and (
+            payload.get("satisfies_formal_spec") is False
+            or payload.get("task_outcome") in {"partial", "failed"}
+            or payload.get("delivery_kind") in {
+                "partial_dataset", "schema_only", "acquisition_plan",
+                "needs_input", "externally_blocked", "fatal",
+            }
+        )
+    )
+    if report_type != "preprocessing_blocked_report" and not is_v3_non_materialized:
+        errors.append("data_blocked_report_type_invalid")
     # 词表跟 DATA_* 常量同源。写死一份抄件正是 a3bcd65c 那次断线的形状：
     # data 换了词，收货端一个字没改，交集为空。
-    if not isinstance(payload, dict) or payload.get("status") not in (
-        set(DATA_RECOVERABLE_OUTCOMES) | set(DATA_TERMINAL_OUTCOMES)
+    if not is_v3_non_materialized and (
+        not isinstance(payload, dict)
+        or payload.get("status") not in (
+            set(DATA_RECOVERABLE_OUTCOMES) | set(DATA_TERMINAL_OUTCOMES)
+        )
     ):
         errors.append("data_blocked_report_status_invalid")
     return errors
@@ -3194,7 +3255,17 @@ async def _dispatch_data_request(
                 "current_prereg_binding": expected_prereg,
             }
 
-    material = _data_dispatch_material(spec_id, request)
+    spec_revision = int(delivery.get("spec_revision") or 1)
+    attempts = list(delivery.get("attempts") or [])
+    attempt_id = f"att_{len(attempts) + 1}"
+    dispatch_id = f"{spec_id}:r{spec_revision}:{attempt_id}"
+    material = _data_dispatch_material(
+        spec_id,
+        request,
+        spec_revision=spec_revision,
+        dispatch_id=dispatch_id,
+        attempt_id=attempt_id,
+    )
     # Keep the compatibility admission immediately adjacent to the actual
     # child-run side effect.  Pure request/receipt validation above remains
     # authoritative and can therefore return its more specific correction.
@@ -3259,8 +3330,12 @@ async def _dispatch_data_request(
     receipt = {
         "schema_version": material["schema_version"],
         "spec_id": spec_id,
+        "spec_revision": material["spec_revision"],
+        "dispatch_id": material["dispatch_id"],
+        "attempt_id": material["attempt_id"],
         "request_sha256": material["request_sha256"],
         "payload_sha256": material["payload_sha256"],
+        "handoff_envelope": material["handoff_envelope"],
         "child_run_id": child_run_id,
         "child_node_type": child_result.get("child_node_type"),
         "dispatch_state": "paused_pending_result" if paused else "returned",
@@ -3270,7 +3345,16 @@ async def _dispatch_data_request(
             "unavailable_while_paused" if paused else "run_node_return"
         ),
     }
+    delivery["spec_revision"] = material["spec_revision"]
     delivery["data_dispatch_receipt"] = receipt
+    attempts.append({
+        "attempt_id": material["attempt_id"],
+        "dispatch_id": material["dispatch_id"],
+        "child_run_id": child_run_id,
+        "dispatch_state": receipt["dispatch_state"],
+        "child_status": receipt["child_status"],
+    })
+    delivery["attempts"] = attempts
     receipt_errors, _ = _managed_data_dispatch_receipt_errors(
         state, spec_id, request, delivery, require_blocked_report=False,
     )
@@ -3442,6 +3526,15 @@ async def _record_data_delivery_outcome(
     except (TypeError, json.JSONDecodeError):
         report_payload = {}
     report_status = str((report_payload or {}).get("status") or "").strip()
+    if not report_status and isinstance(report_payload, dict) and report_payload.get("record") == "data_file_delivery":
+        # Data v3.0 deliver_data emits delivery_kind rather than legacy blocked report status.
+        dk = str(report_payload.get("delivery_kind") or "").strip()
+        if dk in {"partial_dataset", "schema_only", "acquisition_plan", "needs_input"}:
+            report_status = "recoverable_blocked"
+        elif dk in {"externally_blocked", "fatal"}:
+            report_status = "external_blocked" if dk == "externally_blocked" else "fatal"
+        elif report_payload.get("task_outcome") in {"partial", "failed"}:
+            report_status = "recoverable_blocked"
     known = set(DATA_RECOVERABLE_OUTCOMES) | set(DATA_TERMINAL_OUTCOMES)
     status_corroborated = isinstance(report_payload, dict) and report_status in known
     if not status_corroborated:

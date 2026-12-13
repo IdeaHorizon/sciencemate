@@ -17,9 +17,32 @@ from pathlib import Path
 from typing import Any
 
 from core.state import State, _slug
+from core.supervision import consult
 from core.tool_registry import ToolDefinition, register_tool
 from shared.lib.artifact_text import artifact_text, as_text
 from shared.lib.cancellable_subprocess import spawn_and_wait
+
+
+register_tool(
+    ToolDefinition(
+        name="consult_parent",
+        description=("Ask the delegating agent when evidence changes the question, scope or resource trade-off. "
+                     "Before expanding, verify a discriminating pilot. State what changed and which decision needs the caller. "
+                     "Handle routine repairs locally. If a program cannot yield mid-run, split at decision boundaries. "
+                     "Never treat a timeout as a negative result or a request to repeat unchanged."),
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "change": {"type": "string", "minLength": 1},
+                "evidence": {"type": "string", "minLength": 1},
+                "question": {"type": "string", "minLength": 1},
+                "project": {"type": "boolean", "description": "Decision affects the whole project."},
+            },
+            "required": ["change", "evidence", "question"],
+            "additionalProperties": False,
+        }, workspace_access="none",
+    ), consult,
+)
 
 
 def _resolve_path(state: State, path: str, *, write: bool = False) -> Path:
@@ -792,8 +815,42 @@ def _network_refusal_hint(cmd: str, out: str, err: str) -> dict | None:
     }
 
 
-async def _run_bash(state: State, cmd: str, timeout: int = 600,
+async def _run_bash(state: State, cmd: str, timeout: int | None = None,
                     cwd: str | None = None, **options: Any) -> dict:
+    from core import sandbox
+
+    workspace = options.get("workspace")
+    timeout = sandbox.command_walltime(timeout)
+    if options.get("managed"):
+        from core import managed_command
+        from core.project_workspace import validate_tool_cwd
+        if workspace is not None:
+            return {"status": "error", "error": "Managed jobs cannot outlive a staged workspace."}
+        return await managed_command.run(state, cmd, validate_tool_cwd(state, cwd),
+                                         sandbox.model_tool_wall(state), options.get("resource_profile"), timeout)
+    if workspace is None:
+        return await _bash_process(state, cmd, timeout, cwd, options.get("resource_profile"))
+    from core.project_workspace import ProjectWorkspaceError
+    from core.workspace_files import execute
+    if cwd:
+        return {"status": "error", "error": "Workspace commands start in the staged project root. Use relative paths."}
+
+    command_result = {}
+
+    async def command(stage, readonly):
+        nonlocal command_result
+        command_result = await _bash_process(state, cmd, timeout, None, options.get("resource_profile"), stage, readonly)
+        return command_result
+
+    try:
+        return await execute(state, workspace, command)
+    except (ProjectWorkspaceError, OSError) as exc:
+        diagnostics = {key: command_result[key] for key in ("returncode", "stdout_tail", "stderr_tail")
+                       if key in command_result}
+        return {**diagnostics, "status": "error", "error": str(exc), "published": []}
+
+
+async def _bash_process(state, cmd, timeout, cwd, resource_profile, stage=None, input_files=()):
     # cmd 非空 = schema minLength:1，派发口核（experiment 的 safe_bash 包装版
     # 自己先过注册表，同一道）。
 
@@ -809,7 +866,7 @@ async def _run_bash(state: State, cmd: str, timeout: int = 600,
     from shared.lib import output_spill as _spill
 
     try:
-        effective_cwd = str(validate_tool_cwd(state, cwd))
+        effective_cwd = str(stage or validate_tool_cwd(state, cwd))
     except Exception as exc:
         return {"status": "error", "error": str(exc)}
     # 模型的 shell 关进写沙箱：只有本节点目录 + run-local + scratch 可写，
@@ -818,6 +875,9 @@ async def _run_bash(state: State, cmd: str, timeout: int = 600,
     from core.sandbox import limits_for_profile, model_tool_wall
 
     wall = model_tool_wall(state)
+    if stage is not None:
+        from core.sandbox import ModelToolWall, readonly_overrides_for
+        wall = ModelToolWall([stage], [*readonly_overrides_for(state), Path(state.root).resolve(), *input_files])
     from shared.lib.shell import posix_shell_argv
     shell_prefix = posix_shell_argv(cmd)[:-1]
     shell_facts = {"shell_executable": shell_prefix[0], "shell_language": "posix-sh",
@@ -825,14 +885,17 @@ async def _run_bash(state: State, cmd: str, timeout: int = 600,
     # 大输出不再只读尾部然后删文件 —— 完整输出本来就在临时文件里，超限时把它
     # 保留到 run 目录并把路径带回来（开头那段报错才拿得回）。
     _spill_paths: dict = {}
-    status, rc, out_b, err_b = await spawn_and_wait(
-        cmd, state=state, timeout=timeout, cwd=effective_cwd, shell=True,
-        writable_roots=wall.writable_roots, readonly_roots=wall.readonly_roots,
-        sandbox_ephemeral=wall.ephemeral,
-        spill_dir=_spill.spill_root(state), spill=_spill_paths,
-        sandbox_limits=limits_for_profile(
-            options.get("resource_profile"), walltime_seconds=timeout
-        ))
+    from core.research_deadline import wall_window
+    async with wall_window(state):
+        status, rc, out_b, err_b = await spawn_and_wait(
+            cmd, state=state, timeout=timeout, cwd=effective_cwd, shell=True,
+            writable_roots=wall.writable_roots, readonly_roots=wall.readonly_roots,
+            sandbox_ephemeral=wall.ephemeral,
+            **({"sandbox_private_cache": True} if stage is not None else {}),
+            spill_dir=_spill.spill_root(state), spill=_spill_paths,
+            sandbox_limits=limits_for_profile(
+                resource_profile, walltime_seconds=timeout
+            ))
     out = out_b.decode("utf-8", errors="replace")
     err = err_b.decode("utf-8", errors="replace")
     if status == "unknown":
@@ -940,6 +1003,8 @@ async def _run_bash(state: State, cmd: str, timeout: int = 600,
                 # 框架按设计说不，是循环里正常的一步，不是命令坏了（core/tool_errors）。
                 result["error_code"] = _errs.REJECTED
                 result["error"] = _refusal["read_only_shell_note"]
+            if state.hook_state.get("_deliverable_writes") and getattr(state, "project_worktree", None):
+                result["workspace_option"] = "For an authorized file task, run_bash(workspace={inputs: [...], outputs: [...]}), using project-relative paths in the command."
             state.append_transcript(
                 "read_only_shell_refused", tool="run_bash",
                 cmd_preview=cmd[:200], os_refusal=_refusal["os_refusal"])
@@ -989,7 +1054,7 @@ register_tool(
             "开网、下载后核验 hash 再原子导入）。把 URL、tag/commit、hash 和验收要求"
             "作为 node_inputs 交给它，**别先自己 curl 一把再说**。"
             "\n· 本地 git（status / log / diff / 本地仓库操作）照常可用。"
-            "默认 timeout 600 秒；可改 cwd 限定工作目录。"
+            "未指定 timeout 时沿用运行环境上限。需要中途观察或断线续接的长计算用 managed。"
             "同一 RunAttempt 内前台命令严格 FIFO 串行；每次 cwd 都是显式权威，"
             "上一条命令的 cd/export/后台进程不会成为下一条命令的隐藏状态。"
             "可在首次调用选择 resource_profile；运行中接近资源上限会自动扩容到"
@@ -1006,9 +1071,12 @@ register_tool(
                     "minLength": 1,
                     "description": "要执行的 shell 命令（macOS 用系统 /bin/zsh --emulate sh，其他 POSIX 系统用 /bin/sh；Windows 用受管 Bash）。支持管道、重定向、heredoc、pipefail、&& 等；需要 Bash 专属语法时显式调用 bash 或 Bash 脚本。解释器和脚本仍受相同权限边界约束。",
                 },
+                "managed": {
+                    "type": "boolean",
+                    "description": "Long computation in a writable node. Keep one sandboxed job through worker restart and await its result. No staged workspace. Omit timeout to use the operator ceiling. For visible intermediate results, flush one JSON line per milestone to stdout: research_progress object with increasing integer seq, unit, outcome and optional evidence, issue, next (strings).",
+                },
                 "timeout": {
                     "type": "integer",
-                    "default": 600,
                     "minimum": 1,
                     "maximum": 14400,
                     "description": "墙钟超时秒数。超时会 kill 子进程。",
@@ -1016,6 +1084,15 @@ register_tool(
                 "cwd": {
                     "type": "string",
                     "description": "可选：命令的工作目录。不传则用 runner 的 cwd。",
+                },
+                "workspace": {
+                    "type": "object",
+                    "description": "Coordinator only. To clean data, plot or fix/test an ordinary file, list project-relative inputs and outputs. The command starts in a private working copy. Only named outputs are published on success, if originals still match.",
+                    "properties": {
+                        "inputs": {"type": "array", "items": {"type": "string"}},
+                        "outputs": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "additionalProperties": False,
                 },
                 "resource_profile": {
                     "type": "string",
@@ -1152,8 +1229,7 @@ async def _request_human_input(state: State, question: str,
                                **_: Any) -> dict:
     """生成 pause 事件，让 agent_loop 检测到后 unwind 给上层（chat.py）。
 
-    本工具**不阻塞 stdin**：返回结构化 pause 事件，由调用方决定怎么问 user
-    （CLI 用 stdin / web 用 WebSocket / autonomous 模式用预设答案）。
+    本工具不阻塞 stdin。由 pause_driver 按当前审批模式分派给用户或独立审核。
 
     返回 `{"status": "pause", "pause_event": {...}}`：
         agent_loop 看到 status=="pause" 就 unwind 到调用方；
@@ -1161,11 +1237,7 @@ async def _request_human_input(state: State, question: str,
 
     工具本身只负责事件**生成**；I/O 处理在调用方。
 
-    bypass 模式（`--bypass-permissions` / `HARNESS_BYPASS_DANGEROUS_COMMANDS=1`）
-    下不 pause——bypass 的语义是"完全无人值守"，如果这里仍然 pause，无人值守
-    的 run 照样会卡住等人（issue #111）。bypass 时直接给出 best-judgment 默认
-    答案（有 options 选第一个），status=success 放行，同时写审计事件，事后
-    可追溯 agent 在哪些问题上是"被代答"的，而非真人拍板。
+    旧版 bypass 预设沿用推荐项并写审计事件。当前无人值守模式不打开 bypass。
 
     例外：项目里还没有研究时调度器的提问（`_only_the_user_can_answer`）照常
     pause，并标上 `needs_a_person` —— 研究什么不归无人值守定。
@@ -1197,8 +1269,7 @@ async def _request_human_input(state: State, question: str,
             "status": "error",
             "error": (
                 "给了 options 就必须给 recommended_option_index（0 起）。"
-                "无人值守模式按它自动作答 —— 没有推荐项的提问在无人值守下"
-                "只能靠猜，等于让研究停摆。\n"
+                "推荐项仅供参考，不能代替授权或独立判断。\n"
                 "两条出路：① 想清楚哪个最优，带上 recommended_option_index 重问；"
                 "② 如果确实没有能推进的选项，那就不是提问而是阻塞 —— 改调 "
                 "report_blocker 如实登记。"
@@ -1319,8 +1390,8 @@ register_tool(
             "不适合：日常进度更新、能自己决定的事 —— 那些应该自己做。"
             "确实缺少用户信息、判断或新授权时，填写 human_decision_reason；"
             "这类问题会保留给用户回答，已有授权不代表这些信息可以凭空补出。"
-            "给 options 时**必须**同时给 recommended_option_index —— 无人值守模式"
-            "按它自动作答；给不出推荐说明问题本身没想清楚。"
+            "给 options 时**必须**同时给 recommended_option_index。推荐项仅供参考，"
+            "不能代替授权或独立判断。无人值守时缺少人工决定应报告阻碍或采用已授权的替代方案。"
             "选项必须都是能推进的动作，不要放「等待/先不动」——那会让无人值守停摆。"
         ),
         parameters_schema={
@@ -1359,8 +1430,7 @@ register_tool(
                     "type": "integer",
                     "description": (
                         "**给了 options 就必须给**：你推荐第几个（0 起）。"
-                        "无人值守模式按它自动作答 —— 给不出推荐，说明这个问题你"
-                        "自己也没想清楚，先想清楚再问。"
+                        "仅用于说明你的建议，不构成用户授权。"
                     ),
                 },
                 "human_decision_reason": {
@@ -1566,10 +1636,19 @@ def _read_media_text(state: State, path: Path, raw: bytes, *, offset: int,
     try:
         text, extraction = source_text(path, raw=raw)
     except Exception as exc:
+        is_image = str(media or "").startswith("image/") or path.suffix.lower() in {
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+        }
+        note = (
+            "This file is a binary image, not UTF-8 text. Original bytes are unchanged; "
+            "use inspect_visual_source (or inspect_paper_pages for PDFs) to examine it visually."
+            if is_image
+            else "Original bytes are unchanged. Use a native reader, OCR or image inspection; this is not readable source text."
+        )
         result = {"status": "error", "path": str(path), "media_type": media,
                   "sha256": sha, "size_bytes": len(raw), "extraction": "unavailable",
                   "error": f"Text extraction unavailable: {type(exc).__name__}: {exc}",
-                  "note": "Original bytes are unchanged. Use a native reader, OCR or image inspection; this is not readable source text."}
+                  "note": note}
         original = _original_import_path(state, path)
         if original:
             result["original_source_path"] = original

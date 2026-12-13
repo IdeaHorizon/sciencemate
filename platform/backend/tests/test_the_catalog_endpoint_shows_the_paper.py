@@ -13,6 +13,7 @@ HTTP 上才成立的东西 —— 鉴权、harness 契约模块真的加载得�
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -199,3 +200,117 @@ async def test_the_records_endpoint_serves_the_ledger_head(runtime_client) -> No
     )
     assert raw.status_code == 200, raw.text
     assert raw.content.startswith(b"\\documentclass"), raw.content[:80]
+
+
+@pytest.mark.asyncio
+async def test_records_include_history_and_review_detail(runtime_client) -> None:
+    """includeHistory=true 暴露账本多版本演进（research_state v1→v2）与审稿结构化摘要。"""
+    client, _ = runtime_client
+    token = await _token(client, "researcher@atrium.local")
+    project_id, session_id = await _open_session(client, token)
+    worktree = await _worktree(project_id, session_id)
+
+    ledger = ledger_module()
+    ledger.write_record(
+        worktree,
+        artifact_type="research_state",
+        name="current",
+        content="# Research State v1\n",
+        directory="plan",
+        metadata={
+            "version": 1,
+            "parent_version": None,
+            "verdict": "continue",
+            "change_reason": "Initial pre-registration",
+            "hypotheses": [{"id": "H1", "status": "active", "evidence": []}],
+        },
+        produced_by_node_type="analysis",
+        produced_by_run_id="run_root::_orchestrator->analysis@d1",
+        created_at="2026-09-09T08:00:00+00:00",
+    )
+    ledger.write_record(
+        worktree,
+        artifact_type="research_state",
+        name="current",
+        content="# Research State v2\n",
+        directory="plan",
+        metadata={
+            "version": 2,
+            "parent_version": 1,
+            "verdict": "pivot",
+            "change_reason": "Baseline variance too high; switching to stratified evaluation",
+            "hypotheses": [{"id": "H1", "status": "refuted", "evidence": ["exp_1"]}],
+        },
+        produced_by_node_type="analysis",
+        produced_by_run_id="run_root::_orchestrator->analysis@d3",
+        created_at="2026-09-09T08:30:00+00:00",
+    )
+    ledger.write_record(
+        worktree,
+        artifact_type="review_critique",
+        name="exp1",
+        content=json.dumps({
+            "verdict": "revise",
+            "summary": "Missing 5-seed variance analysis for main table.",
+            "recommended_action": {"action": "rework", "target_node": "experiment"},
+            "concerns": [
+                {"severity": "minor", "title": "Formatting typo", "description": "Fix table caption"},
+                {"severity": "critical", "title": "Single seed only", "description": "Run at least 5 seeds with CI"},
+            ],
+        }),
+        directory="reviews",
+        metadata={"verdict": "revise", "n_concerns": 2, "n_critical_concerns": 1},
+        produced_by_node_type="_reviewer",
+        produced_by_run_id="run_root::experiment->_reviewer@d2",
+        created_at="2026-09-09T08:20:00+00:00",
+    )
+
+    resp = await client.get(
+        f"/api/v1/projects/{project_id}/repository/records",
+        params={"sessionId": session_id, "includeHistory": "true"},
+        headers=_headers(token),
+    )
+    assert resp.status_code == 200, resp.text
+    records = {r["id"]: r for r in resp.json()["records"]}
+
+    rs = records["research_state__current"]
+    assert len(rs["history"]) == 2
+    assert [h["version"] for h in rs["history"]] == [1, 2]
+    assert rs["history"][0]["metadata"]["verdict"] == "continue"
+    assert rs["history"][1]["metadata"]["verdict"] == "pivot"
+    assert "stratified" in rs["history"][1]["metadata"]["change_reason"]
+
+    rv = records["review_critique__exp1"]
+    assert rv["reviewDetail"]["verdict"] == "revise"
+    assert rv["reviewDetail"]["recommendedAction"] == "rework"
+    assert rv["reviewDetail"]["recommendedTargetNode"] == "experiment"
+    assert rv["reviewDetail"]["nCriticalConcerns"] == 1
+    assert rv["reviewDetail"]["topConcerns"][0]["severity"] == "critical"
+    assert "Single seed" in rv["reviewDetail"]["topConcerns"][0]["title"]
+    snapshot = "paper/deliveries/v1"
+    (worktree / snapshot).mkdir(parents=True)
+    (worktree / snapshot / "manuscript.pdf").write_bytes(b"original PDF")
+    ledger.write_record(worktree, artifact_type="manuscript", name="readable", content="paper", directory="paper",
+                        metadata={"delivery_snapshot": {"root": snapshot}, "pdf_sha256": "pdf"},
+                        produced_by_node_type="writing", produced_by_run_id="author")
+    flow = await client.get(f"/api/v1/projects/{project_id}/repository/records",
+                            params={"sessionId": session_id, "includeHistory": "true", "view": "flow"},
+                            headers=_headers(token))
+    assert flow.status_code == 200
+    brief = {r["id"]: r for r in flow.json()["records"]}
+    assert brief["manuscript__readable"]["history"][0]["openablePath"] == snapshot + "/manuscript.pdf"
+    assert brief[rv["id"]]["reviewDetail"] == rv["reviewDetail"]
+    assert brief[rv["id"]]["history"][0]["metadata"] == {}
+    assert brief[rs["id"]]["history"][1]["metadata"]["change_reason"] == rs["metadata"]["change_reason"]
+
+
+def test_flow_evidence_link_requires_the_observed_bytes(tmp_path):
+    import hashlib
+    from app.api.v1.projects import _current_evidence_path
+    path = tmp_path / "comparison.csv"
+    path.write_bytes(b"paired score")
+    ref = {"path": str(path), "status": "available", "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    assert _current_evidence_path(tmp_path, ref, {}) == "comparison.csv"
+    path.write_bytes(b"changed score")
+    assert _current_evidence_path(tmp_path, ref, {}) is None
+    assert _current_evidence_path(tmp_path, {**ref, "sha256": ""}, {}) is None

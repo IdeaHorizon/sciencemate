@@ -217,6 +217,52 @@ def read_scoped_job(directory, request):
     return record
 
 
+def with_cpu_activity(record):
+    """Best-effort instantaneous Linux scheduler facts, never a job verdict."""
+    pid = record.get("pid")
+    expected = record.get("process_identity")
+    if (record.get("state") != "running" or not expected or type(pid) is not int
+            or not hasattr(os, "sched_getaffinity")):
+        return record
+    try:
+        if identity(pid) != expected:
+            return record
+        pending = {pid}
+        visited = set()
+        threads = runnable = 0
+        eligible = set()
+        # Only walk descendants still in the original payload session. A worker
+        # may be spawned by a non-leader thread, so inspect each task's children.
+        while pending:
+            process = pending.pop()
+            if process in visited:
+                continue
+            visited.add(process)
+            for task in Path(f"/proc/{process}/task").iterdir():
+                threads += 1
+                if threads > 512:
+                    return record
+                stat = (task / "stat").read_bytes().rsplit(b")", 1)[1].split()
+                if int(stat[3]) != pid:
+                    return record
+                if stat[0] == b"R":
+                    runnable += 1
+                    eligible.update(os.sched_getaffinity(int(task.name)))
+                children = (task / "children").read_bytes().split()
+                if len(children) > 512:
+                    return record
+                pending.update(map(int, children))
+        if not threads or identity(pid) != expected:
+            return record
+    except (OSError, IndexError, ValueError, OverflowError):
+        return record
+    return dict(record, cpu_activity=dict(
+        sampled_threads=threads,
+        runnable_threads=runnable,
+        eligible_logical_cpus_for_runnable_threads=len(eligible),
+    ))
+
+
 def main(request):
     os.umask(0o077)
     action = request["action"]
@@ -261,7 +307,7 @@ def main(request):
                 if record["state"] not in ("launching", "running"):
                     break
                 time.sleep(0.1)
-        return record
+        return with_cpu_activity(record) if action == "status" else record
     cwd = Path(request.get("cwd") or default_cwd).expanduser()
     if not cwd.is_absolute():
         cwd = default_cwd / cwd
@@ -318,7 +364,7 @@ def main(request):
         record = read_scoped_job(directory, request)
         if record.get("request_digest") != digest:
             raise ValueError("Submission identity does not match the stored job request")
-        return record
+        return with_cpu_activity(record)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / (job_id + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

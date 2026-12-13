@@ -9,6 +9,8 @@ artifact，而能「批」的 `resolve_proposal` 只认 jsonl 队列 —— 批�
 """
 from __future__ import annotations
 
+from coordinator_turn_fixture import settle
+
 import tempfile
 from pathlib import Path
 
@@ -247,8 +249,9 @@ def test_saying_complete_hands_the_finished_project_to_the_organisation():
 
     st, _ch, _finding, dead = _a_finished_project()
 
+    settle(st)
     said = builtin._offer_to_the_organisation_on_end(
-        _saying(st, "论文已冻结。\n\nCONTINUOUS_STATUS: complete"))
+        _saying(st, "论文已冻结。"))
 
     assert said is None, "它不该让调度器为组织知识再跑一轮"
     assert [r for r in _org(st, "claims") if (r.get("promoted_from") or {}).get("source_id") == dead]

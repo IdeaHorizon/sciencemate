@@ -204,7 +204,6 @@ def render_section(facts: dict[str, Any] | None = None) -> str:
     lines.append(
         f"- 模型 shell：`{f['shell']}`；python：`{f['python']}`；路径分隔符 `{f['path_sep']}`"
     )
-    lines.append("- 写只限自己的作用域（run 根与私有 scratch）；其余目录可读不可写。")
     if not f.get("target_error"):
         for note in _BACKEND_NOTES.get(str(backend or ""), ()):
             lines.append(f"- {note}")

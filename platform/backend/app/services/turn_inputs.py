@@ -1,0 +1,374 @@
+"""Admit user input under the session write lock. Never hold it across a worker RPC."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.execution import (
+    STREAM_TERMINAL_RUN_STATUSES,
+    Command,
+    Run,
+    SessionMessage,
+    SessionProjection,
+)
+from app.models.user import User
+from app.services import run_liveness
+from app.services.app_events import record_app_event
+from app.services.execution_ingest import lock_session_projection
+from app.services.harness_sessions import HarnessSessionError
+from app.services.harness_sessions import harness_session_manager as runtime
+from app.services.sessions import append_session_message, latest_root_run
+
+CLOSED = "turn.closed"
+PENDING = "turn.pending"
+STEER = "turn.steer"
+TERMINAL = {s.value for s in STREAM_TERMINAL_RUN_STATUSES}
+
+
+class InputTarget(BaseModel):
+    mode: Literal["steer", "next", "after_stop", "continue"]
+    run_id: str = Field(min_length=1, max_length=128)
+
+
+@dataclass(frozen=True, slots=True)
+class Admission:
+    route: Literal["start", "queued", "interject", "unused", "recorded"]
+    command: Command
+    message: SessionMessage
+
+    def receipt(self):
+        result = self.command.result or {}
+        return {
+            "type": "done",
+            "routed": self.route,
+            "status": input_status(self.command),
+            "runId": self.message.run_id,
+            "commandId": self.command.id,
+            "messageId": self.message.id,
+            "messageSequence": self.message.sequence,
+            "reply": "",
+            "deliveredAt": result.get("itemId"),
+            "occupancy": result.get("occupancy"),
+        }
+
+
+def input_status(command: Command) -> str | None:
+    if command.kind == PENDING:
+        return "queued"
+    if command.kind in {STEER, CLOSED}:
+        return (command.result or {}).get("status", "recorded")
+    return "started" if command.idempotency_key.startswith("input:") else None
+
+
+async def message_statuses(db: AsyncSession, session_id: str, command_ids: set[str]) -> dict:
+    if not command_ids:
+        return {}
+    rows = await db.execute(
+        select(Command, Run.status)
+        .outerjoin(Run, Run.id == Command.run_id)
+        .where(
+            Command.session_id == session_id,
+            Command.id.in_(command_ids),
+            Command.idempotency_key.startswith("input:"),
+        )
+    )
+    result = {}
+    for command, run_status in rows:
+        status = input_status(command)
+        if (
+            command.kind == STEER
+            and run_status in TERMINAL
+            and status in {"recorded", "delivered", "awaiting_read", "processing"}
+        ):
+            status = "unconfirmed"
+        result[command.id] = status
+    return result
+
+
+async def lock_inputs(db: AsyncSession, session: SessionProjection):
+    return await lock_session_projection(
+        db,
+        tenant_id=session.tenant_id,
+        workspace_id=session.workspace_id,
+        project_id=session.project_id,
+        session_id=session.session_id,
+    )
+
+
+def _messages(session_id):
+    return (
+        select(Command, SessionMessage)
+        .join(SessionMessage, SessionMessage.command_id == Command.id)
+        .where(Command.session_id == session_id, SessionMessage.role == "user")
+    )
+
+
+def pending_inputs(session_id):
+    return _messages(session_id).where(Command.kind == PENDING).order_by(SessionMessage.sequence)
+
+
+def stored_admission(command, message):
+    route = {STEER: "interject", PENDING: "queued"}.get(command.kind, "recorded")
+    return Admission(route, command, message)
+
+
+async def current_receipt(db, session_id, command_id):
+    command, message = (
+        await db.execute(
+            _messages(session_id)
+            .where(Command.id == command_id)
+            .execution_options(populate_existing=True)
+        )
+    ).one()
+    return stored_admission(command, message).receipt()
+
+
+async def _owner(db, session):
+    key = (session.project_id, session.session_id)
+    binding = runtime.live_binding(*key)
+    if binding and runtime.is_occupied(*key):
+        owner = await db.get(Run, binding.run_id, populate_existing=True)
+        if owner:
+            return owner
+    return await latest_root_run(db, *key)
+
+
+async def admit(
+    db: AsyncSession,
+    session: SessionProjection,
+    user: User,
+    text: str,
+    *,
+    target: InputTarget | None = None,
+    input_id: str | None = None,
+    deadline: dict | None = None,
+    steer_only: bool = False,
+) -> Admission:
+    """Persist destination and input together. The stop fence uses the same session lock."""
+    await lock_inputs(db, session)
+    key = f"input:{session.session_id}:{input_id or uuid4().hex}"
+    wanted = target.model_dump() if target else None
+    previous = (
+        await db.execute(
+            _messages(session.session_id).where(
+                Command.idempotency_key == key, Command.actor_user_id == user.id
+            )
+        )
+    ).first()
+    if previous:
+        command, message = previous
+        if message.content != text or command.payload.get("target") != wanted:
+            raise HTTPException(409, "This input ID already belongs to another submission")
+        await db.commit()
+        return stored_admission(command, message)
+
+    current = await _owner(db, session)
+    occupied = runtime.is_occupied(session.project_id, session.session_id)
+    stopped = bool(current and (current.summary or {}).get("interruptionRequestedAt"))
+    mode = target.mode if target else None
+    predecessor = target.run_id if target else None
+    if target and (current is None or target.run_id != current.id):
+        # A stale tab may submit after another turn has already started.
+        old = await db.get(Run, target.run_id)
+        if old is None or old.session_id != session.session_id:
+            raise HTTPException(409, "Unknown turn in this session")
+        route = "unused"
+    elif mode == "continue":
+        # Continue claims the next turn once, even when two tabs use different input IDs.
+        pending = (await db.execute(pending_inputs(session.session_id).limit(1))).first()
+        if pending or not await turn_settled(db, current):
+            route = "unused"
+        else:
+            route = "queued" if occupied else "start"
+    elif steer_only or mode == "steer":
+        route = "interject" if current and occupied and not stopped else "unused"
+    elif mode == "next" and stopped:
+        route = "unused"
+    elif mode in {"next", "after_stop"} or (
+        stopped and (occupied or current.status not in TERMINAL)
+    ):
+        route = "queued"
+        predecessor = current.id
+    elif occupied and current:
+        route = "interject"
+    else:
+        waiting = (await db.execute(pending_inputs(session.session_id).limit(1))).first()
+        route = "queued" if waiting else "start"
+
+    if route in {"start", "queued"}:
+        run_id = f"run_{uuid4().hex}"
+    else:
+        run_id = predecessor or (current.id if current else None)
+    # Bind intake at submission, so enabling later cannot reinterpret queued text.
+    goal = getattr(session, "science_goal", None) or {}
+    command = Command(
+        tenant_id=session.tenant_id,
+        workspace_id=session.workspace_id,
+        project_id=session.project_id,
+        session_id=session.session_id,
+        actor_user_id=user.id,
+        idempotency_key=key,
+        run_id=run_id,
+        kind={"interject": STEER, "unused": CLOSED}.get(route, PENDING),
+        payload={
+            "target": wanted,
+            "predecessor": predecessor,
+            **({"scienceGoalId": goal["goal_id"], "scienceGoalRevision": goal["revision"]}
+               if goal.get("enabled") else {}),
+            **({"researchDeadline": deadline} if deadline else {}),
+        },
+    )
+    if route == "unused":
+        command.result = {"status": "unused"}
+    elif route == "interject":
+        # The server can exit between this commit and the worker RPC.
+        command.result = {"status": "unconfirmed"}
+    db.add(command)
+    await db.flush()
+    message = await append_session_message(
+        db,
+        session_id=session.session_id,
+        role="user",
+        content=text,
+        actor_user_id=user.id,
+        command_id=command.id,
+        run_id=run_id if route == "interject" else None,
+    )
+    await db.commit()
+    result = Admission(route, command, message)
+    if route == "interject":
+        await deliver(db, result)
+    return result
+
+
+async def deliver(db: AsyncSession, admitted: Admission) -> None:
+    c, msg = admitted.command, admitted.message
+    try:
+        receipt = await runtime.deliver(
+            project_id=c.project_id,
+            session_id=c.session_id,
+            kind="message",
+            text=msg.content,
+            author=c.actor_user_id,
+            message_id=msg.id,
+            run_id=c.run_id or "",
+        )
+    except (HarnessSessionError, ValueError, OSError) as exc:
+        status = (
+            "unused"
+            if isinstance(exc, ValueError) or getattr(exc, "code", "") == "execution_conflict"
+            else "unconfirmed"
+        )
+        receipt = {}
+    else:
+        status = "delivered"
+    await lock_inputs(db, await db.get(SessionProjection, c.session_id))
+    await db.refresh(c)
+    # A worker transcript may reach the database before its transport acknowledgement.
+    result = dict(c.result or {})
+    if input_status(c) in {"recorded", "unconfirmed"}:
+        result["status"] = status
+    if receipt:
+        result.update(occupancy=receipt.get("occupancy"), itemId=receipt.get("item_id"))
+    c.result = result
+    if receipt:
+        await record_app_event(
+            db,
+            session_id=c.session_id,
+            kind="interject.queued",
+            run_id=c.run_id,
+            payload={
+                "messageId": msg.id,
+                "delivery": "delivered_to_live_runtime",
+                "occupancy": receipt.get("occupancy"),
+                "text": msg.content[:280],
+            },
+            dedupe_key=msg.id,
+        )
+    await db.commit()
+
+
+async def record_worker_receipt(db, session_id, run_id, raw):
+    statuses = {
+        "inbox_item_received": "delivered",
+        "user_interrupt_received": "processing",
+        "interrupt_deferred": "awaiting_read",
+        "inbox_item_consumed": "read",
+        "inbox_item_superseded": "unused",
+        "inbox_item_interrupted": "interrupted",
+        "user_interrupt_failed": "failed",
+    }
+    status = statuses.get(raw.get("event"))
+    message_id = raw.get("message_id") or raw.get("replies_to_message_id")
+    if not status or not message_id:
+        return
+    command = await db.scalar(
+        select(Command)
+        .join(SessionMessage, SessionMessage.command_id == Command.id)
+        .where(
+            Command.session_id == session_id,
+            Command.kind == STEER,
+            Command.run_id == run_id,
+            SessionMessage.id == message_id,
+        )
+    )
+    if command is None:
+        return
+    progress = {
+        "recorded": 0,
+        "unconfirmed": 0,
+        "delivered": 1,
+        "processing": 2,
+        "awaiting_read": 3,
+    }
+    if progress.get(input_status(command), 4) < progress.get(status, 4):
+        command.result = {**(command.result or {}), "status": status}
+
+
+async def hold_prior_queue(db, session, run_id):
+    """A stop of the current turn holds outstanding work, including the tail of an older queue."""
+    owner = await _owner(db, session)
+    if owner is None or owner.id != run_id:
+        return
+    for command, _ in (await db.execute(pending_inputs(session.session_id))).all():
+        if command.payload.get("target") != {"mode": "after_stop", "run_id": run_id}:
+            command.kind, command.result = CLOSED, {"status": "unused"}
+
+
+async def withdraw(db, session, user, command_id):
+    await lock_inputs(db, session)
+    command = await db.get(Command, command_id, populate_existing=True)
+    if not command or command.session_id != session.session_id or command.actor_user_id != user.id:
+        raise HTTPException(404, "Queued input not found")
+    if command.kind == PENDING:
+        command.kind, command.result = CLOSED, {"status": "withdrawn"}
+        await db.commit()
+    elif input_status(command) != "withdrawn":
+        raise HTTPException(409, "This input is already being processed")
+
+
+async def turn_settled(db, run):
+    if run is None:
+        return False
+    if run.status in TERMINAL:
+        return True
+    observed = await run_liveness.observed_status_map(db, [run])
+    return observed.get(run.id) in TERMINAL
+
+
+async def close_failed_input(db, command_id):
+    command = await db.get(Command, command_id)
+    if command is None:
+        return
+    await lock_inputs(db, await db.get(SessionProjection, command.session_id))
+    await db.refresh(command)
+    if command.kind == PENDING:
+        command.kind, command.result = CLOSED, {"status": "failed"}
+        await db.commit()

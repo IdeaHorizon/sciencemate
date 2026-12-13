@@ -90,6 +90,10 @@ async def test_management_can_resume_or_stop_a_suspended_original_turn(
         assert status["working"] and status["completion_resume"]
         run_id = status["suspended_runs"][0]["run_id"]
         assert not any(e.get("request_id") == "turn" and e["type"] == "result" for e in events)
+        if action == "stop":
+            await source.send(op="stop", request_id="stale", run_id="previous-run")
+            assert (await event("stale", "error"))["code"] == "execution_conflict"
+            assert not any(e.get("request_id") == "turn" and e["type"] == "result" for e in events)
         sealed[0] = True
         await source.send(op=action, request_id="action", run_id=run_id)
         await event("action", "accepted")

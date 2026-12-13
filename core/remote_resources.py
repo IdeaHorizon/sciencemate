@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 _handler = None
+_bindings = None
 
 
-def install(handler):
-    global _handler
-    _handler = handler
+def install(handler, bindings=None):
+    global _handler, _bindings
+    _handler, _bindings = handler, bindings
+
+
+async def bound_resources(state):
+    if _bindings is None:
+        return ()
+    try:
+        return tuple(await _bindings(state))
+    except Exception as exc:
+        state.append_transcript("resource_visibility_unavailable", error=type(exc).__name__)
+        return ()
 
 
 async def call(state, action, **params):
@@ -24,6 +35,8 @@ async def call(state, action, **params):
             error=getattr(exc, "detail", str(exc)),
             retryable=getattr(exc, "status_code", 500) in (500, 502, 503, 504),
         )
+    if action == "connect" and result.get("status") == "success":
+        state.hook_state["_refresh_resource_bindings"] = True
     state.append_transcript(
         "remote_resource_operation",
         action=action,
@@ -104,6 +117,14 @@ async def wait(
             expected = identity
             job_wait.register(state, resume_tool, arguments, identity)
             registered = True
+        stdout = result.get("stdout")
+        from core import work_progress
+        source = f"{resource_id}/{job_id}/{identity['request_digest']}"
+        lines = stdout.splitlines() if isinstance(stdout, str) else ()
+        data = work_progress.ingest(state, source, lines)
+        from core.supervision import observe_issue
+        result = {**result, **work_progress.report(data)}
+        await observe_issue(state, result)
         return result
 
     def done(result):

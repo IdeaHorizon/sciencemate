@@ -181,3 +181,49 @@ async def test_file_inputs_survive_lost_return_and_source_deletion_through_actua
     recovered = await _run_node_tool(reopened, **arguments)
     assert recovered["status"] == "success" and len(execution) == 1
     assert recovered["child_run_id"] == original["child_run_id"]
+
+
+@pytest.mark.asyncio
+async def test_batch_delivers_each_verification_brief_to_its_own_child(tmp_path, execution):
+    from shared.tools.run_node import _run_nodes_parallel
+    jobs = [
+        {"node_type": "literature", "task": "Read the paper", "verification_depth": "Check primary sources"},
+        {"node_type": "derivation", "task": "Prove the implication", "verification_depth": "Check the limit"},
+        {"node_type": "experiment", "task": "Calibrate", "verification_depth": "Compare against the reference"},
+        {"node_type": "analysis", "task": "Interpret the evidence"},
+    ]
+    before = json.dumps(jobs)
+    result = await _run_nodes_parallel(parent(tmp_path), jobs=jobs)
+    assert result["successes"] == len(jobs), result
+    assert json.dumps(jobs) == before
+    assert len(execution) == len(jobs)
+    for request, actual in zip(jobs, execution):
+        assert actual["node_type"] == request["node_type"]
+        assert actual["node_inputs"]["task"] == request["task"]
+        assert actual["node_inputs"].get("verification_depth") == request.get("verification_depth")
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.asyncio
+async def test_conflicting_verification_does_not_silently_overwrite_the_child(tmp_path, execution, batch):
+    from shared.tools.run_node import _run_node_tool, _run_nodes_parallel
+    state = parent(tmp_path)
+    args = dict(node_type="analysis", task="Compare", verification_depth="inspect a sample",
+                node_inputs={"verification_depth": "full reproduction"})
+    if batch:
+        result = (await _run_nodes_parallel(state, jobs=[args]))["results"][0]
+    else:
+        result = await _run_node_tool(state, **args)
+    assert result["error_code"] == "node_inputs_conflict"
+    assert result["conflicting_fields"] == ["verification_depth"]
+    assert not execution
+
+
+def test_same_work_and_verification_fields_in_both_dispatch_schemas():
+    from core.tool_registry import get_tool, to_openai_schema
+    def props(name):
+        return to_openai_schema(get_tool(name))["function"]["parameters"]["properties"]
+    single = props("run_node")
+    batch = props("run_nodes_parallel")["jobs"]["items"]["properties"]
+    for key in ("node_type", "task", "verification_depth"):
+        assert single[key] == batch[key]

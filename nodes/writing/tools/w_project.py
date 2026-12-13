@@ -597,3 +597,15 @@ register_tool(ToolDefinition(
         "engine": {"type": "string", "enum": sorted(_ENGINES)},
         "destination": {"type": "string", "description": "Import subdirectory relative to paper, or its absolute path strictly inside paper. Existing edits are never overwritten."}, "project_cwd": {"type": "string", "enum": ["root", "main"]}}},
     allowed_node_types=["writing"], risk_level="low"), _configure_manuscript_project)
+
+async def _begin_manuscript(state):
+    from nodes.writing.work_owner import begin_manuscript
+    owner = begin_manuscript(state)
+    return dict(status="success", owner=owner["accepted_digest"], manuscript_started=True)
+
+
+register_tool(ToolDefinition(
+    name="begin_manuscript", allowed_node_types=["writing"],
+    description="Take responsibility for a complete paper requested in the actual human brief. Continue with this same author, files, and conversation. Ordinary writing and focused edits can proceed directly.",
+    parameters_schema={"type": "object", "properties": {}},
+), _begin_manuscript)

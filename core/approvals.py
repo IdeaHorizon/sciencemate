@@ -28,6 +28,8 @@ from shared.lib.filesystem import io_path
 
 TTL_SECONDS = 3600
 PERMISSION_TYPES = frozenset({"highrisk_confirm", "permission", "capability_grant"})
+REUSABLE_SCOPE_KINDS = frozenset({"external_job_submit", "cancel_job", "capability_grant"})
+_SESSION_GRANTS_KEY = "session_approval_grants"
 _invocation = ContextVar("approval_invocation", default=None)
 _depth = ContextVar("approval_invocation_depth", default=0)
 _claim = ContextVar("approval_execution_claim", default=None)
@@ -212,28 +214,323 @@ def _challenge(payload):
     return _digest(key)
 
 
+def _normalize_reusable_scope(payload):
+    """Extract a strictly typed, non-wildcard reusable scope from a permission payload.
+
+    Returns None when the operation is strictly one-shot and may never produce a
+    session-scoped grant.
+    """
+    meta = (payload or {}).get("metadata") or {}
+    if meta.get("type") == "capability_grant":
+        capability = str(meta.get("capability") or "").strip()
+        if capability == "gpu_runtime":
+            target = str(meta.get("execution_target") or "local").strip()
+            gpus = max(1, int(meta.get("gpus") or 1))
+            return {
+                "kind": "capability_grant",
+                "capability": "gpu_runtime",
+                "execution_target": target,
+                "max_gpus": gpus,
+            }
+        host = str(meta.get("host") or "").strip().lower().rstrip(".")
+        if host and "*" not in host:
+            return {
+                "kind": "capability_grant",
+                "capability": "egress_host",
+                "host": host,
+            }
+        return None
+    raw = meta.get("reusable_scope")
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("kind") or "").strip()
+    if kind not in {"external_job_submit", "cancel_job"}:
+        return None
+    scheduler = str(raw.get("scheduler") or "").strip().lower()
+    target = str(raw.get("target") or "").strip()
+    if not scheduler or not target or "*" in scheduler or "*" in target:
+        return None
+    return {
+        "kind": kind,
+        "scheduler": scheduler,
+        "target": target,
+    }
+
+
+def _scope_label(scope: dict) -> str:
+    kind = scope.get("kind")
+    if kind == "external_job_submit":
+        return f"本会话同类提交均允许（{scope['scheduler']} @ {scope['target']}）"
+    if kind == "cancel_job":
+        return f"本会话同类取消均允许（{scope['scheduler']} @ {scope['target']}）"
+    if kind == "capability_grant" and scope.get("capability") == "gpu_runtime":
+        return f"本会话内允许 ≤{scope['max_gpus']} 张 GPU（{scope['execution_target']}）"
+    if kind == "capability_grant" and scope.get("capability") == "egress_host":
+        return f"本会话及子运行均允许连接 {scope['host']}"
+    return "本会话同类范围均允许"
+
+
+def _scope_summary(scope: dict) -> str:
+    kind = scope.get("kind")
+    if kind in {"external_job_submit", "cancel_job"}:
+        return f"{kind}(scheduler={scope['scheduler']}, target={scope['target']})"
+    if kind == "capability_grant" and scope.get("capability") == "gpu_runtime":
+        return f"gpu_runtime(target={scope['execution_target']}, max_gpus={scope['max_gpus']})"
+    if kind == "capability_grant" and scope.get("capability") == "egress_host":
+        return f"egress_host(host={scope['host']})"
+    return _json(scope)
+
+
+def _scope_covers(granted_scope: dict, requested_scope: dict) -> bool:
+    if granted_scope.get("kind") != requested_scope.get("kind"):
+        return False
+    kind = granted_scope.get("kind")
+    if kind in {"external_job_submit", "cancel_job"}:
+        return (
+            granted_scope.get("scheduler") == requested_scope.get("scheduler")
+            and granted_scope.get("target") == requested_scope.get("target")
+        )
+    if kind == "capability_grant":
+        if granted_scope.get("capability") != requested_scope.get("capability"):
+            return False
+        if granted_scope.get("capability") == "egress_host":
+            return granted_scope.get("host") == requested_scope.get("host")
+        if granted_scope.get("capability") == "gpu_runtime":
+            return (
+                granted_scope.get("execution_target") == requested_scope.get("execution_target")
+                and int(requested_scope.get("max_gpus") or 1)
+                <= int(granted_scope.get("max_gpus") or 0)
+            )
+    return False
+
+
+def session_approval_grants(state) -> list[dict]:
+    """Return active narrow session-scoped grants bound to this state's session."""
+    hook_state = getattr(state, "hook_state", None)
+    if not isinstance(hook_state, dict):
+        return []
+    raw = hook_state.get(_SESSION_GRANTS_KEY)
+    if not isinstance(raw, list):
+        return []
+    session_id = getattr(state, "session_id", None)
+    project_id = getattr(state, "project_id", None)
+    valid = []
+    for entry in raw:
+        if not isinstance(entry, dict) or not isinstance(entry.get("scope"), dict):
+            continue
+        if session_id and entry.get("session_id") and entry.get("session_id") != session_id:
+            continue
+        if project_id and entry.get("project_id") and entry.get("project_id") != project_id:
+            continue
+        valid.append(entry)
+    return valid
+
+
+def match_session_grant(state, scope: dict | None, *, execution_target: str) -> dict | None:
+    if not isinstance(scope, dict):
+        return None
+    for entry in reversed(session_approval_grants(state)):
+        if entry.get("execution_target") != execution_target:
+            continue
+        if _scope_covers(entry["scope"], scope):
+            return entry
+    return None
+
+
+def _explain_uncovered_scope(state, scope: dict | None, *, execution_target: str) -> str:
+    """Explain clearly why prior session grants did not cover this request (#1498)."""
+    if scope is None:
+        return "此前授权说明：该操作未声明可复用的会话级范围，每次执行均须单独确认。"
+    grants = session_approval_grants(state)
+    if not grants:
+        return (
+            f"此前授权说明：本会话尚未授予 {_scope_summary(scope)} 的范围授权，"
+            "因此需要你确认（可仅批准本次，或授权本会话内同类范围自动放行）。"
+        )
+    same_kind = [g for g in grants if (g.get("scope") or {}).get("kind") == scope.get("kind")]
+    if not same_kind:
+        prior = "、".join(_scope_summary(g["scope"]) for g in grants[-3:])
+        return (
+            f"此前授权未覆盖本次操作：本会话已有授权为 [{prior}]，"
+            f"不包含本次操作类型 {_scope_summary(scope)}。"
+        )
+    diffs: list[str] = []
+    for g in same_kind[-3:]:
+        gs = g["scope"]
+        parts: list[str] = []
+        if g.get("execution_target") != execution_target:
+            parts.append(
+                f"执行环境不同（已授 {g.get('execution_target')} vs 本次 {execution_target}）"
+            )
+        if gs.get("scheduler") != scope.get("scheduler"):
+            parts.append(f"调度器不同（已授 {gs.get('scheduler')} vs 本次 {scope.get('scheduler')}）")
+        if gs.get("target") != scope.get("target"):
+            parts.append(f"目标不同（已授 {gs.get('target')} vs 本次 {scope.get('target')}）")
+        if gs.get("capability") != scope.get("capability"):
+            parts.append(f"能力不同（已授 {gs.get('capability')} vs 本次 {scope.get('capability')}）")
+        if scope.get("capability") == "egress_host" and gs.get("host") != scope.get("host"):
+            parts.append(f"主机不同（已授 {gs.get('host')} vs 本次 {scope.get('host')}）")
+        if (
+            scope.get("capability") == "gpu_runtime"
+            and gs.get("capability") == "gpu_runtime"
+            and int(scope.get("max_gpus") or 1) > int(gs.get("max_gpus") or 0)
+        ):
+            parts.append(
+                f"GPU 数量超出已授权上限（已授 ≤{gs.get('max_gpus')} 张 vs 本次申请 {scope.get('max_gpus')} 张）"
+            )
+        if parts:
+            diffs.append(f"{_scope_summary(gs)} → " + "；".join(parts))
+    detail = " | ".join(diffs) if diffs else "范围边界不匹配"
+    return f"此前授权未覆盖本次操作：{detail}。"
+
+
+def record_session_grant(
+    state,
+    scope: dict,
+    *,
+    execution_target: str,
+    source_operation_id: str,
+    granted_by: str = "person",
+) -> dict:
+    entry = {
+        "scope": json.loads(_json(scope)),
+        "execution_target": execution_target,
+        "session_id": getattr(state, "session_id", None),
+        "project_id": getattr(state, "project_id", None),
+        "granted_by_run_id": getattr(state, "run_id", None),
+        "source_operation_id": source_operation_id,
+        "granted_by": granted_by,
+        "granted_at": time.time(),
+    }
+    _merge_session_grant(state, entry)
+    state.append_transcript(
+        "session_approval_grant_recorded",
+        scope=entry["scope"],
+        execution_target=execution_target,
+        source_operation_id=source_operation_id,
+        granted_by=granted_by,
+    )
+    # Propagate up to live parent run in the same session so sibling child runs
+    # spawned later inherit this explicitly approved session scope immediately.
+    parent_run_id = getattr(state, "parent_run_id", None)
+    if parent_run_id:
+        try:
+            from core.executor import get_active_run
+
+            parent_info = get_active_run(parent_run_id)
+            if parent_info is not None and getattr(parent_info, "state", None) is not None:
+                rollup_session_grants(parent_info.state, state)
+        except Exception:
+            pass
+    return entry
+
+
+def _merge_session_grant(target_state, entry: dict) -> bool:
+    hook_state = getattr(target_state, "hook_state", None)
+    if not isinstance(hook_state, dict):
+        return False
+    target_session = getattr(target_state, "session_id", None)
+    target_project = getattr(target_state, "project_id", None)
+    if target_session and entry.get("session_id") and entry.get("session_id") != target_session:
+        return False
+    if target_project and entry.get("project_id") and entry.get("project_id") != target_project:
+        return False
+    grants = list(hook_state.get(_SESSION_GRANTS_KEY) or [])
+    for existing in grants:
+        if (
+            isinstance(existing, dict)
+            and existing.get("execution_target") == entry.get("execution_target")
+            and existing.get("scope") == entry.get("scope")
+        ):
+            return False
+    grants.append(json.loads(_json(entry)))
+    hook_state[_SESSION_GRANTS_KEY] = grants[-64:]
+    return True
+
+
+def inherit_session_grants(child_state, parent_state) -> list[dict]:
+    if parent_state is None:
+        return []
+    added = []
+    for entry in session_approval_grants(parent_state):
+        if _merge_session_grant(child_state, entry):
+            added.append(entry["scope"])
+    if added:
+        child_state.append_transcript(
+            "session_approval_grants_inherited",
+            parent_run_id=getattr(parent_state, "run_id", None),
+            scopes=added,
+        )
+    return added
+
+
+def rollup_session_grants(parent_state, child_state) -> list[dict]:
+    if parent_state is None or child_state is None:
+        return []
+    added = []
+    for entry in session_approval_grants(child_state):
+        if _merge_session_grant(parent_state, entry):
+            added.append(entry["scope"])
+    return added
+
+
 def _offer(record):
     source = record["question"]
-    capability = (source.get("metadata") or {}).get("type") == "capability_grant"
+    meta = source.get("metadata") or {}
+    capability = meta.get("type") == "capability_grant"
     options = source.get("options") or ["批准执行", "拒绝"]
     operation = record["operation"]
+    reusable_scope = _normalize_reusable_scope(source)
     from core.secrets import redact
 
+    renewal_notice = ""
+    if record.get("renewal_reason") == "approval_expired":
+        renewal_notice = (
+            "上次确认已超时（超过有效期），原操作尚未执行。请重新核对并确认是否继续。\n\n"
+        )
+    uncovered_reason = str(record.get("uncovered_reason") or "").strip()
+    uncovered_block = f"\n{uncovered_reason}\n" if uncovered_reason else ""
     context = (
-        source.get("context", "")
+        renewal_notice
+        + source.get("context", "")
+        + uncovered_block
         + "\n\n"
         + f"执行工具：{operation['tool']}\n执行环境：{operation['execution_target']}\n"
         + f"默认工作目录：{operation['workdir']}\n完整调用参数：\n"
         + _json(redact(operation["arguments"]))
     )
+    choices: tuple[Choice, ...] = (
+        Choice(id="approve", label=options[0]),
+        Choice(id="deny", label=options[1]),
+    )
+    if reusable_scope is not None:
+        choices = (
+            *choices,
+            Choice(
+                id="approve_session",
+                label=_scope_label(reusable_scope),
+                description=f"允许范围：{_scope_summary(reusable_scope)}（仅限当前会话与执行环境，超出范围时仍会单独询问）",
+            ),
+        )
     offer = Offer(
         decision_id=f"approval:{record['operation_id']}:{record['revision']}",
-        kind=(source.get("metadata") or {})["type"],
+        kind=meta["type"],
         question=source["question"],
         context=context,
-        choices=(Choice(id="approve", label=options[0]), Choice(id="deny", label=options[1])),
+        choices=choices,
         recommended_id="deny" if capability else None,
     ).to_pause_payload()
+    extra_meta = {
+        "approval_operation_id": record["operation_id"],
+    }
+    if reusable_scope is not None:
+        extra_meta["reusable_scope"] = reusable_scope
+    if uncovered_reason:
+        extra_meta["uncovered_reason"] = uncovered_reason
+    if record.get("renewal_reason"):
+        extra_meta["approval_renewal_reason"] = record["renewal_reason"]
+    if record.get("expired_offer_ids"):
+        extra_meta["approval_renewed_from_offer_ids"] = list(record["expired_offer_ids"])
     return {
         **source,
         **offer,
@@ -241,7 +538,7 @@ def _offer(record):
         "pending_tool_call_id": record["operation"]["tool_call_id"],
         "asking_run_id": record["operation"]["run_id"],
         "asking_node_type": record["operation"]["node_type"],
-        "metadata": {**source.get("metadata", {}), "approval_operation_id": record["operation_id"]},
+        "metadata": {**meta, **extra_meta},
     }
 
 
@@ -287,11 +584,15 @@ def _prepare(state, operation, result):
             or record.get("phase") != "pending"
             or time.time() >= record.get("expires_at", 0)
         ):
+            reusable_scope = _normalize_reusable_scope(question)
             record.update(
                 revision=record["revision"] + 1,
                 phase="pending",
                 challenge=challenge,
                 question=question,
+                uncovered_reason=_explain_uncovered_scope(
+                    state, reusable_scope, execution_target=operation["execution_target"]
+                ),
                 expires_at=time.time() + TTL_SECONDS,
             )
             record.pop("claim", None)
@@ -357,6 +658,21 @@ async def capture(state, result):
             ):
                 decide(state, _offer(record), "approve", answered_by="policy")
                 return await run_approved(state, record["operation_id"])
+            reusable_scope = _normalize_reusable_scope(record["question"])
+            matched_grant = match_session_grant(
+                state,
+                reusable_scope,
+                execution_target=operation["execution_target"],
+            )
+            if matched_grant is not None:
+                state.append_transcript(
+                    "approval_auto_authorized_by_session_grant",
+                    operation_id=record["operation_id"],
+                    scope=reusable_scope,
+                    source_operation_id=matched_grant.get("source_operation_id"),
+                )
+                decide(state, _offer(record), "approve", answered_by="session_grant")
+                return await run_approved(state, record["operation_id"])
         return _paused(record)
     if own_claim:
         with _record(state, claim["operation_id"]) as (record, path):
@@ -383,14 +699,21 @@ def decide(state, payload, choice, *, answered_by="person"):
         current = Offer.from_pause_payload(_offer(record))
         supplied = Offer.from_pause_payload(payload)
         if supplied.offer_id != current.offer_id:
+            if supplied.offer_id in (record.get("expired_offer_ids") or []):
+                raise ApprovalExpired(
+                    "This approval expired; inspect the renewed card before approving"
+                )
             raise ApprovalError("This approval has been superseded")
-        if choice not in {"approve", "deny"}:
+        if choice not in {"approve", "approve_session", "deny"}:
             raise ApprovalError("An explicit approve or deny choice is required")
+        reusable_scope = _normalize_reusable_scope(record["question"])
+        if choice == "approve_session" and reusable_scope is None:
+            raise ApprovalError("Session-scoped approval is not available for this operation")
         if record.get("decision") == choice and record.get("phase") != "pending":
             return record  # idempotent acknowledgement, never another execution
         if record.get("phase") != "pending":
             raise ApprovalError("This operation already has a different decision")
-        if choice == "approve" and time.time() >= record["expires_at"]:
+        if choice in {"approve", "approve_session"} and time.time() >= record["expires_at"]:
             raise ApprovalExpired(
                 "This approval expired; inspect the operation before requesting a new approval"
             )
@@ -409,6 +732,14 @@ def decide(state, payload, choice, *, answered_by="person"):
             record["granted"] = list(dict.fromkeys([*record["granted"], record["challenge"]]))
             record["phase"] = "approved"
         _write(path, record)
+    if choice == "approve_session" and reusable_scope is not None:
+        record_session_grant(
+            state,
+            reusable_scope,
+            execution_target=record["operation"]["execution_target"],
+            source_operation_id=operation_id,
+            granted_by=answered_by,
+        )
     state.append_transcript(
         "approval_decided",
         operation_id=operation_id,
@@ -424,6 +755,11 @@ def choice_for(payload, answer):
     offer = Offer.from_pause_payload(payload)
     if isinstance(answer, dict):
         if answer.get("offer_id") != offer.offer_id:
+            expired_ids = (payload.get("metadata") or {}).get("approval_renewed_from_offer_ids") or []
+            if answer.get("offer_id") in expired_ids:
+                raise ApprovalExpired(
+                    "This approval expired; inspect the renewed card before approving"
+                )
             raise ApprovalError("An approval must address the current offer_id")
         value = resolve_answer(offer, answer)
     else:
@@ -441,17 +777,24 @@ def choice_for(payload, answer):
             "deny": "deny",
             "no": "deny",
             "不允许": "deny",
+            "approve_session": "approve_session",
+            "本会话允许": "approve_session",
+            "会话内允许": "approve_session",
         }
         offered_literals = {literal for choice in offer.choices
                             for literal in (choice.id.casefold(), choice.label.strip().casefold())}
         offered_ordinals = {literal for index in range(1, len(offer.choices) + 1)
                             for literal in (str(index), f"[{index}]")}
         if text not in offered_literals and text not in offered_ordinals:
-            text = aliases.get(text, "")
+            mapped = aliases.get(text, "")
+            if mapped and mapped in {choice.id for choice in offer.choices}:
+                text = mapped
+            else:
+                text = ""
         if not text:
             raise ApprovalError("Choose an exact option or its displayed number. Discussion keeps the request pending.")
         value = resolve_answer(offer, text)
-    if not isinstance(value, Answer) or value.choice_id not in {"approve", "deny"}:
+    if not isinstance(value, Answer) or value.choice_id not in {"approve", "approve_session", "deny"}:
         raise ApprovalError("This message discusses the operation; it is not an explicit approval")
     return value.choice_id
 
@@ -473,7 +816,7 @@ def apply_capability_decision(state, record):
         return None
     from core import capability_grants as grants
 
-    approved = record.get("decision") == "approve"
+    approved = record.get("decision") in {"approve", "approve_session"}
     if approved and meta.get("capability") == grants.GPU_CAPABILITY:
         granted = grants.grant_gpu_from_answer(
             state, int(meta.get("gpus") or 1), "approve", reason=str(meta.get("reason") or ""),
@@ -483,7 +826,7 @@ def apply_capability_decision(state, record):
     elif approved:
         granted = grants.grant_from_answer(
             state, str(meta.get("host") or ""), "approve", reason=str(meta.get("reason") or ""),
-            scope=meta.get("scope", "run")
+            scope="descendants" if record.get("decision") == "approve_session" else meta.get("scope", "run"),
         )
         granted = bool(granted and grants.is_granted(state, str(meta.get("host") or "")))
     else:
@@ -537,12 +880,26 @@ async def run_approved(state, operation_id):
 
             category = meta.get("category", "")
             if (
-                meta.get("type") == "capability_grant"
-                or not category
-                or not preauthorized(category)
+                meta.get("type") != "capability_grant"
+                and category
+                and preauthorized(category)
             ):
-                return result
-            decide(state, result["pause_event"], "approve", answered_by="policy")
+                decide(state, result["pause_event"], "approve", answered_by="policy")
+                continue
+            reusable_scope = _normalize_reusable_scope(result["pause_event"])
+            with _record(state, operation_id) as (rec, _):
+                op_target = (rec or {}).get("operation", {}).get("execution_target", "")
+            matched = match_session_grant(state, reusable_scope, execution_target=op_target)
+            if matched is not None:
+                state.append_transcript(
+                    "approval_auto_authorized_by_session_grant",
+                    operation_id=operation_id,
+                    scope=reusable_scope,
+                    source_operation_id=matched.get("source_operation_id"),
+                )
+                decide(state, result["pause_event"], "approve", answered_by="session_grant")
+                continue
+            return result
     finally:
         filelock.release(handle)
         handle.close()
@@ -688,20 +1045,79 @@ async def resume(ctx, answer):
         end_pause(ctx, response_preview=f"Operation {selected}", answer_accepted=True)
         return await run_approved(ctx.state, payload["metadata"]["approval_operation_id"])
     except ApprovalExpired:
-        return renew_expired(ctx.state, payload["metadata"]["approval_operation_id"])
+        return await renew_expired(ctx.state, payload["metadata"]["approval_operation_id"])
 
 
-def renew_expired(state, operation_id):
+async def renew_expired(state, operation_id):
+    import inspect
+    from core import tool_registry
+
+    with _record(state, operation_id) as (record, _):
+        if record is None:
+            raise ApprovalError("Original operation record is missing")
+        if record["phase"] not in {"pending", "approved"} or time.time() < record["expires_at"]:
+            return payload_result(record)
+        operation = json.loads(_json(record["operation"]))
+        expired_offer_id = Offer.from_pause_payload(_offer(record)).offer_id
+
+    # Give the owning tool a read-only chance to confirm the target precondition
+    # still requires confirmation (e.g. a job scheduled for cancellation may
+    # already have finished naturally while waiting for approval).
+    tool_def = tool_registry.get_tool(operation["tool"])
+    recheck = getattr(tool_def, "expired_approval_recheck", None) if tool_def is not None else None
+    if callable(recheck):
+        outcome = recheck(operation["arguments"], state=state)
+        if inspect.isawaitable(outcome):
+            outcome = await outcome
+        if (
+            isinstance(outcome, dict)
+            and isinstance(outcome.get("result"), dict)
+            and not _is_permission(outcome["result"])
+        ):
+            settled_result = outcome["result"]
+            with _record(state, operation_id) as (record, path):
+                if record is None:
+                    raise ApprovalError("Original operation record is missing")
+                if record["phase"] in {"pending", "approved"}:
+                    record.update(
+                        phase="completed",
+                        result=settled_result,
+                        resolved_by="expired_precondition_settled",
+                        completed_at=time.time(),
+                    )
+                    _write(path, record)
+                    state.append_transcript(
+                        "approval_expired_precondition_settled",
+                        operation_id=operation_id,
+                        tool=operation["tool"],
+                        expired_offer_id=expired_offer_id,
+                    )
+                return payload_result(record)
+
     with _record(state, operation_id) as (record, path):
+        if record is None:
+            raise ApprovalError("Original operation record is missing")
         if record["phase"] in {"pending", "approved"} and time.time() >= record["expires_at"]:
+            expired_ids = list(record.get("expired_offer_ids") or [])
+            if expired_offer_id and expired_offer_id not in expired_ids:
+                expired_ids.append(expired_offer_id)
             record.update(
                 phase="pending",
                 revision=record["revision"] + 1,
                 granted=[],
                 expires_at=time.time() + TTL_SECONDS,
+                renewal_reason="approval_expired",
+                expired_offer_ids=expired_ids,
             )
             record.pop("decision", None)
             _write(path, record)
+            state.append_transcript(
+                "approval_expired_renewed",
+                operation_id=operation_id,
+                tool=operation["tool"],
+                revision=record["revision"],
+                expired_offer_id=expired_offer_id,
+            )
         return payload_result(record)
 
 

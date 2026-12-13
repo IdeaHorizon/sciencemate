@@ -456,7 +456,7 @@ async def test_delivery_falls_back_to_legacy_defaults_when_older_remote_rejects_
 
     monkeypatch.setattr(remote_servers, "ask", ask)
     server = "remote:" + str(uuid4())
-    assert await remote_models.ensure_desktop_defaults(server) == "synchronized"
+    assert await remote_models.ensure_desktop_defaults(server) == "legacy_defaults_only"
     assert len(attempts) == 2
     assert len(attempts[0]["models"]) == 2
     assert len(attempts[1]["models"]) == 1

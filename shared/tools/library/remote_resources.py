@@ -27,22 +27,67 @@ async def remote_exec(state, resource_id: str, command: str, **params: Any):
     return await call(state, "exec", resource_id=resource_id, command=command, **params)
 
 
+_TERMINAL_REMOTE_STATES = frozenset({"completed", "failed", "cancelled", "timed_out"})
+
+
 async def remote_job(state, action: str, resource_id: str, **params: Any):
+    from core import resource_budget as _resource_budget
+
     if action in ("status", "cancel", "wait") and not params.get("job_id"):
         return dict(status="error", error="status/cancel/wait requires job_id")
     if action == "wait":
         from core.remote_resources import wait
 
-        return await wait(
+        waited = await wait(
             state,
             resource_id,
             params["job_id"],
             poll_interval_s=params.get("poll_interval_s"),
             max_wait_s=params.get("max_wait_s"),
         )
+        if waited.get("state") in _TERMINAL_REMOTE_STATES:
+            _resource_budget.release(state, job_key=f"remote:{resource_id}:{params['job_id']}")
+        return waited
+    submit_budget_key = None
+    if action == "submit":
+        raw_key = str(params.get("idempotency_key") or "").strip()
+        submit_budget_key = f"remote:{resource_id}:{raw_key}" if raw_key else f"remote:{resource_id}:{hashlib.sha256(json.dumps(params, sort_keys=True, default=str).encode()).hexdigest()[:16]}"
+        timeout_s = float(params.get("timeout_s") or params.get("timeout") or 0)
+        exhausted = _resource_budget.reserve(
+            state,
+            job_key=submit_budget_key,
+            cores=float(params.get("cores") or 1.0),
+            walltime_hours=timeout_s / 3600.0 if timeout_s > 0 else 0.0,
+            disk_bytes=int(params.get("disk_bytes") or 0),
+            source="remote_job.submit",
+        )
+        if exhausted is not None:
+            return exhausted
     result = await call(
         state, "jobs" if action == "list" else action, resource_id=resource_id, **params
     )
+    if action == "submit" and submit_budget_key:
+        if result.get("status") != "success":
+            _resource_budget.release(state, job_key=submit_budget_key, aborted=True)
+        else:
+            job_id = result.get("job_id")
+            if result.get("state") in _TERMINAL_REMOTE_STATES:
+                _resource_budget.release(state, job_key=submit_budget_key)
+            elif job_id:
+                canonical_key = f"remote:{resource_id}:{job_id}"
+                if canonical_key != submit_budget_key:
+                    _resource_budget.release(state, job_key=submit_budget_key, aborted=True)
+                    timeout_s = float(params.get("timeout_s") or params.get("timeout") or 0)
+                    _resource_budget.reserve(
+                        state,
+                        job_key=canonical_key,
+                        cores=float(params.get("cores") or 1.0),
+                        walltime_hours=timeout_s / 3600.0 if timeout_s > 0 else 0.0,
+                        disk_bytes=int(params.get("disk_bytes") or 0),
+                        source="remote_job.submit",
+                    )
+    elif action in ("status", "cancel") and result.get("state") in _TERMINAL_REMOTE_STATES:
+        _resource_budget.release(state, job_key=f"remote:{resource_id}:{params['job_id']}")
     if action in ("submit", "status") and result.get("state") in ("launching", "running"):
         result["next_action"] = dict(
             tool="remote_job", action="wait", resource_id=resource_id, job_id=result["job_id"]

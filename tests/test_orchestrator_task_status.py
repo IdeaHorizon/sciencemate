@@ -428,5 +428,5 @@ def test_orchestrator_harness_forbids_claiming_completion():
 
     h = load_harness("_orchestrator")
     blob = (h.system_prompt or "") + "\n".join(h.rules or [])
-    assert "#221" in blob
-    assert "本轮真实运行的子节点或外部作业还未完成" in blob
+    assert "区分计划、确实执行的操作、已验证的结果" in blob
+    assert "后台作业、等待用户和已接受的后续工作由运行时记录" in blob

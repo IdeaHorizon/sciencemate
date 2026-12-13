@@ -55,6 +55,46 @@ def test_slash_command_calls_the_shared_control(monkeypatch):
     assert shown
 
 
+@pytest.mark.parametrize(("flags", "mode"), [
+    ([], "assisted"), (["--continuous"], "unattended"),
+    (["--continuous", "--autonomy", "autonomous"], "autonomous"),
+])
+def test_task_file_runs_in_the_named_session(tmp_path, flags, mode):
+    task = tmp_path / "request.txt"
+    task.write_text("What is two plus two?", encoding="utf-8")
+    script = """
+from core.llm import LLMClient, LLMResponse
+from cli.chat import main
+
+async def answer(self, messages, **kwargs):
+    import os
+    from core import pause_driver
+    from shared.lib import dangerous_commands as dc
+    expected = os.environ["EXPECTED_MODE"]
+    assert pause_driver.unattended() == (expected == "unattended")
+    assert pause_driver.uses_independent_review() == (expected != "assisted")
+    assert not dc.bypass_enabled() and not dc.PREAUTHORIZED_CATEGORIES
+    return LLMResponse(content="Four.", tool_calls=[], finish_reason="stop", usage={})
+
+LLMClient.chat = answer
+raise SystemExit(main())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, "--project", "example", "--session", "first",
+         "--task-file", str(task), "--json", *flags],
+        cwd=ROOT,
+        env={**os.environ, "EXPECTED_MODE": mode, "HARNESS_FRAMEWORK_HOME": str(tmp_path / "home"),
+             "HARNESS_FRAMEWORK_PROJECTS_HOME": str(tmp_path / "projects"),
+             "HARNESS_FRAMEWORK_ORG_HOME": str(tmp_path / "org"),
+             "LLM_BASE_URL": "http://127.0.0.1:9/v1", "LLM_MODEL": "local-test"},
+        capture_output=True, text=True, timeout=25,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    [receipt] = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert receipt["status"] == "complete" and receipt["reply"] == "Four."
+    assert receipt["run_id"] == "orchestrator__example__session__first"
+
+
 @pytest.mark.parametrize("entry", [["-m", "cli"], ["chat.py"]])
 def test_both_launchers_support_help_without_a_session(tmp_path, entry):
     home = tmp_path / "harness-home"

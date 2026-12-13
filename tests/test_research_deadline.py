@@ -1,3 +1,5 @@
+
+from coordinator_turn_fixture import settle
 import asyncio
 from datetime import datetime, timedelta, timezone
 
@@ -61,7 +63,7 @@ async def test_wall_jump_closes_root_while_provider_is_silent(tmp_path, monkeypa
     await asyncio.wait_for(entered.wait(), 5)
     wake_after_deadline()
     outcome = await asyncio.wait_for(run, 1)
-    assert outcome.status == "incomplete" and "未核实" in outcome.reply
+    assert outcome.status == "incomplete" and "无法核实交付记录" in outcome.reply
     assert closed.is_set() and not cancellation.signal_for(state)
 
 
@@ -193,6 +195,8 @@ def test_root_reports_bound_job_facts_without_claiming_task_completion(tmp_path,
     root.project_worktree = tmp_path / "project"
     child = State.new("experiment", root.root.parent, session_id=root.session_id)
     child.append_transcript("run_start", research_deadline=root.research_deadline)
+    root.append_transcript("platform_request_start", research_deadline=root.research_deadline)
+    root.append_transcript("subagent_call_start", child_node_type="experiment", dispatch_id="live-child")
     journal = ledger.open_ledger(child, write=True, bootstrap=True)
 
     for name in ("first", "second"):
@@ -210,10 +214,12 @@ def test_root_reports_bound_job_facts_without_claiming_task_completion(tmp_path,
 
     monkeypatch.setattr(resource_manager, "_local_container_status", inspect)
     reply = observed_closeout(root)
-    assert "work is incomplete" in reply and "local/first · COMPLETED · exit_code=0" in reply
+    assert "Work stopped at the task cutoff" in reply and "local/first · COMPLETED · exit_code=0" in reply
+    assert "Last recorded step: experiment (dispatched)." in reply
     assert "local/second · running" in reply
     root.research_deadline = {**root.research_deadline, "origin_run_id": "different-task"}
-    assert "local/" not in observed_closeout(root)
+    other = observed_closeout(root)
+    assert "local/" not in other and "Last recorded step" not in other
 
 
 @pytest.mark.asyncio
@@ -228,7 +234,7 @@ async def test_expired_task_returns_observed_output_without_stopping_other_work(
     monkeypatch.setattr(chat, "_run_one_turn_raw", no_research)
     outcome = await run_turn(state, load_harness("_orchestrator"), [], None, "old task",
                              frontend=SessionFrontend())
-    assert outcome.status == "incomplete" and "未核实" in outcome.reply
+    assert outcome.status == "incomplete" and "无法核实交付记录" in outcome.reply
     assert not cancellation.signal_for(state)
     assert (await next_action(state, outcome.reply, reason="autonomous")).reason == "research_deadline"
 
@@ -271,13 +277,13 @@ async def test_actual_child_returns_current_source_with_unreviewed_scope(tmp_pat
     delivery = json.loads((run_dir / "writing_execution.json").read_text())["delivery"]
     assert delivery["delivery_format"] == "source_only" and not delivery["pdf_path"]
     reply = observed_closeout(parent)
-    assert "未核实" in reply and ".pdf)" not in reply and "manuscript-source.zip)" in reply, reply
+    assert "未查到同版独审意见" in reply and ".pdf)" not in reply and "manuscript-source.zip)" in reply, reply
     assert not cancellation.signal_for(parent)
 
     # A different task in the same already-populated project has no claim on this file.
     parent.research_deadline = {**original, "origin_run_id": "unrelated-plan", "language": "en"}
     reply = observed_closeout(parent)
-    assert "Outstanding checks remain unverified" in reply
+    assert "No registered output was found for this task" in reply
     assert "manuscript" not in reply and "](" not in reply
 
 
@@ -331,7 +337,7 @@ async def test_delayed_answer_closes_real_pause_without_applying_it(tmp_path, mo
         await serve_jsonl(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)), emit, llm=llm)
         assert results["start"]["status"] == "paused"
         assert results["late"]["status"] == "incomplete" and results["late"]["pause_event"] is None
-        assert "unverified" in results["late"]["final_text"]
+        assert "output record could not be verified" in results["late"]["final_text"]
         assert results["fresh"]["status"] == "completed" and len(llm.seen) == 2
     finally:
         clear_all()
@@ -379,3 +385,72 @@ async def test_job_poll_returns_last_real_observation_at_closeout(tmp_path):
         interval=180, initial=initial), 2)
     assert result == {**initial, "observation_cutoff": "research_deadline", "last_observation_only": True}
     assert not cancellation.signal_for(state)
+
+
+@pytest.mark.asyncio
+async def test_task_cutoff_releases_the_analysis_shell_and_its_sleeping_process(tmp_path, wake_after_deadline):
+    import os
+    from shared.tools.builtin import _run_bash
+
+    state = State.new("analysis", tmp_path / "runs")
+    state.research_deadline = contract(2700)
+    work = state.root / "outputs" / "analysis"
+    work.mkdir(parents=True, exist_ok=True)
+    marker = work / "child-pid"
+    task = asyncio.create_task(_run_bash(state, "echo $$ > child-pid; exec sleep 1800",
+                                         cwd=str(work), timeout=1800))
+    async with asyncio.timeout(10):
+        while not marker.is_file():
+            if task.done():
+                pytest.fail(f"Shell exited before recording its PID: {task.result()}")
+            await asyncio.sleep(0.02)
+    pid = int(marker.read_text())
+    wake_after_deadline()
+    with pytest.raises(ResearchTimeExpired):
+        await asyncio.wait_for(task, 10)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert not cancellation.signal_for(state)
+
+
+def test_cutoff_shows_only_attributed_existing_working_files_from_this_task(tmp_path):
+    from core.research_deadline import observed_closeout
+
+    state = State.new("_orchestrator", tmp_path / "runs", session_id="ice")
+    state.research_deadline = {**contract(-1), "language": "en"}
+    state.project_worktree = tmp_path / "project"
+    folder = state.project_worktree / "plan" / "results"
+    folder.mkdir(parents=True)
+    for name in ("previous.csv", "comparison.csv", "unrelated.csv", ".env"):
+        (folder / name).touch()
+    state.append_transcript("platform_request_start", research_deadline={"origin_run_id": "previous"})
+    state.append_transcript("child_workspace_changed", paths=["plan/results/previous.csv"])
+    state.append_transcript("platform_request_start", research_deadline=state.research_deadline)
+    state.append_transcript("child_workspace_changed", paths=["plan/results/comparison.csv", "plan/results/missing.csv",
+                                                              "plan/results/.env", "../outside.pdf"])
+    reply = observed_closeout(state)
+    assert "[comparison.csv](plan/results/comparison.csv)" in reply
+    assert "No registered output" in reply
+    assert all(name not in reply for name in ("previous.csv", "unrelated.csv", "missing.csv", ".env", "outside.pdf"))
+
+
+def test_normal_closeout_auto_links_only_outputs_of_the_bound_task(tmp_path):
+    from core.closing_manifest import append_to_reply
+    from core.ledger import write_record
+
+    state = State.new("_orchestrator", tmp_path / "runs", session_id="ice")
+    state.project_worktree = tmp_path / "project"
+    state.research_deadline = contract(600)
+    folder = state.project_worktree / "paper"
+    folder.mkdir(parents=True)
+    for name, binding in (("old", contract(-600)), ("current", state.research_deadline)):
+        child = State.new("writing", state.root.parent, session_id=state.session_id)
+        child.append_transcript("run_start", research_deadline=binding)
+        path = folder / (name + ".pdf")
+        path.write_bytes(name.encode())
+        write_record(state.project_worktree, artifact_type="manuscript", name=name, directory="paper",
+                     content=name, metadata={"pdf_path": str(path)}, produced_by_node_type="writing",
+                     produced_by_run_id=child.run_id, frozen=True)
+    settle(state)
+    reply = append_to_reply(state, "The manuscript is available.")
+    assert "current.pdf" in reply and "old.pdf" not in reply

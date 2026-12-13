@@ -1511,8 +1511,12 @@ def prove_an_upgrade_from_the_previous_release_works(install_dir: Path, exe: Pat
     home = Path(tempfile.mkdtemp(prefix="u", dir=os.environ.get("LOCALAPPDATA") or None))
     data_root = home / "d"
     installed_python = install_dir / "Resources" / "python" / "python.exe"
+    # Restore relocates project repositories before the launcher sets up the runtime.
+    # Use the installed file locks even if the build host points at a developer checkout.
+    harness = installed_python.parent / "Lib" / "site-packages" / "app" / "harness"
     proc = subprocess.run([sys.executable, str(rehearsal), "restore", "--fixture", str(fixture), "--to", str(data_root),
                            "--python", str(installed_python), "--tree", str(REPO)],
+                          env={**os.environ, "HARNESS_ROOT": str(harness)},
                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
     print((proc.stdout or "").strip())
     if proc.returncode != 0:

@@ -99,6 +99,30 @@ def pinned_assessment(state, reference):
     return record
 
 
+def pin_selected_assessments(state, selected, inputs):
+    """An explicit artifact selection also selects the edition visible at dispatch."""
+    delta = inputs.get("writing_revision_delta")
+    assignment = delta if isinstance(delta, dict) else inputs
+    existing = assignment.get("scientific_assessment_refs") or []
+    if not isinstance(existing, list):
+        return inputs
+    seen = {row.get("artifact_id") for row in existing if isinstance(row, dict)}
+    additions = []
+    for identifier in selected:
+        if identifier in seen or not identifier.startswith("analysis_report__"):
+            continue
+        record = state.read_artifact(identifier)
+        if record:
+            pin = {"artifact_id": identifier, "version": record.get("version"), "content_hash": record.get("content_hash")}
+            if pinned_assessment(state, pin):
+                additions.append(pin)
+                seen.add(identifier)
+    if not additions:
+        return inputs
+    assignment = {**assignment, "scientific_assessment_refs": [*existing, *additions]}
+    return {**inputs, "writing_revision_delta": assignment} if isinstance(delta, dict) else assignment
+
+
 def _analysis_reports(state, delta, human_text, *, include_unselected=False, consultations=()):
     """Yield all selected records, preserving separately versioned evidence."""
     delta = delta or {}
@@ -443,6 +467,7 @@ def for_caller(state, *, revision_delta=None, use_author_phases=False):
             "question": metadata.get("question"), "reported_disposition": metadata.get("disposition"),
             "declared_basis": metadata.get("declared_basis"),
             **({"author_declared_provisional": True} if metadata.get("author_declared_provisional") is True else {}),
+            **{key: metadata[key] for key in ("finding", "responds_to_message_id", "user_question") if metadata.get(key)},
             "reasoning_excerpt": str(record.get("content") or "")[:excerpt_limit],
             "reasoning_truncated": len(str(record.get("content") or "")) > excerpt_limit,
             "manuscript_implications": metadata.get("manuscript_implications") or [],

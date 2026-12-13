@@ -92,6 +92,7 @@ class Deliverable:
     quality_status: str = ""
     delivery_basis: str = "frozen"
     content_revision: str = ""
+    independent_review: str = ""
 
     @property
     def all_paths(self) -> list[str]:
@@ -249,7 +250,7 @@ def _companions_of(record_path: Path, metadata: dict | None, workspace: Path) ->
     return found[:MAX_COMPANIONS]
 
 
-def frozen_deliverables(workspace: Path | None) -> list[Deliverable]:
+def frozen_deliverables(workspace: Path | None, *, task=None) -> list[Deliverable]:
     """Compatibility name: current registered outputs and legacy frozen deliveries."""
     if workspace is None or not workspace.is_dir():
         return []
@@ -258,11 +259,18 @@ def frozen_deliverables(workspace: Path | None) -> list[Deliverable]:
     for entry in build(workspace):
         if not entry.is_deliverable and entry.delivery_basis != "frozen":
             continue
+        if task is not None:
+            from core.research_deadline import _issued_by_this_task
+            try:
+                if not _issued_by_this_task(task, entry):
+                    continue
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
         item = Deliverable(
             artifact_id=entry.artifact_id, version=entry.version, path=entry.record_path,
             node=entry.owner_node, frozen_at=entry.frozen_at,
             quality_status=entry.quality_status, delivery_basis=entry.delivery_basis,
-            content_revision=entry.content_revision,
+            content_revision=entry.content_revision, independent_review=entry.independent_review,
         )
         item.companions = entry.files
         out.append(item)
@@ -478,7 +486,7 @@ def _observed_reply_files(state) -> list[dict]:
     return list(pending.values())
 
 
-def _linked_manuscript_versions(workspace: Path, targets: set[str]) -> tuple[set[str], set[tuple[str, str]]]:
+def _linked_manuscript_versions(workspace: Path, targets: set[str], *, review_notes=None) -> tuple[set[str], set[tuple[str, str]]]:
     """Resolve explicitly linked PDF/source pairs to their manuscript lineage.
 
     Older registered snapshots remain reachable through history. The working PDF
@@ -489,10 +497,13 @@ def _linked_manuscript_versions(workspace: Path, targets: set[str]) -> tuple[set
 
     selected = set()
     covered = set()
-    if len(targets) < 2:
+    if not targets:
         return selected, covered
+    from core.review_observations import manuscript_review_history, manuscript_review_status, review_status_text
     store = workspace_store(workspace)
-    for head in store.heads().values():
+    heads = store.heads()
+    reviews = None
+    for head in heads.values():
         if head.artifact_type != "manuscript":
             continue
         submissions = [row for row in head.saves if row.get("produced_by_node_type") == "writing"
@@ -501,7 +512,7 @@ def _linked_manuscript_versions(workspace: Path, targets: set[str]) -> tuple[set
         for row in reversed(submissions):
             meta = row["metadata"]
             pair = (meta.get("pdf_path"), meta.get("source_bundle_path"))
-            if not all(isinstance(path, str) and path in targets for path in pair):
+            if not any(isinstance(path, str) and path in targets for path in pair):
                 continue
             if submission_receipt_errors(meta, row["sha256"], row["produced_by_node_type"]):
                 continue
@@ -511,7 +522,15 @@ def _linked_manuscript_versions(workspace: Path, targets: set[str]) -> tuple[set
                 {"kind": kind, "path": meta[field + "_path"], "sha256": meta.get(field + "_sha256"),
                  "current": True} for kind, field in (("pdf", "pdf"), ("source", "source_bundle"))
             ], workspace=workspace, run_root=None)
-            if len(pair_files) != 2 or not all(item["current"] for item in pair_files):
+            if (review_notes is not None and pair[0] in targets
+                    and any(item["path"] == pair[0] and item["current"] for item in pair_files)):
+                if reviews is None:
+                    reviews = manuscript_review_history(store, heads)
+                observed = reviews.get((head.artifact_id, row["version"], row["sha256"]), [])
+                review = review_status_text(manuscript_review_status(meta, observed))
+                review_notes.append(f"{head.name or head.artifact_id} v{row['version']} · {review}")
+            if (not all(path in targets for path in pair) or len(pair_files) != 2
+                    or not all(item["current"] for item in pair_files)):
                 continue
             selected.add(head.artifact_id)
             for old in submissions:
@@ -539,24 +558,52 @@ def _linked_manuscript_versions(workspace: Path, targets: set[str]) -> tuple[set
     return selected, covered
 
 
-def append_to_reply(state, text: str) -> str:
-    """Project known delivery facts without asking the author to rewrite.
+def _working_pdf_registration_note(workspace, targets) -> str:
+    """Disclose a missing author receipt for the actual linked working PDF."""
+    from core.artifact_delivery import submission_receipt_errors
+    from core.ledger import workspace_store
 
-    This uses the existing completion marker only to select the same final
-    delivery view as before. It never changes task status or creates a pause.
-    """
+    path = "paper/manuscript.pdf"
+    if workspace is None or path not in targets:
+        return ""
+    files = existing_output_files([{"kind": "pdf", "path": path}], workspace=workspace, run_root=None)
+    if not files or files[0]["path"] != path:
+        return ""
+    for head in workspace_store(workspace).heads().values():
+        if head.artifact_type != "manuscript":
+            continue
+        # The linked bytes may match an earlier submission, including receipts
+        # that predate immutable source bundles.
+        for row in head.saves:
+            if (row.get("produced_by_node_type") == "writing"
+                    and row["metadata"].get("pdf_sha256") == files[0]["sha256"]
+                    and not submission_receipt_errors(row["metadata"], row["sha256"], "writing")):
+                return ""
+    return "主稿登记核对：已保存工作 PDF，项目中未查到与这份 PDF 同版的作者提交回执。"
+
+
+def append_to_reply(state, text: str) -> str:
+    """Project observed deliveries and registered final files for the settled turn."""
     if not text:
         return text
     try:
         missing = []
         covered = set()
-        if (getattr(state, "project_worktree", None) is not None
-                and re.search(r"(?im)^\s*(?:[-*]\s*)?CONTINUOUS_STATUS\s*:\s*complete\b", text)):
+        from core.coordinator_turn import completed, current
+        complete = completed(state) and (current(state).get("delivery") or getattr(state, "research_deadline", None))
+        links = _markdown_targets(text)
+        if getattr(state, "project_worktree", None) is not None and (complete or any(p.lower().endswith(".pdf") for p in links)):
             try:
                 workspace = Path(state.project_worktree)
-                selected, covered = _linked_manuscript_versions(workspace, _markdown_targets(text))
-                missing = [item for item in unpresented(frozen_deliverables(workspace), text)
-                           if item.artifact_id not in selected]
+                review_notes = []
+                selected, covered = _linked_manuscript_versions(workspace, links, review_notes=review_notes)
+                for note in dict.fromkeys(review_notes):
+                    if note not in text:
+                        text = text.rstrip() + "\n\n" + note
+                if complete:
+                    task = state if getattr(state, "research_deadline", None) else None
+                    files = frozen_deliverables(workspace, task=task) if task else frozen_deliverables(workspace)
+                    missing = [item for item in unpresented(files, text) if item.artifact_id not in selected]
             except (OSError, ValueError, TypeError):
                 missing = []  # Raw observed file links do not depend on registration/catalog availability.
         if missing:
@@ -564,7 +611,11 @@ def append_to_reply(state, text: str) -> str:
             for item in missing[:MAX_LISTED]:
                 targets = item.companions or [item.path]
                 stage = str(item.quality_status or "").replace("\n", " ")[:80]
-                suffix = f"（{stage}）" if stage else ""
+                from core.review_observations import review_status_text
+                facts = [f"作者标记 {stage}"] if stage else []
+                if item.independent_review:
+                    facts.append(review_status_text(item.independent_review))
+                suffix = f"（{'，'.join(facts)}）" if facts else ""
                 lines.extend(f"- [{Path(path).name}]({path}){suffix}" for path in targets[:MAX_COMPANIONS])
             text = text.rstrip() + "\n\n" + "\n".join(lines)
             state.append_transcript("closing_manifest_presented", artifact_ids=[d.artifact_id for d in missing[:MAX_LISTED]])
@@ -604,6 +655,9 @@ def append_to_reply(state, text: str) -> str:
         if unavailable and note not in text:
             text = text.rstrip() + "\n\n" + note + "\n" + "\n".join(f"- `{path}`" for path in unavailable[:20])
             state.append_transcript("presentation_links_unavailable", targets=unavailable[:20])
+        registration = _working_pdf_registration_note(getattr(state, "project_worktree", None), _markdown_targets(text))
+        if registration and registration not in text:
+            text = text.rstrip() + "\n\n" + registration
     except Exception:
         # An observation can fail; it cannot swallow an existing answer.
         pass

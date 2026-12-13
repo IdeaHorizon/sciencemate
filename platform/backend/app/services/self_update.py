@@ -899,30 +899,52 @@ def why_the_payload_cannot_start(payload_dir: Path) -> str | None:
     「守不住就如实说」交给下一道闸，别把一次抖动变成一次拒绝更新。
     """
     app_dir = payload_dir / "extras" / "app"
-    if not (app_dir / "launcher.py").is_file():
-        return None      # 这份载荷没带后端 app/，换不换后端这件事不存在
+    harness_dir = payload_dir / "harness"
+    has_app = (app_dir / "launcher.py").is_file()
+    has_harness = (harness_dir / "core" / "bootstrap.py").is_file()
+    if not has_app and not has_harness:
+        return None
     import subprocess
     import sys
 
-    # 探的是**接管之后真正会被加载的东西**：`app.launcher` 由 launcher 自己 import，
-    # `app.main` 由 uvicorn 按字符串加载（`app.main:app`）—— 0.4.6 那次砖掉正是死在
-    # 后者。`main.py` 不在就只探前者：它不在的载荷根本走不到 uvicorn，那是另一道闸的事。
-    modules = ["app.launcher"] + (["app.main"] if (app_dir / "main.py").is_file() else [])
+    # 探的是**接管之后真正会被加载的东西**：`app.launcher` / `app.main` + harness 节点导入健康
+    # （合并在同一次隔离探测子进程中完成，既避免双份 fork，也让缺少节点依赖如 defusedxml 在切换前拦截，#1476）。
+    modules = (
+        ["app.launcher"] + (["app.main"] if (app_dir / "main.py").is_file() else [])
+        if has_app else []
+    )
+    probe_code = (
+        "import importlib, json, sys\n"
+        "app_parent, harness_root = sys.argv[1], sys.argv[2]\n"
+        "modules = sys.argv[3:]\n"
+        "if app_parent and modules:\n"
+        "    sys.path.insert(0, app_parent)\n"
+        "    for name in modules: importlib.import_module(name)\n"
+        "if harness_root:\n"
+        "    sys.path.insert(0, harness_root)\n"
+        "    import core.bootstrap as b\n"
+        "    b.bootstrap(force=True)\n"
+        "    failures = b.node_import_failures()\n"
+        "    if failures:\n"
+        "        sys.stderr.write(json.dumps(failures, ensure_ascii=False) + '\\n')\n"
+        "        sys.exit(2)\n"
+    )
     try:
         done = subprocess.run(
-            [sys.executable, "-I", "-c",
-             "import importlib, sys\n"
-             "sys.path.insert(0, sys.argv[1])\n"
-             "for name in sys.argv[2:]: importlib.import_module(name)\n",
-             str(app_dir.parent), *modules],
+            [
+                sys.executable, "-I", "-c", probe_code,
+                str(app_dir.parent) if has_app else "",
+                str(harness_dir) if has_harness else "",
+                *modules,
+            ],
             capture_output=True, text=True, timeout=_START_PROBE_TIMEOUT_S,
         )
     except (OSError, subprocess.SubprocessError):
         return None      # 探针自己不行 —— 不替载荷背这口锅
-    if done.returncode == 0:
-        return None
-    tail = (done.stderr or done.stdout or "").strip().splitlines()
-    return tail[-1][:200] if tail else f"exit={done.returncode}"
+    if done.returncode != 0:
+        tail = (done.stderr or done.stdout or "").strip().splitlines()
+        return tail[-1][:200] if tail else f"exit={done.returncode}"
+    return None
 
 def _prune(data_root: Path, keep: set[str | None]) -> None:
     """只留当前 + 上一版。别的版本目录删掉 —— 每次更新 30 MB，不清会一直长。"""

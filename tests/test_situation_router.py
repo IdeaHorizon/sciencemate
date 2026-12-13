@@ -67,6 +67,20 @@ def test_tool_rounds_do_not_reshuffle_messages() -> None:
         assert _situation_router_on_turn_start(make_ctx(state, turn=2)) is None
 
 
+def test_mode_change_refreshes_approval_guidance_but_preserves_task_scope(tmp_path):
+    state = make_state(tmp_path)
+    messages = []
+    for turn, (mode, label) in enumerate([
+        ("assisted", "协作"), ("autonomous", "自主"), ("unattended", "无人值守"),
+    ], 1):
+        state.hook_state["autonomy_mode"] = mode
+        fresh = _situation_router_on_turn_start(make_ctx(state, messages, turn=turn))
+        assert len(fresh) == 1 and label in fresh[0].content
+        assert "完成即止" in fresh[0].content and not messages
+        messages.extend(fresh)
+        assert _situation_router_on_turn_start(make_ctx(state, messages, turn=turn + 1)) is None
+
+
 def test_missing_registered_state_does_not_choose_a_research_stage() -> None:
     """A new App container may hold an existing complete research project."""
     with tempfile.TemporaryDirectory() as td:
@@ -76,11 +90,9 @@ def test_missing_registered_state_does_not_choose_a_research_stage() -> None:
         body = result[0].content
         assert body.startswith(_SITUATION_MARKER)
         assert "fresh" in body
-        assert "analysis" in body
-        assert "writing" in body
-        assert "主交付" in body
-        assert "landscape" in body          # 明说别先铺综述
-        assert "import_artifact" in body    # 外部材料的合法出口也在场
+        assert "尚无已登记的 research_state" in body
+        assert "→" not in body
+        assert "run_node" not in body
 
 
 def test_historical_flow_feedback_cannot_seize_current_work() -> None:
@@ -171,3 +183,65 @@ def test_orchestrator_harness_enables_the_router() -> None:
     from core.loader import load_harness
 
     assert "situation_router" in load_harness("_orchestrator").loop_hooks
+
+
+def test_active_nodes_belong_to_current_project_session_and_execution(tmp_path, monkeypatch):
+    from core import pause
+    from core.loop_hooks_builtin import _situation_overlays
+
+    parent = State.new("_orchestrator", tmp_path, project_id="ours", session_id="session")
+    def live(node, project, session, attached):
+        child = State.new(node, tmp_path, project_id=project, session_id=session)
+        if attached:
+            child.execution.attach(parent.execution)
+        return pause.ActiveRunInfo(child.run_id, node, child)
+    runs = [live("analysis", "ours", "session", True), live("experiment", "other", "session", True),
+            live("writing", "ours", "other", True), live("data", "ours", "session", False)]
+    monkeypatch.setattr(pause, "list_active_runs", lambda: runs)
+    rendered = "\n".join(_situation_overlays(parent))
+    assert "1 个子节点" in rendered and "analysis" in rendered
+    assert all(node not in rendered for node in ("experiment", "writing", "data"))
+
+
+def test_cold_start_and_compaction_restore_evidence_and_exact_review_version(tmp_path, mem_worktree):
+    from core.context_lifecycle import research_state_snapshot
+    from core.loop_hooks_builtin import current_situation_notice
+    from core.loader import load_harness
+
+    workspace = mem_worktree
+    writer = State.new("writing", tmp_path / "runs", project_id="same-project", session_id="paper", project_worktree=workspace)
+    reader = State.new("_reviewer", writer.root.parent, project_id=writer.project_id, session_id="paper", project_worktree=workspace)
+    def reopen():
+        return State.new("_orchestrator", writer.root.parent, project_id=writer.project_id,
+                         session_id="resume", project_worktree=workspace)
+    write_record(workspace, artifact_type="research_state", name="research_state", directory="plan",
+                 content="The old estimate was revised.", metadata={"version": 2,
+                 "gaps": ["Fig 3 needs the corrected fit"], "hypotheses": [{"id": "H1", "status": "inconclusive",
+                 "note": "Predictive skill revised from 0.717 to 0.145"}]},
+                 produced_by_node_type="analysis", produced_by_run_id="assessment")
+    paper = writer.save_artifact("manuscript", "main", "Revised comparison", {})
+    paper_id = paper["id"]
+    record = writer.read_artifact(paper_id)
+    subject = {"artifact_id": paper_id, "version": record["version"], "content_hash": record["content_hash"]}
+    import json
+    def record_opinion(tag, name):
+        from core.artifact_capabilities import save_typed_artifact
+        save_typed_artifact(reader, artifact_type="review_critique", name=name,
+                            content=json.dumps({"_composed_by": tag, "review_subject": subject}),
+                            metadata={"review_subject": subject})
+    def preview(figures):
+        (writer.root / "writing_compiled_preview.json").write_text(json.dumps({
+            "run_id": writer.run_id, "source_revision": "now", "previous_revision": "before",
+            "changed_figure_files": figures}))
+    preview([])
+    first = current_situation_notice(reopen())[1]
+    assert "0.145" in first and "图文件改动 0 项" in first and "未查到同版" in first
+    preview(["fig3.png"])
+    second = research_state_snapshot(load_harness("_orchestrator"), reopen())
+    assert "fig3.png" in second.content and second.context_slot == "research_situation"
+    record_opinion("reviewer_critique_lands_hook", "observed")
+    assert "尚未提交" in current_situation_notice(reopen())[1]
+    record_opinion("compose_review_critique", "submitted")
+    assert "已有同版独审意见" in current_situation_notice(reopen())[1]
+    writer.save_artifact("manuscript", "main", "Another version", {})
+    assert "未查到同版" in current_situation_notice(reopen())[1]

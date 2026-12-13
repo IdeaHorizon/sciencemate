@@ -1,4 +1,10 @@
-import { OUTPUTS_TAB_ID, RESEARCH_TAB_ID } from "../../../stores/workspace-panel.ts";
+import {
+  FILES_TAB_ID,
+  MEMORY_TAB_ID,
+  OUTPUTS_TAB_ID,
+  PROGRESS_TAB_ID,
+  RESEARCH_TAB_ID,
+} from "../../../stores/workspace-panel.ts";
 
 /**
  * 当前该显示哪个 Tab。
@@ -9,13 +15,33 @@ import { OUTPUTS_TAB_ID, RESEARCH_TAB_ID } from "../../../stores/workspace-panel
  */
 export function resolveActiveTab(
   activeTabId: string,
-  { hasResearch, hasOutputs = false, fileIds }: { hasResearch: boolean; hasOutputs?: boolean; fileIds: readonly string[] },
+  {
+    hasResearch,
+    hasOutputs = false,
+    hasFiles = false,
+    hasProgress = false,
+    hasMemory = false,
+    fileIds,
+  }: {
+    hasResearch: boolean;
+    hasOutputs?: boolean;
+    hasFiles?: boolean;
+    hasProgress?: boolean;
+    hasMemory?: boolean;
+    fileIds: readonly string[];
+  },
 ): string {
+  if (activeTabId === FILES_TAB_ID && hasFiles) return FILES_TAB_ID;
   if (activeTabId === OUTPUTS_TAB_ID && hasOutputs) return OUTPUTS_TAB_ID;
+  if (activeTabId === PROGRESS_TAB_ID && hasProgress) return PROGRESS_TAB_ID;
+  if (activeTabId === MEMORY_TAB_ID && hasMemory) return MEMORY_TAB_ID;
   if (activeTabId === RESEARCH_TAB_ID && hasResearch) return RESEARCH_TAB_ID;
   if (fileIds.includes(activeTabId)) return activeTabId;
   // 记着的标签属于别的项目、或者已经被关掉了。
   if (hasResearch) return RESEARCH_TAB_ID;
   if (hasOutputs) return OUTPUTS_TAB_ID;
+  if (hasFiles) return FILES_TAB_ID;
+  if (hasProgress) return PROGRESS_TAB_ID;
+  if (hasMemory) return MEMORY_TAB_ID;
   return fileIds[0] ?? RESEARCH_TAB_ID;
 }

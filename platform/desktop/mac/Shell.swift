@@ -285,15 +285,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         webView.navigationDelegate = self
         webView.uiDelegate = self
         installMenus()
-        // 页面自己画标题栏与滚动，壳不插手。
         webView.setValue(false, forKey: "drawsBackground")
 
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 840),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         window.title = "ScienceMate"
-        window.titlebarAppearsTransparent = true
+        // AppKit owns the drag strip above the web view. The sidebar shows the product name.
+        window.titleVisibility = .hidden
         window.minSize = NSSize(width: 900, height: 600)
         window.center()
         window.setFrameAutosaveName("main")

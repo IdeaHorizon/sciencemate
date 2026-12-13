@@ -36,6 +36,11 @@ export interface DurationBudget {
   duration_minutes: number;
 }
 
+export interface InputTarget {
+  mode: "steer" | "next" | "after_stop" | "continue";
+  run_id: string;
+}
+
 /**
  * 人说了一句话 —— 开新一轮、插话、或回答一个自由文本问题。
  */
@@ -46,6 +51,8 @@ export interface TextAnswer {
 
 export interface ChatRequest {
   answer: Answer;
+  input_id?: string | null;
+  target?: InputTarget | null;
   time_budget?: DurationBudget | AbsoluteBudget | null;
   history?: Array<ChatMessageIn>;
   conversation_id?: string | null;

@@ -79,6 +79,35 @@ BACKEND = REPO / "platform" / "backend"
 UNIT = ("harness", "static_ui")
 MANIFEST_SCHEMA = 1
 VERSION_MARKER = "PAYLOAD_VERSION"
+#: Pure-Python packages vendored into harness/_vendor so older desktops updating
+#: harness code without reinstalling the full Python runtime keep working (#1476).
+HARNESS_VENDORED = ("defusedxml",)
+
+
+def vendor_pure_python_deps(staged_harness: Path) -> list[str]:
+    """Copy pure-Python runtime deps into ``staged_harness/_vendor`` deterministically."""
+    import importlib.util
+
+    vendor_root = staged_harness / "_vendor"
+    vendored: list[str] = []
+    for pkg in HARNESS_VENDORED:
+        spec = importlib.util.find_spec(pkg)
+        if spec is None or not spec.submodule_search_locations:
+            continue
+        src = Path(next(iter(spec.submodule_search_locations)))
+        if not src.is_dir():
+            continue
+        dst = vendor_root / pkg
+        if dst.exists():
+            shutil.rmtree(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            src,
+            dst,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "tests"),
+        )
+        vendored.append(pkg)
+    return vendored
 
 
 def the_version() -> str:
@@ -100,6 +129,7 @@ def the_build_id() -> str:
 
 
 def write_the_version_marker(staged_harness: Path, version: str) -> Path:
+    vendor_pure_python_deps(staged_harness)
     marker = staged_harness / VERSION_MARKER
     marker.write_text(version + "\n", encoding="utf-8")
     return marker

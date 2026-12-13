@@ -56,10 +56,9 @@ REVIEW_POLICY_SHA256 = hashlib.sha256(REVIEW_PRINCIPLES.encode()).hexdigest()
 
 def review_policy_section(node_type: str) -> str | None:
     """Inject common semantics only where review and routing are decided."""
-    if node_type not in {"_reviewer", "reviewer", "_orchestrator"}:
+    if node_type not in {"_reviewer", "reviewer"}:
         return None
     role = (
-        (
             "You independently assess evidence and affected uses. Give "
             "actionable findings and advisory next steps; Analysis "
             "interprets scientific outcomes, and the orchestrator allocates "
@@ -67,22 +66,5 @@ def review_policy_section(node_type: str) -> str | None:
             "fields and set_verdict's review_scope and unverified_checks "
             "when useful. Scores describe quality; they do not authorize "
             "actions."
-        )
-        if node_type in {"_reviewer", "reviewer"}
-        else (
-            "You choose routes, budgets and stopping within the user's "
-            "authorization. Read node_task_outcome and review findings "
-            "before deciding. Accept a delivery that meets the current task "
-            "by default. A concrete concern goes back as structured "
-            "review_feedback for verification; a desired improvement "
-            "requires separate scope authority, not retroactive failure or "
-            "an automatic follow-up. Explain which new evidence or unmet "
-            "work justifies another call. Follow "
-            "dispatch_action/resume_contract; redispatch_required=false "
-            "means reuse or recover the cited work, not rewrite spec and "
-            "start over. You may question a review, choose limited "
-            "exploratory use or stop; preserve findings and the actual task "
-            "outcome."
-        )
     )
     return "## Review and scheduling responsibilities\n" + REVIEW_PRINCIPLES + "\n\n" + role

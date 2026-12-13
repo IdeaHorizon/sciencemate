@@ -219,6 +219,10 @@ def _subject_id(state, explicit=""):
     inputs = state.hook_state.get("node_inputs") or {}
     assignment = inputs.get("project_review_assignment") or {}
     aid = assignment.get("artifact_id") or ""
+    if explicit and aid and explicit == inputs.get("review_target"):
+        record = state.read_artifact(aid) or {}
+        if (record.get("metadata") or {}).get("reviewed_working_path") == explicit:
+            return aid
     if explicit and inputs.get("source_node_type") == "_project" and aid.startswith("project_material_scope__"):
         from core.project_review_scope import material_locator_in_scope
         return aid if material_locator_in_scope(state, aid, explicit) else None

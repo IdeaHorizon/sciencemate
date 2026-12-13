@@ -96,6 +96,7 @@ _GENERIC = "execution_failed"
 #:
 #: 这里**只许登记已经存在的 code**：闸同时反向查，表里登记了、代码里却没人声明的，一样红。
 _FALLS_TO_GENERIC: dict[str, str] = {
+    "review_superseded": "复核时问题或审批设置已更新。只结束旧申请，无需向用户报告任务失败。",
     # ── worker 协议层：请求本身不合法（后端拼错了）──
     "execution_conflict": "请求指向已被替换的执行；请刷新执行状态后重试",
     "invalid_request": "请求不是对象 / 缺字段：后端拼错了，用户改不了",
@@ -125,6 +126,7 @@ _FALLS_TO_GENERIC: dict[str, str] = {
     # 执行目标（本机 / wsl:<发行版>）：值在接口里先核过才存，到 worker 还拼错 = 后端 bug；
     # 在跑的 attempt 不能原地换目标，前端状态过期时撞到，等这一轮结束再换即可。
     "invalid_execution_target": "后端拼错了",
+    "invalid_resource_budget": "后端/派发方传入的资源预算结构或数值不合法（detail 里有原文）",
     "sandbox_target_mismatch": "后端与 worker 对不上：在跑的一轮不能原地换执行位置",
     "no_pause_pending": "没有待答的 pause：前端状态过期，重发即可",
     "pause_not_addressable": "pause 不可寻址：前端状态过期，重发即可",
@@ -192,6 +194,13 @@ _COPY: dict[str, _Copy] = {
                   "en": "Inspect the original job or external system before continuing. "
                         "Do not resubmit before reconciling it."},
         retryable=False,
+    ),
+    "invalid_interrupt_receipt": _Copy(
+        title={"zh": "停止结果待确认", "en": "Stop outcome unconfirmed"},
+        body={"zh": "执行进程的回执缺少有效的结束状态，停止请求已记录。",
+              "en": "The stop request was recorded. The worker returned an invalid final status."},
+        recovery={"zh": "刷新原会话，查看这次执行的最新状态。",
+                  "en": "Refresh the original session to check this run’s latest state."},
     ),
     "harness_control_timeout": _Copy(
         title={"zh": "指令回执延迟", "en": "Control acknowledgement delayed"},
@@ -586,6 +595,18 @@ _COPY: dict[str, _Copy] = {
             "en": "Answer it to continue.",
         },
         # 不答复就重发，结果一模一样 —— 这是真结论，不是"不知道"。
+        retryable=False,
+    ),
+    "science_goal_worker_required": _Copy(
+        title={"zh": "当前会话无法保存科学增强进度", "en": "This worker cannot save the research goal"},
+        body={
+            "zh": "当前执行进程版本过旧，或会话目录无法持久保存研究进度。",
+            "en": "The worker is outdated or cannot persist progress in this session.",
+        },
+        recovery={
+            "zh": "请确认会话目录可写，并在当前工作结束后重启执行进程。",
+            "en": "Check session directory permissions and restart the worker after this run.",
+        },
         retryable=False,
     ),
     "no_pause_to_answer": _Copy(

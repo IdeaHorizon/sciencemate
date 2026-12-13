@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+from coordinator_turn_fixture import settle
+
 import json
 
 from core import obligations as obl
@@ -102,7 +104,7 @@ def test_repeated_failure_surfaces_with_three_exits(tmp_path):
     got = [o for o in obl.collect(st) if o.kind == obl.KIND_REPEATED_FAILURE]
     assert len(got) == 1
     hint = got[0].discharge_hint
-    assert "退回上游" in hint and "降级产物" in hint and "blocked" in hint
+    assert "退回上游" in hint and "降级产物" in hint and "request_human_input" in hint
 
 
 def test_duplicate_appeals_collapse(tmp_path):
@@ -225,6 +227,7 @@ def test_complete_is_rejected_while_blocking_obligation_open(tmp_path):
     st.hook_state.update(continuous_loop=True, continuous_phase="running")
     _run(st.root.parent, "1900006001-d", "data", st.project_id,
          status="incomplete", appeals=[APPEAL])
+    settle(st)
     prompt, _ = chat_mod._continuous_followup(
         st, "都做完了\nCONTINUOUS_STATUS: complete", reason="turn_finished")
     assert prompt is not None, "还欠着账就不能收尾"

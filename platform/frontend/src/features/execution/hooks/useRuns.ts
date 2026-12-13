@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { API_BASE_URL, api, type RunDetailResponse } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
+import { useLanguage } from "@/shared/i18n";
 import {
   invalidateSessionAfterTerminal,
   invalidateSessionLifecycle,
@@ -16,6 +17,10 @@ import {
   readCanonicalRunEventsAfter,
 } from "../lib/run-event-reader";
 import { readCanonicalRunEventStream } from "../lib/run-event-stream";
+import {
+  readCanonicalRunEventStreamViaWs,
+  WebSocketTransportUnavailableError,
+} from "../lib/run-event-ws";
 import { canonicalRunEventRegistry } from "../lib/run-event-registry";
 
 const DETAIL_REFRESH_EVENT_KINDS = new Set([
@@ -73,6 +78,7 @@ export function useRunEvents(
   enabled = true,
 ) {
   const queryClient = useQueryClient();
+  const lang = useLanguage();
   const [streamError, setStreamError] = useState<unknown>();
   const [assistantDraft, setAssistantDraft] = useState("");
   const key = useMemo(() => qk.runEvents(sessionId, runId), [runId, sessionId]);
@@ -143,17 +149,38 @@ export function useRunEvents(
       sessionId,
       runId,
       initialEvents: queryClient.getQueryData<ExecutionEvent[]>(key) ?? [],
-      readStream: (afterSequence, signal, onEvent, onToken, onTokenGap) => readCanonicalRunEventStream({
-        baseUrl: API_BASE_URL,
-        fetchImpl: (input, init) => api.fetchWithAuth(input, init),
-        sessionId,
-        runId,
-        afterSequence,
-        signal,
-        onEvent,
-        onToken,
-        onTokenGap,
-      }),
+      readStream: async (afterSequence, signal, onEvent, onToken, onTokenGap) => {
+        if (typeof WebSocket === "function") {
+          try {
+            return await readCanonicalRunEventStreamViaWs({
+              baseUrl: API_BASE_URL,
+              token: api.authToken(),
+              projectId,
+              sessionId,
+              runId,
+              afterSequence,
+              language: lang,
+              signal,
+              onEvent,
+              onToken,
+              onTokenGap,
+            });
+          } catch (error) {
+            if (!(error instanceof WebSocketTransportUnavailableError)) throw error;
+          }
+        }
+        return readCanonicalRunEventStream({
+          baseUrl: API_BASE_URL,
+          fetchImpl: (input, init) => api.fetchWithAuth(input, init),
+          sessionId,
+          runId,
+          afterSequence,
+          signal,
+          onEvent,
+          onToken,
+          onTokenGap,
+        });
+      },
       readFallback: (afterSequence) => readCanonicalRunEventsAfter(
         client,
         sessionId,
@@ -176,7 +203,7 @@ export function useRunEvents(
       setAssistantDraft(snapshot.assistantDraft);
       setStreamError(snapshot.phase === "error" ? snapshot.error : undefined);
     });
-  }, [client, enabled, follow, key, projectId, queryClient, query.isSuccess, runId, sessionId]);
+  }, [client, enabled, follow, key, lang, projectId, queryClient, query.isSuccess, runId, sessionId]);
 
   return {
     ...query,

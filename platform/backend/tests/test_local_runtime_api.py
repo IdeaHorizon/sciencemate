@@ -1150,6 +1150,13 @@ async def test_run_and_harness_events_are_visible_before_model_turn_finishes(
         headers=_headers(researcher),
     )
     project = (await client.get("/api/v1/projects/", headers=_headers(researcher))).json()[0]
+    # The final assertion inspects the checkpoint before manual publication.
+    async with factory() as db:
+        config = await db.scalar(
+            select(ProjectConfig).where(ProjectConfig.project_id == project["id"])
+        )
+        config.operation_mode = OperationMode.ASSISTED
+        await db.commit()
     conversation = await client.post(
         f"/api/v1/projects/{project['id']}/sessions",
         headers=_headers(researcher),
@@ -1833,6 +1840,13 @@ async def test_conversation_creates_durable_run_events_and_project_file(runtime_
     researcher = await _token(client, "researcher@atrium.local")
     projects = await client.get("/api/v1/projects/", headers=_headers(researcher))
     project_id = projects.json()[0]["id"]
+    # This scenario inspects the staged changes before publishing by hand.
+    async with factory() as db:
+        config = await db.scalar(
+            select(ProjectConfig).where(ProjectConfig.project_id == project_id)
+        )
+        config.operation_mode = OperationMode.ASSISTED
+        await db.commit()
     conversation = await client.post(
         f"/api/v1/projects/{project_id}/sessions",
         headers=_headers(researcher),
@@ -2145,7 +2159,8 @@ async def test_the_explicit_interrupt_endpoint_says_why_it_cannot_deliver(
 
 
 @pytest.mark.asyncio
-async def test_autonomous_project_publishes_qualified_completed_run(runtime_client) -> None:
+@pytest.mark.parametrize("mode", [OperationMode.AUTONOMOUS, OperationMode.UNATTENDED])
+async def test_autonomous_project_publishes_qualified_completed_run(runtime_client, mode) -> None:
     client, factory = runtime_client
     researcher = await _token(client, "researcher@atrium.local")
     projects = await client.get("/api/v1/projects/", headers=_headers(researcher))
@@ -2155,7 +2170,7 @@ async def test_autonomous_project_publishes_qualified_completed_run(runtime_clie
             select(ProjectConfig).where(ProjectConfig.project_id == project_id)
         )
         assert config is not None
-        config.operation_mode = OperationMode.AUTONOMOUS
+        config.operation_mode = mode
         await db.commit()
 
     conversation = await client.post(

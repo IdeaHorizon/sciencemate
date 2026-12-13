@@ -6,8 +6,11 @@ import { resolveActiveTab } from "./panel-tabs.ts";
 import {
   fileTabId,
   fileTabsForProject,
-  RESEARCH_TAB_ID,
+  FILES_TAB_ID,
+  MEMORY_TAB_ID,
   OUTPUTS_TAB_ID,
+  PROGRESS_TAB_ID,
+  RESEARCH_TAB_ID,
   useWorkspacePanel,
 } from "../../../stores/workspace-panel.ts";
 
@@ -64,6 +67,22 @@ test("closing a preview opened from outputs returns to outputs without closing t
   closeTab(fileTabId(tab("paper/main.pdf")));
   assert.equal(useWorkspacePanel.getState().activeTabId, OUTPUTS_TAB_ID);
   assert.equal(useWorkspacePanel.getState().open, true);
+});
+
+test("files, progress, and memory drawer tabs resolve and toggle cleanly without leaving the session", () => {
+  assert.equal(resolveActiveTab(FILES_TAB_ID, { hasResearch: true, hasFiles: true, fileIds: [] }), FILES_TAB_ID);
+  assert.equal(resolveActiveTab(PROGRESS_TAB_ID, { hasResearch: true, hasProgress: true, fileIds: [] }), PROGRESS_TAB_ID);
+  assert.equal(resolveActiveTab(MEMORY_TAB_ID, { hasResearch: true, hasMemory: true, fileIds: [] }), MEMORY_TAB_ID);
+  assert.equal(resolveActiveTab(FILES_TAB_ID, { hasResearch: true, hasFiles: false, fileIds: [] }), RESEARCH_TAB_ID);
+
+  useWorkspacePanel.getState().toggleTab(FILES_TAB_ID);
+  assert.equal(useWorkspacePanel.getState().open, true);
+  assert.equal(useWorkspacePanel.getState().activeTabId, FILES_TAB_ID);
+  useWorkspacePanel.getState().toggleTab(FILES_TAB_ID);
+  assert.equal(useWorkspacePanel.getState().open, false);
+  useWorkspacePanel.getState().toggleTab(MEMORY_TAB_ID);
+  assert.equal(useWorkspacePanel.getState().open, true);
+  assert.equal(useWorkspacePanel.getState().activeTabId, MEMORY_TAB_ID);
 });
 
 // ── store ───────────────────────────────────────────────────────────────

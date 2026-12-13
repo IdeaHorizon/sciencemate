@@ -245,6 +245,7 @@ def _archive_projection(ctx, reference=None, target=None, *, retain_exchange=Tru
     """
     from . import summarizer as sm
     from .conversation_store import unresolved_tool_calls
+    from .tool_call_cache import is_cacheable
 
     original = ctx.messages
     reference = reference or sm._context_view_of(ctx.state).archive_history(original, turn=ctx.turn)
@@ -323,7 +324,13 @@ def _archive_projection(ctx, reference=None, target=None, *, retain_exchange=Tru
                    if m is exchange[0] or id(m) not in exchange_ids]
         projected, _, _ = _archive_projection(replace(ctx, messages=smaller), reference, target,
                                               retain_exchange=False)
-        if sm.estimate_tokens(projected) < sm.estimate_tokens(best):
+        # A bounded read is already a page. Replacing it with a reference when
+        # protected inputs alone exceed the budget creates a read/archive loop.
+        # Still archive a large exchange or one whose removal makes the view fit.
+        if (sm.estimate_tokens(projected) < sm.estimate_tokens(best)
+                and (sm.estimate_tokens(projected) <= target
+                     or sm.estimate_tokens(exchange) > target
+                     or not all(m.name and is_cacheable(m.name) for m in exchange[1:]))):
             best = projected
     return best, reference, None if best is not original else "only_protected_messages"
 
@@ -333,6 +340,12 @@ def research_state_snapshot(harness, state):
     from . import research_state_reader
     from . import summarizer as sm
 
+    if getattr(state, "node_type", None) == "_orchestrator" and "situation_router" in (getattr(harness, "loop_hooks", None) or []):
+        from .loop_hooks_builtin import current_situation_notice
+        _, body = current_situation_notice(state)
+        notice = framework_notice(body)
+        notice.context_slot = "research_situation"
+        return notice
     if not callable(getattr(state, "artifact_versions", None)):
         return None
     try:
@@ -387,7 +400,8 @@ def _refresh_derived_state(state, messages, turn, *, harness=None):
     if harness is not None:
         research = research_state_snapshot(harness, state)
         if research is not None:
-            result = [m for m in result if not (is_framework_notice(m) and m.context_slot == "research_state")]
+            result = [m for m in result if not (is_framework_notice(m) and
+                      m.context_slot in {"research_state", "research_situation"})]
             result.append(research)
     return result
 

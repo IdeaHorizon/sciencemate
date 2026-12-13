@@ -22,7 +22,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from core.pause import find_child_state, list_active_runs
+from core.pause import active_children, belongs_to, find_child_state
 from core.tool_registry import ToolDefinition, register_tool
 
 # ── "找不到 child_run_id" 要说清是哪一种找不到 ───────────────────────────
@@ -35,14 +35,25 @@ from core.tool_registry import ToolDefinition, register_tool
 def _child_disk_status(state, child_run_id: str) -> tuple[str, str]:
     """(kind, 人话说明)。kind ∈ unknown / finished / interrupted。"""
     try:
-        transcript = Path(state.root).parent / child_run_id / "transcript.jsonl"
+        base = Path(state.root).parent.resolve()
+        directory = (base / child_run_id).resolve()
+        if directory.parent != base or directory.name != child_run_id:
+            return ("unknown", "本会话没有这个 run。")
+        transcript = directory / "transcript.jsonl"
         if not transcript.is_file():
             return ("unknown", "本会话磁盘上没有这个 run 目录 —— 多半是 run id 记错了。")
         finished = False
+        owned = not getattr(state, "session_id", None)
         with transcript.open(encoding="utf-8") as fh:
             for line in fh:
+                if '"run_start"' in line and getattr(state, "session_id", None):
+                    birth = json.loads(line)
+                    owned = (birth.get("session_id") == state.session_id and birth.get("project_id") == state.project_id
+                             and birth.get("parent_run_id") == state.run_id)
                 if '"run_end"' in line:
                     finished = True
+        if not owned:
+            return ("unknown", "本会话没有这个 run。")
         if finished:
             return ("finished",
                     "该 run **已经结束**（transcript 里有 run_end）。registry 只登记在跑的 run，"
@@ -57,7 +68,7 @@ def _child_disk_status(state, child_run_id: str) -> tuple[str, str]:
 
 def _missing_child_error(state, child_run_id: str) -> dict:
     kind, detail = _child_disk_status(state, child_run_id)
-    active = [r.run_id for r in list_active_runs()]
+    active = [r.run_id for r in active_children(state)]
     return {
         "status": "error",
         "error": (
@@ -81,15 +92,31 @@ async def _inject_into_node(
     child_state = find_child_state(child_run_id)
     if child_state is None:
         return _missing_child_error(state, child_run_id)
+    if child_state is not state and not belongs_to(state, child_state):
+        return dict(status="error", error="Requested child is outside this execution.")
 
+    from core.session_inbox import current_interjection
+    origin = current_interjection.get()
+    human = {}
+    if origin and origin[0] is state:
+        if child_state.session_id != state.session_id:
+            return {"status": "error", "error": "This child belongs to a different session."}
+        human = {"user_message_id": origin[1], "user_text": origin[2]}
     queue = child_state.hook_state.setdefault("injected_messages", [])
-    queue.append({
+    notice = {
+        **human,
         "content": content.strip(),
         "source": source,
         "injected_at": datetime.now(UTC).isoformat(),
         "injected_by_run_id": state.run_id,
         "injected_by_node_type": state.node_type,
-    })
+    }
+    if human:
+        from core.research_intake import record_forwarded_question
+        record_forwarded_question(state, origin[1], origin[2], child_state.node_type)
+        child_state.append_transcript("research_message_forwarded", dispatch_id=child_state.parent_dispatch_id,
+                                      notice=notice)
+    queue.append(notice)
     state.append_transcript(
         "inject_into_node",
         child_run_id=child_run_id,
@@ -116,6 +143,8 @@ async def _cancel_node(
     child_state = find_child_state(child_run_id)
     if child_state is None:
         return _missing_child_error(state, child_run_id)
+    if child_state is not state and not belongs_to(state, child_state):
+        return dict(status="error", error="Requested child is outside this execution.")
 
     from core import cancellation
     cancellation.request(child_state, reason=reason.strip(),
@@ -138,7 +167,7 @@ async def _cancel_node(
 # ── list_active_child_runs（辅助查询）────────────────────────────────────────
 
 async def _list_active_child_runs(*, state, **_) -> dict:
-    runs = list_active_runs()
+    runs = active_children(state)
     return {
         "status": "success",
         "active_runs": [
@@ -239,6 +268,8 @@ async def _peek_child_progress(*, state, child_run_id: str, n: int = 12, **_) ->
     child_state = find_child_state(child_run_id)
     if child_state is None:
         return _missing_child_error(state, child_run_id)
+    if child_state is not state and not belongs_to(state, child_state):
+        return dict(status="error", error="Requested child is outside this execution.")
 
     events = _tail_transcript_events(child_state.transcript_path, n)
     pace = _pace_summary(events)
@@ -263,19 +294,13 @@ async def _peek_child_progress(*, state, child_run_id: str, n: int = 12, **_) ->
     else:
         hint = ""
 
-    # 长 tool_call 期间 transcript 静默（事件要等工具返回才落）——这时唯一诚实
-    # 的活性信号是 workspace 输出在不在长。15 小时僵死事故里 orchestrator 每次
-    # 检查只看 transcript，只能得出"没动静"。
+    from core import work_progress
     ws_files = _workspace_activity(child_state)
     ws_note = ""
-    if pace.get("last_event") == "tool_call":
+    if pace.get("last_event") in ("tool_call", "tool_long_running", "job_wait_started", "work_progress"):
         ws_note = (
-            "最后一条是 `tool_call` —— 子节点正在一次工具调用**内部**"
-            "（编译/下载/训练/HPC 作业可合法跑数小时～数天，期间 transcript "
-            "静默是正常的）。像科学家盯集群作业那样判断它：看上面 "
-            "workspace_recent_files 里输出文件在不在长；用你自己的 shell "
-            "看命令里写的日志尾部（时间戳在不在推进、有没有 error/nan/OOM、"
-            "吞吐合不合理）。**输出在长就继续等**；输出停了很久才考虑干预。")
+            "作业活动、耗时和文件变化只能说明执行情况。阶段结果由作业报告，"
+            "需对照原始证据。没有阶段结果时，内部进展未知。")
 
     return {
         "status": "success",
@@ -288,6 +313,7 @@ async def _peek_child_progress(*, state, child_run_id: str, n: int = 12, **_) ->
         "pace": pace,
         "waiting_on_model": waiting,
         "workspace_recent_files": ws_files,
+        **work_progress.report(work_progress.latest(child_state)),
         **({"long_tool_call_note": ws_note} if ws_note else {}),
         "note": (
             "这是 child 自己 transcript 的最近事件，不是完整历史；"
@@ -351,7 +377,7 @@ def _workspace_activity(child_state, top: int = 8) -> list[dict]:
 
 
 
-_RC_ACTIONS = ("inject", "cancel", "list_active", "progress", "jobs", "answer")
+_RC_ACTIONS = ("inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later")
 
 
 async def _runtime_control(
@@ -364,6 +390,8 @@ async def _runtime_control(
     source: str = "orchestrator_relay",
     n: int = 12,
     include_done: bool = False,
+    check_in_seconds: float | None = None,
+    external: bool = False,
     offer_id: str = "",
     choice_id: str = "",
     **_,
@@ -384,6 +412,14 @@ async def _runtime_control(
     这里查**一次**——内层 _inject_into_node / _cancel_node / _peek_child_progress
     不再各自重查。
     """
+    if action == "observe_later":
+        observation = {"external": external, "reason": reasoning}
+        if check_in_seconds is not None:
+            seconds = max(30, min(float(check_in_seconds), 21600))
+            state.hook_state["continuous_check_in_s"] = seconds
+            observation["check_in_seconds"] = seconds
+        state.hook_state["scheduled_observation"] = observation
+        return dict(status="success", observation=observation)
     if action not in ("list_active", "jobs") and not child_run_id:
         return {"status": "error",
                 "error": f"action={action!r} 需要 child_run_id（list_active / jobs 不用）"}
@@ -432,6 +468,7 @@ register_tool(
         workspace_access="none",
         description=(
             "**控制正在跑 / paused 的 child run 的统一入口**。`action` 决定操作：\n\n"
+            "  - `observe_later`：记录已授权作业或外部依赖的下一次检查时间。\n"
             "  - `inject`：注入 system message 到 child 的 message 流。child 下轮\n"
             "    LLM 看到，自调整方向。必填 child_run_id + content。\n"
             "  - `cancel`：中止 child run。child 下轮 turn_start 立刻退出 status='cancelled'。\n"
@@ -463,6 +500,8 @@ register_tool(
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": list(_RC_ACTIONS)},
+                "check_in_seconds": {"type": "number", "description": "observe_later: requested check-in interval in seconds (30 to 21600). An event can wake you earlier."},
+                "external": {"type": "boolean", "description": "observe_later: waiting on an external dependency. Describe it in reasoning."},
                 "offer_id": {"type": "string", "description": "answer：当前待答问题的 offer_id。"},
                 "choice_id": {
                     "type": "string",
@@ -499,3 +538,29 @@ register_tool(
     ),
     _runtime_control,
 )
+
+
+from core.coordinator_tools import GROUPS as _TOOL_GROUPS
+
+
+async def _discover_tools(state, group):
+    from core.loader import load_harness
+    from core.tool_registry import list_tools_for_node
+    granted = list_tools_for_node(state.node_type, load_harness(state.node_type).tools, state=state)
+    names = [tool.name for tool in granted if tool.name in _TOOL_GROUPS.get(group, ())]
+    if names:
+        groups = state.hook_state.setdefault("_coordinator_tool_groups", [])
+        if group not in groups:
+            groups.append(group)
+    result = dict(status="success", available=names)
+    if group in {"project", "connections"}:
+        from core.context_engine import _platform_capability_section
+        result["platform_capabilities"] = _platform_capability_section()
+    return result
+
+
+register_tool(ToolDefinition(
+    name="discover_tools", allowed_node_types=["_orchestrator"], workspace_access="none",
+    description="Mount one capability family for this conversation. Returned tools can be called on the next request. workspace: compute, extract or search files; sources: fetch, read, register or freeze evidence; project: project status, parallel work and tasks; connections: manage resource bindings.",
+    parameters_schema={"type": "object", "properties": {"group": {"type": "string", "enum": list(_TOOL_GROUPS)}}, "required": ["group"]},
+), _discover_tools)

@@ -29,6 +29,19 @@ def _decision(recommended_index: int = 1) -> PauseEvent:
 
 
 @pytest.mark.asyncio
+async def test_switch_to_unattended_releases_a_live_manual_prompt():
+    state = chat_mod.ChatState()
+    pause_driver.set_auto_approve(False, policy="assisted")
+    event = PauseEvent(question="Choose a goal", metadata={"needs_a_person": "Missing goal"})
+    pending = asyncio.create_task(chat_mod._ask_pause_via_queue(event, state))
+    await asyncio.wait_for(state.paused.wait(), timeout=1)
+    pause_driver.set_auto_approve(True, policy="unattended")
+    state.recheck_pending()
+    assert isinstance(await asyncio.wait_for(pending, timeout=1), pause_driver.Unanswered)
+    assert not state.paused.is_set() and state.pause_answer_queue.empty()
+
+
+@pytest.mark.asyncio
 async def test_chat_queue_auto_approves_recommended_decision(monkeypatch):
     """Queue-backed chat pauses must honor the reviewer's recommendation."""
     pause_driver.set_auto_approve(True)

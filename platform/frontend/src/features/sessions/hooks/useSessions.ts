@@ -9,6 +9,8 @@ import { pushError, pushSuccess } from "@/stores/notification";
 import {
   archiveProjectSession,
   createProjectSession,
+  deleteProjectSession,
+  forkProjectSession,
   getProjectSession,
   getSessionChangeSet,
   getSessionProjectTree,
@@ -18,6 +20,7 @@ import {
   publishSessionChanges,
   renameProjectSession,
   resolveSessionConflict,
+  restoreProjectSession,
   type SessionDataMode,
 } from "../api/session-repository";
 import { invalidateSessionAfterTerminal } from "../lib/session-terminal-invalidation";
@@ -49,6 +52,10 @@ export function useSession(projectId: string, sessionId: string, mode: SessionDa
   return useQuery({
     queryKey: qk.session(projectId, sessionId, mode),
     queryFn: () => getProjectSession(projectId, sessionId, lang, user, mode),
+    refetchOnWindowFocus: mode === "api" ? "always" : false,
+    refetchInterval: (q) => mode === "api" && (
+      q.state.data?.execution.phase === "alive" || q.state.data?.scienceGoal?.status === "running"
+    ) ? 3_000 : false,
   });
 }
 
@@ -57,6 +64,9 @@ export function useSessionMessages(projectId: string, sessionId: string, mode: S
   return useQuery({
     queryKey: qk.sessionMessages(projectId, sessionId, mode),
     queryFn: () => listSessionMessages(projectId, sessionId, lang, mode),
+    refetchInterval: (q) => mode === "api" && q.state.data?.some(message =>
+      ["queued", "recorded", "delivered", "awaiting_read", "processing"].includes(message.inputStatus ?? "")
+    ) ? 2_000 : false,
   });
 }
 
@@ -134,6 +144,31 @@ export function useSessionMutations(projectId: string) {
     },
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "归档失败", en: "Could not archive session" })),
   });
+  const restore = useMutation({
+    mutationFn: (sessionId: string) => restoreProjectSession(projectId, sessionId),
+    onSuccess: () => {
+      void invalidate();
+      pushSuccess(t({ zh: "会话已恢复", en: "Session restored" }));
+    },
+    onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "恢复会话失败", en: "Could not restore session" })),
+  });
+  const fork = useMutation({
+    mutationFn: ({ sessionId, title }: { sessionId: string; title?: string }) =>
+      forkProjectSession(projectId, sessionId, { title, forkWorkspace: true }),
+    onSuccess: () => {
+      void invalidate();
+      pushSuccess(t({ zh: "已分叉出新的独立研究会话", en: "Forked into a new independent session" }));
+    },
+    onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "分叉会话失败", en: "Could not fork session" })),
+  });
+  const remove = useMutation({
+    mutationFn: (sessionId: string) => deleteProjectSession(projectId, sessionId, true),
+    onSuccess: () => {
+      void invalidate();
+      pushSuccess(t({ zh: "会话已永久删除", en: "Session permanently deleted" }));
+    },
+    onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "删除会话失败", en: "Could not delete session" })),
+  });
   const publish = useMutation({
     mutationFn: ({ sessionId, message }: { sessionId: string; message?: string }) =>
       publishSessionChanges(projectId, sessionId, message),
@@ -159,5 +194,5 @@ export function useSessionMutations(projectId: string) {
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "解决冲突失败", en: "Could not resolve the conflict" })),
     onSettled: () => invalidateRevisionState(),
   });
-  return { create, rename, archive, publish, resolveConflict };
+  return { create, rename, archive, restore, fork, remove, publish, resolveConflict };
 }

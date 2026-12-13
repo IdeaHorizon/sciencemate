@@ -243,7 +243,7 @@ def remove_edges_by_curator_run(state: State, curator_run_id: str) -> int:
 
 def propagate_refutation(state: State, refuted_claim_id: str,
                           curator_run_id: str | None = None,
-                          max_depth: int = 5) -> list[str]:
+                          max_depth: int = 5, *, reason: str = "refuted") -> list[str]:
     """当 claim X 被标记为 refuted，沿 dependents 边向下游 BFS，把所有
     依赖 X 的 claim 标 status=needs_review。
 
@@ -271,6 +271,9 @@ def propagate_refutation(state: State, refuted_claim_id: str,
             if rec is None:
                 continue
             cur_status = rec.get("status", "provisional")
+            if cur_status == "needs_review":
+                queue.append((dep_id, depth + 1))
+                continue
             if cur_status not in ("provisional", "validated"):
                 continue   # 已经 refuted/superseded 的不动
 
@@ -279,7 +282,7 @@ def propagate_refutation(state: State, refuted_claim_id: str,
                     "claims", dep_id,
                     status_change={"to_status": "needs_review"},
                     reasoning=(
-                        f"上游 claim {current_id} 被 refute；按依赖图沿 depends_on "
+                        f"上游 claim {current_id} 的依据变更（{reason}）；按依赖图沿 depends_on "
                         f"传播 needs_review。深度 {depth+1}。"
                     ),
                     curator_run_id=curator_run_id,

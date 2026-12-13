@@ -26,6 +26,17 @@ export type PanelFileTab = {
 /** 「研究进程」那一栏的固定 id。它由会话页提供内容，别的页面没有它。 */
 export const RESEARCH_TAB_ID = "research";
 export const OUTPUTS_TAB_ID = "outputs";
+export const FILES_TAB_ID = "files";
+export const PROGRESS_TAB_ID = "progress";
+export const MEMORY_TAB_ID = "memory";
+
+const CONTENT_TABS = new Set([
+  RESEARCH_TAB_ID,
+  OUTPUTS_TAB_ID,
+  FILES_TAB_ID,
+  PROGRESS_TAB_ID,
+  MEMORY_TAB_ID,
+]);
 
 export function fileTabId(tab: PanelFileTab): string {
   return `file:${tab.projectId}:${tab.sessionId}:${tab.path}`;
@@ -40,6 +51,8 @@ type WorkspacePanelStore = {
   openFile: (tab: PanelFileTab) => void;
   closeTab: (id: string) => void;
   activate: (id: string) => void;
+  /** 点击已激活的面板标签时收起右栏，否则打开并切换到该标签。 */
+  toggleTab: (id: string) => void;
   /** 打开右栏并停在「研究进程」。 */
   openResearch: () => void;
   toggle: () => void;
@@ -81,8 +94,17 @@ export const useWorkspacePanel = create<WorkspacePanelStore>((set) => ({
 
   activate: (id) => set((state) => ({
     open: true, activeTabId: id,
-    returnTabId: id === RESEARCH_TAB_ID || id === OUTPUTS_TAB_ID ? id : state.returnTabId,
+    returnTabId: CONTENT_TABS.has(id) ? id : state.returnTabId,
   })),
+  toggleTab: (id) => set((state) => (
+    state.open && state.activeTabId === id
+      ? { open: false }
+      : {
+          open: true,
+          activeTabId: id,
+          returnTabId: CONTENT_TABS.has(id) ? id : state.returnTabId,
+        }
+  )),
   openResearch: () => set({ open: true, activeTabId: RESEARCH_TAB_ID, returnTabId: RESEARCH_TAB_ID }),
   toggle: () => set((state) => ({ open: !state.open })),
   close: () => set({ open: false }),

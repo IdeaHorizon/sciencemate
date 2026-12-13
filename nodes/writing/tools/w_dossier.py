@@ -181,8 +181,15 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
     # validate_figure_record —— 伪造的记录、指纹对不上、铸完又被换过的图文件不当真图用：
     # 图题不收、文件不进清单，原因（哪张、哪道检查、怎么修）进 withheld_figures 摆给模型。
     from shared.lib.publication_figures import audit_figure_files
+    verified_figure_paths: set[str] = set()
     try:
-        refused = audit_figure_files(root, [p.relative_to(root).as_posix() for p in candidates]).refused
+        audit = audit_figure_files(root, [p.relative_to(root).as_posix() for p in candidates])
+        refused = audit.refused
+        verified_figure_paths = {
+            str(item.get("path") or "").replace("\\", "/")
+            for item in (audit.current_files or [])
+            if isinstance(item, dict) and item.get("path")
+        }
         withheld = [f.as_dict() for f in refused.values()]
     except Exception as exc:  # noqa: BLE001 —— 核不成不许让卷宗读不出来；收尾时框架再核一次
         refused, withheld = {}, [{"check": "audit_failed", "message": f"图记录完整性没核成（{exc}）：清单里的图未经伪造/指纹校验"}]
@@ -249,8 +256,19 @@ def build_dossier(state: Any, *, force: bool = False) -> dict[str, Any]:
                 used_img.add(n)
                 img_id = f"IMG{n}"
                 figure_ids[rel] = img_id
+            if rel in verified_figure_paths:
+                provenance_kind = "postprocess_verified"
+            elif rel.startswith(("sources/", "materials/")):
+                provenance_kind = "source_upload"
+            elif p.is_relative_to(author_figures) or rel.startswith(("paper/", "writing/")):
+                provenance_kind = "author_local"
+            elif rel.startswith("figures/"):
+                provenance_kind = "postprocess_unverified"
+            else:
+                provenance_kind = "experiment_diagnostic"
             figures.append({"id": img_id, "path": rel, "name": p.name,
                             "format": p.suffix.lower().lstrip("."), "bytes": p.stat().st_size,
+                            "provenance_kind": provenance_kind,
                             "inventory_only": True,
                             "caption": _caption_for(p.stem, figure_captions)})
         else:

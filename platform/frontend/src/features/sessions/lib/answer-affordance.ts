@@ -1,5 +1,6 @@
 import type { ChatPause } from "@/features/chat";
-import type { ResearchSession } from "../types";
+import type { InputTarget } from "@/lib/generated/chat-request";
+import type { ResearchSession, RunExecutionView } from "../types";
 import type { Language } from "../../../shared/i18n/language.ts";
 import { toChatPause } from "./session-presentation.ts";
 
@@ -37,6 +38,19 @@ export type SessionInputPlan =
 
 export function canUseComposer(plan: SessionInputPlan | null): boolean {
   return plan !== null && plan.kind !== "locked";
+}
+
+/** Resolve both buttons against the same turn shown in the composer. */
+export function composerTargets(
+  view: Pick<RunExecutionView, "phase" | "runId">,
+  waitingForInput: boolean,
+  stopping: boolean,
+): { send?: InputTarget; queue?: InputTarget } {
+  const run_id = view.runId;
+  if (!run_id || view.phase !== "alive") return {};
+  if (stopping) return { send: { run_id, mode: "after_stop" } };
+  if (waitingForInput) return {};
+  return { send: { run_id, mode: "steer" }, queue: { run_id, mode: "next" } };
 }
 
 export function sessionInputPlan(input: {

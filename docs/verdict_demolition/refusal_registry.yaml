@@ -28,6 +28,78 @@
 #       probe_toolchain / resource_fetch / run_contract / hooks   共 +7
 #
 entries:
+  - file: core/workspace_files.py
+    class: C
+    why: 文件列表必须用数组传入。
+  - file: core/workspace_files.py
+    class: A
+    why: 输入和输出需是工作区内点名的相对路径。
+  - file: core/workspace_files.py
+    class: A
+    why: 读取前核实文件类型，避免设备或目录成为普通交付。
+  - file: core/workspace_files.py
+    class: B
+    why: 打开的文件身份与起始目录项一致。
+  - file: core/workspace_files.py
+    class: B
+    why: 复制期间原件改变时拒绝发布混合版本。
+  - file: core/workspace_files.py
+    class: A
+    why: 上传原件、正式记录和重定向路径保留原写权限。
+  - file: core/workspace_files.py
+    class: A
+    why: 点名输出必须具有宿主写权限。
+  - file: core/workspace_files.py
+    class: A
+    why: 打开用于发布的目录时核对实际位置。
+  - file: core/workspace_files.py
+    class: B
+    why: 目标父目录在发布期间被替换时保留外部编辑。
+  - file: core/workspace_files.py
+    class: B
+    why: 原子替换前核对目标起始版本。
+  - file: core/workspace_files.py
+    class: A
+    why: 普通项目交付要求同一个已授权项目的协调者身份。
+  - file: core/workspace_files.py
+    class: C
+    why: 工作区参数只描述输入和输出。
+  - file: core/workspace_files.py
+    class: B
+    why: 两个名字指向同一目标时无法独立发布。
+  - file: core/workspace_files.py
+    class: A
+    why: 限定输入的读取边界和文件类型。
+  - file: core/workspace_files.py
+    class: C
+    why: 指名的输入必须实际存在。
+  - file: core/workspace_files.py
+    class: B
+    why: 命令结束后核对输入和目标的起始版本。
+  - file: core/workspace_files.py
+    class: B
+    why: 仅发布命令确实产生的普通输出文件。
+  - file: core/workspace_files.py
+    class: B
+    why: 写事务备份时再次核对原件版本。
+  - file: shared/tools/document_sources.py
+    class: B
+    why: 在读者编辑期间证据改变时保留旧稿并重新打开原件。
+  - file: shared/tools/document_sources.py
+    class: C
+    why: 作者提交核验后的正文应对应当前待出版的读者版本。
+  - file: shared/tools/run_node.py
+    class: B
+    why: >-
+      子节点已返回结构化回执（dispatch_action='reuse_delivery', redispatch_required=false），
+      且自该回执以来没有新的用户修订、产物版本变化、新增 forward_artifact_ids 或结构化
+      review_feedback/新缺陷证据时，拒绝对同一节点进行无新依据的重复重派（#1382）；
+      有真实新证据、用户修订或产物变动时照常放行。
+  - file: shared/tools/run_node.py
+    class: B
+    why: >-
+      最终稿件与论文 PDF 交付（artifact_type='manuscript' 或 paper/writing/ 交付路径）归 Writing 拥有，
+      拒绝将其作为 Experiment 的 deliverable 派发（#1476）；Experiment 仍可正常执行环境核验与依赖准备。
   - file: shared/tools/library/tasks.py
     class: B
     why: 显式选择计划建议时，缺失映射或互相冲突的版本不能据以重建合同；返回该建议的具体待核事项，普通研究仍可继续。
@@ -2560,6 +2632,9 @@ entries:
     class: C
     why: "The declared delivery outcome must be a supported value."
   - file: nodes/data/tools/deliver.py
+    class: C
+    why: "The declared delivery_kind must be a supported data_handoff.v1 vocabulary value (#1189)."
+  - file: nodes/data/tools/deliver.py
     class: A
     why: "A Data delivery cannot write outside the Data workspace."
   - file: nodes/data/tools/deliver.py
@@ -2858,3 +2933,39 @@ entries:
   - file: nodes/writing/tools/w_render.py
     class: A
     why: "Literal PDF passage search bounds both the number and length of the requested phrases."
+  - file: shared/tools/library/memory_tools.py
+    class: B
+    why: "A project goal revision must cite the user commission bound to this turn."
+  - file: shared/tools/library/memory_tools.py
+    class: B
+    why: "A concurrent edit to the durable project goal requires re-reading its current value."
+  - file: shared/tools/document_sources.py
+    class: B
+    why: "A portable source index requires an actual project workspace."
+  - file: shared/tools/document_sources.py
+    class: B
+    why: "Disclose an unresolved source snapshot or unauthorized destination rather than returning an invented link."
+  - file: shared/tools/document_sources.py
+    class: C
+    why: "Publishing requires an active editing target and nonempty text."
+  - file: shared/tools/document_sources.py
+    class: B
+    why: "Changing a working file invalidates the version used for reader editing."
+  - file: shared/tools/document_sources.py
+    class: B
+    why: "A newer scientific assessment must be read before publishing over its identity."
+  - file: shared/tools/library/runtime_control.py
+    class: B
+    why: "Forward human text only from the current authenticated session interjection."
+  - file: core/managed_command.py
+    class: A
+    why: "A read-only shell has no writable root or persistent job authority."
+  - file: shared/tools/builtin.py
+    class: A
+    why: "A detached process cannot retain a disposable staging directory after the publish transaction."
+  - file: core/tool_registry.py
+    class: A
+    why: "科学增强目标已暂停或结束，用户撤回了继续执行的授权，派发前阻止新的工具调用。"
+  - file: core/tool_registry.py
+    class: B
+    why: "科学增强目标的版本已变更，旧版本下生成的调用不能作为新版本的执行记录。须先读取最新约束。"

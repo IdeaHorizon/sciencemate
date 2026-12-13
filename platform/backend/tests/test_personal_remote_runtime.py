@@ -293,6 +293,37 @@ async def test_project_is_visible_when_creation_is_acknowledged(runtime_client):
     assert response.status_code == 201, response.text
 
 
+async def test_session_is_visible_when_creation_is_acknowledged(runtime_client):  # noqa: F811
+    from sqlalchemy import select
+
+    from app.main import app
+    from app.models.execution import SessionProjection
+
+    client, factory = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    project = await client.post("/api/v1/projects/", headers=headers, json={"name": "Session visibility"})
+    assert project.status_code == 201, project.text
+    project_id = project.json()["id"]
+
+    async def observe_response(scope, receive, send):
+        async def observe(message):
+            if message["type"] == "http.response.start" and message["status"] == 201:
+                async with factory() as reader:
+                    assert await reader.scalar(
+                        select(SessionProjection.session_id).where(SessionProjection.project_id == project_id)
+                    )
+            await send(message)
+
+        await app(scope, receive, observe)
+
+    transport = httpx.ASGITransport(app=observe_response)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as observed:
+        response = await observed.post(
+            f"/api/v1/projects/{project_id}/sessions", headers=headers, json={"title": "Read immediately"}
+        )
+    assert response.status_code == 201, response.text
+
+
 async def test_project_recommendations_read_context_over_real_ssh_without_moving_the_project(
     ssh_server, real_backend, monkeypatch,
 ):

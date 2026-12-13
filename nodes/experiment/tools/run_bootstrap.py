@@ -533,7 +533,11 @@ def one_page(state: Any, established: dict[str, Any]) -> str:
     if inputs.get("mode") == "revise":
         lines[2] = "## 原任务（返修依据）"
         lines += ["", "## 本轮返修范围"]
-        for key, label in (("reviewer_feedback", "评审反馈"), ("human_directive", "本轮指示")):
+        for key, label in (
+            ("reviewer_feedback", "评审反馈"),
+            ("orchestrator_reasoning", "编排方返修依据（非用户指令）"),
+            ("human_directive", "本轮指示"),
+        ):
             value = inputs.get(key)
             if isinstance(value, str) and value.strip():
                 lines.append(f"- {label}：{value}")

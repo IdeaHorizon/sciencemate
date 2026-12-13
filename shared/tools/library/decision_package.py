@@ -1802,8 +1802,9 @@ def record_decision_answer(
     # 把这一轮总结成"reviewer 指出维度混淆，需同维对照"）。
     # 挂到 entry 上，`_execute_authorized_action` 才够得着。
     entry["human_note"] = str(getattr(outcome, "note", "") or "") if decided_by == "human" else ""
-    if decided_by == "orchestrator":
-        entry["orchestrator_reasoning"] = outcome.note
+    entry["orchestrator_reasoning"] = (
+        str(getattr(outcome, "note", "") or "") if decided_by == "orchestrator" else ""
+    )
     # #761：决策附言是**用户的话**，和开题原文同级。此前它只走
     # `human_directive` 送给被打回的那一个节点；reviewer 做 provenance 对账时的
     # 「用户权威原文」只有开题 brief，于是附言里给的数字（阈值 0.02、种子数）

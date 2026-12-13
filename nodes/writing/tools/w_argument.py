@@ -9,6 +9,8 @@ def argument_guidance(document_kind: str) -> str:
     common = (
         "显式多问与必达项以用户请求为准；聚焦不能授权删去用户要求。必要且相互依赖的子问可以共同支撑论证，"
         "不规定问题数量，也不规定每题独立一节。不擅改上游研究记录、注册终态或原始证据。"
+        "拆分、合并或重编上游研究问题编号（如 Q1–Q5）时，在 outline.question_crosswalk 声明来源映射与计数口径，"
+        "不将既有编号静默复用于不同上游问题，并确保各章节表格分题计数一致。"
         "发现摘要或已有结论与原件冲突时，以可核查证据为依据，如实修订稿件解释并请求Analysis复核；"
         "不为服从旧状态标签而保留错误主张。需要新研究时遵守用户范围并明确委派。"
     )
@@ -51,6 +53,11 @@ def argument_context(brief: dict, outline: dict | None) -> str:
     if plan.get("question_coverage"):
         rows.append(
             "## 明确问题的稿件位置\n" + json.dumps(plan["question_coverage"], ensure_ascii=False)
+        )
+    if plan.get("question_crosswalk"):
+        rows.append(
+            "## 问题编号映射（question_crosswalk：拆分/合并/重编与计数口径）\n"
+            + json.dumps(plan["question_crosswalk"], ensure_ascii=False)
         )
     return "\n\n".join(rows)
 
@@ -118,4 +125,70 @@ def focus_problems(brief: dict, outline: dict, known_ids: set[str]) -> list[str]
                 f"用户明确要求的 {identity} 须指向实际提纲部件 part；"
                 "附录回答须有 appendix 部件，不能只留位置承诺"
             )
+    crosswalk = outline.get("question_crosswalk")
+    if crosswalk is not None:
+        if not isinstance(crosswalk, list):
+            problems.append("question_crosswalk 必须是对象列表")
+        else:
+            valid_mappings = {"identity", "renumber", "split", "merge", "dropped"}
+            all_sources: set[str] = set()
+            seen_paper_ids: dict[str, str] = {}
+            parsed_entries: list[dict] = []
+            for idx, entry in enumerate(crosswalk, start=1):
+                if not isinstance(entry, dict):
+                    problems.append(f"question_crosswalk[{idx}] 必须是对象")
+                    continue
+                mapping = entry.get("mapping")
+                if mapping not in valid_mappings:
+                    problems.append(
+                        f"question_crosswalk[{idx}].mapping 必须是 identity/renumber/split/merge/dropped"
+                    )
+                    continue
+                src_ids = entry.get("source_ids")
+                if not isinstance(src_ids, list) or not src_ids or any(
+                    not isinstance(s, str) or not s.strip() for s in src_ids
+                ):
+                    problems.append(f"question_crosswalk[{idx}].source_ids 必须是非空字符串列表")
+                    continue
+                clean_sources = [s.strip() for s in src_ids]
+                all_sources.update(clean_sources)
+                paper_id = str(entry.get("paper_id") or "").strip()
+                if mapping != "dropped" and not paper_id:
+                    problems.append(f"question_crosswalk[{idx}] 非 dropped 项必须提供 paper_id")
+                    continue
+                part_ref = entry.get("part")
+                if mapping != "dropped" and part_ref is not None and part_ref not in part_ids:
+                    problems.append(
+                        f"question_crosswalk[{idx}] ({paper_id}) 的 part={part_ref!r} 不在提纲部件中"
+                    )
+                if mapping == "identity" and clean_sources != [paper_id]:
+                    problems.append(
+                        f"question_crosswalk[{idx}] mapping='identity' 时 source_ids 必须与 paper_id ({paper_id}) 一致"
+                    )
+                if paper_id and mapping != "dropped":
+                    if paper_id in seen_paper_ids and mapping != "merge":
+                        problems.append(
+                            f"question_crosswalk 中 paper_id={paper_id!r} 重复声明；合并请使用单条 mapping='merge'"
+                        )
+                    seen_paper_ids[paper_id] = mapping
+                parsed_entries.append({
+                    "index": idx,
+                    "paper_id": paper_id,
+                    "source_ids": clean_sources,
+                    "mapping": mapping,
+                    "reason": str(entry.get("reason") or "").strip(),
+                    "counting_basis": str(entry.get("counting_basis") or "").strip(),
+                })
+            for item in parsed_entries:
+                pid = item["paper_id"]
+                if not pid or item["mapping"] == "dropped":
+                    continue
+                if pid in all_sources and pid not in item["source_ids"]:
+                    if item["mapping"] not in {"renumber", "split", "merge"} or not (
+                        item["reason"] or item["counting_basis"]
+                    ):
+                        problems.append(
+                            f"question_crosswalk[{item['index']}] 的 paper_id={pid!r} 复用了其他上游问题编号"
+                            f"（实际来源 {item['source_ids']}），须显式声明 mapping='renumber|split|merge' 并写明 reason 或 counting_basis"
+                        )
     return problems

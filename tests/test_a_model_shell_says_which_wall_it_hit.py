@@ -69,7 +69,7 @@ def test_the_orchestrator_has_a_routing_rule_for_acquisition() -> None:
     """光有能力不够 —— 得有一条规则说这件事该交给谁。"""
     from core.loader import load_harness
 
-    rules = "\n".join(load_harness("_orchestrator").rules)
-    assert "fetch_resource" in rules
-    assert "别自己 curl" in rules
-    assert "web_fetch" in rules, "只读网页那条出口也要写明，否则会被一并推给 experiment"
+    from core.coordinator_tools import CORE, GROUPS
+    assert "discover_tools" in CORE
+    assert "web_fetch" in GROUPS["sources"]
+    assert "run_node" in load_harness("_orchestrator").tools

@@ -18,9 +18,9 @@ HELP = """\
   /attach <path>           把本地文件交进项目工作区 sources/（模型每轮自动看到）
   /answer <text>           答复正在等输入的后台子节点（后台 run pause 时用）
   /btw <text>              软注入：作为 system message 插到下一轮 LLM 之前
-  /autonomy <档>           切档位：assisted（需要用户判断时再问）| autonomous（只在高危点停）
-                           | continuous（预授权全部高危类别，不停）。与 UI 三档同一份词表。
-  /continuous on|off       切**自动续轮**（跑完一轮自己接着跑）；on 会把档位一并提到 continuous
+  /autonomy <档>           assisted（关键决策询问）| autonomous（独立审核）| unattended（无人值守）
+                           兼容旧参数 continuous（预授权全部高危类别）。
+  /continuous on|off       切换自动续轮，保留现有审批模式与授权范围
   /skip-dreaming           跳过本次 dreaming pending
   /help                    显示这段说明
 
@@ -35,12 +35,10 @@ child 跑的时候你可以继续输入：
   - 已主动 pause（看到 [需要人工输入] 或 decision package 提示）→ 输入直接当 pause 答复
   - /stop → 全部停下
   - /autonomy /continuous /status /btw /attach /answer /skip-dreaming /help
-    跑轮中也能用（child 连环撞高危确认时切 /autonomy continuous 就不用等）；
+    跑轮中也能用；
     /reset /undo 会动运行中状态，只能空闲时用
 
-启动 flag：--continuous 等价于 /autonomy continuous + /continuous on —— 档位提到「连续」
-             （⚠️ 预授权全部高危类别，高危命令不再问人）并持续自动续轮，
-             只有明确 complete / 真正 human-only blocked / user /stop 才停。
+启动参数 --continuous 开启自动续轮，默认无人值守。可用 --autonomy 指定审批档。
 """
 
 
@@ -119,7 +117,7 @@ async def _handle_slash(text: str, state: State, messages: list[LLMMessage]) -> 
         else:
             terminal._emit_above_prompt("（无 project_id —— 没有 dreaming pending 可跳过）")
     elif text.startswith("/autonomy"):
-        # /autonomy assisted|autonomous|continuous —— 与 UI 三档同一份词表。
+        # /autonomy 选择审批策略；continuous 仅兼容旧的全授权显式参数。
         #
         # 这条命令取代了 `/auto_approve` 与 `/bypass`：那两条各自设一个进程全局
         # 开关，然后各自"顺手"把 continuous 也关掉，理由写在提示语里
@@ -130,7 +128,7 @@ async def _handle_slash(text: str, state: State, messages: list[LLMMessage]) -> 
         if len(parts) < 2:
             terminal._emit_above_prompt(
                 f"（当前档位 = {runtime._autonomy_label(state)}；"
-                "用法：/autonomy assisted|autonomous|continuous）"
+                "用法：/autonomy assisted|autonomous|unattended）"
             )
         else:
             arg = parts[1].strip().lower()
@@ -159,15 +157,10 @@ async def _handle_slash(text: str, state: State, messages: list[LLMMessage]) -> 
         else:
             arg = parts[1].strip().lower()
             if arg in ("on", "true", "1", "yes"):
-                # 在自己终端里说"一路跑到底"，意思是两件事都要 —— 但要说出来，
-                # 不能让一条命令悄悄改掉另一件事。
-                runtime._set_autonomy_mode(state, "continuous")
                 runtime._set_continuous_loop(state, True)
                 state.hook_state["continuous_kick_requested"] = True
                 terminal._emit_above_prompt(
-                    "（continuous ON ♾️ —— 自动续轮开启，档位同时提到「连续」"
-                    "（预授权全部高危类别）。顶层回合会自动续接，直到 "
-                    "complete / human-only blocked / /stop。）"
+                    f"（自动续轮开启，审批模式仍为 {runtime._autonomy_label(state)}。）"
                 )
             elif arg in ("off", "false", "0", "no"):
                 runtime._set_continuous_loop(state, False)

@@ -2,10 +2,12 @@ import type { Metadata } from "next";
 import "katex/dist/katex.min.css";
 import "./globals.css";
 import { Providers } from "./providers";
+import brandIcon from "@/shared/brand-icon.png";
 import { PRODUCT_NAME } from "@/shared/brand";
 
 export const metadata: Metadata = {
   title: PRODUCT_NAME,
+  icons: { icon: brandIcon.src },
   description: "Agent-based Scientific Research Platform",
 };
 

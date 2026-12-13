@@ -19,6 +19,7 @@ SOLVER_ALIASES = (
     "GROMACS", "AMBER", "NAMD", "Abaqus", "ANSYS", "COMSOL", "Elmer",
     "SU2", "Code_Aster", "CalculiX", "FEniCS", "MOOSE", "WRF-ARW", "WRF", "WPS",
     "pimpleFoam", "simpleFoam", "icoFoam", "blockMesh", "snappyHexMesh", "Gmsh", "XFOIL",
+    "STAR", "BWA", "GATK", "SAMtools", "Scanpy", "Seurat", "DESeq2", "PLINK", "Nextflow",
 )
 
 
@@ -42,6 +43,8 @@ def discipline_from_solver(text: str) -> str:
         return "cfd"
     if solver in {"wrf-arw", "wrf", "wps"}:
         return "atmospheric_science"
+    if solver in {"star", "bwa", "gatk", "samtools", "scanpy", "seurat", "deseq2", "plink", "nextflow"}:
+        return "biomedical"
     return ""
 
 
@@ -204,6 +207,27 @@ DISCIPLINE_REGISTRY: dict[str, dict[str, Any]] = {
         "typical_dimensions": [2, 3],
         "recommended_solvers": ["COMSOL", "OpenFOAM+CalculiX", "ANSYS", "SU2"],
         "mesh_types": ["hybrid", "conformal_interface", "nonconformal_interface"],
+    },
+    "biomedical": {
+        "label": "生物医学与组学 (Biomedical / Omics)",
+        "keywords": [
+            "fastq", "fasta", "vcf", "bam", "bed", "gtf", "gff", "h5ad",
+            "rnaseq", "scrna", "single_cell", "genome", "genomic", "variant",
+            "clinical", "cohort", "patient", "survival", "biomarker", "gene_expression",
+            "proteomics", "transcriptomics", "metagenomics", "biobank",
+            "测序", "基因组", "转录组", "单细胞", "临床队列", "生存分析", "生物标志物",
+        ],
+        "file_extensions": [".fastq", ".fq", ".fasta", ".fa", ".vcf", ".bed", ".gtf", ".gff", ".bam", ".sam", ".h5ad", ".loom"],
+        "file_signatures": {
+            "VCF": ["##fileformat=VCF"],
+            "SAM": ["@HD", "@SQ"],
+        },
+        "variable_patterns": [
+            r"\bpatient_id\b", r"\bgene_id\b", r"\bensembl\b", r"\bcohort\b",
+        ],
+        "typical_dimensions": [2],
+        "recommended_solvers": ["Scanpy", "Seurat", "DESeq2", "GATK", "STAR", "SAMtools", "PLINK"],
+        "mesh_types": [],
     },
 }
 

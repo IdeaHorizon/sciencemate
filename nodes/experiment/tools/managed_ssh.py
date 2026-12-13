@@ -297,6 +297,8 @@ async def _observe(state: Any, intent: dict, result: dict, max_bytes: int) -> di
             "job_id": result["job_id"],
             "submission_nonce": nonce,
             "resource_id": request["resource_id"],
+            **({"cpu_activity": result["cpu_activity"]}
+               if physical == "running" and isinstance(result.get("cpu_activity"), dict) else {}),
             "stdout": result.get("stdout"),
             "stderr": result.get("stderr"),
         }
@@ -362,6 +364,9 @@ async def _observe(state: Any, intent: dict, result: dict, max_bytes: int) -> di
 
 
 async def _terminal_response(state: Any, intent: dict, terminal: dict, max_bytes: int) -> dict:
+    from core import resource_budget as _resource_budget
+
+    _resource_budget.release(state, job_key=str(intent.get("nonce") or ""))
     request = intent["ssh_request"]
     evidence = (terminal.get("raw") or {}).get("evidence") or {}
     return {
@@ -424,6 +429,11 @@ async def status(
                     tool="cancel_job",
                     text=approval,
                     category="取消真实外部作业",
+                    reusable_scope={
+                        "kind": "cancel_job",
+                        "scheduler": SCHEDULER,
+                        "target": str(identity["resource_id"]),
+                    },
                     preview=approval,
                 )
         try:
@@ -541,7 +551,7 @@ async def submit(
         return blocked
     request = {
         "resource_id": resource_id,
-        "command": "set -o pipefail\n" + command,
+        "command": "set -eo pipefail\n" + command,
         "timeout": timeout,
         "output_paths": paths,
     }
@@ -698,11 +708,31 @@ async def _submit_intent(
                 tool="submit_job",
                 text=approval,
                 category=category,
+                reusable_scope={
+                    "kind": "external_job_submit",
+                    "scheduler": SCHEDULER,
+                    "target": str(request.get("resource_id") or ""),
+                },
                 preview=(
                     f"{approval}\nSSH uses remote account rights. "
                     "The account's usual filesystem and memory permissions apply."
                 ),
             )
+    budget_reserved = False
+    if not previous:
+        from core import resource_budget as _resource_budget
+
+        _exhausted = _resource_budget.reserve(
+            state,
+            job_key=nonce,
+            cores=float(confirmation.get("cores") or 1.0),
+            walltime_hours=float(request.get("timeout") or 0) / 3600.0,
+            disk_bytes=int(confirmation.get("disk_bytes") or 0),
+            source="managed_ssh.submit_job",
+        )
+        if _exhausted is not None:
+            return _exhausted
+        budget_reserved = True
     try:
         context = capture_context(
             state,
@@ -759,6 +789,10 @@ async def _submit_intent(
                 scheduler=SCHEDULER,
                 reason="pre_launch_staging_or_observation_failed",
             )
+        if budget_reserved:
+            from core import resource_budget as _resource_budget
+
+            _resource_budget.release(state, job_key=nonce, aborted=True)
         return _error(
             "ssh_pre_launch_failed", str(exc), job_submitted=False, submission_nonce=nonce
         )

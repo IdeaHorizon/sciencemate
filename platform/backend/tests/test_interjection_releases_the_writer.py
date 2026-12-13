@@ -14,7 +14,8 @@ from app.services.app_events import record_app_event
 from app.services.execution_ingest import ExecutionIngestService, IngestContext
 from app.services.harness_sessions import HarnessSessionStaleError, harness_session_manager
 from app.services.harness_transcript_ingest import ingest_transcript_wrapper
-from app.services.sessions import interject_active_session
+from app.models.user import User
+from app.services.turn_inputs import admit, InputTarget
 from tests import test_local_runtime_api as fixtures
 
 runtime_client = fixtures.runtime_client
@@ -198,15 +199,10 @@ async def test_lost_ack_retains_input_and_observation_without_retry_or_false_rec
     )
     async with factory() as db:
         session = await db.get(SessionProjection, context.session_id)
-        with pytest.raises(HarnessSessionStaleError, match="Acknowledgement lost"):
-            await interject_active_session(
-                db,
-                session=session,
-                text="Observe once.",
-                author_user_id=context.actor_user_id,
-                run_id=context.run_id,
-            )
-        await db.rollback()
+        monkeypatch.setattr(harness_session_manager, "is_occupied", lambda *_: True)
+        admitted = await admit(db, session, await db.get(User, context.actor_user_id),
+                               "Observe once.", target=InputTarget(mode="steer", run_id=context.run_id))
+        assert admitted.receipt()["status"] == "unconfirmed"
     async with factory() as db:
         messages = list(
             await db.scalars(
@@ -238,15 +234,11 @@ async def test_input_commit_failure_never_notifies_worker(runtime_client, monkey
         async def failed_commit():
             raise OSError("injected input persistence failure")
 
+        monkeypatch.setattr(harness_session_manager, "is_occupied", lambda *_: True)
         monkeypatch.setattr(db, "commit", failed_commit)
         with pytest.raises(OSError, match="input persistence failure"):
-            await interject_active_session(
-                db,
-                session=session,
-                text="Do not notify before commit.",
-                author_user_id=context.actor_user_id,
-                run_id=context.run_id,
-            )
+            await admit(db, session, await db.get(User, context.actor_user_id),
+                        "Do not notify before commit.", target=InputTarget(mode="steer", run_id=context.run_id))
         await db.rollback()
     async with factory() as db:
         assert calls == []

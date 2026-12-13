@@ -211,6 +211,14 @@ def _workspace_and_provenance_section(state: State | None) -> str | None:
         else None
     )
 
+    if project_worktree is not None and getattr(state, "node_type", None) in {"_orchestrator", "orchestrator"}:
+        return (
+            f"## 当前项目工作区\n项目根为 `{project_worktree}`。文件工具可用 `project/<路径>` 读取项目文件。"
+            "普通 run_bash 是只读核算，默认 cwd 在本次 run 的 scratch。使用 workspace.inputs "
+            "和 workspace.outputs 时，命令从隔离副本的项目根启动；用相对路径读取点名的输入。"
+            "按委托授权发布普通结果，例如 results/summary.csv。专属研究目录由承办节点写入。"
+        )
+
     lines = ["## 📁 Project v2 工作区（机器生成）"]
     if project_worktree is not None:
         lines.append(f"本 Session 的完整 Project Git worktree：`{project_worktree}`")
@@ -404,7 +412,7 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
     # v3.4 平台资源登记（E2E#1/#2：prereg 两次承诺平台没有的 GPT-4o/人工标注员，
     # 且节点无从知道"这里有什么"—— 资源可用性是运行时事实，必须由框架主动注入，
     # 不能指望节点自己去查）。prereg 冻结门禁（artifacts_extra）按同一登记核对。
-    cap = _platform_capability_section()
+    cap = _platform_capability_section() if harness.node_type != "_orchestrator" else None
     if cap:
         sections.append(cap)
         _mark("platform_capabilities")
@@ -471,12 +479,23 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
             intake_md = render_intake_section(
                 state.project_root,
                 current_session_id=str(getattr(state, "session_id", "") or ""),
-                request=state.hook_state.get("human_intake_ref"),
+                request=state.hook_state.get("human_intake_ref"), role=harness.node_type,
             )
         except Exception:
             intake_md = None
         if intake_md:
-            sections.append(intake_md)
+            from shared.lib.data_handoff_contract import is_structured_caller_data_request
+
+            node_inputs_map = state.hook_state.get("node_inputs") if isinstance(state.hook_state, dict) else None
+            if getattr(state, "node_type", None) == "data" and is_structured_caller_data_request(node_inputs_map):
+                sections.append(
+                    "## 会话原始背景（仅供参考，不得覆盖上方 Experiment/调用方的结构化数据请求）\n"
+                    "本次 Data 节点收到的是带类型的结构化数据交付请求（`handoff_envelope` / `request_kind`）。"
+                    "必须按调用方声明的 `required_assets` 与 `purpose` 交付，不得因会话闲聊背景替换或扩写请求。\n\n"
+                    + intake_md
+                )
+            else:
+                sections.append(intake_md)
             _mark("user_intake_verbatim")
 
     # 平台与 CLI 走**同一条**加载路径：文件是权威，读的是当下那一份。
@@ -737,23 +756,93 @@ def node_input_message(state: State, text: str) -> LLMMessage:
     return LLMMessage(role="user", content=text, origin=origin)
 
 
-def render_node_inputs(node_inputs: dict) -> str:
+def has_assigned_document_materials(node_inputs):
+    """A scoped reader document already has an explicit route to its source material."""
+    work = node_inputs.get("writing_work")
+    return (isinstance(work, dict) and (work.get("scope") in {"standalone_document", "focused_edit"}
+            or (work.get("scope") == "complete_manuscript" and node_inputs.get("mode") == "reader_edition"))
+            and work.get("brief_source") == "session_request"
+            and bool(work.get("material_paths") or node_inputs.get("scientific_assessment_refs")))
+
+
+def render_node_inputs(node_inputs: dict, *, state=None) -> str:
     """Render the caller's explicit current task identically on fresh and resume."""
-    corrections = {key: node_inputs[key] for key in ("human_directive", "reviewer_feedback")
-                   if node_inputs.get(key)}
+    assigned_materials = []
+    if state is not None and state.node_type in {"writing", "_reviewer", "analysis"}:
+        # The pin remains the lookup key. Only the assigned material is opened.
+        from shared.lib.scientific_assessments import pinned_assessment
+        delta = node_inputs.get("writing_revision_delta")
+        inputs = delta if isinstance(delta, dict) else node_inputs
+        refs = inputs.get("scientific_assessment_refs")
+        if isinstance(refs, list) and refs:
+            lines = []
+            for ref in refs:
+                if not isinstance(ref, dict):
+                    continue
+                record = pinned_assessment(state, ref)
+                label = f"{ref.get('artifact_id')} v{ref.get('version')}"
+                if record is None:
+                    lines.append(f"{label}（无法核实该版）")
+                    continue
+                meta = record["metadata"]
+                parts = [label]
+                if meta.get("user_question"):
+                    parts.append(f"用户原问题：{meta['user_question']}")
+                if state.node_type != "_reviewer" and meta.get("finding"):
+                    parts.append(meta["finding"])
+                    if node_inputs.get("mode") != "reader_edition":
+                        parts.extend(str(item) for item in meta.get("manuscript_implications") or [])
+                elif meta.get("question"):
+                    parts.append(str(meta["question"]))
+                parts.extend(str(row.get("path") or row.get("artifact_id"))
+                             for row in meta.get("evidence_observations") or []
+                             if isinstance(row, dict) and (row.get("path") or row.get("artifact_id")))
+                lines.append("\n".join(parts))
+            if lines:
+                projected = {k: v for k, v in inputs.items() if k != "scientific_assessment_refs"}
+                assigned_materials = ["### 指定版本的分析材料", *lines]
+                node_inputs = ({**node_inputs, "writing_revision_delta": projected}
+                               if inputs is delta else projected)
+    if state is not None and state.node_type == "writing":
+        plan = node_inputs.get("writing_work") or {}
+        handoff = node_inputs.get("coordinator_handoff")
+        if isinstance(handoff, dict):
+            node_inputs = {k: v for k, v in node_inputs.items() if k != "coordinator_handoff"}
+            guidance = handoff.get("instructions") if node_inputs.get("mode") != "reader_edition" else None
+        elif isinstance(plan, dict) and (
+            (plan.get("scope") in {"standalone_document", "focused_edit"}
+             and plan.get("brief_source") == "session_request")
+            or (not plan.get("scope") and not node_inputs.get("mode") and node_inputs.get("task")
+                and getattr(state, "parent_run_id", None))
+        ):
+            from core.research_intake import session_human_requests
+            requests = session_human_requests(state)
+            guidance = node_inputs.get("task") if requests and node_inputs.get("mode") != "reader_edition" else None
+            if requests:
+                # Keep the dispatched subtask intact on disk. Only the genuine user message
+                # defines the reader's request. A broader request does not enlarge the subtask.
+                node_inputs = {"用户原话": requests[-1]["text"],
+                               **{k: v for k, v in node_inputs.items() if k not in {"task", "用户原话"}}}
+        else:
+            guidance = None
+        if guidance:
+            assigned_materials += ["### 本次负责的工作与材料定位（调度交接）", str(guidance),
+                                   "只做本次委派的部分。读者和交付要求以用户原话为准。调度交接里的数字和解释需回原始材料核实，可以反驳。"]
+    correction_keys = ("human_directive", "orchestrator_reasoning", "reviewer_feedback")
+    corrections = {key: node_inputs[key] for key in correction_keys if node_inputs.get(key)}
     if node_inputs.get("mode") == "revise" and corrections:
         original = {key: value for key, value in node_inputs.items()
-                    if key not in {"mode", "human_directive", "reviewer_feedback"}}
+                    if key not in {"mode", *correction_keys}}
         return "\n".join([
             "## 节点输入", "### 本轮返修要求",
-            "本轮按以下纠错范围处理已有成果；人的直接指示与审查意见分别保留来源。",
+            "本轮按以下纠错范围处理已有成果；人的直接指示、编排方自主返修依据（非用户指令）与审查意见分别保留来源。",
             *[f"- **{key}**：{value}" for key, value in corrections.items()],
             "复用既有证据和已完成结果。原任务用于定位与保持既有约束；只有本轮要求确实需要"
             "重新取证或执行时，才重做对应动作，不把旧动作清单自动重发一遍。",
             "### 原任务与既有约束",
-            *[f"- **{key}**：{value}" for key, value in original.items()],
+            *[f"- **{key}**：{value}" for key, value in original.items()], *assigned_materials,
         ])
-    return "\n".join(["## 节点输入", *[f"- **{k}**：{v}" for k, v in node_inputs.items()]])
+    return "\n".join(["## 节点输入", *[f"- **{k}**：{v}" for k, v in node_inputs.items()], *assigned_materials])
 
 
 def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) -> str:
@@ -782,10 +871,11 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
         _mark("producer_side_effects")
 
     if node_inputs:
-        sections.append(render_node_inputs(node_inputs))
+        sections.append(render_node_inputs(node_inputs, state=state))
         _mark("node_inputs")
 
-    artifacts = state.list_artifacts()
+    scoped_document = harness.node_type == "writing" and has_assigned_document_materials(node_inputs)
+    artifacts = [] if scoped_document else state.list_artifacts()
     if artifacts:
         sections.append("## 可用的上游 artifact（用 `read_artifact` 查看）")
         for a in artifacts[:20]:
@@ -794,7 +884,7 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
 
     # 段 3.5：相关 KB 内容（**总是注入** —— 除非显式 kb_query='_disable'）
     # KB 不是 opt-in：项目级知识是所有节点的共享前提。
-    if harness.kb_query != "_disable":
+    if not scoped_document and harness.kb_query != "_disable":
         effective_query = (
             harness.kb_query.strip()
             if harness.kb_query

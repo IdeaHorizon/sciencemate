@@ -17,6 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from core.state import State
+from .biomedical_assets import (
+    BIOMEDICAL_FORMAT_SPECS,
+    inspect_biomedical_asset,
+    is_clinical_or_omics_table,
+)
 _FORMAT_SPECS: tuple[dict[str, Any], ...] = (
     {
         "format": "csv", "suffixes": (".csv",), "asset_kind": "dataset",
@@ -137,6 +142,7 @@ _FORMAT_SPECS: tuple[dict[str, Any], ...] = (
         "format": "document", "suffixes": (".pdf",),
         "asset_kind": "document", "data_model_kind": "text_log", "adapter": "document",
     },
+    *BIOMEDICAL_FORMAT_SPECS,
 )
 
 FORMAT_BY_SUFFIX: dict[str, dict[str, Any]] = {
@@ -437,7 +443,13 @@ def inspect_scientific_asset_path(path: str | Path, *, compute_hash: bool = Fals
         return result
 
     suffix = candidate.suffix.lower()
-    suffix_spec = FORMAT_BY_SUFFIX.get(suffix)
+    lower_name = candidate.name.lower()
+    compound_suffix = next(
+        (s for s in sorted(FORMAT_BY_SUFFIX, key=len, reverse=True) if "." in s[1:] and lower_name.endswith(s)),
+        None,
+    )
+    effective_suffix = compound_suffix or suffix
+    suffix_spec = FORMAT_BY_SUFFIX.get(effective_suffix)
     signature_spec = _signature_spec(head, tail)
     container_compatible = bool(
         suffix_spec
@@ -445,12 +457,14 @@ def inspect_scientific_asset_path(path: str | Path, *, compute_hash: bool = Fals
         and (
             (
                 signature_spec["format"] == "hdf5"
-                and suffix_spec["format"] in {"netcdf", "matlab"}
+                and suffix_spec["format"] in {"netcdf", "matlab", "single_cell_matrix"}
             )
             or (
                 signature_spec["format"] == "archive"
-                and suffix_spec["format"] == "numpy"
-                and suffix == ".npz"
+                and (
+                    (suffix_spec["format"] == "numpy" and suffix == ".npz")
+                    or (suffix_spec["adapter"] == "biomedical" and (suffix in {".gz", ".bam", ".bcf"} or compound_suffix is not None))
+                )
             )
         )
     )
@@ -487,8 +501,18 @@ def inspect_scientific_asset_path(path: str | Path, *, compute_hash: bool = Fals
         })
     if result["adapter"] == "tabular" and size > 0:
         gates, metadata = _tabular_checks(candidate, "\t" if suffix == ".tsv" else ",")
+        if isinstance(metadata, dict) and is_clinical_or_omics_table(metadata.get("header") or []):
+            metadata["domain_hint"] = "biomedical"
         result["quality_gates"].extend(gates)
         result["metadata"] = metadata
+    elif result["adapter"] == "biomedical" and size > 0:
+        bio_meta = inspect_biomedical_asset(candidate, fmt=result["format"])
+        result["metadata"] = bio_meta
+        result["quality_gates"].append({
+            "name": "biomedical_structure_check",
+            "status": "pass" if bio_meta.get("readable") else "fail",
+            "evidence": {k: v for k, v in bio_meta.items() if k != "warnings"},
+        })
     elif result["adapter"] == "json" and size > 0 and suffix == ".json":
         try:
             parsed = json.loads(candidate.read_text(encoding="utf-8"))

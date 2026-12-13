@@ -115,20 +115,9 @@ async def wait_for_background(frontend: SessionFrontend, state) -> None:
 
 
 async def auto_resume_pauses() -> tuple[str, str] | None:
-    """autonomous 下就地消化非高风险暂停；返回 (status, final_text) 或 None。
+    """平台与 CLI 使用同一套决策审核。返回 None 表示仍需把原卡片交给用户。
 
-    None = 没接管（未开 auto-approve / 当前暂停是高风险 / 没有待答暂停），
-    调用方保持原来的 paused 语义。
-
-    为什么存在：pause 逃逸型前端（平台）此前**没有任何**让 auto-approve 生效
-    的路径 —— UI 上的 "Autonomous" 只影响自动 publish 版本，serve 的 turn 遇到
-    pause 直接返回 paused，从不经过 pause_driver，AUTO_APPROVE_ENABLED 读都
-    没被读过（E2E v17 实测：环境变量明明是 1，决策包照样停人）。CLI 侧同一个
-    开关在 loop 内的 ask_fn 里就生效了 —— 差异不在策略，在 pause 的归宿。
-
-    用同一套 drive_pause_chain + auto_approve_answer，不另起一份"挑推荐项"
-    的实现；高风险由 NEVER_AUTO_APPROVE_TYPES 兜底、「只能由人本人答」的由
-    `needs_a_person` 兜底，都抛回给人（判据合在 `must_ask_a_person` 一处）。
+    无人值守时未授权操作被拒绝，缺失的人工判断按受阻回填，以便寻找其他路线。
     """
     from core import pause_driver
     from core.executor import finalize_run
@@ -140,11 +129,16 @@ async def auto_resume_pauses() -> tuple[str, str] | None:
     pending = get_deepest_paused()
     if pending is None:
         return None
-    if pause_driver.must_ask_a_person(pending.pause_event):
+    if pause_driver.must_ask_a_person(pending.pause_event) and not pause_driver.unattended():
         return None      # 批量写入 / 外部作业提交 / 只能由人定的：抛回给人
 
-    async def _auto(pause_event) -> str:
-        if pause_driver.must_ask_a_person(pause_event):
+    async def _handoff(_):
+        raise AdditionalPauseRequired
+
+    async def _auto(pause_event):
+        if pause_driver.uses_independent_review():
+            return await pause_driver.resolve_pause_answer(pause_event, _handoff)
+        if not pause_driver.AUTO_APPROVE_ENABLED or pause_driver.must_ask_a_person(pause_event):
             raise AdditionalPauseRequired
         return pause_driver.auto_approve_answer(pause_event)
 
@@ -159,17 +153,12 @@ async def auto_resume_pauses() -> tuple[str, str] | None:
     return "completed", final_text or ""
 
 
-AUTONOMY_MODES: tuple[str, ...] = ("assisted", "autonomous", "continuous")
+# continuous is the legacy, explicit full-grant CLI preset.
+AUTONOMY_MODES: tuple[str, ...] = ("assisted", "autonomous", "unattended", "continuous")
 
 
 def autonomy_mode(state) -> str:
-    """这个会话声明的档位。
-
-    显式声明（`hook_state["autonomy_mode"]`，平台随每条请求下发、CLI 用 `/autonomy` 写）
-    是真相源。没有显式声明时按类别列表推：`["*"]` = 连续，非空 = 自主，空 = 协作 ——
-    这正是 CLI 表 `chat.AUTONOMY_SCOPES` 的约定。要显式声明的原因只有一个：自主档
-    不预授权任何类别时列表是空的，与协作在 worker 眼里没有区别（2026-09-09 node20）。
-    """
+    """优先读取显式审批档。仅对未记录档位的旧会话按授权类别恢复原有行为。"""
     hook_state = getattr(state, "hook_state", None) or {}
     mode = str(hook_state.get("autonomy_mode") or "")
     if mode in AUTONOMY_MODES:
@@ -181,39 +170,11 @@ def autonomy_mode(state) -> str:
 
 
 def apply_autonomy(state) -> bool:
-    """把这个会话**声明的自主档**施加到进程的运行时开关上。返回是否连续档。
+    """把当前会话的审批档和明确授权投影到本进程。返回是否使用旧版全授权预设。
 
-    ## 一份声明，三个投影
-
-    档位的真相源只有一个：`hook_state["authorized_risk_classes"]` —— 用户预授权
-    了哪些高危类别。平台从 `project_configs` 下发它，CLI 用 `/autonomy` 写它。
-    进程里那三个开关（`pause_driver.AUTO_APPROVE_ENABLED`、
-    `dangerous_commands.PREAUTHORIZED_CATEGORIES` / `BYPASS_ENABLED`）全部由它
-    **推导**，没有一个可以被单独设置。
-
-    从前不是这样：档位在 state 里另有一个 `continuous_enabled` 布尔，而
-    `run_unattended` 为了让续轮循环跑起来会把它设成 True —— 于是"用户选的档"
-    和"这趟要不要自己续轮"共用一个名字，两个写者方向相反，谁最后写谁赢。
-    那个名字已经删掉：续轮是 `continuous_loop`，档位是这里这份声明。
-
-    ## 什么时候施加
-
-    两处，都调这一个函数：
-
-      · 每轮开跑前（`run_turn`）—— 状态是真相源，开关是它每轮重放的投影；
-      · **声明变化的那一刻**（`platform_runtime.declare_authorization`）——
-        一轮无人值守可以跑几十分钟不产生任何轮边界，只在轮首施加等于"这一轮
-        剩下的决策点仍按开跑时那档走"。2026-08-23 实测：人在 13:20 切成连续，
-        13:39 那个 post-node 决策照样停下问人。
-
-    ## 连续 = 不出现任何需要人操作的行为
-
-    wangd 2026-08-19：「连续模式下，就不应该出现任何需要人操作的行为，必须连续
-    进行下去，除非彻底结束完整的研究了，才能停止。」
-
-    这**高于** autonomous：后者的语义是"只在高危点停"，而连续档就是
-    `autonomous + 预授权全部高危类别（"*"）` —— 用户已经逐类授权过了，再停下来
-    问是自相矛盾。所以连续档下高危确认也自动放行；autonomous 档一个字不动。
+    每轮开始以及平台声明变更时立即同步。审批档决定谁能回答问题，类别授权由操作
+    账本核对。只有旧版 continuous 兼容预设保留 bypass。自动续轮由 continuous_loop
+    单独控制，不更改权限或研究目标。
     """
     from core import pause_driver
     from shared.lib import dangerous_commands as dc
@@ -222,10 +183,12 @@ def apply_autonomy(state) -> bool:
     declared = list(hook_state.get("authorized_risk_classes") or [])
     mode = autonomy_mode(state)
     continuous = mode == "continuous"
-    dc.set_preauthorized_categories(declared)
+    dc.set_preauthorized_categories([] if mode == "assisted" else declared)
     # 这些开关处理实际产生的 pause。日常研究决定由调度器传 action 自行推进；
     # 必须由用户回答的问题仍保留 needs_a_person，高危确认沿用类别授权。
-    pause_driver.set_auto_approve(mode != "assisted", 0 if continuous else 5)
+    pause_driver.set_auto_approve(mode != "assisted", 0 if continuous else 5, policy=mode)
+    # Explicit grants are checked against each operation. Being away from the
+    # keyboard does not grant new permissions or bypass scientific review.
     dc.set_bypass_mode(continuous)
     return continuous
 
@@ -246,6 +209,8 @@ async def run_turn(
     from core.research_deadline import ResearchTimeExpired, closing, finish_session
     from core.side_effect_contract import append_statement, end_read_only
     if not framework_continuation and not chat._is_continuous_turn(user_text):
+        state.hook_state.pop("_unattended_blockers", None)
+        state.hook_state.pop("_unattended_stop", None)
         end_read_only(state, reason="new_user_message")
     execution = cancellation.execution_for(state)
     owns_execution = not execution.started or execution.ended is not None
@@ -266,7 +231,8 @@ async def run_turn(
                         result, harness, state, messages, llm, ask_pause=frontend.ask_pause,
                     )
                     if status == "paused":
-                        status = "completed"
+                        blocked = state.hook_state.get("_unattended_stop")
+                        status = "incomplete" if blocked else "completed"
                 if frontend.waits_for_background:
                     await wait_for_background(frontend, state)
                     if get_deepest_paused() is not None:
@@ -356,7 +322,7 @@ async def next_action(
     reason: str,
     allow_child_wait: bool = True,
 ) -> SessionAction:
-    """算出这一轮之后该干什么。纯策略，不产生任何 I/O 副作用。
+    """决定下一轮。活动科学目标在此核验账本并保存评审结论。
 
     顺序刻意如此（每一步都是事故换来的）：
 
@@ -378,13 +344,23 @@ async def next_action(
         return SessionAction(kind="stop", reason="continuous_not_running")
     if state.hook_state.get("_unconfirmed_tool_calls"):
         return SessionAction(kind="stop", reason="unconfirmed_tool_outcome")
+    if detail := state.hook_state.get("_unattended_stop"):
+        return SessionAction(kind="stop", reason="unattended_blocker", extra={"detail": detail})
+    science = getattr(state, "science_goal", None)
+    if science and science.engaged:
+        if not science.running:
+            return SessionAction(kind="stop", reason="science_goal_inactive")
+        if reason not in {"completed", "woken_by_inbox"}:
+            return science.block("本轮执行未正常完成，已停止新派工并保留进度。")
+    else:
+        science = None
 
     # 0) 有没有东西可续。连续档续的是**已经开始的研究**；项目里还什么都没有时，
     #    研究什么要等用户说 —— 这时续一轮就是替用户开题（2026-10-30 node20：
     #    一句「你好」被续成了三小时的硬碳储钠课题）。不是停机：阶段不动，用户一给
     #    目标、调度器一起节点，下一轮照常续。放在最前面：不该为一个不会发生的
     #    续轮去等后台的 dreaming。判据与 `_continuous_followup` 里的是同一个函数。
-    nothing = _chat._nothing_to_continue(state)
+    nothing = None if science else _chat._nothing_to_continue(state)
     if nothing:
         return SessionAction(kind="stop", reason="no_research_yet",
                              extra={"phase": "running", "detail": nothing})
@@ -401,12 +377,6 @@ async def next_action(
             # 没人管、又只能由人本人答（`needs_a_person`）—— 等人，不续轮。
             return SessionAction(kind="stop", reason="waiting_for_a_person")
 
-    # 2) check-in（本轮声明本轮生效）
-    check_in, note = _chat._continuous_check_in(reply)
-    state.hook_state["continuous_check_in_s"] = check_in or 0
-    if note:
-        state.hook_state["continuous_check_in_note"] = note
-
     # 3) 先等，后算
     waited = None
     if allow_child_wait:
@@ -416,6 +386,13 @@ async def next_action(
         if not _chat._continuous_running(state):
             return SessionAction(kind="stop", reason="stopped_while_waiting")
 
+    if science:
+        if reason == "woken_by_inbox":
+            if not science.running:
+                return SessionAction(kind="stop", reason="science_goal_inactive")
+            return SessionAction(kind="prompt", reason="science_goal_woken",
+                                 prompt="先处理新的用户要求或范围修订，核对原任务状态后再继续。")
+        return await science.next_action(reply)
     prompt, delay = _chat._continuous_followup(state, reply, reason=reason)
     if prompt is None:
         # 原来这里只回一个 `followup_declined` —— 一个**不含任何内容**的标签。
@@ -428,7 +405,7 @@ async def next_action(
         detail = str(state.hook_state.get("continuous_abort_reason") or "")
         return SessionAction(
             kind="stop",
-            reason=("research_complete" if phase == "complete" else "loop_aborted"),
+            reason=("current_request_complete" if phase == "complete" else "loop_aborted"),
             waited=waited,
             extra={"phase": phase, "detail": detail},
         )

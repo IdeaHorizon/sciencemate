@@ -26,10 +26,15 @@ from app.auth import get_current_user
 from app.config import settings
 from app.database import get_db
 from app.models.execution import Run, RunStatus, SessionMessage, SessionProjection
+from app.services import turn_inputs
+from app.services import science_goals
 from app.models.user import User
 from app.schemas.session import (
+    ScienceGoalOut,
+    ScienceGoalUpdate,
     SessionArchiveOut,
     SessionCreate,
+    SessionForkRequest,
     SessionInterruptRequest,
     SessionMessagesOut,
     SessionOut,
@@ -47,6 +52,8 @@ from app.services import diagnostics_process
 from app.services.session_environment import current_environment
 from app.services.sessions import (
     create_session,
+    force_delete_session,
+    fork_session,
     get_session,
     require_drive_access,
     require_capability,
@@ -209,7 +216,10 @@ async def post_session(
         model_backend_id=data.model_backend_id,
         research_workspace_id=data.research_workspace_id,
     )
-    return await session_response(db, user=user, project=project, session=session)
+    response = await session_response(db, user=user, project=project, session=session)
+    # A remote client may switch models as soon as it receives the 201.
+    await db.commit()
+    return response
 
 
 @router.get("/{project_id}/sessions/{session_id}", response_model=SessionOut)
@@ -220,11 +230,35 @@ async def session_detail(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     project, session = await get_session(db, user, project_id, session_id)
-    return await session_response(db, user=user, project=project, session=session)
+    result = await session_response(db, user=user, project=project, session=session)
+    return {**result, "science_goal": await science_goals.read_goal(session)}
 
 
+@router.get("/{project_id}/sessions/{session_id}/science-goal", response_model=ScienceGoalOut)
+async def science_goal_detail(
+    project_id: str,
+    session_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _, session = await get_session(db, user, project_id, session_id)
+    return await science_goals.read_goal(session)
 
 
+@router.patch("/{project_id}/sessions/{session_id}/science-goal", response_model=ScienceGoalOut)
+async def patch_science_goal(
+    project_id: str,
+    session_id: str,
+    data: ScienceGoalUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    lang: Language = Depends(language_on_screen),
+):
+    project = await require_capability(db, user, project_id, "drive_session")
+    session = await require_drive_access(db, user=user, project=project, session_id=session_id)
+    return await science_goals.update_goal(
+        db, session=session, user=user, project=project, data=data, lang=lang,
+    )
 
 
 @router.patch("/{project_id}/sessions/{session_id}", response_model=SessionOut)
@@ -282,24 +316,67 @@ async def archive_session(
     }
 
 
+@router.post("/{project_id}/sessions/{session_id}/restore", response_model=SessionOut)
+async def restore_session(
+    project_id: str,
+    session_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """恢复已归档会话，使其重新回到活跃列表。"""
+    project = await require_capability(db, user, project_id, "drive_session")
+    _, session = await get_session(db, user, project_id, session_id)
+    session.lifecycle_status = "active"
+    session.archived_at = None
+    await db.flush()
+    return await session_response(db, user=user, project=project, session=session)
+
+
+@router.post("/{project_id}/sessions/{session_id}/fork", response_model=SessionOut, status_code=201)
+async def post_fork_session(
+    project_id: str,
+    session_id: str,
+    data: SessionForkRequest | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """从现有会话分叉出一个独立研究分支与新会话（复制历史消息，原会话保持不变）。"""
+    project = await require_capability(db, user, project_id, "drive_session")
+    _, source = await get_session(db, user, project_id, session_id)
+    req = data or SessionForkRequest()
+    forked = await fork_session(
+        db,
+        user=user,
+        project=project,
+        source_session=source,
+        title=req.title,
+        fork_workspace=req.fork_workspace,
+    )
+    return await session_response(db, user=user, project=project, session=forked)
+
+
 @router.delete("/{project_id}/sessions/{session_id}", status_code=204)
 async def delete_empty_session(
     project_id: str,
     session_id: str,
+    force: bool = Query(default=False),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     lang: Language = Depends(language_on_screen),
 ) -> Response:
     await require_capability(db, user, project_id, "drive_session")
     _, session = await get_session(db, user, project_id, session_id)
-    if not await session_is_empty(db, session_id):
-        raise HTTPException(
-            status_code=409,
-            detail=say({"zh": "只能删除空会话，其他会话请归档",
-                        "en": "Only an empty Session may be deleted; archive it instead"}, lang),
-        )
-    await db.delete(session)
-    await db.flush()
+    if not force:
+        if not await session_is_empty(db, session_id):
+            raise HTTPException(
+                status_code=409,
+                detail=say({"zh": "只能删除空会话，其他会话请归档",
+                            "en": "Only an empty Session may be deleted; archive it instead"}, lang),
+            )
+        await db.delete(session)
+        await db.flush()
+        return Response(status_code=204)
+    await force_delete_session(db, project_id=project_id, session=session)
     return Response(status_code=204)
 
 
@@ -333,6 +410,8 @@ async def session_messages(
         actor.id: actor
         for actor in (await db.execute(select(User).where(User.id.in_(actor_ids)))).scalars().all()
     }
+    command_ids = {item.command_id for item in items if item.command_id and item.role == "user"}
+    statuses = await turn_inputs.message_statuses(db, session_id, command_ids)
     payload = []
     for item in items:
         actor = actors.get(item.actor_user_id)
@@ -346,6 +425,7 @@ async def session_messages(
                 "actor": ({"id": actor.id, "displayName": actor.display_name} if actor else None),
                 "actorUserId": item.actor_user_id,
                 "commandId": item.command_id,
+                "inputStatus": statuses.get(item.command_id) if item.role == "user" else None,
                 "runId": item.run_id,
                 "offerId": item.offer_id,
                 "createdAt": item.created_at,
@@ -482,83 +562,57 @@ async def interrupt_session(
     db: AsyncSession = Depends(get_db),
     lang: Language = Depends(language_on_screen),
 ) -> dict:
-    """跑轮中插话：把一句话投递给**正在干活**的 harness 进程。
-
-    CLI 里人可以在 child 跑着时直接打字，orchestrator 会决定把话注入给子节点
-    还是取消它（`chat._handle_interrupt`）。平台此前没有这条路 —— UI 的输入框
-    在 running 时直接禁用，人只能干等或 Stop 掉重来。
-
-    为什么不做成一个 RPC：`platform_runtime --serve` 的请求循环严格串行，
-    投递面按前端不同（CLI 是 stdin，平台是 HTTP），**决策不分叉** —— 两边都
-    落到 `chat._handle_interrupt` 那一份。
-
-    2026-08-23（P1）：平台这一侧的投递从工作区里的文件收件箱换成了 socket
-    直达。收件箱当初存在的理由是"协议不能多路复用"，那件事已经修好了。
-
-    只有 Session 的驱动者能插话：这跟发消息是同一类权限，不能让旁观者改方向。
-    """
-    from app.services.harness_sessions import HarnessSessionError
-    from app.services.sessions import active_owning_run, interject_active_session
-
     project = await require_capability(db, user, project_id, "drive_session")
     _, session = await get_session(db, user, project_id, session_id)
     await require_drive_access(db, user=user, project=project, session_id=session_id)
-
-    text = (data.text or "").strip()
+    text = data.text.strip()
     if not text:
-        raise HTTPException(status_code=422, detail=say(
-            refusals.invalid_request("interrupt text must not be empty"), lang))
-    # 与 chat 入口的忙时分流走**同一个**落地函数：先落 user 消息行（插话是
-    # 对话的一部分，2026-08-17 前只投收件箱，被取走后没有任何痕迹），再投
-    # 收件箱。两个门面一份逻辑，别让它们各自演化。
-    running = await active_owning_run(db, session=session)
-    try:
-        delivered, interjected_message_id, occupancy = await interject_active_session(
-            db,
-            session=session,
-            text=text,
-            author_user_id=user.id,
-            run_id=str(running.id) if running else None,
-        )
-    except HarnessSessionError as exc:
-        if exc.code != "harness_control_timeout":
-            raise
-        raise HTTPException(status_code=504, detail={
-            "code": exc.code, "delivery": "unconfirmed", "safeToResubmit": False,
-            "message": say({
-                "zh": "指令已记录，送达结果尚未确认。研究任务未因此终止；"
-                      "请先核对消息，勿重复发送。",
-                "en": "The instruction was recorded, but delivery is unconfirmed. The research "
-                      "was not terminated by this timeout. Check the messages before resending.",
-            }, lang),
-        }) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=said_of(exc, lang, otherwise={
-            "zh": "消息发送失败，请稍后重试。", "en": "Could not send the message. Try again later."})) from exc
-    except OSError as exc:
-        raise HTTPException(status_code=409, detail=said_of(exc, lang, otherwise={
-            "zh": "消息发送失败，请稍后重试。", "en": "Could not send the message. Try again later."})) from exc
-    # 两个门面一份逻辑 —— 回执留痕也是（RFC P1）。只在 chat 那条路留痕的话，
-    # 走 /interrupt 进来的插话事后就没有回音，而它们是同一件事。
-    await record_app_event(
-        db,
-        session_id=str(session.session_id),
-        kind="interject.queued",
-        run_id=str(running.id) if running else None,
-        payload={
-            "messageId": interjected_message_id,
-            # 送达面是 socket，走到这里就是**已经送到 worker 手里**了；
-            # `occupancy` 是它自己报的当下状态，不是我们按 run 行推的。
-            "delivery": "delivered_to_live_runtime",
-            "occupancy": occupancy,
-            "text": text[:280],
-        },
-        dedupe_key=interjected_message_id,
+        raise HTTPException(422, "Input is empty")
+    target = turn_inputs.InputTarget(mode="steer", run_id=data.run_id) if data.run_id else None
+    admitted = await turn_inputs.admit(
+        db, session, user, text, steer_only=True, target=target, input_id=data.input_id
     )
-    await db.commit()
-    # 如实回执：**已投递**，不是"已处理"。agent 最多 3 秒后取走，随后跑一个
-    # 决策轮决定怎么用它。谎称"已处理"会让用户以为方向已经改了。
-    return {"status": "delivered", "deliveredAt": delivered}
+    ack = admitted.receipt()
+    if ack["status"] == "unconfirmed":
+        raise HTTPException(
+            504,
+            detail={
+                "code": "harness_control_timeout",
+                "delivery": "unconfirmed",
+                "safeToResubmit": False,
+                "messageId": admitted.message.id,
+            },
+        )
+    if ack["status"] == "unused":
+        raise HTTPException(
+            409,
+            detail={
+                "code": "execution_conflict",
+                "messageId": admitted.message.id,
+                "message": say(
+                    {
+                        "zh": "当前没有正在运行的执行可以接收这条补充。",
+                        "en": "No current execution can accept this input.",
+                    },
+                    lang,
+                ),
+            },
+        )
+    return {"status": "delivered", "deliveredAt": ack["deliveredAt"], "messageId": ack["messageId"]}
+
+
+@router.delete("/{project_id}/sessions/{session_id}/queued-inputs/{command_id}", status_code=204)
+async def withdraw_queued_input(
+    project_id: str,
+    session_id: str,
+    command_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    project, session = await get_session(db, user, project_id, session_id)
+    await require_drive_access(db, user=user, project=project, session_id=session_id)
+    await turn_inputs.withdraw(db, session, user, command_id)
+    return Response(status_code=204)
 
 
 @router.post("/{project_id}/sessions/{session_id}/pause-recovery", response_model=dict)

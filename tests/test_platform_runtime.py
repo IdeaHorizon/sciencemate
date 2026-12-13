@@ -429,6 +429,122 @@ async def test_provider_key_is_process_local_not_in_tool_environment(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["assisted", "autonomous", "unattended"])
+async def test_short_task_stops_in_each_mode_with_existing_research(tmp_path, monkeypatch, mode):
+    # Simulate existing research so the empty-project guard cannot mask a spurious follow-up.
+    monkeypatch.setattr("core.research_situation.research_under_way", lambda _: True)
+    llm = _FakeLLM([LLMResponse(content="sum(range(1, 11))", tool_calls=[],
+                                finish_reason="stop", usage={"total_tokens": 3})])
+    home = tmp_path / "isolated-home"
+    _write_instruction_files(home, "project-rpc")
+    requests = [
+        dict(op="init", request_id="init", tenant_id="tenant-test", project_id="project-rpc",
+             session_id="session-rpc", home_dir=str(home)),
+        dict(op="run_unattended", request_id="short", message="只写一行 Python 求 1 到 10 的和。",
+             max_turns=3, authorized_risk_classes=[], autonomy_mode=mode),
+        dict(op="terminate", request_id="end"),
+    ]
+    events = []
+    await serve_jsonl(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)),
+                      lambda kind, **p: events.append(dict(p, type=kind)), llm=llm)
+    [result] = [e["data"] for e in events if e["type"] == "result"]
+    assert result["status"] == "completed" and result["final_text"] == "sum(range(1, 11))"
+    assert len(llm.seen) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("under_way", [True, False])
+async def test_pending_policy_recheck_does_not_impersonate_a_user(tmp_path, monkeypatch, under_way):
+    monkeypatch.setattr("core.research_situation.research_under_way", lambda _: under_way)
+    call = {
+        "id": "pending-step", "type": "function",
+        "function": {"name": "request_human_input", "arguments": json.dumps({
+            "question": "如何选择数据来源？", "options": ["收集外部数据", "使用已有表格"],
+            "recommended_option_index": 0,
+        })},
+    }
+    responses = [LLMResponse(content=None, tool_calls=[call], finish_reason="tool_calls",
+                             usage={"total_tokens": 5})]
+    if under_way:
+        responses.append(LLMResponse(
+            content='{"choice_id":"option_2","reason":"限用已有数据"}',
+            tool_calls=[], finish_reason="stop", usage={"total_tokens": 2},
+        ))
+    responses.append(LLMResponse(content="汇报已有结果。", tool_calls=[], finish_reason="stop",
+                                 usage={"total_tokens": 3}))
+    llm = _FakeLLM(responses)
+    home = tmp_path / "isolated-home"
+    _write_instruction_files(home, "project-rpc")
+    recheck = dict(op="answer", pause_id="pending-step", answer="", review_pending=True,
+                   authorized_risk_classes=[], autonomy_mode="autonomous")
+    requests = [
+        dict(op="init", request_id="init", tenant_id="tenant-test", project_id="project-rpc",
+             session_id="session-rpc", home_dir=str(home)),
+        dict(op="turn", request_id="start", message="只对已有表格做分析",
+             authorized_risk_classes=[], autonomy_mode="assisted"),
+        dict(recheck, request_id="old", pause_id="obsolete-step"),
+        dict(recheck, request_id="invalid", answer="收集外部数据"),
+        dict(recheck, request_id="autonomous"),
+    ]
+    if not under_way:
+        requests.append(dict(recheck, request_id="unattended", autonomy_mode="unattended"))
+    requests.append(dict(op="terminate", request_id="end"))
+    events = []
+    await serve_jsonl(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)),
+                      lambda kind, **p: events.append(dict(p, type=kind)), llm=llm)
+    assert events[0]["supports_review_pending"] is True
+    results = {e["request_id"]: e["data"] for e in events if e["type"] == "result"}
+    assert {e["request_id"] for e in events if e["type"] == "error"} == {"old", "invalid"}
+    assert results["start"]["status"] == "paused"
+    assert results["autonomous"]["status"] == ("completed" if under_way else "paused")
+    receipt = next(json.loads(m.content) for m in llm.seen[-1][0]
+                   if m.role == "tool" and m.tool_call_id == "pending-step")
+    if under_way:
+        assert llm.seen[1][1]["tools"] is None
+        assert results["autonomous"]["tokens_used_delta"] == 5
+        assert receipt["answered_by"] == "auto"
+        assert receipt["response"] == "使用已有表格"
+    else:
+        assert results["unattended"]["status"] == "completed"
+        assert receipt["status"] == "blocked" and receipt["authorized"] is False
+        assert receipt["answered_by"] == "nobody" and len(llm.seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_unattended_stops_on_repeated_blocker_then_accepts_new_work(tmp_path):
+    def ask(call_id):
+        return LLMResponse(content=None, finish_reason="tool_calls", usage={"total_tokens": 5},
+                           tool_calls=[{"id": call_id, "type": "function", "function": {
+                               "name": "request_human_input",
+                               "arguments": json.dumps({"question": "请选择目标期刊。",
+                                                        "human_decision_reason": "需要本人决定"}),
+                           }}])
+
+    llm = _FakeLLM([ask("first"), ask("again"),
+                    LLMResponse(content="已完成新任务。", tool_calls=[], finish_reason="stop",
+                                usage={"total_tokens": 3})])
+    home = tmp_path / "isolated-home"
+    _write_instruction_files(home, "project-rpc")
+    requests = [
+        dict(op="init", request_id="init", tenant_id="tenant-test", project_id="project-rpc",
+             session_id="session-rpc", home_dir=str(home)),
+        dict(op="run_unattended", request_id="first", message="按期刊格式排版",
+             authorized_risk_classes=[], autonomy_mode="unattended"),
+        dict(op="turn", request_id="other", message="仅计算行数。"),
+        dict(op="terminate", request_id="end"),
+    ]
+    events = []
+    await serve_jsonl(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)),
+                      lambda kind, **p: events.append(dict(p, type=kind)), llm=llm)
+    results = {e["request_id"]: e["data"] for e in events if e["type"] == "result"}
+    assert not [e for e in events if e["type"] == "error"]
+    assert results["first"]["status"] == "incomplete"
+    assert "请选择目标期刊" in results["first"]["final_text"]
+    assert not results["first"]["pause_event"]
+    assert results["other"]["status"] == "completed" and len(llm.seen) == 3
+
+
+@pytest.mark.asyncio
 async def test_serve_resumes_pause_in_memory_then_accepts_second_turn(tmp_path: Path):
     pause_call = {
         "id": "call_pause_rpc_1",

@@ -76,6 +76,52 @@ def test_cap_one_serializes_two_callers(monkeypatch):
     assert order == ["a:in", "a:out", "b:in", "b:out"]
 
 
+@pytest.mark.parametrize("priority", ["normal", "low"])
+def test_single_slot_reentry_yields_to_an_existing_waiter(monkeypatch, priority):
+    """A busy session starting its next turn must not jump a waiting project."""
+    monkeypatch.setattr(llm_admission.random, "uniform", lambda *_: 0)
+    order = []
+
+    async def enter(name):
+        async with llm_admission.llm_slot("http://x", configured="1"):
+            order.append(name)
+
+    async def go():
+        async with llm_admission.llm_slot("http://x", priority=priority, configured="1"):
+            pending = asyncio.create_task(enter("waiting"))
+            await asyncio.sleep(0)  # lets the other project reach its first poll
+            assert not pending.done()
+        await enter("reentry")
+        await pending
+
+    asyncio.run(asyncio.wait_for(go(), timeout=2))
+    assert order == ["waiting", "reentry"]
+
+
+def test_cancelled_waiter_never_holds_the_next_turn(monkeypatch):
+    monkeypatch.setattr(llm_admission.random, "uniform", lambda *_: 0)
+    entered = []
+
+    async def waiting(name):
+        async with llm_admission.llm_slot("http://x", configured="1"):
+            entered.append(name)
+
+    async def go():
+        async with llm_admission.llm_slot("http://x", configured="1"):
+            cancelled = asyncio.create_task(waiting("cancelled"))
+            await asyncio.sleep(0)
+            other = asyncio.create_task(waiting("other"))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            assert entered == []
+        await other
+
+    asyncio.run(asyncio.wait_for(go(), timeout=2))
+    assert entered == ["other"]
+
+
 def test_low_priority_leaves_reserve_for_foreground(monkeypatch):
     """cap=2、reserve=1：low 只能用 1 个槽位；第二个 low 等着，normal 直接进。"""
     monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "2")
@@ -218,6 +264,21 @@ def test_unopenable_slots_prevent_sending_the_request(monkeypatch):
     async def go():
         with pytest.raises(llm_admission.LLMAdmissionUnavailable):
             await _enter("http://x")
+
+    asyncio.run(asyncio.wait_for(go(), timeout=2))
+
+
+@pytest.mark.parametrize("unavailable", ["next.lock", "slot-0.lock"])
+def test_single_slot_requires_both_locks_and_releases_the_entrance_on_error(monkeypatch, unavailable):
+    monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "1")
+    original = llm_admission._open_slot
+
+    async def go():
+        with monkeypatch.context() as patch:
+            patch.setattr(llm_admission, "_open_slot", lambda p: None if p.name == unavailable else original(p))
+            with pytest.raises(llm_admission.LLMAdmissionUnavailable):
+                await _enter("http://x")
+        assert await _enter("http://x")
 
     asyncio.run(asyncio.wait_for(go(), timeout=2))
 

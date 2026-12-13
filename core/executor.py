@@ -116,12 +116,29 @@ def _inherit_network_grants(state: State, parent_state: State | None) -> None:
     """Only propagate a previously granted capability with descendant scope."""
     if parent_state is None:
         return
-    from .capability_grants import inherit_network_grants
+    from . import approvals as _approvals
+    from .capability_grants import inherit_network_grants, mint_dispatch_egress_grants
 
     inherited = inherit_network_grants(state, parent_state)
     if inherited:
         state.append_transcript("capability_granted_at_dispatch", capability="egress_host",
                                 hosts=[], inherited_hosts=inherited, basis={"parent_run_id": parent_state.run_id})
+    _approvals.inherit_session_grants(state, parent_state)
+    preauth_hosts = parent_state.hook_state.get("preauthorized_egress_hosts")
+    if isinstance(preauth_hosts, (list, tuple)) and preauth_hosts:
+        minted = mint_dispatch_egress_grants(
+            state,
+            list(preauth_hosts),
+            basis=f"dispatch_preauthorized:{parent_state.run_id}",
+        )
+        if minted:
+            state.append_transcript(
+                "capability_granted_at_dispatch",
+                capability="egress_host",
+                hosts=minted,
+                inherited_hosts=[],
+                basis={"parent_run_id": parent_state.run_id, "source": "preauthorized_egress_hosts"},
+            )
 
 
 def _inherit_sandbox_capability(child: State, parent: State) -> None:
@@ -194,6 +211,7 @@ async def execute_node(
     task_contract_revision: int | None = None,
     task_contract_digest: str | None = None,
     research_deadline: dict | None = None,
+    resource_budget: dict | None = None,
     parent_dispatch_id: str | None = None,
     human_intake_ref: dict | None = None,
     on_state_ready=None,
@@ -358,7 +376,13 @@ async def execute_node(
                 ref = human_intake_ref if human_intake_ref is not None else parent_state.hook_state.get("human_intake_ref")
                 if ref is not None:
                     state.hook_state["human_intake_ref"] = dict(ref)
+                parent_dt = parent_state.hook_state.get("deliverable_target")
+                if isinstance(parent_dt, dict) and parent_dt:
+                    state.hook_state["deliverable_target"] = dict(parent_dt)
             _inherit_network_grants(state, parent_state)
+            from . import resource_budget as _resource_budget
+
+            _resource_budget.inherit(state, parent_state, override=resource_budget)
             state.sub_run_id = sub_run_id
             state.parent_run_id = parent_state.run_id if parent_state else None
             state.append_transcript(
@@ -394,7 +418,12 @@ async def execute_node(
             # Runtime test modes are a process-owner capability, never an LLM-grantable
             # node input.  Enforce this before forwarding artifacts or entering the LLM
             # loop so a production orchestrator cannot activate a deterministic fixture.
+            from . import task_constraints
             from .runtime_capabilities import validate_node_runtime_inputs
+
+            # Monotonically inherit & bind task constraints (external retrieval/download,
+            # callee limits) before tool schemas are built or any child executes (#1338).
+            task_constraints.bind_from_inputs(state, node_inputs, parent_state=parent_state)
 
             # v2.1：请求模式是 **run 级状态**，记在 state 上而不是靠穿参数 ——
             # finalize_run 拿不到 node_inputs（它也被 pause_driver 在 resume 后调用，
@@ -609,8 +638,12 @@ async def execute_node(
             if deliverable:
                 state.hook_state["_deliverable_projection"] = dict(deliverable)
 
+            from core.reader_edition import for_assignment
+            harness = for_assignment(harness, node_inputs)
             messages = build_messages(harness, state, node_inputs)
             if resumed_messages:
+                from core.session_inbox import restore_forwarded_messages
+                restore_forwarded_messages(state)
                 # 「恢复不就是把之前那堆 message 再输入给大模型让它继续推进吗」——
                 # 正是。system prompt 用**当前**的（harness 可能已更新），其余接上
                 # checkpoint 里的历史；工具协议用与主循环同一份修复逻辑补齐，
@@ -641,7 +674,7 @@ async def execute_node(
                     from nodes.writing.work_owner import load_owner
                     owner = load_owner(state)
                     if owner:
-                        original = render_node_inputs(owner["accepted"]["original_node_inputs"])
+                        original = render_node_inputs(owner["accepted"]["original_node_inputs"], state=state)
                         included = any(m.origin in {"caller", "delegation"} and isinstance(m.content, str)
                                        and "\n\n" + original + "\n\n" in "\n\n" + m.content + "\n\n"
                                        for m in messages if m.role == "user")
@@ -650,7 +683,7 @@ async def execute_node(
                 if current_request_inputs:
                     # The explicit current request uses the fresh-start renderer, not a
                     # separate truncated paraphrase mixed into a framework recovery note.
-                    rendered = render_node_inputs(current_request_inputs)
+                    rendered = render_node_inputs(current_request_inputs, state=state)
                     # Resume repeats the stored assignment on every continuation. Retain
                     # genuine new directions (including A -> B -> A) in caller order.
                     assignment = node_input_message(state, rendered)
@@ -840,6 +873,9 @@ async def execute_node(
             # ── pause 传播：子 run 暂停就把 status 一路冒泡 ─────────────────────────
             if loop_result.status == "paused":
                 if parent_state is not None:
+                    from . import approvals as _approvals
+
+                    _approvals.rollup_session_grants(parent_state, state)
                     parent_state.tokens_used += state.tokens_used
                     parent_state.tool_calls_made += state.tool_calls_made
                 summary = {
@@ -908,6 +944,9 @@ async def execute_node(
             )
             # 子调用结束：把 delta 加回父（并行安全：每个子只算自己的份）
             if parent_state is not None:
+                from . import approvals as _approvals
+
+                _approvals.rollup_session_grants(parent_state, state)
                 parent_state.tokens_used += state.tokens_used
                 parent_state.tool_calls_made += state.tool_calls_made
 
@@ -1104,6 +1143,11 @@ def _classify_incomplete_failure_detail(
     text = loop_result.final_text or ""
     records = list(getattr(loop_result, "tool_calls", None) or [])
     missing = list(missing_required_outputs or [])
+
+    # The provider explicitly reported a length limit. Prior tools may have
+    # changed the workspace, even when no artifact has been registered yet.
+    if getattr(loop_result, "terminal_cause", "") == "output_limit":
+        return "output_limit", "partial_output_truncation" if text.strip() else "zero_output_truncation"
 
     # (a) 熔断器主动停机 —— 已由 ProtocolFailureBreaker 给出确证诊断，最优先。
     #     （不看 tool_calls：熔断可能发生在跑过若干成功调用之后。）
@@ -1817,13 +1861,6 @@ async def _prepare_final_summary(
             loop_result,
             missing_required_outputs=unproduced_declared_outputs,
         )
-        # E2E-5b：连续撞满输出预算且 content/tool_calls 全空、恢复重试用尽 ——
-        # 判决性重放证明是 provider 瞬态故障（同请求事后正常完成）。归 infra 账：
-        # 派发层机械重派（换个时刻本身就是对瞬态故障的有效扰动），不进节点的
-        # 卡死统计。沿用既有主类别，消费方（_INFRA_FAILURE_CATEGORIES）零改动。
-        if failure_category is None and state.hook_state.get("_zero_output_truncation"):
-            failure_category = FAILURE_CATEGORY_PROTOCOL
-            failure_subcategory = "zero_output_truncation"
         # #501：空 SSE 走完非流式回退**仍然**没有正文/推理/工具调用（或 provider
         # 200 却一个 choice 都没有）。同一件事的另一条入口：成因在 provider 侧，
         # 归 infra 账、可机械重派，不进节点卡死统计。
@@ -1953,9 +1990,29 @@ async def _prepare_final_summary(
                 summary["returned_assessment"] = {
                     "artifact_id": assessment_id, "version": record["version"], "content_hash": record["content_hash"],
                     "disposition": meta.get("disposition"),
+                    **{key: meta[key] for key in ("finding", "responds_to_message_id", "manuscript_implications")
+                       if meta.get(key)},
                     **({"author_declared_provisional": True} if meta.get("author_declared_provisional") is True else {}),
                     **({"direction_choice": meta["direction_choice"]} if meta.get("direction_choice") else {}),
                 }
+                assignment = state.hook_state.get("node_inputs") or {}
+                if (assignment.get("brief_source") == "session_request"
+                        and assignment.get("return_artifact") == "scientific_assessment"
+                        and state.project_worktree):
+                    document = state._artifact_display_path(state.find_artifact_path(assessment_id))
+                    returned = summary["returned_assessment"]
+                    returned["document_path"] = document
+                    from shared.tools.document_sources import assessment_source_refs, export_document_sources
+                    if assessment_source_refs(meta):
+                        index = await export_document_sources(state, document)
+                        if index["status"] == "success":
+                            returned["sources_path"] = index["sources_path"]
+                        else:
+                            returned["sources_unavailable"] = index["error"]
+    if state.hook_state.get("reader_document"):
+        from shared.tools.document_sources import current_reader_document
+        if reader_document := current_reader_document(state):
+            summary["reader_document"] = reader_document
     if configured(harness):
         from core.completion import current_decision
         summary["completion_admission"] = current_decision(state)

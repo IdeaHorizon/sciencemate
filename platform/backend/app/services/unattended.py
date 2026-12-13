@@ -109,10 +109,10 @@ def judge_unattended(
             allowed=False,
             reason=_say({
                 "zh": "这台电脑缺少无人值守运行所需的安全限制：{what}。因此这次执行结束后不会自动开始"
-                      "下一次；在自主和连续档位下，决策点仍会自动通过。",
+                      "下一次。审批仍按当前设置处理。",
                 "en": "This computer lacks safety limits needed for unattended runs: {what}. So the next "
-                      "run will not start automatically after this one ends; in Autonomous and Continuous "
-                      "modes, decision points are still approved automatically.",
+                      "run will not start automatically after this one ends. Your approval "
+                      "settings still apply.",
             }, lang, what=_named(blocking, lang)),
         )
 
@@ -139,10 +139,10 @@ def judge_unattended(
     return UnattendedVerdict(
         allowed=False,
         reason=_say({
-            "zh": "共享算力缺少{weak}，为避免影响他人，这次执行结束后不会自动开始下一次；决策点仍会按当前"
-                  "档位自动通过。请管理员补上资源限制后即可恢复。",
+            "zh": "共享算力缺少{weak}，为避免影响他人，这次执行结束后不会自动开始下一次。"
+                  "审批仍按当前设置处理。请管理员补上资源限制后即可恢复。",
             "en": "The shared compute has no {weak}. To avoid affecting others, the next run will not "
-                  "start automatically after this one ends; decision points are still approved by the "
-                  "current mode. Ask an administrator to add resource limits to restore this.",
+                  "start automatically after this one ends. Your approval settings still apply. "
+                  "Ask an administrator to add resource limits to restore this.",
         }, lang, weak=weak),
     )

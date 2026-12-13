@@ -262,6 +262,10 @@ def lookup(state, tool_name: str, args: dict | None,
     first_turn = led.get("turn")
     status = led.get("status", "success")
 
+    # A reference to a missing historical page cannot stand in for its text.
+    # Reopen the immutable receipt, never the original tool or an external job.
+    if not is_live and status == "success" and tool_name == "read_tool_result":
+        return None
     if n >= BREAK_REPEAT:
         _bump_ledger(state, key, turn=first_turn, status=status, versioned=versioned)
         return _break(state, tool_name, args, led, count=n, first_turn=first_turn)

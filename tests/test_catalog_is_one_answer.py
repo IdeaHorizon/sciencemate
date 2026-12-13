@@ -167,3 +167,36 @@ def test_an_unranked_deliverable_still_shows_up(tmp_path: Path) -> None:
                        directory=_DIRS["derivation"], produced_by_node_type="derivation")
     entries = catalog.build(root)
     assert unranked in {e.artifact_id for e in entries}
+
+
+def test_review_of_a_snapshot_follows_only_the_same_author_scope_sources_and_pdf(tmp_path):
+    import json
+    from core.review_observations import manuscript_review_history, manuscript_review_status
+    store = workspace_store(tmp_path)
+    scope = {"project_id": "ice", "session_id": "original", "manuscript_path": "paper/main.tex"}
+    meta = {"manuscript_scope": scope, "source_revision": "source", "pdf_sha256": "pdf"}
+    def paper(name, fields, owner="writer"):
+        identifier = _record(tmp_path, type="manuscript", directory="paper", name=name, content=name,
+                             metadata=fields, produced_by_node_type="writing", produced_by_run_id=owner)
+        head = store.head(identifier)
+        return identifier, head.version, head.sha256
+    issued = paper("edition", meta)
+    snapshot = paper("reader-copy", {**meta, "snapshot_for_run_id": "writer"})
+    other = [paper("new-source", {**meta, "source_revision": "new"}),
+             paper("new-pdf", {**meta, "pdf_sha256": "different"}),
+             paper("other-session", {**meta, "manuscript_scope": {**scope, "session_id": "different"}}),
+             paper("other-author", meta, "different")]
+    pin = dict(zip(("artifact_id", "version", "content_hash"), snapshot))
+    def review(name, tag, producer, subject, **flags):
+        _record(tmp_path, type="review_critique", directory="reviews", name=name,
+                metadata={"review_subject": subject}, produced_by_node_type=producer, produced_by_run_id=name,
+                content=json.dumps({"review_subject": subject, "_composed_by": tag, **flags}))
+    review("auto", "reviewer_critique_lands_hook", "_reviewer", pin)
+    review("impostor", "compose_review_critique", "writing", pin)
+    review("wrong-bytes", "compose_review_critique", "_reviewer", {**pin, "content_hash": "other"})
+    history = manuscript_review_history(store, store.heads())
+    assert manuscript_review_status(meta, history[issued]) == "observations_only"
+    assert not any(key in history for key in other)
+    review("signed", "compose_review_critique", "_reviewer", pin, review_incomplete=True)
+    assert manuscript_review_status(meta, manuscript_review_history(store, store.heads())[issued]) == "partial_opinion"
+    assert manuscript_review_status({"review_status": "bound", "native_review": {"artifact_id": "unknown"}}, []) == "unverified"

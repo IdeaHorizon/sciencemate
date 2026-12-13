@@ -64,7 +64,8 @@ async def test_registered_hook_offers_once_then_the_author_can_deposit_and_revis
     repeat=await execute("report_scientific_assessment",state,**partial)
     assert first["status"]=="success" and first["assessment_available"] and not first["task_completion_implied"]
     assert repeat["version"]==first["version"] and repeat["reused"]
-    assert "Provisional scientific assessment." in state.read_artifact(first["id"])["content"]
+    assert state.read_artifact(first["id"])["content"] == partial["assessment"]
+    assert state.read_artifact(first["id"])["metadata"]["author_declared_provisional"] is True
     assert _return_requested_assessment(ctx) is None and "_loop_terminal" not in state.hook_state
     updated=await execute("report_scientific_assessment",state,assessment="The newly paired observation changes the choice.",
                           direction_choice=choice("pivot"))

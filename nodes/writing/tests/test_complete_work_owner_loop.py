@@ -373,7 +373,10 @@ async def test_interactive_writing_starts_on_first_dispatch_independently_of_for
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("supplement", [None, "Verify the comparator against the deposited Analysis."])
-async def test_direct_whole_paper_uses_current_session_words_in_accepted_dispatch(tmp_path, monkeypatch, supplement):
+@pytest.mark.parametrize("compact", [False, True])
+async def test_direct_whole_paper_uses_current_session_words_in_accepted_dispatch(
+    tmp_path, monkeypatch, supplement, compact
+):
     from shared.tools.run_node import _run_node_tool
 
     parent, inputs, evidence = parent_and_inputs(tmp_path)
@@ -384,13 +387,17 @@ async def test_direct_whole_paper_uses_current_session_words_in_accepted_dispatc
             "requested_outputs": ["source"], "material_paths": ["sources/actual-calculation.txt"]}
     script = WorkScript(evidence)
     monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kwargs: script)
-    result = await _run_node_tool(parent, node_type="writing", node_inputs={"writing_work": plan}, task=supplement)
+    assignment = {"writing_work": plan}
+    if compact:
+        plan.pop("requested_outputs")
+        assignment = {"complete_manuscript": True, "material_paths": plan["material_paths"]}
+    result = await _run_node_tool(parent, node_type="writing", node_inputs=assignment, task=supplement)
     assert result["status"] == "success"
     receipt = next(parent.root.parent.glob("*/writing_owner.json"))
     accepted = json.loads(receipt.read_text())["accepted"]
     effective = accepted["original_node_inputs"].copy()
     handoff = effective.pop("coordinator_handoff", None)
-    assert effective == {"writing_work": plan, "task": latest}
+    assert effective == {**assignment, "writing_work": plan, "task": latest}
     assert (handoff and handoff["instructions"]) == supplement
     assert [row["text"] for row in accepted["human_requests"]] == [
         "Rewrite the complete research manuscript from its actual sources.", latest]
@@ -492,32 +499,33 @@ async def test_generation_timeout_after_real_work_continues_the_same_author(tmp_
     assert script.interrupted_run == reply["child_run_id"]
     assert {run for run, _ in script.author_calls} == {script.interrupted_run}
     events = [json.loads(line) for line in (parent.root / "transcript.jsonl").read_text().splitlines()]
-    assert [e["continued_settled_writing_turn"] for e in events if e["event"] == "run_node_infra_retry"] == [True]
+    assert [e["continued_settled_turn"] for e in events if e["event"] == "run_node_infra_retry"] == [True]
     child = parent.root.parent / script.interrupted_run
     actual_reads = [json.loads(line) for line in (child / "transcript.jsonl").read_text().splitlines()]
     assert sum(r["event"] == "tool_call" and r.get("name") == "read_file" for r in actual_reads) == 1
 
 def test_generation_timeout_cannot_replay_an_unsettled_tool_or_a_different_turn(tmp_path):
-    from shared.tools.run_node import _resumable_writing_generation
+    from shared.tools.run_node import _resumable_generation
 
     parent, _, _ = parent_and_inputs(tmp_path)
     child = parent.root.parent / "original-author"
     child.mkdir()
     saved = {"run_id": child.name, "session_id": parent.session_id, "project_id": parent.project_id,
+             "node_type": "writing", "settled_parent_dispatch_id": "original",
              "turn": 4, "messages": [{"role": "tool", "content": "complete"}],
              "hook_state": {"_node_work_owner": {"node_type": "writing", "request_identity": "actual-owner"}}}
     summary = {"run_id": child.name, "failure_category": "provider_unavailable", "error_type": "ReadTimeout",
                "interrupted_model_request": {"run_id": child.name, "turn": 5}, "has_checkpoint": True}
-    execution = {"resume_run_id": child.name}
+    execution = {"resume_run_id": child.name, "parent_dispatch_id": "original"}
     path = child / "messages_checkpoint.json"
     for change in [{"turn": 3}, {"tool_dispatch": "inflight"}, {"tool_dispatches": {"call": "time"}},
                    {"child_dispatches": {"original": {}}}, {"session_id": "another"}, {"hook_state": {}}]:
         path.write_text(json.dumps({**saved, **change}))
-        assert not _resumable_writing_generation(parent, "writing", execution, summary)
+        assert not _resumable_generation(parent, "writing", execution, summary)
     path.write_text(json.dumps(saved))
-    assert _resumable_writing_generation(parent, "writing", execution, summary)
-    assert not _resumable_writing_generation(parent, "writing", execution, {**summary, "interrupted_model_request": {}})
-    assert not _resumable_writing_generation(parent, "analysis", execution, summary)
+    assert _resumable_generation(parent, "writing", execution, summary)
+    assert not _resumable_generation(parent, "writing", execution, {**summary, "interrupted_model_request": {}})
+    assert not _resumable_generation(parent, "analysis", execution, summary)
 
 
 @pytest.mark.asyncio

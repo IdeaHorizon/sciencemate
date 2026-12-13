@@ -132,6 +132,7 @@ async def test_handle_interrupt_calls_inject_tool(tmp_path: Path):
     chat = _load_chat_module()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -156,11 +157,20 @@ async def test_handle_interrupt_calls_inject_tool(tmp_path: Path):
                             tools=["runtime_control"],
                             max_turns=2, max_output_tokens=2048)
     await chat._handle_interrupt(parent, harness, llm,
-                                    "改成 BAOAB 算法")
+                                    "改成 BAOAB 算法", reply_to_message_id="m-baoab")
     # child hook_state 拿到 inject
     queue = child.hook_state.get("injected_messages") or []
     assert len(queue) == 1
     assert "BAOAB" in queue[0]["content"]
+    assert (queue[0]["user_message_id"], queue[0]["user_text"]) == ("m-baoab", "改成 BAOAB 算法")
+    from core.session_inbox import restore_forwarded_messages
+    child.hook_state.pop("injected_messages")
+    restore_forwarded_messages(child)
+    restore_forwarded_messages(child)
+    assert child.hook_state.pop("injected_messages") == queue
+    child.parent_dispatch_id = "different-dispatch"
+    restore_forwarded_messages(child)
+    assert not child.hook_state.get("injected_messages")
     assert any("独立运行" in s for s in llm.seen_systems)
     assert any(child.run_id in s for s in llm.seen_messages)
     # 交流记录回主对话，主循环才不会把答过的再答一遍
@@ -174,6 +184,7 @@ async def test_handle_interrupt_calls_cancel_tool(tmp_path: Path):
     chat = _load_chat_module()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -210,6 +221,7 @@ async def test_handle_interrupt_no_tool_call_prints_explanation(
     chat = _load_chat_module()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path)
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -236,6 +248,7 @@ async def test_handle_interrupt_llm_error_does_not_crash(tmp_path: Path,
     chat = _load_chat_module()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path)
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -287,6 +300,7 @@ async def test_handle_interrupt_logs_to_transcript(tmp_path: Path):
     chat = _load_chat_module()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path)
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -318,6 +332,7 @@ def test_do_stop_signal_writes_kill_signal_to_top_and_children(tmp_path: Path):
     state.hook_state["continuous_mode"] = True
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
     child.execution.attach(state.execution)
+    child.execution.attach(state.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child))
     try:
@@ -343,6 +358,7 @@ async def test_handle_interrupt_reply_reaches_transcript(tmp_path: Path, capsys)
     chat = _load_chat_module()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path)
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -403,6 +419,7 @@ async def test_interjection_has_the_normal_authorized_orchestrator_tools(tmp_pat
     chat = _load_chat_module()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -422,13 +439,9 @@ async def test_interjection_has_the_normal_authorized_orchestrator_tools(tmp_pat
 
     assert seen_tools, "待命轮没有发起 LLM 调用"
     offered = set(seen_tools[0])
-    assert "read_artifact" in offered and "search_kb" in offered, offered
-    assert "runtime_control" in offered
-    from core.tool_registry import list_tools_for_node
-    assert offered == {td.name for td in list_tools_for_node(
-        harness.node_type, harness.tools, state=parent,
-    )}
-    assert {"run_bash", "execute_python", "write_file", "task", "run_node"} <= offered
+    assert {"runtime_control", "discover_tools", "run_node", "query_project_status"} <= offered
+    assert {"remote_exec", "remote_file", "remote_job", "search_kb"}.isdisjoint(offered)
+
 
 
 @pytest.mark.asyncio
@@ -437,6 +450,7 @@ async def test_standby_turn_can_look_things_up_before_answering(tmp_path: Path):
     chat = _load_chat_module()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -477,6 +491,7 @@ async def test_standby_turn_carries_the_conversation_context(tmp_path: Path):
     chat = _load_chat_module()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "p")
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -526,6 +541,7 @@ async def test_consecutive_interjections_keep_the_proposal_and_refresh_progress(
     chat = _load_chat_module()
     parent = State.new("_orchestrator", tmp_path / "parent")
     child = State.new("literature", tmp_path / "child")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(child.run_id, "literature", child))
     save_conversation(parent, [LLMMessage(role="assistant", content="旧报告：全文仅 3 篇。")])
     parent.tokens_used = 12345
@@ -564,6 +580,7 @@ async def test_failed_control_is_audit_data_and_never_a_success_reply(tmp_path: 
     chat = _load_chat_module()
     parent = State.new("_orchestrator", tmp_path / "parent")
     child = State.new("literature", tmp_path / "child")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(child.run_id, "literature", child))
     call = {"id": "missing-child", "type": "function", "function": {
         "name": "runtime_control", "arguments": json.dumps({
@@ -606,6 +623,7 @@ async def test_interjection_can_do_its_own_work_while_child_keeps_running(tmp_pa
     chat = _load_chat_module()
     parent = State.new("_orchestrator", tmp_path / "parent")
     child = State.new("literature", tmp_path / "child")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(child.run_id, "literature", child))
     call = {"id": "notes", "type": "function", "function": {
         "name": "write_scratchpad",
@@ -637,6 +655,7 @@ async def test_serial_requests_keep_arguments_for_the_main_loop_without_running_
     chat = _load_chat_module()
     parent = State.new("_orchestrator", tmp_path / "parent")
     child = State.new("hypothesis", tmp_path / "child")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(child.run_id, "hypothesis", child))
     args = {"node_type": "experiment", "node_inputs": {"task": "核对服务器可达性"}}
     call = {"id": "later", "type": "function", "function": {
@@ -678,6 +697,7 @@ async def test_failed_work_remains_visible_to_the_main_loop(tmp_path, monkeypatc
     chat = _load_chat_module()
     parent = State.new("_orchestrator", tmp_path / "parent")
     child = State.new("literature", tmp_path / "child")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(child.run_id, "literature", child))
     call = {"id": "probe", "type": "function", "function": {
         "name": "run_bash", "arguments": json.dumps({"cmd": "probe-test-host"}),

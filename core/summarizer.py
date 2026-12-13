@@ -936,7 +936,9 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
     snapshots = _current_snapshots(ctx.messages)
     research = research_state_snapshot(ctx.harness, ctx.state)
     if research is not None:
-        snapshots["research_state"] = research
+        snapshots.pop("research_state", None)
+        snapshots.pop("research_situation", None)
+        snapshots[research.context_slot] = research
     current.extend(m for name, m in snapshots.items() if name != CONTINUATION_SLOT)
     prior_summary = _extract_prior_summary(ctx.messages)
     raw_text = _render_messages_for_compression([

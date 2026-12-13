@@ -647,6 +647,8 @@ def _research_state_snapshot_baseline(ctx) -> None:
 
 
 def _analysis_round_on_turn_start(ctx) -> list | None:
+    if (ctx.state.hook_state.get("reader_edit_target") or {}).get("started"):
+        return None
     _research_state_snapshot_baseline(ctx)
     return ((_analysis_round_briefing(ctx) or []) + assessment_window.prior_direction_context(ctx.state)
             + (assessment_window.offer(ctx) or [])) or None
@@ -654,6 +656,8 @@ def _analysis_round_on_turn_start(ctx) -> list | None:
 
 def _return_requested_assessment(ctx):
     state = ctx.state
+    if (state.hook_state.get("reader_edit_target") or {}).get("started"):
+        return None
     inputs = assessment_window.assignment(state)
     pending = assessment_window.pending_studies(state)
     direction_requested = inputs.get("reconsider_direction") is True

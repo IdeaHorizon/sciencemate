@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect } from "react";
+import { BrandIcon } from "@/shared/BrandIcon";
 import { usePathname, useRouter } from "next/navigation";
-import { FlaskConical } from "lucide-react";
 import { useHasCapability } from "@/features/capabilities";
 import { authSlots } from "./slots";
 import { useAuth } from "./AuthProvider";
@@ -44,7 +44,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   if (needsAuthentication === null || !ready || !authenticated) {
     return (
       <main className="auth-loading" aria-label={t({ zh: "正在加载", en: "Loading" })}>
-        <FlaskConical size={19} />
+        <BrandIcon />
         <span>{ready
           ? t({ zh: "正在前往登录页…", en: "Opening the sign-in page…" })
           : t({ zh: "正在加载工作区…", en: "Loading workspace…" })}</span>

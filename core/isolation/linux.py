@@ -543,7 +543,7 @@ class LinuxBackend:
         # 把别的 run 的状态目录和 /tmp/hf-jobs/*/record.json 交出去（#872）。
         scratch_dir = private_scratch()
         layers = write_layers(spec.writable_roots, spec.readonly_roots, scratch_dir=scratch_dir,
-                              persistent_cache=not spec.ephemeral)
+                              persistent_cache=spec.persistent_cache)
         inner: list[str] = list(spec.argv)
         unmet: list[tuple[str, str]] = []
         if not self._bwrap and self._landlock:
@@ -630,7 +630,7 @@ class LinuxBackend:
             argv=inner,
             cwd=spec.cwd,
             env=payload_environment(spec.environment, scratch_dir=scratch_dir, home=spec.home,
-                                    persistent_cache=not spec.ephemeral),
+                                    persistent_cache=spec.persistent_cache),
             unit=unit,
             stop_argv=stop,
             limit_witness=witness,

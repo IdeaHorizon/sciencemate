@@ -261,6 +261,12 @@ def settle_terminal(state: Any, record: dict[str, Any], *, evidence: dict[str, A
     result = {"settled": True, "already": False, "nonce": nonce, "derived_state": derived_state,
               "exit_code": exit_code, "record": row, "observation": stored_observation,
               "legacy_task_reconciliation": _reconcile_legacy_task(state, record)}
+    try:
+        from core import resource_budget as _resource_budget
+
+        _resource_budget.release(state, job_key=nonce)
+    except Exception:
+        pass
     if record.get("slurm_target"):
         try:
             from . import slurm_files

@@ -260,6 +260,27 @@ async def test_lost_ack_status_reconciles_same_job_and_never_replays_payload(sta
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "exit_code", "marker"),
+    [
+        ("bash -c 'exit 37'; printf misleading", 37, "misleading"),
+        ("bash -c 'exit 23' | cat\nprintf misleading", 23, "misleading"),
+        ("if false; then exit 99; else printf handled; fi", 0, "handled"),
+    ],
+)
+async def test_ssh_job_does_not_hide_an_earlier_failure_behind_diagnostics(
+    state, supervisor, command, exit_code, marker
+):
+    submitted = await _submit(state, command=command, foreground_wait_s=5)
+    assert submitted["exit_code"] == exit_code, submitted
+    assert submitted["state"] == ("failed" if exit_code else "succeeded"), submitted
+    assert (marker in submitted["stdout"]) == (exit_code == 0)
+    terminal = await _status(state, submitted["job_id"])
+    assert terminal["state"] == submitted["state"]
+    assert terminal["exit_code"] == exit_code
+
+
+@pytest.mark.asyncio
 async def test_failing_pipeline_and_out_of_run_cancel(state, supervisor, tmp_path):
     calls, _ = supervisor
     submitted = await _submit(state, command="false | tail -1", foreground_wait_s=5)
@@ -277,6 +298,34 @@ async def test_failing_pipeline_and_out_of_run_cancel(state, supervisor, tmp_pat
     )
     assert denied["reason"] == "ssh_job_not_owned"
     assert not any(action == "cancel" for action, _ in calls)
+
+
+@pytest.mark.asyncio
+async def test_live_cpu_facts_visible_in_managed_status_only(state, supervisor, monkeypatch):
+    bridge = remote_resources._handler
+    sample = {
+        "sampled_threads": 8,
+        "runnable_threads": 4,
+        "eligible_logical_cpus_for_runnable_threads": 1,
+    }
+
+    async def decorated(request_state, action, params):
+        response = await bridge(request_state, action, params)
+        if action == "lookup" and response.get("state") == "running":
+            response["cpu_activity"] = sample
+        return response
+
+    monkeypatch.setattr(remote_resources, "_handler", decorated)
+    submitted = await _submit(state, command="sleep 30")
+    handle = submitted["job_id"]
+    try:
+        result = await _status(state, handle)
+        assert result["state"] == "running"
+        assert result["cpu_activity"] == sample
+    finally:
+        cancelled = await tool_registry.execute("cancel_job", state, scheduler="ssh", job_id=handle)
+    assert cancelled["state"] == "cancelled"
+    assert "cpu_activity" not in cancelled
 
 
 @pytest.mark.asyncio

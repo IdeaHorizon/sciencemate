@@ -78,8 +78,8 @@ def _configuration(run_directory):
     return _read_configuration(run_directory / "transcript.jsonl", journal=False)
 
 
-def author_options(parent):
-    """List this coordinator's actual complete writers, even before a registered export."""
+def _author_options_with_scope(parent):
+    """Internal author list preserving each author's effective scope."""
     if not parent.project_worktree or not parent.session_id or parent.node_type != "_orchestrator":
         return []
     from shared.tools.run_node import run_has_live_executor
@@ -101,7 +101,8 @@ def author_options(parent):
         )
         try:
             owner = load_owner(child)
-            if not owner or effective_scope(child, owner) != "complete_manuscript":
+            scope = effective_scope(child, owner) if owner else ""
+            if not owner or scope not in {"complete_manuscript", "standalone_document"}:
                 continue
             config = _configuration(path.parent)
             option = {
@@ -120,18 +121,25 @@ def author_options(parent):
                         working_root=working.relative_to(project).as_posix(),
                         main_tex=entry.relative_to(working).as_posix(),
                     )
-            rows.append(option)
+            rows.append((scope, option))
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
             continue
     return rows
 
 
+def author_options(parent):
+    """List this coordinator's actual complete writers, even before a registered export."""
+    return [option for _scope, option in _author_options_with_scope(parent)]
+
+
 def selected_author(parent, inputs, requested, identity):
-    """Only an explicit complete-manuscript selection of the working directory can select an author."""
+    """Select an existing author only when scope and working directory both match."""
     plan = inputs.get("writing_work") or {}
-    if not isinstance(plan, dict) or plan.get("scope") != "complete_manuscript":
+    wanted_scope = plan.get("scope") if isinstance(plan, dict) else None
+    edit_target = plan.get("edit_target") if isinstance(plan, dict) else None
+    if not edit_target and wanted_scope not in {"complete_manuscript", "standalone_document"}:
         return requested, None
-    paths = plan.get("material_paths")
+    paths = [edit_target] if edit_target else plan.get("material_paths")
     if not isinstance(paths, list) or not paths:
         return requested, None
     project = Path(parent.project_worktree).resolve()
@@ -141,13 +149,19 @@ def selected_author(parent, inputs, requested, identity):
             continue
         try:
             path = (project / raw).resolve()
-            if path.is_relative_to(project) and path.is_dir():
+            if path.is_relative_to(project) and (path.is_dir() or (edit_target and path.is_file())):
                 selected.add(path.relative_to(project).as_posix())
         except (OSError, RuntimeError, ValueError):
             continue
     if not selected:
         return requested, None
-    matches = [option for option in author_options(parent) if option.get("working_root") in selected]
+    matches = [
+        option
+        for scope, option in _author_options_with_scope(parent)
+        if option.get("working_root") and (
+            (option["working_root"] in selected and (edit_target or scope == wanted_scope))
+            or (edit_target and (Path(option["working_root"]) / option["main_tex"]).as_posix() in selected))
+    ]
     if not matches:
         return requested, None
 

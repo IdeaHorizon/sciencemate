@@ -26,6 +26,8 @@
 """
 from __future__ import annotations
 
+from coordinator_turn_fixture import settle
+
 import json
 from pathlib import Path
 
@@ -123,6 +125,7 @@ def _flow_entry(node: str = "hypothesis", run_id: str = "1785307000-aaa111",
 def _continuous_accepts_complete(state: State) -> bool:
     """continuous 终态门禁放不放过模型自报的 complete。"""
     state.hook_state.update(continuous_loop=True, continuous_phase="running")
+    settle(state)
     prompt, _ = chat_mod._continuous_followup(
         state, "已经全部交付\nCONTINUOUS_STATUS: complete", reason="turn_finished")
     return prompt is None and state.hook_state["continuous_phase"] == "complete"

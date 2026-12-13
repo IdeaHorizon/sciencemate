@@ -154,6 +154,7 @@ BY_TABLE: dict[str, dict[str, str]] = {
         "git_worktree_path": PAST, "policy_snapshot_id": IDENTITY,
         "research_settings_snapshot_id": IDENTITY,
         "research_settings_snapshot": PAST, "model_backend_id": DECISION,
+        "science_goal": DECISION,
         "platform_context_snapshot": PAST,
         "knowledge_read_watermark": PROJECTION,
         # 消息与事件共用的会话级发号器。用户消息不进 harness 事件流，所以这条

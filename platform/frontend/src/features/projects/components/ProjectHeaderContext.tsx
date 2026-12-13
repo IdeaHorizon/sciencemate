@@ -5,8 +5,10 @@ import { createContext, useContext, useMemo, useState } from "react";
 type ProjectHeaderSlot = {
   host: HTMLElement | null;
   hasSessionHeader: boolean;
+  drawerEnabled: boolean;
   setHost: (node: HTMLElement | null) => void;
   setHasSessionHeader: (active: boolean) => void;
+  setDrawerEnabled: (enabled: boolean) => void;
 };
 
 const ProjectHeaderContext = createContext<ProjectHeaderSlot | null>(null);
@@ -14,10 +16,11 @@ const ProjectHeaderContext = createContext<ProjectHeaderSlot | null>(null);
 export function ProjectHeaderProvider({ children }: { children: React.ReactNode }) {
   const [host, setHost] = useState<HTMLElement | null>(null);
   const [hasSessionHeader, setHasSessionHeader] = useState(false);
+  const [drawerEnabled, setDrawerEnabled] = useState(false);
 
   const value = useMemo<ProjectHeaderSlot>(
-    () => ({ host, hasSessionHeader, setHost, setHasSessionHeader }),
-    [host, hasSessionHeader],
+    () => ({ host, hasSessionHeader, drawerEnabled, setHost, setHasSessionHeader, setDrawerEnabled }),
+    [host, hasSessionHeader, drawerEnabled],
   );
 
   return (

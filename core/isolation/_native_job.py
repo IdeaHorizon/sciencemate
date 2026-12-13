@@ -61,7 +61,12 @@ def _run(control_dir: Path) -> int:
     stderr.close()
     record.update({"child_pid": proc.pid, "status": "running"})
     write_object(record_path, record)
-    code = proc.wait()
+    try:
+        code = proc.wait(timeout=launch.get("execution_limit"))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        code = proc.wait()
+        record["walltime_exceeded"] = True
     record.update({"status": "exited", "exit_code": code, "ended_at": time.time()})
     write_object(record_path, record)
     # 后端交代的收尾（linux：停掉这条作业自己的 systemd slice）。前台命令由咽喉 cleanup，

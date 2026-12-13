@@ -40,14 +40,49 @@ async def _copy_source_figure(state, path, crop=None, page=None, dpi=220, **_):
     try:
         source = visual_source._resolve_source(state, path)
         root = manuscript_dir(state).resolve()
+        from .w_common import worktree_root
+        wt = worktree_root(state)
+        provenance_kind = "external_or_unclassified"
+        if wt is not None:
+            wt_resolved = wt.resolve()
+            if source.resolve().is_relative_to(wt_resolved):
+                rel_wt = source.resolve().relative_to(wt_resolved).as_posix()
+                from shared.lib.publication_figures import audit_figure_files
+                audit = audit_figure_files(wt_resolved, [rel_wt])
+                if rel_wt in audit.refused:
+                    finding = audit.refused[rel_wt]
+                    raise ValueError(
+                        f"Refused tampered or unverified figure record ({finding.check}): {finding.message}"
+                    )
+                verified_paths = {
+                    str(item.get("path") or "").replace("\\", "/")
+                    for item in (audit.current_files or [])
+                    if isinstance(item, dict) and item.get("path")
+                }
+                if rel_wt in verified_paths:
+                    provenance_kind = "postprocess_verified"
+                elif rel_wt.startswith(("sources/", "materials/")):
+                    provenance_kind = "source_upload"
+                elif rel_wt.startswith(("paper/", "writing/")):
+                    provenance_kind = "author_local"
+                elif rel_wt.startswith("figures/"):
+                    provenance_kind = "postprocess_unverified"
+                else:
+                    provenance_kind = "experiment_diagnostic"
         raw = source.read_bytes()
         source_hash = hashlib.sha256(raw).hexdigest()
         ext = source.suffix.lower()
         if crop is None and page is None:
             signatures = {".pdf": b"%PDF-", ".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff"}
-            if ext not in signatures or not raw.startswith(signatures[ext]):
-                raise ValueError("Use an original PDF, PNG or JPEG figure; select a crop for other sources")
-            data, digest, extra = raw, source_hash, {"transfer": "original"}
+            if ext == ".svg":
+                head = raw.lstrip()[:256]
+                if b"<svg" not in head and not head.startswith(b"<?xml"):
+                    raise ValueError("SVG figure must contain a valid <svg> root")
+                data, digest, extra = raw, source_hash, {"transfer": "original"}
+            elif ext not in signatures or not raw.startswith(signatures[ext]):
+                raise ValueError("Use an original PDF, PNG, JPEG or SVG figure; select a crop for other sources")
+            else:
+                data, digest, extra = raw, source_hash, {"transfer": "original"}
             if ext == ".pdf":
                 try:
                     import pypdfium2 as pdfium
@@ -92,7 +127,7 @@ async def _copy_source_figure(state, path, crop=None, page=None, dpi=220, **_):
                     raise ValueError("The selected figure destination contains different bytes")
         provenance = {"source_path": str(source), "source_sha256": source_hash, "page": page,
                       "crop": crop, "image_path": str(target), "project_path": relative.as_posix(),
-                      **extra}
+                      "provenance_kind": provenance_kind, **extra}
         state.append_transcript("writing_source_figure_copied", **provenance)
         return {"status": "success", **provenance,
                 "note": "Include project_path at its intended print width. If a wide chart is illegible in one "

@@ -47,8 +47,10 @@ class ArtifactPolicy(TypedDict, total=False):
     ttl_days: int              # transient 类的 TTL（默认 30）
 
     # ── 科学证据面 ────────────────────────────────────────────────────────
-    # 三个属性各自回答一个机制的问题，都只在这里声明一次。
+    # 各机制在此声明所需属性。
     study_plan: bool
+    science_goal_role: Literal["context", "result"]
+    """补充科学增强的设计背景或新增结果。普通分析叙述不能充当新证据。"""
     evidence_record: bool
     """一次研究执行的**权威冻结记录** —— 带裁决理由与可信度评估的那一份。
 
@@ -155,12 +157,12 @@ _DEFAULT: ArtifactPolicy = {"retention": "transient", "ttl_days": 30}
 # 标准声明 —— owner 加新 artifact_type 时在这里补
 POLICY: dict[str, ArtifactPolicy] = {
     # ─── B 类：永久交付物 ────────────────────────────────────────────────
-    "survey_report":     {"retention": "permanent", "exemplar_candidate": True},
+    "survey_report":     {"retention": "permanent", "exemplar_candidate": True, "science_goal_role": "result"},
     # v2.1 literature 定向模式（targeted_lookup / contradiction_check /
     # method_lookup）的交付物。未注册会落到默认 transient(30d)，而它是可核验
     # 证据、下游 Analysis 会引用 —— 必须是永久交付物。
     "literature_evidence_package":
-                         {"retention": "permanent"},
+                         {"retention": "permanent", "science_goal_role": "result"},
     "planned_task_proposal": {"retention": "permanent"},
     "research_plan":     {"study_plan": True, "retention": "permanent", "singleton": True, "exemplar_candidate": True},
     "analysis_research_overview":  {"retention": "transient", "singleton": True},
@@ -169,18 +171,19 @@ POLICY: dict[str, ArtifactPolicy] = {
     "pre_registration":  {"study_plan": True, "retention": "permanent", "exemplar_candidate": True},
     # 检索协议对取样，等同预注册对假设：冻结后必须能核验没被改过，否则"协议
     # 先于取证"这条纪律就只是约定。
-    "search_protocol":   {"retention": "permanent"},
+    "search_protocol":   {"retention": "permanent", "science_goal_role": "context"},
     "manuscript":        {"retention": "permanent", "cites_kb_claims": True},
     "accepted_paper":    {"retention": "permanent"},
     "analysis_report":   {"retention": "permanent"},
     "review_report":     {"retention": "permanent"},
     "research_intent":   {"retention": "permanent"},
+    "research_state":    {**_DEFAULT, "science_goal_role": "context"},
     "clean_results":     {"retention": "permanent", "discharge_ledger": True},
     # Observation 的 display-ready 结果表：与 clean_results 一样是支撑数据，不是
     # 带裁决理由的权威执行记录，也不能单凭它勾账。逐行来源和表语义由 owner 的
     # save/freeze gate 校验，Writing/Postprocess 无需从 observation_log prose 重建。
-    "observation_results": {"retention": "permanent"},
-    "dataset_snapshot":  {"retention": "permanent"},
+    "observation_results": {"retention": "permanent", "science_goal_role": "result"},
+    "dataset_snapshot":  {"retention": "permanent", "science_goal_role": "result"},
     # B 刀后唯一图产物与完成契约：figure 记录（render_figure 铸造，出处三重
     # hash 绑定）。figure_package 已亡（typed 链八收一，见
     # docs/verdict_demolition/FIGURE_SUBSYSTEM_REBUILD.md）。
@@ -267,6 +270,16 @@ def is_evidence_record(artifact_type: str) -> bool:
 
 def carries_discharge_ledger(artifact_type: str) -> bool:
     return bool(get_policy(artifact_type).get("discharge_ledger"))
+
+
+def science_goal_role(artifact_type: str) -> Literal["context", "result"] | None:
+    """研究设计只进入复核上下文。携带兑现账本的记录和实测结果参与进度判定。"""
+    policy = get_policy(artifact_type)
+    if policy.get("study_plan"):
+        return "context"
+    if policy.get("discharge_ledger"):
+        return "result"
+    return policy.get("science_goal_role")
 
 
 def is_exemplar_candidate(artifact_type: str) -> bool:

@@ -268,3 +268,198 @@ def test_protected_path_matcher_shares_the_signature() -> None:
     assert dc.match_protected_file_path("kb_claims.jsonl")
     assert dc.match_protected_file_path("LITERATURE_REVIEW.md") is None
     assert dc.match_protected_file_path("docs/summary_of_findings.md") is None
+
+
+@pytest.mark.asyncio
+async def test_missing_output_preserves_command_diagnostics_and_publishes_nothing(tmp_path):
+    state, root = _orchestrator(tmp_path)
+    state.hook_state["_shell_probe_only"] = True
+    result = await execute(
+        "run_bash", state,
+        cmd="echo partial > first.txt; echo 'analysis failed' >&2; echo 'cleanup complete'",
+        workspace={"outputs": ["first.txt", "second.txt"]},
+    )
+    assert result["status"] == "error" and "second.txt" in result["error"]
+    assert result["published"] == [] and not (root / "first.txt").exists()
+    assert result["returncode"] == 0
+    assert "analysis failed" in result["stderr_tail"]
+    assert "cleanup complete" in result["stdout_tail"]
+
+
+@pytest.mark.asyncio
+async def test_clean_reproduction_cannot_pass_with_an_existing_result(tmp_path):
+    state, project = _orchestrator(tmp_path)
+    state.hook_state["_shell_probe_only"] = True
+    entry = project / "reproduce.sh"
+    old_output = project / "estimate.txt"
+    old_output.write_text("previous result")
+    entry.write_text("exit 0\n")
+    command = (
+        'test ! -e estimate.txt && build=$(mktemp -d "$TMPDIR/rebuild.XXXXXX") && '
+        'cp reproduce.sh "$build/" && cd "$build" && sh reproduce.sh && '
+        'test -s estimate.txt && cat estimate.txt'
+    )
+    inputs = {"inputs": ["reproduce.sh"]}
+
+    failed = await execute("run_bash", state, cmd=command, workspace=inputs)
+    assert failed["status"] == "error" and failed["returncode"] == 1
+    assert failed["published"] == []
+
+    entry.write_text("echo regenerated > estimate.txt\n")
+    verified = await execute("run_bash", state, cmd=command, workspace=inputs)
+    assert verified["status"] == "success", (verified.get("stderr_tail") or verified.get("error") or str(verified))
+    assert verified["published"] == []
+    assert "regenerated" in verified["stdout_tail"]
+    assert old_output.read_text() == "previous result"
+
+
+@pytest.mark.asyncio
+async def test_staged_shell_checks_and_publishes_only_selected_files(tmp_path):
+    import hashlib
+    from core.project_workspace import request_completion_checkpoint
+    from core.workspace_files import recover
+
+    state, root = _orchestrator(tmp_path)
+    state.hook_state["_shell_probe_only"] = True
+    (root / "src").mkdir()
+    (root / "src/offset.py").write_text("OFFSET = 2\n")
+    command = "sed 's/= 2/= 3/' src/offset.py > corrected && cp corrected src/offset.py && " \
+              "python3 -c 'from src.offset import OFFSET; assert OFFSET == 3' && " \
+              "mkdir -p out && cp src/offset.py out/value.txt"
+    result = await execute("run_bash", state, cmd=command,
+                           workspace={"inputs": ["src/offset.py"], "outputs": ["src/offset.py", "out/value.txt"]})
+    assert result["status"] == "success", result
+    assert sorted(result["published"]) == ["out/value.txt", "src/offset.py"]
+    assert (root / "src/offset.py").read_text() == (root / "out/value.txt").read_text() == "OFFSET = 3\n"
+    assert not (root / "corrected").exists()
+    state.hook_state.pop("_project_root_deliveries")
+    recover(state)
+    assert state.hook_state["_project_root_deliveries"]["out/value.txt"] == hashlib.sha256(b"OFFSET = 3\n").hexdigest()
+    assert set(request_completion_checkpoint(state, "completed")["paths"]) == {"src/offset.py", "out/value.txt"}
+
+
+@pytest.mark.asyncio
+async def test_staged_inputs_and_failed_commands_leave_originals_intact(tmp_path):
+    from core.side_effect_contract import declare_read_only
+    state, root = _orchestrator(tmp_path)
+    state.hook_state["_shell_probe_only"] = True
+    (root / "sources").mkdir()
+    original = root / "sources/data.csv"
+    original.write_text("x\n2\n")
+    result = await execute("run_bash", state, cmd="mkdir -p out && cp sources/data.csv out/clean.csv && exit 2",
+                           workspace={"inputs": ["sources/data.csv"], "outputs": ["out/clean.csv"]})
+    assert result["status"] == "error" and not (root / "out").exists()
+    assert original.read_text() == "x\n2\n"
+    declare_read_only(state, "read only")
+    result = await execute("run_bash", state, cmd="touch result", workspace={"outputs": ["result"]})
+    assert result["status"] == "error" and not (root / "result").exists()
+
+
+@pytest.mark.asyncio
+async def test_staged_publication_rolls_back_and_preserves_parallel_edits(tmp_path, monkeypatch):
+    from core import workspace_files as files
+    state, root = _orchestrator(tmp_path)
+    (root / "existing").write_bytes(b"old")
+    async def generate(stage, readonly):
+        (stage / "existing").write_bytes(b"new")
+        (stage / "nested/new").write_bytes(b"second")
+        return {"status": "success"}
+    actual = files._replace
+    def disk_full(target, *args):
+        if target.name == "new":
+            raise OSError("disk full")
+        actual(target, *args)
+    monkeypatch.setattr(files, "_replace", disk_full)
+    with pytest.raises(OSError, match="disk full"):
+        await files.execute(state, {"outputs": ["existing", "nested/new"]}, generate)
+    assert (root / "existing").read_bytes() == b"old"
+    assert not (root / "nested").exists()
+    async def concurrent(stage, readonly):
+        result = await generate(stage, readonly)
+        (root / "existing").write_bytes(b"human edit")
+        return result
+    with pytest.raises(files.ProjectWorkspaceError, match="conflict"):
+        await files.execute(state, {"outputs": ["existing", "nested/new"]}, concurrent)
+    assert (root / "existing").read_bytes() == b"human edit"
+    assert not (root / "nested").exists()
+
+
+@pytest.mark.parametrize("name", ["paper/manuscript.tex", "plan/frozen.csv", "sources/input.csv",
+                                  "access/nodes.yaml", ".research/config", "runs/other/answer", ".git/config"])
+def test_ordinary_output_keeps_project_ownership(tmp_path, name):
+    from core.project_workspace import ordinary_workspace_file
+    assert not ordinary_workspace_file(tmp_path, tmp_path / name)
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_process_exit_during_publication_recovers_on_project_reopen(tmp_path, after_commit):
+    import subprocess
+    import sys
+    from core.workspace_files import recover
+    state, root = _orchestrator(tmp_path)
+    (root / "existing.txt").write_bytes(b"original")
+    program = """
+import asyncio, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from core import workspace_files as files
+root = Path(sys.argv[1])
+state = SimpleNamespace(project_worktree=root, root=Path(sys.argv[2]), node_type="_orchestrator",
+    project_id=sys.argv[3], run_id=sys.argv[4], hook_state={"_deliverable_writes": True})
+async def command(stage, _):
+    (stage / "existing.txt").write_bytes(b"edited")
+    (stage / "nested/new.txt").write_bytes(b"new")
+    return {"status": "success"}
+actual_replace = files._replace
+actual_store = files._store
+def interrupt_replace(*args):
+    actual_replace(*args)
+    os._exit(72)
+def interrupt_store(path, value):
+    actual_store(path, value)
+    if value.get("phase") == "committed":
+        os._exit(72)
+if sys.argv[5] == "True":
+    files._store = interrupt_store
+else:
+    files._replace = interrupt_replace
+asyncio.run(files.execute(state, {"inputs":["existing.txt"], "outputs":["existing.txt","nested/new.txt"]}, command))
+"""
+    result = subprocess.run([sys.executable, "-c", program, str(root), str(state.root),
+                             state.project_id, state.run_id, str(after_commit)], check=False)
+    assert result.returncode == 72
+    assert (root / "existing.txt").read_bytes() == b"edited"
+    recover(state)
+    recover(state)
+    if after_commit:
+        assert (root / "nested/new.txt").read_bytes() == b"new"
+        assert set(state.hook_state["_project_root_deliveries"]) == {"existing.txt", "nested/new.txt"}
+    else:
+        assert (root / "existing.txt").read_bytes() == b"original"
+        assert not (root / "nested").exists()
+        assert not state.hook_state.get("_project_root_deliveries")
+
+
+@pytest.mark.asyncio
+async def test_workspace_subsequent_shell_command_keeps_explicit_readonly_mount(tmp_path):
+    from core.workspace_files import execute as staged, ProjectWorkspaceError
+    from core.sandbox import manifest_for
+    state, root = _orchestrator(tmp_path)
+    target = root / "selected.txt"
+    target.write_text("immutable")
+    manifest_for(state, writable_roots=[state.root], readonly_roots=[root, target])
+    async def unused(*_):
+        pytest.fail("An invalid output must be rejected before executing")
+    with pytest.raises(ProjectWorkspaceError, match="grant"):
+        await staged(state, {"outputs": ["selected.txt"]}, unused)
+    assert target.read_text() == "immutable"
+
+def test_bound_coordinator_sees_the_workspace_it_actually_uses(tmp_path):
+    from core.context_engine import _workspace_and_provenance_section
+    from core.execution_context_facts import render_section
+    state, project = _orchestrator(tmp_path)
+    panel = _workspace_and_provenance_section(state)
+    assert str(project.resolve()) in panel and "workspace.outputs" in panel
+    assert "scratch" in panel and "隔离副本的项目根" in panel
+    assert "其余目录可读不可写" not in render_section()
+    assert "只有" not in panel and "README" not in panel

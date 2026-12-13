@@ -113,3 +113,39 @@ test("显式传 projectId 查模型列表时自带 X-Project，不依赖父组�
     { url: "/api/v1/settings/model-backends", project: "remote-project-42" },
   ]);
 });
+
+test("本机设置弹窗里的模型管理请求永不携带 X-Project，避免把本机设置写到远程服务器", async () => {
+  const sent: { url: string; method: string; project: string | null }[] = [];
+  const client = new ApiClient((async (input: string | URL | Request, init?: RequestInit) => {
+    sent.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      project: new Headers(init?.headers).get("X-Project"),
+    });
+    const url = String(input);
+    const body = url.endsWith("/settings/model-roles") ? { roles: [] } : [];
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        ...(url.endsWith("/settings/model-backends") && new Headers(init?.headers).get("X-Project")
+          ? { "X-Model-Sync-State": "legacy_defaults_only" }
+          : {}),
+      },
+    });
+  }) as typeof fetch);
+  client.askingAbout({ project: "remote-project-99" });
+
+  await client.listLocalModelBackends();
+  await client.listModelRoles();
+  await client.probeModelBackend("b-1");
+  await client.setModelBackendEnabled("b-1", false);
+  await client.setRoleDefaultBackend("b-1", "reasoning");
+  await client.deleteModelBackend("b-1");
+  await client.listModelBackends("remote-project-99");
+
+  const localCalls = sent.slice(0, 6);
+  assert.ok(localCalls.every((item) => item.project === null), "本机设置弹窗的模型管理请求不能携带 X-Project");
+  assert.equal(sent[6].project, "remote-project-99");
+  assert.equal(client.lastModelSyncState("remote-project-99"), "legacy_defaults_only");
+});

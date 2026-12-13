@@ -58,6 +58,9 @@ def summarize_kb_record(entity_type: str, r: dict) -> dict:
             "sources": [_clip(s, 160) for s in list(r.get("sources") or [])[:5]],
             "evidence_needs_review": bool((r.get("evidence") or {}).get("needs_review")),
         })
+        if judgment := r.get("research_judgment"):
+            base["research_judgment"] = {k: judgment.get(k) for k in ("version", "question", "status")}
+            base["research_judgment"]["note"] = _clip(judgment.get("note") or "", 300)
         dimensions = r.get("scope_dimensions") or {}
         if len(json.dumps(dimensions, ensure_ascii=False).encode()) <= 1200:
             base["scope_dimensions"] = dimensions

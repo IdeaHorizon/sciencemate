@@ -596,9 +596,9 @@ async def _resolve_prereg_hypotheses(
 async def _assess_verdict_transition(
     state: Any,
     claim_id: str,
-    hypothesis_id: str | None,
-    new_status: str,
-    reasoning: str,
+    hypothesis_id: str | None = None,
+    new_status: str = "",
+    reasoning: str = "",
     evidence_ids: list[str] | None = None,
     **_: Any,
 ) -> dict:

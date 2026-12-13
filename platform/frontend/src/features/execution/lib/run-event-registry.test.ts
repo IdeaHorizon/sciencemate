@@ -208,3 +208,65 @@ test("after the reconnect limit, re-acquiring on a re-render does not reopen the
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(streamCalls, 2, "超过上限后重渲染不许再开流");
 });
+
+test("leaving a session aborts idle streams after grace window and switching frees them immediately", async () => {
+  const registry = new CanonicalRunEventRegistry({ idleGraceMs: 25 });
+  const signals: Record<string, AbortSignal[]> = { a: [], b: [] };
+  const cursors: Record<string, number[]> = { a: [], b: [] };
+  const streamA1 = deferred<{ runId: string; status: string; nextAfterSequence: number }>();
+  const streamA2 = deferred<{ runId: string; status: string; nextAfterSequence: number }>();
+  const streamB1 = deferred<{ runId: string; status: string; nextAfterSequence: number }>();
+  let emitA: ((item: ExecutionEvent) => void) | undefined;
+
+  const optsA: RunEventRegistryOptions = {
+    key: "session-a:run-a",
+    sessionId: "session-a",
+    runId: "run-a",
+    initialEvents: [event(1)],
+    readStream(cursor, signal, onEvent) {
+      cursors.a.push(cursor);
+      signals.a.push(signal);
+      emitA = onEvent;
+      return signals.a.length === 1 ? streamA1.promise : streamA2.promise;
+    },
+    async readFallback() { return []; },
+    onEvents() {},
+    onTerminal() {},
+  };
+  const optsB: RunEventRegistryOptions = {
+    key: "session-b:run-b",
+    sessionId: "session-b",
+    runId: "run-b",
+    initialEvents: [{ ...event(1), sessionId: "session-b", runId: "run-b" }],
+    readStream(cursor, signal) {
+      cursors.b.push(cursor);
+      signals.b.push(signal);
+      return streamB1.promise;
+    },
+    async readFallback() { return []; },
+    onEvents() {},
+    onTerminal() {},
+  };
+
+  const releaseA = registry.acquire(optsA, () => {});
+  emitA?.(event(2));
+  releaseA();
+  assert.equal(signals.a[0].aborted, false, "brief unmount stays alive within grace window");
+
+  // Switching to session B immediately frees idle session A's connection without waiting.
+  const releaseB = registry.acquire(optsB, () => {});
+  assert.equal(signals.a[0].aborted, true, "idle stream A must abort immediately when switching to B");
+  assert.equal(signals.b[0].aborted, false);
+
+  // Returning to session A resumes incrementally from its cached cursor (2), not 0.
+  const releaseA2 = registry.acquire(optsA, () => {});
+  assert.deepEqual(cursors.a, [1, 2]);
+  releaseA2();
+  releaseB();
+
+  // After grace window expires with zero listeners, both streams abort cleanly.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(signals.a[1].aborted, true);
+  assert.equal(signals.b[0].aborted, true);
+  registry.stopAll();
+});

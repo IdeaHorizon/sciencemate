@@ -22,6 +22,7 @@ import { TriangleAlert } from "lucide-react";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import { useT } from "@/shared/i18n";
+import { useSettingsModal } from "@/stores/settings-modal";
 import { coversTheMainRole } from "./lib/steps";
 
 /** 主模型那个角色有没有人担着。别处要画"能不能开工"也问这个。 */
@@ -39,7 +40,17 @@ export function MissingModelBanner() {
     <div className="missing-model-banner" role="status">
       <TriangleAlert size={15} aria-hidden="true" />
       <span>{t({ zh: "还没有可用的模型，无法开始会话。", en: "No model is available yet, so sessions cannot start." })}</span>
-      <Link href="/settings/models">{t({ zh: "配置模型", en: "Set up a model" })}</Link>
+      <Link
+        href="/settings/models"
+        onClick={(event) => {
+          if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+            event.preventDefault();
+            useSettingsModal.getState().openSettings("models");
+          }
+        }}
+      >
+        {t({ zh: "配置模型", en: "Set up a model" })}
+      </Link>
     </div>
   );
 }

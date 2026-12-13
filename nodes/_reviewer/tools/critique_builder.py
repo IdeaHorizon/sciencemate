@@ -692,6 +692,8 @@ async def _compose_review_critique(
             "actionable_next_steps": d.get("actionable_next_steps") or [],
             "scores": d.get("per_dimension_scores") or {},
         }
+        if request := state.hook_state.get("human_intake_ref"):
+            project_metadata["human_intake_ref"] = dict(request)
         content_obj.update(project_metadata)
 
     n_critical = sum(1 for c in current_concerns if c.get("severity") == "critical")

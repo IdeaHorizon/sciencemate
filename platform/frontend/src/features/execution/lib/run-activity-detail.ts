@@ -65,6 +65,10 @@ export type RunActivityStep = {
   summary?: string;
   currentStatus?: string;
   status: "running" | "completed" | "incomplete" | "failed" | "interrupted";
+  /** Typed Data delivery classification separated from child lifecycle (#1096, #1189). */
+  deliveryKind?: string;
+  satisfiesFormalSpec?: boolean;
+  deliveryOutcomeLabel?: string;
   /** 这条节点 run 是**接着上次被打断的地方**跑的（死亡续跑），不是新开一条。 */
   resumed?: boolean;
   /** 这是这条 run 的第几次派发（1 起）。同一节点重派会复用 run id，卡按派发段分。 */
@@ -754,6 +758,32 @@ export function projectRunActivity(
       && event.payload.activityCode === "mesh_review");
     if (review && step.status !== "running" && review.payload.status !== "retrying") {
       step.summary = stepProgressLabel(review, lang) ?? step.summary;
+    }
+    const terminalRun = dispatchEvents.findLast((event) =>
+      event.kind === "run.completed" || event.kind === "run.incomplete" || event.kind === "run.failed",
+    );
+    const deliveryKind = typeof terminalRun?.payload?.deliveryKind === "string"
+      ? terminalRun.payload.deliveryKind
+      : undefined;
+    const satisfiesFormalSpec = typeof terminalRun?.payload?.satisfiesFormalSpec === "boolean"
+      ? terminalRun.payload.satisfiesFormalSpec
+      : undefined;
+    if (deliveryKind) {
+      step.deliveryKind = deliveryKind;
+      step.satisfiesFormalSpec = satisfiesFormalSpec;
+      if (deliveryKind !== "dataset_materialized" || satisfiesFormalSpec === false) {
+        const deliveryLabels: Record<string, { zh: string; en: string }> = {
+          partial_dataset: { zh: "仅部分数据集落地", en: "Partial dataset only" },
+          schema_only: { zh: "仅交付结构说明（未落地数据集）", en: "Schema only (dataset not materialized)" },
+          acquisition_plan: { zh: "仅交付获取方案（未落地数据集）", en: "Acquisition plan only (not materialized)" },
+          needs_input: { zh: "等待补充输入", en: "Awaiting additional input" },
+          externally_blocked: { zh: "外部数据源受阻", en: "Externally blocked" },
+          fatal: { zh: "数据准备失败", en: "Data preparation failed" },
+        };
+        const label = deliveryLabels[deliveryKind]
+          ?? { zh: "未满足正式数据交付", en: "Formal dataset not satisfied" };
+        step.deliveryOutcomeLabel = say(label, lang);
+      }
     }
   }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import atexit
+import json
 import logging
 import os
 import sys
@@ -52,19 +53,36 @@ async def _run_repl() -> int:
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument(
         "--autonomy",
-        choices=("assisted", "autonomous", "continuous"),
+        choices=("assisted", "autonomous", "unattended", "continuous"),
         default=None,
-        help="启动档位，与 UI 三档同一份词表。assisted=需要用户判断时再问；"
-        "autonomous=只在高危点停；continuous=⚠️ 预授权全部高危类别、"
-        "不停。REPL 中可用 /autonomy 切换。"
+        help="审批模式。assisted=关键决策询问；autonomous=独立审核，必要时询问；"
+        "unattended=不等待人工答复，不新增授权；continuous=旧版全类别预授权。"
+        "REPL 中可用 /autonomy 切换。"
         "不给则沿用这个会话上次的声明。",
     )
     parser.add_argument(
         "--continuous",
         action="store_true",
-        help="♾️ 等价于 --autonomy continuous 再加自动续轮：顶层 turn 结束、"
-        "空回复、异常或后台节点完成后自动续轮，"
-        "直到 complete / human-only blocked / /stop。",
+        help="自动续轮。未指定 --autonomy 时使用 unattended，不会授予额外权限。",
+    )
+    parser.add_argument(
+        "--task-file",
+        type=Path,
+        default=None,
+        help="非交互单次运行：从文件读取任务提示，跑完后按终态退出"
+        "（0=complete，1=failed，3=blocked/needs_human_input），不阻塞 stdin。",
+    )
+    parser.add_argument(
+        "--workdir",
+        type=Path,
+        default=None,
+        help="显式指定可写工作目录（挂入沙箱可写根目录）。",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="非交互模式下以结构化 JSON 输出最终结果到 stdout。",
     )
     args = parser.parse_args()
 
@@ -123,8 +141,15 @@ async def _run_repl() -> int:
     state = runtime._make_or_load_orchestrator_state(
         args.project_id,
         base_dir,
+        session_id=args.session_id,
         project_worktree=project_worktree,
     )
+    if args.workdir is not None:
+        resolved_workdir = args.workdir.expanduser().resolve()
+        resolved_workdir.mkdir(parents=True, exist_ok=True)
+        state.hook_state["_cli_workdir"] = str(resolved_workdir)
+        if project_worktree is None:
+            state.workspace_root = resolved_workdir
 
     # 会话锁：同 project 双开会互相覆盖 conversation.json，直接拒绝第二个实例
     if not runtime._acquire_session_lock(state):
@@ -196,16 +221,11 @@ async def _run_repl() -> int:
     # 再决定续轮。--continuous 是用户在自己终端里说的"一路跑到底"，两件事都要。
     # 没给 flag 就沿用这个会话上次的声明 —— 施加这一步永远要做，因为进程刚起来
     # 时那三个开关是环境变量的默认值，不是这个会话的档位。
-    from core.session_driver import autonomy_mode as _autonomy_mode
-
-    chosen_mode = (
-        "continuous"
-        if args.continuous
-        else args.autonomy
-        if args.autonomy
-        else _autonomy_mode(state)
-    )
-    runtime._set_autonomy_mode(state, chosen_mode)
+    if args.autonomy or args.continuous:
+        runtime._set_autonomy_mode(state, args.autonomy or "unattended")
+    else:
+        from core.session_driver import apply_autonomy
+        apply_autonomy(state)
     persisted_loop = runtime._continuous_loop(state)
     if args.continuous:
         runtime._set_continuous_loop(state, True, reset_phase=True)
@@ -213,7 +233,7 @@ async def _run_repl() -> int:
         runtime._set_continuous_loop(state, True, reset_phase=False)
 
     if args.continuous:
-        print("♾️  --continuous：自动续轮已开启，档位 = 连续（预授权全部高危类别）。")
+        print(f"♾️  --continuous：自动续轮已开启，档位 = {runtime._autonomy_label(state)}。")
 
     state.append_transcript("chat_session_start", project_id=args.project_id)
 
@@ -255,7 +275,9 @@ async def _run_repl() -> int:
 
     # 崩溃遗留 run surfacing（R0-c）：上次进程死在半路的 run 不能静默消失 ——
     # 提示用户 + 注入给模型（用户问起时模型知道有这回事、能提议重跑/收尾）。
-    orphans = runtime._scan_orphaned_runs(base_dir, state.run_id)
+    orphans = runtime._scan_orphaned_runs(
+        base_dir, state.run_id, project_id=args.project_id
+    )
     if orphans:
         print(terminal._amber(f"⚠️  发现 {len(orphans)} 个上次会话中断遗留的 run："))
         for o in orphans[:5]:
@@ -298,6 +320,18 @@ async def _run_repl() -> int:
     mcp_clients = await load_mcp_servers(args.mcp_config)
 
     chat_state = runtime.ChatState()
+    if args.task_file is not None:
+        return await _run_non_interactive_task(
+            args=args,
+            state=state,
+            harness=harness,
+            llm=llm,
+            messages=messages,
+            chat_state=chat_state,
+            mcp_clients=mcp_clients,
+            saved_term=_saved_term,
+        )
+
     threading.Thread(
         target=input_io._stdin_listener,
         args=(asyncio.get_running_loop(), chat_state.input_queue),
@@ -308,7 +342,7 @@ async def _run_repl() -> int:
     # 第一句话不一定是目标（「你好」），见 `_nothing_to_continue`。
     if is_continue and runtime._continuous_running(state):
         boot_prompt, _ = runtime._continuous_followup(
-            state, "CONTINUOUS_STATUS: continue", reason="session_start"
+            state, "", reason="session_start"
         )
         if boot_prompt:
             chat_state.input_queue.put_nowait(boot_prompt)
@@ -350,7 +384,7 @@ async def _run_repl() -> int:
         ):
             prompt, _ = runtime._continuous_followup(
                 state,
-                "CONTINUOUS_STATUS: continue",
+                "",
                 reason=f"background_{kind}",
             )
             if prompt:
@@ -481,7 +515,7 @@ async def _run_repl() -> int:
                 if state.hook_state.pop("continuous_kick_requested", False):
                     prompt, _ = runtime._continuous_followup(
                         state,
-                        "CONTINUOUS_STATUS: continue",
+                        "",
                         reason="manual_enable",
                     )
                     if prompt:
@@ -562,7 +596,10 @@ async def _run_repl() -> int:
                         # messages。/reset（清 messages）、/undo（agent 可能正在
                         # 改 artifact）仍禁——真正有并发冲突的只有它们。
                         if commands._midturn_slash_allowed(interrupt):
+                            previous_mode = state.hook_state.get("autonomy_mode")
                             await commands._handle_slash(interrupt, state, messages)
+                            if previous_mode != state.hook_state.get("autonomy_mode"):
+                                chat_state.recheck_pending()
                         else:
                             terminal._emit_above_prompt(
                                 f"（{interrupt}：turn 跑中不支持。可用："
@@ -666,10 +703,7 @@ async def _run_repl() -> int:
                 runtime._save_conversation(state, messages)
                 continue
 
-            driver_status = runtime._continuous_status(reply)
-            display_reply = runtime._strip_continuous_status(reply)
-            if not display_reply and driver_status:
-                display_reply = f"（持续运行状态：{driver_status}）"
+            display_reply = reply
 
             # 回复已在本轮流式逐 token 显示过 → 不重复打印（避免同一段出现两次）。
             # 否则（非流式 / nudge 重问 / 诚实兜底产生的新文本）正常打印。
@@ -716,6 +750,123 @@ async def _run_repl() -> int:
         print(f"对话已保存到 {runtime._orchestrator_state_path(state)}")
 
     return 0
+
+
+async def _run_non_interactive_task(
+    *,
+    args,
+    state,
+    harness,
+    llm,
+    messages,
+    chat_state,
+    mcp_clients,
+    saved_term,
+) -> int:
+    """Non-interactive single-run mode for --task-file (#1383 Items A & B).
+
+    Exit codes:
+      0 = complete / success
+      1 = failed / error
+      3 = blocked / needs_human_input
+    """
+    from core.pause_driver import NonInteractiveHumanInputRequired
+
+    def _emit(payload: dict, code: int) -> int:
+        if args.json_output:
+            print(json.dumps(payload, ensure_ascii=False))
+        elif payload.get("reply"):
+            print(payload["reply"])
+        elif payload.get("error"):
+            print(payload["error"], file=sys.stderr)
+        return code
+
+    try:
+        task_text = args.task_file.expanduser().read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        await stop_mcp_servers(mcp_clients)
+        terminal._restore_terminal_state(saved_term)
+        return _emit({"status": "failed", "error": f"Cannot read --task-file: {exc}"}, 1)
+    if not task_text:
+        await stop_mcp_servers(mcp_clients)
+        terminal._restore_terminal_state(saved_term)
+        return _emit({"status": "failed", "error": "--task-file is empty"}, 1)
+
+    chat_state.non_interactive = True
+    state.hook_state["_non_interactive"] = True
+    chat_state.input_queue.put_nowait(task_text)
+    last_reply = ""
+    exit_code = 0
+    final_status = "complete"
+    extra: dict = {}
+
+    try:
+        while not chat_state.input_queue.empty():
+            user_input = chat_state.input_queue.get_nowait()
+            try:
+                reply = await runtime._run_one_turn(
+                    state, harness, messages, llm, user_input, chat_state
+                )
+            except NonInteractiveHumanInputRequired as exc:
+                final_status = "needs_human_input"
+                exit_code = 3
+                extra = {
+                    "reason": exc.reason,
+                    "question": getattr(exc.pause_event, "question", ""),
+                }
+                break
+            except Exception as exc:
+                final_status = "failed"
+                exit_code = 1
+                extra = {"error": f"{type(exc).__name__}: {exc}"}
+                break
+
+            driver_status = runtime._turn_disposition(state)
+            last_reply = reply
+            runtime._save_conversation(state, messages)
+
+            if driver_status == "blocked":
+                final_status = "blocked"
+                exit_code = 3
+                break
+            if not args.continuous:
+                from core.coordinator_turn import current
+                receipt = current(state)
+                result_status = receipt.get("status")
+                if receipt.get("cause") == "turn_cap":
+                    result_status = "incomplete"
+                final_status = "complete" if result_status == "completed" else (result_status or "incomplete")
+                exit_code = 0 if final_status == "complete" else 1
+                break
+            queued = await runtime._queue_continuous_followup(
+                state, chat_state, reply, reason="turn_finished"
+            )
+            phase = state.hook_state.get("continuous_phase")
+            if phase == "blocked":
+                final_status = "blocked"
+                exit_code = 3
+                break
+            if not queued and (phase == "complete" or driver_status == "complete"):
+                final_status = "complete"
+                exit_code = 0
+                break
+    finally:
+        terminal._restore_terminal_state(saved_term)
+        await stop_mcp_servers(mcp_clients)
+        runtime._save_conversation(state, messages)
+        state.append_transcript("chat_session_end")
+
+    return _emit(
+        {
+            "status": final_status,
+            "run_id": state.run_id,
+            "project_id": state.project_id,
+            "state_dir": str(state.root),
+            "reply": last_reply,
+            **extra,
+        },
+        exit_code,
+    )
 
 
 async def _main() -> int:

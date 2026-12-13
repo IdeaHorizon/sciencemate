@@ -1,4 +1,4 @@
-"""档位随每条请求显式送到 worker；自主 / 连续切档都替人点掉屏幕上那张。"""
+"""档位随每条请求显式送到 worker，独立于高危操作授权。"""
 from __future__ import annotations
 
 import ast
@@ -15,7 +15,7 @@ _BACKEND = pathlib.Path(__file__).resolve().parents[1]
 
 def test_the_policy_names_the_tier() -> None:
     assert AutonomyPolicy().mode == "assisted"
-    assert AutonomyPolicy(authorized_risk_classes=("*",), mode="continuous").mode == "continuous"
+    assert AutonomyPolicy(mode="unattended").authorized_risk_classes == ()
 
 
 @pytest.mark.asyncio
@@ -49,9 +49,3 @@ def test_every_worker_request_carries_the_tier() -> None:
         for k in node.keys if isinstance(k, ast.Constant)
     }
     assert {"authorized_risk_classes", "autonomy_mode"} <= keys
-
-
-def test_switching_to_autonomous_answers_the_pending_card_too() -> None:
-    source = (_BACKEND / "app" / "api" / "v1" / "projects.py").read_text(encoding="utf-8")
-    assert 'if policy.mode != "assisted":' in source
-    assert '"*" in policy.authorized_risk_classes' not in source

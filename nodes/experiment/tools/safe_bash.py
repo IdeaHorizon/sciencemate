@@ -8828,7 +8828,7 @@ def _declared_workdir(cwd: str | None, workdir: str | None) -> tuple[str | None,
     return cwd, None, None
 
 
-async def _safe_run_bash(state: Any, cmd: str, timeout: int = 600,
+async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
                          cwd: str | None = None, workdir: str | None = None, **kw: Any) -> dict:
     """Physical boundary and capability checks precede the ordinary executor.
 
@@ -8847,7 +8847,8 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int = 600,
         from tools import result_acceptance
     if result_acceptance.restricted(state) and not result_acceptance.is_inspection_command(state, cmd):
         return result_acceptance.refusal("safe_run_bash")
-    timeout = _coerce_timeout(timeout, 600)
+    from core.sandbox import command_walltime
+    timeout = _coerce_timeout(timeout, command_walltime(None))
     from shared.lib import dangerous_commands as _danger
     _bypass = _danger.bypass_enabled()
     # 判决拆除·第三波（sb:3584 → schema，2026-09-02）：stage 词表由 schema enum
@@ -9368,7 +9369,7 @@ else:  # pragma: no cover —— 框架未先注册时的兜底（理论不该�
                 "type": "object",
                 "properties": {
                     "cmd": {"type": "string"},
-                    "timeout": {"type": "integer", "default": 600},
+                    "timeout": {"type": "integer", "minimum": 1, "description": "不指定时沿用运行环境上限。"},
                     "cwd": {"type": "string"},
                     "workdir": {"type": "string", "description": "Alias for cwd; both must match if provided."},
                     "resource_profile": {

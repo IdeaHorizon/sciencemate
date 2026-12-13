@@ -47,9 +47,9 @@
   padding: 4px 10px;
   color: var(--color-fg);
 }
-.app-brand > svg {
-  color: var(--color-fg);
-  opacity: 0.88;
+.brand-mark {
+  flex-shrink: 0;
+  filter: drop-shadow(0 0.5px 0.65px rgb(50 38 30 / 32%));
 }
 .app-brand strong {
   display: block;
@@ -432,8 +432,10 @@
 .project-tree-heading:hover .project-tree-actions, .project-tree-heading:has(:focus-visible) .project-tree-actions, .project-tree-heading[data-menu-open] .project-tree-actions { opacity: 1; }
 .project-tree-sessions { margin-left: 12px; padding: 2px 0 2px 10px; border-left: 1px solid var(--color-hairline); }
 .project-tree-session-row { display: flex; align-items: center; margin: 1px 0; border-radius: 8px; transition: background-color var(--duration-hover) ease; }
-.project-tree-session-rename { flex: 1; min-width: 0; padding: 3px 6px; }
-.project-tree-session-rename input { width: 100%; min-width: 0; padding: 4px 6px; border: 1px solid var(--color-border-strong); border-radius: 6px; background: var(--color-bg); color: var(--color-fg); font: inherit; font-size: var(--font-size-label); }
+.project-tree-session-rename,
+.project-tree-project-rename { flex: 1; min-width: 0; padding: 3px 6px; }
+.project-tree-session-rename input,
+.project-tree-project-rename input { width: 100%; min-width: 0; padding: 4px 6px; border: 1px solid var(--color-border-strong); border-radius: 6px; background: var(--color-bg); color: var(--color-fg); font: inherit; font-size: var(--font-size-label); }
 .project-tree-session { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; min-height: 31px; padding: 5px 9px; color: var(--color-fg-muted); text-decoration: none; font-size: var(--font-size-label); }
 .project-tree .project-tree-session-menu { flex: none; width: 24px; height: 24px; padding: 0; margin-right: 4px; opacity: 0; transition: opacity var(--duration-hover) ease; }
 .project-tree-session-row:hover .project-tree-session-menu, .project-tree-session-row:has(:focus-visible) .project-tree-session-menu, .project-tree-session-row[data-menu-open] .project-tree-session-menu { opacity: 1; }

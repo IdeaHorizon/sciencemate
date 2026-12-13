@@ -1,201 +1,249 @@
-"""切成连续档的那一刻，**已经挂在屏幕上**的决策卡要被替人点掉（推荐项）。
+"""A mode switch requests a review. A recommendation is never a human reply."""
 
-## 现场（2026-08-24，英国饮食会话 014ed0ad）
-
-人对着 post_node 决策卡把档位切成「连续」。broadcast_autonomy 把新档位推到了
-worker（以后的决策点不再停），可**这一张**卡还在 —— worker 攥着 pause 在等一次
-answer 派发，开关翻了它也不会自己走。对用户来说就是"连续模式不生效"。
-
-## 边界（与 harness 侧同源）
-
-- 只在连续档（"*" 预授权）触发 —— 与 `apply_autonomy` 里 AUTO_APPROVE 的判据
-  同一个，不另造一档。
-- 只答 `waiting_human`。`waiting_permission`（高危审批）不碰：回头把一条已经
-  拍在人脸上的高危命令自动批掉，是拿两个各自无害的机制组合出销毁。
-- 只答呈递方自己声明过推荐的；推荐指向不存在的选项 = 呈递不一致，留给人。
-- 作答走 `execute_local_turn`，与人点按钮同一条路。
-"""
 from __future__ import annotations
 
-import inspect
 from types import SimpleNamespace
 
 import pytest
 
 from app.services import local_execution
+from app.services.harness_sessions import (
+    SANDBOX_PROTOCOL_VERSION,
+    AppRunBinding,
+    HarnessSessionStaleError,
+    PendingReview,
+    _probe_worker_status,
+    _ProjectHarnessSession,
+)
+from app.services.local_execution import AutonomyPolicy
+from tests.test_local_runtime_api import _headers, _token, runtime_client  # noqa: F401
+
+_BINDING = AppRunBinding("u", "s", "r", "s")
 
 
-def _binding() -> SimpleNamespace:
-    return SimpleNamespace(run_id="run_x", user_id="user_x", session_id="sess_x")
+@pytest.mark.parametrize("mode", ["autonomous", "unattended"])
+async def test_old_worker_gets_latest_scope_and_waits_for_human_until_restart(mode, caplog):
+    session = _ProjectHarnessSession(
+        project_id="p", session_id="s", owner_user_id="u", platform_context_hash=None,
+        process=SimpleNamespace(returncode=None), stderr_task=None, provider_secrets=(),
+    )
+    session.authorized_risk_classes = ["*"]
+
+    async def rpc(payload, **_kwargs):
+        assert payload["op"] == "status"
+        return {"type": "status", "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION}
+
+    session._rpc_locked = rpc
+    assert await _probe_worker_status(session)
+    session._authorize(AutonomyPolicy(mode=mode, authorized_risk_classes=("compute",)))
+    assert session.autonomy_mode == "assisted"
+    assert session.authorized_risk_classes == ["compute"]
+    assert "worker restart" in caplog.text
+    assert session.pending_review() is None
 
 
-class _FakeDB:
-    """最小 DB 环境：被测单元是 `_answer_with_recommendation` 自己的取舍逻辑。"""
+async def test_create_and_update_keep_mode_and_permission_scope_separate(
+    runtime_client, monkeypatch,  # noqa: F811
+):
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    requests = []
+    monkeypatch.setattr(local_execution, "review_pending_decisions", requests.append)
+    for override, expected in [
+        ({}, "autonomous"), ({"operation_mode": "unattended"}, "unattended"),
+    ]:
+        created = await client.post(
+            "/api/v1/projects/", headers=headers, json={"name": expected, **override},
+        )
+        assert created.status_code == 201, created.text
+        project_id = created.json()["id"]
+        url = f"/api/v1/projects/{project_id}"
+        config = (await client.get(url, headers=headers)).json()["config"]
+        assert config["operation_mode"] == expected
+        assert not config["autonomous_authorized_risk_classes"]
 
-    def __init__(self, *, run_status: str, decision) -> None:
-        self._objects = {
-            "Run": SimpleNamespace(status=run_status),
-            "User": SimpleNamespace(id="user_x"),
-            "SessionProjection": SimpleNamespace(session_id="sess_x"),
-            "Project": SimpleNamespace(id="proj_x"),
-        }
-        self._decision = decision
+    async def update(**changes):
+        reply = await client.patch(url + "/config", headers=headers, json=changes)
+        assert reply.status_code == 200, reply.text
+        return (await client.get(url, headers=headers)).json()["config"]
 
-    async def get(self, cls, _key):
-        return self._objects.get(cls.__name__)
+    invalid = await client.patch(url + "/config", headers=headers, json={"operation_mode": None})
+    assert invalid.status_code == 422
+    await update(operation_mode="assisted")
+    await update(cycle_soft_limit=2)
+    assert not requests
+    config = await update(operation_mode="unattended")
+    assert config["operation_mode"] == "unattended"
+    assert not config["autonomous_authorized_risk_classes"]
+    await update(operation_mode="unattended")
+    await update(cycle_soft_limit=3)
+    assert requests == [project_id]
+    for mode in ("unattended", "assisted", "autonomous"):
+        await update(
+            operation_mode="autonomous", autonomous_authorized_risk_classes=[" * ", "compute"],
+        )
+        config = await update(operation_mode=mode)
+        assert config["operation_mode"] == mode
+        assert config["autonomous_authorized_risk_classes"] == ["compute"]
+    assert requests == [project_id] * 6
 
-    async def scalar(self, _stmt):
-        return self._decision
 
-    async def __aenter__(self):
-        return self
+@pytest.mark.parametrize("mode, status, still_paused, should_review", [
+    ("autonomous", "waiting_human", True, True),
+    ("unattended", "waiting_human", True, True),
+    ("autonomous", "waiting_permission", True, False),
+    ("unattended", "waiting_permission", True, True),
+    ("unattended", "waiting_human", False, False),
+    ("unattended", "completed", True, False),
+])
+async def test_review_only_the_live_run(monkeypatch, mode, status, still_paused, should_review):
+    target = PendingReview(_BINDING, "pause", "offer", mode, ())
+    calls = []
 
-    async def __aexit__(self, *_exc):
-        return False
+    class DB:
+        async def get(self, cls, _key):
+            return {
+                "Run": SimpleNamespace(status=status, project_id="p", session_id="s"),
+                "User": SimpleNamespace(id="u"),
+                "SessionProjection": SimpleNamespace(archived_at=None, lifecycle_status="active"),
+                "Project": SimpleNamespace(status="active", deletion_requested_at=None),
+            }[cls.__name__]
 
+        async def __aenter__(self):
+            return self
 
-def _patch_env(monkeypatch, db, *, still_paused: bool = True):
-    calls: list[dict] = []
+        async def __aexit__(self, *_exc):
+            pass
 
-    async def _capture_turn(_db, **kwargs):
+    async def capture(_db, **kwargs):
         calls.append(kwargs)
-        return {}
 
-    monkeypatch.setattr("app.database.get_session_factory", lambda: lambda: db)
-    monkeypatch.setattr(local_execution, "execute_local_turn", _capture_turn)
+    monkeypatch.setattr("app.database.get_session_factory", lambda: DB)
+    monkeypatch.setattr(local_execution, "execute_local_turn", capture)
     monkeypatch.setattr(
-        local_execution,
-        "harness_session_manager",
-        SimpleNamespace(
-            paused_binding=lambda *_a: (_binding() if still_paused else None),
-        ),
+        local_execution.harness_session_manager, "paused_binding",
+        lambda *_: _BINDING if still_paused else None,
     )
-    return calls
+    await local_execution._review_pause("p", target)
+    assert len(calls) == int(should_review)
+    if should_review:
+        assert calls[0]["review_pending"] == target
+        assert calls[0]["message"] == ""
+        assert calls[0]["answer_run_id"] == "r"
+        assert "choice" not in calls[0]
 
 
-@pytest.mark.asyncio
-async def test_the_pending_recommended_card_gets_answered(monkeypatch) -> None:
-    decision = SimpleNamespace(
-        recommended_choice_id="proceed",
-        choices=[
-            {"choiceId": "proceed", "label": "Continue"},
-            {"choiceId": "abort", "label": "Stop research"},
-        ],
-        project_id="proj_x",
-        context={"offerId": "1788917217-bfe3f6:p6e729f0e:o41e10000"},
+@pytest.mark.parametrize("stale", [None, "pause_id", "offer_id", "autonomy_mode"])
+async def test_review_needs_a_capable_worker_and_the_same_pause_and_policy(stale):
+    session = _ProjectHarnessSession(
+        project_id="p", session_id="s", owner_user_id="u", platform_context_hash=None,
+        process=SimpleNamespace(returncode=None), stderr_task=None, provider_secrets=(),
     )
-    calls = _patch_env(monkeypatch, _FakeDB(run_status="waiting_human", decision=decision))
+    session.binding = _BINDING
+    pause = {
+        "status": "paused", "pause_id": "pause",
+        "pause_event": {"pending_tool_call_id": "pause", "offer": {"offer_id": "offer"}},
+    }
+    await session._apply_result_pause(pause)
+    session._authorize(AutonomyPolicy(mode="autonomous"))
+    calls = []
+    capabilities = {}
 
-    await local_execution._answer_with_recommendation(_binding())
+    async def rpc(payload, **_kwargs):
+        if payload["op"] == "sync":
+            return {"type": "accepted", **capabilities}
+        calls.append(payload)
+        return {"type": "result", "data": pause}
 
-    assert len(calls) == 1, "停在 waiting_human 的推荐项没有被替人点掉"
-    assert calls[0]["message"] == "Continue", "答复文本必须与人点按钮时一字不差（选项 label）"
-    assert calls[0]["choice"] == {
-        "offer_id": "1788917217-bfe3f6:p6e729f0e:o41e10000", "choice_id": "proceed",
-    }, "替人点的也必须指回这一次呈递 —— offer_id=None 会落在下一张卡上"
+    session._rpc_locked = rpc
+    await session.sync_scope()
+    assert session.pending_review() is None  # Old workers might accept "" as a human reply.
+    capabilities["supports_review_pending"] = True
+    await session.sync_scope()
+    target = session.pending_review()
+    assert target == PendingReview(_BINDING, "pause", "offer", "autonomous", ())
+
+    async def answer():
+        return await session.answer(
+            binding=_BINDING, answer="", review_pending=target,
+            on_progress=None, on_protocol_event=None,
+        )
+
+    if stale:
+        setattr(session, stale, "changed")
+        with pytest.raises(HarnessSessionStaleError):
+            await answer()
+        assert not calls
+        return
+    result = await answer()
+    assert result["status"] == "paused"
+    assert session.pending_review() == target
+    assert len(calls) == 1
+    assert calls[0]["op"] == "answer"
+    assert calls[0]["pause_id"] == "pause"
+    assert calls[0]["review_pending"] is True
+    assert calls[0]["answer"] == ""
+    assert "choice" not in calls[0]
 
 
-@pytest.mark.asyncio
-async def test_a_card_without_a_presentation_identity_is_not_answered_for_the_user(
-    monkeypatch,
-) -> None:
-    """没有 offer_id 的决策行（老 transcript）不替人答：答不准是哪一张。
+async def test_worker_abstains_without_writing_a_human_message_or_a_second_card(
+    runtime_client, monkeypatch,  # noqa: F811
+):
+    from sqlalchemy import select
 
-    2026-09-09 node20：自动答复带着 `offer_id=None` 发出，运行时无从核对，于是
-    它落在了人没看见的下一张卡上；人随后点的那张被判 offer_superseded。
-    """
-    decision = SimpleNamespace(
-        recommended_choice_id="proceed",
-        choices=[{"choiceId": "proceed", "label": "Continue"}],
-        project_id="proj_x",
-        context={},
+    from app.models.execution import Command, Run, RunAttempt, SessionMessage, SessionProjection
+    from app.services.harness_transcript_ingest import _session_runtime_root
+    from app.services.sessions import append_session_message
+
+    client, factory = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    project_id = (await client.get("/api/v1/projects/", headers=headers)).json()[0]["id"]
+    created = await client.post(
+        f"/api/v1/projects/{project_id}/sessions", headers=headers, json={"title": "Review"},
     )
-    calls = _patch_env(monkeypatch, _FakeDB(run_status="waiting_human", decision=decision))
+    session_id = created.json()["id"]
+    run_id = "run-pending-review"
+    async with factory() as db:
+        session = await db.get(SessionProjection, session_id)
+        binding = AppRunBinding(session.initiating_user_id, session_id, run_id, session_id)
+        scope = dict(
+            tenant_id=session.tenant_id, workspace_id=session.workspace_id,
+            project_id=project_id, session_id=session_id,
+        )
+        db.add(Run(id=run_id, **scope, status="waiting_human", summary={}))
+        db.add(RunAttempt(**scope, run_id=run_id, attempt_no=1, status="running"))
+        await append_session_message(
+            db, session_id=session_id, role="assistant", content="是否修改？",
+            actor_user_id=None, run_id=run_id, offer_id="offer",
+        )
+        await db.commit()
+    transcript = _session_runtime_root(project_id, session_id) / "dialogue" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("")
+    target = PendingReview(binding, "pause", "offer", "autonomous", ())
 
-    await local_execution._answer_with_recommendation(_binding())
+    async def abstain(**kwargs):
+        assert kwargs["answer"] == "" and not kwargs.get("choice")
+        assert kwargs["review_pending"] == target
+        return {
+            "status": "paused", "_session_resumable": True, "run_id": run_id,
+            "tokens_used_delta": 0, "artifact_paths": [], "transcript_path": str(transcript),
+            "pause_id": "pause", "pause_event": {
+                "question": "是否修改？", "pending_tool_call_id": "pause",
+                "offer": {"offer_id": "offer"}, "metadata": {"type": "decision_package"},
+            },
+        }
 
-    assert calls == []
-
-
-@pytest.mark.asyncio
-async def test_a_permission_pause_is_never_auto_approved(monkeypatch) -> None:
-    """高危审批停在 waiting_permission 上 —— 切档不许替人批。"""
-    decision = SimpleNamespace(
-        recommended_choice_id="approve",
-        choices=[{"choiceId": "approve", "label": "批准执行"}],
-        project_id="proj_x",
-        context={"offerId": "run:p:o"},
+    monkeypatch.setattr(
+        local_execution.harness_session_manager, "paused_binding", lambda *_: binding,
     )
-    calls = _patch_env(monkeypatch, _FakeDB(run_status="waiting_permission", decision=decision))
-
-    await local_execution._answer_with_recommendation(_binding())
-
-    assert calls == [], "waiting_permission 被切档自动批掉了 —— 高危审批只能人来"
-
-
-@pytest.mark.asyncio
-async def test_no_recommendation_means_no_guess(monkeypatch) -> None:
-    decision = SimpleNamespace(
-        recommended_choice_id=None,
-        choices=[{"choiceId": "proceed", "label": "Continue"}],
-        project_id="proj_x",
-        context={"offerId": "run:p:o"},
-    )
-    calls = _patch_env(monkeypatch, _FakeDB(run_status="waiting_human", decision=decision))
-
-    await local_execution._answer_with_recommendation(_binding())
-
-    assert calls == [], "没有推荐项的问题被框架猜了一个答案"
-
-
-@pytest.mark.asyncio
-async def test_a_recommendation_outside_the_choice_set_is_left_to_the_human(monkeypatch) -> None:
-    decision = SimpleNamespace(
-        recommended_choice_id="ghost",
-        choices=[{"choiceId": "proceed", "label": "Continue"}],
-        project_id="proj_x",
-        context={"offerId": "run:p:o"},
-    )
-    calls = _patch_env(monkeypatch, _FakeDB(run_status="waiting_human", decision=decision))
-
-    await local_execution._answer_with_recommendation(_binding())
-
-    assert calls == [], "推荐指向不存在的选项还被照答 —— 呈递不一致时必须留给人"
-
-
-@pytest.mark.asyncio
-async def test_it_rechecks_the_pause_at_the_last_moment(monkeypatch) -> None:
-    """出手前 pause 已经没了（人先点了）→ 不发。
-
-    没有这道复核，晚到的自动答复会被当成**新一轮**的用户消息 —— 推荐项的
-    label（"Continue"）变成一条凭空的研究指令。
-    """
-    decision = SimpleNamespace(
-        recommended_choice_id="proceed",
-        choices=[{"choiceId": "proceed", "label": "Continue"}],
-        project_id="proj_x",
-        context={"offerId": "run:p:o"},
-    )
-    calls = _patch_env(
-        monkeypatch,
-        _FakeDB(run_status="waiting_human", decision=decision),
-        still_paused=False,
-    )
-
-    await local_execution._answer_with_recommendation(_binding())
-
-    assert calls == [], "pause 已被人答掉，自动答复还是发出去了 —— 它会变成新一轮"
-
-
-def test_the_config_endpoint_triggers_it_only_for_continuous() -> None:
-    """接线：PATCH config 升到连续档才触发，判据与 harness 的 AUTO_APPROVE 同源。"""
-    from app.api.v1 import projects as projects_api
-
-    source = inspect.getsource(projects_api.update_project_config)
-    assert "answer_pending_decisions_with_recommendation" in source, (
-        "切档没有接到\"替人点掉已挂着的推荐项\" —— broadcast 只管以后的决策点，"
-        "停着的那张卡会继续等人"
-    )
-    gate = source.index('policy.mode != "assisted"')
-    call = source.index("answer_pending_decisions_with_recommendation(")
-    assert gate < call, "触发必须被连续档判据（\"*\" 预授权）罩住，自主/协作档不许替人点"
+    monkeypatch.setattr(local_execution.harness_session_manager, "answer", abstain)
+    await local_execution._review_pause(project_id, target)
+    async with factory() as db:
+        messages = (await db.scalars(select(SessionMessage))).all()
+        assert [(m.role, m.offer_id) for m in messages] == [("assistant", "offer")]
+        assert (await db.get(Run, run_id)).status == "waiting_human"
+        command = await db.scalar(select(Command).where(Command.run_id == run_id))
+        assert command.payload["reviewPending"] == "pause"
+        assert "message" not in command.payload
+        assert command.result["review"] == "abstained"

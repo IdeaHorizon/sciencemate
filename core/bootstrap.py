@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import sys
 from pathlib import Path
 
 from core.naming import canonical_node_type
@@ -23,6 +24,11 @@ from core.naming import canonical_node_type
 log = logging.getLogger("bootstrap")
 
 NODES_DIR = Path(__file__).parent.parent / "nodes"
+_VENDOR_DIR = Path(__file__).parent.parent / "_vendor"
+if _VENDOR_DIR.is_dir() and str(_VENDOR_DIR) not in sys.path:
+    # Append at the end so installed site-packages take precedence while
+    # self-updated payloads retain vendored pure-Python deps (#1476).
+    sys.path.append(str(_VENDOR_DIR))
 
 _bootstrapped = False
 

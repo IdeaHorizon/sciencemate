@@ -128,7 +128,6 @@ async def test_driver_output_survives_every_decoration(monkeypatch):
 
     monkeypatch.setattr(chat_mod, "_continuous_running", lambda _s: True)
     monkeypatch.setattr(chat_mod, "_wait_for_child_progress", _wait)
-    monkeypatch.setattr(chat_mod, "_continuous_check_in", lambda _r: (3600, None))
     monkeypatch.setattr(
         chat_mod, "_continuous_followup",
         lambda _s, _r, *, reason: (

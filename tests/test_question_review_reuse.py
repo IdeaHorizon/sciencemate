@@ -724,9 +724,9 @@ async def test_file_binding_opens_each_parent_without_following_symlinks(
 ):
     import os
 
-    from core import review_reuse
+    from shared.lib import filesystem
 
-    if review_reuse._WINDOWS:
+    if filesystem._WINDOWS:
         pytest.skip("POSIX directory-descriptor regression; Windows verifies the opened handle")
     _, subject, _, _, deps = await fixture(tmp_path, mem_worktree)
     state, _ = reviewer(tmp_path, mem_worktree, subject)
@@ -763,14 +763,15 @@ def test_windows_open_checks_the_handle_target_before_any_content_read(tmp_path,
     import os
 
     from core import review_reuse
+    from shared.lib import filesystem
 
     proof = (tmp_path / "proof.txt").resolve()
     proof.write_text(PROOF)
-    monkeypatch.setattr(review_reuse, "_WINDOWS", True)
+    monkeypatch.setattr(filesystem, "_WINDOWS", True)
     monkeypatch.setattr(os, "O_BINARY", getattr(os, "O_BINARY", 0), raising=False)
-    monkeypatch.setattr(review_reuse, "_windows_fd_path", lambda fd: str(proof))
+    monkeypatch.setattr(filesystem, "_windows_fd_path", lambda fd: str(proof))
     assert review_reuse._file_hash(proof) == hashlib.sha256(PROOF.encode()).hexdigest()
-    monkeypatch.setattr(review_reuse, "_windows_fd_path", lambda fd: str(tmp_path / "outside.txt"))
+    monkeypatch.setattr(filesystem, "_windows_fd_path", lambda fd: str(tmp_path / "outside.txt"))
 
     def unexpected_read_hash(*args):
         pytest.fail("must reject the outside handle before hashing any content")
@@ -785,7 +786,7 @@ def test_windows_final_path_query_resizes_and_normalizes_dos_and_unc(tmp_path, m
     import sys
     from types import SimpleNamespace
 
-    from core import review_reuse
+    from shared.lib import filesystem
 
     actual = "\\\\?\\C:\\" + "a" * 700 + "\\proof.txt"
     calls = []
@@ -805,10 +806,10 @@ def test_windows_final_path_query_resizes_and_normalizes_dos_and_unc(tmp_path, m
         lambda *a, **kw: SimpleNamespace(GetFinalPathNameByHandleW=query),
         raising=False,
     )
-    assert review_reuse._windows_fd_path(7) == actual
+    assert filesystem._windows_fd_path(7) == actual
     assert len(calls) == 2
-    assert review_reuse._windows_path_key("\\\\?\\C:\\Proof.txt") == "c:\\proof.txt"
+    assert filesystem._windows_path_key("\\\\?\\C:\\Proof.txt") == "c:\\proof.txt"
     assert (
-        review_reuse._windows_path_key("\\\\?\\UNC\\server\\share\\Proof.txt")
+        filesystem._windows_path_key("\\\\?\\UNC\\server\\share\\Proof.txt")
         == "\\\\server\\share\\proof.txt"
     )

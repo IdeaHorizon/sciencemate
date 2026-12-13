@@ -27,40 +27,17 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Bot, Check, Clock, GitBranch, Loader2, Package, Paperclip, Server, Zap } from "lucide-react";
 
+import type { ScienceGoalControls } from "../hooks/useScienceGoal";
+import { ScienceGoalProgress, ScienceGoalSwitch } from "./ScienceGoal";
 import { ResearchTimeBudgetEditor } from "./ResearchTimeBudgetEditor";
 import { formatBudgetTime, type ResearchTimeBudget } from "../lib/research-time-budget";
-import { pushError } from "@/stores/notification";
-import { useT, useLanguage, type Phrase } from "@/shared/i18n";
+import { formatBytes } from "@/shared/format/numbers";
+import { useSettingsModal } from "@/stores/settings-modal";
+import { useT, useLanguage } from "@/shared/i18n";
+import { APPROVAL_MODE_LABEL, MODE_HINT, MODE_LABEL, OPERATION_MODES, type OperationMode } from "@/lib/operation-mode";
 import type { ContextWindowState } from "../lib/context-window";
 import { contextWindowTone } from "../lib/context-window";
 import { ContextWindowChipLabel, ContextWindowPanel, contextWindowChipTitle } from "./ContextWindowChip";
-
-/**
- * 界面上的三档。存储层只有两态（`assisted` / `autonomous`）——「连续」是
- * `autonomous` + 预授权全部高危类别。
- *
- * 为什么不在后端加第三个枚举值：全代码库有一批 `operation_mode ==
- * AUTONOMOUS` 的判断，新增一个值就等于给每一处悄悄加了 `if continuous:
- * skip`。漏掉哪一处都不报错，只是那条防线/那个能力在新模式下不存在。
- * 所以这一档只活在 UI 的表达层，落库时翻译成既有的两个概念。
- */
-export type OperationMode = "assisted" | "autonomous" | "continuous";
-
-const MODE_LABEL: Record<OperationMode, Phrase> = {
-  assisted: { zh: "协作", en: "Assisted" },
-  autonomous: { zh: "自主", en: "Autonomous" },
-  continuous: { zh: "连续", en: "Continuous" },
-};
-
-const MODE_HINT: Record<OperationMode, Phrase> = {
-  assisted: { zh: "已授权工作继续，需要你的判断时再问", en: "Continues authorized work and asks when your judgment is needed" },
-  // 「高风险处」具体指哪些，取决于预授权范围；一个没授权任何类别的自主模式
-  // 会停在第一个真实作业提交上，所以这句话要说全，别让开关自吹自擂。
-  autonomous: { zh: "自动推进，遇到未授权的高风险操作或必须由你回答的问题时停下", en: "Proceeds on its own; stops for high-risk actions you haven't pre-authorised, or questions only you can answer" },
-  // 「连续」也不是一路不停：只能由人回答的问题照样停（core/pause_driver.py 的
-  // must_ask_a_person），说明里要写出来。
-  continuous: { zh: "预先授权所有高风险操作，只在必须由你回答的问题上停下", en: "All high-risk actions pre-authorised; stops only for questions only you can answer" },
-};
 
 export type ComposerModelOption = {
   id: string;
@@ -80,17 +57,10 @@ export type ComposerTargetOption = {
 export type ComposerRunState =
   | { kind: "idle" }
   | { kind: "running" }
+  | { kind: "stopping" }
   | { kind: "answering" }
   | { kind: "readonly"; reason: string }
   | { kind: "unavailable"; reason: string };
-
-/** 只给这一行 chip 用的可读体积。数字要给人看，别给字节数。 */
-function formatBytes(size: number) {
-  if (size >= 1024 ** 3) return `${(size / 1024 ** 3).toFixed(1)} GB`;
-  if (size >= 1024 ** 2) return `${(size / 1024 ** 2).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(size / 1024))} KB`;
-}
-
 
 /**
  * 状态徽标 —— **只在有话可说的时候出现**。
@@ -106,11 +76,13 @@ function StateDot({ state }: { state: ComposerRunState }) {
   if (state.kind === "idle") return null;
   const label =
     state.kind === "running" ? t({ zh: "运行中", en: "Running" })
+    : state.kind === "stopping" ? t({ zh: "正在停止", en: "Stopping" })
     : state.kind === "answering" ? t({ zh: "等你回答", en: "Needs your input" })
     : state.kind === "readonly" ? t({ zh: "只读", en: "Read only" })
     : t({ zh: "状态未知", en: "Status unknown" });
   const title =
     state.kind === "running" ? t({ zh: "会话在后台运行，离开本页不会中断。你也可以在下方继续发消息。", en: "This session keeps running in the background; leaving this page won't stop it. You can also send messages below." })
+    : state.kind === "stopping" ? t({ zh: "正在停止", en: "Stopping" })
     : state.kind === "answering" ? t({ zh: "请回答上方的问题", en: "Please answer the question above" })
     : state.reason;
   return (
@@ -134,7 +106,7 @@ function Popover({
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) onClose();
+      if (!ref.current?.parentElement?.contains(e.target as Node)) onClose();
     };
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     document.addEventListener("mousedown", onDown);
@@ -153,13 +125,18 @@ function Popover({
 }
 
 export function SessionComposerBar({
+  science,
   mode,
+  wildcard,
   onModeChange,
   modeBusy,
   canChangeMode,
   modelLabel,
   modelId,
   models = [],
+  modelSyncState = null,
+  modelListError = false,
+  onRefreshModels,
   onModelChange,
   modelBusy,
   onUseModelAsProjectDefault,
@@ -168,7 +145,7 @@ export function SessionComposerBar({
   onOpenChanges,
   onOpenOutputs,
   outputsOpen = false,
-  onAddFile,
+  onAddFiles,
   addingFile,
   canAddFile,
   maxFileBytes,
@@ -182,13 +159,18 @@ export function SessionComposerBar({
   onTargetChange,
   targetBusy,
 }: {
+  science: ScienceGoalControls | null;
   mode: OperationMode | null;
+  wildcard: boolean;
   onModeChange: (next: OperationMode) => void;
   modeBusy?: boolean;
   canChangeMode: boolean;
   modelLabel: string | null;
   modelId?: string | null;
   models?: readonly ComposerModelOption[];
+  modelSyncState?: string | null;
+  modelListError?: boolean;
+  onRefreshModels?: () => void;
   onModelChange?: (backendId: string) => void;
   modelBusy?: boolean;
   onUseModelAsProjectDefault?: () => void;
@@ -197,7 +179,7 @@ export function SessionComposerBar({
   onOpenChanges?: () => void;
   onOpenOutputs?: () => void;
   outputsOpen?: boolean;
-  onAddFile?: (file: File) => void;
+  onAddFiles?: (files: File[]) => void;
   addingFile?: boolean;
   canAddFile: boolean;
   /** 单份文件上限，由后端给（session.materialMaxBytes）。 */
@@ -227,25 +209,33 @@ export function SessionComposerBar({
 
   return (
     <div className="composer-bar">
+      {science && science.goal.status !== "off" && (
+        <ScienceGoalProgress science={science} />
+      )}
       {/* 模式 —— 真能改，改的是项目级配置，所以标注出来，别让人以为只影响本会话 */}
       <div className="composer-chip-wrap">
         <button
           type="button"
-          className={`composer-chip composer-chip--mode${mode === "autonomous" || mode === "continuous" ? " is-on" : ""}`}
+          className={`composer-chip composer-chip--mode${mode === "autonomous" || mode === "unattended" ? " is-on" : ""}`}
           onClick={() => setOpenMenu(openMenu === "mode" ? null : "mode")}
-          disabled={!canChangeMode || modeBusy}
+          aria-haspopup="dialog"
+          aria-expanded={openMenu === "mode"}
+          disabled={!science && !mode}
           title={mode ? t(MODE_HINT[mode]) : t({ zh: "正在加载…", en: "Loading…" })}
         >
           {modeBusy ? <Loader2 size={13} className="spin" /> : <Zap size={13} />}
           {mode ? t(MODE_LABEL[mode]) : "…"}
+          {wildcard && <span className="composer-chip-badge">{t({ zh: "高风险已全授权", en: "All pre-approved" })}</span>}
         </button>
         <Popover open={openMenu === "mode"} onClose={() => setOpenMenu(null)}>
-          <p className="composer-popover-title">{t({ zh: "运行模式", en: "Operation mode" })}</p>
-          {(["assisted", "autonomous", "continuous"] as OperationMode[]).map((value) => (
+          <p className="composer-popover-title">{t(APPROVAL_MODE_LABEL)}</p>
+          {OPERATION_MODES.map((value) => (
             <button
               key={value}
               type="button"
               className="composer-popover-item"
+              disabled={!canChangeMode || modeBusy || !mode}
+              aria-pressed={value === mode}
               onClick={() => {
                 setOpenMenu(null);
                 if (value !== mode) onModeChange(value);
@@ -258,12 +248,30 @@ export function SessionComposerBar({
               {value === mode && <Check size={14} />}
             </button>
           ))}
-          {/* 一整句一个 Phrase：拆成三段拼，英文会丢掉中间的空格。 */}
-          <p className="composer-popover-foot">{t({
-            zh: "这是项目级设置，会影响该项目的所有会话。",
-            en: "This is a project-level setting and applies to every session in this project.",
-          })}
+          {wildcard && (
+            <div className="composer-grant-notice">
+              {t({
+                zh: "所有高风险操作均已预授权。切换模式或撤销后，仅保留单独授权的类别。",
+                en: "All high-risk actions are pre-approved. Switching modes or revoking keeps only specific grants.",
+              })}
+              <button
+                type="button"
+                disabled={!canChangeMode || modeBusy}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onModeChange("unattended");
+                }}
+              >
+                {t({ zh: "撤销统一预授权，保留无人值守", en: "Revoke blanket approval and stay unattended" })}
+              </button>
+            </div>
+          )}
+          <p className="composer-popover-foot">
+            {canChangeMode
+              ? t({ zh: "审批模式适用于项目中的所有会话。", en: "Approval mode applies to every session in this project." })
+              : t({ zh: "项目审批模式仅可查看。", en: "Project approval mode is read-only." })}
           </p>
+          {science && <ScienceGoalSwitch science={science} />}
         </Popover>
       </div>
 
@@ -281,8 +289,28 @@ export function SessionComposerBar({
         </button>
         <Popover open={openMenu === "model"} onClose={() => setOpenMenu(null)}>
           <p className="composer-popover-title">{t({ zh: "本会话使用的模型", en: "Model used by this session" })}</p>
-          {models.length === 0 && (
+          {modelListError && (
+            <p className="composer-popover-foot">
+              {t({ zh: "暂时无法获取该项目所在环境的模型列表，请检查连接后重试。", en: "Could not load models from this project's runtime. Check the connection and retry." })}
+            </p>
+          )}
+          {!modelListError && modelSyncState === "legacy_defaults_only" && (
+            <p className="composer-popover-foot">
+              {t({ zh: "远程后端版本较旧，仅同步了本机默认模型；更新远程后端即可切换全部本机模型。", en: "This remote runtime is older and only synced default desktop models. Update it to switch across all desktop models." })}
+            </p>
+          )}
+          {!modelListError && modelSyncState === "requires_runtime_update" && (
+            <p className="composer-popover-foot">
+              {t({ zh: "远程后端尚不支持自动同步本机模型，请更新远程后端。", en: "This remote runtime does not support desktop model sync yet. Update the remote runtime." })}
+            </p>
+          )}
+          {!modelListError && models.length === 0 && (
             <p className="composer-popover-foot">{t({ zh: "还没有可用的模型。", en: "No model is available yet." })}</p>
+          )}
+          {(modelListError || modelSyncState === "legacy_defaults_only" || modelSyncState === "requires_runtime_update") && onRefreshModels && (
+            <button type="button" className="composer-popover-item" disabled={modelBusy} onClick={onRefreshModels}>
+              {t({ zh: "重新同步模型列表", en: "Retry model sync" })}
+            </button>
           )}
           {models.map((item) => (
             <button
@@ -309,7 +337,19 @@ export function SessionComposerBar({
             </button>
           )}
           <p className="composer-popover-foot">{t({ zh: "切换从下一次模型请求生效。", en: "Switching applies from the next model request." })}</p>
-          <Link className="composer-popover-link" href="/settings/models">{t({ zh: "管理模型连接 →", en: "Manage model connections →" })}</Link>
+          <Link
+            className="composer-popover-link"
+            href="/settings/models"
+            onClick={(event) => {
+              if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+                event.preventDefault();
+                setOpenMenu(null);
+                useSettingsModal.getState().openSettings("models");
+              }
+            }}
+          >
+            {t({ zh: "管理模型连接 →", en: "Manage model connections →" })}
+          </Link>
         </Popover>
       </div>
 
@@ -421,7 +461,7 @@ export function SessionComposerBar({
       </button>}
 
       {/* 添加文件 —— 平台唯一的上传入口 */}
-      {canAddFile && onAddFile && (
+      {canAddFile && onAddFiles && (
         <>
           <button
             type="button"
@@ -440,26 +480,12 @@ export function SessionComposerBar({
           <input
             ref={fileRef}
             type="file"
+            multiple
             hidden
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              e.target.value = "";
-              if (!file) return;
-              // 选完就地判上限：让用户在**开始传**之前知道不行，而不是把
-              // 一个 3 GiB 的包传完再收到 413。上限是后端给的那个数，这里
-              // 不写常量 —— 写了它就会跟后端分叉，而且没人会发现。
-              if (maxFileBytes && file.size > maxFileBytes) {
-                pushError(
-                  // 下一步只写算力端这一条：「请管理员挂载数据目录」对应的是部署配置
-                  // （sandbox_mount_bindings），界面上没有入口，个人版用户也无从找管理员。
-                  t({
-                    zh: "「{name}」大小为 {size}，超过单个文件的上限 {limit}。更大的数据请放在算力端，由助手直接读取。",
-                    en: "\"{name}\" is {size}, over the {limit} per-file limit. Keep larger data on the compute side for the assistant to read in place.",
-                  }, { name: file.name, size: formatBytes(file.size), limit: formatBytes(maxFileBytes) }),
-                );
-                return;
-              }
-              onAddFile(file);
+            onChange={(event) => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = "";
+              onAddFiles(files);
             }}
           />
         </>

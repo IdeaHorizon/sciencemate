@@ -78,6 +78,8 @@ class DeliveryReconciler:
         from app.database import get_session_factory
         from app.services.deliverable_publishing import reconcile_pending_deliveries
         from app.services.restart_resume import resume_interrupted_continuous_runs
+        from app.services.turn_dispatch import recover
+        from app.services.turn_stop import recover_stops
 
         try:
             await asyncio.sleep(INITIAL_DELAY_SECONDS)
@@ -100,6 +102,8 @@ class DeliveryReconciler:
             # 同一个节拍、同一个后台任务 —— 都是"DB 里出现了某个终态/僵态，去补做
             # 那件本该自动发生的事"。判据与幂等全在 restart_resume；这里只点火。
             try:
+                await recover_stops(get_session_factory())
+                await recover(get_session_factory())
                 resumed = await resume_interrupted_continuous_runs(get_session_factory())
                 if resumed:
                     logger.info("scheduled recovery reconciliation for %d continuous run(s): %s",

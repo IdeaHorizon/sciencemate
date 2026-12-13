@@ -170,7 +170,7 @@ def _collect_repeated_failure(state: Any, runs: list) -> list[Obligation]:
             f"用 run_node 启动它，把验收标准写进 node_inputs，补完再重跑 {target}；\n"
             f"    (b) 上游确实补不齐 → 让 {target} 产降级产物（pilot / gap report），"
             f"如实标注缺口，不要硬写完整交付物；\n"
-            f"    (c) 确属 human-only 卡点 → CONTINUOUS_STATUS: blocked 并说明。"
+            f"    (c) 确属 human-only 卡点 → request_human_input 呈递所需决定。"
         ),
         extra={"candidates": cands, "count": hit["count"]},
     )]

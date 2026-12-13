@@ -373,6 +373,13 @@ button {
 
 .composer textarea { grid-area: input; }
 .composer-context { grid-area: chips; }
+.composer:has(> .composer-attachments) {
+  grid-template-areas:
+    "attachments attachments"
+    "input input"
+    "chips action";
+}
+.composer-attachments { grid-area: attachments; min-width: 0; }
 .composer > .composer-actions {
   grid-area: action;
   display: inline-flex;

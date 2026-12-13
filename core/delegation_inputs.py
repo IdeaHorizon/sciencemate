@@ -10,6 +10,14 @@ import hashlib
 import json
 
 
+def field_conflict(inputs, key, value):
+    if key in (inputs or {}) and inputs[key] != value:
+        return {"status": "error", "error_code": "node_inputs_conflict",
+                "conflicting_fields": [key], "child_started": False,
+                "error": f"{key} and node_inputs.{key} disagree; select the intended instruction"}
+    return None
+
+
 def resolve(state, inputs, *, task=None, inputs_file=None):
     values = dict(inputs or {})
     observation = None
@@ -47,9 +55,7 @@ def resolve(state, inputs, *, task=None, inputs_file=None):
         if not isinstance(task, str) or not task.strip():
             return None, None, {"status": "error", "error_code": "dispatch_task_invalid",
                 "child_started": False, "error": "task must be a nonempty plain-language instruction"}
-        if "task" in values and values["task"] != task:
-            return None, None, {"status": "error", "error_code": "node_inputs_conflict",
-                "conflicting_fields": ["task"], "child_started": False,
-                "error": "task and node_inputs.task disagree; select the intended instruction"}
+        if conflict := field_conflict(values, "task", task):
+            return None, None, conflict
         values["task"] = task
     return values or None, observation, None

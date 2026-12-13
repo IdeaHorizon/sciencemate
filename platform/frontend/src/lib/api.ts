@@ -6,6 +6,7 @@
  */
 
 import type { ChatRequest } from "./generated/chat-request";
+import type { OperationMode } from "./operation-mode";
 import type { RemoteServer, RemoteServerInput, RuntimeOperation, RemoteAvailability } from "./remote-runtime";
 import { say, type Phrase } from "../shared/i18n/language.ts";
 import type { PublicationCategory } from "@/lib/publication-categories";
@@ -99,10 +100,27 @@ export class ApiClient {
   private token: string | null = null;
   private unauthorizedHandler: (() => void) | null = null;
   private aboutProject: string | null = null;
+  private modelSyncStates = new Map<string, string>();
+  private inflightAvailability = new Map<string, Promise<RemoteAvailability>>();
+  private recentAvailability = new Map<string, { value: RemoteAvailability; at: number }>();
+  private availabilityChannel: BroadcastChannel | null = null;
   private readonly fetchImpl: typeof fetch;
 
   constructor(fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis)) {
     this.fetchImpl = fetchImpl;
+    if (typeof window !== "undefined" && typeof globalThis.BroadcastChannel === "function") {
+      try {
+        this.availabilityChannel = new BroadcastChannel("sciencemate-remote-availability");
+        this.availabilityChannel.onmessage = (event) => {
+          const msg = event.data as { id?: string; value?: RemoteAvailability; at?: number } | null;
+          if (msg?.id && msg.value && typeof msg.at === "number") {
+            this.recentAvailability.set(msg.id, { value: msg.value, at: msg.at });
+          }
+        };
+      } catch {
+        this.availabilityChannel = null;
+      }
+    }
   }
 
   /** 这一屏正在显示的语言 —— 每一问都带上，后端的报错照它说（`language_on_screen`）。 */
@@ -130,6 +148,10 @@ export class ApiClient {
 
   hasToken() {
     return this.token !== null;
+  }
+
+  authToken() {
+    return this.token;
   }
 
   onUnauthorized(handler: (() => void) | null) {
@@ -368,14 +390,31 @@ export class ApiClient {
   }
 
   async remoteServerAvailability(id: string) {
-    const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), 8_000);
-    try {
-      return await this.onThisMachine<RemoteAvailability>(
-        `/remote-servers/${encodeURIComponent(id)}/availability`, { signal: controller.signal });
-    } finally {
-      clearTimeout(deadline);
+    const cached = this.recentAvailability.get(id);
+    if (cached && Date.now() - cached.at < 3_000) {
+      return cached.value;
     }
+    const existing = this.inflightAvailability.get(id);
+    if (existing) return existing;
+    const request = (async () => {
+      const controller = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), 8_000);
+      try {
+        const result = await this.onThisMachine<RemoteAvailability>(
+          `/remote-servers/${encodeURIComponent(id)}/availability`, { signal: controller.signal });
+        const now = Date.now();
+        this.recentAvailability.set(id, { value: result, at: now });
+        try {
+          this.availabilityChannel?.postMessage({ id, value: result, at: now });
+        } catch { /* noop */ }
+        return result;
+      } finally {
+        clearTimeout(deadline);
+        this.inflightAvailability.delete(id);
+      }
+    })();
+    this.inflightAvailability.set(id, request);
+    return request;
   }
 
   disconnectRemoteServer(id: string) {
@@ -418,7 +457,7 @@ export class ApiClient {
   async updateProjectConfig(
     id: string,
     data: {
-      operation_mode?: "assisted" | "autonomous";
+      operation_mode?: OperationMode;
       autonomous_authorized_risk_classes?: string[];
       /** 模型命令在哪里跑：`local` / `wsl:<发行版>`。服务器先核再存（422 = 这台机器上没有）。 */
       execution_target?: string;
@@ -477,10 +516,17 @@ export class ApiClient {
   }
 
   /** 账本上的记录 head（事实：类型 / 版本 / 冻结 / metadata）。正文走 /repository/raw。 */
-  async getProjectRecords(projectId: string, sessionId?: string, type?: string) {
+  async getProjectRecords(
+    projectId: string,
+    sessionId?: string,
+    type?: string,
+    options?: { includeHistory?: boolean; view?: "flow" },
+  ) {
     const params = new URLSearchParams();
     if (sessionId) params.set("sessionId", sessionId);
     if (type) params.set("type", type);
+    if (options?.includeHistory) params.set("includeHistory", "true");
+    if (options?.view) params.set("view", options.view);
     const query = params.toString() ? `?${params.toString()}` : "";
     return this.request<ProjectRecordsPayload>(
       `/projects/${encodeURIComponent(projectId)}/repository/records${query}`,
@@ -749,7 +795,10 @@ export class ApiClient {
         let buffer = "";
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            if (!controller.signal.aborted) onError?.(this.said({ zh: "连接在收到最终回执前断开。", en: "Connection closed before the final receipt." }));
+            return;
+          }
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop() || "";
@@ -1119,11 +1168,30 @@ export class ApiClient {
     return this.request<ExecutionTargetChoices>("/execution-targets");
   }
 
-  async listModelBackends(projectId?: string) {
+  lastModelSyncState(projectId?: string): string | null {
+    return this.modelSyncStates.get(projectId ?? "__ambient__") ?? null;
+  }
+
+  private async _listModelBackendsWithScope(
+    about?: Record<string, string>,
+    syncStateKey?: string,
+  ): Promise<ModelBackend[]> {
     try {
-      const response = await this.request<
-        ModelBackend[] | { backends?: ModelBackend[]; items?: ModelBackend[] }
-      >("/settings/model-backends", {}, projectId ? { "X-Project": projectId } : undefined);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
+      const res = await this.fetchWithAuth(`${API_BASE}/settings/model-backends`, { headers }, about);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw ApiError.fromBody(body, res.status);
+      }
+      const syncState = res.headers.get("X-Model-Sync-State");
+      if (syncStateKey) {
+        if (syncState) this.modelSyncStates.set(syncStateKey, syncState);
+        else this.modelSyncStates.delete(syncStateKey);
+      }
+      const response = (await res.json()) as
+        | ModelBackend[]
+        | { backends?: ModelBackend[]; items?: ModelBackend[] };
       if (Array.isArray(response)) return response;
       return response.backends ?? response.items ?? [];
     } catch (error) {
@@ -1163,9 +1231,20 @@ export class ApiClient {
     }
   }
 
+  async listLocalModelBackends() {
+    return this._listModelBackendsWithScope({}, undefined);
+  }
+
+  async listModelBackends(projectId?: string) {
+    return this._listModelBackendsWithScope(
+      projectId ? { "X-Project": projectId } : undefined,
+      projectId ?? "__ambient__",
+    );
+  }
+
   async saveModelBackend(data: SaveModelBackendRequest, id?: string) {
     try {
-      return await this.request<ModelBackend>(
+      return await this.onThisMachine<ModelBackend>(
         id ? `/settings/model-backends/${encodeURIComponent(id)}` : "/settings/model-backends",
         { method: id ? "PUT" : "POST", body: JSON.stringify(data) },
       );
@@ -1183,7 +1262,7 @@ export class ApiClient {
         base_url: data.base_url,
         model: data.model,
       });
-      const backends = await this.listModelBackends();
+      const backends = await this.listLocalModelBackends();
       return backends.find((backend) => backend.id === data.provider) ?? backends[0];
     }
   }
@@ -1220,7 +1299,7 @@ export class ApiClient {
   }
 
   async probeModelBackend(id: string) {
-    return this.request<ModelBackend & { probed_now: boolean; cooldown_seconds: number }>(
+    return this.onThisMachine<ModelBackend & { probed_now: boolean; cooldown_seconds: number }>(
       `/settings/model-backends/${encodeURIComponent(id)}/probe`,
       { method: "POST" },
     );
@@ -1228,7 +1307,7 @@ export class ApiClient {
 
   /** 启用/禁用一条连接。禁用比删除温和：坏了先关掉，不动已有会话的历史。 */
   async setModelBackendEnabled(id: string, isEnabled: boolean) {
-    return this.request<ModelBackend>(`/settings/model-backends/${encodeURIComponent(id)}`, {
+    return this.onThisMachine<ModelBackend>(`/settings/model-backends/${encodeURIComponent(id)}`, {
       method: "PUT",
       body: JSON.stringify({ is_enabled: isEnabled }),
     });
@@ -1241,20 +1320,20 @@ export class ApiClient {
    * TypeScript 各活一份、靠一条测试钉着相等，那条路不再走第二遍。
    */
   async listModelRoles() {
-    const data = await this.request<{ roles: ModelRole[] }>("/settings/model-roles");
+    const data = await this.onThisMachine<{ roles: ModelRole[] }>("/settings/model-roles");
     return data.roles ?? [];
   }
 
   /** 把某条连接指派为**这个角色**的默认。主模型只是 role="reasoning"。 */
   async setRoleDefaultBackend(id: string, role: string) {
-    return this.request<{ status: string; backend_id: string; role: string }>(
+    return this.onThisMachine<{ status: string; backend_id: string; role: string }>(
       `/settings/model-backends/${encodeURIComponent(id)}/roles/${encodeURIComponent(role)}/default`,
       { method: "POST" },
     );
   }
 
   async deleteModelBackend(id: string) {
-    await this.request<void>(`/settings/model-backends/${encodeURIComponent(id)}`, { method: "DELETE" });
+    await this.onThisMachine<void>(`/settings/model-backends/${encodeURIComponent(id)}`, { method: "DELETE" });
   }
 
   async setDefaultModelBackend(id: string, provider: string, model: string) {
@@ -1444,7 +1523,7 @@ export interface CreateProjectRequest {
   description?: string;
   research_domain?: string;
   entry_type?: string;
-  operation_mode?: string;
+  operation_mode?: OperationMode;
   preferred_model?: string;
   /**
    * 放在哪：不给（或空串）= 本机，否则是一条连接的 id。
@@ -1984,8 +2063,46 @@ export interface ChatResponse {
 export type CatalogTier = "deliverable" | "output" | "working";
 
 /** 一件研究产出。 */
+export interface RecordReviewConcern {
+  severity: string;
+  title: string;
+  description: string;
+}
+
+export interface RecordReviewDetail {
+  verdict: string;
+  summary: string;
+  recommendedAction: string;
+  recommendedTargetNode: string;
+  nConcerns: number;
+  nCriticalConcerns: number;
+  reviewIncomplete: boolean;
+  topConcerns: RecordReviewConcern[];
+}
+
+export interface RecordHistoryEntry {
+  contentHash?: string;
+  evidencePaths?: string[];
+  openablePath?: string;
+  reviewHistory?: {status: string; at: string}[];
+  reviewAtSave?: string;
+  version: number;
+  createdAt: string;
+  path: string;
+  producedByNodeType: string;
+  producedByRunId: string;
+  metadata: Record<string, unknown>;
+  amendment?: Record<string, unknown>;
+  reviewDetail?: RecordReviewDetail;
+}
+
 /** 账本上的一个记录 head —— 与后端 `/repository/records` 逐字段对应。 */
 export interface RecordHead {
+  contentHash?: string;
+  evidencePaths?: string[];
+  openablePath?: string;
+  reviewHistory?: {status: string; at: string}[];
+  reviewAtSave?: string;
   id: string;
   type: string;
   name: string;
@@ -1999,6 +2116,8 @@ export interface RecordHead {
   producedByNodeType: string;
   producedByRunId: string;
   metadata: Record<string, unknown>;
+  history?: RecordHistoryEntry[];
+  reviewDetail?: RecordReviewDetail;
 }
 
 export interface ProjectRecordsPayload {

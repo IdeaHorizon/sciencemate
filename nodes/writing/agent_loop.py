@@ -21,8 +21,9 @@ def _load(state, owner, harness):
     try:
         work = json.loads(_path(state).read_text(encoding="utf-8"))
     except FileNotFoundError:
+        used = next((r.get("turn", 0) for r in owner["scope_revisions"] if r.get("source") == "author"), 0)
         work = {"owner_digest": owner["accepted_digest"], "run_id": state.run_id,
-            "stage": "author_draft", "used_turns": 0,
+            "stage": "author_draft", "used_turns": used,
             "original_cap": resolve_cap(mode_turns=harness.max_turns_for(state.hook_state.get("_request_mode")),
                                         env_default=os.environ.get("HARNESS_DEFAULT_MAX_TURNS"))}
         _save(state, work)
@@ -689,7 +690,7 @@ def _human_brief(requests):
     selected = requests[:1] + (requests[-1:] if len(requests) > 1 else [])
     return ("Recorded human request for this project session, in chronological order "
             "(full text and provenance in writing_owner.json):\n"
-            + json.dumps([{"source": row["source"], "text": row["text"][:7000]}
+            + json.dumps([{"source": row["source"], "text": row["text"]}
                           for row in selected], ensure_ascii=False)
             + "\nKeep the assigned scope, requested deliverables and research restrictions. Parent summaries "
               "and suggested analyses are working guidance. A scientific assertion in a delegation needs "
@@ -735,17 +736,32 @@ async def run_loop(harness, state, messages, llm):
     owner = work_owner.accept_owner(state)
     requests = owner["accepted"].get("human_requests") or []
     if work_owner.effective_scope(state, owner) != "complete_manuscript":
+        requests = requests[-1:]
         slot = f"writing-work:{owner['accepted_digest']}:delegated-brief"
         if requests and not any(message.context_slot == slot for message in messages):
             notice = framework_notice(_human_brief(requests) +
                 "Use this as context for the delegated task. Deliver the assigned document, edit or inspection within its requested scope.")
             notice.context_slot = slot
             messages.append(notice)
-        return await author_loop(harness, state, messages, llm)
+        if work_owner.effective_scope(state, owner) != "unknown" or not requests:
+            return await author_loop(harness, state, messages, llm)
+        result = await author_loop(harness, state, messages, llm, yield_after_tools=("begin_manuscript",),
+                                   yield_result_flag="manuscript_started")
+        if result.terminal_cause != "node_work_yield":
+            return result
+        owner = work_owner.load_owner(state)
     has_human_brief = _bind_session_brief(state, owner, messages)
     inputs = owner["accepted"].get("original_node_inputs") or {}
     plan = inputs.get("writing_work")
     outputs = plan.get("requested_outputs") if isinstance(plan, dict) else None
+    from core.task_constraints import load as load_task_constraints
+    constraints = load_task_constraints(state)
+    if (inputs.get("mode") == "reader_edition" and isinstance(plan, dict) and plan.get("material_paths")
+            and ("_reviewer" in constraints.effective_disallowed_callees()
+                 or (constraints.allowed_callees is not None and "_reviewer" not in constraints.allowed_callees))):
+        # An explicitly author-only revision still uses the normal manuscript
+        # publisher. The full research loop dispatches an independent peer by design.
+        return await author_loop(harness, state, messages, llm)
     from core.tool_registry import list_tools_for_node
     requested_pdf = (isinstance(outputs, list) and "pdf" in outputs
                      and any(tool.name == "render_manuscript" for tool in

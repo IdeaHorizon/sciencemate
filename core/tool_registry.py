@@ -89,6 +89,10 @@ class ToolDefinition:
     # original call's safe re-entry; {"result": receipt} returns verified existing
     # facts without dispatch. None/False leaves an unknown effect unconfirmed.
     interrupted_recovery: object | None = None
+    # Optional read-only hook run before renewing an expired approval offer.
+    # Returning {"result": non_pause_receipt} settles the approval without
+    # issuing a second confirmation card (e.g. a job that already ended naturally).
+    expired_approval_recheck: Callable | None = None
     # result_compactor：工具声明的"旧结果 → 摘要"函数（输入原 content 字符串，
     # 返回带恢复指针的短摘要）。用于结果不可重读但落了盘的工具（如 run_node：
     # 子 run 的 summary/产物在磁盘上）。压缩器不写工具名单，只扫这两个声明。
@@ -568,7 +572,8 @@ async def execute(tool_name: str, state, /, **kwargs: Any) -> dict[str, Any]:
     from core import approvals
     with approvals.invocation(state, canonical_tool_name(tool_name), kwargs):
         result = await _execute_with_witness(tool_name, state, **kwargs)
-        return await approvals.capture(state, result)
+        from core.job_wait import explain_interruption
+        return await approvals.capture(state, explain_interruption(result))
 
 
 async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict[str, Any]:
@@ -596,6 +601,15 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
 
     tool_name = canonical_tool_name(tool_name)
     _cancel.check(f"tool:{tool_name}")
+    science = getattr(state, "science_goal", None)
+    if science and science.halted:
+        return {"status": "blocked", "error_code": "science_goal_paused",
+                "error": "Research was paused before dispatch.", "executed": False}
+    if science and science.running and (
+            state.hook_state.get("_routed_science_revision") != science.context_version):
+        return {"status": "blocked", "error_code": "science_goal_amended",
+                "error": "The user revised the goal. Read the latest constraints before acting.",
+                "executed": False}
     pending = getattr(state, "hook_state", {}).get("_unconfirmed_tool_calls")
     if pending and not is_read_only(tool_name, kwargs):
         return {"status": "error", "error_code": "unconfirmed_tool_outcome",
@@ -815,6 +829,28 @@ def _schema_value_violations(schema: dict | None, kwargs: dict[str, Any]) -> lis
 def _walk_value_constraints(schema: dict, value: Any, path: str, out: list[str]) -> None:
     if not isinstance(schema, dict):
         return
+    one_of = schema.get("oneOf")
+    if isinstance(one_of, list) and one_of and isinstance(value, dict):
+        matched_branches = 0
+        branch_descs: list[str] = []
+        for branch in one_of:
+            if not isinstance(branch, dict):
+                continue
+            req = [k for k in (branch.get("required") or []) if isinstance(k, str)]
+            branch_descs.append("+".join(req) if req else "(empty)")
+            req_ok = all(k in value and value[k] is not None for k in req)
+            branch_errs: list[str] = []
+            if req_ok and isinstance(branch.get("properties"), dict):
+                for bkey, bsub in branch["properties"].items():
+                    if bkey in value and value[bkey] is not None:
+                        _walk_value_constraints(bsub, value[bkey], f"{path}.{bkey}" if path else bkey, branch_errs)
+            if req_ok and not branch_errs:
+                matched_branches += 1
+        if matched_branches != 1:
+            label = path or "arguments"
+            out.append(
+                f"{label} 须且仅须满足 oneOf 的一个分支（可选：{', '.join(branch_descs)}；当前命中 {matched_branches} 个）"
+            )
     props = schema.get("properties")
     if isinstance(props, dict) and isinstance(value, dict):
         for name, sub in props.items():

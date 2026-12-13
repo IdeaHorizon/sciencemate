@@ -59,7 +59,8 @@ def _session_entries(intake, session_id) -> list[dict]:
     if not isinstance(intake, dict) or not session_id:
         return []
     entries = [{"text": intake.get("original_text"), "at": intake.get("recorded_at"),
-                "source": intake.get("source"), "session_id": intake.get("session_id"), "index": -1}]
+                "source": intake.get("source"), "session_id": intake.get("session_id"), "index": -1,
+                "forwarded_questions": intake.get("forwarded_questions", [])}]
     amendments = intake.get("amendments") or []
     if not isinstance(amendments, list):
         return []
@@ -80,21 +81,69 @@ def _through_request(entries, request):
 
 def session_human_requests(state) -> list[dict]:
     """Host-authored human inputs through this assignment, including on recovery."""
-    entries = _session_entries(load_intake(getattr(state, "project_root", None)), state.session_id)
-    return _through_request(entries, state.hook_state.get("human_intake_ref"))
+    ref = state.hook_state.get("human_intake_ref")
+    session = state.session_id or (ref or {}).get("session_id")
+    entries = _session_entries(load_intake(getattr(state, "project_root", None)), session)
+    return _through_request(entries, ref)
 
 
 def record_human_input(state, text, *, source="user"):
     """Bind the actual input before building the root prompt or dispatching any child."""
-    session_id = getattr(state, "session_id", "") or ""
+    session_id = getattr(state, "session_id", None) or getattr(state, "run_id", "")
     intake = record_intake(state.project_root, text, source=source, session_id=session_id)
     if session_id:
         rows = _session_entries(intake, session_id)
         digest = hashlib.sha256(text.strip().encode()).hexdigest()
         # If storage failed, selecting yesterday's successful submission is unsafe.
         index = rows[-1]["index"] if rows and rows[-1]["text_sha256"] == digest else None
-        state.hook_state["human_intake_ref"] = {"session_id": session_id, "index": index, "text_sha256": digest}
+        state.hook_state["human_intake_ref"] = {"session_id": session_id, "index": index, "text_sha256": digest,
+                                                **({"submission": state.submission_id} if getattr(state, "submission_id", "") else {})}
     return intake
+
+
+def _write_intake(path, record):
+    temporary = path.with_suffix(".json.tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(record, stream, ensure_ascii=False, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+
+
+def record_forwarded_question(state, message_id, text, recipient):
+    """Attach a real user message to the existing request that authorized this dispatch."""
+    ref = state.hook_state.get("human_intake_ref")
+    path = _path(state.project_root)
+    if not path or not ref or (state.session_id and ref.get("session_id") != state.session_id):
+        return
+    try:
+        with exclusive(path.with_suffix(".lock")):
+            intake = load_intake(state.project_root)
+            if not _through_request(_session_entries(intake, ref["session_id"]), ref):
+                return
+            request = intake if ref["index"] == -1 else intake["amendments"][ref["index"]]
+            messages = request.setdefault("forwarded_questions", [])
+            source = next((r for r in messages if r["id"] == message_id
+                           and r.get("submission") == ref.get("submission")), None)
+            if source is None:
+                source = {"id": message_id, "text": text, "recipients": [], "submission": ref.get("submission")}
+                messages.append(source)
+            if source["text"] == text and recipient not in source["recipients"]:
+                source["recipients"].append(recipient)
+                _write_intake(path, intake)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        log.warning("Could not attach forwarded question to intake: %s", exc)
+
+
+def _questions_for(entry, request, role):
+    return [row for row in entry.get("forwarded_questions", []) if row.get("submission") == request.get("submission")
+            and (role == "_orchestrator" or role in row.get("recipients", []))]
+
+
+def forwarded_questions_for(state):
+    ref = state.hook_state.get("human_intake_ref")
+    rows = session_human_requests(state) if ref and (not state.session_id or ref.get("session_id") == state.session_id) else []
+    return _questions_for(rows[-1], ref, state.node_type) if rows else []
 
 
 def record_intake(project_root: Path | None, text: str, *,
@@ -132,12 +181,7 @@ def record_intake(project_root: Path | None, text: str, *,
             else:
                 rec = {"original_text": text, "recorded_at": now, "source": source,
                        "session_id": session_id, "amendments": []}
-            temporary = p.with_suffix(".json.tmp")
-            with temporary.open("w", encoding="utf-8") as stream:
-                json.dump(rec, stream, ensure_ascii=False, indent=2)
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(p)
+            _write_intake(p, rec)
             return rec
     except (OSError, ValueError, TypeError, KeyError) as exc:
         log.warning("Could not record human intake: %s", exc)
@@ -170,7 +214,7 @@ _CROSS_SESSION_CAUTION = (
 
 
 def render_intake_section(project_root: Path | None,
-                           current_session_id: str = "", *, request=None) -> str | None:
+                           current_session_id: str = "", *, request=None, role=None) -> str | None:
     """给所有节点 system prompt 的逐字原文段（L1：切断转述链）。
 
     注意用词：明确告诉节点**这是权威原文，orchestrator 的转述仅供参考**。
@@ -186,7 +230,7 @@ def render_intake_section(project_root: Path | None,
     if not rec:
         return None
     if request is not None:
-        rows = _through_request(_session_entries(rec, current_session_id), request)
+        rows = _through_request(_session_entries(rec, current_session_id or request.get("session_id")), request)
         if not rows:
             return None
         lines = ["## 用户研究输入（本次委派的原始来源）",
@@ -196,6 +240,8 @@ def render_intake_section(project_root: Path | None,
             if row["source"] == "decision_note":
                 label += "（用户决策附言）"
             lines += [f"### {label}", row["text"][:_INJECT_CHAR_CAP]]
+        for source in _questions_for(rows[-1], request, role):
+            lines += [f"### 用户在本次工作中补充 [{source['id']}]", source["text"][:_INJECT_CHAR_CAP]]
         return "\n\n".join(lines)
     original = rec.get("original_text") or ""
     if not original.strip():

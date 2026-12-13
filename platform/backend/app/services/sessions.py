@@ -6,7 +6,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.orm.attributes import set_committed_value
@@ -14,13 +14,16 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.config import settings
 from app.services import execution_view as _view
 from app.services import run_liveness as _liveness
+from app.models.artifact import ArtifactVersion
 from app.models.execution import (
     AWAITING_HUMAN_RUN_STATUSES,
     PARKED_WAITING_FOR_HUMAN,
     TERMINAL_RUN_STATUSES,
+    Command,
     Decision,
     DecisionStatus,
     ExecutionEvent,
+    RunAttempt,
     RunStatus,
     Run,
     SessionMessage,
@@ -121,6 +124,15 @@ async def set_session_model_backend(
     the actual binding; a long run may legitimately use several models.
     """
     backend = await get_visible_backend(db, user, backend_id)
+    if backend.is_enabled is False:
+        raise HTTPException(
+            status_code=409,
+            detail=_say(
+                {"zh": "这个模型连接已停用，请先启用或切换其他模型。",
+                 "en": "This model connection is disabled. Enable it or choose another model."},
+                _language_for(user),
+            ),
+        )
     session.model_backend_id = backend.id
     await db.flush()
     return backend
@@ -271,16 +283,31 @@ async def create_session(
         profile = await run_in_repository_thread(catalogue.profile)
     except (ValueError, ProjectRepositoryError) as exc:
         raise HTTPException(status_code=409, detail=said_of(exc, _language_for(user), otherwise={"zh": "无法接续研究，请检查项目位置和保留的研究版本。", "en": "Could not continue research. Check the project location and preserved versions."})) from exc
+    async def _resolve_fallback_backend(candidate_id: str | None) -> ModelBackendConfig:
+        if candidate_id:
+            try:
+                found = await get_visible_backend(db, user, candidate_id)
+                if found.is_enabled is not False:
+                    return found
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+        return await effective_backend(db, user)
+
     if not profile.get("model_backend_id"):
         previous_models = {s.model_backend_id for s in previous if s.model_backend_id}
         default_id = next(iter(previous_models)) if len(previous_models) == 1 else None
-        initial_id = model_backend_id or default_id
-        initial_backend = (await get_visible_backend(db, user, initial_id)
-                           if initial_id else await effective_backend(db, user))
+        if model_backend_id:
+            initial_backend = await get_visible_backend(db, user, model_backend_id)
+        else:
+            initial_backend = await _resolve_fallback_backend(default_id)
         profile = await run_in_repository_thread(catalogue.profile, {"model_backend_id": initial_backend.id})
-    selected_model_id = model_backend_id or profile.get("model_backend_id")
-    backend = (await get_visible_backend(db, user, selected_model_id)
-               if selected_model_id else await effective_backend(db, user))
+    if model_backend_id:
+        backend = await get_visible_backend(db, user, model_backend_id)
+    else:
+        backend = await _resolve_fallback_backend(profile.get("model_backend_id"))
+        if backend.id != profile.get("model_backend_id"):
+            profile = await run_in_repository_thread(catalogue.profile, {"model_backend_id": backend.id})
     # Personal instructions are actor-owned. Scientific continuation comes from
     # the project workspace, not another member's private preference snapshot.
     personal_settings = research_settings_snapshot(await effective_research_settings(db, user=user))
@@ -338,6 +365,162 @@ async def create_session(
     return session
 
 
+async def fork_session(
+    db: AsyncSession,
+    *,
+    user: User,
+    project: Project,
+    source_session: SessionProjection,
+    title: str | None = None,
+    fork_workspace: bool = True,
+) -> SessionProjection:
+    """从已有会话分叉出一个新会话：复制对话记录并可选分叉独立的研究分支。
+
+    - 原会话的对话、文件与执行历史完全不动。
+    - `fork_workspace=True`（默认）会在 Git 研究工作区目录中基于原会话当前分支创建独立分支，
+      新会话里的文件修改不会污染原会话。
+    - 仅复制非空的 user / assistant 对话正文，不搬运旧 run 锁与旧 offer 暂停态。
+    """
+    if not await has_project_capability(db, user, project, "drive_session"):
+        raise HTTPException(
+            status_code=403,
+            detail=_say(_refusals.missing_capability("drive_session"), _language_for(user)),
+        )
+    from app.services.project_repository import (
+        ProjectRepositoryError,
+        get_project_repository,
+        run_in_repository_thread,
+    )
+
+    fork_title = (title or "").strip() or f"{source_session.title} (Fork)"
+    if len(fork_title) > 300:
+        fork_title = fork_title[:299].rstrip() + "…"
+
+    target_workspace_id: str | None = None
+    repository = get_project_repository()
+    previous_paths = [
+        path
+        for path in (
+            await db.scalars(
+                select(SessionProjection.git_worktree_path).where(
+                    SessionProjection.project_id == str(project.id),
+                    SessionProjection.git_worktree_path.is_not(None),
+                )
+            )
+        ).all()
+        if path
+    ]
+    try:
+        await run_in_repository_thread(
+            repository.initialize_project,
+            project_id=str(project.id),
+            name=project.name,
+            description=project.description,
+            research_domain=project.research_domain,
+            owner_id=project.owner_id,
+            recorded_paths=previous_paths,
+        )
+        catalogue = repository.workspace_catalogue(str(project.id))
+        data = await run_in_repository_thread(catalogue.ensure)
+        source_binding = data.get("sessions", {}).get(source_session.session_id, {})
+        source_ws_id = source_binding.get("workspace_id") or data.get("active") or "primary"
+        if fork_workspace:
+            workspace = await run_in_repository_thread(
+                catalogue.create,
+                source_id=source_ws_id,
+                title=fork_title,
+            )
+            target_workspace_id = workspace["id"]
+        else:
+            target_workspace_id = source_ws_id
+    except (KeyError, ValueError, ProjectRepositoryError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=said_of(
+                exc,
+                _language_for(user),
+                otherwise={
+                    "zh": "无法为该会话创建独立分叉分支，请先完成当前写入后重试。",
+                    "en": "Could not fork this session workspace. Finish active writes and try again.",
+                },
+            ),
+        ) from exc
+
+    forked = await create_session(
+        db,
+        user=user,
+        project=project,
+        title=fork_title,
+        summary=source_session.summary,
+        model_backend_id=source_session.model_backend_id,
+        research_workspace_id=target_workspace_id,
+    )
+
+    source_messages = list(
+        (
+            await db.scalars(
+                select(SessionMessage)
+                .where(
+                    SessionMessage.session_id == source_session.session_id,
+                    SessionMessage.role.in_(("user", "assistant")),
+                )
+                .order_by(SessionMessage.sequence.asc())
+            )
+        ).all()
+    )
+    for message in source_messages:
+        if not (message.content or "").strip():
+            continue
+        seq = await allocate_session_sequence(db, forked)
+        db.add(
+            SessionMessage(
+                session_id=forked.session_id,
+                sequence=seq,
+                actor_user_id=message.actor_user_id if message.role == "user" else None,
+                role=message.role,
+                content=message.content,
+                command_id=None,
+                run_id=None,
+                offer_id=None,
+            )
+        )
+    await db.flush()
+    await db.refresh(forked)
+    return forked
+
+
+async def force_delete_session(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    session: SessionProjection,
+) -> None:
+    """显式强制删除会话及其下属运行记录；不触碰同项目其他会话与已沉淀的产物引用。"""
+    import asyncio
+    from app.services import harness_sessions
+
+    session_id = session.session_id
+    await harness_sessions.harness_session_manager.terminate_session(project_id, session_id)
+    await asyncio.to_thread(
+        harness_sessions.reap_orphaned_session_worker, project_id, session_id
+    )
+    # 解除跨表弱引用（provenance SET NULL），避免外键阻塞或误删产出记录。
+    await db.execute(
+        update(ArtifactVersion)
+        .where(ArtifactVersion.session_id == session_id)
+        .values(session_id=None)
+    )
+    await db.execute(
+        update(SessionProjection)
+        .where(SessionProjection.recovered_from_session_id == session_id)
+        .values(recovered_from_session_id=None)
+    )
+    for model in (Decision, Command, ExecutionEvent, RunAttempt, Run, SessionMessage):
+        await db.execute(delete(model).where(model.session_id == session_id))
+    await db.execute(delete(SessionProjection).where(SessionProjection.session_id == session_id))
+    await db.flush()
+
+
 
 #: 「这个挂起的询问已经作废，人知道了」。带上它的 run 不再阻塞本会话。
 #:
@@ -364,6 +547,12 @@ def _session_root_runs(project_id: str, session_id: str):
     return select(Run).where(
         Run.project_id == project_id, Run.session_id == session_id, Run.parent_run_id.is_(None),
     )
+
+
+async def latest_root_run(db: AsyncSession, project_id: str, session_id: str) -> Run | None:
+    return await db.scalar(_session_root_runs(project_id, session_id)
+        .order_by(Run.started_at.desc().nullslast(), Run.id.desc()).limit(1)
+        .execution_options(populate_existing=True))
 
 
 async def _pending_decision_receipt(db: AsyncSession, run: Run) -> ExecutionEvent | None:
@@ -695,81 +884,6 @@ async def active_owning_run(db: AsyncSession, *, session: SessionProjection) -> 
             Run.status.in_(list(ACTIVE_OWNING_RUN_STATUSES)),
         )
         .order_by(Run.created_at.desc())
-    )
-
-
-async def interject_active_session(
-    db: AsyncSession,
-    *,
-    session: SessionProjection,
-    text: str,
-    author_user_id: str,
-    run_id: str | None,
-) -> tuple[str, str, str]:
-    """跑轮中插话的**唯一**落地路径（chat 入口分流与 /interrupt 端点共用）。
-
-    两步，顺序有讲究：
-
-    1. 先落 user 消息行 —— 插话是对话的一部分，必须进记录。2026-08-17 实测：
-       原来只投收件箱，用户问"跑的怎么样了"，收件箱文件被取走后没有任何
-       痕迹（不成消息、无回应事件），像对着空气说话。
-    2. 再送给 worker —— 它跑同一份决策轮逻辑（问进度就查进度答复 / 调方向
-       就 inject / 要停就 cancel）。
-
-    ## 投递面：从文件收件箱换成 socket（P1-2）
-
-    收件箱是**补偿机制**，补的是"协议不能多路复用"这件事（原模块的文档里
-    写得很清楚）。多路复用做完了（P1-1），话经 socket 直达 worker 进程，
-    收件箱因此退休。停止由执行控制面直达所属执行树；
-    message 进 `injected_messages` 由 agent_loop 开轮机械 drain。
-
-    换来的两件事：投递**当场有回执**（worker 说它收下了、当下忙不忙），
-    以及话不再要等最长 1 秒的轮询周期。
-
-    返回 (item_id, message_id, occupancy)。`occupancy` 是 **worker 自己**报的
-    当下状态（working / idle）—— 回执要说的第二句话（"收下了，但它前面还排着
-    活"）必须来自现场，不能由调用方按自己的判据造一句。
-
-    文本为空 / 没有活 worker 抛 ValueError。
-    """
-    from app.services.harness_sessions import harness_session_manager
-
-    clean = (text or "").strip()
-    if not clean:
-        raise ValueError("interject text must not be empty")
-    message = await append_session_message(
-        db,
-        session_id=str(session.session_id),
-        role="user",
-        content=clean,
-        actor_user_id=author_user_id,
-        run_id=run_id,
-    )
-    message_id = str(message.id)
-    project_id, session_id = str(session.project_id), str(session.session_id)
-    # Commit the user's input before notifying its consumer. The shared socket
-    # reader may ingest a transcript (and allocate a session sequence) before
-    # routing the acknowledgement. Holding this write transaction while awaiting
-    # that reader deadlocks SQLite and can kill an otherwise healthy worker.
-    # An unknown delivery outcome must not roll back input the worker may have seen.
-    await db.commit()
-    # message_id 随投递件走：worker 的回执和答复靠它锚回这条消息 —— 否则答复
-    # 只能挂进 run 的活动窗口，渲染在提问上面（2026-08-18 实测）。
-    receipt = await harness_session_manager.deliver(
-        project_id=project_id,
-        session_id=session_id,
-        kind="message",
-        text=clean,
-        author=author_user_id,
-        message_id=message_id,
-    )
-    # 连同**这条消息的 id** 一起交出去：回执要锚回它，否则事后对不上
-    # 「平台那句话是在回应谁」（决策呈递那次的教训 —— 编一个 id 当身份，
-    # 两边就再也对不上了）。
-    return (
-        str(receipt.get("item_id") or ""),
-        message_id,
-        str(receipt.get("occupancy") or ""),
     )
 
 
@@ -1138,9 +1252,7 @@ async def session_execution_view(
 
     worker_key = (str(session.project_id), str(session.session_id))
     root_runs = _session_root_runs(*worker_key)
-    current_run = await db.scalar(
-        root_runs.order_by(Run.started_at.desc().nullslast(), Run.id.desc()).limit(1)
-    )
+    current_run = await latest_root_run(db, *worker_key)
     disconnected = False
     owner_id = session.initiating_user_id or session.created_by_user_id
     possibly_paused = current_run is not None and current_run.status not in _PAUSE_CLOSING_STATUSES

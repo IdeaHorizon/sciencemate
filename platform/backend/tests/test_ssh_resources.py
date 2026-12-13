@@ -151,6 +151,9 @@ async def test_api_connect_exec_transfer_jobs_and_bridge(client, db_session, loc
             project_id=project.id,
             base_dir=Path(settings.platform_data_root) / "test-runs",
         )
+        assert set(await remote_resources.bound_resources(state)) == {resource_id, other_resource}
+        from types import SimpleNamespace
+        assert await remote_resources.bound_resources(SimpleNamespace(project_id="unbound")) == ()
         result = await remote_resources.call(
             state, "cancel", resource_id=resource_id, job_id=job_id
         )

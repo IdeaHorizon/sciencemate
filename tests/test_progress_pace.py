@@ -65,7 +65,9 @@ def test_waiting_on_model_is_called_out_explicitly(tmp_path, monkeypatch):
             fh.write(json.dumps(e, ensure_ascii=False) + "\n")
     monkeypatch.setattr(rc, "find_child_state", lambda rid: st)
 
-    res = asyncio.run(rc._peek_child_progress(state=st, child_run_id=st.run_id))
+    parent = State.new("_orchestrator", tmp_path, project_id=st.project_id)
+    st.execution.attach(parent.execution)
+    res = asyncio.run(rc._peek_child_progress(state=parent, child_run_id=st.run_id))
     assert res["status"] == "success"
     assert res["waiting_on_model"] is True, "这个状态必须机械标出，不能让它自己推断"
     assert res["pace"]["seconds_since_last_event"] > 0
@@ -87,7 +89,9 @@ def test_not_waiting_gives_plain_elapsed(tmp_path, monkeypatch):
             fh.write(json.dumps(e, ensure_ascii=False) + "\n")
     monkeypatch.setattr(rc, "find_child_state", lambda rid: st)
 
-    res = asyncio.run(rc._peek_child_progress(state=st, child_run_id=st.run_id))
+    parent = State.new("_orchestrator", tmp_path, project_id=st.project_id)
+    st.execution.attach(parent.execution)
+    res = asyncio.run(rc._peek_child_progress(state=parent, child_run_id=st.run_id))
     assert res["waiting_on_model"] is False
     assert "不是卡死" not in res["note"]
 
@@ -100,6 +104,5 @@ def test_orchestrator_harness_documents_cancel_boundary():
 
     raw = Path("nodes/_orchestrator/harness.yaml").read_text(encoding="utf-8")
     yaml.safe_load(raw)          # 保证没写坏
-    assert "waiting_on_model" in raw
-    assert "不是\"我觉得它慢\"的开关" in raw
-    assert "typical_gap_seconds" in raw
+    assert "正常但慢的作业等待" in raw
+    assert "技术故障按原因恢复" in raw

@@ -1520,6 +1520,7 @@ class State:
     def update_lifecycle(self, entity: str, kb_id: str,
                             *, status_change: dict | None = None,
                             reasoning: str = "",
+                            research_judgment: dict | None = None,
                             curator_run_id: str | None = None) -> dict | None:
         """更新 lifecycle（status / review_history 等）。"""
         from shared.lib.kb_schema import can_transition_claim_status, derive_status
@@ -1536,6 +1537,13 @@ class State:
                 if r.get("id") != kb_id:
                     continue
 
+                if research_judgment is not None:
+                    prior = r.get("research_judgment") or {}
+                    if prior == research_judgment:
+                        return r
+                    if prior.get("version", 0) >= research_judgment["version"]:
+                        raise ValueError("A different research judgment at this or a newer version is already recorded")
+                    r["research_judgment"] = research_judgment
                 expected_revision = (status_change or {}).get("expected_revision")
                 if expected_revision is not None:
                     if type(expected_revision) is not int or expected_revision < 1:
@@ -1576,6 +1584,8 @@ class State:
                         "by_curator_run_id": curator_run_id,
                         "at": now,
                     }
+                    if research_judgment is not None:
+                        entry["research_judgment"] = research_judgment
                     if unusual:
                         entry["unusual_transition"] = True
                     # v3.1：verdict 翻转的证据链接进 audit（validate_status_flip 强制）

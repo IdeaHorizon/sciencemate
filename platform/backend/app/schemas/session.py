@@ -48,6 +48,11 @@ class SessionUpdate(ApiModel):
     model_backend_id: str | None = None
 
 
+class SessionForkRequest(ApiModel):
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    fork_workspace: bool = True
+
+
 class SessionPauseRecovery(ApiModel):
     recovery_id: str = Field(min_length=1, max_length=256)
 
@@ -154,6 +159,7 @@ class ExecutionViewOut(ApiModel):
     waiting_on: ExecutionWaitingOnOut | None = None
     outcome: Literal["ok", "ok_with_warning", "incomplete", "failed", "cancelled"] | None = None
     error: dict[str, Any] | None = None
+    stopping: bool = False
     can_stop: bool
     completions: list[dict[str, Any]] = Field(default_factory=list)
     pause_recovery: PauseRecoveryOut | None = None
@@ -182,7 +188,69 @@ class ResearchProjectDefaults(ApiModel):
     model_backend_id: str
 
 
+class ScienceGoalUpdate(ApiModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["enable", "pause", "revise", "end"]
+    expected_revision: int = Field(ge=0, strict=True)
+    goal: str | None = Field(None, min_length=1, max_length=12000)
+
+
+class ScienceAmendment(ApiModel):
+    text: str
+    at: str
+
+
+class ScienceHistoryItem(ApiModel):
+    round: int = 0
+    revision: int = 0
+    decision: str = ""
+    gaps: list[str] = Field(default_factory=list)
+    manuscript_id: str = ""
+    review_id: str = ""
+    proposal_version: int = 0
+    plan_version: int = 0
+    proposal: str = ""
+    plan: str = ""
+    evidence: str = ""
+    reason: str = ""
+    next_step: str = ""
+    at: str = ""
+
+
+class ScienceResourceUsage(ApiModel):
+    limits: dict[str, float | int | None] = Field(default_factory=dict)
+    active_jobs: int = 0
+    active_job_keys: list[str] = Field(default_factory=list)
+    used_core_hours: float = 0
+    used_disk_bytes: int = 0
+    completed_jobs: int = 0
+
+
+class ScienceGoalOut(ApiModel):
+    goal_id: str | None = None
+    revision: int = 0
+    enabled: bool = False
+    status: Literal["off", "ready", "running", "paused", "ended", "completed", "blocked"] = "off"
+    goal: str = ""
+    proposal: str = ""
+    plan: str = ""
+    round: int = 0
+    proposal_version: int = 0
+    plan_version: int = 0
+    reason: str = ""
+    next_step: str = ""
+    gaps: list[str] = Field(default_factory=list)
+    amendments: list[ScienceAmendment] = Field(default_factory=list)
+    history: list[ScienceHistoryItem] = Field(default_factory=list)
+    updated_at: str | None = None
+    remaining_seconds: float | None = None
+    resource_usage: ScienceResourceUsage | None = None
+    manuscript_id: str = ""
+
+
 class SessionOut(ApiModel):
+    science_goal: ScienceGoalOut | None = None
     id: str
     project_id: str
     title: str
@@ -249,6 +317,7 @@ class SessionMessageOut(ApiModel):
     actor: IdentityOut | None
     actor_user_id: str | None
     command_id: str | None
+    input_status: str | None = None
     run_id: str | None
     #: 这条消息就是哪一次呈递（有值时，待答卡片渲染在它的位置上）。
     offer_id: str | None = None
@@ -264,6 +333,8 @@ class SessionInterruptRequest(ApiModel):
     """跑轮中插给正在干活的 agent 的一句话。"""
 
     text: str = Field(min_length=1, max_length=8000)
+    input_id: str | None = Field(default=None, min_length=1, max_length=80)
+    run_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ProjectMemberWrite(ApiModel):

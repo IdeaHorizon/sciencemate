@@ -65,11 +65,12 @@ async def create_project(
     description: str | None = None,
     research_domain: str | None = None,
     entry_type: EntryType = EntryType.FUZZY_IDEA,
-    operation_mode: OperationMode = OperationMode.ASSISTED,
+    operation_mode: OperationMode = OperationMode.AUTONOMOUS,
     reporting_level: ReportingLevel = ReportingLevel.MEDIUM,
     preferred_model: str | None = None,
     lang: str = "zh",
     root_folder: str | None = None,
+    deliverable_target: dict | None = None,
 ) -> dict:
     """Create a project, its Git repository, owner membership and default config.
 
@@ -95,11 +96,13 @@ async def create_project(
     )
 
     # 2. Create config
+    research_intent = {"deliverable_target": dict(deliverable_target)} if deliverable_target else None
     config = ProjectConfig(
         project_id=project.id,
         operation_mode=operation_mode,
         reporting_level=reporting_level,
         preferred_model=preferred_model,
+        research_intent=research_intent,
     )
     db.add(config)
 

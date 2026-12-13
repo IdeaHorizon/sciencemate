@@ -210,6 +210,7 @@ def run(spec_path: str) -> int:
             home=spec.get("home") or "host",
             capabilities=frozenset(spec.get("capabilities") or ()),
             ephemeral=bool(spec.get("ephemeral")),
+            private_cache=bool(spec.get("private_cache")),
         )
         launch = backend.prepare(command, state=None)
     except (IsolationContractError, KeyError, OSError) as exc:

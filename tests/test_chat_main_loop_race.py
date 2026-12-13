@@ -45,6 +45,7 @@ async def test_main_loop_race_interrupt_during_running_turn(tmp_path: Path):
 
     # 模拟 child running
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))
@@ -222,6 +223,7 @@ async def test_concurrent_interrupts_apply_in_order(tmp_path: Path):
     chat = _load_chat()
     parent = State.new(node_type="_orchestrator", base_dir=tmp_path)
     child = State.new(node_type="literature", base_dir=tmp_path / "c")
+    child.execution.attach(parent.execution)
     register_active(ActiveRunInfo(
         run_id=child.run_id, node_type="literature", state=child,
     ))

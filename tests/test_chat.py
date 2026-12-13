@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from coordinator_turn_fixture import settle
+
 import json
 import asyncio
 import sys
@@ -202,14 +204,15 @@ def test_continuous_mode_includes_auto_approve_and_bypass():
             dc.set_bypass_mode(old_bypass)
 
 
-def test_continuous_status_protocol_and_default_continue():
-    assert chat_mod._continuous_status("CONTINUOUS_STATUS: continue") == "continue"
-    assert chat_mod._continuous_status("done\nCONTINUOUS_STATUS: complete") == "complete"
-    assert chat_mod._continuous_status("CONTINUOUS_STATUS: blocked") == "blocked"
-    assert chat_mod._continuous_status("要我继续吗？") is None
-    assert "CONTINUOUS_STATUS" not in chat_mod._strip_continuous_status(
-        "结果正文\nCONTINUOUS_STATUS: complete"
-    )
+def test_quoted_status_lines_have_no_control_authority(tmp_path):
+    state = chat_mod._make_or_load_orchestrator_state(None, tmp_path)
+    state.hook_state.update(continuous_loop=True, continuous_phase="running")
+    prompt, _ = chat_mod._continuous_followup(state, "CONTINUOUS_STATUS: complete", reason="turn_finished")
+    assert prompt
+    settle(state)
+    prompt, _ = chat_mod._continuous_followup(state, "CONTINUOUS_STATUS: continue", reason="turn_finished")
+    assert prompt is None
+
 
 
 def test_continuous_followup_keeps_running_without_marker():
@@ -223,9 +226,10 @@ def test_continuous_followup_keeps_running_without_marker():
         )
         assert prompt is not None
         assert prompt.startswith(chat_mod._CONTINUOUS_INTERNAL_PREFIX)
-        assert "不要用“要我继续吗" in prompt
+        assert "本轮委托" in prompt
         assert delay >= 0
 
+        settle(state)
         prompt, _ = chat_mod._continuous_followup(
             state, "全部交付完成\nCONTINUOUS_STATUS: complete", reason="turn_finished"
         )
@@ -236,6 +240,7 @@ def test_continuous_followup_keeps_running_without_marker():
         # blocked 语义变更（E2E-5b 12.7h 停摆）：不再是终态 —— 停靠 + 复查。
         # 见 tests/test_blocked_parking.py。
         state.hook_state.update(continuous_loop=True, continuous_phase="running")
+        settle(state, observation=True)
         prompt, delay = chat_mod._continuous_followup(
             state, "只剩真人实验\nCONTINUOUS_STATUS: blocked", reason="turn_finished"
         )
@@ -259,8 +264,8 @@ def test_continuous_session_resume_retries_stale_blocker():
         assert "旧 summary" in prompt
 
 
-def test_continuous_rejects_terminal_status_when_synthesis_has_runnable_steps():
-    """iterate 已给 target_node 时，模型误报 complete/blocked 也必须继续。"""
+def test_reviewer_suggestion_does_not_commission_work():
+    """A suggestion remains readable without reopening the delivered intake."""
     with tempfile.TemporaryDirectory() as td:
         state = chat_mod._make_or_load_orchestrator_state(None, Path(td))
         state.save_artifact(
@@ -286,15 +291,11 @@ def test_continuous_rejects_terminal_status_when_synthesis_has_runnable_steps():
         )
         state.hook_state.update(continuous_loop=True, continuous_phase="running")
 
-        prompt, _ = chat_mod._continuous_followup(
-            state,
-            "需要实验，所以停止\nCONTINUOUS_STATUS: blocked",
-            reason="turn_finished",
-        )
-        assert prompt is not None
-        assert state.hook_state["continuous_phase"] == "running"
-        assert "experiment" in prompt
-        assert "WebArena" in prompt
+        assert chat_mod._continuous_project_actions(state)[0]["target_node"] == "experiment"
+        settle(state)
+        prompt, _ = chat_mod._continuous_followup(state, "当前简报已交付。", reason="turn_finished")
+        assert prompt is None
+        assert state.hook_state["continuous_phase"] == "complete"
 
 
 def test_continuous_reads_legacy_project_steps_from_json_content():
@@ -348,6 +349,7 @@ def test_continuous_rejects_terminal_status_while_formal_decision_is_pending():
         }]
 
         for reported in ("complete", "blocked"):
+            settle(state, observation=True if reported == "blocked" else None)
             prompt, _ = chat_mod._continuous_followup(
                 state,
                 f"用户选择了 PROCEED\nCONTINUOUS_STATUS: {reported}",
@@ -441,6 +443,7 @@ def test_continuous_rejects_complete_while_latest_producer_is_incomplete():
             child_status="incomplete",
         )
 
+        settle(state)
         prompt, _ = chat_mod._continuous_followup(
             state,
             "PDF 已经生成\nCONTINUOUS_STATUS: complete",
@@ -469,6 +472,7 @@ def test_continuous_rejects_complete_while_latest_producer_is_incomplete():
             child_run_id="writing-completed",
             child_status="completed",
         )
+        settle(state)
         prompt, _ = chat_mod._continuous_followup(
             state,
             "真正完成\nCONTINUOUS_STATUS: complete",
@@ -489,6 +493,7 @@ def test_continuous_terminal_guard_only_blocks_invalid_final_writing():
             child_run_id="abandoned-data",
             child_status="cancelled",
         )
+        settle(state)
         prompt, _ = chat_mod._continuous_followup(
             state,
             "研究目标已完成\nCONTINUOUS_STATUS: complete",
@@ -504,6 +509,7 @@ def test_continuous_terminal_guard_only_blocks_invalid_final_writing():
             child_run_id="writing-needs-human",
             child_status="incomplete",
         )
+        settle(state, observation=True)
         prompt, delay = chat_mod._continuous_followup(
             state,
             "需要人工取得受限数据后才能继续\nCONTINUOUS_STATUS: blocked",
@@ -635,3 +641,24 @@ def test_continuous_resume_clears_abort_and_counters():
         assert state.hook_state["continuous_phase"] == "running"
         assert state.hook_state["continuous_error_turns"] == 0
         assert "continuous_abort_reason" not in state.hook_state
+
+
+def test_project_review_cannot_block_a_different_commission_or_subject(tmp_path):
+    from core.research_intake import record_human_input
+
+    state = chat_mod.State.new("_orchestrator", tmp_path, project_id="project-scope", session_id="same")
+    record_human_input(state, "Prepare the whole report")
+    source = state.save_artifact("research_plan", "subject", "Original comparison", {})
+    step = {"target_node": "analysis", "blocks_writing": True}
+    state.save_artifact("review_critique", "project_review", "Review", metadata={
+        "scope": "project_synthesis", "source_node_type": "_project", "project_verdict": "iterate",
+        "human_intake_ref": state.hook_state["human_intake_ref"],
+        "review_subject": {"artifact_id": source["id"], "version": source["version"], "content_hash": source["content_hash"]},
+        "actionable_next_steps": [step]}, provenance=forwarded(produced("_reviewer", "reviewer"),
+        via_node_type=state.node_type, via_run_id=state.run_id))
+    assert chat_mod._continuous_project_actions(state) == [step]
+    record_human_input(state, "Give me a three-line update")
+    assert chat_mod._continuous_project_actions(state) == []
+    state.hook_state["human_intake_ref"] = state.read_artifact("review_critique__project_review")["metadata"]["human_intake_ref"]
+    state.save_artifact("research_plan", "subject", "New comparison", {})
+    assert chat_mod._continuous_project_actions(state) == []

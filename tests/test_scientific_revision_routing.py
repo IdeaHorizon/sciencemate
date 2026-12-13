@@ -230,3 +230,65 @@ def test_consultation_phase_recovers_only_its_returned_opinion(study):
                                 requested=True)["status"] == "unavailable"
     assert _returned_assessment(author, {**result, "child_run_id": sibling.run_id}, requested=True)["status"] == "unavailable"
     assert _returned_assessment(author, {"status": "success", "child_run_id": analysis.run_id}, requested=True)["status"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_finding_is_scoped_to_a_delivered_message_and_its_exact_report_version(study):
+    from core.context_engine import render_node_inputs
+    from nodes.analysis.tools.scientific_assessment import _report_scientific_assessment
+    parent, author, analysis, paper, report, _ = study
+    analysis.hook_state["delivered_research_messages"] = {"current": {
+        "dispatch_id": analysis.parent_dispatch_id, "text": "How much remains after removing the trend?"}, "old": "previous"}
+    analysis.hook_state["node_inputs"] = {"research_question": "Does memory improve the trend baseline?"}
+    async def save(message):
+        return await _report_scientific_assessment(analysis, "Held-out scores are 0.820 and 0.824.",
+            finding="Memory adds 0.004 on this comparison.", responds_to_message_id=message,
+            artifact_ids=[paper], manuscript_implications=["Revisit the abstract and Figure 3."])
+    first = await save("old")
+    assert "responds_to_message_id" not in analysis.read_artifact(first["id"])["metadata"]
+    updated = await save("current")
+    assert (await save("current"))["version"] == updated["version"]
+    record = analysis.read_artifact(updated["id"])
+    pin = {"artifact_id": updated["id"], "version": updated["version"], "content_hash": record["content_hash"]}
+    assert record["metadata"]["responds_to_message_id"] == "current"
+    assert "reassesses_project_replan" not in record["metadata"]
+    from nodes.analysis.tools.scientific_assessment import current_assessment_record
+    assert current_assessment_record(analysis)["version"] == updated["version"]
+    from core.agent_loop import LoopResult
+    from core.executor import _prepare_final_summary
+    from core.loader import load_harness
+    from shared.tools.run_node import _finish_child
+    harness = load_harness("analysis")
+    summary = await _prepare_final_summary(analysis, harness, LoopResult("Audit receipt", 1),
+                                           depth=1, sub_run_id=analysis.run_id)
+    returned = _finish_child(parent, "analysis", {}, summary, harness, None, dispatch_id=analysis.parent_dispatch_id)
+    assert returned["returned_assessment"]["responds_to_message_id"] == "current"
+    assert returned["final_text_preview"] == record["metadata"]["finding"]
+    from shared.lib.scientific_assessments import pin_selected_assessments
+    args = pin_selected_assessments(parent, [updated["id"]], {})
+    assert args == {"scientific_assessment_refs": [pin]}
+    older = {"writing_revision_delta": {"scientific_assessment_refs": [{**pin, "version": 1}]}}
+    assert pin_selected_assessments(parent, [updated["id"]], older) == older
+    assert "Memory adds 0.004" in render_node_inputs(args, state=author)
+    reviewer = State.new("_reviewer", parent.root.parent, project_id=author.project_id, session_id="study",
+                         project_worktree=author.project_worktree)
+    independent = render_node_inputs(args, state=reviewer)
+    assert record["metadata"]["user_question"] in independent
+    assert paper in independent and "Memory adds 0.004" not in independent
+    assert "无法核实" in render_node_inputs({"scientific_assessment_refs": [{**pin, "version": 33}]}, state=author)
+
+
+@pytest.mark.asyncio
+async def test_short_finding_links_existing_report_without_copying_it(study):
+    from nodes.analysis.tools.scientific_assessment import _report_scientific_assessment
+    _, _, analysis, *_ = study
+    path = analysis.project_worktree / "plan" / "comparison.md"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("Detailed comparison and its scope.")
+    result = await _report_scientific_assessment(analysis, finding="The paired difference remains unresolved.",
+                                                 evidence_paths=[str(path)], provisional=True)
+    rec = analysis.read_artifact(result["id"])
+    assert rec["content"].endswith(rec["metadata"]["finding"])
+    assert path.read_text() not in rec["content"]
+    assert rec["metadata"]["evidence_observations"][0]["status"] == "available"
+    assert (await _report_scientific_assessment(analysis))["status"] == "error"

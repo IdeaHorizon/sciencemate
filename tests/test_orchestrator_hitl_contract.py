@@ -39,11 +39,7 @@ def test_orchestrator_requires_structured_pause_for_blocking_questions() -> None
         encoding="utf-8"
     )
 
-    assert "阻塞性追问必须结构化" in source
-    assert "同一轮必须调用" in source
-    assert "普通正文问号不会创建 pause" in source
-    assert "禁止只在普通正文末尾追问后结束" in source
-    assert "request_human_input" in source
+    assert "request_human_input 说清选择、推荐与代价" in source
 
 
 def test_orchestrator_keeps_internal_work_out_of_user_visible_content() -> None:
@@ -51,11 +47,8 @@ def test_orchestrator_keeps_internal_work_out_of_user_visible_content() -> None:
         encoding="utf-8"
     )
 
-    assert "用户可见输出合同" in source
-    assert "不是工作日志" in source
-    assert "简单 QA 只回答问题本身" in source
-    assert "不要在正文里写内部计划" in source
-    assert "禁止用 `---`" in source
+    assert "直接回答结论、关键依据、限制和实际交付" in source
+    assert "CONTINUOUS_STATUS" not in source
 
 
 @pytest.mark.asyncio

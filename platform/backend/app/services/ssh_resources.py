@@ -338,4 +338,18 @@ def install_worker_bridge(context: dict, *, user_id: str, project_id: str):
 
             return jsonable_encoder(result)
 
-    install(handler)
+    async def bindings(state):
+        if str(state.project_id) != project_id:
+            return []
+        async with get_session_factory()() as db:
+            user = await db.get(User, user_id)
+            if user is None or not user.is_active:
+                return []
+            await require_capability(db, user, project_id, "drive_session")
+            rows = await db.scalars(select(ProjectResource).where(
+                ProjectResource.project_id == project_id, ProjectResource.tenant_id == settings.runtime_tenant_id,
+                ProjectResource.created_by_user_id == user_id, ProjectResource.is_enabled.is_(True),
+                ProjectResource.provider == "ssh", ProjectResource.resource_type == "compute"))
+            return [r.id for r in rows if r.secret_ref == "secret://ssh/" + r.id and _vault_path(r.id).is_file()]
+
+    install(handler, bindings)
