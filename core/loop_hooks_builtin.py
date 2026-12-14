@@ -211,15 +211,11 @@ def _callee_contracts_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None
     if ctx.state.hook_state.get(_CALLEE_CONTRACTS_KEY):
         return None
     from core import callee_policy
-    from core.loader import list_harnesses, load_harness
+    from core.loader import load_harness
 
-    declared = callee_policy.effective(ctx.state)
-    if "*" in declared:
-        # orchestrator 用通配符 —— 展开成真实节点清单（排除自己和架构私有节点）
-        callees = [n for n in list_harnesses()
-                   if n != ctx.state.node_type and not n.startswith("_")]
-    else:
-        callees = [n for n in declared if n != "*"]
+    wildcard = "*" in callee_policy.effective(ctx.state)
+    callees = [name for name in callee_policy.available(ctx.state)
+               if not (wildcard and name.startswith("_"))]
     if not callees:
         return None
     ctx.state.hook_state[_CALLEE_CONTRACTS_KEY] = True

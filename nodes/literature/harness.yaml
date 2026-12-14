@@ -1,4 +1,6 @@
 node_type: literature
+delegation_summary: >-
+  查新、追溯方法或综述领域。核对原文出处、相反证据与研究独立性，标明检索和全文覆盖缺口。
 version: '0.4'
 risk_level: low
 post_run_flow: none

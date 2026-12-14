@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -20,6 +21,33 @@ from app.services.other_homes import ThereIsNoSuchHomeError
 PREFIX = "remote:"
 PROTOCOL = 1
 _session_credentials: dict[str, dict] = {}
+
+
+def runtime_versions(record: dict, info: dict, desktop: str | None) -> dict:
+    """Compare the live endpoint, never the version cached at first install."""
+    from app.services.self_update import is_newer, parse_version
+
+    def release(value: object) -> str | None:
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", value):
+            return value
+        return None
+
+    remote = release(info.get("version"))
+    desktop = release(desktop)
+    modes = info.get("operation_modes")
+    # 0.5.22 introduced unattended but didn't yet advertise individual modes.
+    unattended = None
+    if isinstance(modes, list):
+        unattended = "unattended" in modes
+    elif remote:
+        unattended = parse_version(remote) >= (0, 5, 22)
+    return {
+        "name": record["name"],
+        "remote_version": remote,
+        "desktop_version": desktop,
+        "update_available": bool(remote and desktop and is_newer(desktop, remote)),
+        "supports_unattended": unattended,
+    }
 
 
 def _directory() -> Path:
@@ -88,15 +116,19 @@ def all_servers() -> list[dict]:
     )
 
 
-def save(record: dict, credentials: dict, *, remember_secret: bool) -> dict:
+def save(record: dict, credentials: dict, *, remember_secret: bool | None) -> dict:
     from app.services.credential_key import master_key
 
     # The API token is always durable; login passwords/passphrases are opt-in.
-    durable = {
-        key: value
-        for key, value in credentials.items()
-        if key not in {"password", "passphrase"} or remember_secret
-    }
+    if remember_secret is None:
+        # An in-place update must neither persist session-only passwords nor forget saved ones.
+        durable = {**_saved_credentials(record["id"]), "api_token": credentials["api_token"]}
+    else:
+        durable = {
+            key: value
+            for key, value in credentials.items()
+            if key not in {"password", "passphrase"} or remember_secret
+        }
     _write(_path(record["id"], ".enc"), Fernet(master_key()).encrypt(json.dumps(durable).encode()))
     _write(_path(record["id"]), json.dumps(record, ensure_ascii=False).encode())
     _session_credentials[record["id"]] = credentials
@@ -104,16 +136,18 @@ def save(record: dict, credentials: dict, *, remember_secret: bool) -> dict:
 
 
 def credentials_for(server_id: str) -> dict:
-    if server_id in _session_credentials:
-        return _session_credentials[server_id]
+    if server_id not in _session_credentials:
+        _session_credentials[server_id] = _saved_credentials(server_id)
+    return _session_credentials[server_id]
+
+
+def _saved_credentials(server_id: str) -> dict:
     from app.services.credential_key import master_key
 
     try:
-        credentials = json.loads(
+        return json.loads(
             Fernet(master_key()).decrypt(_path(server_id, ".enc").read_bytes())
         )
-        _session_credentials[server_id] = credentials
-        return credentials
     except (OSError, InvalidToken, ValueError) as exc:
         raise ThereIsNoSuchHomeError(
             "无法读取服务器凭据，请重新连接。",
@@ -163,9 +197,26 @@ async def ask_connected(record: dict, credentials: dict, method: str, path: str,
         ) from exc
     if response.is_error:
         try:
-            detail = response.json().get("detail")
+            body = response.json()
+            detail = body.get("detail") if isinstance(body, dict) else None
         except ValueError:
             detail = None
+        if (
+            response.status_code == 422
+            and method == "POST"
+            and path == "/api/v1/projects/"
+            and kwargs.get("json", {}).get("operation_mode") == "unattended"
+            and isinstance(detail, list)
+            and any(
+                isinstance(item, dict) and item.get("loc") == ["body", "operation_mode"]
+                and item.get("type") == "enum" for item in detail
+            )
+        ):
+            raise ThereIsNoSuchHomeError(
+                "远程后端不支持「无人值守」。请更新后端，或选择「自主」或「协作」。",
+                en="Unattended is unavailable. Update the server or choose Autonomous or Assisted.",
+                status=422,
+            )
         message = detail if isinstance(detail, str) else "Remote server rejected the request."
         raise ThereIsNoSuchHomeError(message, en=message, status=response.status_code)
     return response.json()

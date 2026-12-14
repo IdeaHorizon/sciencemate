@@ -58,6 +58,10 @@ def lexical_rank(records, query):
 
 
 def is_current(record):
+    # A source revision has its own successor link, independent of claim
+    # lifecycle. Direct historical references remain valid.
+    if record.get("superseded_by_chunk_id"):
+        return False
     # Awaiting scientific review is not an active finding. Keep the record
     # readable by ID / explicit review queries without auto-delivering it.
     if record.get("status") == "needs_review" or record.get("adoption") == "proposed":

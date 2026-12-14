@@ -61,16 +61,6 @@ export function composerActionButtons({
 }): { showStop: boolean; showSend: boolean } {
   const showStop = running && canStop;
   const hasDraft = draft.trim().length > 0;
-  const showSend = !showStop || (canInterject && hasDraft);
+  const showSend = !running || (canInterject && hasDraft);
   return { showStop, showSend };
-}
-
-/** 保留向后兼容的主动作判断。 */
-export function composerPrimaryAction({ draft, running, canStop }: {
-  draft: string;
-  running: boolean;
-  canStop: boolean;
-}): "send" | "stop" {
-  if (draft.trim().length > 0) return "send";
-  return running && canStop ? "stop" : "send";
 }

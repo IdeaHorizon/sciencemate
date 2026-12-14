@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import HARNESS_HOME_VARIABLE, data_root, settings, the_data_root, the_org_home, the_projects_home
 from app.assembly import the_worker_home_has_one_tenant
 from app.services.instructions import harness_home_for
+from app.services.research_settings import background_curation_enabled
 from app.models.execution import (
     PARKED_WAITING_FOR_HUMAN,
     REQUIRES_LIVE_RUNTIME_STATUSES,
@@ -1935,6 +1936,7 @@ class _ProjectHarnessSession:
         unattended: bool = False,
         system_continuation: bool = False,
         max_turns: int = 200,
+        background_curation: bool = False,
         science_goal: dict | None = None,
         cancelled_run_ids: tuple[str, ...] = (),
     ) -> dict:
@@ -1961,6 +1963,8 @@ class _ProjectHarnessSession:
             else {"op": "turn", "request_id": f"turn-{binding.run_id}", "message": message}
         )
         # 占用由调用方的 `claim()` 持有 —— 这里不再自己加锁、也没有标志要清。
+        if background_curation:
+            op_payload["background_curation"] = True
         if cancelled_run_ids:
             op_payload["cancelled_run_ids"] = list(cancelled_run_ids)
         if science_goal and self.science_goal:
@@ -3064,6 +3068,7 @@ class HarnessSessionManager:
                 # run_unattended drives continuation. The worker still applies
                 # the separately declared approval mode at every decision.
                 unattended=continue_turns,
+                **({"background_curation": True} if background_curation_enabled(user) else {}),
                 **({"science_goal": science_goal} if science_goal else {}),
                 system_continuation=system_continuation,
                 **({"cancelled_run_ids": cancelled_run_ids} if cancelled_run_ids else {}),

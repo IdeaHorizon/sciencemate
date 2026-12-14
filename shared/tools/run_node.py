@@ -1018,6 +1018,7 @@ async def _run_node_tool(
     node_inputs_file: str | None = None,
     forward_artifact_ids: list[str] | None = None,
     background: bool = False,
+    curate_artifact_ids: list[str] | None = None,
     task_id: str | None = None,
     resume_run_id: str | None = None,
     deliverable: dict | None = None,
@@ -1083,6 +1084,11 @@ async def _run_node_tool(
     if closing(state):
         return {"status": "incomplete", "reason": "research_deadline", "new_child_started": False}
 
+    # Only the coordinator's explicit handoff can select evidence. Never
+    # discover candidates in an input file, task prose or inferred defaults.
+    paths = (node_inputs or {}).get("material_paths")
+    selected_for_handoff = [ref for group in (forward_artifact_ids, paths)
+                            if isinstance(group, list) for ref in group if isinstance(ref, str)]
     from core.delegation_inputs import resolve as resolve_delegation_inputs
     node_inputs, input_file_observation, input_error = resolve_delegation_inputs(
         state, node_inputs, task=task, inputs_file=node_inputs_file)
@@ -1223,7 +1229,10 @@ async def _run_node_tool(
     # 包装），登记埋在其中任何一条深处都会漏 —— 实测埋在 _execute_with_infra_retry
     # 里，真实路径没走到，守卫照旧把子节点写自己目录的产出回滚。
     # 这里是所有路径的必经点，且早于任何子节点写入。
-    note_delegated_workspace(state, node_type)
+    background_integration = (background and node_type == "_curator"
+                              and state.node_type == "_orchestrator" and state.project_worktree is not None)
+    if not background_integration:
+        note_delegated_workspace(state, node_type)
 
     # ── 「不要修改文件」是派发方的结构化声明（#973，wangd 2026-10-21）─────────
     # 用户的原话只在调度器手上，所以由它在派发时声明；框架不去猜那句话的意思。
@@ -1274,9 +1283,12 @@ async def _run_node_tool(
     # A dispatch narrows this branch only. Parent-wide limits were bound at
     # intake. A wildcard harness still has to honor a specific exclusion.
     parent_callable = callee_policy.effective(state)
-    if (node_type in child_tc.effective_disallowed_callees()
-            or (child_tc.allowed_callees is not None
-                and not _is_allowed_callee(list(child_tc.allowed_callees), node_type))):
+    def within_constraints(name):
+        return (name not in child_tc.effective_disallowed_callees()
+                and (child_tc.allowed_callees is None
+                     or _is_allowed_callee(list(child_tc.allowed_callees), name)))
+
+    if not within_constraints(node_type):
         return {
             "status": "error",
             "error_code": "callee_disallowed_by_task_constraints",
@@ -1327,6 +1339,14 @@ async def _run_node_tool(
                 "_reviewer 会自动按 source_node 加载 nodes/<source>/review_spec.md。"
             )
         return {"status": "error", "error": str(e) + _hint}
+
+    if background_integration:
+        # Only the restricted integration path may run beside a shared workspace
+        # owner. Never fall back to a synchronous, write-capable maintenance run.
+        from nodes._curator.background import enqueue
+        if resume_run_id or read_only or (node_inputs or {}).get("mode", "integration") != "integration":
+            return {"status": "skipped", "reason": "background_integration_only"}
+        return enqueue(state, (node_inputs or {}).get("artifact_ids") or forward_artifact_ids)
 
     if background and getattr(state, "project_worktree", None) is not None:
         # Scheduling is owned here. A shared Git lane needs serial execution,
@@ -1739,6 +1759,18 @@ async def _run_node_tool(
         from shared.lib.scientific_assessments import record_author_revision_dispatch
         record_author_revision_dispatch(state, _resume_run_id, node_inputs, _dispatch_id)
 
+    # An optional sibling belongs to the coordinator, never the researcher's
+    # task or its recovery journal. Both dispatches obey the same authority.
+    curation = None
+    if (getattr(state, "background_curation", False) is True and state.node_type == "_orchestrator"
+            and node_type != "_curator" and not read_only and within_constraints("_curator")
+            and _is_allowed_callee(parent_callable, "_curator")):
+        from nodes._curator.background import enqueue
+        if curate_artifact_ids is None and not node_type.startswith("_"):
+            curate_artifact_ids = selected_for_handoff
+        if curate_artifact_ids:
+            curation = enqueue(state, curate_artifact_ids)
+
     # ── background 模式：进程内后台跑，立即返回（R1 异步基座 v1）────────────
     if background:
         from core.cancellation import execution_for
@@ -1781,10 +1813,13 @@ async def _run_node_tool(
             _bg_out["dispatch_deviations"] = _dispatch_deviations
         return _bg_out
 
-    return await _run_child_dispatch(
+    result = await _run_child_dispatch(
         state, node_type, node_inputs, child_harness, autoresolved_note,
         exec_kwargs, task_id, _dispatch_id, _dispatch_deviations,
     )
+    if curation:
+        result["curation"] = curation
+    return result
 
 
 async def _run_child_dispatch(state, node_type, node_inputs, child_harness,
@@ -3214,6 +3249,9 @@ _DELEGATED_INPUTS_SCHEMA = {
     "type": "object",
     "description": "Optional node-specific fields alongside the task or an existing file.",
     "properties": {
+        "reconsider_direction": {"type": "boolean", "description": (
+            "For Analysis: compare research directions for open topic selection or a change of course. "
+            "A plain task is enough for a study design or a specific analysis.")},
         "return_artifact": {"type": "string", "description": "Select scientific_assessment when Analysis should deliver a versioned report of its findings."},
         "brief_source": {"type": "string", "enum": ["session_request"], "description": "Pass the human's original question to Analysis when that question is the assigned report."},
         "artifact_id": {"type": "string", "description": "Primary native review object when assigning a reviewer."},
@@ -3262,11 +3300,7 @@ _DELEGATED_INPUTS_SCHEMA = {
 # Publish and forward the same assignment fields on both dispatch paths.
 _ASSIGNMENT_FIELDS = {
     "node_type": {"type": "string", "minLength": 1, "description": (
-        "Choose by the missing evidence. Literature checks prior work. Data prepares sources. "
-        "Observation extracts traceable observations from primary records. Analysis compares existing evidence "
-        "and revises interpretations. Derivation develops proofs or counterexamples. Experiment generates "
-        "new measurements or simulations. Postprocess makes figures. Writing owns the manuscript, figures "
-        "and sources. Use _reviewer for an independent challenge."
+        "Choose by the scientific question and evidence needed. The available specialists are described at dispatch."
     )},
     "task": {"type": "string", "description": (
         "State the question and the result needed back. For uncertain work identify the first finding or "
@@ -3366,6 +3400,8 @@ async def _run_nodes_parallel(
                             state,
                             **{key: job[key] for key in _ASSIGNMENT_FIELDS if key in job},
                             _call_slot=idx,
+                            background=job.get("background") is True and job["node_type"] == "_curator",
+                            curate_artifact_ids=job.get("curate_artifact_ids"),
                             node_inputs=job.get("node_inputs") or {},
                             node_inputs_file=job.get("node_inputs_file"),
                             forward_artifact_ids=job.get("forward_artifact_ids") or [],
@@ -3396,10 +3432,13 @@ async def _run_nodes_parallel(
         node_types=[j.get("node_type") if isinstance(j, dict) else None for j in jobs],
     )
 
-    results = await asyncio.gather(
-        *(_one(j, i) for i, j in enumerate(jobs)),
-        return_exceptions=False,  # _one 已经把异常包成 dict
-    )
+    # Enqueue optional indexing before occupying the shared workspace lane,
+    # even if the model named the foreground job first. Preserve dispatch slots.
+    ordered = sorted(enumerate(jobs), key=lambda pair: not (
+        isinstance(pair[1], dict) and pair[1].get("node_type") == "_curator"
+        and pair[1].get("background") is True))
+    results = await asyncio.gather(*(_one(job, idx) for idx, job in ordered))
+    results.sort(key=lambda result: result["job_index"])
 
     state.append_transcript(
         "subagent_parallel_end",
@@ -3426,7 +3465,7 @@ async def _run_nodes_parallel(
         "successes": sum(1 for r in results if r.get("status") == "success"),
         "paused": len(paused_jobs),
         "failures": sum(
-            1 for r in results if r.get("status") not in ("success", "completed", "pause")
+            1 for r in results if r.get("status") not in ("success", "completed", "pause", "skipped", "queued")
         ),
     }
     if paused_jobs:

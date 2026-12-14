@@ -1077,11 +1077,24 @@ async def _kb_register_artifact_as_chunk(
     rec = state.read_artifact(artifact_id)
     if rec is None:
         return {"status": "error", "error": f"找不到 artifact {artifact_id!r}"}
+    return register_artifact_record(state, artifact_id, rec, author_concept_ids,
+                                    corresponding_author_concept_id, created_by_role)
+
+
+def register_artifact_record(
+    state: State, artifact_id: str, rec: dict,
+    author_concept_ids: list[str] | None = None,
+    corresponding_author_concept_id: str | None = None,
+    created_by_role: str = "agent_auto",
+) -> dict:
+    """Register the selected revision without resolving the latest body again."""
+    from shared.lib.artifact_text import artifact_text
+
     is_frozen = bool((rec.get("metadata") or {}).get("frozen"))
     # 判决拆除（verdicts_shared kb:986）：未冻结不再拒登——chunk 记录里
     # origin_artifact_frozen/version/content_hash 三件套已把出处如实钉死（S1
     # 不需要这道拒绝兜底）；且本函数不在模型工具面上，闸对 agent 不可达。
-    content = rec.get("content", "")
+    content = artifact_text(rec)
     if not content:
         return {"status": "error", "error": "artifact 内容为空"}
 
@@ -1090,7 +1103,7 @@ async def _kb_register_artifact_as_chunk(
     chunk_rec_in: dict[str, Any] = {
         "text": content,
         "source": f"artifact:{artifact_id}",
-        "origin_run_id": state.run_id,
+        "origin_run_id": rec.get("produced_by_run_id") or state.run_id,
         "origin_artifact_id": artifact_id,
         "origin_artifact_frozen": is_frozen,
         # RFC 2026-08-18：chunk 是 artifact **某一版**的快照 —— 记版本号 +

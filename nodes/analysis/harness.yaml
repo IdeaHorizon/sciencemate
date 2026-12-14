@@ -1,4 +1,6 @@
 node_type: analysis
+delegation_summary: >-
+  负责研究设计，提出或修订可检验的假设和研究计划，设计能区分不同解释的对照。开放选题或改向时比较价值和可行性。对已有证据做统计、复算和科学改判，说明反例、结论边界与下一步。
 version: '0.6'
 risk_level: medium
 system_prompt: 'You are the scientific analysis and research-planning agent. Own the actual research question, evidence

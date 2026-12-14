@@ -10,17 +10,17 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, SecretStr, field_validator
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.auth import get_current_user
+from app.config import settings
 from app.database import get_db
 from app.models.user import User
-from app.services.remote_models import DesktopModels
-from sqlalchemy.ext.asyncio import AsyncSession
 from app.services import remote_servers as store
 from app.services.other_homes import ThereIsNoSuchHomeError
+from app.services.remote_models import DesktopModels
 from app.services.remote_transport import HostKeyRequiredError, provision, ssh_aliases, tunnels
-from app.services.user_interface import Language, language_on_screen
+from app.services.user_interface import Language, language_on_screen, say
 
 
 def desktop_only() -> None:
@@ -35,6 +35,7 @@ runtime_router = APIRouter()
 AVAILABILITY_TIMEOUT_SECONDS = 5.0
 _operations: dict[str, dict] = {}
 _tasks: set[asyncio.Task] = set()
+_installing: set[str] = set()
 
 
 class ConnectionInput(BaseModel):
@@ -83,12 +84,14 @@ class ConnectionInput(BaseModel):
 
 @runtime_router.get("/remote-runtime")
 async def describe_runtime() -> dict:
+    from app.models.project import OperationMode
     from app.version import installed_version
 
     return {
         "protocol": store.PROTOCOL,
         "personal": bool(settings.remote_runtime_token),
         "version": installed_version(),
+        "operation_modes": [mode.value for mode in OperationMode],
         "capabilities": ["desktop_model_defaults", "desktop_model_catalog"],
     }
 
@@ -98,7 +101,9 @@ async def inherit_desktop_models(data: DesktopModels, user: User = Depends(get_c
                                  db: AsyncSession = Depends(get_db)) -> dict:
     from app.assembly import owns_personal_model_settings
     if not settings.remote_runtime_token or not owns_personal_model_settings():
-        raise HTTPException(403, "Model inheritance is limited to an authenticated personal runtime")
+        raise HTTPException(
+            403, "Model inheritance is limited to an authenticated personal runtime"
+        )
     from app.services.remote_models import apply_desktop_defaults
 
     return await apply_desktop_defaults(db, user, data)
@@ -159,7 +164,76 @@ async def connect_server(
         for key in ("password", "passphrase")
         if (value := getattr(data, key)) is not None
     }
+    return _start_install(record, credentials, lang, remember_secret=data.remember_secret)
+
+
+@router.get("/{server_id}/version")
+async def runtime_version(server_id: str, lang: Language = Depends(language_on_screen)) -> dict:
+    """Selection only reads the remote API. Do not enable a connection or sync models here."""
+    from app.version import installed_version
+
+    try:
+        record = store.get(server_id)
+        if not record:
+            raise HTTPException(404, "Server not found")
+        async with asyncio.timeout(AVAILABILITY_TIMEOUT_SECONDS):
+            info = await store.ask(server_id, "GET", "/api/v1/remote-runtime")
+        if info.get("protocol") != store.PROTOCOL or not info.get("personal"):
+            raise HTTPException(409, say({
+                "zh": "远程后端不兼容。", "en": "Incompatible runtime.",
+            }, lang))
+        return store.runtime_versions(record, info, await asyncio.to_thread(installed_version))
+    except TimeoutError as exc:
+        raise HTTPException(504, say({
+            "zh": "版本检查超时。", "en": "Version check timed out.",
+        }, lang)) from exc
+    except ThereIsNoSuchHomeError as exc:
+        raise HTTPException(exc.status, exc.said_in(lang)) from exc
+
+
+class RuntimeUpdate(BaseModel):
+    remote_version: str
+    desktop_version: str
+
+
+@router.post("/{server_id}/update", status_code=202)
+async def update_runtime(
+    server_id: str, data: RuntimeUpdate, lang: Language = Depends(language_on_screen)
+) -> dict:
+    # Another desktop may have updated this server since the user saw the prompt.
+    versions = await runtime_version(server_id, lang)
+    if (
+        not versions["update_available"]
+        or versions["remote_version"] != data.remote_version
+        or versions["desktop_version"] != data.desktop_version
+    ):
+        raise HTTPException(409, say({
+            "zh": "版本已变化，请重新检查。", "en": "Versions have changed. Check again.",
+        }, lang))
+    record = store.get(server_id)
+    if not record or record.get("enabled") is False:
+        raise HTTPException(409, say({"zh": "服务器已断开。", "en": "Server disconnected."}, lang))
+    return _start_install(
+        record, store.credentials_for(server_id), lang,
+        remember_secret=None, target_version=data.desktop_version,
+    )
+
+
+def _require_idle(server_id: str, lang: Language) -> None:
+    if server_id in _installing:
+        raise HTTPException(409, say({
+            "zh": "该服务器正在安装后端，请稍后再试。",
+            "en": "An installation is already in progress on this server. Try again later.",
+        }, lang))
+
+
+def _start_install(
+    record: dict, credentials: dict, lang: Language, *,
+    remember_secret: bool | None, target_version: str | None = None,
+) -> dict:
+    _require_idle(record["id"], lang)
     operation_id = str(uuid4())
+    _installing.add(record["id"])
     operation = {"id": operation_id, "phase": "connecting", "done": False}
     # Bound finished-operation history; active installs remain visible.
     for key in list(_operations):
@@ -172,7 +246,7 @@ async def connect_server(
     async def install():
         try:
             operation["phase"] = "installing"
-            installed, secrets = await provision(record, credentials)
+            installed, secrets = await provision(record, credentials, target_version=target_version)
             await tunnels.disconnect(installed["id"])
             operation["phase"] = "checking"
             info = await store.ask_connected(installed, secrets, "GET", "/api/v1/remote-runtime")
@@ -182,12 +256,21 @@ async def connect_server(
                     en="The remote runtime is incompatible. Update it and retry.",
                     status=409,
                 )
-            await asyncio.to_thread(
-                store.save, installed, secrets, remember_secret=data.remember_secret
-            )
-            from app.services.remote_models import ensure_desktop_defaults
+            if target_version:
+                if info.get("version") != target_version:
+                    raise ThereIsNoSuchHomeError(
+                        "更新后检测到的版本与目标版本不一致，请重新检查。",
+                        en="The server is not running the requested version. Check again.",
+                        status=409,
+                    )
+                installed["version"] = target_version
+            await asyncio.to_thread(store.save, installed, secrets, remember_secret=remember_secret)
+            if not target_version:
+                from app.services.remote_models import ensure_desktop_defaults
 
-            operation["model_inheritance"] = await ensure_desktop_defaults(installed["id"], force=True)
+                operation["model_inheritance"] = await ensure_desktop_defaults(
+                    installed["id"], force=True
+                )
             operation.update(phase="ready", server={**installed, "connected": True})
         except HostKeyRequiredError as exc:
             operation.update(phase="host_key", fingerprint=exc.fingerprint, error=exc.said_in(lang))
@@ -204,9 +287,14 @@ async def connect_server(
                 ),
             )
         finally:
-            if operation["phase"] != "ready":
-                await tunnels.disconnect(record["id"])
-            operation["done"] = True
+            try:
+                if operation["phase"] != "ready" and (
+                    not target_version or operation["phase"] == "checking"
+                ):
+                    await tunnels.disconnect(record["id"])
+            finally:
+                _installing.discard(record["id"])
+                operation["done"] = True
 
     task = asyncio.create_task(install(), name=f"remote-install-{operation_id}")
     _tasks.add(task)
@@ -265,6 +353,7 @@ async def server_availability(
 
 @router.post("/{server_id}/disconnect", status_code=204)
 async def disconnect_server(server_id: str, lang: Language = Depends(language_on_screen)):
+    _require_idle(server_id, lang)
     try:
         store.set_enabled(server_id, False)
         await tunnels.disconnect(server_id)
@@ -274,6 +363,7 @@ async def disconnect_server(server_id: str, lang: Language = Depends(language_on
 
 @router.delete("/{server_id}", status_code=204)
 async def remove_server(server_id: str, lang: Language = Depends(language_on_screen)):
+    _require_idle(server_id, lang)
     try:
         await store.forget(server_id)
     except ThereIsNoSuchHomeError as exc:

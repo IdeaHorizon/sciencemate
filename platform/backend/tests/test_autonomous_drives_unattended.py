@@ -43,6 +43,15 @@ async def test_forward_continuation_and_approval_as_independent_inputs(
     assert calls[0]["op"] == ("run_unattended" if can_continue else "turn")
     if can_continue:
         assert calls[0]["max_turns"] == 200
+    assert "background_curation" not in calls[0]
+    for setting in (True, False, "true"):
+        await manager.turn(
+            user=SimpleNamespace(id="u", preferences={"research": {"background_curation": setting}}),
+            project_id="p", conversation_id="s", run_id="again", session_id="s",
+            message="work", role_bindings={}, on_progress=None, on_protocol_event=None,
+            autonomy=AutonomyPolicy(mode=mode, unattended=can_continue),
+        )
+        assert calls[-1].get("background_curation", False) is (setting is True)
 
 
 def test_interactive_path_is_unchanged_by_default() -> None:

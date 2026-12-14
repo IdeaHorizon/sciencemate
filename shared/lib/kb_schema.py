@@ -200,6 +200,11 @@ def _sig_experiment(r: dict) -> str:
 def _sig_chunk(r: dict) -> str:
     text = r.get("text", "")
     source = (r.get("source") or "").strip().lower()
+    # A revision can restore an earlier text. Keep both sources addressable
+    # without reviving the superseded entry. Preserve original v1 identities.
+    version = r.get("origin_artifact_version")
+    if r.get("origin_artifact_id") and version and str(version) != "1":
+        source += f"|revision:{version}"
     return f"{normalize(text)}|src:{source}"
 
 
@@ -1125,6 +1130,11 @@ def merge_kb_record(entity: str, old: dict, new: dict, *, now: str) -> dict:
     elif entity == "chunks":
         merged["text"] = old["text"]
         merged["source"] = old["source"]
+        # A source indexed during research may subsequently be frozen.
+        if (new.get("origin_artifact_frozen") and new.get("origin_content_hash")
+                and old.get("origin_content_hash") == new["origin_content_hash"]
+                and old.get("origin_artifact_id") == new.get("origin_artifact_id")):
+            merged["origin_artifact_frozen"] = True
         merged["author_concept_ids"] = _merge_list_unique(
             old.get("author_concept_ids"), new.get("author_concept_ids"),
         )

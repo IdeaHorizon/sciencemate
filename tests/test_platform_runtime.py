@@ -1225,3 +1225,30 @@ def test_same_session_has_one_process_mutation_lane(tmp_path: Path):
             _stop_runtime(owner, "lane-owner-finally")
         if replacement is not None and replacement.poll() is None:
             _stop_runtime(replacement, "lane-replacement-stop")
+
+
+@pytest.mark.asyncio
+async def test_project_curation_opt_in_is_turn_scoped_on_the_wire(tmp_path):
+    project = tmp_path / "workspace"
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    subprocess.run(["git", "-C", str(project), "-c", "user.name=Test", "-c",
+                    "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "base"], check=True)
+    llm = _FakeLLM([LLMResponse(content="ok", tool_calls=[], finish_reason="stop", usage={})
+                    for _ in range(3)])
+    requests = [
+        dict(op="init", request_id="init", project_id="test", tenant_id="tenant",
+             session_id="session", home_dir=str(tmp_path / "home"), workspace_dir=str(project)),
+        dict(op="turn", request_id="first", message="hello"),
+        dict(op="run_unattended", request_id="second", message="hello again", background_curation=True),
+        dict(op="turn", request_id="third", message="hello once more"),
+        dict(op="terminate", request_id="end"),
+    ]
+    events = []
+    await serve_jsonl(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)),
+                      lambda kind, **p: events.append(dict(p, type=kind)), llm=llm)
+    fields = [next(t["function"]["parameters"]["properties"] for t in kwargs["tools"]
+                   if t["function"]["name"] == "run_node")
+              for _, kwargs in llm.seen]
+    assert ["curate_artifact_ids" in f for f in fields] == [False, True, False]
+    assert ["artifact_ids" in f["node_inputs"]["properties"] for f in fields] == [False, True, False], [
+        e for e in events if e["type"] == "error"]

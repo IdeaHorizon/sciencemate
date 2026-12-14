@@ -70,11 +70,15 @@ export function useChat({
   conversationId,
   initialMessages = [],
   onStreamDone,
+  onQueued,
+  onQueueError,
 }: {
   timeBudget?: ChatRequest["time_budget"];
   scope: { kind: "global" } | { kind: "project"; projectId: string };
   conversationId: string | null;
   initialMessages?: ChatMessage[];
+  onQueued?: (receipt: Record<string, unknown>, text: string) => void;
+  onQueueError?: (text: string) => void;
   /** Called only after the server emits a successful SSE `done` event. */
   onStreamDone?: (terminal: ChatTerminalState, meta: Record<string, unknown>) => void;
 }) {
@@ -119,27 +123,20 @@ export function useChat({
       // 这里没有东西可判。返回类型非 void，裸 `return;` 是编译错误 ——
       // 沉默从此不是一种写法选项。
       const text = answerBubbleText(answer);
-      /**
-       * 已经有一条流开着 → 这句话是**插话**，不是新一轮。
-       *
-       * 原来这里是 `if (sending) return`：一轮能跑几小时，SSE 全程开着，于是
-       * 发起那一轮的标签页整场都发不出第二句 —— 而后端一直支持中途插话（同
-       * 一个入口机械分流成 routed=interject，见下面 onDone）。那条路只有在
-       * **换个标签页/刷新之后**（sending 变回 false）才走得通，等于机制在、
-       * 主路径够不着。
-       *
-       * 插话共用同一段发送逻辑，唯一的差别是**不接管流的状态**：不动
-       * sending / terminal / activities / abortRef —— 动了就等于替还在跑的
-       * 那一轮宣布结束。
-       */
-      const secondary = sending;
+      // A targeted input gets a receipt, never ownership of the running stream.
+      const queueRequest = target?.mode === "next" || target?.mode === "after_stop";
+      const secondary = sending || queueRequest || target?.mode === "steer";
       const userMsg: ChatMessage = { id: nanoid(), role: "user", text };
       const assistantId = nanoid();
-      setMessages((c) => [
-        ...c,
-        userMsg,
-        { id: assistantId, role: "assistant", text: "" },
-      ]);
+      // Even an untargeted submission or Continue can queue while a worker exits.
+      // Wait for evidence of execution before creating either bubble.
+      let visible = false;
+      const showTurn = () => {
+        if (visible) return;
+        visible = true;
+        setMessages(current => [...current, userMsg, { id: assistantId, role: "assistant", text: "" }]);
+      };
+      if (scope.kind === "global" || answer.kind === "choice") showTurn();
       if (!secondary) {
         setSending(true);
         setError(null);
@@ -159,6 +156,7 @@ export function useChat({
       });
 
       const appendToken = (token: string) => {
+        showTurn();
         setMessages((c) =>
           c.map((m) =>
             m.id === assistantId ? { ...m, text: m.text + token } : m,
@@ -174,14 +172,16 @@ export function useChat({
         );
       };
       const recordProgress = (event: Record<string, unknown>) => {
-        if (typeof event.runId === "string" && event.runId) {
+        const started = event.event === "run.started" || event.event === "run.resumed";
+        if (started) showTurn();
+        if (visible && typeof event.runId === "string" && event.runId) {
           setMessages((current) => current.map((message) =>
             message.id === assistantId ? { ...message, runId: event.runId as string } : message));
         }
         // 插话那条流的事件不进实时活动列表：那一栏说的是"**正在跑的那一轮**
         // 此刻在干什么"，掺进另一条流的事件就成了两件事挤在一行。
         if (secondary) return;
-        if (event.event === "run.started" && scope.kind === "project" && conversationId) {
+        if (started && scope.kind === "project" && conversationId) {
           void queryClient.invalidateQueries({ queryKey: qk.session(scope.projectId, conversationId, "api") });
         }
         setActivities((current) => {
@@ -212,6 +212,8 @@ export function useChat({
         ) {
           void queryClient.invalidateQueries({ queryKey: qk.sessionsPrefix(scope.projectId) });
         }
+        if (queueRequest) onQueueError?.(text);
+        else if (!visible) showTurn();
         if (secondary) {
           // 插话失败只毁这句话本身，正在跑的那一轮不受影响 —— 所以既不改
           // 终态、也不动 sending，只把占位气泡撤掉并如实说一声。
@@ -249,7 +251,13 @@ export function useChat({
       };
       const onDone = (meta: Record<string, unknown>) => {
         if (typeof meta.routed === "string") {
-          setMessages((current) => reconcileInterjection(current, userMsg.id, assistantId, meta));
+          if (meta.status === "queued" || meta.routed === "queued") {
+            onQueued?.(meta, text);
+          } else {
+            setMessages(current => reconcileInterjection(
+              visible ? current : [...current, userMsg], userMsg.id, assistantId, meta,
+            ));
+          }
           if (!secondary) {
             setTerminal(EMPTY_CHAT_TERMINAL);
             setSending(false);
@@ -261,6 +269,7 @@ export function useChat({
           }
           return;
         }
+        showTurn();
         if (secondary) {
           // 没被分流成插话 —— 说明这句话发出去的时候会话其实已经不忙了，
           // 后端按新一轮处理并且已经回完。保留回复正文，但**不碰终态和
@@ -336,7 +345,7 @@ export function useChat({
       if (!secondary) abortRef.current = abort;
       return { kind: secondary ? "interjecting" : "streaming" };
     },
-    [conversationId, messages, scope, sending, timeBudget, queryClient, onStreamDone, notificationSettings.data, t, lang],
+    [conversationId, messages, scope, sending, timeBudget, queryClient, onStreamDone, onQueued, onQueueError, notificationSettings.data, t, lang],
   );
   sendRef.current = send;
 

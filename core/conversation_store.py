@@ -170,12 +170,20 @@ def retire_cancelled_dispatches(state, messages, cancelled_run_ids):
     from core import child_dispatch, job_wait
     from datetime import datetime
 
+    if not cancelled_run_ids:
+        return
+    wait = job_wait.load(state)
+    wait_owner = wait and wait.get("platform_run_id")
+    # The wait outlives tool settlement, and may even precede the first
+    # checkpoint. Retire only the local observation, never the physical job.
+    if wait_owner and wait_owner in cancelled_run_ids:
+        job_wait.acknowledge(state)
+        wait = None
     saved = child_dispatch.checkpoint(state)
-    if not saved or not cancelled_run_ids:
+    if not saved:
         return
     handles = saved.get("child_dispatches", {})
     pending = unresolved_tool_calls(messages)
-    wait = job_wait.load(state)
     if not (pending or handles or wait):
         return
     owner = saved.get("platform_run_id")
@@ -227,8 +235,12 @@ def retire_cancelled_dispatches(state, messages, cancelled_run_ids):
             _place_tool_receipt(updated, LLMMessage(role="tool", tool_call_id=call_id,
                                 name=pending[call_id], content=json.dumps(result)))
     render_context_change(state, messages, updated, turn=0, source="app_run_cancelled")
-    if wait and wait.get("tool_call_id") in call_ids:
-        job_wait.acknowledge(state)
+    if wait and not wait_owner:
+        # Legacy records can identify the cancelled wait through a call
+        # or, when there was no call ID, the owning checkpoint.
+        wait_call = wait.get("tool_call_id")
+        if (wait_call and wait_call in call_ids) or (not wait_call and cancelled_owner):
+            job_wait.acknowledge(state)
     if not retired and not (set(pending) & call_ids):
         return
     kept = {key: row for key, row in handles.items() if key not in retired}

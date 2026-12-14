@@ -14,6 +14,79 @@ GROUPS = {
 }
 
 
+def _brief_inputs(fields):
+    # Keep the common input schema small. Native inputs remain accepted.
+    return {
+        "type": "object",
+        "description": "Optional specialist inputs. The original request reaches the author directly.",
+        "properties": {
+            "reconsider_direction": fields["reconsider_direction"],
+            "complete_manuscript": {"type": "boolean", "description": "Writing owns the whole article and revisions."},
+            "material_paths": {"type": "array", "items": {"type": "string"},
+                               "description": "Evidence and supporting files, including contrary results."},
+            "edit_target": {"type": "string", "description": (
+                "Writing edit target. To resume a manuscript author use the project directory or "
+                "main TeX entry. Describe a narrower section edit in task."
+            )},
+            "artifact_id": {"type": "string", "description": "Review the registered subject, e.g. a submitted manuscript."},
+            "review_target": {"type": "string", "description": "For an unsaved draft or a focused review, select its project-relative text file."},
+        },
+        "additionalProperties": True,
+    }
+
+
+def describe_delegations(schemas, state, *, compact):
+    """Project node-owned descriptions once per loop, before any late tool discovery."""
+    from copy import deepcopy
+
+    from core import callee_policy
+    from core.loader import load_harness
+
+    descriptions = []
+    curation = False
+    for name in callee_policy.available(state):
+        try:
+            brief = load_harness(name).delegation_summary
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if name == "_curator" and compact:
+            from nodes._curator.background import available
+            curation = available(state)
+            if curation:
+                brief += (" 科研交接时，随材料明确选中的已登记证据会并行索引到项目知识库，保留分歧。"
+                          "仅供临时核对时传 curate_artifact_ids=[] 跳过。不必等待或轮询。")
+            else:
+                brief += " 仅应用户明确委托做前台整理。"
+        descriptions.append(f"{name} — {brief}" if brief else name)
+    guide = "按科学问题和所缺证据选择承办者。按需调用，顺序不限。"
+    if descriptions:
+        guide += "\n" + "\n".join(descriptions)
+    else:
+        guide = "No delegates available for this assignment."
+    for schema in schemas:
+        fn = schema["function"]
+        if fn["name"] not in {"run_node", "run_nodes_parallel"}:
+            continue
+        # to_openai_schema shares nested parameters with the global tool registry.
+        fn["parameters"] = deepcopy(fn["parameters"])
+        props = fn["parameters"]["properties"]
+        if fn["name"] == "run_nodes_parallel":
+            props = props["jobs"]["items"]["properties"]
+        props["node_type"]["description"] = guide
+        if compact:
+            props["node_inputs"] = _brief_inputs(props["node_inputs"]["properties"])
+        if curation:
+            props["curate_artifact_ids"] = {
+                "type": "array", "items": {"type": "string"},
+                "description": "Override the registered sources selected in material_paths or forward_artifact_ids. Pass [] to skip background indexing."}
+            props["node_inputs"]["properties"]["artifact_ids"] = {
+                "type": "array", "items": {"type": "string"}, "minItems": 1,
+                "description": "For background _curator only. Select registered project evidence IDs."}
+            props["background"] = {
+                "type": "boolean", "default": False,
+                "description": "Use true for non-blocking _curator evidence integration. Other shared workspace jobs remain serial."}
+
+
 def mounted(schemas, groups, resources):
     names = CORE.copy()
     for group in groups:
@@ -28,35 +101,15 @@ def mounted(schemas, groups, resources):
             continue
         if name == "run_bash":
             function = {**function, "description": (
-                "Run a local foreground shell command. For ordinary file work, supply workspace.inputs and "
+                "Run a local foreground shell command for ordinary tasks or a spot check. "
+                "If the comparison or scientific explanation is itself the assignment, delegate it before doing the work here. "
+                "For ordinary file work, supply workspace.inputs and "
                 "workspace.outputs and use only project-relative filenames in the command. Its current directory "
                 "contains the selected files. Use a fresh directory in $TMPDIR for disposable builds from read-only inputs. "
                 "Publish named outputs on success. Example: run_bash(cmd=\"python clean.py\", workspace={\"inputs\": [\"clean.py\", \"samples.csv\"], \"outputs\": [\"clean.csv\"]}). "
                 "Without workspace the command is a read-only probe. No external network or package acquisition; "
                 "SSH and downloads require their separately authorized tools."
             )}
-        if name == "run_node":
-            params = function["parameters"]
-            props = dict(params["properties"])
-            props["node_inputs"] = {
-                "type": "object",
-                "description": "Optional native inputs. For a new paper pass complete_manuscript and material_paths. "
-                               "The author receives the human request directly. Leave the conclusion open. "
-                               "For whole-paper revisions keep the same author.",
-                "properties": {
-                    "complete_manuscript": {"type": "boolean", "description": "Writing owns the whole article and revisions."},
-                    "material_paths": {"type": "array", "items": {"type": "string"},
-                                       "description": "Evidence and supporting files, including contrary results."},
-                    "edit_target": {"type": "string", "description": (
-                        "Writing edit target. To resume a manuscript author use the project directory or "
-                        "main TeX entry. Describe a narrower section edit in task."
-                    )},
-                    "artifact_id": {"type": "string", "description": "Review the registered subject, e.g. a submitted manuscript."},
-                    "review_target": {"type": "string", "description": "For an unsaved draft or a focused review, select its project-relative text file."},
-                },
-                "additionalProperties": True,
-            }
-            function = {**function, "parameters": {**params, "properties": props}}
         if name in REMOTE and resources:
             function = {**function, "description": function["description"] + "\nBound SSH resource IDs: " + ", ".join(resources)}
         result.append({**schema, "function": function})

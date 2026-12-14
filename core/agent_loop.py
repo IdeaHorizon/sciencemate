@@ -797,18 +797,19 @@ async def _run_loop_body(
         if consult:
             tools_for_node = [*tools_for_node, consult]
             allowed_tools.add(consult.name)
+    from core import callee_policy, coordinator_tools
+
+    callee_policy.bind(state, harness)
     tool_schemas = [tool_registry.to_openai_schema(t) for t in tools_for_node]
 
     coordinator = harness.node_type == "_orchestrator" and "discover_tools" in harness.tools
+    if {"run_node", "run_nodes_parallel"} & allowed_tools:
+        coordinator_tools.describe_delegations(tool_schemas, state, compact=coordinator)
     if coordinator:
-        from core import coordinator_tools, remote_resources
+        from core import remote_resources
         all_schemas = tool_schemas
         bound_resources = await remote_resources.bound_resources(state)
         tool_schemas = coordinator_tools.mounted(all_schemas, state.hook_state.get("_coordinator_tool_groups", ()), bound_resources)
-
-    from core import callee_policy
-
-    callee_policy.bind(state, harness)
 
     # v1.4: owner_config 的 subagent override 也通过 state.hook_state 传给 run_node 工具
     # None = 不 override，run_node 走自己 env / 默认

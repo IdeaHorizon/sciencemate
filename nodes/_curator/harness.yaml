@@ -11,6 +11,8 @@
 #                        在 Mode 1 / Mode 2 内部循环里调用 LLM 完成）
 
 node_type: _curator
+delegation_summary: >-
+  按需整合已采纳成果到知识库，核对冲突、整理记忆和可复用技能。保留来源与不确定性，不承担科研裁决。
 version: "0.1"
 risk_level: medium
 

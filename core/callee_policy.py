@@ -128,6 +128,18 @@ def effective(state: State) -> list[str]:
     return allowed
 
 
+def available(state: State) -> list[str]:
+    """Expand a wildcard for display only. Dispatch still verifies actual authority."""
+    from core import task_constraints
+    from core.loader import list_harnesses
+
+    allowed = effective(state)
+    excluded = set(task_constraints.load(state).effective_disallowed_callees())
+    return [name for name in list_harnesses()
+            if name != state.node_type and name not in excluded
+            and ("*" in allowed or name in allowed)]
+
+
 def legacy_migration_blocked(state: State, callee: str) -> bool:
     record = state.hook_state.get(_CONTRACT)
     if not isinstance(record, dict) or record.get("source") != "legacy_unverified":

@@ -601,6 +601,20 @@ async def interrupt_session(
     return {"status": "delivered", "deliveredAt": ack["deliveredAt"], "messageId": ack["messageId"]}
 
 
+@router.post("/{project_id}/sessions/{session_id}/queued-inputs/{command_id}/interject")
+async def interject_queued_input(
+    project_id: str,
+    session_id: str,
+    command_id: str,
+    run_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    project, session = await get_session(db, user, project_id, session_id)
+    await require_drive_access(db, user=user, project=project, session_id=session_id)
+    return await turn_inputs.interject_queued(db, session, user, command_id, run_id)
+
+
 @router.delete("/{project_id}/sessions/{session_id}/queued-inputs/{command_id}", status_code=204)
 async def withdraw_queued_input(
     project_id: str,

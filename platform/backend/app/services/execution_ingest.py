@@ -1097,12 +1097,9 @@ class TranscriptAdapter:
                               {"reason": str(raw.get("reason") or "interrupted"),
                                "requestedAt": at.isoformat(), "requestedBy": raw.get("requested_by")}, at)
         if raw_event == "loop_cancelled":
-            return EventDraft(
-                "run.cancelled",
-                EventVisibility.SUMMARY,
-                {"reason": str(raw.get("reason") or "cancelled")},
-                at,
-            )
+            # The inner loop has noticed the interrupt. Its owner may still
+            # be joining children. Only run_end settles the execution.
+            return None
         if raw_event == "human_input_requested":
             return EventDraft(
                 "run.paused",

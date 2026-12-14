@@ -59,13 +59,21 @@ def _orchestrator_prompt() -> str:
     return load_harness("_orchestrator").system_prompt or ""
 
 
-def test_every_producing_node_is_named_in_the_dispatch_guidance():
-    """★ 每个 producing 节点都必须在调度器引导里被点名。
+def _dispatch_guidance(tmp_path):
+    from core import callee_policy, coordinator_tools, tool_registry
+    from core.state import State
 
-    不点名 = 调度器没有依据判断什么时候派它。框架的契约注入只告诉它
-    「这个节点存在、参数这么传」，不告诉它「什么时候该派」。
-    """
-    prompt = _orchestrator_prompt()
+    state = State.new("_orchestrator", tmp_path)
+    callee_policy.bind(state, load_harness(state.node_type))
+    schemas = [tool_registry.to_openai_schema(tool_registry.get_tool("run_node"))]
+    coordinator_tools.describe_delegations(schemas, state, compact=True)
+    schema, = coordinator_tools.mounted(schemas, (), ())
+    return schema["function"]["parameters"]["properties"]["node_type"]["description"]
+
+
+def test_every_producing_node_is_named_in_the_dispatch_guidance(tmp_path):
+    """Inspect the live dispatch schema, not a second list in the system prompt."""
+    prompt = _dispatch_guidance(tmp_path)
     missing = sorted(n for n in _producing_nodes() if n not in prompt)
     assert not missing, (
         f"这些 producing 节点在 _orchestrator 引导里一次都没被点名：{missing}。\n"
@@ -100,15 +108,15 @@ def test_dispatch_follows_actual_work_instead_of_requiring_a_run_for_every_citat
     assert "简单引理可以直接写清前提和证明" in prompt
 
 
-def test_the_three_evidence_modalities_are_distinguished():
+def test_the_three_evidence_modalities_are_distinguished(tmp_path):
     """★ 三种取证方式的**种差**要写清 —— 不然调度器只能按名字猜。
 
     experiment / observation / derivation 是并列的取证方式，不是流程先后。
     最常见的误派是「算一下」听起来像跑东西 → 派给 experiment，
     而防伪造执行的闸拦不住偷换假设。
     """
-    prompt = _orchestrator_prompt()
-    for node in ("experiment", "observation", "derivation"):
-        assert node in prompt, f"{node} 没有出现在模态对照里"
-    for activity in ("可重复测量", "可追溯的观测", "前提与推导"):
-        assert activity in prompt
+    guide = _dispatch_guidance(tmp_path)
+    for node, activity in (("experiment", "可重复测量"), ("observation", "可追溯的观测"),
+                           ("derivation", "前提与推导")):
+        brief = load_harness(node).delegation_summary
+        assert activity in brief and brief in guide

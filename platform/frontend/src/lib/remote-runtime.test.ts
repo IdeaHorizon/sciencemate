@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiClient } from "./api.ts";
-import { availabilityPollInterval, canKeepCachedSession, changeProjectRuntime } from "./remote-runtime.ts";
+import { availabilityPollInterval, canKeepCachedSession, changeProjectRuntime, runtimeUpdateOffer } from "./remote-runtime.ts";
 
 function recordingClient(payload: unknown = {}) {
   const requests: { url: string; init: RequestInit }[] = [];
@@ -28,6 +28,36 @@ test("changing runtime always resets the previous machine's root folder", () => 
     name: "Study", home: "remote:lab", root_folder: null,
   });
   assert.deepEqual(changeProjectRuntime(""), { home: "", root_folder: null });
+});
+
+test("only an explicit update posts the confirmed versions to the desktop", async () => {
+  const { client, requests } = recordingClient({
+    name: "lab", remote_version: "0.5.20", desktop_version: "0.5.22",
+    supports_unattended: false, update_available: true,
+  });
+  const server = "remote:lab";
+  const version = await client.remoteRuntimeVersion(server);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].url, /remote-servers\/remote%3Alab\/version$/);
+  assert.equal(requests[0].init.method ?? "GET", "GET");
+  assert.equal(requests[0].init.cache, "no-store");
+  const offer = runtimeUpdateOffer(server, version)!;
+  assert.notEqual(offer.key, runtimeUpdateOffer("remote:other", version)?.key);
+  assert.notEqual(offer.key, runtimeUpdateOffer(server, { ...version, desktop_version: "0.5.23" })?.key);
+  assert.equal(runtimeUpdateOffer("", version), null);
+  assert.equal(runtimeUpdateOffer("organisation", version), null);
+  assert.equal(runtimeUpdateOffer(server, { ...version, update_available: false }), null);
+  assert.equal(runtimeUpdateOffer(server, { ...version, remote_version: null }), null);
+  await client.updateRemoteRuntime(server, offer.versions);
+  assert.match(requests[1].url, /remote-servers\/remote%3Alab\/update$/);
+  assert.equal(requests[1].init.method, "POST");
+  assert.deepEqual(JSON.parse(String(requests[1].init.body)), {
+    remote_version: "0.5.20", desktop_version: "0.5.22",
+  });
+  for (const { init } of requests) {
+    assert.equal(new Headers(init.headers).has("X-Project"), false);
+    assert.equal(new Headers(init.headers).has("X-Remote-Server"), false);
+  }
 });
 
 test("server management and operation polling always stay on the desktop", async () => {

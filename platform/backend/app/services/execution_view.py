@@ -322,6 +322,7 @@ def build(
     observed_status: str | None,
     failure: dict[str, Any] | None = None,
     live_runtime: bool = False,
+    draining: bool = False,
     may_drive: bool = True,
     was_waiting_on: str | None = None,
     lang: str = "zh",
@@ -361,7 +362,7 @@ def build(
     status = observed_status
     phase = phase_of(status)
     waiting = _waiting_on(status, was_waiting_on=was_waiting_on)
-    stopping = bool(phase == PHASE_ALIVE and (run.summary or {}).get("interruptionRequestedAt"))
+    stopping = bool(phase == PHASE_ALIVE and (draining or (run.summary or {}).get("interruptionRequestedAt")))
     if stopping:
         waiting = None
     outcome = _OUTCOME.get(status) if phase == PHASE_ENDED else None

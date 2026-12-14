@@ -143,3 +143,22 @@ def test_explicit_cancel_retires_only_its_local_execution(tmp_path):
         before = checkpoint_path(state).read_bytes()
         retire_cancelled_dispatches(state, messages, {"old"})
         assert checkpoint_path(state).read_bytes() == before
+
+
+def test_cancel_retires_only_the_owning_job_observer_even_without_a_tool_call(tmp_path):
+    from core import job_wait
+    from core.conversation_store import checkpoint_path, retire_cancelled_dispatches, write_snapshot
+
+    identity = {"resource_id": "cluster", "job_id": "123"}
+    for scenario in ("legacy", "no-checkpoint", "different-checkpoint"):
+        state = _make_state(tmp_path / scenario)
+        state.platform_run_id = None if scenario == "legacy" else "stopped"
+        job_wait.register(state, "remote_job", {"action": "wait", **identity}, identity)
+        if scenario != "no-checkpoint":
+            owner = "stopped" if scenario == "legacy" else "other"
+            write_snapshot(checkpoint_path(state), {"platform_run_id": owner, "messages": []})
+        state.platform_run_id = "new"
+        retire_cancelled_dispatches(state, [], {"other"})
+        assert job_wait.load(state)["identity"] == identity
+        retire_cancelled_dispatches(state, [], {"stopped"})
+        assert job_wait.load(state) is None

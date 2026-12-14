@@ -128,3 +128,22 @@ async def test_normal_chat_uses_native_terminal_instead_of_duplicate_wrapper_suc
         run = await db.get(Run, run_id)
         assert run.summary["returnedHarnessStatus"] == "completed"
         assert (run.summary["title"] == "Research request completed") == (native_status == "completed")
+
+
+@pytest.mark.asyncio
+async def test_inner_loop_cancellation_is_not_the_end_of_the_owning_turn(execution_db):
+    service, context, state = ExecutionIngestService(), _context("stop-before-settle"), {}
+    for offset, raw in enumerate([
+        {"event": "run_start", "node_type": "_orchestrator"},
+        {"event": "execution_interrupt_requested", "requested_by": "user_stop"},
+        {"event": "loop_cancelled", "where": "job_wait"},
+    ]):
+        await _ingest(service, execution_db, context, {**raw, "at": AT},
+                      offset=offset, state=state, file_identity="during-cleanup")
+    run = await execution_db.get(Run, context.run_id)
+    assert run.summary["interruptionRequestedAt"]
+    assert run.status == "running" and run.ended_at is None
+    await _ingest(service, execution_db, context,
+                  {"event": "run_end", "status": "cancelled", "at": AT},
+                  offset=3, state=state, file_identity="during-cleanup")
+    assert run.status == "cancelled"

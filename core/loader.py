@@ -14,6 +14,8 @@ NodeHarness。加载器刻意做得宽松 —— 缺失字段会回退到 NodeHa
 from __future__ import annotations
 
 import os
+from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -219,6 +221,12 @@ def _refuse_if_declared_tools_are_not_granted(harness: NodeHarness) -> None:
     )
 
 
+@lru_cache(maxsize=32)
+def _declaration(source: str) -> dict:
+    """Parse identical declarations once. Runtime permissions are never cached."""
+    return yaml.safe_load(source) or {}
+
+
 def load_harness(node_type: str, nodes_dir: Path | None = None) -> NodeHarness:
     """按 node type 加载并解析 harness YAML。
 
@@ -234,7 +242,9 @@ def load_harness(node_type: str, nodes_dir: Path | None = None) -> NodeHarness:
             f"请复制 templates/harness.yaml.template 到 nodes/{node_type}/harness.yaml。"
         )
     _refuse_if_node_code_did_not_load(node_type)
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    # The coordinator now reads every callable specialist. Key by exact source
+    # so live edits are visible, and keep mutable nested fields per caller.
+    raw = deepcopy(_declaration(path.read_text(encoding="utf-8")))
 
     handoff_raw = raw.get("handoff_policy") or {}
     handoff = HandoffPolicy(
@@ -270,6 +280,7 @@ def load_harness(node_type: str, nodes_dir: Path | None = None) -> NodeHarness:
         version=str(raw.get("version", "0.1")),
         risk_level=raw.get("risk_level", "low"),
         system_prompt=raw.get("system_prompt", "") or "",
+        delegation_summary=(raw.get("delegation_summary") or "").strip(),
         rules=list(raw.get("rules") or []),
         guidelines=list(raw.get("guidelines") or []),
         skills=list(raw.get("skills") or []),

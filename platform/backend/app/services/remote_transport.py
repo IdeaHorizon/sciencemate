@@ -224,11 +224,19 @@ def runtime_bundle() -> Path:
     )
 
 
-async def provision(record: dict, credentials: dict) -> tuple[dict, dict]:
+async def provision(
+    record: dict, credentials: dict, *, target_version: str | None = None
+) -> tuple[dict, dict]:
     connection, fingerprint = await connect(record, credentials)
     directory = None
     try:
         bundle = await asyncio.to_thread(runtime_bundle)
+        if target_version and bundle.name != f"sciencemate-runtime-{target_version}.tar.gz":
+            raise ThereIsNoSuchHomeError(
+                "安装包版本与桌面端不一致，请更新桌面应用后重试。",
+                en="The runtime package does not match this desktop. Update the app and retry.",
+                status=409,
+            )
         # A private, unique staging directory prevents two desktop installs racing.
         result = await connection.run("umask 077; mktemp -d", check=True, timeout=20)
         directory = result.stdout.strip()

@@ -162,6 +162,7 @@ class NodeHarness:
     #   - 没有 curator 就没有沉淀把关 → 服务节点**不给 KB 写入工具**。运维经验
     #     走 memory_note 排队，由日常 dreaming 统一加工。
     post_run_flow: str = "full"
+    delegation_summary: str = ""  # Node-owned guidance for callers, never an authorization.
 
     def __post_init__(self) -> None:
         from core.naming import (

@@ -5,6 +5,7 @@ head replacement may leave an orphan blob, which readers deliberately ignore.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 import tempfile
 
 
-def atomic_write(path: Path, data: bytes) -> None:
+def atomic_write(path: Path, data: bytes, *, publish_guard=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
     try:
@@ -20,7 +21,9 @@ def atomic_write(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        # Prepare and sync bytes before taking any source-version lock.
+        with publish_guard() if publish_guard else nullcontext():
+            os.replace(name, path)
         if hasattr(os, "O_DIRECTORY"):
             directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:

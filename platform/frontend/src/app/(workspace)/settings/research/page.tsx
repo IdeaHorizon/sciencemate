@@ -23,6 +23,7 @@ const EMPTY_SETTINGS: SaveResearchSettingsRequest = {
   citation_style: "author_year",
   evidence_standard: "balanced",
   memory_enabled: true,
+  background_curation: false,
   instructions: [],
 };
 
@@ -40,6 +41,7 @@ function editableSettings(settings: SaveResearchSettingsRequest): SaveResearchSe
     citation_style: settings.citation_style,
     evidence_standard: settings.evidence_standard,
     memory_enabled: settings.memory_enabled,
+    background_curation: settings.background_curation ?? false,
     instructions: settings.instructions.map((instruction) => ({ ...instruction })),
   };
 }
@@ -160,7 +162,7 @@ export default function ResearchSettingsPage() {
       {settings.data && draft && (
         <div className="settings-layout">
           <div className="settings-content">
-            <p className="research-effect-note">{t({ zh: "改动只对之后新建的会话生效，已有会话不变。", en: "Changes apply to sessions you create from now on. Existing sessions stay as they are." })}</p>
+            <p className="research-effect-note">{t({ zh: "回答偏好和个人指令只对之后新建的会话生效，已有会话不变。", en: "Response preferences and instructions apply to new sessions only. Existing sessions stay as they are." })}</p>
 
             <section className="settings-section">
               <div className="settings-section-heading"><div><h2>{t({ zh: "回答偏好", en: "Response preferences" })}</h2><p>{t({ zh: "对话里没有特别说明时，按这些设置回答。", en: "Used when the conversation does not say otherwise." })}</p></div></div>
@@ -174,6 +176,19 @@ export default function ResearchSettingsPage() {
             {user && (
               <PersonalInstructionsEditor />
             )}
+
+            <section className="settings-section">
+              <label className="research-instruction-activation">
+                <span>
+                  <strong>{t({ zh: "后台整理项目知识库", en: "Curate project knowledge in the background" })}</strong>
+                  <small>{t({
+                    zh: "下次发送消息时生效，适用于所有项目。调度器可按需让 Curator 在后台索引已登记的证据和分歧线索。结果只写入来源项目，不改研究结论。",
+                    en: "Applies across projects starting with your next message. Curator can index selected evidence and possible disagreements in the source project while research continues. Conclusions stay unchanged.",
+                  })}</small>
+                </span>
+                <input type="checkbox" checked={current.background_curation ?? false} onChange={(event) => setDraft({ ...current, background_curation: event.target.checked })} />
+              </label>
+            </section>
 
             <section className="settings-section">
               <div className="settings-section-heading">

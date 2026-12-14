@@ -57,7 +57,7 @@ test("会话能不能打字，由后端那一次现算说了算", () => {
 test("运行中停止按钮常驻且可与插话发送并排呈现", () => {
   const composer = source("../../chat/components/ChatComposer.tsx");
   assert.match(composer, /composerActionButtons/);
-  assert.match(composer, /showStop &&/);
+  assert.match(composer, /disabled=\{!showStop \|\| stopping\}/);
   assert.match(composer, /showSend &&/);
   const styles = source("../../../shared/styles/sessions.css");
   // 动作区收进独立的 composer-actions 容器，不再靠 :has(> .composer-stop) 撑第三列。
@@ -91,7 +91,7 @@ test("分支 chip 点了必须有回答，哪怕答案是「没有改动」", ()
 test("输入框把补充、排队和停止期间的新消息交给显示的那一轮", () => {
   const live = { phase: "alive", runId: "r1" } as const;
   assert.deepEqual(composerTargets(live, false, false), {
-    send: { run_id: "r1", mode: "steer" }, queue: { run_id: "r1", mode: "next" },
+    send: { run_id: "r1", mode: "next" }, steer: { run_id: "r1", mode: "steer" },
   });
   assert.deepEqual(composerTargets(live, true, false), {});
   assert.deepEqual(composerTargets(live, true, true), { send: { run_id: "r1", mode: "after_stop" } });

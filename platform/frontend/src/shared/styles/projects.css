@@ -58,6 +58,31 @@
 .project-create-form textarea { resize: vertical; line-height: 1.45; }
 .project-create-form label > small { color: var(--color-fg-muted); font-size: var(--font-size-meta); line-height: 1.5; }
 .project-create-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 3px; }
+.runtime-version-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-meta);
+  overflow-wrap: anywhere;
+}
+.runtime-version-note button { flex-shrink: 0; }
+.runtime-update-dialog {
+  width: min(408px, calc(100vw - 32px));
+  margin: auto;
+  padding: 22px 24px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 16px;
+  color: var(--color-fg);
+  background: var(--color-bg-overlay);
+  box-shadow: var(--shadow-lg);
+  overflow-wrap: anywhere;
+}
+.runtime-update-dialog::backdrop { background: rgba(2, 8, 14, .42); }
+.runtime-update-dialog h2 { margin: 0 0 12px; }
+.runtime-update-dialog p { margin: 8px 0; color: var(--color-fg-muted); font-size: var(--font-size-label); line-height: 1.6; }
+.runtime-update-dialog .project-create-actions { margin-top: 20px; }
 .project-root-folder { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 13px; border: 1px solid var(--color-border); border-radius: 6px; }
 .project-root-folder legend { padding: 0 5px; color: var(--color-fg-muted); font-size: var(--font-size-label); font-weight: 550; }
 .project-create-form .project-root-option { display: flex; align-items: center; gap: 8px; }
@@ -94,6 +119,10 @@
 .project-run-row time { text-align: right; }
 @media (max-width: 850px) { .project-run-row { grid-template-columns: 8px minmax(120px, 1fr) minmax(90px, .7fr) 62px 14px; } .project-run-usage { display: none; } }
 @media (max-width: 560px) { .project-run-row { grid-template-columns: 8px minmax(0, 1fr) 60px 14px; } .project-run-state { display: none; } }
+
+/* Keep the composer in view when the shell has a model or update banner. */
+.app-main:has(> .project-shell) { display: flex; flex-direction: column; }
+.app-main > .project-shell { flex: 1; }
 
 /* Project shell */
 .project-shell {
