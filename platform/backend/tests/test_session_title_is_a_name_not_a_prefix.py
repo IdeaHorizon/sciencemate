@@ -80,9 +80,15 @@ def test_every_title_the_frontend_creates_sessions_with_is_a_placeholder():
 
     src = Path(__file__).resolve().parents[2] / "frontend" / "src"
     created = set()
-    for path in src.rglob("*.tsx"):
-        for zh, en in re.findall(r'create\.mutateAsync\(t\(\{ zh: "([^"]+)", en: "([^"]+)" \}\)\)',
-                                 path.read_text(encoding="utf-8")):
+    # 新建项目、侧栏和空项目共用同一个标题。也检查直接写在 mutation 里的标题。
+    phrase = r'\{\s*zh:\s*"([^"]+)",\s*en:\s*"([^"]+)"\s*,?\s*\}'
+    shared = re.compile(r"\bconst NEW_SESSION_TITLE\s*=\s*" + phrase)
+    inline = re.compile(r"\bcreate\.mutate(?:Async)?\(t\(" + phrase)
+    for path in src.rglob("*.ts*"):
+        if path.suffix not in {".ts", ".tsx"} or ".test." in path.name:
+            continue
+        source = path.read_text(encoding="utf-8")
+        for zh, en in shared.findall(source) + inline.findall(source):
             created.update({zh, en})
     assert created, "前端里一处新建会话都没扫到 —— 扫法该更新了"
     missing = created - PLACEHOLDER_SESSION_TITLES

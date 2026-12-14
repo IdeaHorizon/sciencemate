@@ -5,9 +5,7 @@ import os
 import subprocess
 import sys
 import time
-from pathlib import Path
 
-import pytest
 
 WORKER = """
 import asyncio, json, sys
@@ -51,19 +49,10 @@ asyncio.run(main())
 """
 
 
-@pytest.mark.parametrize("source", ["checkout", "payload"])
 def test_new_worker_admits_the_same_saved_candidate_without_replaying_effects(
-    tmp_path, monkeypatch, source
+    tmp_path, worker_root
 ):
-    root = Path(__file__).resolve().parents[1]
-    if source == "payload":
-        from scripts.package import build_server_bundle
-
-        interface = tmp_path / "interface"
-        interface.mkdir()
-        (interface / "index.html").write_text("completion recovery fixture")
-        monkeypatch.setattr(build_server_bundle, "DIST", tmp_path / "distribution")
-        root = build_server_bundle.stage("0.5.15", interface) / "harness"
+    root = worker_root
     script = tmp_path / "worker.py"
     script.write_text(WORKER)
     env = {**os.environ, "PYTHONPATH": str(root)}

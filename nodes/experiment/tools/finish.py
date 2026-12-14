@@ -1309,11 +1309,12 @@ def _delivery_and_evaluation(
     # A removed model interpretation is not a frozen requirement. Preserve
     # failed B facts and disclose the missing relevance proof without making
     # an old mistaken C association a new success gate.
-    failed_ids = {str(row.get("action_id")) for row in records
-                  if row.get("kind") == "action_settled" and
-                  (row.get("exit_code") not in (0, None) or row.get("fatal_signals"))}
     blocked_ids = {row.get("action") for row in merged["contradictions"]}
-    unbound_failures = sorted(failed_ids - blocked_ids)
+    unbound_failures = {
+        str(row["action_id"]): row.get("exit_code") for row in records
+        if row.get("kind") == "action_settled" and row.get("action_id") and row["action_id"] not in blocked_ids
+        and (row.get("exit_code") not in (0, None) or row.get("fatal_signals"))
+    }
     relevance_limitations = []
     advisory_failures = [c for c in evaluation.get("checks", [])
                          if c.get("source") == "model_interpretation" and not c.get("passed")]
@@ -1326,13 +1327,17 @@ def _delivery_and_evaluation(
             "frozen task conditions or certify scientific correctness. Do not rewrite correct "
             "research outputs merely to satisfy a checking method.")
     if unbound_failures:
-        relevance_limitations.append(
-            f"Historical failed actions remain in raw_results ({len(unbound_failures)}; "
-            f"examples: {', '.join(unbound_failures[:5])}). Their nonzero exits are not rewritten "
-            "by task acceptance; a valid delivered output does not mean its whole producing command succeeded. "
-            "A later check alone does not prove those failures unrelated or repaired: arbitrary shell read dependencies "
-            "are not observed. Mechanical provenance guarantees cover current explicit "
-            "objects and formal conditions; task coverage remains the model's interpretation.")
+        # Caller sees the sealed limitations, not necessarily the full ledger.
+        # Show actual command exits, including when no output was declared.
+        examples = ", ".join(
+            f"{aid} (exit {code})" if code not in (0, None) else f"{aid} (fatal signal)"
+            for aid, code in list(unbound_failures.items())[-5:]
+        )
+        relevance_limitations.insert(
+            0, f"Historical failed actions ({len(unbound_failures)}) include {examples}. "
+            "A passing check does not prove these failures unrelated or repaired. "
+            "See raw_results for the full execution history.",
+        )
     terminal_failures = [
         (nonce, job) for nonce, job in _ledger.project_jobs(records).items()
         if job.get("state") == "terminal"
@@ -1364,7 +1369,7 @@ def _delivery_and_evaluation(
         "contradictions": merged["contradictions"],
         "formal_input": formal_input,
         "limitations": list(dict.fromkeys([
-            *limitations, *authority_limitations, *lineage_limitations, *relevance_limitations,
+            *relevance_limitations, *limitations, *authority_limitations, *lineage_limitations,
             *([_task_verification.LIMITATION]
               if (evaluation.get("task_verification") or {}).get("checks") else []),
         ])),

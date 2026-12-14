@@ -407,19 +407,9 @@ def test_recovery_rejects_cross_run_identity_and_mutating_continuations(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("worker_source", ["checkout", "payload"])
 async def test_real_worker_death_and_new_process_resume_the_same_supervised_job(
-    tmp_path, bridge, monkeypatch, worker_source,
+    tmp_path, bridge, worker_root,
 ):
-    worker_root = AGENT.parent.parent
-    if worker_source == "payload":
-        from scripts.package import build_server_bundle
-
-        interface = tmp_path / "interface"
-        interface.mkdir()
-        (interface / "index.html").write_text("offline packaging fixture")
-        monkeypatch.setattr(build_server_bundle, "DIST", tmp_path / "distribution")
-        worker_root = build_server_bundle.stage("0.5.13", interface) / "harness"
     _, receipts = bridge
     state = state_at(tmp_path)
     selected = await execute(
@@ -750,7 +740,6 @@ async def test_a_blocking_wait_proves_later_calls_in_its_batch_were_not_dispatch
 async def test_an_unmanaged_unknown_external_effect_stops_without_repeating(tmp_path, monkeypatch):
     from core import tool_registry
     from core.agent_loop import load_messages_checkpoint
-    from core.conversation_store import UnconfirmedToolOutcome
 
     bootstrap()
     state = state_at(tmp_path)
@@ -783,7 +772,6 @@ async def test_an_unmanaged_unknown_external_effect_stops_without_repeating(tmp_
 @pytest.mark.asyncio
 async def test_an_old_result_with_a_reused_call_id_cannot_confirm_a_new_effect(tmp_path):
     from core.agent_loop import _persist_messages_checkpoint
-    from core.conversation_store import UnconfirmedToolOutcome
 
     bootstrap()
     state = state_at(tmp_path)

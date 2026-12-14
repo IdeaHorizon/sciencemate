@@ -1,7 +1,6 @@
 """Fail-fast-style checks for the experiment YAML contract."""
 from __future__ import annotations
 
-import pytest
 
 from pathlib import Path
 
@@ -155,23 +154,6 @@ def test_gpu_skill_stays_resolvable_after_leaving_yaml_skills():
     assert get_skill("gpu-hpc-porting") is not None
 
 
-@pytest.mark.skip(reason="v2 模型面：secondary 恢复/sediment/contract_audit 钩子退役，finish 为唯一收尾；v3 承接见 test_060_finish_predicate_and_closure.py")
-def test_recovery_runs_before_contract_audit():
-    """兜底记录必须先落地，contract_audit 才能看到它并按自动记录 fail-closed。
-
-    这个次序此前只写在注释里；顺序一旦被调换，审计会读到"没有 experiment_log"
-    而不是"只有自动记录"，两种结论的下游处理完全不同。
-    """
-    config = yaml.safe_load(
-        (Path(__file__).resolve().parents[1] / "harness.yaml").read_text(encoding="utf-8")
-    )
-    hooks = config["loop_hooks"]
-    assert hooks.index("secondary_experiment_log_recovery") < \
-        hooks.index("sediment_closure_advisor") < hooks.index("experiment_contract_audit")
-    assert {"resolve_prereg_hypotheses", "declare_inconclusive_verdict", "assess_sediment_candidate",
-            "declare_no_sediment", "preview_experiment_contract", "freeze_artifact"}.issubset(config["tools"])
-
-
 def test_turn_start_compat_entry_only_lists_turn_start_hooks():
     """兼容入口只跑 on_turn_start：放只有 on_end 的 hook 进去会被静默跳过。"""
     from nodes.experiment import hooks as experiment_hooks
@@ -253,15 +235,6 @@ def test_safe_execute_python_exposes_input_package_artifact_id():
     properties = _REGISTRY.tools["safe_execute_python"].parameters_schema["properties"]
     assert properties["input_package_artifact_id"]["type"] == "string"
     assert properties["requirements"]["type"] == "array"
-
-
-@pytest.mark.skip(reason="v2 模型面：route_step_id 已从 schema 删除；v3 承接见 test_060_s1d_no_route_authority.py / test_060_s1d_natural_flows.py")
-def test_safe_execution_tool_schemas_expose_route_step_id():
-    """A route gate cannot require a model argument that the tool schema hides."""
-    bootstrap(force=True)
-    for tool_name in ("safe_run_bash", "safe_execute_python"):
-        properties = _REGISTRY.tools[tool_name].parameters_schema["properties"]
-        assert properties["route_step_id"]["type"] == "string"
 
 
 def test_operation_completion_external_job_ref_uses_immutable_container_id():

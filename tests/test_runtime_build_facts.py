@@ -32,18 +32,12 @@ def test_worker_and_transcript_publish_the_same_execution_source(tmp_path):
         process.communicate(timeout=10)
 
 
-def test_relocated_distribution_worker_reports_its_payload_build(tmp_path, monkeypatch):
+def test_relocated_distribution_worker_reports_its_payload_build(packaged_worker):
     import os
     import subprocess
     import sys
 
-    from scripts.package import build_server_bundle
-
-    interface = tmp_path / "interface"
-    interface.mkdir()
-    (interface / "index.html").write_text("offline packaging fixture")
-    monkeypatch.setattr(build_server_bundle, "DIST", tmp_path / "distribution")
-    root = build_server_bundle.stage("0.5.13", interface) / "harness"
+    root = packaged_worker
     process = subprocess.Popen(
         [sys.executable, "-m", "platform_runtime", "--serve"],
         cwd=root,

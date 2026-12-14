@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -97,6 +98,27 @@ def read_workspace_catalogue(path: Path) -> dict | None:
     return data
 
 
+def workspace_relocation(
+    catalogue: dict, project: Path, worktrees: Path,
+) -> Callable[[str], str]:
+    """Map recorded addresses without changing the workspace or conversation they identify."""
+    old_project = Path(catalogue.get("project_root") or catalogue["workspaces"][PRIMARY]["path"])
+    old_worktrees = Path(catalogue.get("worktree_root") or worktrees)
+
+    def relocated(value: str) -> str:
+        path = Path(value)
+        for previous, current in ((old_worktrees, worktrees), (old_project, project)):
+            if path.is_relative_to(previous):
+                return str(current / path.relative_to(previous))
+        return str(path)
+
+    return relocated
+
+
+def _legacy_id(session_id: str) -> str:
+    return f"legacy-{session_id}"
+
+
 class WorkspaceCatalogue:
     def __init__(self, repository: GitProjectRepository, project_id: str):
         self.repository = repository
@@ -121,16 +143,9 @@ class WorkspaceCatalogue:
         # Addresses belong to this installation. A supported app-data move
         # rebases control paths; immutable research snapshots keep their original
         # source addresses as historical evidence.
-        old_root = Path(data.get("project_root") or data["workspaces"][PRIMARY]["path"])
         current_worktrees = self.repository._project_worktrees(self.project_id, catalogue=data)
-        old_worktrees = Path(data.get("worktree_root") or current_worktrees)
 
-        def relocated(value):
-            path = Path(value)
-            for previous, current in [(old_root, self.root), (old_worktrees, current_worktrees)]:
-                if previous != current and path.is_relative_to(previous):
-                    return str(current / path.relative_to(previous))
-            return str(path)
+        relocated = workspace_relocation(data, self.root, current_worktrees)
 
         sessions = data.get("sessions", {})
         if not isinstance(sessions, dict):
@@ -311,7 +326,7 @@ class WorkspaceCatalogue:
         for session_id, source, branch in self._legacy_worktrees():
             if not source.is_dir():
                 head = repo._git(self.root, "rev-parse", branch)
-                key = f"legacy-{session_id}"
+                key = _legacy_id(session_id)
                 repo._git(self.root, "update-ref", f"refs/research/archive/{session_id}/head", head)
                 data["workspaces"][key] = {
                     "id": key,
@@ -355,7 +370,7 @@ class WorkspaceCatalogue:
                 "-m",
                 (
                     f"research: preserve legacy index\n\nSession-ID: "
-                    f"{session_id}\nWorkspace-ID: legacy-{session_id}"
+                    f"{session_id}\nWorkspace-ID: {_legacy_id(session_id)}"
                 ),
             )
             repo._git(self.root, "update-ref", f"refs/research/archive/{session_id}/head", head)
@@ -373,7 +388,7 @@ class WorkspaceCatalogue:
             }
             snapshot_id = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
             _atomic_json(self.directory / "archive" / "snapshots" / f"{snapshot_id}.json", snapshot)
-            source_key = f"legacy-{session_id}"
+            source_key = _legacy_id(session_id)
             data["workspaces"][source_key] = {
                 "id": source_key,
                 "title": f"Preserved research: {session_id}",
@@ -489,11 +504,14 @@ class WorkspaceCatalogue:
                 paths.append(runtime)
 
     @staticmethod
-    def _legacy_runtime(source: Path) -> Path:
+    def _legacy_runtime_paths(source: Path) -> tuple[Path, Path]:
         from app.services.session_runtime_paths import session_runs_root
 
-        current = session_runs_root(source)
-        previous = source / ".research/cache/runs"
+        return session_runs_root(source), source / ".research/cache/runs"
+
+    @classmethod
+    def _legacy_runtime(cls, source: Path) -> Path:
+        current, previous = cls._legacy_runtime_paths(source)
         return current if current.is_dir() or not previous.is_dir() else previous
 
     def _adopt_knowledge(self, data: dict) -> None:
@@ -737,7 +755,7 @@ class WorkspaceCatalogue:
                         "reason": (
                             "Native evidence identity differs; continue in its preserved workspace"
                         ),
-                        "candidates": [{"workspace_id": "legacy-" + c[0]} for c in choices],
+                        "candidates": [{"workspace_id": _legacy_id(c[0])} for c in choices],
                     }
                 )
                 continue
@@ -747,7 +765,7 @@ class WorkspaceCatalogue:
                 changed.append(head.path)
             target.carry(
                 [r for r in store.rows() if r.get("id") == identity],
-                migration_source_workspace="legacy-" + session_id,
+                migration_source_workspace=_legacy_id(session_id),
             )
             changed.append(".research/ledger/records.jsonl")
         return list(dict.fromkeys(changed))
@@ -1061,6 +1079,62 @@ class WorkspaceCatalogue:
             _atomic_json(self.path, data)
             return binding
 
+    def matches_recorded_worktree(self, data: dict, session_id: str, recorded: Path) -> bool:
+        """Validate a bound session's historical Git address without changing its binding.
+
+        Adoption keeps the old checkout and its runs, while new writes use primary.
+        A later revision may have already recorded the new workspace in SQLite.
+        Only the catalogue that performed adoption can identify the previous address.
+        """
+        binding = data.get("sessions", {}).get(session_id)
+        if not binding:
+            return False
+        key = binding["workspace_id"]
+        workspace = data["workspaces"].get(key)
+        if (
+            data.get("project_id") != self.project_id
+            or not workspace
+            or workspace.get("id") != key
+        ):
+            return False
+        current = Path(workspace["path"]).resolve()
+        if key == PRIMARY and current != self.root.resolve():
+            return False
+        if recorded == current:
+            return True
+        if key != PRIMARY:
+            return False
+
+        source_id = _legacy_id(session_id)
+        source = data["workspaces"].get(source_id)
+        if (
+            not source
+            or source.get("unavailable")
+            or source.get("id") != source_id
+            or source.get("branch") != f"session/{session_id}"
+        ):
+            return False
+        snapshot = source.get("legacy_snapshot")
+        migration = data.get("migration")
+        sources = migration.get("sources") if isinstance(migration, dict) else None
+        if not isinstance(snapshot, str) or not snapshot or not isinstance(sources, list):
+            return False
+        if not any(
+            isinstance(entry, dict)
+            and entry.get("workspace_id") == source_id
+            and entry.get("snapshot") == snapshot
+            for entry in sources
+        ):
+            return False
+
+        origin = Path(source["path"])
+        if origin.resolve() != recorded:
+            return False
+        # Use the layout chosen at adoption. A chat may never have run, and
+        # creating or removing a directory afterwards must not change its owner.
+        runtime = Path(binding["runtime_path"]).resolve()
+        return any(runtime == path.resolve() for path in self._legacy_runtime_paths(origin))
+
     def workspace(self, session_id: str) -> dict:
         data = self.read()
         if data:
@@ -1075,7 +1149,7 @@ class WorkspaceCatalogue:
                     continue
                 path = Path((metadata / "gitdir").read_text().strip()).parent
                 return {
-                    "id": "legacy-" + session_id,
+                    "id": _legacy_id(session_id),
                     "path": str(path),
                     "branch": "session/" + session_id,
                     "base_commit": None,

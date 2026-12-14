@@ -103,7 +103,7 @@ def test_check_only_task_can_withdraw_an_unrelated_changed_debug_object(tmp_path
             assert raw["declared_deliverables"] == []
             assert next(row for row in clean["actions"] if row["action_id"] == producer)["exit_code"] == 7
             limitations = clean["delivery"]["limitations"]
-            assert any(producer in item and "does not prove" in item and "repaired" in item
+            assert any(producer in item and f"exit {failed['exit_code']}" in item
                        for item in limitations), limitations
             assert delivery_transaction.read_manifest(state) is not None
         finally:

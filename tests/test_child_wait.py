@@ -16,6 +16,7 @@ from coordinator_turn_fixture import settle
 import asyncio
 import json
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -87,7 +88,8 @@ def test_child_activity_sees_inflight_and_its_writes(tmp_path):
     _child_appends(d, 3)
     after = run_history.child_activity(tmp_path, project_id=None)
     assert after.total_bytes > before, "子节点在写 = 可观测"
-    assert after.quiet_seconds(time.time()) < 5.0
+    assert after.last_write_ns == (d / "transcript.jsonl").stat().st_mtime_ns
+    assert after.quiet_seconds(after.last_write_ns / 1e9) == 0
 
 
 def test_child_activity_ignores_finished_runs(tmp_path):
@@ -123,117 +125,69 @@ def test_no_inflight_child_means_no_waiting(tmp_path, monkeypatch):
     assert asyncio.run(chat_mod._wait_for_child_progress(st)) is None
 
 
+def _record_waits(monkeypatch, on_poll=None):
+    """Advance only the coordinator's clock. Run history and the event loop stay real."""
+    waits = []
+    now = time.time()
+
+    async def sleep(seconds):
+        nonlocal now
+        now += seconds
+        waits.append(seconds)
+        if on_poll:
+            on_poll()
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(chat_mod, "time", Mock(wraps=time, time=lambda: now))
+    monkeypatch.setattr(chat_mod, "asyncio", Mock(wraps=asyncio, sleep=sleep))
+    return waits
+
+
 def test_new_dispatch_is_never_blocked(tmp_path, monkeypatch):
-    """它刚起了新 run → 立刻给它下一轮，别把并行派发压在等待后面。
-
-    判据是**权威 run 状态**，不是文件指纹 —— 老版用指纹，结果把 orchestrator
-    自己的上下文压缩（会写 memory candidates）当成项目进展，等待阶梯被反复清零，
-    一分钟叫醒 4 次（E2E-4 实测）。
-    """
-    _fast(monkeypatch, first_budget=5.0)
     st = _state(tmp_path)
+    waits = _record_waits(monkeypatch)
     _inflight_child(st.root.parent)
-    asyncio.run(chat_mod._wait_for_child_progress(st))       # 建立基线
-    _inflight_child(st.root.parent, name="1785399999-newrun",
-                    node_type="experiment")                  # 又起一个
-    t0 = time.time()
+    asyncio.run(chat_mod._wait_for_child_progress(st))
+    _inflight_child(st.root.parent, name="1785399999-newrun", node_type="experiment")
     assert asyncio.run(chat_mod._wait_for_child_progress(st)) is None
-    assert time.time() - t0 < 0.3, "刚派发就该立刻拿到下一轮"
+    assert not waits
 
 
-def test_own_housekeeping_does_not_reset_the_wait(tmp_path, monkeypatch):
-    """orchestrator 自己写产物/压缩上下文**不算**项目进展，不该免掉等待。
-
-    这条正是 E2E-4 那个 bug 的反向断言。
-    """
-    _fast(monkeypatch, first_budget=0.4)
+@pytest.mark.parametrize("own_write", [False, True], ids=["quiet", "housekeeping"])
+@pytest.mark.parametrize("check_in", [None, 1800], ids=["default", "requested"])
+def test_only_the_requested_check_in_wakes_a_quiet_child(tmp_path, monkeypatch, own_write, check_in):
     st = _state(tmp_path)
     _inflight_child(st.root.parent)
-    asyncio.run(chat_mod._wait_for_child_progress(st))       # 建立基线
-    st.save_artifact("scratchpad", "note", "自己的上下文压缩产物", {})
-    t0 = time.time()
+    if check_in is not None:
+        st.hook_state["continuous_check_in_s"] = check_in
+    waits = _record_waits(monkeypatch)
+    asyncio.run(chat_mod._wait_for_child_progress(st))
+    if own_write:
+        st.save_artifact("scratchpad", "note", "自己的上下文压缩产物", {})
     w = asyncio.run(chat_mod._wait_for_child_progress(st))
-    assert w is not None, "自己的housekeeping 不该免掉等待"
-    assert time.time() - t0 >= 0.3, "该等还得等"
-
-
-def test_waits_while_child_works_then_wakes_on_finish(tmp_path, monkeypatch):
-    _fast(monkeypatch, first_budget=2.0)
-    st = _state(tmp_path)
-    d = _inflight_child(st.root.parent)
-
-    async def _go():
-        await chat_mod._wait_for_child_progress(st)          # 基线轮
-        async def _finish_soon():
-            await asyncio.sleep(0.15)
-            _finish_child(d, project_id=st.project_id)
-        task = asyncio.ensure_future(_finish_soon())
-        w = await chat_mod._wait_for_child_progress(st)
-        await task
-        return w
-
-    w = asyncio.run(_go())
-    assert w and w["woke_on"] == "children_finished"
-    assert w["waited_seconds"] < 1.5, "子节点一结束就该立刻醒，不等满预算"
-
-
-def test_silence_alone_never_wakes_the_model(tmp_path, monkeypatch):
-    """静默**不再**是唤醒理由 —— 它是信息的缺席，不是事件。
-
-    E2E-5b 实测：agent 明说 check_in=1800，静默规则却每 ~4 分钟把它叫起来一次
-    （5 次唤醒全是 child_went_quiet，平均间隔 236s）。两个机制在回答同一个问题
-    （"没事发生时多久叫一次"），必然打架 —— 当时的修法冲动是加一条优先级规则，
-    那是第四个补丁。删掉重复的那个才是根因。
-    """
-    _fast(monkeypatch, first_budget=0.4)
-    st = _state(tmp_path)
-    _inflight_child(st.root.parent)          # 建好就再也不写 → 一直静默
-    asyncio.run(chat_mod._wait_for_child_progress(st))   # 建立基线（不等）
-    w = asyncio.run(chat_mod._wait_for_child_progress(st))
-    assert w and w["woke_on"] == "check_in_elapsed", \
-        f"静默不该唤醒，实际 woke_on={w and w['woke_on']}"
-    assert w["waited_seconds"] >= 0.3, "该等满自己的预算"
-    # 静默作为**事实**仍要告诉它（供给事实，不替它判断）
+    assert w["woke_on"] == "check_in_elapsed"
+    assert sum(waits) == (check_in or chat_mod._CHILD_WAIT_DEFAULT_S)
     assert w["child_quiet_seconds"] is not None
 
 
-def test_agent_check_in_is_not_overridden_by_silence(tmp_path, monkeypatch):
-    """agent 说等 N 秒，静默不许把它提前叫起来 —— 它已经做过判断了。"""
-    _fast(monkeypatch, first_budget=0.05)
+@pytest.mark.parametrize("event", ["children_finished", "user_stopped"])
+def test_child_wait_ends_on_the_first_poll_with_new_information(tmp_path, monkeypatch, event):
     st = _state(tmp_path)
-    _inflight_child(st.root.parent)
-    st.hook_state["continuous_check_in_s"] = 1.0
-    asyncio.run(chat_mod._wait_for_child_progress(st))   # 基线
-    t0 = time.time()
-    w = asyncio.run(chat_mod._wait_for_child_progress(st))
-    assert time.time() - t0 >= 0.9, "agent 说 1 秒就该等够 1 秒"
-    assert w["woke_on"] == "check_in_elapsed"
+    child = _inflight_child(st.root.parent)
+    asyncio.run(chat_mod._wait_for_child_progress(st))
 
-
-def test_user_stop_interrupts_the_wait(tmp_path, monkeypatch):
-    """机械等待必须可打断，否则 /stop 要等 5 分钟才生效。"""
-    _fast(monkeypatch, first_budget=3.0)
-    st = _state(tmp_path)
-    d = _inflight_child(st.root.parent)
-
-    async def _go():
-        await chat_mod._wait_for_child_progress(st)
-        async def _keep_alive_then_stop():
-            for _ in range(5):
-                await asyncio.sleep(0.04)
-                _child_appends(d)
+    def interrupt():
+        if event == "children_finished":
+            _finish_child(child, project_id=st.project_id)
+        else:
+            _child_appends(child)
             st.hook_state["continuous_phase"] = "aborted"
-        task = asyncio.ensure_future(_keep_alive_then_stop())
-        w = await chat_mod._wait_for_child_progress(st)
-        await task
-        return w
 
-    w = asyncio.run(_go())
-    assert w and w["woke_on"] == "user_stopped"
-    assert w["waited_seconds"] < 2.0
+    waits = _record_waits(monkeypatch, interrupt)
+    w = asyncio.run(chat_mod._wait_for_child_progress(st))
+    assert w["woke_on"] == event
+    assert len(waits) == 1
 
-
-# ── E2E-4 回放：接在真路径上 ────────────────────────────────────────────────
 
 def test_replays_e2e4_busywait_no_longer_aborts(tmp_path, monkeypatch):
     """47 轮"检查 writing 进度"不再把 continuous 停掉。
@@ -340,22 +294,21 @@ def test_still_stops_when_nothing_is_running(tmp_path, monkeypatch):
 
 def test_agent_check_in_controls_how_long_we_wait(tmp_path, monkeypatch):
     """agent 说等多久就等多久 —— 框架不再写死阶梯。"""
-    _fast(monkeypatch, first_budget=0.05)
+    from core.session_driver import next_action
+
     st = _state(tmp_path)
     _inflight_child(st.root.parent)
-    cs = chat_mod.ChatState()
+    waits = _record_waits(monkeypatch)
 
     async def _go():
-        # 第一轮建立基线
-        await chat_mod._queue_continuous_followup(
-            st, cs, WAITING_REPLY, reason="turn_finished")
-        st.hook_state["continuous_check_in_s"] = 1
-        t0 = time.time()
-        await chat_mod._queue_continuous_followup(
-            st, cs, "在等。\nCONTINUOUS_STATUS: continue check_in=1",
-            reason="turn_finished")
-        return time.time() - t0
+        await next_action(st, WAITING_REPLY, reason="turn_finished")
+        waits.clear()
+        st.hook_state["continuous_check_in_s"] = 3600
+        return await next_action(st, WAITING_REPLY, reason="turn_finished")
 
-    elapsed = asyncio.run(_go())
-    assert elapsed >= 0.9, f"agent 说等 1 秒就该等够，实际 {elapsed:.2f}s"
-    assert st.hook_state["continuous_check_in_s"] == 1.0
+    action = asyncio.run(_go())
+    # The driver returns a separate delay for follow-up delivery.
+    assert action.kind == "prompt"
+    assert action.waited["woke_on"] == "check_in_elapsed"
+    assert sum(waits) == action.waited["waited_seconds"] == 3600
+    assert st.hook_state["continuous_check_in_s"] == 3600

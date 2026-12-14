@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
@@ -34,16 +35,30 @@ import pytest
 from tests.repository_sources import REPO_ROOT, RepositorySourcesUnavailable, source_files
 
 
-def _ignored(relative: str) -> bool:
-    return subprocess.run(
-        ["git", "check-ignore", "-q", relative],
-        cwd=REPO_ROOT, capture_output=True, check=False,
-    ).returncode == 0
+def _ignored(repo, paths):
+    # One Git invocation, even for a large tree. NUL preserves tabs, spaces and newlines.
+    result = subprocess.run(
+        ["git", "check-ignore", "--stdin", "-z"], cwd=repo, capture_output=True,
+        input=b"".join(os.fsencode(path) + b"\0" for path in paths),
+    )
+    if result.returncode not in (0, 1):  # matches / no matches
+        result.check_returncode()
+    return [os.fsdecode(item) for item in result.stdout.split(b"\0") if item]
+
+
+def test_ignore_check_preserves_path_boundaries_and_git_errors(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("dist/\n", encoding="utf-8")
+    ignored = "dist/空 格\nname.py"
+    assert _ignored(tmp_path, ["app/main.py", ignored]) == [ignored]
+    assert not _ignored(tmp_path, ["app/main.py"])
+    with pytest.raises(subprocess.CalledProcessError):
+        _ignored(tmp_path, ["../outside.py"])
 
 
 def test_nothing_git_ignores_is_in_the_corpus():
     """`dist/`、`.venv/`、随包解释器、`.app` 产物 —— 一条规则全覆盖。"""
-    offenders = [str(rel) for rel, _text in source_files("*.py") if _ignored(str(rel))]
+    offenders = _ignored(REPO_ROOT, (rel.as_posix() for rel, _text in source_files("*.py")))
     assert not offenders, (
         "语料里混进了被 git ignore 的文件：" + ", ".join(offenders[:5])
         + "\n排除规则只该有一份（.gitignore）。"

@@ -1,15 +1,5 @@
-"""v1.5 refine 测试：curator_scan + update_memory 调度器。
-
-合并掉的 9 个工具（5 删 + 4 合到 curator_scan + 3 合到 update_memory）的
-覆盖测试。原工具的 Python helper 内部仍存在，确保新调度器能正确转发。
-"""
-from __future__ import annotations
-
+"""Curator scan dispatch and argument validation."""
 import pytest
-
-from core.state import State
-
-# ── v1.5 refine: curator_scan + update_memory 测试 ───────────────────────────
 
 
 @pytest.mark.asyncio
@@ -53,73 +43,3 @@ async def test_curator_scan_dispatches_stale_dead_end(tmp_path):
     res = await execute_tool("curator_scan", state,
                              scan_type="stale_dead_end", days=30)
     assert res["status"] == "success"
-
-
-@pytest.mark.skip(reason=(
-    "v2.0：update_memory tool 已删除（v2.1 4-kind memory 退役）。"
-    "替代：write_memory_topic（curator）/ add_memory_candidate（agent）。"
-))
-@pytest.mark.asyncio
-async def test_update_memory_unknown_action_returns_list(tmp_path):
-    from core.bootstrap import bootstrap
-    bootstrap()
-    from core.tool_registry import execute as execute_tool
-    from core.state import State
-    state = State.new(node_type="literature", base_dir=tmp_path,
-                      project_id="p_um")
-    res = await execute_tool("update_memory", state,
-                             memory_id="mem_x", action="bogus",
-                             reasoning="testing unknown action")
-    assert res["status"] == "error"
-    assert "available_actions" in res
-
-
-@pytest.mark.skip(reason="v2.0: update_memory tool 已删除（同上）。")
-@pytest.mark.asyncio
-async def test_update_memory_promote_requires_target(tmp_path):
-    from core.bootstrap import bootstrap
-    bootstrap()
-    from core.tool_registry import execute as execute_tool
-    from core.state import State
-    state = State.new(node_type="literature", base_dir=tmp_path,
-                      project_id="p_um")
-    res = await execute_tool("update_memory", state,
-                             memory_id="mem_x", action="promote",
-                             reasoning="testing missing target")
-    assert res["status"] == "error"
-    assert "target" in res["error"]
-
-
-@pytest.mark.skip(reason="v2.0: update_memory tool 已删除（同上）。")
-@pytest.mark.asyncio
-async def test_update_memory_supersede_requires_target(tmp_path):
-    from core.bootstrap import bootstrap
-    bootstrap()
-    from core.tool_registry import execute as execute_tool
-    from core.state import State
-    state = State.new(node_type="literature", base_dir=tmp_path,
-                      project_id="p_um")
-    res = await execute_tool("update_memory", state,
-                             memory_id="mem_x", action="supersede",
-                             reasoning="testing missing target")
-    assert res["status"] == "error"
-    assert "target" in res["error"]
-
-
-@pytest.mark.skip(reason="v2.0: update_memory tool 已删除（同上）。")
-@pytest.mark.asyncio
-async def test_update_memory_archive_no_target_ok(tmp_path):
-    """archive 不需要 target —— 应该 dispatch 到 _archive_memory（会因 memory_id
-    不存在报别的 error，但已经过了 action validation）。"""
-    from core.bootstrap import bootstrap
-    bootstrap()
-    from core.tool_registry import execute as execute_tool
-    from core.state import State
-    state = State.new(node_type="literature", base_dir=tmp_path,
-                      project_id="p_um")
-    res = await execute_tool("update_memory", state,
-                             memory_id="mem_nonexist", action="archive",
-                             reasoning="testing archive path no target")
-    # archive dispatch 成功，但内部因 memory_id 不存在仍可能 error
-    # 关键是 not "available_actions" / not "target" error
-    assert "available_actions" not in res

@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Plus, X } from "lucide-react";
+import { useAuth } from "@/features/auth";
 import { ProjectsList } from "@/features/projects";
 import { WhereItLives } from "@/features/projects/WhereItLives";
 import { ProjectRootFolder } from "@/features/projects/ProjectRootFolder";
@@ -31,6 +32,7 @@ function ProjectsContent() {
   const t = useT();
   const router = useRouter();
   const query = useSearchParams();
+  const { ready } = useAuth();
   const shouldCreate = query.get("create") === "1";
   const createProject = useCreateProject();
   const [open, setOpen] = useState(false);
@@ -39,7 +41,7 @@ function ProjectsContent() {
   const [form, setForm] = useState(INITIAL_FORM);
   const runtime = useProjectRuntime(open ? form.home : "");
   const invalidMode = runtime.unsupported && form.operation_mode === "unattended";
-  const blocked = runtime.checking || runtime.updating || invalidMode;
+  const blocked = !ready || runtime.checking || runtime.updating || invalidMode;
 
   useEffect(() => {
     if (shouldCreate) setOpen(true);
@@ -63,7 +65,8 @@ function ProjectsContent() {
     if (!created) return;
     setForm(INITIAL_FORM);
     setOpen(false);
-    router.push(`/projects/${created.id}/chat`);
+    if (shouldCreate) router.replace(created.href);
+    else router.push(created.href);
   };
 
   return (
@@ -93,7 +96,7 @@ function ProjectsContent() {
         <div className="project-create-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) dismiss(); }}>
           <section className="project-create-panel" role="dialog" aria-modal="true" aria-labelledby="new-project-title">
             <header>
-              <div><span>{t({ zh: "研究工作区", en: "Research workspace" })}</span><h2 id="new-project-title">{t({ zh: "新建项目", en: "New project" })}</h2><p>{t({ zh: "填好名称就可以创建，研究方向和背景之后也可以在会话里告诉助手。", en: "A name is all you need. You can tell the assistant about the research direction in a session later." })}</p></div>
+              <div><span>{t({ zh: "研究工作区", en: "Research workspace" })}</span><h2 id="new-project-title">{t({ zh: "新建项目", en: "New project" })}</h2><p>{t({ zh: "只需填写项目名称。创建后会自动打开第一个会话。", en: "Only a project name is required. Your first session will open automatically." })}</p></div>
               <button type="button" onClick={dismiss} aria-label={t({ zh: "关闭", en: "Close" })}><X size={16} /></button>
             </header>
             <form className="project-create-form" onSubmit={submit}>

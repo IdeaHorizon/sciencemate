@@ -200,7 +200,8 @@ def test_zero_exit_with_fatal_evidence_still_taints_its_current_output(tmp_path)
     assert any(row.get("name") == "fatal_signal" for row in result["contradictions"])
 
 
-def test_explicit_normal_exit_requirement_is_not_waived_by_valid_output(tmp_path):
+@pytest.mark.parametrize("retain_object", [True, False], ids=["explicit-object", "object-omitted"])
+def test_explicit_normal_exit_requirement_is_not_waived_by_valid_output(tmp_path, retain_object):
     def required(state):
         events = ledger.ledger_dir(state) / "events.jsonl"
         program = (
@@ -230,6 +231,7 @@ def test_explicit_normal_exit_requirement_is_not_waived_by_valid_output(tmp_path
 
     result = asyncio.run(finish._finish(
         state, outcome="success", summary="The output content is correct.",
+        deliverables=[{"path": "runtime/result.dat"}] if retain_object else None,
     ))
 
     assert result["status"] == "success_unsupported", result

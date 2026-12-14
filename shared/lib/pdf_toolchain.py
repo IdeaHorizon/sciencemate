@@ -68,7 +68,8 @@ def _article_probe(language: str) -> str:
 Text and formula $\int_0^1 e^x\,\mathrm{d}x=e-1$, citation\cite{probe}.
 \texttt{Code} and \textbf{\texttt{bold code}}.
 \textit{\texttt{Italic code}} and \textbf{\textit{\texttt{bold italic code}}}.
-\begin{figure}[H]\centering\includegraphics[width=1cm]{probe-figure.pdf}\caption{Probe}\end{figure}
+\begin{figure}[H]\centering\includegraphics[width=1cm]{probe-figure.pdf}
+\caption{Probe with \emph{italic text} and \textbf{\emph{bold italic text}}}\end{figure}
 """
     if language == "zh":
         body += "中文正文。\n"

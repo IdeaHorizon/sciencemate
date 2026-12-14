@@ -340,8 +340,8 @@ def find_the_bundled_tectonic() -> Path | None:
     """随包分发的 tectonic（LaTeX 引擎）在哪。
 
     Windows 上没有任何 LaTeX（pdflatex/latexmk/MiKTeX 全无），而
-    `shared.tools.library.latex._resolve_compiler` 只从 PATH 上找
-    (`shutil.which("latexmk")` → `shutil.which("tectonic")`)。所以随包那份
+    `shared.tools.library.latex._resolve_compiler` 在 Windows 上通过 PATH 发现工具
+    （优先 latexmk 和原生引擎，最后才用 tectonic）。所以随包那份
     tectonic 若不在 PATH 上就等于不存在 —— 装完的应用发一个真课题、走到 writing
     出 .tex，编译那一步就找不到编译器、出不了 PDF。「装得上就能出 PDF」的最后
     一块。
@@ -461,7 +461,7 @@ def describe_environment() -> list[tuple[str, str]]:
         except Exception as exc:  # noqa: BLE001 - 报不出就如实说，不拦 doctor
             facts.append(("model shell", f"(unresolved — {exc})"))
         # PDF 引擎：问编译时问的**同一个函数**（``latex._resolve_compiler``，latexmk 优先、
-        # 缺则 tectonic；随包那份已由 prepare_the_environment 放上 PATH）。这里曾经自己排
+        # 其次是原生引擎，最后是随包 tectonic）。这里曾经自己排
         # 「随包 tectonic → latexmk → tectonic」：装了 MiKTeX 的机器上 doctor 说 tectonic、
         # 编译用的却是 latexmk。这一行只说**会用哪个文件**；能不能真出 PDF 看下面的「pdf」。
         try:

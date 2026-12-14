@@ -111,24 +111,7 @@ def test_a_run_without_prereg_trouble_gets_no_briefing(tmp_path):
     assert _briefing(State.new("experiment", tmp_path)) is None
 
 
-@pytest.mark.skip(reason="v2 模型面：turn_one_briefing 退役，turn 1 由 experiment_v3_bootstrap 出一页事实；v3 承接见 test_turn_one_briefing.py（v3 形状）")
-def test_the_prereg_briefing_hook_is_wired_into_the_harness():
-    # K11 起经 turn_one_briefing 合并注入（与其他开局提示拼成一条）。
-    config = yaml.safe_load((_NODE / "harness.yaml").read_text(encoding="utf-8"))
-    assert "turn_one_briefing" in config["loop_hooks"]
-    assert ("prereg_binding_briefing", hooks._prereg_binding_briefing_on_turn_start) in (
-        hooks._TURN_ONE_BRIEFING_PARTS)
-
-
 # ── K3 不再要求模型手动声明 envelope；不改判 scope；探索性科学写法 ───────────
-
-
-@pytest.mark.skip(reason="v2 模型面：无 classify/改判 scope；v3 承接见 test_060_run_bootstrap.py（scope 由 bootstrap 派生）")
-def test_the_rules_no_longer_ask_for_a_manual_envelope_declaration():
-    rules = _rules()
-    assert "declare_execution_envelope(assurance_class" not in rules
-    assert "改判为 operation" in rules
-    assert "探索性、无 prereg" in rules
 
 
 def test_the_scientific_results_skill_describes_an_exploratory_run():

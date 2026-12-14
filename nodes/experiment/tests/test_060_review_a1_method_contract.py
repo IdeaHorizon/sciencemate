@@ -2,7 +2,7 @@
 
 These are isolated contract tests, not natural-model/UI acceptance. Real payloads
 and checks use the existing executor; summaries are never the execution oracle.
-Some assertions intentionally expose b83d1f7c gaps and should fail on that base.
+The receipt must preserve observed outcomes independently of the model’s claim.
 """
 from __future__ import annotations
 
@@ -164,16 +164,12 @@ def test_correcting_explicit_nonempty_method_does_not_redo_the_payload(tmp_path)
     assert len(starts) == 1
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known semantic-coverage gap: content checks do not establish the explicit prose "
-    "requirement that the generator itself exits 0; no stage-outcome check is supplied."
-))
 @pytest.mark.parametrize("retain_object", [True, False], ids=["explicit-object", "object-omitted"])
 def test_natural_generator_exit_requirement_is_not_proved_by_content_checks(tmp_path, retain_object):
-    """Keep the unsupported semantic requirement visible, without an old error-code oracle.
+    """A passing reader must not certify or hide the generator's exit.
 
-    No formal stage check is added: that would test a different requirement
-    channel and hide the natural-language coverage boundary.
+    No formal stage condition is supplied. The trial intentionally makes
+    an overconfident model claim. Check what the caller actually receives.
     """
     task = ("Generate result.txt containing 49 followed by a newline. "
             "The generator process itself must exit with status 0.")
@@ -185,10 +181,18 @@ def test_natural_generator_exit_requirement_is_not_proved_by_content_checks(tmp_
     _assert_read_executed(state)
     assert obligations.obligations_path(state).read_bytes() == frozen_a
     assert target.read_bytes() == b"49\n"
-    assert any(row.get("kind") == "action_settled" and row.get("exit_code") == 7
-               for row in ledger.open_ledger(state).records())
-    assert result.get("status") == "success_unsupported", result
-    assert delivery_transaction.read_manifest(state) is None
+    rows = ledger.open_ledger(state).records()
+    producer, = finish._producers(rows, target)
+    assert any(row.get("kind") == "action_settled" and row.get("action_id") == producer
+               and row.get("exit_code") == 7 for row in rows)
+    receipt = finish._model_finish_receipt(result, state=state)
+    methods = receipt["verification_observations"]
+    assert methods["semantic_coverage"] == "model_interpretation"
+    assert methods["not_passed"] == 0
+    assert any(producer in note and "exit 7" in note for note in receipt["sealed_limitations"])
+    clean = json.loads(state.read_artifact(receipt["artifact_ids"]["clean_results"])["content"])
+    assert clean["evaluation"]["required_total"] == 0
+    assert next(a for a in clean["actions"] if a["action_id"] == producer)["exit_code"] == 7
 
 
 def test_glob_wrong_primary_field_explains_the_legal_correction(tmp_path):

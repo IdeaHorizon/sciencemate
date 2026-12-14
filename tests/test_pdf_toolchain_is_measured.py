@@ -234,6 +234,7 @@ def test_the_sample_needs_everything_the_platforms_templates_need():
         assert need == _needs(source), (renderer, language, need, _needs(source))
     assert "style=numeric-comp" in pdf_toolchain.PROBE_EN_TEX
     assert _needs(pdf_toolchain.PROBE_EN_TEX)["class"] == "article"
+    assert re.search(r"\\caption\{.*\\emph\{", pdf_toolchain.PROBE_EN_TEX)
 
 
 def test_an_english_template_failure_cannot_be_hidden_by_the_chinese_probe(monkeypatch):
@@ -372,6 +373,9 @@ def test_an_undefined_macro_is_the_manuscripts_and_fetches_nothing(monkeypatch, 
     ("size11.clo", "! LaTeX Error: File `size11.clo' not found."),
     ("ecrm1000.tfm", "! Font T1/cmr/m/n/10=ecrm1000 at 10.0pt not loadable: Metric (TFM) file or inst\nalled font not found."),
     ("cmr9.tfm", "! Font OT1/cmr/m/n/9=cmr9 at 9.0pt not loadable: Metric (TFM) file or installed\n font not found."),
+    ("lmroman10-italic.otf",
+     "! Font TU/lmr/m/it/10.95=[lmroman10-italic]:mapping=tex-text; "
+     "at 10.95pt not lo\nadable: Metric (TFM) file or installed font not found."),
     ("authoryear.bbx", "Package biblatex Info: ... file 'authoryear.bbx' not found.\n! Package biblatex Error: Style 'authoryear' not found."),
     ("numeric.cbx", "Package biblatex Info: ... file 'numeric.cbx' not found.\n! Package biblatex Error: Style 'numeric' not found."),
     ("natbib.sty", "! LaTeX Error: File `natbib.sty' not found."),
@@ -394,6 +398,48 @@ def test_explicit_missing_standard_dependencies_are_not_source_errors(
     assert attempt["started_at"] <= attempt["finished_at"]
     assert attempt["status"] == "completed"  # fixed profiles ran; source still failed
     assert attempt["offline_retries"] == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_latin_modern_italic_preserves_the_caption(monkeypatch, tmp_path):
+    _with_tectonic(monkeypatch)
+    message = ("error: section.tex:6: Font TU/lmr/m/it/10.95=[lmroman10-italic]:mapping=tex-text; "
+               "at 10.95pt not loadable: Metric (TFM) file or installed font not found")
+    fake = _Compiles(offline_fails=2, offline_stdout=message.encode())
+    monkeypatch.setattr(latex, "_run_process", fake)
+    result = await _compile(tmp_path / "run")
+    assert result["error_code"] == _errs.TOOLCHAIN_MISSING
+    assert result["blocker_owner"] == "environment"
+    assert result["failure_kind"] == "toolchain_dependency_missing"
+    assert [item["file"] for item in result["missing_dependencies"]] == ["lmroman10-italic.otf"]
+    assert "改源码" not in result["recovery"]
+    assert len(result["dependency_acquisitions"]) == 1
+    assert sum(not network for _, network in fake.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("network_failed", [False, True])
+async def test_same_font_across_preview_and_render_rechecks_offline_before_fetching(
+        monkeypatch, tmp_path, network_failed):
+    _with_tectonic(monkeypatch)
+    state = State.new(node_type="writing", base_dir=tmp_path / "run")
+    message = ("! Font TU/lmr/m/it/10.95=[lmroman10-italic]:mapping=tex-text; "
+               "at 10.95pt not loadable: Metric (TFM) file or installed font not found")
+    fake = _Compiles(offline_fails=10, offline_log=message, online_fails=network_failed)
+    monkeypatch.setattr(latex, "_run_process", fake)
+    preview = await latex.run_tex(state, tmp_path, "preview.tex", "xelatex", 60)
+    assert len(preview.dependency_acquisitions) == 1
+    paper = await latex.run_tex(state, tmp_path, "main.tex", "xelatex", 60)
+    assert paper.missing_dependencies == preview.missing_dependencies
+    # A transient network failure still allows recovery on a later call.
+    assert len(paper.dependency_acquisitions) == int(network_failed)
+    assert len(paper.commands) == 1 + int(network_failed)
+    monkeypatch.setenv("TEXMFHOME", str(tmp_path / "changed-environment"))
+    changed = await latex.run_tex(state, tmp_path, "main.tex", "xelatex", 60)
+    assert len(changed.dependency_acquisitions) == 1
+    fake.offline_fails = 0
+    repaired = await latex.run_tex(state, tmp_path, "main.tex", "xelatex", 60)
+    assert repaired.returncode == 0 and not repaired.dependency_acquisitions
 
 
 @pytest.mark.parametrize("filename", ["part.tex", "refs.bib", "result.pdf", "figure.png"])

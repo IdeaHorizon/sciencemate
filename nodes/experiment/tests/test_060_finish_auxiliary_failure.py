@@ -77,7 +77,8 @@ def test_report_error_and_required_computation_are_judged_separately(tmp_path, s
         raw = json.loads(state.read_artifact(result["artifact_ids"]["raw_results"])["content"])
         assert any(r.get("kind") == "action_settled" and r.get("action_id") == payloads[1]["action_id"]
                    and r.get("exit_code") == 2 for r in raw["ledger_records"])
-        assert any("nonzero exits" in text for text in result["delivery"]["limitations"])
+        assert any(payloads[1]["action_id"] in text and f"exit {reported['returncode']}" in text
+                   for text in result["delivery"]["limitations"])
     else:
         assert result["status"] == "success_unsupported", result
         gap = next(g for g in result["gaps"] if g.get("obligation") == "computation_completed")

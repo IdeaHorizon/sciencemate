@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from pid_fixture import sleeping_child, started_pid
+
 from shared.lib import process_control
 from shared.lib.cancellable_subprocess import spawn_and_wait
 
@@ -15,9 +17,7 @@ async def test_task_cancellation_reaps_its_process_before_propagating(
     tmp_path, monkeypatch, managed,
 ):
     marker = tmp_path / "pid"
-    args = (sys.executable, "-c",
-            "import os,time;from pathlib import Path;"
-            f"Path({str(marker)!r}).write_text(str(os.getpid()));time.sleep(60)")
+    args = (sys.executable, "-c", sleeping_child(marker))
     events = []
     if managed:
         from core import isolation
@@ -45,10 +45,7 @@ async def test_task_cancellation_reaps_its_process_before_propagating(
         cwd=str(tmp_path), writable_roots=[tmp_path] if managed else None))
     pid = None
     try:
-        async with asyncio.timeout(5):
-            while not marker.exists():
-                await asyncio.sleep(0.01)
-        pid = int(marker.read_text())
+        pid = await started_pid(marker, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

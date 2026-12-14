@@ -294,7 +294,10 @@ def test_broken_cmake_cannot_claim_success_but_can_finish_failed(tmp_path: Path)
         )
     )
     assert failed["status"] == "success" and failed["outcome"] == "failed", failed
-    assert any("Historical failed actions" in item for item in failed["delivery"]["limitations"])
+    build_action, = (r for r in ledger.open_ledger(state).records()
+                     if r.get("kind") == "action_started" and r.get("tool") == "safe_run_bash")
+    assert any(build_action["action_id"] in item and f"exit {executed['returncode']}" in item
+               for item in failed["delivery"]["limitations"])
     _assert_frozen_triplet(state, failed)
     audit = contract_audit.audit_experiment_delivery(state)
     assert audit["passed"] is True and audit["outcome"] == "failed", audit

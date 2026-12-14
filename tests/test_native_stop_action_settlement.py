@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+from pid_fixture import sleeping_child, started_pid
+
 from core import isolation
 from core.state import State
 from nodes.experiment.tools import ledger, safe_bash
@@ -43,9 +45,7 @@ async def test_stop_reaps_payload_and_descendant_before_action_is_settled(
         "import os,subprocess,sys,time\n"
         "from pathlib import Path\n"
         "Path('parent.pid').write_text(str(os.getpid()))\n"
-        "subprocess.Popen([sys.executable,'-I','-c',"
-        "\"import os,time;from pathlib import Path;"
-        "Path('child.pid').write_text(str(os.getpid()));time.sleep(60)\"])\n"
+        f"subprocess.Popen([sys.executable,'-I','-c',{sleeping_child('child.pid')!r}])\n"
         "time.sleep(60)\n",
         encoding="utf-8",
     )
@@ -61,11 +61,8 @@ async def test_stop_reaps_payload_and_descendant_before_action_is_settled(
     )
     pids = []
     try:
-        async with asyncio.timeout(15):
-            while not (work / "child.pid").exists() and not task.done():
-                await asyncio.sleep(0.02)
-        assert (work / "child.pid").exists(), await task
-        pids = [int((work / name).read_text()) for name in ("parent.pid", "child.pid")]
+        child = await started_pid(work / "child.pid", task)
+        pids = [int((work / "parent.pid").read_text()), child]
         if how == "signal":
             _test_cancellation.execution_for(state).interrupt({"reason": "test stop", "requested_by": "test"})
             result = await asyncio.wait_for(task, 10)

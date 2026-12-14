@@ -137,3 +137,35 @@ def research_under_way(monkeypatch):
     import chat as chat_mod
 
     monkeypatch.setattr(chat_mod, "_nothing_to_continue", lambda state: None)
+
+
+@pytest.fixture(scope="session")
+def packaged_worker(tmp_path_factory, request):
+    """Build one real server payload per pytest session, including across local xdist workers.
+
+    Only the code tree is shared. Each subprocess still gets its test's home,
+    runs and data. Publish by rename so a dead builder cannot leave a partial tree.
+    """
+    from scripts.package import build_server_bundle
+    from shared.lib.filelock import exclusive
+
+    base = tmp_path_factory.getbasetemp()
+    if hasattr(request.config, "workerinput"):
+        base = base.parent
+    payload = base / "server-payload"
+    with exclusive(base / "build-payload.lock"):
+        if not payload.exists():
+            with tempfile.TemporaryDirectory(dir=base) as scratch, pytest.MonkeyPatch.context() as patch:
+                interface = Path(scratch) / "interface"
+                interface.mkdir()
+                (interface / "index.html").write_text("offline packaging fixture")
+                patch.setattr(build_server_bundle, "DIST", Path(scratch))
+                build_server_bundle.stage("0.5.13", interface).rename(payload)
+    return payload / "harness"
+
+
+@pytest.fixture(params=["checkout", "payload"])
+def worker_root(request):
+    if request.param == "checkout":
+        return Path(__file__).resolve().parents[1]
+    return request.getfixturevalue("packaged_worker")

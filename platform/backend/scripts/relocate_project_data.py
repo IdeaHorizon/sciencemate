@@ -12,7 +12,7 @@
    repair，两边互相指着不存在的路径，`git status` 当场就废。
 3. 改写 `sessions.git_worktree_path`：它是"数据当时放在哪"的证据，也是启动闸
    的判据。不改写 = 下次启动照样被拦。
-4. 复核：搬完后按新根逐条现算 `session_path()`，全部落在实处才算成功。
+4. 复核：搬完后按新根逐条核对原有工作区地址，全部落在实处才算成功。
 
 用户自选的 Root Folder 保持原位；只把地址索引带到新的应用数据根。
 
@@ -32,7 +32,8 @@ from sqlalchemy import text
 
 from app.database import get_session_factory
 from app.services.project_locations import ProjectLocations
-from app.services.project_repository import get_project_repository, GitProjectRepository
+from app.services.project_repository import GitProjectRepository, get_project_repository
+from app.services.research_workspaces import workspace_relocation
 
 LAYOUT = (("project-repositories", "repositories"), ("project-worktrees", "worktrees"))
 
@@ -187,6 +188,7 @@ async def main() -> None:
     mode = "执行中" if args.apply else "（dry-run，加 --apply 才动手）"
     print(f"\n涉及 {len(projects)} 个 Project。{mode}")
 
+    relocations = {}
     for project_id in projects:
         source_roots = {
             str(Path(p).parent.parent) for _, pid, p in recorded if pid == project_id
@@ -203,13 +205,15 @@ async def main() -> None:
                         print(line)
             if args.apply:
                 repository = target_root / "project-repositories" / old_repository.name
+                moved_worktrees = target_root / "project-worktrees" / old_worktrees.name
+                relocations[project_id] = workspace_relocation(data, repository, moved_worktrees)
                 result = _run("git", "-C", str(repository), "worktree", "list", "--porcelain")
                 for row in result.stdout.splitlines():
                     if not row.startswith("worktree "):
                         continue
                     old = Path(row.removeprefix("worktree "))
                     if old.is_relative_to(old_worktrees):
-                        moved = target_root / "project-worktrees" / old_worktrees.name / old.relative_to(old_worktrees)
+                        moved = moved_worktrees / old.relative_to(old_worktrees)
                         if moved.is_dir():
                             repaired = _run("git", "-C", str(repository), "worktree", "repair", str(moved))
                             if repaired.returncode:
@@ -249,12 +253,16 @@ async def main() -> None:
         print("\n（dry-run 结束，什么都没动。）")
         return
 
-    mapping = {
-        session_id: (path if project_id in custom_roots else
-                     str(GitProjectRepository(target_root / "project-repositories", target_root / "project-worktrees").session_path(project_id, session_id))
-                     if project_id in modern else str(_relocated(target_root, path)))
-        for session_id, project_id, path in recorded
-    }
+    # Relocate the same evidence as the catalogue. Looking up session_path()
+    # here would silently replace an adopted checkout with today's primary.
+    mapping = {}
+    for session_id, project_id, path in recorded:
+        if project_id in custom_roots:
+            mapping[session_id] = path
+        elif project_id in relocations:
+            mapping[session_id] = relocations[project_id](path)
+        else:
+            mapping[session_id] = str(_relocated(target_root, path))
     changed = await _rewrite(mapping)
     print(f"\n已改写 {changed} 行 sessions.git_worktree_path")
 

@@ -118,6 +118,8 @@ export function useSessionMutations(projectId: string) {
   const queryClient = useQueryClient();
   const t = useT();
   const invalidate = () => queryClient.invalidateQueries({ queryKey: qk.sessionsPrefix(projectId) });
+  // A removed session can no longer answer detail, message or workspace queries.
+  const invalidateList = () => queryClient.invalidateQueries({ queryKey: qk.sessions(projectId), exact: true });
   const invalidateRevisionState = () => Promise.all([
     invalidate(),
     queryClient.invalidateQueries({ queryKey: qk.artifacts(projectId) }),
@@ -137,7 +139,8 @@ export function useSessionMutations(projectId: string) {
     // 空会话是被**删掉**的，不是归档 —— 后端在 outcome 里说了做了哪一件，
     // 这里照着讲。两种结果讲同一句话，人会以为它还躺在归档里。
     onSuccess: (result) => {
-      void invalidate();
+      if (result.outcome === "deleted") void invalidateList();
+      else void invalidate();
       pushSuccess(result.outcome === "deleted"
         ? t({ zh: "空会话已删除", en: "Empty session deleted" })
         : t({ zh: "会话已归档", en: "Session archived" }));
@@ -164,7 +167,7 @@ export function useSessionMutations(projectId: string) {
   const remove = useMutation({
     mutationFn: (sessionId: string) => deleteProjectSession(projectId, sessionId, true),
     onSuccess: () => {
-      void invalidate();
+      void invalidateList();
       pushSuccess(t({ zh: "会话已永久删除", en: "Session permanently deleted" }));
     },
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "删除会话失败", en: "Could not delete session" })),
