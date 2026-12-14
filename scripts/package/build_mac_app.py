@@ -31,6 +31,10 @@ yaml、提示词的 md、论文模板的 tex），而它的 `pyproject.toml` 没
 
     python3 scripts/package/build_mac_app.py            # 全套，出 .app 和 .dmg
     python3 scripts/package/build_mac_app.py --skip-ui  # 界面已经构建过就跳过
+    python3 scripts/package/build_mac_app.py --developer-id "Developer ID Application: Name (TEAMID)" --notary-profile ScienceMate
+
+正式分发使用同一团队的 Developer ID Application 和预先配置的 notarytool 钥匙串配置。
+开发构建省略两项。正式签名时，原生壳通过整包升级，载荷仍从数据目录加载。
 """
 from __future__ import annotations
 
@@ -439,7 +443,7 @@ def build_the_icon(app: Path) -> None:
     run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)])
 
 
-def write_the_plist(app: Path) -> None:
+def write_the_plist(app: Path, *, signed_release: bool = False) -> None:
     plist = {
         "CFBundleName": APP_NAME,
         "CFBundleDisplayName": APP_NAME,
@@ -456,6 +460,11 @@ def write_the_plist(app: Path) -> None:
         # 这是个有窗口的正经应用，不是后台代理。
         "LSUIElement": False,
     }
+    if signed_release:
+        # The update manifest describes the linker output copied into the payload.
+        # Developer ID signing subsequently changes its bytes on every build.
+        binary = app / "Contents" / "MacOS" / BINARY_NAME
+        plist["ScienceMatePayloadShellSHA256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(plist))
 
 
@@ -470,14 +479,20 @@ MACH_O_MAGICS = {bytes.fromhex(value) for value in (
     "cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
 
 
-def sign(app: Path) -> None:
-    """临时签名（ad-hoc），**从最深的原生二进制往外签**。
+def developer_identity(requested: str) -> str:
+    """Validate once and pin the exact certificate for every nested signature."""
+    result = run(["security", "find-identity", "-v", "-p", "codesigning"],
+                 capture_output=True, text=True)
+    matches = [digest for digest, name in re.findall(
+        r'([0-9A-Fa-f]{40}) "(Developer ID Application: [^"]+)"', result.stdout)
+        if name == requested or digest.lower() == requested.lower()]
+    if len(matches) != 1:
+        raise SystemExit("需要唯一有效的 Developer ID Application 证书，请提供完整名称或 SHA-1 指纹。")
+    return matches[0]
 
-    没有开发者账号就签不出能分发的名字，但**不签**的话，带原生二进制的 app 在
-    Apple Silicon 上会被直接杀掉（不是"警告一下"，是起不来）。ad-hoc 签名让它
-    在本机能跑；发给别人经浏览器下载仍会被 Gatekeeper 拦（对方要走系统设置 → 隐私与
-    安全性 → 仍要打开；或改走 install.sh 不经浏览器，那就不拦），要彻底
-    干净得走开发者账号 + 公证。
+
+def sign(app: Path, identity: str | None = None) -> None:
+    """从最深的原生二进制往外签，正式版统一使用指定的发布身份。
 
     不用 `--deep`：Apple 自己说它"只在应急时用"，而且它对**嵌套但不是标准 bundle
     布局**的东西（我们的 `Resources/python/lib/.../*.so`、`Resources/git/libexec/*`）
@@ -488,16 +503,13 @@ def sign(app: Path) -> None:
     验证是**硬闸**：`--deep --strict` 不过就当场失败。原来这里只把 codesign 的最后
     一行打出来就算完，签坏了也只是多一行看不懂的输出。
     """
-    step("临时签名")
-    # **不开 hardened runtime**（`--options runtime`）。它只为公证而存在，而 ad-hoc 签名
-    # 本来就公证不了；开了却有实打实的代价：hardened runtime 带库校验 —— 进程只肯加载
-    # 与自己同一 Team ID 签的库，而 ad-hoc 签名没有 Team ID。于是包内的 python3 一
-    # dlopen `site-packages/pydantic_core/*.so` 就死：`mapping process and mapped file
-    # (non-platform) have different Team IDs`（2026-09-16 打 0.5.0 时装完自检抓到的）。
-    # 0.4.6 没撞上纯属侥幸：那时 `--deep` 根本没签到 Resources/python 里的解释器，
-    # 它没有 hardened runtime，也就没有库校验。有了开发者证书再开：那时要配套
-    # entitlements（disable-library-validation / allow-unsigned-executable-memory）。
-    common = ["codesign", "--force", "--sign", "-", "--timestamp=none"]
+    if identity:
+        step("Developer ID 签名")
+        common = ["codesign", "--force", "--sign", identity, "--timestamp", "--options", "runtime"]
+    else:
+        # 开发版没有统一的 Team ID，启用库验证会导致随包 Python 无法加载扩展。
+        step("临时签名")
+        common = ["codesign", "--force", "--sign", "-", "--timestamp=none"]
     natives = []
     for path in sorted(app.rglob("*"), key=lambda p: len(p.parts), reverse=True):
         if path.is_symlink() or not path.is_file():
@@ -545,6 +557,20 @@ def verify_the_signature(app: Path) -> None:
         capture_output=True)
 
 
+def notarize_distribution(dmg: Path, identity: str, profile: str) -> None:
+    """Finish the outermost container before copying it or calculating release hashes."""
+    step("签名、公证并验证 DMG")
+    run(["codesign", "--force", "--sign", identity, "--timestamp", str(dmg)])
+    result = run(["xcrun", "notarytool", "submit", str(dmg), "--keychain-profile", profile,
+                  "--wait", "--output-format", "json"], stdout=subprocess.PIPE, text=True)
+    submission = json.loads(result.stdout)
+    if submission.get("status") != "Accepted":
+        raise SystemExit(f"Apple 公证未通过，提交编号 {submission.get('id')}，状态 {submission.get('status')}")
+    run(["xcrun", "stapler", "staple", str(dmg)])
+    run(["xcrun", "stapler", "validate", str(dmg)])
+    run(["codesign", "--verify", "--strict", str(dmg)])
+
+
 def make_the_dmg(app: Path, edition: str = "personal") -> Path:
     step("打 dmg")
     # 暂存目录只活到 hdiutil 打完：它里面是一整份 .app，留下来就是每次打包多一份装得起来的
@@ -580,21 +606,18 @@ def make_the_dmg(app: Path, edition: str = "personal") -> Path:
 
 # ─────────────────────────────────────────────────── 6. 发布目录（不买证书也能发）
 
-#: 收尾说给打包的人听的话。2026-09-08 改：原来写「右键 →「打开」」—— macOS 15 起
-#: 这条捷径没了，照着做的人会以为包坏了。现在写的是**真实的**两条路：不经浏览器
-#: （零提示），或者经浏览器（四步）。签名证书以后买了再把四步删掉。
 HOW_TO_INSTALL = """
 发布目录已装配好（dmg + SHA256SUMS + install.sh + 可自更新的载荷 + manifest）：
   {release}
 发到 Forgejo：  FORGEJO_TOKEN=user:token python3 scripts/package/publish_release.py --repo <owner/repo>
 （或整个目录放内网 HTTP / 共享盘）。**安装和自更新读的是同一个地址。**
 
-同事怎么装（第一条没有任何提示）：
+安装方式
   A. 一条命令 —— macOS：  curl -fsSL {url}/install.sh | sh
                 Windows：  irm {url}/install.ps1 | iex
      两条都不经浏览器，于是文件不带来源标记：Gatekeeper / SmartScreen 根本不会去
      问它签没签名。共享盘拷过来也一样。
-  B. 浏览器下 dmg → 拖进「应用程序」后打开；也可以双击 ScienceMate →「安装并打开」（自动检测并升级已有版本）。第一次打开会被拦（未签名）：
+  B. 浏览器下 dmg → 拖进「应用程序」后打开；也可以双击 ScienceMate →「安装并打开」（自动检测并升级已有版本）。仅临时签名的开发包可能需要额外确认：
      系统设置 → 隐私与安全性 → 拉到底「仍要打开」→ 再确认一次。每台机器一次。
      Windows 浏览器下 Setup.exe → 「Windows 已保护你的电脑」→ 更多信息 → 仍要运行。
 """
@@ -937,6 +960,8 @@ def _a_free_port() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-ui", action="store_true", help="界面已构建过就不再构建")
+    parser.add_argument("--developer-id", help="Developer ID Application 完整证书名或 SHA-1")
+    parser.add_argument("--notary-profile", help="提交 DMG 公证使用的 notarytool 钥匙串配置名")
     parser.add_argument("--no-dmg", action="store_true", help="只出 .app")
     parser.add_argument("--skip-check", action="store_true",
                         help="不跑装完之后那次验收（只在明知会失败、就是要拿包去调试时用）")
@@ -958,6 +983,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if sys.platform != "darwin":
         raise SystemExit("这个脚本只打 Mac 包。")
+    if args.notary_profile is not None and (not args.notary_profile.strip() or not args.developer_id or args.no_dmg):
+        parser.error("--notary-profile 需要 --developer-id 和 DMG 构建")
+    if args.developer_id is not None and not args.no_dmg and not args.notary_profile:
+        parser.error("正式分发请提供 --notary-profile，单独验证签名可用 --no-dmg")
+    identity = developer_identity(args.developer_id) if args.developer_id is not None else None
     # 个人版是开源发行：只从导出的公开树打（见 payload_release 里那条的来历）。
     payload_release.the_personal_edition_is_built_from_the_public_tree(REPO, args.edition)
     # 能不能签，第一分钟就说，别等五分钟编完 git 再死在签名那步。
@@ -1019,10 +1049,10 @@ def main(argv: list[str] | None = None) -> int:
         unstage_from_the_package()
     install_the_runtime(app, wheel)
     build_the_icon(app)
-    write_the_plist(app)
+    write_the_plist(app, signed_release=bool(identity))
     # 发行写在签名之前：它是 bundle 的一部分，签完再写会破签名。
     payload_release.write_the_edition(app / "Contents" / "Resources", args.edition, args.update_source)
-    sign(app)
+    sign(app, identity)
 
     if not args.skip_check:
         prove_the_package_works(app, args.edition)
@@ -1033,6 +1063,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\n✅ {app}（{megabytes_on_disk(app)} MB）")
     if not args.no_dmg:
         dmg = make_the_dmg(app, args.edition)
+        if identity:
+            notarize_distribution(dmg, identity, args.notary_profile)
         foreign = dict(a_foreign_asset(entry) for entry in args.windows_installer)
         release = assemble_the_release_dir(dmg, args.release_url, foreign)
         print(HOW_TO_INSTALL.format(release=release, url=args.release_url or "http://<内网主机>/afs"))

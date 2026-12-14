@@ -17,10 +17,8 @@ provenance 陷阱、repeated_failure 门禁）……需要人/framework-owner �
 from __future__ import annotations
 
 import asyncio
-import json
 
 from core import data_provenance as dp
-from core import run_history
 from core.bootstrap import bootstrap
 from core.state import State
 
@@ -166,8 +164,10 @@ def test_schema_advertises_the_new_path():
     assert "content_from_file" in props
     assert "content" not in spec.parameters_schema["required"], \
         "content 必须降为可选，否则按引用的调用会被 schema 拒掉"
-    assert "write_file" in props["content_from_file"]["description"], \
-        "要讲清 write_file 是覆盖语义、大内容分成多个文件再列进来"
+    # The overwrite warning belongs to the writer. Some readers cannot create files.
+    writer = _REGISTRY.tools["write_file"].description
+    assert "覆盖" in writer and "多个文件" in writer
+    assert "已有" in props["content_from_file"]["description"]
     # 2026-08-22：列表形态也必须广告出去 —— schema 只写 string 的话，模型
     # 传数组会被 provider 侧 schema 校验拒掉，能力等于不存在。
     assert props["content_from_file"]["type"] == ["string", "array"]

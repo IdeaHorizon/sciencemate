@@ -546,7 +546,14 @@ def read_shell_declaration(data_root: Path) -> dict | None:
         return None
     if not isinstance(raw["self_replace"], bool):
         return None
-    return {key: raw[key] for key in (*SHELL_DECLARATION_KEYS, "declared_at") if key in raw}
+    declaration = {key: raw[key] for key in (*SHELL_DECLARATION_KEYS, "declared_at") if key in raw}
+    # Compare the same pre-signing artifact as extras.shell. Preserve the actual
+    # installed digest separately for diagnostics. Never use this hint to verify downloads.
+    payload_hash = raw.get("payload_sha256")
+    if (raw["platform"] == "macos" and not raw["self_replace"]
+            and isinstance(payload_hash, str) and _SHA256.fullmatch(payload_hash)):
+        declaration["payload_sha256"] = payload_hash
+    return declaration
 
 
 def describe_installed(data_root: Path, harness_dir: Path | None) -> tuple[str | None, str]:
@@ -656,7 +663,7 @@ def describe_the_shell_update(declared: dict | None, manifest: dict) -> dict:
     remote = (manifest.get("extras") or {}).get("shell") or {}
     if not declared or declared.get("platform") not in remote:
         return {"changed": None, "needs_reinstall": False}
-    changed = remote[declared["platform"]] != declared.get("sha256")
+    changed = remote[declared["platform"]] != declared.get("payload_sha256", declared.get("sha256"))
     return {"changed": changed, "needs_reinstall": bool(changed and not declared.get("self_replace"))}
 
 

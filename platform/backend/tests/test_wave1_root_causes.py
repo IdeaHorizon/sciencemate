@@ -414,6 +414,8 @@ async def test_harness_session_distinguishes_expired_offer_from_superseded_offer
 
 def test_multiplexed_events_ws_streams_local_run_and_cleans_up(monkeypatch, tmp_path):
     from datetime import UTC, datetime
+    from threading import Event
+
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
     from starlette.testclient import TestClient
@@ -482,21 +484,39 @@ def test_multiplexed_events_ws_streams_local_run_and_cleans_up(monkeypatch, tmp_
     monkeypatch.setattr("app.database.get_session_factory", lambda: factory)
     monkeypatch.setattr(settings, "profile", "personal")
 
-    with TestClient(app) as client:
+    # TestClient cancels its WebSocket task immediately after sending disconnect.
+    # Let the ASGI handler finish closing its DB sessions before that cancellation
+    # can race aiosqlite's worker shutdown and hang the entire test process.
+    disconnected = Event()
+
+    async def observe_shutdown(scope, receive, send):
+        try:
+            await app(scope, receive, send)
+        finally:
+            if scope["type"] == "websocket":
+                disconnected.set()
+            elif scope["type"] == "lifespan":
+                await async_engine.dispose()
+
+    with TestClient(observe_shutdown) as client:
         with client.websocket_connect("/api/v1/events/ws") as ws:
-            ws.send_json({
-                "op": "subscribe",
-                "subId": "sub-1",
-                "projectId": proj_id,
-                "sessionId": "s-ws",
-                "runId": "r-ws",
-                "afterSequence": 0,
-                "language": "zh",
-            })
-            f1 = ws.receive_json()
-            f2 = ws.receive_json()
-            assert f1["subId"] == "sub-1" and f1["type"] == "execution"
-            assert f1["data"]["id"] == "ev-ws-1"
-            assert f2["subId"] == "sub-1" and f2["type"] == "end"
-            assert f2["data"]["status"] == "completed"
-            ws.send_json({"op": "unsubscribe", "subId": "sub-1"})
+            try:
+                ws.send_json({
+                    "op": "subscribe",
+                    "subId": "sub-1",
+                    "projectId": proj_id,
+                    "sessionId": "s-ws",
+                    "runId": "r-ws",
+                    "afterSequence": 0,
+                    "language": "zh",
+                })
+                f1 = ws.receive_json()
+                f2 = ws.receive_json()
+                assert f1["subId"] == "sub-1" and f1["type"] == "execution"
+                assert f1["data"]["id"] == "ev-ws-1"
+                assert f2["subId"] == "sub-1" and f2["type"] == "end"
+                assert f2["data"]["status"] == "completed"
+                ws.send_json({"op": "unsubscribe", "subId": "sub-1"})
+            finally:
+                ws.close()
+                assert disconnected.wait(timeout=10), "WebSocket handler did not exit on disconnect"

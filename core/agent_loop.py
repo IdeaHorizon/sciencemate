@@ -261,7 +261,7 @@ def _parallel_tools_enabled() -> bool:
 
 
 async def _pre_execute_safe_prefix(
-    state, harness, tool_calls: list[dict], *, turn: int,
+    state, harness, tool_calls: list[dict], *, turn: int, tool_request=None,
 ) -> dict[str, dict]:
     """连续安全**前缀**合批并发（issue #736，抄 CC 的按输入判 + 合批）。
 
@@ -331,7 +331,9 @@ async def _pre_execute_safe_prefix(
         async with sem:
             name = call["function"]["name"]
             revision = read_revision(state, name, args)
-            return await tool_registry.execute(name, state, **args), revision
+            if tool_request is None:
+                return await tool_registry.execute(name, state, **args), revision
+            return await tool_request.execute(name, state, args), revision
 
     results = await asyncio.gather(
         *[_one(c, a) for c, a in prefix], return_exceptions=True)
@@ -1119,11 +1121,13 @@ async def _run_loop_body(
         _turn_rollback_len = len(messages)
 
         # Evict older tool views. Their receipts remain available by range.
+        from .tool_result_view import MAX_PAGE_BYTES, project_tool_results
         if (_wv := _ctx_view.get(state)) is not None:
+            tool_view = project_tool_results(harness, state, messages, output_tokens=_output_budget)
             _ws_budget = _summarizer.derived_tool_budget_bytes(
-                harness, state, messages, output_tokens=_output_budget)
+                harness, state, tool_view, output_tokens=_output_budget)
             _dropped = _wv.enforce_budget(messages, max_bytes=_ws_budget,
-                                          protect_turn_ge=turn - 1)
+                                          protect_turn_ge=turn - 1, rendered=tool_view)
             if _dropped:
                 render_context_change(state, messages, _wv.apply(messages),
                                       turn=turn, source="working_set_eviction")
@@ -1151,7 +1155,6 @@ async def _run_loop_body(
         if final_result is not None:
             break
         from .context_lifecycle import prepare_request_client
-        from .tool_result_view import MAX_PAGE_BYTES, project_tool_results
         request_llm, compacted = await prepare_request_client(
             harness, state, messages, llm, turn=turn, output_tokens=_output_budget)
         if compacted:
@@ -1175,9 +1178,9 @@ async def _run_loop_body(
         if _over > 0:
             if (_wv := _ctx_view.get(state)) is not None:
                 _budget2 = _summarizer.derived_tool_budget_bytes(
-                    harness, state, messages, output_tokens=_send_output_budget)
+                    harness, state, tool_view, output_tokens=_send_output_budget)
                 _dropped2 = _wv.enforce_budget(messages, max_bytes=_budget2,
-                                               protect_turn_ge=turn - 1)
+                                               protect_turn_ge=turn - 1, rendered=tool_view)
                 if _dropped2:
                     render_context_change(state, messages, _wv.apply(messages),
                                       turn=turn, source="working_set_eviction")
@@ -1317,7 +1320,7 @@ async def _run_loop_body(
         from uuid import uuid4
 
         from core.conversation_store import unresolved_tool_calls
-        delivered = read_progress.acknowledge(state, _request_messages)
+        delivered = read_progress.acknowledge(state, _request_messages, turn=turn)
         occupied_ids = set(unresolved_tool_calls(messages))
         for call in response.tool_calls or []:
             original_id = call.get("id")
@@ -1830,8 +1833,11 @@ async def _run_loop_body(
         _persist_messages_checkpoint(state, messages, turn=turn)
         workspace_before_tools = state.hook_state.get(FINGERPRINT_KEY)
         deferred = None
+        from .tool_request import ToolRequest
+        binding_for_tools = getattr(type(request_llm), "tool_request_binding", None)
+        tool_request = ToolRequest(binding_for_tools(request_llm) if binding_for_tools else None)
         _pre_executed = await _pre_execute_safe_prefix(
-            state, harness, response.tool_calls, turn=turn)
+            state, harness, response.tool_calls, turn=turn, tool_request=tool_request)
         for call in response.tool_calls:
             from core.naming import canonical_tool_name
 
@@ -1911,7 +1917,7 @@ async def _run_loop_body(
                             try:
                                 read_revision = _tool_cache.read_revision(state, tool_name, args)
                                 _persist_messages_checkpoint(state, messages, turn=turn)
-                                result = await tool_registry.execute(tool_name, state, **args)
+                                result = await tool_request.execute(tool_name, state, args)
                             finally:
                                 state.hook_state.pop("_current_tool_call_id_being_executed", None)
                         state.tool_calls_made += 1

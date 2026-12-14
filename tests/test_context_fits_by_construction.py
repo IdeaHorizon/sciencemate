@@ -189,11 +189,22 @@ async def test_the_blocked_dispatch_pile_is_bounded_and_every_request_fits(
             f"第 {i+1} 个请求超窗且超出新鲜结果豁免：eff={eff}"
             f" + out={harness.max_output_tokens}"
             f" > window={window} + fresh={fresh_allowance}")
-    # 堆没有无限长：留在 context 里的完整 blocked 报告至多是预算内那几份。
-    full = [m for m in llm.seen[-1]
-            if getattr(m, "role", None) == "tool"
-            and "阻阻阻" in (m.content or "")]
-    assert 1 <= len(full) <= 7, f"context 里躺着 {len(full)} 份完整 blocked 报告"
+    # A preview containing the word "阻" is not a 25k-character report. Check
+    # the actual working set against the same estimator as the admission gate.
+    from core.context_view import get
+    from core.tool_result_view import MAX_PAGE_BYTES
+
+    last = llm.seen[-1]
+    previews = [m for m in last if m.role == "tool" and "阻阻阻" in (m.content or "")]
+    assert 0 < len(previews) < 15
+    assert sum(len(m.content) for m in previews) <= sm.derived_tool_budget_bytes(
+        harness, state, last, output_tokens=harness.max_output_tokens)
+    for message in previews:
+        assert len(message.content.encode()) <= MAX_PAGE_BYTES
+        page = json.loads(message.content)["result_page"]
+        assert page["total_chars"] == 25_000 and page["next_offset"] == len(page["content"])
+        receipt = get(state).read_receipt(page["result_ref"])
+        assert json.loads(receipt["content"])["report"] == "阻" * 25_000
 
 
 # ── 3. 结构性放不下 = 明确失败，不发注定 400 的请求 ─────────────────────────

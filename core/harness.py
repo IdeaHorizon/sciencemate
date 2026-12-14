@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 DEFAULT_MAX_CONTEXT_TOKENS = 256000
 """没有任何人说话时的上下文窗口 —— summarizer 在它的 70% 处开始压缩。
@@ -211,6 +210,14 @@ class NodeHarness:
         if isinstance(mode, str) and mode in self.required_outputs_by_mode:
             return list(self.required_outputs_by_mode[mode])
         return default
+
+    @property
+    def output_types(self) -> tuple[str, ...]:
+        """Names available for handoff, independent of completion or review."""
+        return tuple(dict.fromkeys([
+            *self.expected_outputs, *self.required_outputs_for(None),
+            *(name for names in self.required_outputs_by_mode.values() for name in names),
+        ]))
 
     @property
     def owes_post_node_review(self) -> bool:

@@ -561,6 +561,6 @@ async def _discover_tools(state, group):
 
 register_tool(ToolDefinition(
     name="discover_tools", allowed_node_types=["_orchestrator"], workspace_access="none",
-    description="Mount one capability family for this conversation. Returned tools can be called on the next request. workspace: compute, extract or search files; sources: fetch, read, register or freeze evidence; project: project status, parallel work and tasks; connections: manage resource bindings.",
+    description="Mount one capability family for this conversation. Returned tools can be called on the next request. workspace: inspect the local environment, compute, extract or search files; sources: fetch, read, register or freeze evidence; project: project status, parallel work and tasks; connections: manage resource bindings.",
     parameters_schema={"type": "object", "properties": {"group": {"type": "string", "enum": list(_TOOL_GROUPS)}}, "required": ["group"]},
 ), _discover_tools)

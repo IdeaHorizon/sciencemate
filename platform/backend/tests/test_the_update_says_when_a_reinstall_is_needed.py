@@ -108,3 +108,18 @@ def test_the_release_page_url_comes_from_the_source(tmp_path: Path, monkeypatch)
     get_json, get_bytes = _reachable(tmp_path, doc, signature, "https://h/o/r/releases/tag/v1")
     found = su.find_the_newest_installable("https://h/o/r", get_json, get_bytes, su.what_a_desktop_installs)
     assert found.source.page_url == "https://h/o/r/releases/tag/v1"
+
+
+def test_signed_mac_compares_payload_bytes_but_keeps_the_installed_digest(tmp_path):
+    record = {**DECLARED, "platform": "macos", "payload_sha256": "c" * 64}
+    manifest = {"extras": {"shell": {"macos": "c" * 64}}}
+    path = su.shell_declaration_path(tmp_path)
+    path.write_text(json.dumps(record))
+    declared = su.read_shell_declaration(tmp_path)
+    assert declared["sha256"] == DECLARED["sha256"]
+    assert su.describe_the_shell_update(declared, manifest) == {"changed": False, "needs_reinstall": False}
+    manifest["extras"]["shell"]["macos"] = "b" * 64
+    assert su.describe_the_shell_update(declared, manifest) == {"changed": True, "needs_reinstall": True}
+    for overrides in ({"payload_sha256": "invalid"}, {"self_replace": True}, {"platform": "windows"}):
+        path.write_text(json.dumps({**record, **overrides}))
+        assert "payload_sha256" not in su.read_shell_declaration(tmp_path)

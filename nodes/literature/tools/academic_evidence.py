@@ -91,7 +91,7 @@ def _independent_validation_quote(quote):
 class EvidenceReview:
     def __init__(self, strategy, *, cache_dir=None, config=None):
         self.strategy = strategy
-        self.config = dict(sg.LLM_CONFIG if config is None else config)
+        self.config = sg.strategy_config() if config is None else dict(config)
         self.requirements = strategy.get("study_requirements") or []
         self.concepts = strategy.get("concept_groups") or []
         self.cache_dir = Path(cache_dir) if cache_dir else literature_cache_dir() / "academic_evidence"

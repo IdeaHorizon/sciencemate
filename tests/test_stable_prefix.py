@@ -13,15 +13,18 @@ from core.context_engine import (
     _frozen,
     stable_prefix_enabled,
 )
+from core.harness import NodeHarness
 
 
-class _Harness:
-    node_type = "writing"
-    system_prompt = "你是 writing 节点。"
-    rules = ["规则一"]
-    guidelines = ["建议一"]
-    skills: list = []
-    expected_outputs: dict = {}
+@pytest.fixture
+def harness() -> NodeHarness:
+    return NodeHarness(
+        node_type="writing",
+        system_prompt="你是 writing 节点。",
+        rules=["规则一"],
+        guidelines=["建议一"],
+        tools=["save_artifact"],
+    )
 
 
 class _State:
@@ -85,23 +88,19 @@ def test_frozen_survives_state_without_hook_state():
     assert _frozen(Bare(), "k", lambda: "ok") == "ok"
 
 
-def test_prefix_is_byte_identical_across_turns(tmp_path):
+def test_prefix_is_byte_identical_across_turns(tmp_path, harness):
     """核心不变量。"""
     st = _State(tmp_path)
-    h = _Harness()
 
-    p1 = _build_system_prompt(h, st)
-    p2 = _build_system_prompt(h, st)
-    p3 = _build_system_prompt(h, st)
+    p1 = _build_system_prompt(harness, st)
+    p2 = _build_system_prompt(harness, st)
+    p3 = _build_system_prompt(harness, st)
 
     assert _prefix_of(p1) == _prefix_of(p2) == _prefix_of(p3)
 
 
-def test_user_laws_written_midrun_refresh_before_next_request(tmp_path):
-    """run 中途改 MEMORY.md：本 run 的 prompt 不变（下个 run 才拿到新快照）。
-
-    这是拿"本 run 内的新鲜度"换"整段前缀可复用" —— 工具读到的仍是最新值。
-    """
+def test_user_laws_written_midrun_refresh_before_next_request(tmp_path, harness):
+    """同一轮运行中新增的用户约束必须出现在下一次请求中，即使前缀随之改变。"""
     from core import memory as M
 
     st = _State(tmp_path)
@@ -109,12 +108,11 @@ def test_user_laws_written_midrun_refresh_before_next_request(tmp_path):
     M.ensure_skeleton(st)
     M.append_law(st, text="第一版铁律：修复要改产生问题的那一层", derived_from=["x"])
 
-    h = _Harness()
-    p1 = _build_system_prompt(h, st)
+    p1 = _build_system_prompt(harness, st)
     assert "第一版铁律" in p1
 
     M.append_law(st, text="第二版铁律 —— 中途写入", derived_from=["y"])
-    p2 = _build_system_prompt(h, st)
+    p2 = _build_system_prompt(harness, st)
 
     assert "第二版铁律" in p2          # 用户约束的新鲜度优先
     assert _prefix_of(p1) != _prefix_of(p2)
@@ -122,27 +120,27 @@ def test_user_laws_written_midrun_refresh_before_next_request(tmp_path):
     # 新 run（新 state）拿到新快照
     st2 = _State(tmp_path)
     st2.project_worktree = tmp_path
-    assert "第二版铁律" in _build_system_prompt(h, st2)
+    assert "第二版铁律" in _build_system_prompt(harness, st2)
 
 
-def test_boundary_absent_when_nothing_is_volatile(tmp_path):
+def test_boundary_absent_when_nothing_is_volatile(tmp_path, harness):
     """没有可变段就不该凭空多出一行标记。"""
     st = _State(tmp_path)
     st.project_root = None
-    out = _build_system_prompt(_Harness(), st)
+    out = _build_system_prompt(harness, st)
     assert PREFIX_BOUNDARY not in out
 
 
-def test_kill_switch_removes_boundary(tmp_path, monkeypatch):
+def test_kill_switch_removes_boundary(tmp_path, harness, monkeypatch):
     monkeypatch.setenv("HARNESS_STABLE_PREFIX", "off")
     st = _State(tmp_path)
     st.project_worktree = tmp_path
     (tmp_path / "MEMORY.md").write_text("m", encoding="utf-8")
-    out = _build_system_prompt(_Harness(), st)
+    out = _build_system_prompt(harness, st)
     assert PREFIX_BOUNDARY not in out
 
 
-def test_user_intake_still_precedes_directives(tmp_path, monkeypatch):
+def test_user_intake_still_precedes_directives(tmp_path, harness, monkeypatch):
     """既有权威顺序不能被重排打破：用户原文在 PROFILE/PROJECT 之前。
 
     三轮实测漂移的主信道是转述链；这条顺序是拿事故换来的，重排时必须守住。
@@ -152,7 +150,6 @@ def test_user_intake_still_precedes_directives(tmp_path, monkeypatch):
     monkeypatch.setattr(ce, "render_intake_section", None, raising=False)
 
     st = _State(tmp_path)
-    h = _Harness()
 
     def fake_intake(_root):
         return "## 用户原始输入\nINTAKE_MARKER"
@@ -168,12 +165,12 @@ def test_user_intake_still_precedes_directives(tmp_path, monkeypatch):
     monkeypatch.setattr(ri, "render_intake_section", fake_intake)
     monkeypatch.setattr(dl, "load_directives_for_node", fake_directives)
 
-    out = _build_system_prompt(h, st)
+    out = _build_system_prompt(harness, st)
     if "INTAKE_MARKER" in out and "PROFILE_MARKER" in out:
         assert out.index("INTAKE_MARKER") < out.index("PROFILE_MARKER")
 
 
-def test_directives_are_not_frozen(tmp_path, monkeypatch):
+def test_directives_are_not_frozen(tmp_path, harness, monkeypatch):
     """directives 不能被冻结。
 
     它们每轮从同一批文件读出来 —— 没改就字节相同（不破前缀），改了就该下一轮
@@ -193,9 +190,8 @@ def test_directives_are_not_frozen(tmp_path, monkeypatch):
     monkeypatch.setattr(dl, "load_directives_for_node", fake)
 
     st = _State(tmp_path)
-    h = _Harness()
-    out1 = _build_system_prompt(h, st)
-    out2 = _build_system_prompt(h, st)
+    out1 = _build_system_prompt(harness, st)
+    out2 = _build_system_prompt(harness, st)
 
     assert "P1" in out1
     assert "P2" in out2, "directives 被冻住了，快照重绑将端出陈旧值"

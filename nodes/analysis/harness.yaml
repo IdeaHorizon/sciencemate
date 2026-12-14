@@ -144,6 +144,7 @@ tools:
 - publish_reader_copy
 - run_node
 - execute_python
+- inspect_environment
 - run_bash
 - write_file
 - edit_file

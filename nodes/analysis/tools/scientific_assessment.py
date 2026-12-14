@@ -7,7 +7,7 @@ from pathlib import Path
 from core.artifact_provenance import true_producer
 from core.project_workspace import ProjectWorkspaceError, resolve_tool_path
 from core.secrets import is_sensitive_path
-from core.tool_registry import ToolDefinition, register_tool
+from core.tool_registry import HandoffView, ToolDefinition, register_tool
 from .paired_measurement import PAIRED_MEASUREMENT, compare_measurements
 
 
@@ -278,6 +278,13 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
 
 register_tool(ToolDefinition(
     name="report_scientific_assessment",
+    result_view=HandoffView(
+        fields=("status", "error", "id", "version", "path", "assessment_available",
+                "task_completion_implied", "scientific_approval_implied", "author_declared_provisional",
+                "disposition", "declared_basis", "direction_choice", "evidence_observations"),
+        priority_paths=("/direction_choice/action", "/direction_choice/selected_course",
+                        "/direction_choice/decisive_premise"),
+    ),
     description="Save a reasoned scientific answer to the actual task, including whether a claim can be retained, revised or remains unresolved. Use existing evidence when sufficient. If supplemental work was necessary, first obtain and interpret its actual results through normal tools; do not report a plan as executed. This optional analysis_report is an opinion, not a permit for Writing or task completion.",
     parameters_schema={"type": "object", "properties": {
         "finding": {"type": "string", "description": "Optional reader-facing finding in the user's language. Lead with the answer in one or two sentences, including the measured change and its scope. An unresolved counterexample can be the finding. Link an existing report or result with evidence_paths. Use assessment for additional reasoning when useful."},

@@ -38,6 +38,7 @@ from app.models.model_backend import ModelBackendConfig
 from app.models.user import User
 from app.services import run_liveness as _liveness
 from app.services.harness_progress import protocol_user_progress
+from app.services.run_resources import ResourceWatch
 from app.services.harness_runtime import (
     _drain_stderr,
     _provider_base_url,
@@ -1306,6 +1307,7 @@ class _ProjectHarnessSession:
         self.channel: _WorkerChannel = channel or _PipeChannel(process)
         #: worker 进程句柄。spawn 的有 asyncio 句柄，接回来的只有 pid。
         self.worker: _WorkerHandle = worker or _SpawnedWorker(process)
+        self.resources = ResourceWatch()
         self._operation_lock = asyncio.Lock()
         #: 多路复用（RFC D3 / P1-1）：**一个**读者把 worker 的每一行按
         #: request_id 分发给等它的那位。从前每次 RPC 自己读，于是同一时刻
@@ -1554,6 +1556,12 @@ class _ProjectHarnessSession:
                 if not isinstance(event, dict):
                     continue
                 request_id = str(event.get("request_id") or "")
+                if (request_id and request_id == self._conversation_request_id and self.binding
+                        and event.get("type") == "progress"
+                        and isinstance(event.get("experiment_notice_until"), (int, float))):
+                    self.resources.before_experiment(
+                        self.binding.run_id, event["experiment_notice_until"]
+                    )
                 if self._conversation_sink is not None and request_id not in self._management_ids():
                     if event.get("type") == "token_delta":
                         await self._observe_conversation_event(event)
@@ -3002,6 +3010,23 @@ class HarnessSessionManager:
         session = self._sessions.get(self._key(project_id, session_id))
         if session and session.alive:
             return session.binding
+        return None
+
+    async def resource_notice(
+        self, project_id: str, session_id: str, run_id: str, lang: str
+    ) -> dict | None:
+        key = self._key(project_id, session_id)
+        session = self._sessions.get(key)
+        if not session or not session.alive or session.execution_target != "local":
+            return None
+        binding = session.binding
+        if not binding or binding.run_id != run_id or binding.session_id != session_id:
+            return None
+        pid = session.process.pid if session.process is not None else session.worker.pid
+        notice = await session.resources.notice(pid, run_id, binding.sandbox_attempt_id, lang)
+        # The same long-lived worker may have moved to another turn during the sample.
+        if self._sessions.get(key) is session and session.binding is binding and session.alive:
+            return notice
         return None
 
     def has_live_run(self, run_id: str) -> bool:

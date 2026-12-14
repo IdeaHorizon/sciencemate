@@ -40,9 +40,15 @@ from uuid import uuid4
 from typing import Any
 
 from core import run_history
-from core.naming import canonical_node_fields, canonical_node_type, same_node
+from core.harness import NodeHarness
+from core.naming import (
+    canonical_artifact_type,
+    canonical_node_fields,
+    canonical_node_type,
+    same_node,
+)
 from core.state import State
-from core.tool_registry import ToolDefinition, register_tool
+from core.tool_registry import HandoffView, ToolDefinition, register_tool
 
 log = logging.getLogger("run_node_tool")
 
@@ -799,9 +805,7 @@ def _review_target(node_type: str, artifact_ids: list[str]) -> str:
     """
     try:
         from core.loader import load_harness
-        harness = load_harness(node_type)
-        wanted = list(dict.fromkeys([*(harness.expected_outputs or {}),
-                                     *(harness.required_output_artifact_types or [])]))
+        wanted = load_harness(node_type).output_types
     except Exception:  # noqa: BLE001
         wanted = []
     for t in wanted:
@@ -1008,6 +1012,46 @@ def _node_inputs_as_object(raw: Any) -> tuple[dict | None, dict | None]:
             "未执行的坏输入不会被当成空输入，也不需要逐字重抄整包材料。"
         ),
     }
+
+
+def _resolve_deliverable(
+    state: State, child: NodeHarness, raw: dict | None, read_only: bool,
+) -> tuple[dict | None, dict | None]:
+    """Bind a named file to a declared output before starting the child."""
+    from core.project_workspace import ProjectWorkspaceError, validate_deliverable_projection
+    from core.side_effect_contract import dispatch_promise, refuse_user_source_write
+
+    if raw is None:
+        return None, None
+    fields = raw if isinstance(raw, dict) else {}
+    kind = fields.get("artifact_type")
+    path = fields.get("path")
+    kind = canonical_artifact_type(kind.strip()) if isinstance(kind, str) else ""
+    path = path.strip() if isinstance(path, str) else ""
+    if child.node_type == "experiment" and (
+        kind == "manuscript"
+        or path.replace("\\", "/").lstrip("./").startswith(("paper/", "writing/"))
+    ):
+        return None, {
+            "status": "error",
+            "error_code": "experiment_cannot_own_manuscript_deliverable",
+            "suggested_owner": "writing",
+            "error": "请将最终稿件和论文 PDF 交给 Writing。Experiment 可以核验环境或准备依赖。",
+        }
+    if not path or kind not in child.output_types:
+        return None, {
+            "status": "error", "error_code": "invalid_deliverable",
+            "error": f"请提供项目相对路径 path 和 {child.node_type} 声明的 artifact_type。"
+                     "没有指定文件要求时省略 deliverable。",
+            "available_artifact_types": list(child.output_types),
+        }
+    if state.project_worktree is not None:
+        try:
+            path = validate_deliverable_projection(state.project_worktree, child.node_type, path)
+            refuse_user_source_write(dispatch_promise(state, read_only), path)
+        except ProjectWorkspaceError as exc:
+            return None, {"status": "error", "error": str(exc)}
+    return {"artifact_type": kind, "path": path}, None
 
 
 async def _run_node_tool(
@@ -1340,6 +1384,10 @@ async def _run_node_tool(
             )
         return {"status": "error", "error": str(e) + _hint}
 
+    deliverable, error = _resolve_deliverable(state, child_harness, deliverable, read_only)
+    if error:
+        return error
+
     if background_integration:
         # Only the restricted integration path may run beside a shared workspace
         # owner. Never fall back to a synchronous, write-capable maintenance run.
@@ -1609,53 +1657,6 @@ async def _run_node_tool(
                         "`resume_run_id='fresh'` 显式新开。"),
                     "requested_resume_run_id": resume_run_id,
                 }
-    # ── 交付投影契约（2026-08-31）：派发时就把路径验掉 ────────────────────
-    # 判据与落盘端同一份（validate_deliverable_projection）。在这里报错，
-    # 好过让子节点跑完 26 分钟再发现用户点名的文件写不进去。
-    if deliverable:
-        from core.project_workspace import (
-            ProjectWorkspaceError,
-            validate_deliverable_projection,
-        )
-
-        _dl_type = str(deliverable.get("artifact_type") or "").strip()
-        _dl_path = str(deliverable.get("path") or "").strip()
-        if not _dl_type or not _dl_path:
-            return {"status": "error",
-                    "error": "deliverable 要给全两个字段："
-                             '{"artifact_type": <节点会产的类型>, "path": <用户点名的文件>}'}
-        if node_type == "experiment" and (
-            _dl_type == "manuscript"
-            or _dl_path.replace("\\", "/").lstrip("./").startswith(("paper/", "writing/"))
-        ):
-            return {
-                "status": "error",
-                "error_code": "experiment_cannot_own_manuscript_deliverable",
-                "suggested_owner": "writing",
-                "error": (
-                    "最终稿件与论文 PDF 交付归 Writing 节点负责，Experiment 不得承接 "
-                    "artifact_type='manuscript' 或 paper/ 目录下的主交付（#1476）。"
-                    "若需排查或准备 TeX 环境，请仅派 Experiment 做环境核验/准备，"
-                    "随后回到 Writing 完成正式编译与交付。"
-                ),
-            }
-        _root = getattr(state, "project_worktree", None)
-        if _root is not None:
-            try:
-                _dl_path = validate_deliverable_projection(_root, node_type, _dl_path)
-                # 只读约束下，交付投影落到用户源文件上同样不许（#973）—— 在派发时
-                # 说出来，好过子节点跑完才发现投影写不进去。
-                from core.side_effect_contract import (
-                    dispatch_promise,
-                    refuse_user_source_write,
-                )
-
-                refuse_user_source_write(
-                    dispatch_promise(state, bool(read_only)), _dl_path)
-            except ProjectWorkspaceError as exc:
-                return {"status": "error", "error": str(exc)}
-        deliverable = {"artifact_type": _dl_type, "path": _dl_path}
-
     if node_type == "writing" and _resume_run_id:
         from nodes.writing.work_owner import stopped_author_result
         stopped = stopped_author_result(state, _resume_run_id)
@@ -2602,6 +2603,8 @@ def _finish_child(
         if stage:
             out["review_stage_handoff"] = stage
             out["review_status"] = "scoped_finding_returned"
+    if summary.get("deliverable_receipt"):
+        out["deliverable_receipt"] = summary["deliverable_receipt"]
     if summary.get("reader_document"):
         out["reader_document"] = summary["reader_document"]
     if node_type == "analysis" and summary.get("returned_assessment"):
@@ -2616,8 +2619,8 @@ def _finish_child(
                 out["manuscript_revision_handoff"] = handoff
     if state.node_type == "analysis" and isinstance(node_inputs, dict) and node_inputs.get("study_comparison"):
         from shared.lib.study_comparison import record_return
-        output_types = set(child_harness.expected_outputs) | set(child_harness.required_output_artifact_types)
-        comparison = record_return(state, node_type, node_inputs, summary, dispatch_id, output_types)
+        comparison = record_return(state, node_type, node_inputs, summary, dispatch_id,
+                                   set(child_harness.output_types))
         if comparison:
             out["study_comparison_result"] = comparison
     if node_type == "analysis" and state.node_type == "writing" and summary.get("scientific_replan_proposal"):
@@ -2939,6 +2942,47 @@ def _import_required_outputs(parent_state: State, child_summary: dict, child_har
     return imported
 
 
+_HANDOFF_FIELDS = (
+    "status",
+    "child_run_id",
+    "child_node_type",
+    "child_status",
+    "can_start_standard_review",
+    "manuscript_revision_handoff",
+    "review_started",
+    "next_action",
+    "stopped_author",
+    "study_comparison_result",
+    "returned_assessment", "reader_document", "deliverable_receipt",
+    "review_stage_handoff",
+    "project_replan_handoff",
+    "new_child_dispatched",
+    "review_status",
+    "project_workspace",
+    "dispatch_deviations",
+    "framework_autoresolved_inputs",
+    "failure_category",
+    "failure_subcategory",
+    "failure_human",
+    "missing_input_artifact_types",
+    "verdict",
+    "completion_kind",
+    "missing_required_outputs",
+    # #1097 第 4 条：压缩之后也要留住它。白名单漏掉一个新对象，
+    # 父侧就退回"只看 status"，而那正是这条 issue 的形状。
+    "child_obligation_effect",
+    "node_task_outcome",
+    "task_proposals",
+    "dispatch_action",
+    "redispatch_required",
+    "artifact_id",
+    "dispatch_feedback",
+    "resume_contract",
+    "retry_target",
+    "blockers",
+)
+
+
 def _compact_run_node_result(content: str) -> str:
     """旧 run_node 结果 → 决策要点摘要（全文都在盘上，带指针）。
 
@@ -2955,44 +2999,7 @@ def _compact_run_node_result(content: str) -> str:
         head = (content or "")[:400]
         return f"[压缩的 run_node 结果 —— 非 JSON，前 400 字符] {head}"
     keep: dict = {}
-    for k in (
-        "status",
-        "child_run_id",
-        "child_node_type",
-        "child_status",
-        "manuscript_revision_handoff",
-        "review_started",
-        "next_action",
-        "stopped_author",
-        "study_comparison_result",
-        "returned_assessment", "reader_document",
-        "review_stage_handoff",
-        "project_replan_handoff",
-        "new_child_dispatched",
-        "review_status",
-        "project_workspace",
-        "dispatch_deviations",
-        "framework_autoresolved_inputs",
-        "failure_category",
-        "failure_subcategory",
-        "failure_human",
-        "missing_input_artifact_types",
-        "verdict",
-        "completion_kind",
-        "missing_required_outputs",
-        # #1097 第 4 条：压缩之后也要留住它。白名单漏掉一个新对象，
-        # 父侧就退回"只看 status"，而那正是这条 issue 的形状。
-        "child_obligation_effect",
-        "node_task_outcome",
-        "task_proposals",
-        "dispatch_action",
-        "redispatch_required",
-        "artifact_id",
-        "dispatch_feedback",
-        "resume_contract",
-        "retry_target",
-        "blockers",
-    ):
+    for k in _HANDOFF_FIELDS:
         if d.get(k) not in (None, "", []):
             keep[k] = d[k]
     delivery = d.get("current_delivery")
@@ -3299,6 +3306,15 @@ _DELEGATED_INPUTS_SCHEMA = {
 
 # Publish and forward the same assignment fields on both dispatch paths.
 _ASSIGNMENT_FIELDS = {
+    "deliverable": {
+        "type": "object",
+        "description": (
+            "仅当用户指定文件路径时填写。artifact_type 取承办节点声明的交付类型，"
+            "path 相对项目根目录。保存该类型时框架自动同步文件，任务正文只描述内容要求。"
+        ),
+        "properties": {"artifact_type": {"type": "string"}, "path": {"type": "string"}},
+        "required": ["artifact_type", "path"],
+    },
     "node_type": {"type": "string", "minLength": 1, "description": (
         "Choose by the scientific question and evidence needed. The available specialists are described at dispatch."
     )},
@@ -3318,9 +3334,19 @@ register_tool(
         workspace_access="none",
         interrupted_recovery=_recover_run_node,
         result_compactor=_compact_run_node_result,
+        result_view=HandoffView(
+            fields=(*_HANDOFF_FIELDS, "current_delivery", "post_node_review", "outcome",
+                    "do_not_resubmit", "error_code", "error", "final_text_preview"),
+            priority_paths=(
+                "/returned_assessment/disposition", "/returned_assessment/direction_choice/action",
+                "/returned_assessment/direction_choice/selected_course",
+                "/returned_assessment/direction_choice/decisive_premise",
+                "/returned_assessment/finding", "/returned_assessment/manuscript_implications",
+            ),
+        ),
         description=("Delegate a task to one ordinary node. Give a short task; the child can read the shared project and the original human request. "
             "Use node_inputs_file for existing structured JSON/YAML instead of copying it into arguments. "
-            "Returns actual outputs, status and limitations; no automatic review or human approval chain. "
+            "Returns actual outputs, status and limitations. If incomplete_handoff, read the required fields or full receipt via read_tool_result before deciding. "
             "An interrupted accepted call resumes its recorded operation, without resending its parameters."),
         parameters_schema={
             "type": "object",
@@ -3334,7 +3360,6 @@ register_tool(
                 "task_id": {"type": "string", "description": "Optional existing task-list ID for runtime progress bookkeeping. Ordinary work needs no task-list registration."},
                 "task_instance_uuid": {"type": "string", "description": "Optional existing formal task identity. Omit for ordinary work; if supplied, its real contract must exist."},
                 "task_contract_digest": {"type": "string", "description": "Optional exact revision of the selected existing formal task. Ambiguous revisions are not chosen by recency."},
-                "deliverable": {"type": "object", "properties": {"artifact_type": {"type": "string"}, "path": {"type": "string"}}, "required": ["artifact_type", "path"], "description": "Optional user-requested output projection. Actual path and ownership boundaries apply."},
                 "read_only": {"type": "boolean", "description": "Honor the user's no-source-modification requirement for this child and descendants. Existing evidence/record writes remain accurately reported."},
                 "read_only_note": {"type": "string", "description": "Optional original user wording for the read-only requirement."},
                 "task_constraints": _DISPATCH_CONSTRAINTS_SCHEMA,

@@ -35,6 +35,12 @@ def _observations(result):
 
 
 def _spans(name, result, query_key):
+    rows = result.get("record_page")
+    if isinstance(rows, dict) and isinstance(rows.get("rows"), list):
+        for row in rows["rows"]:
+            if isinstance(row, list) and row and type(row[0]) is int:
+                yield _key("records", rows.get("result_ref"), rows.get("field")), row[0], row[0] + 1
+        return
     page = result.get("result_page")
     if page is None and name == "read_tool_result" and result.get("historical") is True:
         page = result
@@ -108,10 +114,10 @@ def _covered(coverage, span):
     return any(left <= start and right >= end for left, right in coverage.get(key, ()))
 
 
-def next_unread_position(state, reference, field, offset, total):
-    """Return the first unread character in this page's actual delivered coverage."""
+def next_unread_position(state, reference, field, offset, total, *, unit="receipt"):
+    """Return the first undelivered position in the requested unit."""
     coverage = state.hook_state.get(_STATE, {}).get("coverage", {})
-    for left, right in coverage.get(_key("receipt", reference, field), ()):
+    for left, right in coverage.get(_key(unit, reference, field), ()):
         if left <= offset < right:
             return right if total is None or right < total else None
     return offset
@@ -128,7 +134,7 @@ def _cover(coverage, span):
     coverage[key] = merged
 
 
-def acknowledge(state, messages):
+def acknowledge(state, messages, *, turn=None):
     """Advance coverage only after the provider accepted the actual request."""
     view = get(state)
     if view is None:
@@ -143,13 +149,16 @@ def acknowledge(state, messages):
     # exchanges, including compaction notices, cannot restart coverage.
     latest = next((i for i in range(len(messages) - 1, -1, -1)
                    if messages[i].role == "assistant"), -1)
-    _record(view, messages[latest + 1:], ledger)
+    manifests = []
+    _record(view, messages[latest + 1:], ledger, manifests=manifests)
+    if manifests and turn is not None:
+        state.append_transcript("tool_results_delivered", turn=turn, results=manifests)
     # Freeze the accepted view before a tool response mutates the canonical list.
     # Retain only references to messages, never persist a second copy of evidence.
     return tuple(m for m in messages if m.role == "tool")
 
 
-def _record(view, messages, ledger):
+def _record(view, messages, ledger, *, manifests=None):
     coverage = ledger.setdefault("coverage", {})
     receipts = ledger.setdefault("receipts", {})
     previews = ledger.setdefault("previews", {})
@@ -157,25 +166,30 @@ def _record(view, messages, ledger):
         name = message.name
         if message.role != "tool" or not name:
             continue
-        if name not in _COMPUTE and not is_cacheable(name):
-            continue
         try:
             result = json.loads(message.content or "")
         except ValueError:
             continue
         if not isinstance(result, dict) or "repeat_count" in result:
             continue
+        if manifests is not None:
+            from .structured_results import acknowledge_result
+            if manifest := acknowledge_result(view, message, result):
+                manifests.append(manifest)
+        if name not in _COMPUTE and not is_cacheable(name):
+            continue
         entry = view.entries.get(message.tool_call_id) or {}
         for span in _spans(name, result, entry.get("key")):
             _cover(coverage, span)
         for span in _visible_source_spans(view, name, result):
             _cover(coverage, span)
-        page = result.get("result_page")
+        page = result.get("record_page") or result.get("result_page")
         if page is None and name == "read_tool_result" and result.get("historical") is True:
             page = result
         page = page if isinstance(page, dict) else None
+        has_content = page and (page.get("content") or page.get("rows"))
         reference = page.get("result_ref") if page else None
-        if (reference and page.get("content") and name != "read_tool_result"
+        if (reference and has_content and name != "read_tool_result"
                 and message.context_slot == RESULT_SLOT + reference):
             try:
                 receipt = view.read_receipt(reference)
@@ -188,7 +202,7 @@ def _record(view, messages, ledger):
                 previews[_observation_key(name, original, receipt.get("key"))] = True
         if not reference:
             reference = entry.get("result_ref")
-        if reference and (not page or page.get("content")):
+        if reference and (not page or has_content):
             receipts[reference] = True
 
 

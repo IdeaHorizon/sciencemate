@@ -16,7 +16,7 @@ _MAX_AGE_SECONDS = 86400
 
 def generate_academic_strategy(question: str) -> tuple[dict, dict]:
     from .bilingual_strategy import PROMPT, recompile_chinese_queries
-    config = strategy_generator.LLM_CONFIG
+    config = strategy_generator.strategy_config()
 
     def generate():
         return strategy_generator.generate_strategy_detailed(question, require_concepts=True, bilingual_plan=True)

@@ -49,6 +49,8 @@ def _run(control_dir: Path) -> int:
             stdin=subprocess.DEVNULL,
             stdout=stdout,
             stderr=stderr,
+            # The detached supervisor has no console for the Windows launcher to inherit.
+            **process_control.background_spawn_kwargs(),
         )
     except OSError as exc:
         stdout.close()
@@ -102,7 +104,9 @@ def _start(control_dir: Path) -> int:
                 break
             time.sleep(0.05)
         if not current.get("pid"):
-            raise RuntimeError("Detached job did not establish a supervisor; no payload was accepted")
+            raise RuntimeError(
+                "Detached job did not establish a supervisor; no payload was accepted"
+            )
         print(record["runtime_id"], flush=True)
         return 0
     # 组号靠 supervisor 的出生身份间接锚住（#1085 A）。

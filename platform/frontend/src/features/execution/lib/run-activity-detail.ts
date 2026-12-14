@@ -150,7 +150,7 @@ export type RunActivityDetail = {
   /**
    * 自主 / 连续档在这台电脑上打了折扣：后端在执行开始前记一条 `autonomy.downgraded`
    * （缺沙箱这类边界，这次执行结束后不会自动开始下一次）或 `autonomy.weak_walls`
-   * （放行，但执行失控时没人踩刹车）。`reason` 是后端按发起人的界面语言写好的那句话。
+   * （如当前环境无法限制联网）。资源占用由会话的实时状态单独提供。
    * 只取最新的一条。
    */
   autonomyNotice?: { kind: "downgraded" | "weak_walls"; reason: string };
@@ -296,7 +296,13 @@ function latestAutonomyNotice(events: readonly ExecutionEvent[]): RunActivityDet
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (event.kind !== "autonomy.downgraded" && event.kind !== "autonomy.weak_walls") continue;
-    const reason = typeof event.payload.reason === "string" ? event.payload.reason.trim() : "";
+    let reason = typeof event.payload.reason === "string" ? event.payload.reason.trim() : "";
+    if (event.kind === "autonomy.weak_walls") {
+      // Older workers also appended the resource disclaimer to the network notice.
+      reason = reason
+        .replace(/(?:^这台电脑没有|另外没有)(?:内存上限|进程数上限)(?:、(?:内存上限|进程数上限))?，执行失控时不会被自动停止，请留意资源占用。$/, "")
+        .replace(/(?:^This computer has no | It also has no )a (?:memory|process) limit(?:, a (?:memory|process) limit)?, so a runaway run will not be stopped automatically\. Keep an eye on resource use\.$/, "");
+    }
     if (reason) return { kind: event.kind === "autonomy.downgraded" ? "downgraded" : "weak_walls", reason };
   }
   return undefined;

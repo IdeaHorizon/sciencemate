@@ -68,6 +68,41 @@
   overflow-wrap: anywhere;
 }
 .runtime-version-note button { flex-shrink: 0; }
+.project-runtime-status .runtime-version-note { flex-wrap: wrap; }
+.project-runtime-status .runtime-version-note.is-available { color: var(--color-accent); }
+.project-runtime-status .runtime-update-result { padding: 4px 8px; }
+.project-runtime-status .runtime-update-progress { flex: 1 1 320px; }
+.project-runtime-status .update-progress-label { flex-wrap: wrap; }
+.runtime-update-progress, .runtime-update-result {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  font-size: var(--font-size-label);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.runtime-update-progress {
+  color: var(--color-accent-fill-fg);
+  background: var(--color-accent-fill);
+  scroll-margin-block: 16px;
+}
+.runtime-update-progress .is-spinning { color: var(--color-accent); }
+.runtime-update-progress strong { font-weight: 600; }
+.runtime-update-time {
+  flex: none;
+  margin-left: auto;
+  font-size: var(--font-size-meta);
+  font-variant-numeric: tabular-nums;
+}
+.runtime-update-detail { font-size: var(--font-size-meta); }
+.runtime-update-result {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--color-success);
+  background: var(--color-success-bg);
+}
+.runtime-update-result svg { flex: none; }
+.runtime-update-result.is-error { color: var(--color-danger); background: var(--color-danger-bg); }
 .runtime-update-dialog {
   width: min(408px, calc(100vw - 32px));
   margin: auto;
@@ -80,7 +115,7 @@
   overflow-wrap: anywhere;
 }
 .runtime-update-dialog::backdrop { background: rgba(2, 8, 14, .42); }
-.runtime-update-dialog h2 { margin: 0 0 12px; }
+.runtime-update-dialog h2 { margin: 0 0 12px; font-size: 16px; font-weight: 600; line-height: 1.4; }
 .runtime-update-dialog p { margin: 8px 0; color: var(--color-fg-muted); font-size: var(--font-size-label); line-height: 1.6; }
 .runtime-update-dialog .project-create-actions { margin-top: 20px; }
 .project-root-folder { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 13px; border: 1px solid var(--color-border); border-radius: 6px; }

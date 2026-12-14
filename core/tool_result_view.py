@@ -8,6 +8,19 @@ from dataclasses import replace
 from .context_lifecycle import target_tokens
 from .context_view import RESULT_SLOT, TOMBSTONE_PREFIX, _compactor_for, get
 from .llm import is_primary_input
+from .structured_results import (
+    encode as _encode,
+)
+from .structured_results import (
+    handoff_view,
+    policy_for,
+    read_records,
+    record_view,
+)
+from .structured_results import (
+    size as _size,
+)
+from .tool_registry import HandoffView, RecordView
 
 MAX_PAGE_BYTES = 4096
 # A minimum tool message still needs space for its receipt and pagination fields.
@@ -16,14 +29,6 @@ _CONTENT_FIELDS = (
     "content", "stdout_tail", "text", "report", "error",
     "matches", "manuscript", "targets", "evidence", "items", "results", "records", "artifact",
 )
-
-
-def _encode(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _size(text):
-    return len(text.encode("utf-8"))
 
 
 def page_result(payload, text, reference, budget, *, historical=False, compactor=None):
@@ -67,9 +72,9 @@ def page_result(payload, text, reference, budget, *, historical=False, compactor
     response = {**summary, "result_page": page}
     if not historical and type(payload.get("next_offset")) is int:
         response["source_next_offset"] = payload["next_offset"]
-    if _size(_encode(response)) > budget:
+    if _size(_encode(response)) > budget - 6:
         response = {**status, "result_page": page}
-    if _size(_encode(response)) > budget:
+    if _size(_encode(response)) > budget - 6:
         return _encode({**status, "result_ref": reference, "truncated": True,
                         "note": "Choose a shorter field locator to continue this receipt."})
     if compactor is not None:
@@ -83,7 +88,9 @@ def page_result(payload, text, reference, budget, *, historical=False, compactor
         except (TypeError, ValueError, AttributeError, KeyError):
             decision = None
         if isinstance(decision, dict):
-            for key, value in sorted(decision.items(), key=lambda item: isinstance(item[1], (dict, list))):
+            for key, value in sorted(
+                decision.items(), key=lambda item: isinstance(item[1], (dict, list))
+            ):
                 if key not in response and (key != field or value != payload.get(field)):
                     candidate = {**response, key: value}
                     if _size(_encode(candidate)) <= budget - 96:
@@ -126,7 +133,8 @@ def project_tool_results(harness, state, messages, *, output_tokens):
         body = message.content
         if not isinstance(body, str) or body.startswith(TOMBSTONE_PREFIX):
             continue
-        budget = max(MIN_PAGE_BYTES, min(MAX_PAGE_BYTES, allowance // counts[batch]))
+        share = max(MIN_PAGE_BYTES, allowance // counts[batch])
+        budget = min(MAX_PAGE_BYTES, share)
         if _size(body) <= budget:
             continue
         try:
@@ -151,9 +159,32 @@ def project_tool_results(harness, state, messages, *, output_tokens):
                     payload = {}
         else:
             reference = view.archive_tool_message(message)
-        presented = page_result(payload, body, reference, budget,
-                                historical=message.name == "read_tool_result",
-                                compactor=_compactor_for(message.name or ""))
+        policy = policy_for(message.name)
+        historical = message.name == "read_tool_result" and payload.get("historical") is True
+        structured = None
+        if reference and isinstance(policy, HandoffView):
+            # Only declared decision fields can use the rest of this tool's
+            # share. A large opaque log still gets the ordinary page limit.
+            structured = handoff_view(payload, policy, reference, share)
+        elif (reference and isinstance(policy, RecordView) and payload.get("status") == "success"
+              and isinstance(payload.get(policy.field), list)):
+            try:
+                structured = record_view(payload, policy, reference, budget)
+            except ValueError:
+                pass  # Nonconforming receipts retain the ordinary text reader.
+        elif historical and isinstance(payload.get("record_page"), dict):
+            page = payload["record_page"]
+            try:
+                structured = read_records(view, page["result_ref"], page["record_offset"], budget)
+            except (ValueError, KeyError):
+                structured = {"status": "error", "error": "Cannot recover this record page"}
+        if structured is not None:
+            presented = _encode(structured)
+        else:
+            presented = page_result(
+                payload, body, reference, budget,
+                historical=historical, compactor=_compactor_for(message.name or ""),
+            )
         if updated is messages:
             updated = list(messages)
         updated[index] = replace(message, content=presented,

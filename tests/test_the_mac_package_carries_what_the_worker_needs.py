@@ -217,3 +217,77 @@ def test_every_packager_carries_them_through_the_one_derivation(packager) -> Non
     assert calls, f"{packager} 不带 worker 会 import 的仓库根模块 —— 装出来发第一条消息就倒"
     defined = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
     assert "top_level_modules_reachable_from" not in defined, f"{packager} 又自己实现了一份推导"
+
+
+def test_signing_requires_one_exact_developer_identity(packaging, monkeypatch):
+    name = "Developer ID Application: Science (ABCDEFGHIJ)"
+    digest = "A" * 40
+    other = "B" * 40
+    inventory = f' 1) {digest} "{name}"\n 2) {other} "Apple Development: Science"'
+    monkeypatch.setattr(packaging, "run", lambda *a, **kw: packaging.subprocess.CompletedProcess(
+        a, 0, stdout=inventory))
+    assert packaging.developer_identity(name) == packaging.developer_identity(digest.lower()) == digest
+    for bad in ("-", "Science", other, ""):
+        with pytest.raises(SystemExit):
+            packaging.developer_identity(bad)
+    inventory += f'\n 3) {other} "{name}"'
+    with pytest.raises(SystemExit):
+        packaging.developer_identity(name)
+
+
+@pytest.mark.parametrize("identity", [None, "A" * 40])
+def test_sign_all_native_code_together_and_keep_the_original_payload_hash(
+        packaging, tmp_path, monkeypatch, identity):
+    import hashlib
+    import plistlib
+    app = tmp_path / "ScienceMate.app"
+    exe = app / "Contents/MacOS/ScienceMate"
+    native = app / "Contents/Resources/python/lib/module.so"
+    for file in (exe, native):
+        file.parent.mkdir(parents=True)
+        file.write_bytes(bytes.fromhex("cffaedfe"))
+    packaging.write_the_plist(app, signed_release=bool(identity))
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    expected = hashlib.sha256(exe.read_bytes()).hexdigest() if identity else None
+    assert info.get("ScienceMatePayloadShellSHA256") == expected
+    steps = []
+    monkeypatch.setattr(packaging.subprocess, "run", lambda command, **kw: steps.append(command))
+    packaging.sign(app, identity)
+    assert [cmd[-1] for cmd in steps[:-1]] == [str(native), str(exe), str(app)]
+    for cmd in steps[:-1]:
+        assert cmd[cmd.index("--sign") + 1] == (identity or "-")
+        assert ("runtime" in cmd and "--timestamp" in cmd) == bool(identity)
+        assert ("--timestamp=none" in cmd) == (not identity)
+    assert steps[-1][:4] == ["codesign", "--verify", "--deep", "--strict"]
+
+
+@pytest.mark.parametrize("status", ["Accepted", "Invalid"])
+def test_staple_only_accepted_distributions(packaging, monkeypatch, tmp_path, status):
+    import json
+    commands = []
+
+    def run(command, **kw):
+        commands.append(command)
+        return packaging.subprocess.CompletedProcess(command, 0, stdout=json.dumps({"status": status, "id": "job"}))
+
+    monkeypatch.setattr(packaging, "run", run)
+    args = (tmp_path / "app.dmg", "D" * 40, "profile")
+    if status == "Accepted":
+        packaging.notarize_distribution(*args)
+        assert [cmd[2] for cmd in commands[2:4]] == ["staple", "validate"]
+        assert commands[-1][1] == "--verify"
+    else:
+        with pytest.raises(SystemExit, match="job"):
+            packaging.notarize_distribution(*args)
+        assert len(commands) == 2
+    assert commands[0][0] == "codesign"
+    assert "--wait" in commands[1] and "--keychain-profile" in commands[1]
+
+
+@pytest.mark.parametrize("args", [["--notary-profile", "p"], ["--developer-id", "-"],
+                                  ["--developer-id", "n", "--notary-profile", "p", "--no-dmg"]])
+def test_invalid_release_arguments_stop_before_any_build(packaging, monkeypatch, args):
+    monkeypatch.setattr(packaging.sys, "platform", "darwin")
+    with pytest.raises(SystemExit) as error:
+        packaging.main(args)
+    assert error.value.code == 2

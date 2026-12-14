@@ -132,7 +132,12 @@ export function adaptExecutionView(raw: unknown): SessionExecutionView {
   const value = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const waitingKind = (value.waitingOn as { kind?: unknown } | null)?.kind;
   const recovery = value.pauseRecovery as { id?: unknown; message?: unknown } | undefined;
+  const notice = value.resourceNotice as { kind?: unknown; message?: unknown } | null;
   return {
+    resourceNotice: value.phase === "alive" && typeof value.runId === "string" && value.runId
+      && !value.stopping && (notice?.kind === "experiment" || notice?.kind === "pressure")
+      && typeof notice.message === "string" && notice.message.trim()
+      ? { kind: notice.kind, message: notice.message.trim() } : undefined,
     phase: value.phase === "ended" || value.phase === "interrupted" ? value.phase : "alive",
     waitingOn:
       waitingKind === "human" || waitingKind === "permission" || waitingKind === "compute" || waitingKind === "completion"

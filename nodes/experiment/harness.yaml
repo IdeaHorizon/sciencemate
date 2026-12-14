@@ -131,6 +131,7 @@ tools:
   - list_artifacts
   - read_external_artifact
   - probe_toolchain
+  - inspect_environment
   - discover_resources
   - recommend_resources
   - preflight_build_resources

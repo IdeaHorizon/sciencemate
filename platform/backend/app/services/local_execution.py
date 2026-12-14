@@ -630,7 +630,7 @@ class AutonomyPolicy:
     #: 想无人值守但这台机器守不住 —— 给人看的一句话（缺什么、还能怎么办）。
     #: 非空 ⇒ `unattended` 已经被降回 False。
     blocked_reason: str = ""
-    #: 放行但要标注：资源墙弱，跑飞没有自动刹车。
+    #: 影响整轮的环境提示（如联网能力）。资源占用由会话实时报告。
     resource_wall_note: str = ""
     #: 模型命令在哪里跑（``project_configs.execution_target``）。与档位无关，但与档位一样是
     #: **每次派发**读一次、随每条请求送到 worker 的会话属性，所以放在同一份投影里。

@@ -6,6 +6,8 @@ import hashlib
 import json
 from typing import Any
 
+from core.tool_request import reserve_keys, reserved_keys
+
 from . import academic_search
 
 PER_CALL = 30
@@ -21,7 +23,7 @@ def identity(paper: dict) -> str:
 
 
 def _page(state, snapshot: dict, *, offset: int = 0, limit: int = 20) -> dict:
-    seen = set(state.hook_state.get(SEEN_KEY, [])) if state else set()
+    seen = reserved_keys(state, SEEN_KEY)
     budget = max(0, PER_RUN - len(seen))
     papers, cursor, overlap = [], offset, []
     candidates = snapshot["papers"]
@@ -39,8 +41,7 @@ def _page(state, snapshot: dict, *, offset: int = 0, limit: int = 20) -> dict:
     fallback = not papers and bool(overlap)
     if fallback:
         papers = overlap[:min(5, limit)]
-    if state:
-        state.hook_state[SEEN_KEY] = sorted(seen)
+    reserve_keys(state, SEEN_KEY, seen)
     projected = []
     for paper in papers:
         item = dict(paper)

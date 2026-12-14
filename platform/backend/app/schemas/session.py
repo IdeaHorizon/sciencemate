@@ -147,6 +147,11 @@ class PauseRecoveryOut(ApiModel):
     message: str
 
 
+class ResourceNoticeOut(ApiModel):
+    kind: Literal["experiment", "pressure"]
+    message: str
+
+
 class ExecutionViewOut(ApiModel):
     """一个会话/一条 run 此刻的局面 —— 后端现算，前端只渲染。
 
@@ -161,6 +166,7 @@ class ExecutionViewOut(ApiModel):
     error: dict[str, Any] | None = None
     stopping: bool = False
     can_stop: bool
+    resource_notice: ResourceNoticeOut | None = None
     completions: list[dict[str, Any]] = Field(default_factory=list)
     pause_recovery: PauseRecoveryOut | None = None
     label: str

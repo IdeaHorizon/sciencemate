@@ -36,7 +36,7 @@ async def requests(tmp_path, constraints=None):
     assert "run_nodes_parallel" not in first
     single = first["run_node"]
     batch = second["run_nodes_parallel"]["jobs"]["items"]["properties"]
-    for key in ("node_type", "node_inputs", "task", "verification_depth"):
+    for key in ("node_type", "node_inputs", "task", "verification_depth", "deliverable"):
         assert single[key] == second["run_node"][key] == batch[key]
     return single
 
@@ -50,6 +50,10 @@ async def test_all_specialists_reach_both_dispatch_paths(tmp_path):
     for name in specialists:
         brief = load_harness(name).delegation_summary
         assert brief and text.count(f"{name} — {brief}") == 1
+    literature = next(line for line in text.splitlines() if line.startswith("literature —"))
+    assert set(load_harness("literature").expected_outputs) == {
+        "survey_report", "literature_index", "literature_evidence_package"}
+    assert all(kind in literature for kind in load_harness("literature").expected_outputs)
     assert "_orchestrator —" not in text
     assert dispatch["node_inputs"]["properties"]["reconsider_direction"]["type"] == "boolean"
     assert "reconsider_direction" not in dispatch["node_inputs"].get("required", [])

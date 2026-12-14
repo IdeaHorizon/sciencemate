@@ -13,8 +13,8 @@
 
 - **不可恢复**（写边界 / .git 不可写 / 断网）：缺了就不是"弱一点"，是这台机器
   上根本没有边界。放着不管地跑 = 把整台机器交给模型。拒绝，并说清楚缺什么。
-- **可恢复**（内存 / 进程数）：缺了是"跑飞的时候没人踩刹车"。在
-  **自己的电脑**上这是用户自己的机器、自己看着，标注一下放行；在组织的共享
+- **可恢复**（内存 / 进程数）：在**自己的电脑**上只在大实验前提醒，
+  运行中的异常按实际占用报告；在组织的共享
   执行器上不行 —— 那里跑飞会踩到别人。
 
 这两档的区别不是我们发明的：`core.isolation.UNRECOVERABLE` 早就这么分好了。
@@ -78,7 +78,7 @@ class UnattendedVerdict:
     allowed: bool
     #: 拒绝时给人看的一句话：缺什么、为什么这条不能让步。
     reason: str = ""
-    #: 放行但要标注：跑飞的时候没人踩刹车，用户自己看着。
+    #: 影响整轮的提示。内存和进程数限制只在高负载实验前提示。
     note: str = ""
 
 
@@ -116,26 +116,21 @@ def judge_unattended(
             }, lang, what=_named(blocking, lang)),
         )
 
-    weak = _named(missing, lang)
     if weak_resource_walls_are_acceptable:
-        note = _say({
-            "zh": "这台电脑没有{weak}，执行失控时不会被自动停止，请留意资源占用。",
-            "en": "This computer has no {weak}, so a runaway run will not be stopped automatically. "
-                  "Keep an eye on resource use.",
-        }, lang, weak=weak)
+        notes = []
         if "net_deny" in missing:
-            # 说实话、说后果：模型跑的命令在这台机器上能上网 —— 这一条由用户自己承担（机器是他的）。
-            others = [i for i in missing if i != "net_deny"]
-            note = _say({
+            notes.append(_say({
                 "zh": "这台电脑无法限制联网，助手运行的命令可以访问网络。",
                 "en": "This computer cannot restrict network access, so commands the assistant runs "
                       "can reach the internet.",
-            }, lang) + (_say({
-                "zh": "另外没有{x}，执行失控时不会被自动停止，请留意资源占用。",
-                "en": " It also has no {x}, so a runaway run will not be stopped automatically. "
-                      "Keep an eye on resource use.",
-            }, lang, x=_named(others, lang)) if others else "")
-        return UnattendedVerdict(allowed=True, note=note)
+            }, lang))
+        others = [i for i in missing if i not in {"net_deny", "mem_cap", "pids_cap"}]
+        if others:
+            notes.append(_say({
+                "zh": "当前环境缺少{x}。", "en": "This environment lacks {x}.",
+            }, lang, x=_named(others, lang)))
+        return UnattendedVerdict(allowed=True, note=" ".join(notes))
+    weak = _named(missing, lang)
     return UnattendedVerdict(
         allowed=False,
         reason=_say({
