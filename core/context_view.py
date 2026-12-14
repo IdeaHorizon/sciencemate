@@ -82,6 +82,16 @@ def _render_tombstone(key: str, size: int, turn: int, *, replayable: bool,
                    "后续判断依赖它时先读取原始回执，不要把记忆当作证据。")
 
 
+def _retained_read(key: str) -> bool:
+    tool, _, raw = key.partition("|")
+    if tool == "read_tool_result":
+        try:
+            return json.loads(raw).get("retain") is True
+        except (ValueError, AttributeError):
+            pass
+    return False
+
+
 def _recovery_pointer(result_ref: str) -> str:
     return (f'历史回执只读取回：read_tool_result(result_ref="{result_ref}")。'
             '这不会重跑原工具；历史状态不代表作业当前状态。\n')
@@ -184,6 +194,7 @@ class ContextView:
 
     def _history_index(self) -> str:
         records = []
+        retained = {}
         catalogue = None
         path = self._log()
         if path is not None and path.exists():
@@ -202,14 +213,24 @@ class ContextView:
                             records.append({"turn": record.get("turn"),
                                             "result_ref": self._reference(offset, raw),
                                             "total_chars": len(record["content"])})
+                        elif _retained_read(record.get("key", "")):
+                            page = json.loads(record["content"])
+                            if page.get("historical") and page.get("content") and page.get("result_ref"):
+                                locator = (page["result_ref"], page.get("field"), page.get("offset", 0))
+                                retained[locator] = dict(
+                                    kind="retained", turn=record.get("turn"), tool_name=page.get("tool_name"),
+                                    result_ref=locator[0], field=locator[1], offset=locator[2],
+                                    limit=len(page["content"]),
+                                )
                         elif (record.get("key") == "context_history_index|{}"
                               and isinstance(record.get("content"), str)):
                             catalogue = (record["content"], self._reference(offset, raw))
-                    except (ValueError, AttributeError):
+                    except (ValueError, AttributeError, KeyError, TypeError):
                         pass  # An interrupted append is never a historical receipt.
                     finally:
                         offset += len(raw)
-            content = json.dumps(records, ensure_ascii=False)
+            # Store only original locators. Never promote quoted tool data to instructions.
+            content = json.dumps([*reversed(retained.values()), *records], ensure_ascii=False)
             if catalogue and catalogue[0] == content:
                 self._history_receipt_cache = catalogue
             self._history_index_cache = (signature, content)
@@ -344,7 +365,7 @@ class ContextView:
             raise ValueError("Cannot read the referenced tool result") from exc
 
     def read_result(self, result_ref: str, *, offset: int = 0, limit: int = 16000,
-                    field: str | None = None) -> dict:
+                    field: str | None = None, find: str | None = None) -> dict:
         """Page the original result or one selected field without repeating the tool."""
         if offset < 0 or not 1 <= limit <= 16000:
             raise ValueError("Invalid tool result page")
@@ -357,11 +378,16 @@ class ContextView:
             record = self.read_receipt(result_ref)
         content = record["content"]
         if field is not None:
-            payload = json.loads(content)
-            if not isinstance(payload, dict) or field not in payload:
-                raise ValueError("The referenced tool result does not have this field")
-            value = payload[field]
+            from .structured_results import field_value
+            value = field_value(json.loads(content), field)
             content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        if find is not None:
+            if not find or len(find) > min(160, limit):
+                raise ValueError("Use a nonempty search string that fits the page")
+            match = content.find(find, offset)
+            if match < 0:
+                raise ValueError("Text not found in this receipt field at or after offset")
+            offset = max(offset, match - min(120, (limit - len(find)) // 2))
         end = min(offset + limit, len(content))
         return dict(status="success", historical=True, result_ref=result_ref,
                     tool_name=record["key"].partition("|")[0],
@@ -538,6 +564,24 @@ class ContextView:
                     rendered = compactor(e["original"])
                 except Exception:
                     rendered = None
+            if rendered and e.get("result_ref"):
+                # A compactor can retain a nested decision larger than its original
+                # page. Keep a small, valid handoff with a durable recovery route.
+                from .structured_results import encode, handoff_view, policy_for
+                from .tool_registry import HandoffView
+                from .tool_result_view import MIN_PAGE_BYTES
+
+                policy = policy_for(m.name)
+                if isinstance(policy, HandoffView):
+                    try:
+                        payload = json.loads(e["original"])
+                    except ValueError:
+                        payload = None
+                    if isinstance(payload, dict):
+                        compact = handoff_view(payload, policy, e["result_ref"], MIN_PAGE_BYTES)
+                        out.append(LLMMessage(role="tool", tool_call_id=m.tool_call_id,
+                                              name=m.name, content=encode(compact)))
+                        continue
             out.append(LLMMessage(
                 role="tool", tool_call_id=m.tool_call_id, name=m.name,
                 content=(rendered + ("\n" + _recovery_pointer(e["result_ref"])
@@ -667,13 +711,13 @@ class ContextView:
         return n
 
     def enforce_budget(self, messages: list, *, max_bytes: int,
-                       protect_turn_ge: int | None = None) -> int:
+                       protect_turn_ge: int | None = None, rendered=None) -> int:
         """**只做驱逐决策**，不渲染 —— 渲染交给 `apply()`（决策与渲染分离）。
 
         活副本总量超预算 → 按 LRU（最久没用的先走）驱逐，直到回到预算内。
 
-        这是**机械**的：不问内容重要不重要，只问谁最久没被用到。判断哪份材料
-        还需要，是模型的事（它再调一次就回来了，完整且免费）。
+        使用发送视图计费。模型明确要求保留的短摘录最后驱逐，仍受同一预算约束。
+        驱逐后可按历史归档目录里的原始定位符重读。
 
         `protect_turn_ge`：turn ≥ 此值的条目不驱逐。预算改成"窗口减其余一切
         现算"（issue #710）之后预算可以变得很紧，紧到轮到**上一轮刚返回、
@@ -716,7 +760,15 @@ class ContextView:
             return bool(e.get("replayable") or e.get("logged")
                         or _compactor_for(e["key"]) is not None)
 
-        alive = [(0 if e.get("replayable") else 1,
+        # Use the same character units and projection as derived_tool_budget_bytes.
+        # The canonical size is kept for recovery and for callers without a projection.
+        costs = {m.tool_call_id: len(m.content or "") for m in
+                 (rendered if rendered is not None else messages) if m.role == "tool"}
+
+        def cost(tcid, entry):
+            return costs.get(tcid, entry["size"])
+
+        alive = [(bool(e.get("ok") and _retained_read(e["key"])), 0 if e.get("replayable") else 1,
                   0 if e.get("ok", True) else 1,
                   e["turn"], tcid, e)
                  for tcid, e in self.entries.items()
@@ -724,18 +776,18 @@ class ContextView:
         # 预算的语义是"**全部**工具活副本占多少"（推导预算按此扣窗口），
         # 不可驱逐/受保护的那部分同样占着窗口 —— 从预算里扣掉，别让它们
         # 在账外白坐（账外坐着 = 预算全绿、窗口照样爆，issue #710 同型）。
-        shielded = sum(e["size"] for tcid, e in self.entries.items()
+        shielded = sum(cost(tcid, e) for tcid, e in self.entries.items()
                        if not e.get("evicted") and not _eligible(e))
         effective_budget = max(0, max_bytes - shielded)
-        total = sum(e["size"] for *_, e in alive)
+        total = sum(cost(tcid, e) for *_, tcid, e in alive)
         if total <= effective_budget:
             return 0
         alive.sort()                       # 可重调的 > 落盘成功 > 落盘失败；旧的先走
         n = 0
-        for _, _, _, tcid, e in alive:
+        for *_, tcid, e in alive:
             if total <= effective_budget:
                 break
-            total -= e["size"]
+            total -= cost(tcid, e)
             self._evict(tcid)
             n += 1
         return n

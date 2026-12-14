@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   adaptCanonicalMessages,
   adaptCanonicalSession,
+  adaptExecutionView,
   groupSession,
   groupSessions,
 } from "./session-adapter.ts";
@@ -18,6 +19,19 @@ const view = (overrides = {}) => ({
   runId: "run-a",
   since: "2026-08-03T09:00:00Z",
   ...overrides,
+});
+
+test("resource notices apply only to identified live runs and clear on stop", () => {
+  for (const kind of ["experiment", "pressure"]) {
+    const resourceNotice = { kind, message: "Warning" };
+    const live = view({ phase: "alive", resourceNotice });
+    assert.deepEqual(adaptExecutionView(live).resourceNotice, resourceNotice);
+    for (const patch of [{ phase: "ended" }, { phase: "interrupted" }, { stopping: true },
+      { runId: null }, { resourceNotice: null }, { resourceNotice: { kind, message: " " } },
+      { resourceNotice: { kind: "unknown", message: "x" } }]) {
+      assert.equal(adaptExecutionView({ ...live, ...patch }).resourceNotice, undefined);
+    }
+  }
 });
 
 const canonical = (overrides: Record<string, unknown> = {}) => ({

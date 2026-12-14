@@ -43,7 +43,7 @@ from urllib.parse import quote_plus, urljoin, urlsplit
 import httpx
 
 from core.state import State
-from core.tool_registry import ToolDefinition, register_tool
+from core.tool_registry import RecordView, ToolDefinition, register_tool
 from shared.lib.external_content import frame_payload
 
 log = logging.getLogger("web")
@@ -211,6 +211,7 @@ async def _web_search(state: State, query: str, limit: int = 10,
 register_tool(
     ToolDefinition(
         name="web_search",
+        result_view=RecordView("results", ("title", "url"), metadata=("backend",)),
         description=(
             "通用网页搜索（DuckDuckGo HTML 主、百度 fallback）。返每条 "
             "{title, url, snippet}，最多 30 条。无 API key、无明确限额。"

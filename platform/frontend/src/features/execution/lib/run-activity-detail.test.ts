@@ -33,6 +33,16 @@ function event(
   };
 }
 
+test("old workers' resource notes stay quiet without hiding network or downgrade notices", () => {
+  const old = "这台电脑没有内存上限、进程数上限，执行失控时不会被自动停止，请留意资源占用。";
+  const network = "这台电脑无法限制联网，助手运行的命令可以访问网络。";
+  const detail = (reason: string) => projectRunActivity([event(1, "autonomy.weak_walls", { reason })]);
+  assert.equal(detail(old).autonomyNotice, undefined);
+  assert.equal(detail(network + old.replace("这台电脑", "另外")).autonomyNotice?.reason, network);
+  assert.equal(detail("This computer has no a memory limit, so a runaway run will not be stopped automatically. Keep an eye on resource use.").autonomyNotice, undefined);
+  assert.equal(projectRunActivity([event(1, "autonomy.downgraded", { reason: old })]).autonomyNotice?.reason, old);
+});
+
 test("completed backend fixture exposes recorded step, tool input, and output", () => {
   const fixture = readFileSync(
     new URL("../../../../../contracts/fixtures/completed-run.jsonl", import.meta.url),

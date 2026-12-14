@@ -27,7 +27,7 @@ from typing import Any
 import httpx
 
 from core.state import State
-from core.tool_registry import ToolDefinition, register_tool
+from core.tool_registry import RecordView, ToolDefinition, register_tool
 
 
 # ── 通用 retry helper ─────────────────────────────────────────────────────────
@@ -279,6 +279,7 @@ async def _arxiv_search(
 register_tool(
     ToolDefinition(
         name="arxiv_search",
+        result_view=RecordView("papers", ("title", "arxiv_id"), metadata=("source",)),
         description=(
             "在 arXiv 搜预印本。"
             "最多 50 条，含 arxiv_id / title / abstract / authors / published / categories。"

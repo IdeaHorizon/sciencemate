@@ -118,8 +118,13 @@ def test_the_effect_survives_the_result_compactor() -> None:
     """压缩器的白名单漏掉一个新对象，父侧就退回"只看 status"。"""
     import shared.tools.run_node as run_node_mod
 
-    src = inspect.getsource(run_node_mod._compact_run_node_result)
-    assert "child_obligation_effect" in src
+    import json
+
+    effect = {"upstream_goal_effect": "operational_subtask_only"}
+    compact = run_node_mod._compact_run_node_result(json.dumps({
+        "status": "success", "child_obligation_effect": effect,
+    }))
+    assert json.loads(compact.partition("\n")[2])["child_obligation_effect"] == effect
 
 
 def test_the_effect_survives_the_background_notification() -> None:

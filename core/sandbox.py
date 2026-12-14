@@ -1221,9 +1221,14 @@ def prepare_launch(
         # 前台命令由咽喉在 finally 里 cleanup；detached 作业没人等它，交给监护进程收。
         "cleanup_argv": list(getattr(inner, "stop_argv", None) or []),
     }), encoding="utf-8")
+    manifest = getattr(state, "sandbox_manifest", None)
+    if not isinstance(manifest, Mapping):
+        manifest = {}
     write_object(control_dir / "record.json", {
         "name": name,
         "runtime_id": runtime_id,
+        "owner_run_id": manifest.get("run_id"),
+        "owner_attempt_id": manifest.get("attempt_id"),
         "kind": "job",
         "namespace": sandbox_namespace(),
         "status": "created",
@@ -1237,6 +1242,32 @@ def prepare_launch(
         container_name=name,
         control_dir=control_dir,
     )
+
+
+def live_job_pids(run_id: str, attempt_id: str, *, since: float) -> list[int]:
+    """Detached supervisors leave the worker tree. Count only identity-verified local jobs."""
+    if not run_id or not attempt_id:
+        return []
+    pids = []
+    with os.scandir(_jobs_root()) as entries:
+        for entry in entries:
+            if not _JOB_NAME_RE.fullmatch(entry.name):
+                continue
+            try:
+                if entry.stat(follow_symlinks=False).st_mtime < since or entry.is_symlink():
+                    continue
+                record = read_object(Path(entry.path) / "record.json")
+                if (record.get("status") not in ("starting", "running")
+                        or record.get("owner_run_id") != run_id
+                        or record.get("owner_attempt_id") != attempt_id):
+                    continue
+                job = inspect_container(entry.name)
+                if (job.get("running") and job.get("identity") == "confirmed"
+                        and job.get("id") == record.get("runtime_id")):
+                    pids.append(job["pid"])
+            except (OSError, ValueError, TypeError):
+                continue  # The supervisor may have exited during observation.
+    return pids
 
 
 def inspect_container(container_name: str) -> dict[str, Any]:

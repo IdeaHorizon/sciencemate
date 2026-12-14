@@ -183,7 +183,7 @@ def _working_projection(messages, reference):
     Keep data at tool authority, including the call arguments and failure status.
     Unconfirmed calls and all caller inputs remain exact in their original order.
     """
-    from .context_view import _compactor_for
+    from .context_view import RESULT_SLOT, _compactor_for
 
     latest = {}
     for i, m in enumerate(messages):
@@ -206,6 +206,10 @@ def _working_projection(messages, reference):
         message = working[i]
         raw = message.content
         if not isinstance(raw, str) or len(raw) <= 4500 or not reference:
+            continue
+        # A typed receipt page already has a bounded representation. A second
+        # text slice would corrupt its rows, decision objects and continuation.
+        if (message.context_slot or "").startswith(RESULT_SLOT):
             continue
         compactor = _compactor_for((message.name or "") + "|{}")
         try:
@@ -286,7 +290,7 @@ def _archive_projection(ctx, reference=None, target=None, *, retain_exchange=Tru
             "用 offset/limit 分页，不会重新执行工具。需要最近记录时，可根据第一页的"
             " total_chars 从末尾分页读取；需要旧结论或原始参数时先取回，不要猜测或重跑动作。"
             + (f'\n全部历史归档目录：read_tool_result(result_ref="{index_ref}")。'
-               "目录按 turn 列出每次归档的直接引用，早期原文无需逐层打开快照。"
+               "目录先列出 retained 短摘录的原文定位，再按 turn 列出归档引用。"
                if index_ref else "")
         ),
     )
@@ -414,7 +418,7 @@ def _with_history_reference(state, messages, reference):
         f'本次整理前的完整历史：read_tool_result(result_ref="{reference}")；'
         "只读、可分页，不会重跑工具。\n"
         + (f'全部历史归档目录：read_tool_result(result_ref="{index_ref}")；'
-           "可直接定位早期归档，无需逐层打开快照。" if index_ref else "")
+           "可直接定位 retained 短摘录原文和早期归档。" if index_ref else "")
     )
     history_notice.context_slot = "context_history"
     return [m for m in messages if _slot(m) != "context_history"] + [history_notice]

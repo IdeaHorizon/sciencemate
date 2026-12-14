@@ -165,7 +165,15 @@ def test_the_mac_shell_has_both_gates_and_a_rollback() -> None:
     assert "moveItem(at: exe, to: old)" in fn and "copyItem(at: candidate, to: exe)" in fn
     assert "posixPermissions" in fn, "载荷里的文件是 0644，没补可执行位起不来"
     assert "moveItem(at: old, to: exe)" in fn, "换到一半失败没有回滚"
-    assert '"self_replace": true' in MAC
+
+
+def test_a_signed_bundle_never_replaces_or_resigns_itself() -> None:
+    assert "SecCodeCopySigningInformation" in MAC and ".contains(.adhoc)" in MAC
+    assert '"self_replace": canReplaceShell' in MAC
+    cleanup = MAC[MAC.index("private func cleanupOldShellFiles"):]
+    for body, operation in [(cleanup, "removeItem(at: old)"), (_mac_swap(), "moveItem(at: exe"),
+                            (_mac_align(), "out.write(to: plistURL")]:
+        assert body.index("guard canReplaceShell else") < body.index(operation)
 
 
 def test_the_data_root_is_computed_once_in_the_mac_shell() -> None:

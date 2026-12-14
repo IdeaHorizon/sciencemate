@@ -43,6 +43,7 @@ tools:
   - read_file
   - web_search
   - web_fetch
+  - inspect_environment
   - run_bash
   - execute_python
   - save_artifact

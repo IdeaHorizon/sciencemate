@@ -65,6 +65,23 @@ log = logging.getLogger("tool_registry")
 # ── ToolDefinition ──────────────────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class RecordView:
+    """Ordered, independently readable rows, with optional delivery accounting."""
+    field: str
+    columns: tuple[str, ...]
+    metadata: tuple[str, ...] = ()
+    seen_key: str | None = None
+    identity: Callable[[dict], str] | None = None
+
+
+@dataclass(frozen=True)
+class HandoffView:
+    """Whole decision fields first, with ordered leaf paths for small windows."""
+    fields: tuple[str, ...]
+    priority_paths: tuple[str, ...] = ()
+
+
 @dataclass
 class ToolDefinition:
     name: str
@@ -116,6 +133,9 @@ class ToolDefinition:
     # Workspace mutation ownership is independent of conversation ownership.
     # Control/dispatch/wait tools declare "none"; replayable reads never lock.
     workspace_access: str = "write"
+    result_view: RecordView | HandoffView | None = None
+    # Explicit opt-in to the parent request's frozen model for auxiliary calls.
+    uses_request_model: bool = False
 
 
 # ── ToolExecutor protocol ───────────────────────────────────────────────────

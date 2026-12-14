@@ -167,6 +167,11 @@ async def connect_server(
     return _start_install(record, credentials, lang, remember_secret=data.remember_secret)
 
 
+def _connection_error(exc: ThereIsNoSuchHomeError, lang: Language) -> HTTPException:
+    # A remote login can expire independently. A desktop 401 clears the user's whole session.
+    return HTTPException(409 if exc.status == 401 else exc.status, exc.said_in(lang))
+
+
 @router.get("/{server_id}/version")
 async def runtime_version(server_id: str, lang: Language = Depends(language_on_screen)) -> dict:
     """Selection only reads the remote API. Do not enable a connection or sync models here."""
@@ -188,7 +193,7 @@ async def runtime_version(server_id: str, lang: Language = Depends(language_on_s
             "zh": "版本检查超时。", "en": "Version check timed out.",
         }, lang)) from exc
     except ThereIsNoSuchHomeError as exc:
-        raise HTTPException(exc.status, exc.said_in(lang)) from exc
+        raise _connection_error(exc, lang) from exc
 
 
 class RuntimeUpdate(BaseModel):
@@ -243,10 +248,14 @@ def _start_install(
             _operations.pop(key)
     _operations[operation_id] = operation
 
+    def progress(phase: str, upload_percent: int | None) -> None:
+        operation.update(phase=phase, upload_percent=upload_percent)
+
     async def install():
         try:
-            operation["phase"] = "installing"
-            installed, secrets = await provision(record, credentials, target_version=target_version)
+            installed, secrets = await provision(
+                record, credentials, target_version=target_version, on_progress=progress
+            )
             await tunnels.disconnect(installed["id"])
             operation["phase"] = "checking"
             info = await store.ask_connected(installed, secrets, "GET", "/api/v1/remote-runtime")
@@ -287,6 +296,7 @@ def _start_install(
                 ),
             )
         finally:
+            operation.pop("upload_percent", None)
             try:
                 if operation["phase"] != "ready" and (
                     not target_version or operation["phase"] == "checking"
@@ -321,7 +331,7 @@ async def check_server(server_id: str, lang: Language = Depends(language_on_scre
         info["model_inheritance"] = await ensure_desktop_defaults(server_id, force=True)
         return info
     except ThereIsNoSuchHomeError as exc:
-        raise HTTPException(exc.status, exc.said_in(lang)) from exc
+        raise _connection_error(exc, lang) from exc
 
 
 @router.get("/{server_id}/availability")

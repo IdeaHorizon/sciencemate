@@ -79,6 +79,7 @@ export interface RunExecutionView {
  * 由另外两段代码各自回答 —— 三个答案，分叉时全都不报错（2026-09-01，6 小时）。
  */
 export interface SessionExecutionView extends RunExecutionView {
+  resourceNotice?: { kind: "experiment" | "pressure"; message: string };
   completions?: { runId: string; notice: string | null; canResume: boolean; recoverable: boolean }[];
   pauseRecovery?: { id: string; message: string };
   answer: AnswerAffordance;

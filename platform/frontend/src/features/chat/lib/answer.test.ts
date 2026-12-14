@@ -72,6 +72,19 @@ test("输入框那条路：一句话开新会话", () => {
   );
 });
 
+test("正文中的时长只作为文本发送，底层请求仍支持显式指定时长或截止时间", () => {
+  const answer = composeText("上一次模拟运行了 45 分钟。");
+  assert.ok(answer);
+  const context = { history: [], conversationId: SESSION };
+  const request = buildChatRequest(answer, context);
+  assert.deepEqual(request.answer, answer);
+  assert.equal("time_budget" in request, false);
+
+  for (const timeBudget of [{ duration_minutes: 30 }, { deadline_at: "2026-12-04T10:20:00Z" }]) {
+    assert.deepEqual(buildChatRequest(answer, { ...context, timeBudget }).time_budget, timeBudget);
+  }
+});
+
 test("带历史的插话", () => {
   const answer = composeText("跑的怎么样了？ ");
   assert.ok(answer);

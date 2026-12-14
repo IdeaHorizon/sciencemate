@@ -3456,6 +3456,23 @@ async def run_platform_request(
         return result
 
 
+def _large_experiment(tool: str, args: dict) -> bool:
+    """Use the requested allocation, never the command text or the research topic."""
+    if tool in ("safe_run_bash", "safe_execute_python", "run_bash", "execute_python"):
+        return args.get("resource_profile") in ("large", "xlarge")
+    if (tool != "submit_job" or args.get("dry_run") is not False
+            or args.get("scheduler", "auto") not in ("auto", "local")
+            or args.get("resource_id") or args.get("slurm_target")):
+        return False
+
+    def amount(key: str, default: int = 0) -> float:
+        value = args.get(key, default)
+        return value if type(value) in (int, float) and value > 0 else 0
+
+    return (amount("gpus") > 0 or amount("memory_gb") >= 8
+            or amount("mpi_ranks", 1) * amount("cpus_per_rank", 1) >= 4)
+
+
 class PlatformSession:
     """One long-lived project session backed by the real in-memory harness.
 
@@ -3505,6 +3522,7 @@ class PlatformSession:
         #: worker **不解释**它，只在自报活动时如实带出去 —— 那是后端重启后
         #: 重建"这条 run 还有主"的唯一依据。
         self._app_binding: dict[str, Any] = {}
+        self._warned_experiments: set[str] = set()
         self._retired_sandbox_attempt_ids: set[str] = set()
         #: 无人值守循环期间压住内层 turn 的终止事件；终止只能有一个。
         self._suppress_terminal_result = False
@@ -3550,6 +3568,23 @@ class PlatformSession:
         # `touch()` 自己节流。
         if self._activity is not None:
             self._activity.touch()
+
+    def _tool_progress(self, state, tool_name: str, args: dict) -> None:
+        from core import execution_target
+
+        run_id = self._app_binding.get("run_id")
+        warn = (run_id and state.node_type == "experiment"
+                and state.run_id not in self._warned_experiments
+                and _large_experiment(tool_name, args) and execution_target.current().is_local)
+        # A short-lived hint sent before dispatch. Never delay the tool or require a reply.
+        # Use an absolute expiry so replay does not bring it back.
+        self.emit(
+            "progress", request_id=self.request_id, run_id=state.run_id,
+            node_type=state.node_type, depth=state.depth, tool_name=tool_name, arguments=args,
+            **({"experiment_notice_until": time.time() + 10} if warn else {}),
+        )
+        if warn:
+            self._warned_experiments.add(state.run_id)
 
     # ── 启动不是闸（docs/RFC_WORKER_START_IS_NOT_A_GATE_20261016.md §3.1、§3.8）────
     #
@@ -3681,21 +3716,10 @@ class PlatformSession:
             self._tailer = TranscriptTailer(self.base_dir, lambda: self.request_id, self.emit)
             self._tail_task = asyncio.create_task(self._tailer.run())
 
-            def progress_sink(progress_state, tool_name: str, args: dict) -> None:
-                self.emit(
-                    "progress",
-                    request_id=self.request_id,
-                    run_id=progress_state.run_id,
-                    node_type=progress_state.node_type,
-                    depth=progress_state.depth,
-                    tool_name=tool_name,
-                    arguments=args,
-                )
-
             def child_event_sink(event: dict) -> None:
                 self.emit("child_event", request_id=self.request_id, event=event)
 
-            agent_loop.set_progress_sink(progress_sink)
+            agent_loop.set_progress_sink(self._tool_progress)
             set_child_event_sink(child_event_sink)
             self.emit(
                 "ready",
@@ -5677,6 +5701,8 @@ def _apply_request_scope(session: "PlatformSession", raw: dict) -> None:
     app_binding = raw.get("app_binding")
     present = (False, False, False)
     if isinstance(app_binding, dict):
+        if app_binding.get("run_id") != getattr(session, "_app_binding", {}).get("run_id"):
+            session._warned_experiments = set()
         # worker 不解释它，只在自报活动时如实带出去 —— 那是后端重启后重建
         # "这条 run 还有主"的唯一依据。
         session._app_binding = {

@@ -7,7 +7,9 @@ import time
 from typing import Any
 
 from core.state import State
-from core.tool_registry import ToolDefinition, register_tool
+from core.tool_registry import RecordView, ToolDefinition, register_tool
+from core.tool_request import reserve_keys, reserved_keys
+from .academic_tool import PER_CALL, PER_RUN, SEEN_KEY, identity
 
 from .filter import compute_quality_score, compute_relevance_score, quality_score_breakdown
 from .search_engines import Paper, SearchManager
@@ -15,8 +17,15 @@ from shared.contrib.literature_identity import paper_identity
 
 # 搜索结果可以很多，但不应把所有候选直接塞入 LLM 上下文。完整结果仍
 # 保存在 SearchManager 的本地缓存；这里只控制工具返回给模型的候选量。
-MODEL_VISIBLE_PER_CALL = 30
-MODEL_VISIBLE_PER_RUN = 120
+MODEL_VISIBLE_PER_CALL = PER_CALL
+MODEL_VISIBLE_PER_RUN = PER_RUN
+_PAPER_VIEW = RecordView(
+    field="papers", columns=("title", "year"),
+    metadata=("search_id", "candidate_count", "context_budget_remaining",
+              "/strategy_diagnostics/translation_request_status",
+              "dedup_fallback_used", "unavailable_sources"),
+    seen_key=SEEN_KEY, identity=identity,
+)
 MODEL_VISIBLE_DEDUP_FALLBACK = 5
 
 _INDEX_REUSABLE_FIELDS = (
@@ -300,25 +309,20 @@ async def _search_papers(
         # LLM。跨多轮 search_papers 调用时，用 DOI/标题做运行级去重和总量
         # 上限，避免每轮 200+ 原始结果累积进上下文。完整候选仍由
         # SearchManager 写入本地缓存，不影响后续归档。
-        seen_keys = set()
-        if state is not None:
-            seen_keys = set(state.hook_state.get("_literature_model_paper_keys", []))
+        seen_keys = reserved_keys(state, SEEN_KEY)
         available = MODEL_VISIBLE_PER_RUN - len(seen_keys)
         model_visible_papers = []
         dedup_fallback_used = False
         if available > 0:
             for p in candidate_papers:
-                key = (p.doi or "").strip().lower()
-                if not key:
-                    key = "title:" + " ".join((p.title or "").lower().split())
+                key = identity({"doi": p.doi, "title": p.title})
                 if key in seen_keys:
                     continue
                 seen_keys.add(key)
                 model_visible_papers.append(p)
                 if len(model_visible_papers) >= min(MODEL_VISIBLE_PER_CALL, available):
                     break
-            if state is not None:
-                state.hook_state["_literature_model_paper_keys"] = sorted(seen_keys)
+            reserve_keys(state, SEEN_KEY, seen_keys)
 
         # Landscape runs often issue focused follow-up queries after broad queries.
         # If every high-quality candidate was already shown once, returning zero
@@ -429,6 +433,8 @@ async def _dispatch_search_papers(state, query: str, query_mode: str = "question
 register_tool(
     ToolDefinition(
         name="search_papers",
+        result_view=_PAPER_VIEW,
+        uses_request_model=True,
         description=(
             "从多源（arXiv + bioRxiv + medRxiv + S2 + OpenAlex + PubMed + Crossref + CNKI）检索学术论文，"
             "自动去重、按综合质量分排序；候选由本轮远程结果决定，本地 Index "
@@ -451,7 +457,7 @@ register_tool(
             "  - crossref_query_mode: full（默认主题检索）或 title（定向补查时按题名/事件词检索 Crossref）\n"
             "  - include_*: 控制各来源开关（关掉的源**不会**出现在结果里；"
             "全部关掉是参数错误，不会回退成全开）\n\n"
-            "**返回**：papers 小批结果 + search_id/next_offset（用 read_literature_candidates 继续读取）+ 来源审计字段；学校库/知网保留自身顺序，不虚构质量分。\n"
+            "**返回**：papers 或 record_page 标题索引。用 read_tool_result(field=/papers/序号) 查详情，先按 next_record_offset 读完本回执，再用 search_id 和 source_next_offset（原始结果为 next_offset）调用 read_literature_candidates+ 来源审计字段；学校库/知网保留自身顺序，不虚构质量分。\n"
             "  - requested_sources / attempted_sources / unavailable_sources / returned_sources\n"
             "  - strategy_diagnostics / timings：准入、复用、补齐和阶段耗时（keywords 模式保留原诊断字段）\n"
             "  - query_result_cache_used 固定为 false：查询结果不缓存，只复用论文 Index\n"
@@ -530,7 +536,8 @@ async def _read_literature_candidates(state, **kwargs):
 
 register_tool(ToolDefinition(
     name="read_literature_candidates",
-    description="读取本次运行已检索并筛选的下一批文献，不重发检索或翻译请求。使用 search_papers 返回的 search_id 和 next_offset；知网尚在采集时传 refresh_sources=true 读取原任务新增题录，自动跳过已看条目。遵守每轮上下文预算。",
+    result_view=_PAPER_VIEW,
+    description="读取本次运行已检索并筛选的下一批文献，不重发检索或翻译请求。使用 search_papers 返回的 search_id 和 source_next_offset（原始结果为 next_offset）；知网尚在采集时传 refresh_sources=true 读取原任务新增题录，自动跳过已看条目。遵守每轮上下文预算。",
     parameters_schema={"type": "object", "properties": {
         "search_id": {"type": "string", "minLength": 1},
         "offset": {"type": "integer", "minimum": 0, "default": 0},

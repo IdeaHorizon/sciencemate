@@ -36,12 +36,13 @@ def _write(tmp_path: Path, body: str) -> Path:
 def test_empty_registry_still_says_something(tmp_path: Path) -> None:
     """沉默会被读成"这里什么都没有"，然后模型就去装软件。
 
-    所以空的时候必须明说是"平台没登记"，并给出**扫盘式**的探测姿势。
+    所以空的时候必须明说是"平台没登记"，并给出有范围的发现方法。
     """
     text = render_section(tmp_path / "does-not-exist.yaml")
     assert "没有登记任何算力软件" in text
     assert "这不等于机器上没有" in text
-    assert "扫一遍再下结论" in text
+    assert "inspect_environment" in text and "避免遍历整个主目录或磁盘" in text
+    assert "扫一遍再下结论" not in text
 
 
 def test_declared_software_is_rendered_with_its_invocation(tmp_path: Path) -> None:

@@ -6,7 +6,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Laptop, Plus, Server } from "lucide-react";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
-import type { RemoteServer } from "@/lib/remote-runtime";
+import { runtimeCheckTarget, type RemoteServer } from "@/lib/remote-runtime";
+import { RemoteRuntimeUpdate, useRemoteRuntime } from "@/features/update/RemoteRuntimeUpdate";
 import { useComputeInventory } from "@/features/compute/hooks/useComputeInventory";
 import { RemoteServerForm } from "@/features/settings/components/RemoteServerForm";
 import { ModelConnections, type ModelsClient } from "@/features/settings/components/ModelConnections";
@@ -51,23 +52,72 @@ function RuntimeModels({ server }: { server: RemoteServer }) {
   </div>;
 }
 
-export default function RuntimeSettingsPage() {
+function RemoteServerCard({ server, editing, onEdit, modelsOpen, onToggleModels }: {
+  server: RemoteServer;
+  editing: boolean;
+  onEdit: () => void;
+  modelsOpen: boolean;
+  onToggleModels: () => void;
+}) {
   const t = useT();
   const cache = useQueryClient();
-  const servers = useQuery({ queryKey: qk.remoteServers(), queryFn: () => api.listRemoteServers() });
-  const [editing, setEditing] = useState<RemoteServer | "new" | null>(null);
-  const [models, setModels] = useState<string | null>(null);
   const operation = useMutation({
-    mutationFn: async ({ server, action }: { server: RemoteServer; action: "check" | "disconnect" | "remove" }) => {
+    mutationFn: async (action: "check" | "disconnect" | "remove") => {
       if (action === "check") await api.checkRemoteServer(server.id);
       if (action === "disconnect") await api.disconnectRemoteServer(server.id);
       if (action === "remove") await api.removeRemoteServer(server.id);
     },
-    onSuccess: (_, { server, action }) => {
-      if (action === "disconnect" && models === server.id) setModels(null);
-      void cache.invalidateQueries({ queryKey: qk.remoteServers() });
+    onSuccess: async (_, action) => {
+      if (action === "disconnect" && modelsOpen) onToggleModels();
+      await cache.invalidateQueries({ queryKey: qk.remoteServers() });
     },
   });
+  // Re-read the live version after a connection change, including reconfiguration.
+  const runtime = useRemoteRuntime(editing || operation.isPending ? "" : runtimeCheckTarget(server));
+  const busy = editing || operation.isPending || runtime.updating;
+  const disconnected = server.enabled === false;
+  const connected = !disconnected && (server.connected || !!runtime.data);
+
+  return <section className="runtime-card" aria-label={server.name}>
+    <h2>
+      <Server size={16} />
+      <span>{server.name}</span>
+      <small className={`runtime-status-pill ${connected ? "is-connected" : ""}`}>
+        {connected ? t({ zh: "已连接", en: "Connected" }) : t({ zh: "未连接", en: "Disconnected" })}
+      </small>
+    </h2>
+    <p className="runtime-endpoint">
+      <code>{server.username ? `${server.username}@` : ""}{server.host}{server.port ? `:${server.port}` : ""}</code>
+      {(disconnected || runtime.error) && server.version && t({ zh: " · 上次部署 {version}", en: " · Last installed {version}" }, { version: server.version })}
+    </p>
+    <p>{t({ zh: "项目和运行记录保存在服务器上。断开连接或关闭桌面不会停止远程任务。", en: "Projects and run records live on the server. Disconnecting or closing the desktop does not stop remote tasks." })}</p>
+    {disconnected
+      ? <small className="runtime-version-note">{t({ zh: "点击「连接检查」恢复连接后即可检查更新。", en: "Use Check connection to reconnect and check for updates." })}</small>
+      : <RemoteRuntimeUpdate runtime={runtime} surface="settings" />}
+    <div className="runtime-actions">
+      <Button size="sm" disabled={busy} onClick={() => operation.mutate("check")}>
+        {operation.isPending && operation.variables === "check"
+          ? t({ zh: "正在连接…", en: "Connecting…" })
+          : t({ zh: "连接检查", en: "Check connection" })}
+      </Button>
+      <Button size="sm" disabled={busy || !runtime.id || runtime.checking} onClick={() => void runtime.retry()}>
+        {t({ zh: "检查更新", en: "Check for updates" })}
+      </Button>
+      <Button size="sm" variant="ghost" disabled={busy} onClick={onEdit}>{t({ zh: "重新配置", en: "Reconnect" })}</Button>
+      <Button size="sm" variant="ghost" disabled={busy} onClick={onToggleModels}>{t({ zh: "模型与密钥", en: "Models & credentials" })}</Button>
+      <Button size="sm" variant="ghost" disabled={busy || disconnected} onClick={() => operation.mutate("disconnect")}>{t({ zh: "断开连接", en: "Disconnect" })}</Button>
+      <Button size="sm" variant="ghost" disabled={busy} onClick={() => operation.mutate("remove")}>{t({ zh: "移除连接", en: "Remove connection" })}</Button>
+    </div>
+    {operation.error && <p className="settings-inline-error" role="alert">{operation.error.message}</p>}
+    {modelsOpen && <RuntimeModels server={server} />}
+  </section>;
+}
+
+export default function RuntimeSettingsPage() {
+  const t = useT();
+  const servers = useQuery({ queryKey: qk.remoteServers(), queryFn: () => api.listRemoteServers() });
+  const [editing, setEditing] = useState<RemoteServer | "new" | null>(null);
+  const [models, setModels] = useState<string | null>(null);
   return <div className="settings-page runtime-settings">
     <header className="settings-page-header settings-header-with-action">
       <div>
@@ -113,27 +163,10 @@ export default function RuntimeSettingsPage() {
           </div>
         </div>
       )}
-      {servers.data?.items.map((server) => <section className="runtime-card" key={server.id}>
-        <h2>
-          <Server size={16} />
-          <span>{server.name}</span>
-          <small className={`runtime-status-pill ${server.connected ? "is-connected" : ""}`}>
-            {server.connected ? t({ zh: "已连接", en: "Connected" }) : t({ zh: "未连接", en: "Disconnected" })}
-          </small>
-        </h2>
-        <p className="runtime-endpoint"><code>{server.username ? `${server.username}@` : ""}{server.host}{server.port ? `:${server.port}` : ""}</code>{server.version ? ` · ${server.version}` : ""}</p>
-        <p>{t({ zh: "项目和运行记录保存在服务器上。断开连接或关闭桌面不会停止远程任务。", en: "Projects and run records live on the server. Disconnecting or closing the desktop does not stop remote tasks." })}</p>
-        <div className="runtime-actions">
-          <Button size="sm" disabled={operation.isPending} onClick={() => operation.mutate({ server, action: "check" })}>{t({ zh: "连接检查", en: "Check connection" })}</Button>
-          <Button size="sm" variant="ghost" onClick={() => setEditing(server)}>{t({ zh: "重新配置", en: "Reconnect" })}</Button>
-          <Button size="sm" variant="ghost" onClick={() => setModels(models === server.id ? null : server.id)}>{t({ zh: "模型与密钥", en: "Models & credentials" })}</Button>
-          <Button size="sm" variant="ghost" disabled={operation.isPending} onClick={() => operation.mutate({ server, action: "disconnect" })}>{t({ zh: "断开连接", en: "Disconnect" })}</Button>
-          <Button size="sm" variant="ghost" disabled={operation.isPending} onClick={() => operation.mutate({ server, action: "remove" })}>{t({ zh: "移除连接", en: "Remove connection" })}</Button>
-        </div>
-        {models === server.id && <RuntimeModels server={server} />}
-      </section>)}
-      {(servers.error || operation.error) && <p className="settings-inline-error" role="alert">{servers.error?.message || operation.error?.message}</p>}
-      {operation.isSuccess && <p className="settings-readonly-note" role="status">{t({ zh: "操作完成。", en: "Done." })}</p>}
+      {servers.data?.items.map((server) => <RemoteServerCard key={server.id} server={server}
+        editing={editing !== "new" && editing?.id === server.id} onEdit={() => setEditing(server)}
+        modelsOpen={models === server.id} onToggleModels={() => setModels(models === server.id ? null : server.id)} />)}
+      {servers.error && <p className="settings-inline-error" role="alert">{servers.error.message}</p>}
       {editing && <RemoteServerForm key={editing === "new" ? "new" : editing.id}
         server={editing === "new" ? undefined : editing} onCancel={() => setEditing(null)}
         onDone={(server) => { setEditing(null); setModels(server.id); }} />}

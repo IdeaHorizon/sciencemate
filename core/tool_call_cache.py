@@ -303,6 +303,15 @@ def lookup(state, tool_name: str, args: dict | None,
         if tool_name == "read_tool_result" and entry["result"].get("historical") is True:
             from .read_progress import next_unread_position
 
+            if page := entry["result"].get("record_page"):
+                out["next_record_offset"] = next_unread_position(
+                    state, reference, page["field"], page["record_offset"],
+                    page["total_records"], unit="records")
+                if page.get("oversized_field"):
+                    out["oversized_field"] = page["oversized_field"]
+                    out["next_record_offset"] = page.get("next_record_offset")
+                out["status"] = entry["result"]["status"]
+                return out
             out["field"] = entry["result"].get("field")
             out["offset"] = entry["result"].get("offset", 0)
             out["next_offset"] = next_unread_position(

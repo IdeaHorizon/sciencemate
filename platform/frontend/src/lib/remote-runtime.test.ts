@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiClient } from "./api.ts";
-import { availabilityPollInterval, canKeepCachedSession, changeProjectRuntime, runtimeUpdateOffer } from "./remote-runtime.ts";
+import {
+  availabilityPollInterval, canKeepCachedSession, changeProjectRuntime, runtimeCheckTarget,
+  runtimeUpdateOffer, runtimeUpdateStep, runtimeVersionSummary, shouldPromptRuntimeUpdate,
+} from "./remote-runtime.ts";
 
 function recordingClient(payload: unknown = {}) {
   const requests: { url: string; init: RequestInit }[] = [];
@@ -30,6 +33,49 @@ test("changing runtime always resets the previous machine's root folder", () => 
   assert.deepEqual(changeProjectRuntime(""), { home: "", root_folder: null });
 });
 
+test("settings checks saved servers even before the tunnel opens, except after manual disconnect", () => {
+  const server = { id: "remote:lab", connected: false, version: "0.5.18" };
+  assert.equal(runtimeCheckTarget(server), server.id);
+  assert.equal(runtimeCheckTarget({ ...server, enabled: true }), server.id);
+  assert.equal(runtimeCheckTarget({ ...server, enabled: false }), "");
+});
+
+test("version feedback distinguishes matching, newer, and unreported versions", () => {
+  const current = {
+    name: "lab", remote_version: "0.5.24", desktop_version: "0.5.24",
+    supports_unattended: true, update_available: false,
+  };
+  assert.match(runtimeVersionSummary(current).zh, /0\.5\.24.*同步/);
+  const newer = { ...current, remote_version: "0.10.1" };
+  assert.match(runtimeVersionSummary(newer).zh, /0\.10\.1.*0\.5\.24.*无需更新/);
+  assert.equal(runtimeUpdateOffer("remote:lab", newer), null);
+  for (const incomplete of [{ ...current, remote_version: null }, { ...current, desktop_version: null }]) {
+    assert.match(runtimeVersionSummary(incomplete).zh, /无法获取/);
+    assert.match(runtimeVersionSummary(incomplete).en, /unavailable/);
+    assert.equal(runtimeUpdateOffer("remote:lab", incomplete), null);
+  }
+});
+
+test("remote sessions prompt once per server and version pair while settings stays inline", () => {
+  const version = {
+    name: "lab", remote_version: "0.5.21", desktop_version: "0.5.24",
+    supports_unattended: false, update_available: true,
+  };
+  const deferred = new Set<string>();
+  const offer = runtimeUpdateOffer("remote:lab", version)!;
+  assert.equal(shouldPromptRuntimeUpdate("settings", offer.key, deferred), false);
+  assert.equal(shouldPromptRuntimeUpdate("session", offer.key, deferred), true);
+  assert.equal(shouldPromptRuntimeUpdate("project", offer.key, deferred), true);
+  deferred.add(offer.key);
+  const again = runtimeUpdateOffer("remote:lab", version)!;
+  assert.equal(shouldPromptRuntimeUpdate("session", again.key, deferred), false);
+  assert.equal(again.versions.desktop_version, "0.5.24");
+  const other = runtimeUpdateOffer("remote:other", version)!;
+  const next = runtimeUpdateOffer("remote:lab", { ...version, desktop_version: "0.5.25" })!;
+  assert.equal(shouldPromptRuntimeUpdate("session", other.key, deferred), true);
+  assert.equal(shouldPromptRuntimeUpdate("session", next.key, deferred), true);
+});
+
 test("only an explicit update posts the confirmed versions to the desktop", async () => {
   const { client, requests } = recordingClient({
     name: "lab", remote_version: "0.5.20", desktop_version: "0.5.22",
@@ -37,6 +83,7 @@ test("only an explicit update posts the confirmed versions to the desktop", asyn
   });
   const server = "remote:lab";
   const version = await client.remoteRuntimeVersion(server);
+  assert.match(runtimeVersionSummary(version).zh, /0\.5\.20.*可更新至 0\.5\.22/);
   assert.equal(requests.length, 1);
   assert.match(requests[0].url, /remote-servers\/remote%3Alab\/version$/);
   assert.equal(requests[0].init.method ?? "GET", "GET");
@@ -58,6 +105,23 @@ test("only an explicit update posts the confirmed versions to the desktop", asyn
     assert.equal(new Headers(init.headers).has("X-Project"), false);
     assert.equal(new Headers(init.headers).has("X-Remote-Server"), false);
   }
+});
+
+test("update feedback starts immediately and only shows a percentage for the upload", () => {
+  assert.match(runtimeUpdateStep(null).label.zh, /准备更新/);
+  assert.match(runtimeUpdateStep({ phase: "connecting" }).label.en, /Connecting/);
+  for (const percent of [0, 42, 100]) {
+    const step = runtimeUpdateStep({ phase: "uploading", upload_percent: percent });
+    assert.match(step.label.zh, /上传安装包/);
+    assert.equal(step.percent, percent);
+  }
+  assert.equal(runtimeUpdateStep({ phase: "uploading" }).percent, undefined);
+  const installing = runtimeUpdateStep({ phase: "installing", upload_percent: 100 });
+  assert.match(installing.label.zh, /安装/);
+  assert.equal(installing.percent, undefined);
+  const checking = runtimeUpdateStep({ phase: "checking" });
+  assert.match(checking.label.en, /Verifying/);
+  assert.equal(checking.percent, undefined);
 });
 
 test("server management and operation polling always stay on the desktop", async () => {

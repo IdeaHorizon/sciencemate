@@ -142,42 +142,32 @@ def owning_node_for_path(worktree, path) -> str | None:
 
 
 def validate_deliverable_projection(project_root, node_type: str, rel_path: str) -> str:
-    """用户点名的交付文件可以落在哪 —— run_node（派发时）与 save_artifact
-    （落盘时）共用的**同一个**判据；两端各拿一份就会各自演化。
+    """At dispatch and publication, allow an ordinary file in this node or unowned space."""
+    root = Path(project_root).resolve()
+    rel = Path(str(rel_path or "").strip())
+    if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+        raise ProjectWorkspaceError(f"交付路径必须相对项目根目录：{rel_path!r}")
+    if not ordinary_workspace_file(root, root / rel, owner=node_type):
+        raise ProjectWorkspaceError(
+            f"{node_type} 只能交付到本节点目录或项目公共区域的普通文件：{rel_path!r}"
+        )
+    return rel.as_posix()
 
-    合法落点 = 产出节点自己的作用域 ∪ 无主之地。其余各给各的指路。
-    返回规范化的 posix 相对路径；不合法抛 ProjectWorkspaceError。
-    """
-    from pathlib import Path as _Path
 
-    from shared.lib import dangerous_commands as _danger
+def project_deliverable(state, path: str, content: str) -> str:
+    """Publish already saved text without granting the model general write access."""
+    from core.kb_history import atomic_write
+    from core.sandbox import delivery_path_authorized
+    from core.side_effect_contract import promised_read_only, refuse_user_source_write
 
-    raw = str(rel_path or "").strip()
-    rel = _Path(raw)
-    # Path("") 归一成 Path(".")——空值要在进 Path 之前判，否则从这条缝溜过去。
-    if not raw or str(rel) == "." or rel.is_absolute() or ".." in rel.parts:
-        raise ProjectWorkspaceError(
-            f"deliverable.path 必须是 Project 内的相对路径：{rel_path!r}"
-        )
-    posix = rel.as_posix()
-    protected = _danger.match_protected_file_path(posix)
-    if protected is not None:
-        raise ProjectWorkspaceError(
-            f"deliverable.path 落在框架状态（{protected}）上：{posix!r}。"
-            f"交付投影写的是**用户可读的文件**，账本身份由 save_artifact 自己管。"
-        )
-    if posix.startswith(".research/"):
-        raise ProjectWorkspaceError(
-            f"deliverable.path 不能进 .research/（框架状态）：{posix!r}"
-        )
-    own = _NODE_WORKSPACES.get(canonical_node_type(str(node_type)))
-    owner = owning_node_for_path(project_root, _Path(project_root) / rel)
-    if owner is not None and own is not None and not posix.startswith(str(own)):
-        raise ProjectWorkspaceError(
-            f"deliverable.path {posix!r} 在 {owner} 的作用域里，而产出方是 "
-            f"{node_type}。要么放产出方自己的目录，要么放项目根（无主之地）。"
-        )
-    return posix
+    root = Path(state.project_worktree).resolve()
+    relative = validate_deliverable_projection(root, state.node_type, path)
+    refuse_user_source_write(promised_read_only(state), relative)
+    target = root / relative
+    if not delivery_path_authorized(state, root, target):
+        raise ProjectWorkspaceError(f"交付路径没有写权限：{relative!r}")
+    atomic_write(target, content.encode("utf-8"))
+    return relative
 
 
 class ProjectWorkspaceError(RuntimeError, _ToolRejection):
@@ -499,7 +489,8 @@ def ordinary_project_root_file(root: Path, target: Path) -> bool:
     return target.parent == root and ordinary_workspace_file(root, target)
 
 
-def ordinary_workspace_file(root: Path, target: Path, *, source: bool = False) -> bool:
+def ordinary_workspace_file(root: Path, target: Path, *, source: bool = False,
+                            owner: str | None = None) -> bool:
     """A single project file with an ordinary, portable name and no redirected parents."""
     import ntpath
     import stat
@@ -515,7 +506,10 @@ def ordinary_workspace_file(root: Path, target: Path, *, source: bool = False) -
         return False
     reserved = {"access", "runs", "uploads", "sessions", "releases"}
     if not source:
-        reserved.update({"sources", *(name.casefold() for name in _NODE_WORKSPACES.values())})
+        own = _NODE_WORKSPACES.get(canonical_node_type(owner)) if owner else None
+        reserved.add("sources")
+        reserved.update(name.casefold() for name in _NODE_WORKSPACES.values()
+                        if name != own or len(rel.parts) == 1)
     if rel.parts[0].casefold() in reserved or match_protected_file_path(rel.as_posix() + "/", ignore_case=True):
         return False
     current = root

@@ -1,0 +1,191 @@
+"use client";
+
+import { useEffect, useId, useRef, useState } from "react";
+import { skipToken, useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CircleCheck, Loader2 } from "lucide-react";
+import { api } from "@/lib/api";
+import { qk } from "@/lib/query/keys";
+import {
+  runtimeUpdateOffer, runtimeUpdateStep, runtimeVersionSummary, shouldPromptRuntimeUpdate,
+  type RuntimeOperation, type RuntimeUpdateSurface, type RuntimeVersion,
+} from "@/lib/remote-runtime";
+import { useT } from "@/shared/i18n";
+import { Button } from "@/shared/ui";
+import { pushError, pushSuccess } from "@/stores/notification";
+
+// "Later" lasts for this window and this pair of versions. The inline action stays available.
+const deferred = new Set<string>();
+
+export function useRemoteRuntime(home: string) {
+  const id = home.startsWith("remote:") ? home : "";
+  // The prompt unmounts on confirmation. Follow the selected server even after switching away.
+  const update = useMutationState({
+    filters: { mutationKey: qk.remoteUpdates() },
+    select: ({ options, state }) => ({
+      id: options.mutationKey?.[1], status: state.status, startedAt: state.submittedAt,
+      error: state.error, target: state.data,
+    }),
+  }).findLast(item => item.id === id);
+  const updating = update?.status === "pending";
+  const version = useQuery({
+    queryKey: qk.remoteVersion(id),
+    queryFn: ({ signal }) => api.remoteRuntimeVersion(id, signal),
+    enabled: !!id && !updating,
+    staleTime: 0,
+    retry: false,
+  });
+  const checking = !!id && version.isFetching;
+  const data = !checking && !version.isError ? version.data : undefined;
+  return {
+    id, data, update, updating, checking, error: version.error, retry: version.refetch,
+    unsupported: data?.supports_unattended === false,
+  };
+}
+
+export function RemoteRuntimeUpdate({ runtime, surface }: {
+  runtime: ReturnType<typeof useRemoteRuntime>; surface: RuntimeUpdateSurface;
+}) {
+  const t = useT();
+  const { id, data, update, updating, checking, error, retry } = runtime;
+  if (!id) return null;
+  if (updating && update) return <UpdateProgress key={id} id={id} version={data} startedAt={update.startedAt} surface={surface} />;
+  if (checking && surface === "session") return null;
+  if (checking) return <small className="runtime-version-note" role="status">
+    {t({ zh: "正在检查远程后端版本…", en: "Checking the server version…" })}
+  </small>;
+  if (error) return <div className="runtime-version-note" role="alert">
+    <span>{update?.error
+      ? t({ zh: "无法确认后端更新结果。{reason}", en: "Could not confirm the server update. {reason}" }, { reason: update.error.message })
+      : t({ zh: "无法检查远程版本。{reason}", en: "Could not check the server version. {reason}" }, { reason: error.message })}</span>
+    {surface !== "settings" && <Button type="button" size="sm" onClick={() => void retry()}>{t({ zh: "重试", en: "Retry" })}</Button>}
+  </div>;
+  if (!data) return null;
+  const offer = runtimeUpdateOffer(id, data);
+  if (offer) return <UpdatePrompt key={offer.key} id={id} version={data} offer={offer}
+    error={update?.error} surface={surface} />;
+  if (data.remote_version && update?.status === "success" && data.remote_version === update.target) {
+    return <div className="runtime-update-result" role="status">
+      <CircleCheck size={16} aria-hidden="true" />
+      {t(surface !== "project"
+        ? { zh: "后端已更新至 {version}", en: "Server updated to {version}" }
+        : { zh: "{name} 的后端已更新至 {version}，可以创建项目了。", en: "{name} is now running {version}. You can create the project." },
+        { name: data.name, version: data.remote_version })}
+    </div>;
+  }
+  return surface === "settings" ? <small className="runtime-version-note" role="status">{t(runtimeVersionSummary(data))}</small> : null;
+}
+
+function UpdateProgress({ id, version, startedAt, surface }: {
+  id: string; version?: RuntimeVersion; startedAt: number; surface: RuntimeUpdateSurface;
+}) {
+  const t = useT();
+  const panel = useRef<HTMLDivElement>(null);
+  // The mutation owns polling. This observer never starts a second request.
+  const { data } = useQuery<RuntimeOperation | null>({ queryKey: qk.remoteUpdateProgress(id), queryFn: skipToken });
+  const [seconds, setSeconds] = useState(() => Math.floor((Date.now() - startedAt) / 1000));
+  useEffect(() => {
+    if (surface === "project") panel.current?.scrollIntoView({ block: "nearest" });
+    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - startedAt) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt, surface]);
+
+  const { label, percent } = runtimeUpdateStep(data);
+  return <div className="runtime-update-progress update-progress" ref={panel}>
+    <div className="update-progress-label">
+      <Loader2 size={16} className="is-spinning" aria-hidden="true" />
+      <strong>{version?.desktop_version
+        ? t({ zh: "正在更新 {name} 的后端至 {target}", en: "Updating {name} to {target}" }, { name: version.name, target: version.desktop_version })
+        : t({ zh: "正在更新远程后端", en: "Updating the server" })}</strong>
+      <span className="runtime-update-time">{t({ zh: "已用 {seconds} 秒", en: "{seconds}s elapsed" }, { seconds })}</span>
+    </div>
+    <div className="runtime-update-detail">
+      <span role="status">{t(label)}</span>{percent != null && <span> {percent}%</span>}
+      {surface === "project" && t({ zh: "。更新完成后即可创建项目。", en: ". You can create the project once the update finishes." })}
+    </div>
+    {percent != null && <progress max={100} value={percent} aria-label={t({ zh: "安装包上传进度", en: "Update upload progress" })} />}
+  </div>;
+}
+
+function UpdatePrompt({ id, version, offer, error, surface }: {
+  id: string; version: RuntimeVersion; offer: NonNullable<ReturnType<typeof runtimeUpdateOffer>>;
+  error?: Error | null; surface: RuntimeUpdateSurface;
+}) {
+  const t = useT();
+  const cache = useQueryClient();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const descriptionId = useId();
+  const { name } = version;
+  const { remote_version: remote, desktop_version: desktop } = offer.versions;
+  // Only send a notification when no open view is showing this server.
+  const showingServer = () => cache.getQueryCache().find({ queryKey: qk.remoteVersion(id) })?.getObserversCount();
+  const update = useMutation({
+    mutationKey: qk.remoteUpdate(id),
+    retry: false,
+    mutationFn: async () => {
+      cache.setQueryData(qk.remoteUpdateProgress(id), null);
+      const { operation_id } = await api.updateRemoteRuntime(id, offer.versions);
+      // Installation continues on the desktop even if this form closes. Only poll reads.
+      for (;;) {
+        const result = await cache.fetchQuery({
+          queryKey: qk.remoteOperation(operation_id), staleTime: 0, retry: 2,
+          queryFn: () => api.remoteConnectionOperation(operation_id),
+        });
+        if (result.done) {
+          if (result.phase === "ready") return desktop;
+          throw new Error(result.error || t({ zh: "更新失败，请检查服务器连接。", en: "Update failed. Check the server connection." }));
+        }
+        cache.setQueryData(qk.remoteUpdateProgress(id), result);
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+    },
+    onSuccess: () => {
+      void cache.invalidateQueries({ queryKey: qk.remoteServers() });
+      void cache.invalidateQueries({ queryKey: qk.projectFoldersPrefix(id) });
+      if (!showingServer()) pushSuccess(t({ zh: "{name} 已更新至 {desktop}", en: "{name} updated to {desktop}" }, { name, desktop }));
+    },
+    onError: error => {
+      if (!showingServer()) pushError(error.message, t({ zh: "未能确认 {name} 的更新结果", en: "Could not confirm the update on {name}" }, { name }));
+    },
+    onSettled: () => { void cache.invalidateQueries({ queryKey: qk.remoteVersion(id) }); },
+  });
+  useEffect(() => {
+    const panel = dialog.current!;
+    if (shouldPromptRuntimeUpdate(surface, offer.key, deferred)) panel.showModal();
+    return () => panel.close();
+  }, [offer.key, surface]);
+
+  const dismiss = () => {
+    deferred.add(offer.key);
+    dialog.current?.close();
+  };
+  return <>
+    {error && <div className="runtime-update-result is-error" role="alert">
+      {t({ zh: "后端更新未完成。{reason}", en: "Server update incomplete. {reason}" }, { reason: error.message })}
+    </div>}
+    <div className="runtime-version-note is-available">
+      <span role="status">{t(runtimeVersionSummary(version))}</span>
+      <Button type="button" size="sm" variant={surface === "settings" ? "primary" : "secondary"} onClick={() => dialog.current?.showModal()}>
+        {error ? t({ zh: "重试更新", en: "Retry update" }) : t({ zh: "更新后端", en: "Update server" })}
+      </Button>
+    </div>
+    <dialog className="runtime-update-dialog" ref={dialog} aria-labelledby={titleId}
+      aria-describedby={descriptionId} onCancel={dismiss}
+      onKeyDown={event => { if (event.key === "Escape") event.stopPropagation(); }}>
+      <h2 id={titleId}>{t({ zh: "要更新 {name} 的后端吗？", en: "Update the server on {name}?" }, { name })}</h2>
+      <div id={descriptionId}>
+        <p>{t({ zh: "远程后端为 {remote}，低于桌面端的 {desktop}。", en: "The server runs {remote}. Your desktop runs {desktop}." }, { remote, desktop })}</p>
+        {version.supports_unattended === false && <p>{t({ zh: "要使用「无人值守」，请先更新远程后端。", en: "Update the server to use Unattended mode." })}</p>}
+        <p>{surface !== "project"
+          ? t({ zh: "更新会重启远程服务，连接将短暂中断。建议等正在运行的任务结束后再更新。", en: "The service will restart and briefly disconnect. Wait for active tasks to finish before updating." })
+          : t({ zh: "更新会重启远程服务，连接将短暂中断。已填写的项目信息会保留。", en: "The service will restart and briefly disconnect. Your project details will stay in the form." })}</p>
+        {surface === "session" && <p>{t({ zh: "更新完成后会自动刷新当前会话。", en: "This session will refresh automatically after the update." })}</p>}
+      </div>
+      <div className="project-create-actions">
+        <Button type="button" size="sm" onClick={dismiss}>{t({ zh: "稍后再说", en: "Later" })}</Button>
+        <Button type="button" size="sm" variant="primary" loading={update.isPending}
+          onClick={() => { dismiss(); update.mutate(); }}>{t({ zh: "立即更新", en: "Update now" })}</Button>
+      </div>
+    </dialog>
+  </>;
+}

@@ -65,7 +65,6 @@ function activityFromEvent(event: Record<string, unknown>, index: number, lang: 
  * Persistence is on the server side (conversation_id is passed in/out).
  */
 export function useChat({
-  timeBudget,
   scope,
   conversationId,
   initialMessages = [],
@@ -73,7 +72,6 @@ export function useChat({
   onQueued,
   onQueueError,
 }: {
-  timeBudget?: ChatRequest["time_budget"];
   scope: { kind: "global" } | { kind: "project"; projectId: string };
   conversationId: string | null;
   initialMessages?: ChatMessage[];
@@ -152,7 +150,6 @@ export function useChat({
       // 线格式只有一处组装（answer.ts），目标类型从后端模型生成。
       const req = buildChatRequest(answer, { history, conversationId: conversationId ?? null,
         inputId: userMsg.id, target,
-        timeBudget: !secondary && answer.kind === "text" ? timeBudget : null,
       });
 
       const appendToken = (token: string) => {
@@ -345,7 +342,7 @@ export function useChat({
       if (!secondary) abortRef.current = abort;
       return { kind: secondary ? "interjecting" : "streaming" };
     },
-    [conversationId, messages, scope, sending, timeBudget, queryClient, onStreamDone, onQueued, onQueueError, notificationSettings.data, t, lang],
+    [conversationId, messages, scope, sending, queryClient, onStreamDone, onQueued, onQueueError, notificationSettings.data, t, lang],
   );
   sendRef.current = send;
 

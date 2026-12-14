@@ -62,6 +62,19 @@ def _a_different_identity_same_scale(pid: int) -> str:
 
 
 
+def test_resource_monitor_only_sees_matching_live_jobs() -> None:
+    pid = os.getpid()
+    owner = {"owner_run_id": "app-run", "owner_attempt_id": "attempt", "pid": pid}
+    _write_record(**owner, birth_identity=process_control.birth_identity(pid))
+    _write_record(**owner, birth_identity=_a_different_identity_same_scale(pid))
+    _write_record(**owner, birth_identity=None)
+    _write_record(**owner, birth_identity=process_control.birth_identity(pid), status="exited")
+    assert sandbox.live_job_pids("app-run", "attempt", since=0) == [pid]
+    assert not sandbox.live_job_pids("app-run", "other", since=0)
+    assert not sandbox.live_job_pids("other", "attempt", since=0)
+    assert not sandbox.live_job_pids("app-run", "attempt", since=time.time() + 60)
+
+
 def test_birth_identity_distinguishes_a_reused_number() -> None:
     mine = process_control.birth_identity(os.getpid())
     assert mine and ":" in mine

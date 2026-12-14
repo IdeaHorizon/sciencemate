@@ -41,6 +41,23 @@
 .settings-section-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 11px; }
 .settings-section-heading h2 { margin: 0 0 3px; color: var(--color-fg); font-size: 15px; font-weight: 580; letter-spacing: -.015em; }
 .settings-compact-section { margin-top: 28px; }
+.runtime-card .runtime-version-note,
+.runtime-card .runtime-update-progress,
+.runtime-card .runtime-update-result { margin-top: 10px; font-size: var(--font-size-label); }
+.runtime-card .runtime-version-note.is-available {
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--color-accent-fill);
+  color: var(--color-accent-fill-fg);
+  font-weight: 550;
+}
+.runtime-card .runtime-version-note[role="alert"] { color: var(--color-danger); }
+.runtime-card .runtime-update-progress { width: 100%; }
+.runtime-card .update-progress-label { flex-wrap: wrap; }
+.runtime-card .update-progress-label strong { flex: 1; min-width: 10em; }
+.runtime-card .runtime-endpoint, .runtime-card > h2 > span { overflow-wrap: anywhere; }
+.runtime-card .runtime-status-pill { flex-shrink: 0; }
 .settings-sub-group { margin-top: 12px; }
 .settings-compact-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 10px; }
 .settings-compact-heading h2 { margin: 0 0 2px; color: var(--color-fg); font-size: 15px; font-weight: 580; letter-spacing: -.015em; }

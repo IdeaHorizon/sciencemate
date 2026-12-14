@@ -9,7 +9,7 @@ import type { Dispatch, SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Archive, Eraser, FileArchive, GitBranch, Info, Square, Check, ChevronLeft, History, MoreHorizontal, Paperclip, Pencil, Route, Undo2 } from "lucide-react";
+import { Archive, Eraser, FileArchive, GitBranch, Info, Square, Check, ChevronLeft, History, MoreHorizontal, Paperclip, Pencil, Route, Undo2, X } from "lucide-react";
 import {
   useAuth,
 } from "@/features/auth";
@@ -54,7 +54,6 @@ import { ResearchWorkspaces } from "./ResearchWorkspaces";
 import { saveBlobAs } from "@/shared/save-file";
 import { formatBytes } from "@/shared/format/numbers";
 import { ContractViolation } from "@/shared/contract-violation";
-import { budgetEndTime, confirmedDeadline, type ResearchTimeBudget } from "../lib/research-time-budget";
 import { useScienceGoal } from "../hooks/useScienceGoal";
 import { SessionComposerBar } from "./SessionComposerBar";
 import { projectApproval, type OperationMode } from "@/lib/operation-mode";
@@ -259,6 +258,40 @@ function useSeededDraft(setDraft: Dispatch<SetStateAction<string>>, projectId: s
     setDraft((current: string) => current || staged || raw?.slice(0, MAX_SEEDED_DRAFT) || "");
     clearSessionDraft(projectId, sessionId);
   }, [raw, setDraft, projectId, sessionId]);
+}
+
+function ResourceHint({ sessionId, runId, notice, onStop }: {
+  sessionId: string;
+  runId: string;
+  notice: NonNullable<ResearchSession["execution"]["resourceNotice"]>;
+  onStop?: () => void;
+}) {
+  const t = useT();
+  // Dismissing the heads-up must never suppress a later actual usage warning.
+  const storageKey = `session-resource-dismissed:${sessionId}:${notice.kind}`;
+  const [hidden, setHidden] = useState(() => {
+    try { return window.sessionStorage.getItem(storageKey) === runId; }
+    catch { return false; }
+  });
+  if (hidden) return null;
+  const dismiss = () => {
+    setHidden(true);
+    try { window.sessionStorage.setItem(storageKey, runId); }
+    catch { /* The hint still closes when storage is unavailable. */ }
+  };
+  const closeLabel = t({ zh: "本轮不再显示这条提醒", en: "Dismiss this reminder for this run" });
+  return (
+    <div className="session-live-strip-inner session-resource-notice">
+      <Info size={14} aria-hidden="true" />
+      <span role="status">{notice.message}</span>
+      {notice.kind === "pressure" && onStop && (
+        <button type="button" onClick={onStop}>{t({ zh: "停止本轮", en: "Stop run" })}</button>
+      )}
+      <button type="button" onClick={dismiss} title={closeLabel} aria-label={closeLabel}>
+        <X size={14} aria-hidden="true" />
+      </button>
+    </div>
+  );
 }
 
 export function SessionWorkspace({
@@ -542,8 +575,6 @@ export function SessionWorkspace({
   const mutations = useSessionMutations(projectId);
   const refreshAfterTerminal = useSessionTerminalRefresh(projectId, sessionId);
   const [draft, setDraft] = useState("");
-  const [budgetDraft, setBudgetDraft] = useState<{ sessionId: string; value: ResearchTimeBudget } | null>(null);
-  const timeBudget = budgetDraft?.sessionId === sessionId ? budgetDraft.value : null;
   useSeededDraft(setDraft, projectId, sessionId);
   useEffect(() => {
     if (draft) stageSessionDraft(projectId, sessionId, draft);
@@ -656,7 +687,6 @@ export function SessionWorkspace({
   }, [latestStarted, mode, projectId, queryClient, sessionId]);
 
   const chat = useChat({
-    timeBudget: session?.execution.phase === "alive" || session?.execution.waitingOn ? null : timeBudget,
     scope: { kind: "project", projectId },
     conversationId: sessionId,
     initialMessages,
@@ -703,10 +733,6 @@ export function SessionWorkspace({
   const recoveredLiveRunId = !chat.sending && session?.execution.phase === "alive"
     ? session.execution.runId
     : null;
-  const restoredRun = useRunDetail(recoveredLiveRunId, mode === "api");
-  const acceptedDeadline = chat.sending
-    ? confirmedDeadline(chat.activities.find((item) => item.raw.event === "research.deadline")?.raw.research_deadline)
-    : confirmedDeadline(restoredRun.data?.run.summary?.researchDeadline);
   // 检查器读 owning run —— 来源以消息流为权威（runs 列表是进页面时的快照，
   // 新会话第一轮跑着的时候没人刷新它，只靠它右栏就是空的）。见 inspectorRunIds。
   const inspectorRootRunIds = useMemo(
@@ -936,6 +962,10 @@ export function SessionWorkspace({
   // 只有"确实还能停"的 run 才给按钮。判据不是"看起来像在跑"，而是后端用
   // **`/stop` 自己那个谓词**算出来的 `canStop` —— 亮着就一定停得掉。
   const stoppableRunId = view.phase === "alive" && view.canStop ? view.runId : null;
+  const stopCurrentRun = canCompose && stoppableRunId
+    ? () => stopMutation.mutate(stoppableRunId)
+    : undefined;
+  const resourceNotice = stopping ? undefined : view.resourceNotice;
   /**
    * 「这个人能不能对这个会话动手」—— 已经在开车的，和**能接管**的，都算。
    *
@@ -1009,15 +1039,8 @@ export function SessionWorkspace({
       pushError(t({ zh: "没有可发送的内容。", en: "There is nothing to send." }), t({ zh: "未发送", en: "Not sent" }));
       return;
     }
-    if (timeBudget && budgetEndTime(timeBudget, Date.now()) <= Date.now()) {
-      pushError(t({ zh: "截止时间已过，请重新设置。", en: "The selected deadline has passed. Set a new time." }));
-      return;
-    }
     const outcome = await dispatch(composed, target);
-    if (outcome.kind === "sent") {
-      setDraft("");
-      setBudgetDraft(null);
-    }
+    if (outcome.kind === "sent") setDraft("");
     else if (outcome.kind === "locked") pushError(t({ zh: "当前无法向这个会话发送消息。", en: "This session can't receive messages right now." }), t({ zh: "未发送", en: "Not sent" }));
   };
 
@@ -1243,6 +1266,15 @@ export function SessionWorkspace({
           ),
         }}
       >
+        {resourceNotice && view.runId && (
+          <ResourceHint
+            key={`${view.runId}:${resourceNotice.kind}`}
+            sessionId={sessionId}
+            runId={view.runId}
+            notice={resourceNotice}
+            onStop={stopCurrentRun}
+          />
+        )}
         {liveBanner && (
           <div
             className={`session-live-strip is-${liveBanner.kind}${liveBanner.kind === "waiting" && liveBanner.isPermission ? " is-permission" : ""}`}
@@ -1312,9 +1344,7 @@ export function SessionWorkspace({
             ? t({ zh: "正在启动，可以先写下一条消息", en: "Starting. You can draft your next message" })
             : t({ zh: "描述下一步研究任务，或提一个问题", en: "Describe the next research task or ask a question" })}
           error={chat.error}
-          onStop={canCompose && stoppableRunId
-            ? () => stopMutation.mutate(stoppableRunId)
-            : undefined}
+          onStop={stopCurrentRun}
           stopping={stopping && (!view.canStop || stopMutation.isPending || stopMutation.isSuccess)}
           // 后端一直支持中途插话（同一入口机械分流成 routed=interject）。
           // 这条路以前只有换个标签页/刷新之后才走得通 —— 发起那一轮的页面
@@ -1385,10 +1415,6 @@ export function SessionWorkspace({
           composerContext={(
             <SessionComposerBar
               science={science}
-              timeBudget={timeBudget}
-              activeDeadline={turnRunning ? acceptedDeadline : null}
-              onTimeBudgetChange={mode === "api" && canCompose && !turnRunning && !waitingForInput ? (value) =>
-                setBudgetDraft(value ? { sessionId, value } : null) : undefined}
               mode={approval.mode}
               wildcard={approval.wildcard}
               onModeChange={(next) => modeMutation.mutate(next)}

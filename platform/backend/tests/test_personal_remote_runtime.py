@@ -301,7 +301,9 @@ async def test_session_is_visible_when_creation_is_acknowledged(runtime_client):
 
     client, factory = runtime_client
     headers = _headers(await _token(client, "researcher@atrium.local"))
-    project = await client.post("/api/v1/projects/", headers=headers, json={"name": "Session visibility"})
+    project = await client.post(
+        "/api/v1/projects/", headers=headers, json={"name": "Session visibility"}
+    )
     assert project.status_code == 201, project.text
     project_id = project.json()["id"]
 
@@ -310,7 +312,9 @@ async def test_session_is_visible_when_creation_is_acknowledged(runtime_client):
             if message["type"] == "http.response.start" and message["status"] == 201:
                 async with factory() as reader:
                     assert await reader.scalar(
-                        select(SessionProjection.session_id).where(SessionProjection.project_id == project_id)
+                        select(SessionProjection.session_id).where(
+                            SessionProjection.project_id == project_id
+                        )
                     )
             await send(message)
 
@@ -319,7 +323,9 @@ async def test_session_is_visible_when_creation_is_acknowledged(runtime_client):
     transport = httpx.ASGITransport(app=observe_response)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as observed:
         response = await observed.post(
-            f"/api/v1/projects/{project_id}/sessions", headers=headers, json={"title": "Read immediately"}
+            f"/api/v1/projects/{project_id}/sessions",
+            headers=headers,
+            json={"title": "Read immediately"},
         )
     assert response.status_code == 201, response.text
 
@@ -338,7 +344,9 @@ async def test_project_recommendations_read_context_over_real_ssh_without_moving
         "name": "Remote vortex study", "research_domain": "physics",
         "description": "Quantum turbulence and vortex reconnection",
     })
-    user = User(id=str(uuid4()), email="feed-runtime@test.local", display_name="Reader", hashed_password="x")
+    user = User(
+        id=str(uuid4()), email="feed-runtime@test.local", display_name="Reader", hashed_password="x"
+    )
     await project_context.refresh_remote_projects(user)
     cached = project_context.cached_remote_projects(user)
     matching = [row for row in cached if row.id == created["id"]]
@@ -348,7 +356,9 @@ async def test_project_recommendations_read_context_over_real_ssh_without_moving
     assert not (Path(settings.platform_data_root) / "repositories" / created["id"]).exists()
     await tunnels.close()
     assert real_backend["process"].poll() is None and not commands
-    assert [row.id for row in project_context.cached_remote_projects(user)] == [row.id for row in cached]
+    assert [row.id for row in project_context.cached_remote_projects(user)] == [
+        row.id for row in cached
+    ]
 
 
 async def test_headless_runtime_requires_the_device_token(real_backend):
@@ -424,7 +434,13 @@ async def test_provisioning_uploads_and_executes_the_package_without_exposing_se
     with pytest.raises(ThereIsNoSuchHomeError) as mismatch:
         await provision(record, {}, target_version="0.5.23")
     assert mismatch.value.status == 409 and not commands
-    installed, secrets = await provision(record, {}, target_version="0.5.22")
+    reports = []
+    installed, secrets = await provision(
+        record, {}, target_version="0.5.22",
+        on_progress=lambda phase, percent: reports.append((phase, percent)),
+    )
+    assert reports[0] == ("uploading", 0)
+    assert reports[-2:] == [("uploading", 100), ("installing", None)]
     assert installed["runtime_port"] == 18089
     assert "api_token" not in installed
     assert secrets["api_token"] == TOKEN
@@ -646,11 +662,13 @@ async def test_update_rechecks_versions_and_preserves_login_choice(
         assert (method, url) == ("GET", "/api/v1/remote-runtime")
         return live
 
-    async def install(server, credentials, *, target_version):
+    async def install(server, credentials, *, target_version, on_progress):
         installs.append(target_version)
         assert server["fingerprint"] == record["fingerprint"]
         assert credentials["passphrase"] == PASSWORD
+        on_progress("uploading", 42)
         await proceed.wait()
+        on_progress("installing", None)
         live["version"] = target_version
         return {**server, "version": target_version}, credentials
 
@@ -668,16 +686,23 @@ async def test_update_rechecks_versions_and_preserves_login_choice(
     live["version"] = "0.5.20"
     response = await client.post(path + "/update", headers=headers, json=pair)
     assert response.status_code == 202, response.text
+    operation_id = response.json()["operation_id"]
     try:
         duplicate = await client.post(path + "/update", headers=headers, json=pair)
         assert duplicate.status_code == 409
+        status = await client.get(
+            f"/api/v1/remote-servers/operations/{operation_id}", headers=headers
+        )
+        assert status.json() == {
+            "id": operation_id, "phase": "uploading", "upload_percent": 42, "done": False,
+        }
     finally:
         proceed.set()
-    operation_id = response.json()["operation_id"]
     async with asyncio.timeout(5):
         while not (result := await endpoint.installation_status(operation_id))["done"]:
             await asyncio.sleep(0.01)
     assert result["phase"] == "ready" and installs == ["0.5.22"]
+    assert "upload_percent" not in result
     assert TOKEN not in json.dumps(result) and PASSWORD not in json.dumps(result)
     assert store.get(server_id)["version"] == "0.5.22"
     assert store.credentials_for(server_id)["passphrase"] == PASSWORD
@@ -704,6 +729,23 @@ async def test_old_runtime_approval_validation_error_is_actionable(monkeypatch):
     assert "无人值守" in error.value.said_in("zh")
     assert "Unattended" in error.value.said_in("en")
     assert PASSWORD not in error.value.said_in("en")
+
+
+async def test_server_checks_do_not_expire_the_desktop_login_when_ssh_needs_a_password(
+    runtime_client, ssh_server,  # noqa: F811
+):
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    record, _, commands = ssh_server
+    record.update(auth_method="password", identity_file="")
+    store.save(record, {"api_token": TOKEN}, remember_secret=False)
+    path = f"/api/v1/remote-servers/{record['id']}"
+    for method, suffix in [("GET", "/version"), ("POST", "/check")]:
+        response = await client.request(method, path + suffix, headers=headers)
+        assert response.status_code == 409
+        assert "SSH" in response.json()["detail"]
+        assert TOKEN not in response.text
+    assert not commands
 
 
 async def test_availability_distinguishes_a_healthy_api_and_manual_disconnect(

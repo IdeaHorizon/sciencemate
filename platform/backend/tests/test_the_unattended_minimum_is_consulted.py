@@ -48,18 +48,18 @@ def test_no_network_wall_on_a_shared_executor_is_still_refused() -> None:
     assert "断开网络" in verdict.reason and "不会自动开始下一次" in verdict.reason
 
 
-def test_no_network_wall_plus_weak_resource_walls_on_your_own_machine_mentions_both() -> None:
+def test_deferred_resource_reminder_does_not_hide_network_access() -> None:
     verdict = judge_unattended(["net_deny", "mem_cap"], weak_resource_walls_are_acceptable=True)
     assert verdict.allowed
-    assert "可以访问网络" in verdict.note and "内存上限" in verdict.note, verdict.note
+    assert "可以访问网络" in verdict.note and "内存上限" not in verdict.note, verdict.note
 
 
-def test_weak_resource_walls_are_a_note_on_your_own_machine() -> None:
+def test_missing_resource_caps_do_not_warn_on_every_turn() -> None:
     verdict = judge_unattended(
         ["mem_cap", "pids_cap"], weak_resource_walls_are_acceptable=True
     )
     assert verdict.allowed
-    assert "内存上限" in verdict.note and "进程数上限" in verdict.note
+    assert not verdict.note
     assert not verdict.reason
 
 

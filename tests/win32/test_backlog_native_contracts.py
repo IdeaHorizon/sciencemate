@@ -21,6 +21,44 @@ class WindowsBacklogContracts(unittest.TestCase):
         self.base = Path(tempfile.mkdtemp(prefix="hf-backlog-native-"))
         self.addCleanup(lambda: shutil.rmtree(io_path(self.base)))
 
+    def test_detached_supervisor_starts_the_job_without_a_console_window(self):
+        """Check the launcher itself. The sandboxed command already has CREATE_NO_WINDOW."""
+        import os
+
+        from shared.lib.json_file import read_object, write_object
+        from shared.lib.process_control import background_spawn_kwargs
+
+        supervisor = Path(__file__).resolve().parents[2] / "core/isolation/_native_job.py"
+        record = self.base / "record.json"
+        out, err = self.base / "stdout", self.base / "stderr"
+        probe = (
+            "import ctypes, sys\n"
+            "window = ctypes.windll.kernel32.GetConsoleWindow\n"
+            "window.restype = ctypes.c_void_p\n"
+            "print(window() or 0)\n"
+            "print('done', file=sys.stderr)\n"
+        )
+        write_object(record, {"runtime_id": "console-test"})
+        write_object(self.base / "launch.json", {
+            "argv": [sys.executable, "-I", "-B", "-c", probe],
+            "cwd": str(self.base), "env": dict(os.environ),
+            "stdout_path": str(out), "stderr_path": str(err), "execution_limit": 10,
+        })
+        started = subprocess.run(
+            [sys.executable, "-I", "-B", str(supervisor), "start", str(self.base)],
+            capture_output=True, text=True, timeout=20, **background_spawn_kwargs(),
+        )
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertEqual(started.stdout.strip(), "console-test")
+        deadline = time.monotonic() + 15
+        while (result := read_object(record)).get("status") not in {"exited", "dead"}:
+            if time.monotonic() >= deadline:
+                self.fail(f"Job did not finish: {result}")
+            time.sleep(0.05)
+        self.assertEqual(result["exit_code"], 0, result)
+        self.assertEqual(err.read_bytes().strip(), b"done")
+        self.assertEqual(out.read_bytes().strip(), b"0", "Job launcher got a console window")
+
     def test_long_default_cwd_and_exact_write_receipt(self):
         from core.project_workspace import resolve_tool_path, working_directory
         from shared.lib.filesystem import io_path

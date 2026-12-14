@@ -6,6 +6,7 @@ import asyncio
 import json
 import shlex
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -225,7 +226,8 @@ def runtime_bundle() -> Path:
 
 
 async def provision(
-    record: dict, credentials: dict, *, target_version: str | None = None
+    record: dict, credentials: dict, *, target_version: str | None = None,
+    on_progress: Callable[[str, int | None], None] | None = None,
 ) -> tuple[dict, dict]:
     connection, fingerprint = await connect(record, credentials)
     directory = None
@@ -242,8 +244,18 @@ async def provision(
         directory = result.stdout.strip()
         if not directory.startswith("/") or "\n" in directory:
             raise ValueError("Invalid staging directory")
+
+        def upload_progress(_src, _dst, copied: int, total: int) -> None:
+            if on_progress and total:
+                on_progress("uploading", copied * 100 // total)
+
         async with connection.start_sftp_client() as sftp:
-            await sftp.put(str(bundle), directory + "/runtime.tar.gz")
+            if on_progress:
+                on_progress("uploading", 0)
+            await sftp.put(str(bundle), directory + "/runtime.tar.gz",
+                           progress_handler=upload_progress)
+        if on_progress:
+            on_progress("installing", None)
         command = (
             f"set -eu; cd {shlex.quote(directory)}; "
             "tar -xzf runtime.tar.gz; bash install-runtime.sh"

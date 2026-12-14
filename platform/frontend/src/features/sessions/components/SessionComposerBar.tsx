@@ -25,15 +25,13 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { Bot, Check, Clock, GitBranch, Loader2, Package, Paperclip, Server, Zap } from "lucide-react";
+import { Bot, Check, GitBranch, Loader2, Package, Paperclip, Server, Zap } from "lucide-react";
 
 import type { ScienceGoalControls } from "../hooks/useScienceGoal";
 import { ScienceGoalProgress, ScienceGoalSwitch } from "./ScienceGoal";
-import { ResearchTimeBudgetEditor } from "./ResearchTimeBudgetEditor";
-import { formatBudgetTime, type ResearchTimeBudget } from "../lib/research-time-budget";
 import { formatBytes } from "@/shared/format/numbers";
 import { useSettingsModal } from "@/stores/settings-modal";
-import { useT, useLanguage } from "@/shared/i18n";
+import { useT } from "@/shared/i18n";
 import { APPROVAL_MODE_LABEL, MODE_HINT, MODE_LABEL, OPERATION_MODES, type OperationMode } from "@/lib/operation-mode";
 import type { ContextWindowState } from "../lib/context-window";
 import { contextWindowTone } from "../lib/context-window";
@@ -150,9 +148,6 @@ export function SessionComposerBar({
   canAddFile,
   maxFileBytes,
   state,
-  timeBudget = null,
-  activeDeadline = null,
-  onTimeBudgetChange,
   contextWindow = null,
   target = null,
   targets = [],
@@ -187,9 +182,6 @@ export function SessionComposerBar({
   state: ComposerRunState;
   /** 调度器上一次请求的窗口占用；null = 还没发过请求，chip 不画。 */
   contextWindow?: ContextWindowState | null;
-  timeBudget?: ResearchTimeBudget | null;
-  activeDeadline?: string | null;
-  onTimeBudgetChange?: (value: ResearchTimeBudget | null) => void;
   /** 项目当前的执行位置（`local` / `wsl:<发行版>`）。 */
   target?: string | null;
   /** 这台机器上可选的执行位置。少于两个就不摆 chip —— 没得选的开关只是占地方。 */
@@ -198,8 +190,7 @@ export function SessionComposerBar({
   targetBusy?: boolean;
 }) {
   const t = useT();
-  const language = useLanguage();
-  const [openMenu, setOpenMenu] = useState<"mode" | "model" | "target" | "context" | "time" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"mode" | "model" | "target" | "context" | null>(null);
   const targetLabel = (option: { kind: string; name: string } | undefined) =>
     !option || option.kind === "local"
       ? t({ zh: "本机", en: "This computer" })
@@ -396,28 +387,6 @@ export function SessionComposerBar({
           </Popover>
         </div>
       )}
-
-      {activeDeadline && <span className="composer-chip" role="status">
-        <Clock size={13} />
-        {t({ zh: "截止于 {time}", en: "Due {time}" }, { time: formatBudgetTime(activeDeadline, language) })}
-      </span>}
-      {onTimeBudgetChange && <div className="composer-chip-wrap">
-        <button type="button" className="composer-chip" aria-expanded={openMenu === "time"}
-          onClick={() => setOpenMenu(openMenu === "time" ? null : "time")}
-          title={t({ zh: "设置本次研究时限", en: "Set this task’s time limit" })}>
-          <Clock size={13} />
-          {timeBudget && "duration_minutes" in timeBudget
-            ? t({ zh: "{n} 分钟", en: "{n} min" }, { n: timeBudget.duration_minutes })
-            : timeBudget && "deadline_at" in timeBudget ? formatBudgetTime(timeBudget.deadline_at, language)
-              : t({ zh: "时限", en: "Time limit" })}
-        </button>
-        <Popover open={openMenu === "time"} onClose={() => setOpenMenu(null)}>
-          <ResearchTimeBudgetEditor value={timeBudget} onSave={(value) => {
-            onTimeBudgetChange(value);
-            setOpenMenu(null);
-          }} />
-        </Popover>
-      </div>}
 
       {/* 上下文 —— 只读状态：占了多少、离自动压缩线多远。数是 harness 自报的，
           这里只画；没有报告（会话还没发过请求）就不摆。 */}

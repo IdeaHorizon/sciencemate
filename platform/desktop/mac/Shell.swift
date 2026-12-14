@@ -26,6 +26,7 @@
 
 import AppKit
 import CryptoKit
+import Security
 import WebKit
 
 /// 壳说给人听的话 —— 两种语言并排写在调用点（同 Windows 那边的 `Speech.cs`）。
@@ -310,7 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// 自更新只换 harness 与界面，换不了壳（#953）。后端要回答「这次更新含不含壳的改动、
     /// 装着的壳会不会自己换」，就得知道装着的壳到底是哪一份 —— 只有壳自己最清楚。
     /// 数据根的规则和 `startBackend` 里那条完全一样（不另抄第二份）。
-    /// `self_replace` 现在是 false：这一版的壳还不会自己换；那一步落地时翻成 true。
+    /// 只有临时签名的壳能在本机重签。正式签名的更新由完整安装包交付。
     /// 写不出来不拦启动。
     /// 数据根：和 config.py 那条规则一样（HARNESS_FRAMEWORK_HOME，没有就是 ~/.harness-framework）。
     /// 壳里三处要用（日志、自报家门、自替换），只算这一次。
@@ -370,8 +371,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return false
     }
 
+    /// A signed release must retain its publisher identity across updates. Cache
+    /// the original signature before touching any files in the running bundle.
+    private let canReplaceShell: Bool = {
+        var code: SecCode?
+        var info: CFDictionary?
+        var disk: SecStaticCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &disk) == errSecSuccess, let disk,
+              SecCodeCopySigningInformation(disk, [], &info) == errSecSuccess,
+              let flags = (info as? [String: Any])?[kSecCodeInfoFlags as String] as? UInt32
+        else { return false }
+        return SecCodeSignatureFlags(rawValue: flags).contains(.adhoc)
+    }()
+
     /// 旧壳也是上次重签时封入 bundle 的资源，删除之后必须重新封签。
     private func cleanupOldShellFiles() {
+        guard canReplaceShell else { return }
         guard let exe = Bundle.main.executableURL,
               let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else { return }
         let old = exe.appendingPathExtension("old")
@@ -390,6 +406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// 和**哈希**（不是同一份字节才换 —— 这是循环的终止条件）。
     /// 任何一步失败都回滚到「旧的还能用」。
     private func replaceMyselfIfANewerShellIsStaged() -> Bool {
+        guard canReplaceShell else { return false }
         let root = dataRoot()
         let pointer = root.appendingPathComponent("payload/current.json")
         guard let data = try? Data(contentsOf: pointer),
@@ -456,6 +473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// 内层的 python / git 等原生二进制没动，不重签。签不成只记日志：应用照样能跑
     /// （ad-hoc、没有隔离属性），和改之前一样。
     private func alignMyVersion(to version: String, forceResign: Bool = false) {
+        guard canReplaceShell else { return }
         let bundle = Bundle.main.bundleURL
         let plistURL = bundle.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: plistURL),
@@ -499,14 +517,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
               let bytes = try? Data(contentsOf: exe) else { return }
         let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         let home = dataRoot()
-        let record: [String: Any] = [
+        var record: [String: Any] = [
             "platform": "macos",
             "path": exe.path,
             "sha256": digest,
             "size": bytes.count,
-            "self_replace": true,
+            "self_replace": canReplaceShell,
             "declared_at": ISO8601DateFormatter().string(from: Date()),
         ]
+        if !canReplaceShell, let hash = Bundle.main.infoDictionary?["ScienceMatePayloadShellSHA256"] as? String {
+            record["payload_sha256"] = hash
+        }
         guard let json = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]) else { return }
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         // 原子写：后端可能正好在读，别让它读到半个 JSON。

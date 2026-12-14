@@ -231,6 +231,15 @@ async def session_detail(
 ) -> dict:
     project, session = await get_session(db, user, project_id, session_id)
     result = await session_response(db, user=user, project=project, session=session)
+    # Only an open live session needs samples. Lists and history never scan the process tree.
+    view = result["executionView"]
+    if view["phase"] == "alive" and view.get("runId") and not view.get("stopping"):
+        from app.services.harness_sessions import harness_session_manager
+        from app.services.user_interface import language_for
+
+        view["resourceNotice"] = await harness_session_manager.resource_notice(
+            project_id, session_id, view["runId"], language_for(user)
+        )
     return {**result, "science_goal": await science_goals.read_goal(session)}
 
 

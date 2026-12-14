@@ -891,7 +891,7 @@ export function CanonicalRunActivity({
   // eventMismatch / retryCount 不再有对应的可见内容，就别再靠它们把一个
   // 空壳留在页面上。
   // 无人值守被降级的那句话：降级（不会自动开始下一次）一直挂在这次执行下面 —— 人会
-  // 奇怪它为什么停了；资源限制弱只是提醒留意占用，执行结束后就不再重复。
+  // 奇怪它为什么停了。联网等环境提示只在运行期间显示。
   const autonomyNotice = activity?.autonomyNotice
     && (activity.autonomyNotice.kind === "downgraded" || runActive) ? activity.autonomyNotice : undefined;
   if (completed && activity && !hasTools && !hasResults && !anchoredBlock && !autonomyNotice

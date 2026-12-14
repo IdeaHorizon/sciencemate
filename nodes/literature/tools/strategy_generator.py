@@ -65,6 +65,20 @@ LLM_CONFIG = {
 }
 
 
+def strategy_config() -> dict:
+    """Resolve one complete route. Never combine a key and a different endpoint."""
+    from core.tool_request import current_binding
+
+    binding = current_binding()
+    if binding is None:
+        return dict(LLM_CONFIG)
+    return {
+        "api_base": binding.base_url.rstrip("/") + "/v1" if binding.base_url else "",
+        "api_key": binding.api_key,
+        "model": binding.model,
+    }
+
+
 def _call_llm(
     system_prompt: str,
     user_prompt: str,
@@ -76,7 +90,11 @@ def _call_llm(
     total_timeout: float | None = None,
 ) -> Optional[str]:
     """调用 LLM 获取回复，并记录 HTTP 阶段诊断。"""
-    if not LLM_CONFIG.get("api_base") or not LLM_CONFIG.get("api_key"):
+    config = strategy_config()
+    if diagnostics is not None:
+        from core.tool_request import current_binding
+        diagnostics["model_source"] = "request" if current_binding() else "standalone"
+    if not config.get("api_base") or not config.get("api_key"):
         if diagnostics is not None:
             diagnostics["status"] = "fallback_no_credentials"
         return None
@@ -100,7 +118,7 @@ def _call_llm(
     try:
         timeout = httpx.Timeout(connect=10.0, write=10.0, read=read_timeout, pool=5.0)
         request_body = {
-            "model": LLM_CONFIG["model"],
+            "model": config["model"],
             "messages": [{"role": "system", "content": system_prompt},
                          {"role": "user", "content": user_prompt}],
             "temperature": temperature, "max_tokens": max_tokens,
@@ -108,7 +126,7 @@ def _call_llm(
         # Keyword planning needs a short structured response. V4 otherwise uses
         # the entire completion allowance for reasoning and returns no JSON.
         # This is scoped to this task, not the user's research/chat model config.
-        if re.search(r"deepseek-v4", str(LLM_CONFIG.get("model") or ""), re.I):
+        if re.search(r"deepseek-v4", str(config.get("model") or ""), re.I):
             request_body["thinking"] = {"type": "disabled"}
             # Compatible gateways may forward reasoning_effort while ignoring
             # thinking. `low` still enables reasoning; both switches must agree.
@@ -119,18 +137,18 @@ def _call_llm(
         if stream:
             from .strategy_transport import request_completion
             payload = asyncio.run(request_completion(
-                f"{LLM_CONFIG['api_base']}/chat/completions",
-                {"Authorization": f"Bearer {LLM_CONFIG['api_key']}"}, request_body,
+                f"{config['api_base']}/chat/completions",
+                {"Authorization": f"Bearer {config['api_key']}"}, request_body,
                 diagnostics if diagnostics is not None else {},
                 read_timeout=read_timeout, total_timeout=total_timeout or read_timeout,
             ))
         else:
             with httpx.Client(timeout=timeout, event_hooks={"response": [_on_response]}) as client:
                 resp = client.post(
-                    f"{LLM_CONFIG['api_base']}/chat/completions",
+                    f"{config['api_base']}/chat/completions",
                     json=request_body,
-                    headers={"Authorization": f"Bearer {LLM_CONFIG['api_key']}"}
-                    if LLM_CONFIG["api_key"] else {},
+                    headers={"Authorization": f"Bearer {config['api_key']}"}
+                    if config["api_key"] else {},
                 )
                 if diagnostics is not None:
                     diagnostics["response_read_elapsed"] = round(time.perf_counter() - started, 3)
@@ -440,7 +458,7 @@ def _response_diagnostics(raw: str) -> dict:
     preview = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[REDACTED]", preview)
     from shared.lib.secret_values import redact_values, secret_values
 
-    preview = redact_values(preview, secret_values([LLM_CONFIG.get("api_key")]))
+    preview = redact_values(preview, secret_values([strategy_config().get("api_key")]))
     return {
         "output_chars": len(raw or ""),
         "output_sha256": hashlib.sha256((raw or "").encode("utf-8")).hexdigest()[:16],
@@ -602,7 +620,8 @@ def generate_strategy_detailed(
     # English input benefits from the full structured strategy. Chinese input goes
     # directly through the dedicated translation path below; in production the
     # structured call almost always fell through and only added latency.
-    if LLM_CONFIG.get("api_base") and not has_chinese:
+    config = strategy_config()
+    if config.get("api_base") and not has_chinese:
         user_prompt = f"研究问题：{research_question}\n\n请生成最优检索策略。"
         raw = _call_llm(SYSTEM_PROMPT, user_prompt, diagnostics=diagnostics)
         if raw:
@@ -628,7 +647,7 @@ def generate_strategy_detailed(
 
     # A general English-language search phrase is still useful if structured
     # JSON generation fails. This does not use a benchmark-specific dictionary.
-    if has_chinese and LLM_CONFIG.get("api_base"):
+    if has_chinese and config.get("api_base"):
         attempts = [
             (
                 "Translate the user's research question into a concise English academic "

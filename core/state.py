@@ -20,10 +20,10 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from core.cancellation import Execution
 from core import artifact_provenance as _provenance
+from core.cancellation import Execution
 from core.paths import (
     org_root as _paths_org_root,
 )
@@ -32,6 +32,9 @@ from core.paths import (
 )
 from core.tool_errors import ToolRejection
 from shared.lib import filelock
+
+if TYPE_CHECKING:
+    from core.ledger import Head, RecordStore
 
 
 def _project_root(project_id: str | None) -> Path | None:
@@ -501,7 +504,35 @@ class State:
         if artifact_type == "research_plan":
             result.update(reused=bool(record.get("reused")), content_hash=record["content_hash"],
                           plan_revision=record["metadata"].get("plan_revision", {"kind": "unclassified"}))
+        # Forwarded inputs and imports are never this assignment's output.
+        projection = self.hook_state.get("_deliverable_projection")
+        if provenance is None and projection and projection["artifact_type"] == artifact_type:
+            result.update(self._publish_deliverable(
+                projection, artifact_id, result["version"], content))
         return result
+
+    def _publish_deliverable(
+        self, projection: dict, artifact_id: str, version: int, content: str,
+    ) -> dict:
+        """The ledger already owns the version, even if publication fails."""
+        from core.project_workspace import project_deliverable
+
+        receipt = {**projection, "artifact_id": artifact_id, "version": version}
+        self.hook_state["_deliverable_receipt"] = receipt
+        if self.project_worktree is None:
+            receipt.update(status="skipped", error="本次运行没有项目工作区")
+            return {"deliverable_projection_skipped": receipt["error"]}
+        try:
+            path = project_deliverable(self, projection["path"], content)
+        except (OSError, ValueError, RuntimeError) as exc:
+            receipt.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+            self.append_transcript("deliverable_projection_failed", artifact=artifact_id,
+                                   path=projection["path"], error=receipt["error"])
+            return {"deliverable_projection_error": receipt["error"]}
+        receipt.update(status="saved", path=path)
+        self.append_transcript("deliverable_projected", artifact=artifact_id,
+                               path=path, version=version)
+        return {"deliverable_projected_to": path}
 
     def mark_frozen(self, artifact_id: str, metadata_patch: dict | None = None,
                     *, frozen_at: str | None = None, expected_version: int | None = None,

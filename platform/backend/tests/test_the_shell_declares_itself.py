@@ -93,7 +93,7 @@ def test_the_mac_shell_declares_itself_before_starting_the_backend() -> None:
     assert launch.index("declareMyself()") < launch.index("startBackend()"), (
         "自报家门得在起后端之前 —— 后端一起来就可能去读")
     assert "SHA256.hash" in code and "import CryptoKit" in code
-    assert '"self_replace": true' in code, "④ 落地后 Mac 壳也会自换，得说 true"
+    assert '"self_replace": canReplaceShell' in code
 
 
 def test_both_shells_agree_on_the_fields_the_backend_requires() -> None:

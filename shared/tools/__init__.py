@@ -25,6 +25,7 @@ from . import document_sources                 # noqa: F401
 from . import papers                           # noqa: F401
 from . import web                              # noqa: F401  web_search + web_fetch (Bing)
 from . import run_node                         # noqa: F401
+from .library import environment              # noqa: F401  bounded local software inventory
 from .library import python_exec               # noqa: F401
 from .library import derivation_check           # noqa: F401  推导验证四件套（共享工具面）
 from .library import kb                        # noqa: F401  KB CRUD + search + slicers

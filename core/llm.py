@@ -1169,6 +1169,10 @@ class LLMClient:
         twin.priority = self.priority
         return twin
 
+    def tool_request_binding(self) -> ModelRequestBinding | None:
+        """Only expose a frozen, already dispatched route to auxiliary requests."""
+        return self._request_binding
+
     def _configuration(self) -> ModelRequestBinding:
         if self._request_binding is not None:
             return self._request_binding

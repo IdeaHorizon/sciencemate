@@ -16,9 +16,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from core.state import State, _slug
+from core.state import State
 from core.supervision import consult
-from core.tool_registry import ToolDefinition, register_tool
+from core.tool_registry import RecordView, ToolDefinition, register_tool
 from shared.lib.artifact_text import artifact_text, as_text
 from shared.lib.cancellable_subprocess import spawn_and_wait
 
@@ -87,7 +87,7 @@ def _producing_output_owners() -> dict:
             h = load_harness(nt)
         except Exception:
             continue
-        for t in set(h.expected_outputs or {}) | set(h.required_output_artifact_types or []):
+        for t in h.output_types:
             owners.setdefault(t, set()).add(nt)
     return owners
 
@@ -327,45 +327,6 @@ async def _save_artifact(state: State, artifact_type: str, name: str,
         # 合法路径，照原样交回。
         return {"status": "error", "error": str(exc)}
 
-    # ── 交付投影（2026-08-31）：用户点名的文件由框架写，模型不搬字节 ────────
-    # run_node(deliverable={artifact_type, path}) 把契约放进 hook_state；
-    # 这里是 save 的必经之路（与写入门同一条理由：冻结是自愿的，写入不是）。
-    # 每次同 type 保存都重写投影 —— head 即当前，与 artifact 版本语义一致。
-    # 投影失败要吵不要吞：账照落（success），失败原因进结果与 transcript。
-    proj = (getattr(state, "hook_state", {}) or {}).get("_deliverable_projection")
-    if proj and str(proj.get("artifact_type")) == str(artifact_type):
-        _root = getattr(state, "project_worktree", None)
-        if _root is None:
-            result = {**result, "deliverable_projection_skipped":
-                      "本 run 没绑 Project 工作区，投影无处可落"}
-        else:
-            try:
-                from core.project_workspace import validate_deliverable_projection
-
-                _rel = validate_deliverable_projection(
-                    _root, str(state.node_type), str(proj.get("path") or ""))
-                # 只读约束下投影到用户源文件不许（#973）。账照落（节点证据），
-                # 投影失败照下面的老规矩吵出来。
-                from core.side_effect_contract import (
-                    promised_read_only,
-                    refuse_user_source_write,
-                )
-
-                refuse_user_source_write(promised_read_only(state), _rel)
-                _target = Path(_root) / _rel
-                _target.parent.mkdir(parents=True, exist_ok=True)
-                _target.write_text(content, encoding="utf-8")
-                state.append_transcript(
-                    "deliverable_projected",
-                    artifact=result.get("id"), path=_rel)
-                result = {**result, "deliverable_projected_to": _rel}
-            except Exception as exc:                       # noqa: BLE001
-                state.append_transcript(
-                    "deliverable_projection_failed",
-                    artifact=result.get("id"),
-                    error=f"{type(exc).__name__}: {exc}")
-                result = {**result, "deliverable_projection_error":
-                          f"{type(exc).__name__}: {exc}"}
     return {"status": "success", **result}
 
 
@@ -373,38 +334,13 @@ register_tool(
     ToolDefinition(
         name="save_artifact",
         description=(
-            "保存一份 legacy typed artifact 记录。\n\n"
-            "**Project v2**：这不是 Git 操作、不是节点交接门，也不是完成条件。"
-            "正式产出、脚本、图表和说明应直接写进你拥有的 Project 目录；"
-            "下游节点会直接读取这些文件，Platform 会在节点结束时统一 checkpoint。"
-            "只有兼容旧流程或用户明确要求一份 typed artifact 记录时才调用本工具。\n\n"
-            "**非 Project/legacy 运行**：仍可按 harness 声明保存 typed output，"
-            "供 read_artifact 和旧 summary 流程使用。\n\n"
-            "**Do NOT use when**：\n"
-            "  - 跑过程的临时文件（log / plot / 中间 dump）→ 用 write_file 到所属工作区\n"
-            "  - user 个人偏好持久化 → 走 propose_profile_update\n"
-            "  - 结构化研究主张 → 用 create_claim（KB）；工作假设可随证据修订。\n"
-            "  - 短期工作笔记 → write_scratchpad；可复用的 observation/pitfall → memory_note\n"
-            "  - **你是 _orchestrator（或其它架构节点）、想新建一份 producing 节点专属"
-            "的 deliverable**（如 manuscript / survey_report / experiment_log / "
-            "clean_results）→ 别代笔。这是 producing 节点的专属产出，"
-            "`run_node(node_type=<对应节点>, ...)` 让它自己产。框架不拦，但记录上"
-            "会如实盖你的章（produced_by_node_type），代笔的产物不过对应节点的 "
-            "harness/qc/review，referee 终审看得见。\n\n"
-            "**关键参数**：\n"
-            "  - artifact_type：legacy 类型标签（如 'survey_report'）\n"
-            "  - name：人类可读标签（会进文件名 <type>__<slug>.json），snake_case 短描述\n"
-            "  - content：完整正文（markdown / JSON / 任意文本）。大二进制建议 write_file 后这里只存路径 + metadata\n\n"
-            "**版本语义**：同 type+name 为同一身份。研究计划的相同正文和元数据复用当前版本；"
-            "研究设计确实改变时填 plan_change 并说明依据，文字或来源修订填 editorial。"
-            "旧版自动快照（可 /undo）。**修订已冻结的 artifact**：在实际写权限内保存同一身份，"
-            "可附 amendment_reason。框架保留旧版、记录实际差异，修订稿是未冻结新版本；"
-            "旧冻结不证明新版已经核查，也不要求为普通保存或交付再 freeze。"
-            "**不要换名另存修订稿** —— 那会制造平行身份，下游无法判断哪份有效。\n\n"
-            "**返回**：`{status, id, path, version}`。理由缺省如实留空，不要求补字段重发；"
-            "真实路径或权限错误按具体对象处理，说明文字不授予额外写权限。"
-            "正文引了 KB 里不存在的 claim id 不拒写，但 metadata.phantom_claim_ids "
-            "会如实记下（引用完整性由 referee 终审）。"
+            "保存一份有类型和版本的研究产物。由实际承办节点保存，框架记录产出方。"
+            "指定了交付路径时，保存对应类型会自动同步正文到该路径。"
+            "普通工作文件无需登记，保存成功也不代表任务完成。\n\n"
+            "修订时沿用原类型和名称。冻结版本保留，修订稿单独记录差异，默认未冻结。"
+            "研究计划的设计变更填 plan_change.kind=design，文字或来源修订填 editorial。"
+            "返回 id、path 和 version。只有 deliverable_projected_to 确认指定文件已同步。"
+            "若返回 deliverable_projection_error，已保存的版本仍然可用。"
         ),
         parameters_schema={
             "type": "object",
@@ -412,36 +348,24 @@ register_tool(
                 "artifact_type": {
                     "type": "string",
                     "minLength": 1,
-                    "description": (
-                        "legacy snake_case 类型标签。"
-                        "例：'survey_report' / 'pre_registration' / 'experiment_log' / 'analysis_report' / "
-                        "'manuscript' / 'review_verdict' / 'dataset' / 'clean_results'。"
-                    ),
+                    "description": "本节点的产物类型。指定交付时使用约定的 artifact_type。",
                 },
                 "name": {
                     "type": "string",
                     "minLength": 1,
-                    "description": (
-                        "简短可读名字（会变文件名 slug）。例：'LJ_NVT_Best_Practices' / 'H1_thermal_steady_state'。"
-                        "同一 run 内同 type+name 会覆盖（除非 frozen）。"
-                    ),
+                    "description": "简短名称，修订同一份产物时沿用原名。",
                 },
                 "content": {
                     "type": "string",
-                    "description": "artifact 完整主体（markdown / JSON / 任意文本）。下游 LLM 会 read_artifact 直接读这一段。**长内容（>几 KB）别走这里** —— 用 content_from_file。",
+                    "description": ("新产物的完整正文，如 Markdown 或 JSON。"
+                                    "与 content_from_file 二选一。"),
                 },
                 "content_from_file": {
                     "type": ["string", "array"],
                     "items": {"type": "string"},
                     "description": (
-                        "**长产物的正确路径**：单个文件路径，或**有序路径列表**"
-                        "（框架按列表顺序把各文件机械拼接成一份内容，拼装清单自动"
-                        "记进 metadata.content_assembled_from）。内容由框架从磁盘"
-                        "读入，一个字节不经过输出通道 —— 产物多大都与单轮输出 "
-                        "token 上限无关。⚠️ write_file 是整文件**覆盖**语义，不能对"
-                        "同一文件分段追加：要合成大内容，把各部分写成**多个文件**"
-                        "再按顺序列在这里，不要试图往一个文件里续写。路径限本 run "
-                        "/ 本项目目录树内。与 content 二选一。"
+                        "正文已在磁盘上时，传本项目或本次运行中已有的文件路径，或按顺序传多个路径。"
+                        "框架直接读取并拼接原文，将来源记入 metadata.content_assembled_from。"
                     ),
                 },
                 "metadata": {
@@ -1041,6 +965,8 @@ register_tool(
         name="run_bash",
         description=(
             "执行一条 shell 命令并返回 stdout / stderr 的尾部 + returncode。"
+            "查依赖先用 inspect_environment，按解释器、项目路径或已知缓存定位。"
+            "常规探测避免递归遍历主目录或整盘，这会触发系统隐私弹窗。"
             "适合调任何命令行工具（OpenFOAM / LAMMPS / Gaussian / 本地 git / sed / awk / ...）。"
             "\n\n⛔ **这条 shell 永远没有外网**（按设计；模型命令的网络与项目数据不同框）。"
             "DNS 解析得开，TCP 连接会被隔离层拒绝 —— 所以 `curl` / `wget` / "
@@ -2061,6 +1987,7 @@ async def _search_files(state: State, pattern: str, path: str = ".",
 register_tool(
     ToolDefinition(
         name="list_files",
+        result_view=RecordView("entries", ("path", "size_bytes"), metadata=("truncated", "root")),
         replayable_read=True,
         description=(
             "列目录内容，或按 glob 模式找文件（如 `glob=\"**/*.json\"`）。"
@@ -2088,6 +2015,8 @@ register_tool(
 register_tool(
     ToolDefinition(
         name="search_files",
+        result_view=RecordView("matches", ("file", "line", "text"),
+                               metadata=("truncated", "root", "skipped_sensitive_files")),
         replayable_read=True,
         description=(
             "在文件里按正则搜行（相当于 grep -rn）。返回 file/line/text 三元组，"
@@ -2172,7 +2101,7 @@ register_tool(
     ToolDefinition(
         name="write_file",
         description=(
-            "把完整内容写入文件（创建新的或整体覆盖现有的）。"
+            "把完整内容写入文件（创建新的或整体覆盖现有的）。分段写入请分别保存为多个文件，不支持追加。"
             "路径相对所属工作目录解释；可传权限内的绝对路径。create_dirs=True（默认）会自动建父目录。"
             "想做局部修改而非整体覆盖，用 edit_file 更高效。"
         ),

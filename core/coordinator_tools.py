@@ -4,7 +4,7 @@ CORE = {"read_file", "list_files", "run_bash", "run_node", "runtime_control",
         "request_human_input", "write_file", "edit_file", "discover_tools", "web_search"}
 REMOTE = {"resource", "remote_exec", "remote_file", "remote_job"}
 GROUPS = {
-    "workspace": {"search_files", "execute_python", "extract_material"},
+    "workspace": {"inspect_environment", "search_files", "execute_python", "extract_material"},
     "sources": {"web_fetch", "list_artifacts", "read_artifact", "import_artifact", "save_artifact", "freeze_artifact"},
     "project": {"query_project_status", "task", "write_scratchpad", "concede_obligation", "run_nodes_parallel"},
     "knowledge": {"search_kb", "propose_org_correction", "list_proposals", "resolve_proposal", "curator_audit"},
@@ -46,7 +46,8 @@ def describe_delegations(schemas, state, *, compact):
     curation = False
     for name in callee_policy.available(state):
         try:
-            brief = load_harness(name).delegation_summary
+            child = load_harness(name)
+            brief = child.delegation_summary
         except (OSError, ValueError, RuntimeError):
             continue
         if name == "_curator" and compact:
@@ -57,6 +58,8 @@ def describe_delegations(schemas, state, *, compact):
                           "仅供临时核对时传 curate_artifact_ids=[] 跳过。不必等待或轮询。")
             else:
                 brief += " 仅应用户明确委托做前台整理。"
+        if child.output_types:
+            brief += f" 可指定交付类型：{', '.join(child.output_types)}。"
         descriptions.append(f"{name} — {brief}" if brief else name)
     guide = "按科学问题和所缺证据选择承办者。按需调用，顺序不限。"
     if descriptions:
@@ -102,6 +105,8 @@ def mounted(schemas, groups, resources):
         if name == "run_bash":
             function = {**function, "description": (
                 "Run a local foreground shell command for ordinary tasks or a spot check. "
+                "For dependencies, discover_tools(group='workspace') exposes inspect_environment. "
+                "Prefer targeted lookups over walking the home directory or disk. "
                 "If the comparison or scientific explanation is itself the assignment, delegate it before doing the work here. "
                 "For ordinary file work, supply workspace.inputs and "
                 "workspace.outputs and use only project-relative filenames in the command. Its current directory "

@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from collections.abc import Collection
 
 from .harness import NodeHarness
 from .llm import LLMMessage, opening_system_prompt
@@ -195,7 +195,9 @@ def read_first_turn_node_inputs_receipt(state) -> dict:
     return receipt
 
 
-def _workspace_and_provenance_section(state: State | None) -> str | None:
+def _workspace_and_provenance_section(
+    state: State | None, tools: Collection[str] = (),
+) -> str | None:
     """Inject the concrete Project v2 collaboration boundary.
 
     Provenance is now structural: every Session has an isolated Git worktree
@@ -231,21 +233,27 @@ def _workspace_and_provenance_section(state: State | None) -> str | None:
             f"相对路径的锚点：`{state.workspace_root}`（你自己的目录）。"
             "跨节点取料请直接用下面的绝对路径，别写相对路径。"
         )
-        lines.append(f"可写范围：只有 `{state.workspace_root}` 及其子目录。")
-        # 依赖去处必须在这里说，不能等模型撞沙箱。2026-08-22 实测：没有这句
-        # 时，`pip install --user` 被沙箱拒绝（$HOME 不可写），模型的下一步
-        # 是 `pip install --target <自己目录>` —— 5792 个依赖文件涌进 Git
-        # 记录。绕行的第一因是框架报错没给合法去处（契约必须送到调用方）。
-        # `.venv` 是现成的合法去处：平台建项目时写的 .gitignore 就带
-        # `**/.venv/`，装在那里既可写、又不进科研记录。
-        lines.append(
-            f"安装 python 依赖：在自己目录里建虚拟环境用 —— "
-            f"`python3 -m venv {state.workspace_root}/.venv` 然后用 "
-            f"`{state.workspace_root}/.venv/bin/pip install <包>`（或直接用该 venv 的 "
-            "python 跑脚本）。`.venv` 已被 .gitignore 覆盖，不会进科研记录。"
-            "不要 `pip install --user`（HOME 不可写，会被沙箱拒绝）；"
-            "不要 `--target` 装进产物目录（整棵依赖树会被当作科研产物入库）。"
-        )
+        if "write_file" in tools or "safe_write_file" in tools:
+            lines.append(f"可写范围：只有 `{state.workspace_root}` 及其子目录。")
+        elif "save_artifact" in tools:
+            lines.append(
+                "本节点没有通用文件写入权限。"
+                "新报告直接用 `save_artifact` 的 `content` 提交完整正文，"
+                "也可使用对应的专用保存工具。框架负责生成文件，交接时引用实际保存路径。"
+            )
+        if "run_bash" in tools or "safe_run_bash" in tools:
+            lines.append(
+                "安装 python 依赖时，在本节点目录用 "
+                f"`python3 -m venv {state.workspace_root}/.venv`，"
+                f"再用 `{state.workspace_root}/.venv/bin/pip install <包>`。"
+                "虚拟环境已被 Git 忽略。不要用 --user 或把依赖装进产物目录。"
+            )
+        projection = state.hook_state.get("_deliverable_projection")
+        if projection:
+            lines.append(
+                f"本次指定交付：保存 `{projection['artifact_type']}` 时，框架自动同步到项目中的 "
+                f"{projection['path']!r}。修订时沿用相同类型和名称，无需另外写文件。"
+            )
         # 名单从 project_bootstrap 现取 —— 那里是"项目里有哪些节点目录"的
         # 真相源（它负责建这些目录）。以前这里自己抄了一份，两份各自演化：
         # 加一个节点要改两处，漏改哪处，模型就看不见那个目录的存在。
@@ -421,7 +429,7 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
     if not harness.node_type.startswith("_") or (
         state is not None and getattr(state, "project_worktree", None) is not None
     ):
-        ws = _workspace_and_provenance_section(state)
+        ws = _workspace_and_provenance_section(state, harness.tools)
         if ws:
             sections.append(ws)
             _mark("workspace_provenance")
@@ -961,7 +969,7 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
         reminder = f"## 本次交付类型（节点常见的可选结构化形式）：{required_outputs}。"
         reminder += "按本次实际任务选择；只读查询或自然语言答复不必为结束制造artifact记录。用户明确要求的实际成果仍以任务为准。"
         if getattr(state, "project_worktree", None) is not None:
-            reminder += "实际成果可保存在本节点工作目录；工作区有改动不等于任务已经完成。"
+            reminder += "本节点工作目录中的成果可供下游读取。工作区有改动不等于任务已经完成。"
         if "save_artifact" in harness.tools:
             reminder += "需要登记结构化产物时可用 `save_artifact`，选择对应的 `artifact_type`。"
         sections.append(reminder)

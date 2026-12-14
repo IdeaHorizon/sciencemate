@@ -635,8 +635,9 @@ async def execute_node(
                 state.hook_state["node_inputs"] = dict(node_inputs)
             # 2026-08-31：用户点名的交付文件（run_node 的 deliverable 契约）。
             # save_artifact 落账时由框架把 content 投影到这个路径 —— 模型不搬字节。
-            if deliverable:
+            if deliverable and deliverable != state.hook_state.get("_deliverable_projection"):
                 state.hook_state["_deliverable_projection"] = dict(deliverable)
+                state.hook_state.pop("_deliverable_receipt", None)
 
             from core.reader_edition import for_assignment
             harness = for_assignment(harness, node_inputs)
@@ -1898,6 +1899,7 @@ async def _prepare_final_summary(
                 error=f"{type(_exc).__name__}: {_exc}"[:500],
             )
 
+    projection = state.hook_state.get("_deliverable_projection")
     summary = {
         "run_id": state.run_id,
         # Persist the exact dispatch contract for foreground/background/pause
@@ -1906,8 +1908,10 @@ async def _prepare_final_summary(
             "node_type": harness.node_type,
             "task_instance_uuid": state.task_instance_uuid,
             "task_contract_digest": state.task_contract_digest,
-            "deliverable": dict(state.hook_state.get("_deliverable_projection") or {}) or None,
+            "deliverable": dict(projection) if projection else None,
         },
+        "deliverable_receipt": (state.hook_state.get("_deliverable_receipt")
+                                or ({**projection, "status": "not_saved"} if projection else None)),
         # #1081：这个 run 是续上去的还是新开的。`requested_run_id` 有值而
         # `resumed` 为 False，就是「请求续跑 X，没续上，换了这个 run」——
         # 调用方据此决定要不要按新开处理，而不是拿参数和返回值人工比对。

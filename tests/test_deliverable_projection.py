@@ -1,17 +1,7 @@
-"""交付投影（run_node 的 deliverable 契约，2026-08-31）。
-
-病根：产物的正式身份（artifact 账本）与用户拿到手的呈现（他点名的文件）是
-两个东西，此前平台只有前者——literature 落一个 survey_report__*.json，
-用户点名的 LITERATURE_REVIEW.md 从头到尾不出现；调度器手工解 JSON 搬 content
-靠模型自觉，不配叫机制。
-
-修法：run_node(deliverable={artifact_type, path}) 把契约带进子 run，
-save_artifact 落账（必经之路）时**框架**把 content 投影到用户点名的路径。
-模型不搬字节；判据（validate_deliverable_projection）派发端与落盘端同一份。
-"""
+"""A named handoff mirrors the child's own saved artifact, including revisions."""
 from __future__ import annotations
 
-import ast
+import json
 import subprocess
 from pathlib import Path
 
@@ -138,23 +128,127 @@ async def test_projection_failure_is_loud_not_silent(tmp_path: Path) -> None:
     assert not (project / "paper/REVIEW.md").exists()
 
 
-# ── 接线：run_node 真把契约递给了 executor ────────────────────────────────
+def _parent(tmp_path):
+    from core.bootstrap import bootstrap
 
-def test_run_node_wires_the_contract_through() -> None:
-    """查名字出现≠查接线：AST 比对签名与实参——
-    _run_node_tool 收 deliverable、exec_kwargs 带 deliverable、
-    execute_node 收 deliverable 并写 hook_state。"""
-    rn = ast.parse(Path("shared/tools/run_node.py").read_text())
-    fn = next(n for n in ast.walk(rn) if isinstance(n, ast.AsyncFunctionDef)
-              and n.name == "_run_node_tool")
-    assert "deliverable" in [a.arg for a in fn.args.args + fn.args.kwonlyargs]
-    call = next(n for n in ast.walk(fn) if isinstance(n, ast.Assign)
-                and any(getattr(t, "id", "") == "exec_kwargs" for t in n.targets))
-    assert "deliverable" in [k.arg for k in call.value.keywords]
+    bootstrap()
+    state = State.new("_orchestrator", tmp_path / "runs",
+                      project_id="project-1", project_worktree=_worktree(tmp_path))
+    state.hook_state["_callable_nodes"] = ["*"]
+    return state
 
-    ex = ast.parse(Path("core/executor.py").read_text())
-    en = next(n for n in ast.walk(ex) if isinstance(n, ast.AsyncFunctionDef)
-              and n.name == "execute_node")
-    assert "deliverable" in [a.arg for a in en.args.args + en.args.kwonlyargs]
-    src = Path("core/executor.py").read_text()
-    assert '_deliverable_projection"] = dict(deliverable)' in src
+
+@pytest.mark.asyncio
+async def test_unknown_delivery_type_is_corrected_before_any_child_work(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    child = AsyncMock()
+    monkeypatch.setattr("core.executor.execute_node", child)
+    state = _parent(tmp_path)
+    result = await execute("run_node", state, node_type="literature", task="查新",
+                           deliverable={"artifact_type": "literature_review",
+                                        "path": "literature/landscape.md"})
+    child.assert_not_awaited()
+    assert result["error_code"] == "invalid_deliverable"
+    assert "survey_report" in result["available_artifact_types"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+async def test_named_report_across_real_dispatch_and_revision(tmp_path, monkeypatch, batch):
+    from core.llm import LLMResponse
+
+    state = _parent(tmp_path)
+    path = "literature/landscape.md"
+    calls = [
+        ("survey_report", "first"),
+        ("survey_report", "revised"),
+        ("literature_index", "{}"),
+    ]
+    requests = []
+
+    async def chat(self, messages, **kwargs):
+        tools = {t["function"]["name"]: t["function"] for t in kwargs["tools"]}
+        requests.append((messages[0].content, tools))
+        if not calls:
+            return LLMResponse(content="done", finish_reason="stop", usage={}, tool_calls=[])
+        kind, content = calls.pop(0)
+        args = {"artifact_type": kind, "name": "test", "content": content}
+        return LLMResponse(content="", finish_reason="tool_calls", usage={}, tool_calls=[{
+            "id": f"call_{len(requests)}", "type": "function",
+            "function": {"name": "save_artifact", "arguments": json.dumps(args)}}])
+
+    monkeypatch.setattr("core.llm.LLMClient.chat", chat)
+    job = {"node_type": "literature", "task": "查新",
+           "deliverable": {"path": path, "artifact_type": "survey_report"}}
+    if batch:
+        result = (await execute("run_nodes_parallel", state, jobs=[job]))["results"][0]
+    else:
+        result = await execute("run_node", state, **job)
+
+    assert result["status"] == "success", result
+    system, tools = requests[0]
+    assert "write_file" not in tools and "write_file" not in json.dumps(tools["save_artifact"])
+    assert "没有通用文件写入权限" in system
+    assert path in system and "survey_report" in system and "save_artifact" in system
+    assert (state.project_worktree / path).read_bytes() == b"revised"
+    assert result["deliverable_receipt"] == {
+        **job["deliverable"], "artifact_id": "survey_report__test", "version": 2, "status": "saved"}
+
+
+@pytest.mark.asyncio
+async def test_native_evidence_tool_projects_without_a_second_save(tmp_path):
+    from core.bootstrap import bootstrap
+
+    bootstrap()
+    path = "literature/lookup.json"
+    state, project = _literature(
+        tmp_path, {"artifact_type": "literature_evidence_package", "path": path})
+    result = await execute("finalize_evidence_package", state, name="lookup",
+                           queries_json=["test"], included_papers_json=[],
+                           unknowns_json=["no full text"], evidence_summary="partial")
+    assert result["status"] == "success", result
+    assert json.loads((project / path).read_text())["evidence_summary"] == "partial"
+    assert state.hook_state["_deliverable_receipt"]["artifact_id"] == result["artifact_id"]
+
+
+def test_redirected_destination_leaves_saved_report_and_other_files_intact(tmp_path):
+    path = "literature/review.md"
+    state, project = _literature(tmp_path, {"artifact_type": "survey_report", "path": path})
+    validate_deliverable_projection(project, state.node_type, path)
+    original = project / "data/README.md"
+    before = original.read_bytes()
+    (project / path).symlink_to(original)
+    result = state.save_artifact("survey_report", "review", "new report")
+    assert result.get("deliverable_projection_error")
+    assert state.read_artifact(result["id"])["content"] == "new report"
+    assert original.read_bytes() == before
+
+
+def test_forwarded_input_cannot_publish_on_behalf_of_child(tmp_path):
+    from core.artifact_provenance import forwarded, produced
+
+    path = "literature/review.md"
+    state, project = _literature(tmp_path, {"artifact_type": "survey_report", "path": path})
+    source = forwarded(produced("literature", "prior"),
+                       via_node_type=state.node_type, via_run_id=state.run_id)
+    state.save_artifact("survey_report", "prior", "old report", provenance=source)
+    assert not (project / path).exists()
+    assert "_deliverable_receipt" not in state.hook_state
+
+
+@pytest.mark.asyncio
+async def test_completed_lookup_does_not_claim_a_missing_file(tmp_path, monkeypatch):
+    from core.llm import LLMResponse
+
+    async def chat(self, messages, **kwargs):
+        return LLMResponse(content="No accessible evidence.", finish_reason="stop",
+                           usage={}, tool_calls=[])
+
+    monkeypatch.setattr("core.llm.LLMClient.chat", chat)
+    state = _parent(tmp_path)
+    target = {"artifact_type": "survey_report", "path": "literature/landscape.md"}
+    result = await execute("run_node", state, node_type="literature", task="查新",
+                           deliverable=target)
+    assert result["deliverable_receipt"] == {**target, "status": "not_saved"}
+    assert not (state.project_worktree / target["path"]).exists()
