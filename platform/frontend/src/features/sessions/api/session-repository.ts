@@ -351,6 +351,13 @@ export async function interruptRun(runId: string) {
   );
 }
 
+export async function interjectQueuedInput(projectId: string, sessionId: string, commandId: string, runId: string) {
+  return requestJson<{ runId: string; status: string; messageSequence: number }>(
+    `/projects/${projectId}/sessions/${sessionId}/queued-inputs/${commandId}/interject?run_id=${encodeURIComponent(runId)}`,
+    { method: "POST" },
+  );
+}
+
 export async function withdrawQueuedInput(projectId: string, sessionId: string, commandId: string) {
   return requestJson<void>(`/projects/${projectId}/sessions/${sessionId}/queued-inputs/${commandId}`, { method: "DELETE" });
 }

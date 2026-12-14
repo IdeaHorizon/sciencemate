@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   composerActionButtons,
-  composerPrimaryAction,
   isComposerSendDisabled,
   shouldSubmitComposerKey,
 } from "./composer-keyboard.ts";
@@ -60,11 +59,10 @@ test("运行中停止按钮常驻，输入草稿时与发送按钮并存；无�
   );
   assert.deepEqual(
     composerActionButtons({ draft: "", running: true, canStop: false, canInterject: true }),
+    { showStop: false, showSend: false },
+  );
+  assert.deepEqual(
+    composerActionButtons({ draft: "later", running: true, canStop: false }),
     { showStop: false, showSend: true },
   );
-  // 兼容旧断言
-  assert.equal(composerPrimaryAction({ draft: "插一句", running: true, canStop: true }), "send");
-  assert.equal(composerPrimaryAction({ draft: "", running: true, canStop: true }), "stop");
-  assert.equal(composerPrimaryAction({ draft: "", running: false, canStop: true }), "send");
-  assert.equal(composerPrimaryAction({ draft: "", running: true, canStop: false }), "send");
 });

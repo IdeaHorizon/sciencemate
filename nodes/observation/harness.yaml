@@ -1,4 +1,6 @@
 node_type: observation
+delegation_summary: >-
+  从档案、文献、测量等原始记录提取、编码并互证事实，建立可追溯的观测。保留选择、排除、缺失和相反记载，区分观察与解释。
 version: 0.1-simplified
 risk_level: medium
 post_run_flow: full

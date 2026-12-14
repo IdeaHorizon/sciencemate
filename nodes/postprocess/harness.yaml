@@ -1,4 +1,6 @@
 node_type: postprocess
+delegation_summary: >-
+  用已核对的结果制作或修改读者用图、科学示意图，检查可读性并保留来源和渲染源码。缺失的统计量交上游计算。
 version: "3.0"
 risk_level: medium
 post_run_flow: none

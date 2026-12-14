@@ -402,13 +402,13 @@ async def test_provisioning_uploads_and_executes_the_package_without_exposing_se
     from app.services import remote_transport
 
     record, _, commands = ssh_server
-    bundle = tmp_path / "runtime.tar.gz"
+    bundle = tmp_path / "sciencemate-runtime-0.5.22.tar.gz"
     installer = tmp_path / "install-runtime.sh"
     result = {
         "protocol": 1,
         "port": 18089,
         "token": TOKEN,
-        "version": "test",
+        "version": "0.5.22",
         "service_manager": "systemd",
     }
     import shlex
@@ -421,7 +421,10 @@ async def test_provisioning_uploads_and_executes_the_package_without_exposing_se
     with tarfile.open(bundle, "w:gz") as archive:
         archive.add(installer, arcname="install-runtime.sh")
     monkeypatch.setattr(remote_transport, "runtime_bundle", lambda: bundle)
-    installed, secrets = await provision(record, {})
+    with pytest.raises(ThereIsNoSuchHomeError) as mismatch:
+        await provision(record, {}, target_version="0.5.23")
+    assert mismatch.value.status == 409 and not commands
+    installed, secrets = await provision(record, {}, target_version="0.5.22")
     assert installed["runtime_port"] == 18089
     assert "api_token" not in installed
     assert secrets["api_token"] == TOKEN
@@ -600,16 +603,121 @@ async def test_connection_setup_confirms_the_host_checks_the_runtime_and_reuses_
     assert checked.status_code == 200, checked.text
 
 
+@pytest.mark.parametrize(("remote", "desktop", "offer", "unattended"), [
+    ("0.5.20", "0.5.22", True, False),
+    ("0.5.21", "0.5.22", True, False),
+    ("0.5.22", "0.5.22", False, True),
+    ("0.5.22", "0.5.23", True, True),
+    ("0.10.1", "0.9.9", False, True),
+    ("0.5.20", None, False, False),
+    (None, "0.5.22", False, None),
+    ("dev", "0.5.22", False, None),
+])
+def test_runtime_offer_uses_live_releases_only(remote, desktop, offer, unattended):
+    record = {"name": "lab", "version": "0.1.0"}
+    info = {"version": remote}
+    result = store.runtime_versions(record, info, desktop)
+    assert result["update_available"] is offer
+    assert result["supports_unattended"] is unattended
+    info["operation_modes"] = ["unattended"]
+    assert store.runtime_versions(record, info, desktop)["supports_unattended"] is True
+
+
+@pytest.mark.parametrize("remember", [True, False])
+async def test_update_rechecks_versions_and_preserves_login_choice(
+    runtime_client, ssh_server, monkeypatch, remember,  # noqa: F811
+):
+    from app import version
+    from app.api.v1 import remote_servers as endpoint
+
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    record, _, _ = ssh_server
+    server_id = record["id"]
+    path = f"/api/v1/remote-servers/{server_id}"
+    store.save(record, {"api_token": TOKEN, "passphrase": PASSWORD}, remember_secret=remember)
+    monkeypatch.setattr(version, "installed_version", lambda: "0.5.22")
+    live = {"version": "0.5.20", "personal": True, "protocol": 1}
+    installs = []
+    proceed = asyncio.Event()
+
+    async def describe(server, credentials, method, url):
+        assert server["id"] == server_id and credentials["api_token"] == TOKEN
+        assert (method, url) == ("GET", "/api/v1/remote-runtime")
+        return live
+
+    async def install(server, credentials, *, target_version):
+        installs.append(target_version)
+        assert server["fingerprint"] == record["fingerprint"]
+        assert credentials["passphrase"] == PASSWORD
+        await proceed.wait()
+        live["version"] = target_version
+        return {**server, "version": target_version}, credentials
+
+    monkeypatch.setattr(store, "ask_connected", describe)
+    monkeypatch.setattr(endpoint, "provision", install)
+    response = await client.get(path + "/version", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["update_available"] and not installs
+    assert response.json()["supports_unattended"] is False
+    assert PASSWORD not in response.text and TOKEN not in response.text
+    pair = {"remote_version": "0.5.20", "desktop_version": "0.5.22"}
+    live["version"] = "0.5.23"
+    assert (await client.post(path + "/update", headers=headers, json=pair)).status_code == 409
+    assert not installs
+    live["version"] = "0.5.20"
+    response = await client.post(path + "/update", headers=headers, json=pair)
+    assert response.status_code == 202, response.text
+    try:
+        duplicate = await client.post(path + "/update", headers=headers, json=pair)
+        assert duplicate.status_code == 409
+    finally:
+        proceed.set()
+    operation_id = response.json()["operation_id"]
+    async with asyncio.timeout(5):
+        while not (result := await endpoint.installation_status(operation_id))["done"]:
+            await asyncio.sleep(0.01)
+    assert result["phase"] == "ready" and installs == ["0.5.22"]
+    assert TOKEN not in json.dumps(result) and PASSWORD not in json.dumps(result)
+    assert store.get(server_id)["version"] == "0.5.22"
+    assert store.credentials_for(server_id)["passphrase"] == PASSWORD
+    store._session_credentials.pop(server_id)
+    assert ("passphrase" in store.credentials_for(server_id)) is remember
+    assert not (await client.get(path + "/version", headers=headers)).json()["update_available"]
+
+
+async def test_old_runtime_approval_validation_error_is_actionable(monkeypatch):
+    async def endpoint(*args):
+        return "http://runtime"
+
+    async def reject(*args, **kwargs):
+        return httpx.Response(422, json={"detail": [
+            {"loc": ["body", "operation_mode"], "type": "enum", "input": PASSWORD},
+        ]})
+
+    monkeypatch.setattr(tunnels, "endpoint", endpoint)
+    monkeypatch.setattr(httpx.AsyncClient, "request", reject)
+    with pytest.raises(ThereIsNoSuchHomeError) as error:
+        await store.ask_connected({}, {"api_token": TOKEN}, "POST", "/api/v1/projects/",
+                                  json={"operation_mode": "unattended"})
+    assert error.value.status == 422
+    assert "无人值守" in error.value.said_in("zh")
+    assert "Unattended" in error.value.said_in("en")
+    assert PASSWORD not in error.value.said_in("en")
+
+
 async def test_availability_distinguishes_a_healthy_api_and_manual_disconnect(
     ssh_server,
     real_backend,
 ):
-    from app.api.v1.remote_servers import server_availability
+    from app.api.v1.remote_servers import runtime_version, server_availability
 
     record, _, commands = ssh_server
     record["runtime_port"] = real_backend["port"]
     store.save(record, {"api_token": TOKEN}, remember_secret=False)
     assert (await server_availability(record["id"], lang="en"))["state"] == "online"
+    versions = await runtime_version(record["id"], lang="en")
+    assert versions["supports_unattended"] is True and not versions["update_available"]
     store.set_enabled(record["id"], False)
     assert (await server_availability(record["id"], lang="en"))["state"] == "disconnected"
     assert store.get(record["id"])["enabled"] is False

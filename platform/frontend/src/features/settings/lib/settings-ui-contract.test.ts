@@ -26,6 +26,10 @@ test("personal research settings explain scope, audience, and activation time", 
   assert.match(page, /只对之后新建的会话生效/);
   assert.match(page, /已有会话不变/);
   assert.match(page, /启用分场景指令/);
+  assert.match(page, /后台整理项目知识库/);
+  assert.match(page, /下次发送消息时生效/);
+  assert.match(page, /background_curation: settings\.background_curation \?\? false/);
+  assert.match(page, /background_curation: event\.target\.checked/);
   assert.match(page, /关闭后，新会话不再使用下面的指令/);
   assert.match(page, /memory_enabled: settings\.memory_enabled/);
   assert.match(page, /memory_enabled: event\.target\.checked/);

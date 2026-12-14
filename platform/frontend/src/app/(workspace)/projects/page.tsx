@@ -6,6 +6,7 @@ import { Plus, X } from "lucide-react";
 import { ProjectsList } from "@/features/projects";
 import { WhereItLives } from "@/features/projects/WhereItLives";
 import { ProjectRootFolder } from "@/features/projects/ProjectRootFolder";
+import { RemoteRuntimeUpdate, useProjectRuntime } from "@/features/projects/RemoteRuntimeUpdate";
 import { otherHomes } from "@/features/projects/homes";
 import { useCreateProject } from "@/features/projects/hooks/useProjects";
 import {
@@ -36,6 +37,9 @@ function ProjectsContent() {
   const [addingHome, setAddingHome] = useState(false);
   const AddAHome = otherHomes.Adder;
   const [form, setForm] = useState(INITIAL_FORM);
+  const runtime = useProjectRuntime(open ? form.home : "");
+  const invalidMode = runtime.unsupported && form.operation_mode === "unattended";
+  const blocked = runtime.checking || runtime.updating || invalidMode;
 
   useEffect(() => {
     if (shouldCreate) setOpen(true);
@@ -48,6 +52,7 @@ function ProjectsContent() {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (blocked || createProject.isPending) return;
     const created = await createProject.mutateAsync({
       ...form,
       root_folder: form.home && !form.home.startsWith("remote:") ? undefined : form.root_folder?.trim() || undefined,
@@ -98,6 +103,7 @@ function ProjectsContent() {
               <WhereItLives value={form.home}
                             onChange={(home) => setForm({ ...form, ...changeProjectRuntime(home) })}
                             onAddOne={() => setAddingHome(true)} />
+              <RemoteRuntimeUpdate runtime={runtime} />
               {(!form.home || form.home.startsWith("remote:")) && <ProjectRootFolder key={form.home} value={form.root_folder}
                 serverId={form.home || undefined}
                 onChange={(root_folder) => setForm((current) => ({ ...current, root_folder }))}
@@ -106,15 +112,19 @@ function ProjectsContent() {
                 <span>{t(APPROVAL_MODE_LABEL)}</span>
                 <select
                   id="project-approval-mode"
-                  aria-describedby="project-approval-hint"
+                  aria-describedby={runtime.unsupported ? "project-approval-compatibility project-approval-hint" : "project-approval-hint"}
                   value={form.operation_mode}
                   onChange={(e) => setForm({ ...form, operation_mode: e.target.value as OperationMode })}
                 >
-                  {OPERATION_MODES.map(value => <option key={value} value={value}>{t(MODE_LABEL[value])}</option>)}
+                  {OPERATION_MODES.map(value => <option key={value} value={value}
+                    disabled={runtime.unsupported && value === "unattended"}>{t(MODE_LABEL[value])}</option>)}
                 </select>
-                <small id="project-approval-hint" aria-live="polite">{t(MODE_HINT[form.operation_mode])}</small>
+                {runtime.unsupported && <small id="project-approval-compatibility" role="status">
+                  {t({ zh: "此后端不支持「无人值守」。请更新后端，或选择「自主」或「协作」。", en: "Unattended is unavailable on this server. Update it or choose Autonomous or Assisted." })}
+                </small>}
+                <small id="project-approval-hint" aria-live="polite">{!invalidMode && t(MODE_HINT[form.operation_mode])}</small>
               </label>
-              <div className="project-create-actions"><Button type="button" variant="ghost" size="sm" onClick={dismiss}>{t({ zh: "取消", en: "Cancel" })}</Button><Button type="submit" variant="primary" size="sm" loading={createProject.isPending}>{t({ zh: "创建并打开", en: "Create and open" })}</Button></div>
+              <div className="project-create-actions"><Button type="button" variant="ghost" size="sm" onClick={dismiss}>{t({ zh: "取消", en: "Cancel" })}</Button><Button type="submit" variant="primary" size="sm" disabled={blocked} loading={createProject.isPending}>{t({ zh: "创建并打开", en: "Create and open" })}</Button></div>
             </form>
           </section>
         </div>

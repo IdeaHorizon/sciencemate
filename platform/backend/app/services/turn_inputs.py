@@ -24,7 +24,7 @@ from app.services.app_events import record_app_event
 from app.services.execution_ingest import lock_session_projection
 from app.services.harness_sessions import HarnessSessionError
 from app.services.harness_sessions import harness_session_manager as runtime
-from app.services.sessions import append_session_message, latest_root_run
+from app.services.sessions import allocate_session_sequence, append_session_message, latest_root_run
 
 CLOSED = "turn.closed"
 PENDING = "turn.pending"
@@ -171,7 +171,9 @@ async def admit(
 
     current = await _owner(db, session)
     occupied = runtime.is_occupied(session.project_id, session.session_id)
-    stopped = bool(current and (current.summary or {}).get("interruptionRequestedAt"))
+    stopped = bool(current and (
+        current.status == "cancelled" or (current.summary or {}).get("interruptionRequestedAt")
+    ))
     mode = target.mode if target else None
     predecessor = target.run_id if target else None
     if target and (current is None or target.run_id != current.id):
@@ -342,11 +344,43 @@ async def hold_prior_queue(db, session, run_id):
             command.kind, command.result = CLOSED, {"status": "unused"}
 
 
-async def withdraw(db, session, user, command_id):
+async def _owned_input(db, session, user, command_id):
     await lock_inputs(db, session)
     command = await db.get(Command, command_id, populate_existing=True)
     if not command or command.session_id != session.session_id or command.actor_user_id != user.id:
         raise HTTPException(404, "Queued input not found")
+    return command
+
+
+async def interject_queued(db, session, user, command_id, run_id):
+    """Move one input under the same lock as withdrawal, stop and FIFO claim."""
+    command = await _owned_input(db, session, user, command_id)
+    if command.kind != PENDING:
+        raise HTTPException(409, "This input is already being processed")
+    key = (session.project_id, session.session_id)
+    binding = runtime.live_binding(*key)
+    if not (binding and binding.run_id == run_id and runtime.is_occupied(*key)):
+        raise HTTPException(409, "The target execution is no longer current")
+    current = await db.get(Run, run_id, populate_existing=True)
+    if (not current or current.session_id != session.session_id
+            or current.status in TERMINAL or (current.summary or {}).get("interruptionRequestedAt")
+            or runtime.paused_binding(*key)):
+        raise HTTPException(409, "This turn cannot receive input")
+    _, message = (await db.execute(
+        _messages(session.session_id).where(Command.id == command_id)
+    )).one()
+    # Retain the original submission key and payload for idempotent retries.
+    command.kind, command.run_id, command.result = STEER, run_id, {"status": "unconfirmed"}
+    message.run_id = run_id
+    message.sequence = await allocate_session_sequence(db, session)
+    await db.commit()
+    admitted = Admission("interject", command, message)
+    await deliver(db, admitted)
+    return admitted.receipt()
+
+
+async def withdraw(db, session, user, command_id):
+    command = await _owned_input(db, session, user, command_id)
     if command.kind == PENDING:
         command.kind, command.result = CLOSED, {"status": "withdrawn"}
         await db.commit()

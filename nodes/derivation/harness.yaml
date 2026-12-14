@@ -1,4 +1,6 @@
 node_type: derivation
+delegation_summary: >-
+  推导理论结果、证明或反驳命题、审查已有证明。核对前提与推导、量纲、极限和反例，适合时用 Lean 核验关键命题并对照原意，区分数值支持和证明。
 version: 0.1-simplified
 risk_level: medium
 post_run_flow: review_curate

@@ -48,6 +48,13 @@ def _normalized_instructions(raw: list | None) -> list[dict]:
     return normalized
 
 
+def background_curation_enabled(user: User) -> bool:
+    """Live personal preference. Session instruction snapshots never grant writes."""
+    preferences = getattr(user, "preferences", None)
+    research = preferences.get("research") if isinstance(preferences, dict) else None
+    return isinstance(research, dict) and research.get("background_curation") is True
+
+
 def _memory_enabled(user: User) -> bool:
     preferences = user.preferences if isinstance(user.preferences, dict) else {}
     research = preferences.get("research")
@@ -95,6 +102,7 @@ def research_settings_payload(user: User, record: UserResearchSettings | None) -
         "citation_style": record.citation_style if record else DEFAULT_CITATION_STYLE,
         "evidence_standard": (record.evidence_standard if record else DEFAULT_EVIDENCE_STANDARD),
         "memory_enabled": memory_enabled,
+        "background_curation": background_curation_enabled(user),
         "instructions": instructions,
         "effective_layers": _effective_layers(user, instructions, memory_enabled=memory_enabled),
         "updated_at": record.updated_at if record else None,
@@ -139,6 +147,8 @@ async def replace_research_settings(
         dict(preferences["research"]) if isinstance(preferences.get("research"), dict) else {}
     )
     research_preferences["memory_enabled"] = data.memory_enabled
+    if data.background_curation is not None:
+        research_preferences["background_curation"] = data.background_curation
     preferences["research"] = research_preferences
     user.preferences = preferences
     await db.flush()

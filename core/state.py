@@ -134,6 +134,7 @@ class State:
     # Platform-owned Git worktree. Nodes only see a normal filesystem cwd;
     # observation/checkpoint authority stays in the framework and App Server.
     project_worktree: Path | None = None
+    background_curation: bool = False
     workspace_root: Path | None = None
     workspace_relative_path: str | None = None
     # 节点在 Git 里的记录目录（= 它自己的节点目录）；由 bind_project_workspace 唯一决定。
@@ -949,7 +950,7 @@ class State:
 
     def _write_kb_records(self, path: Path, records: list[dict]) -> None:
         """Commit revisions then replace the authoritative head, under its lock."""
-        from core.kb_history import atomic_write, prepare
+        from core.kb_history import prepare
         previous = {r.get("id"): r for r in self._read_kb_records(path)}
         for record in records:
             if path.stem == "kb_claims":
@@ -961,8 +962,12 @@ class State:
                 fresh_by_id = {p["source_id"]: p for p in fresh}
                 record["evidence_links"] = [pinned.get(s) or fresh_by_id[s] for s in record.get("sources") or []]
             prepare(path, previous.get(record.get("id")), record)
-        atomic_write(path, "".join(json.dumps(r, ensure_ascii=False) + "\n"
-                                   for r in records).encode())
+        self._publish_kb(path, "".join(json.dumps(r, ensure_ascii=False) + "\n"
+                                       for r in records).encode())
+
+    def _publish_kb(self, path: Path, data: bytes) -> None:
+        from core.kb_history import atomic_write
+        atomic_write(path, data)
 
     # ────────────────────────────────────────────────────────────────────────
     # KB v3 API：按 record.scope 路由

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback } from "react";
-import { ArrowUp, Loader2, Square } from "lucide-react";
+import { ArrowUp, ListPlus, Loader2, Square } from "lucide-react";
 import {
   composerActionButtons,
   isComposerSendDisabled,
@@ -14,7 +14,9 @@ export function ChatComposer({
   draft,
   setDraft,
   onSend,
-  onQueue,
+  onSteer,
+  running = false,
+  queueing = false,
   sending,
   placeholder,
   disabled,
@@ -30,7 +32,9 @@ export function ChatComposer({
   draft: string;
   setDraft: (v: string) => void;
   onSend: () => void;
-  onQueue?: () => void;
+  onSteer?: () => void;
+  running?: boolean;
+  queueing?: boolean;
   sending?: boolean;
   placeholder: string;
   disabled?: boolean;
@@ -56,7 +60,9 @@ export function ChatComposer({
   onLongPaste?: (text: string, selection: { start: number; end: number }) => void;
 }) {
   const t = useT();
+  const starting = running && !queueing && !onStop;
   const sendDisabled = disabled
+    || starting
     || uploadingFiles
     || isComposerSendDisabled(draft, sending, canInterject)
     || draftHasPendingPaste(draft);
@@ -66,10 +72,15 @@ export function ChatComposer({
   const inputDisabled = Boolean(disabled) || (Boolean(sending) && !canInterject);
   const { showStop, showSend } = composerActionButtons({
     draft,
-    running: Boolean(sending) || Boolean(onStop),
+    running: running || Boolean(onStop),
     canStop: Boolean(onStop),
     canInterject: Boolean(canInterject),
   });
+  const sendLabel = queueing ? t({ zh: "加入队列", en: "Add to queue" }) : t({ zh: "发送", en: "Send" });
+  const stopLabel = stopping ? t({ zh: "正在停止", en: "Stopping" })
+    : starting ? t({ zh: "正在启动", en: "Starting" })
+    : showStop ? t({ zh: "停止当前执行", en: "Stop the current execution" })
+    : t({ zh: "运行中，暂时无法停止", en: "Running. Stop is currently unavailable" });
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       // 原生事件整个递给判据：它要看哪些字段由它自己读（isComposing 之外还有
@@ -109,33 +120,21 @@ export function ChatComposer({
         placeholder={placeholder}
       />
       <div className="composer-actions">
-        {showStop && (
-          <button
-            type="button"
-            className="composer-stop"
-            disabled={stopping}
-            onClick={onStop}
-            aria-label={t({ zh: "停止当前执行", en: "Stop the current execution" })}
-            title={t({ zh: "停止当前执行并保留会话", en: "Stop the current execution and keep this session" })}
-          >
-            {stopping ? <Loader2 className="spin" size={14} /> : <Square size={11} fill="currentColor" />}
-          </button>
-        )}
-        {onQueue && draft.trim() && (
-          <button type="button" className="btn-secondary" disabled={sendDisabled} onClick={onQueue}>
-            {t({ zh: "本轮结束后发送", en: "Send after this turn" })}
+        {onSteer && draft.trim() && (
+          <button type="button" className="composer-steer" disabled={sendDisabled} onClick={onSteer}>
+            {t({ zh: "插入本轮", en: "Send now" })}
           </button>
         )}
         {showSend && (
-          <button
-            type="button"
-            className="composer-send"
-            disabled={sendDisabled}
-            onClick={onSend}
-            aria-label={t({ zh: "发送", en: "Send" })}
-            title={stopping ? t({ zh: "排到停止后的下一轮", en: "Queue for the turn after stopping" }) : canInterject && sending ? t({ zh: "助手正在执行，这条消息会直接发给它", en: "The assistant is working; this message goes straight to it" }) : t({ zh: "发送", en: "Send" })}
-          >
-            {sending && !canInterject ? <Loader2 className="spin" size={16} /> : <ArrowUp size={16} strokeWidth={2.25} />}
+          <button type="button" className="composer-send" disabled={sendDisabled} onClick={onSend}
+            aria-label={sendLabel} title={sendLabel}>
+            {queueing ? <ListPlus size={16} /> : <ArrowUp size={16} strokeWidth={2.25} />}
+          </button>
+        )}
+        {(running || showStop) && (
+          <button type="button" className="composer-stop" disabled={!showStop || stopping}
+            onClick={onStop} aria-label={stopLabel} title={stopLabel}>
+            {stopping || starting ? <Loader2 className="spin" size={15} /> : <Square size={13} fill="currentColor" />}
           </button>
         )}
       </div>

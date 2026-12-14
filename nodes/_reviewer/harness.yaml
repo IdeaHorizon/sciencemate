@@ -9,6 +9,8 @@
 #   - KB 是参考（reviewer 可 search_kb 看 review-relevant claim），不是 authority。
 
 node_type: _reviewer
+delegation_summary: >-
+  独立审读指定版本的研究计划、证据、工作稿或整稿，也可综评项目。给出质疑、核验范围与未决问题，不改稿、不代替执行授权。
 version: "0.1"
 risk_level: medium
 shell_probe_only: true  # 数值复算进程只读项目；原生 compose 工具负责写审读报告

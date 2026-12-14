@@ -918,6 +918,7 @@ async def test_personal_research_settings_are_persistent_and_user_isolated(
         "citation_style": "author_year",
         "evidence_standard": "balanced",
         "memory_enabled": True,
+        "background_curation": False,
         "instructions": [],
         # 只有个人层：机构 / 研究组两层没有文件、没有写入口，助手读不到（RFC X2）。以前照旧
         # 报着它们，instruction_count 永远是 0，界面永远显示「未设置」。
@@ -939,6 +940,7 @@ async def test_personal_research_settings_are_persistent_and_user_isolated(
         "citation_style": "numeric",
         "evidence_standard": "strict",
         "memory_enabled": False,
+        "background_curation": True,
         "instructions": [
             {
                 "id": "observed-vs-inferred",
@@ -964,6 +966,14 @@ async def test_personal_research_settings_are_persistent_and_user_isolated(
     assert updated.status_code == 200, updated.text
     assert updated.json()["instructions"] == replacement["instructions"]
     assert updated.json()["memory_enabled"] is False
+    assert updated.json()["background_curation"] is True
+    disabled = await client.put("/api/v1/settings/research", headers=_headers(researcher),
+                                json={**replacement, "background_curation": False})
+    assert disabled.json()["background_curation"] is False
+    await client.put("/api/v1/settings/research", headers=_headers(researcher), json=replacement)
+    legacy = {k: v for k, v in replacement.items() if k != "background_curation"}
+    preserved = await client.put("/api/v1/settings/research", headers=_headers(researcher), json=legacy)
+    assert preserved.json()["background_curation"] is True
     assert updated.json()["updated_at"] is not None
     assert updated.json()["effective_layers"][-1]["instruction_count"] == 2
     project_id = (await client.get("/api/v1/projects/", headers=_headers(researcher))).json()[0][
@@ -984,6 +994,7 @@ async def test_personal_research_settings_are_persistent_and_user_isolated(
     outsider_default = await client.get("/api/v1/settings/research", headers=_headers(outsider))
     assert outsider_default.status_code == 200
     assert outsider_default.json()["instructions"] == []
+    assert outsider_default.json()["background_curation"] is False
     assert private_instruction not in outsider_default.text
     outsider_update = await client.put(
         "/api/v1/settings/research",

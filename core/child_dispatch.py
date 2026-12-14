@@ -218,7 +218,7 @@ def load(state, call_id: str) -> list[dict]:
 
 async def resume_background(state) -> None:
     """Ask each existing tool owner to rejoin its detached child handles."""
-    from core import tool_registry
+    from core import cancellation, tool_registry
 
     value = checkpoint(state)
     if not value:
@@ -226,6 +226,7 @@ async def resume_background(state) -> None:
     state._child_dispatches = value.get("child_dispatches", {})
     for key, record in list(state._child_dispatches.items()):
         if record.get("background"):
+            cancellation.check("resume_background")
             owner = tool_registry.get_tool(record["owner_tool"])
             if owner is None or not callable(owner.interrupted_recovery):
                 raise ValueError("Background child has no execution owner")

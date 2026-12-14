@@ -7,7 +7,7 @@
 
 import type { ChatRequest } from "./generated/chat-request";
 import type { OperationMode } from "./operation-mode";
-import type { RemoteServer, RemoteServerInput, RuntimeOperation, RemoteAvailability } from "./remote-runtime";
+import type { RemoteServer, RemoteServerInput, RuntimeOperation, RemoteAvailability, RuntimeVersion } from "./remote-runtime";
 import { say, type Phrase } from "../shared/i18n/language.ts";
 import type { PublicationCategory } from "@/lib/publication-categories";
 import { readUpdateStream, type UpdateDownloadProgress } from "./update-stream.ts";
@@ -382,6 +382,17 @@ export class ApiClient {
 
   remoteConnectionOperation(id: string) {
     return this.onThisMachine<RuntimeOperation>(`/remote-servers/operations/${encodeURIComponent(id)}`);
+  }
+
+  remoteRuntimeVersion(id: string, signal?: AbortSignal) {
+    return this.onThisMachine<RuntimeVersion>(
+      `/remote-servers/${encodeURIComponent(id)}/version`, { signal, cache: "no-store" });
+  }
+
+  updateRemoteRuntime(id: string, versions: { remote_version: string; desktop_version: string }) {
+    return this.onThisMachine<{ operation_id: string }>(
+      `/remote-servers/${encodeURIComponent(id)}/update`,
+      { method: "POST", body: JSON.stringify(versions) });
   }
 
   checkRemoteServer(id: string) {
@@ -2899,6 +2910,7 @@ export interface ResearchSettings {
   citation_style: "author_year" | "numeric" | "apa";
   evidence_standard: "balanced" | "strict" | "exploratory";
   memory_enabled: boolean;
+  background_curation?: boolean;
   instructions: ResearchInstruction[];
   effective_layers: EffectiveResearchLayer[];
   updated_at: string | null;
@@ -2906,7 +2918,7 @@ export interface ResearchSettings {
 
 export type SaveResearchSettingsRequest = Pick<
   ResearchSettings,
-  "response_language" | "citation_style" | "evidence_standard" | "memory_enabled" | "instructions"
+  "response_language" | "citation_style" | "evidence_standard" | "memory_enabled" | "background_curation" | "instructions"
 >;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

@@ -6,6 +6,8 @@
 # 见 nodes/literature/harness.yaml + nodes/analysis/harness.yaml 两个参考设计。
 
 node_type: {your_node}              # 必须与目录名 nodes/{your_node}/ 一致
+# 给派单者的一句话。写清能解决的问题、交回的证据和相邻职责的边界。
+delegation_summary: ""
 version: "0.1"
 risk_level: low                     # low | medium | high
 

@@ -1,5 +1,7 @@
 # The author is the normal node loop. Tools never secretly write the paper for it.
 node_type: writing
+delegation_summary: >-
+  从证据组织论文论证，也可写简报、局部修订或按模板排版。按授权接续原稿，委派制图或咨询复算，负责图文整合、编译、核验和交付。
 version: "3.1"
 risk_level: medium
 

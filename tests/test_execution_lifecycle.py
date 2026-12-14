@@ -89,9 +89,11 @@ async def stop(instance, run_id="run-1"):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("subagent,background", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("subagent,background,unattended", [
+    (False, False, False), (True, False, False), (True, True, False), (True, True, True),
+])
 async def test_stop_terminates_a_real_command_and_continue_keeps_the_session(
-    tmp_path, monkeypatch, subagent, background
+    tmp_path, monkeypatch, subagent, background, unattended
 ):
     from core.tool_registry import ToolDefinition, register_tool
 
@@ -151,7 +153,8 @@ async def test_stop_terminates_a_real_command_and_continue_keeps_the_session(
         client = Answers(call("lifecycle_command", {}), answer("continued"))
         instance = session(tmp_path, client, ["lifecycle_command"])
     original_state = instance.state
-    running = asyncio.create_task(instance.turn("first", "do work"))
+    run = instance.run_unattended if unattended else instance.turn
+    running = asyncio.create_task(run("first", "do work"))
     for _ in range(300):
         if marker.exists():
             break
@@ -161,6 +164,10 @@ async def test_stop_terminates_a_real_command_and_continue_keeps_the_session(
     result = await asyncio.wait_for(running, 3)
     assert result["status"] == "cancelled"
     assert not finished.exists()
+    ends = [json.loads(line) for line in instance.state.transcript_path.read_text().splitlines()
+            if json.loads(line).get("event") == "run_end"]
+    assert [event["status"] for event in ends] == ["cancelled"]
+    assert not instance.state.execution.children
     if subagent:
         summaries = [
             json.loads(path.read_text()) for path in instance.base_dir.rglob("summary.json")

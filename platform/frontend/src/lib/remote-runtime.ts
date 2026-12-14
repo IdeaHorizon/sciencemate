@@ -32,6 +32,24 @@ export type RuntimeOperation = {
   server?: RemoteServer;
 };
 
+export type RuntimeVersion = {
+  name: string;
+  remote_version: string | null;
+  desktop_version: string | null;
+  update_available: boolean;
+  supports_unattended: boolean | null;
+};
+
+export function runtimeUpdateOffer(id: string, version?: RuntimeVersion) {
+  if (!id.startsWith("remote:") || !version?.update_available
+      || !version.desktop_version || !version.remote_version) return null;
+  const { remote_version, desktop_version } = version;
+  return {
+    key: JSON.stringify([id, remote_version, desktop_version]),
+    versions: { remote_version, desktop_version },
+  };
+}
+
 export type RemoteAvailability = {
   state: "online" | "unavailable" | "disconnected" | "authentication_required"
     | "verification_required" | "incompatible";

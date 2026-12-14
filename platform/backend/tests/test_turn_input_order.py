@@ -13,6 +13,7 @@ from app.models.execution import Command, ExecutionEvent, Run, SessionMessage
 from app.services import turn_dispatch
 from app.services.execution_ingest import ExecutionIngestService
 from app.services.harness_sessions import harness_session_manager as manager
+from app.services.sessions import append_session_message
 from tests.test_interjection_releases_the_writer import prepare
 from tests.test_local_runtime_api import runtime_client as runtime_client
 
@@ -128,6 +129,11 @@ async def test_recovered_queue_runs_only_surviving_input_once(runtime_client, mo
     async with factory() as db:
         assert keep["runId"] is None
         successor = (await db.get(Command, keep["commandId"])).run_id
+        previous_reply = await append_session_message(
+            db, session_id=ctx.session_id, role="assistant", content="Previous result",
+            actor_user_id=None, run_id=ctx.run_id,
+        )
+        previous_sequence = previous_reply.sequence
         raw = {"event": "run_end", "status": "cancelled", "at": datetime.now(UTC).isoformat()}
         await ExecutionIngestService().ingest_raw_record(
             db,
@@ -149,12 +155,21 @@ async def test_recovered_queue_runs_only_surviving_input_once(runtime_client, mo
             await asyncio.sleep(0.05)
     assert (await submit("after_stop", "check existing samples"))["commandId"] == keep["commandId"]
     assert (await submit("steer", "old tab"))["status"] == "unused"
+    too_late = await client.delete(
+        f"{session_url}/queued-inputs/{keep['commandId']}", headers=headers
+    )
+    assert too_late.status_code == 409
+    rows = (await client.get(f"{session_url}/messages", headers=headers)).json()["items"]
+    promoted = [row for row in rows if row["id"] == keep["messageId"]]
+    assert len(promoted) == 1 and promoted[0]["inputStatus"] == "started"
+    assert keep["messageSequence"] < previous_sequence < promoted[0]["sequence"]
     async with factory() as db:
         assert set(await db.scalars(select(Run.id))) == {ctx.run_id, successor}
         starts = list(
             await db.scalars(select(ExecutionEvent).where(ExecutionEvent.kind == "run.started"))
         )
         assert [e.run_id for e in starts] == [successor]
+        assert promoted[0]["sequence"] < starts[0].sequence
         msgs = list(
             await db.scalars(
                 select(SessionMessage).where(SessionMessage.command_id == keep["commandId"])
@@ -327,3 +342,85 @@ async def test_continue_starts_one_successor_in_same_workspace(
                             ] == "unused"
                     break
             await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_turn_releases_fifo_despite_historical_unfinished_command(
+    runtime_client, monkeypatch
+):
+    """An old parked command must not veto every subsequent turn in an idle session."""
+    client, factory = runtime_client
+    headers, ctx = await prepare(client, factory)
+    scope = dict(tenant_id=ctx.tenant_id, project_id=ctx.project_id,
+                 workspace_id=ctx.workspace_id, session_id=ctx.session_id)
+    async with factory() as db:
+        current = await db.get(Run, ctx.run_id)
+        current.started_at = datetime.now(UTC)
+        db.add(Run(**scope, id="earlier", status="waiting_human",
+                   started_at=datetime(2025, 1, 1, tzinfo=UTC)))
+        db.add(Command(**scope, actor_user_id=ctx.actor_user_id, kind="run.start",
+                       run_id="earlier", idempotency_key="input:old:abandoned"))
+        await db.commit()
+
+    monkeypatch.setattr(manager, "interrupt_run",
+                        AsyncMock(return_value={"result": {"status": "cancelled"}}))
+    stop = await client.post(f"/api/v1/runs/{ctx.run_id}/interrupt", headers=headers, json={})
+    assert stop.json()["status"] == "cancelled"
+    route = f"/api/v1/projects/{ctx.project_id}/sessions/{ctx.session_id}"
+    assert (await client.get(route, headers=headers)).json()["executionView"]["outcome"] == "cancelled"
+    messages = ["Check existing results", "Continue the review", "Report progress"]
+    with monkeypatch.context() as draining:
+        # The worker is still cleaning up as Continue and two more messages arrive.
+        draining.setattr(manager, "is_occupied", lambda *_: True)
+        draining.setattr(manager, "live_binding", lambda *_: Mock(run_id=ctx.run_id))
+        view = (await client.get(route, headers=headers)).json()["executionView"]
+        assert view["phase"] == "alive" and view["stopping"] and not view["canStop"]
+        assert view["outcome"] is None
+        for i, text in enumerate(messages):
+            body = {"conversation_id": ctx.session_id, "input_id": f"request-{i}",
+                    "answer": {"kind": "text", "text": text}}
+            if not i:
+                body["target"] = {"mode": "continue", "run_id": ctx.run_id}
+            ack = done(await client.post(f"/api/v1/chat/projects/{ctx.project_id}/stream",
+                                         headers=headers, json=body))
+            assert ack["status"] == "queued"
+        drainer = turn_dispatch._drainers[ctx.session_id]
+    await asyncio.wait_for(drainer.task, 12)
+    rows = (await client.get(route + "/messages", headers=headers)).json()["items"]
+    assert [row["content"] for row in rows if row["role"] == "user"] == messages
+    assert [row["role"] for row in rows] == ["user", "assistant"] * 3
+    assert len({row["runId"] for row in rows}) == 3
+    assert all(row["inputStatus"] == "started" for row in rows if row["role"] == "user")
+
+
+@pytest.mark.asyncio
+async def test_steer_queued_input_changes_ownership_once(runtime_client, monkeypatch):
+    client, factory = runtime_client
+    headers, ctx = await prepare(client, factory)
+    monkeypatch.setattr(turn_dispatch, "schedule", lambda *_: None)
+    monkeypatch.setattr(manager, "is_occupied", lambda *_: True)
+    monkeypatch.setattr(manager, "live_binding", lambda *_: Mock(run_id=ctx.run_id))
+    deliver = AsyncMock(return_value={"occupancy": "working", "item_id": "accepted"})
+    monkeypatch.setattr(manager, "deliver", deliver)
+    chat = f"/api/v1/chat/projects/{ctx.project_id}/stream"
+    route = f"/api/v1/projects/{ctx.project_id}/sessions/{ctx.session_id}"
+    body = {"conversation_id": ctx.session_id, "input_id": "insert-once",
+            "answer": {"kind": "text", "text": "priority correction"},
+            "target": {"mode": "next", "run_id": ctx.run_id}}
+    queued = done(await client.post(chat, headers=headers, json=body))
+    url = route + "/queued-inputs/" + queued["commandId"]
+    stale = await client.post(url + "/interject?run_id=stale", headers=headers)
+    assert stale.status_code == 409
+    assert done(await client.post(chat, headers=headers, json=body))["status"] == "queued"
+    insert = url + "/interject?run_id=" + ctx.run_id
+    result = await client.post(insert, headers=headers)
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "delivered"
+    assert result.json()["messageId"] == queued["messageId"]
+    assert (await client.delete(url, headers=headers)).status_code == 409
+    assert (await client.post(insert, headers=headers)).status_code == 409
+    assert done(await client.post(chat, headers=headers, json=body))["status"] == "delivered"
+    rows = (await client.get(route + "/messages", headers=headers)).json()["items"]
+    assert len(rows) == 1 and rows[0]["runId"] == ctx.run_id
+    deliver.assert_awaited_once()
+    assert deliver.await_args.kwargs["message_id"] == queued["messageId"]

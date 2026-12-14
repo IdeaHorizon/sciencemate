@@ -28,7 +28,10 @@ export function ChatPage({
   draft,
   setDraft,
   onSend,
-  onQueue,
+  onSteer,
+  running,
+  queueing,
+  composerQueue,
   sending,
   artifacts,
   onArtifactClick,
@@ -56,7 +59,10 @@ export function ChatPage({
   draft: string;
   setDraft: (v: string) => void;
   onSend: () => void;
-  onQueue?: () => void;
+  onSteer?: () => void;
+  running: boolean;
+  queueing: boolean;
+  composerQueue?: ReactNode;
   sending?: boolean;
   onConceptClick?: (conceptId: string) => void;
   greeting: string;
@@ -137,11 +143,14 @@ export function ChatPage({
       </ChatMessages>
       <div className="composer-wrapper">
         {error && <ChatFailure failure={error} />}
+        {composerQueue}
         <ChatComposer
           draft={draft}
           setDraft={setDraft}
           onSend={onSend}
-          onQueue={onQueue}
+          onSteer={onSteer}
+          running={running}
+          queueing={queueing}
           sending={sending}
           placeholder={placeholder}
           disabled={composerDisabled}

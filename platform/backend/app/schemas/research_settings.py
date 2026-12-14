@@ -30,6 +30,7 @@ class ResearchInstructionOut(BaseModel):
 
 
 class ResearchSettingsWrite(BaseModel):
+    background_curation: bool | None = Field(default=None, strict=True)
     response_language: Literal["auto", "zh-CN", "en"]
     citation_style: Literal["author_year", "numeric", "apa"]
     evidence_standard: Literal["balanced", "strict", "exploratory"]
@@ -62,6 +63,7 @@ class EffectiveResearchLayerOut(BaseModel):
 
 
 class ResearchSettingsOut(BaseModel):
+    background_curation: bool = False
     response_language: Literal["auto", "zh-CN", "en"]
     citation_style: Literal["author_year", "numeric", "apa"]
     evidence_standard: Literal["balanced", "strict", "exploratory"]

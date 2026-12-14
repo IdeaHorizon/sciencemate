@@ -1289,6 +1289,14 @@ async def session_execution_view(
         Run.status == RunStatus.SUSPENDED.value,
         (Run.parent_run_id == current_run.id) | (Run.id == current_run.id),
     ))).all()) if current_run else []
+    live_owner = bool(current_run and _view.has_live_runtime(*worker_key, current_run.id))
+    # Earlier workers could persist a cancelled loop before releasing its
+    # conversation. Keep the session in the stop phase only while that exact
+    # owner still holds it. A parked process or an external job is insufficient.
+    draining = bool(live_owner and current_run.status == RunStatus.CANCELLED.value
+                    and harness_session_manager.is_occupied(*worker_key))
+    if draining:
+        observed[current_run.id] = RunStatus.RUNNING.value
     view = _view.build_session_view(
         current_run,
         lang=_language_for(user),
@@ -1304,8 +1312,8 @@ async def session_execution_view(
         failure=(current_run.summary or {}).get("failure")
         if current_run and isinstance(current_run.summary, dict)
         else None,
-        live_runtime=(_view.has_live_runtime(session.project_id, session.session_id, current_run.id)
-                      if current_run else False),
+        live_runtime=live_owner and not draining,
+        draining=draining,
         may_drive=drive_access.may_drive,
         readonly_reason=drive_access.reason,
         readonly_until=_iso_or_none(drive_access.until),

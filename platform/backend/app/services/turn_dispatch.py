@@ -10,12 +10,11 @@ from fastapi import HTTPException
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import OperationalError
 
-from app.models.execution import Command, Run, SessionProjection
+from app.models.execution import Command, SessionProjection
 from app.models.project import Project, ProjectStatus
 from app.models.user import User
-from app.services import run_liveness
 from app.services.harness_sessions import harness_session_manager as runtime
-from app.services.sessions import require_drive_access
+from app.services.sessions import allocate_session_sequence, latest_root_run, require_drive_access
 from app.services.turn_inputs import (
     PENDING,
     TERMINAL,
@@ -43,41 +42,40 @@ async def run_ready(db, *, user, project, conversation, command_id, on_progress)
     if not head or head[0].id != command_id:
         return None
     command, message = head
-    predecessor = command.payload.get("predecessor")
-    if predecessor:
-        prior = await db.get(Run, predecessor, populate_existing=True)
-        if not await turn_settled(db, prior):
-            return None
     if runtime.is_occupied(*key) or runtime.paused_binding(*key):
         return None
-    # Another dispatcher can have claimed the preceding command before its worker binds.
-    active = (
-        await db.scalars(
-            select(Run)
-            .join(Command, Run.id == Command.run_id)
-            .where(
+    # Only the current root can be between claiming a turn and binding its
+    # worker. A superseded command (including a parked human wait) cannot
+    # own this session, even when it was the original target of a queued input.
+    current = await latest_root_run(db, *key)
+    if current and current.status not in TERMINAL:
+        claiming = await db.scalar(
+            select(Command.id).where(
                 Command.session_id == conversation.session_id,
+                Command.run_id == current.id,
                 or_(
                     and_(Command.kind == "run.start", Command.idempotency_key.startswith("input:")),
                     and_(Command.kind == "run.continue",
                          Command.idempotency_key.startswith("science-resume:")),
                 ),
-                Run.status.not_in(TERMINAL),
                 Command.result.is_(None),
                 Command.error.is_(None),
-            )
+            ).limit(1)
         )
-    ).all()
-    if active and any(
-        s not in TERMINAL for s in (await run_liveness.observed_status_map(db, active)).values()
-    ):
-        return None
+        if claiming or command.payload.get("predecessor") == current.id:
+            if not await turn_settled(db, current):
+                return None
     await require_drive_access(db, user=user, project=project, session_id=conversation.session_id)
     if project.status == ProjectStatus.ARCHIVED or project.deletion_requested_at:
         raise HTTPException(409, "Project is no longer active")
     await assert_conversation_runtime_available(
         db, project_id=project.id, conversation_id=conversation.session_id, user_id=user.id
     )
+    # The pending sequence orders the queue. Once claimed, place the input after
+    # everything the preceding turn wrote while it waited, before the new events.
+    # Keep its id and command stable for withdrawal, retries and observers.
+    if message.sequence < conversation.next_sequence:
+        message.sequence = await allocate_session_sequence(db, conversation)
     command.kind = "run.start"
     message.run_id = command.run_id
     return await execute_local_turn(

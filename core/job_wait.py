@@ -100,6 +100,8 @@ def register(state, tool: str, arguments: dict, identity: dict) -> None:
     value = {
         "project_id": str(state.project_id),
         "run_id": state.run_id,
+        # A native orchestrator can host many independent App turns.
+        "platform_run_id": getattr(state, "platform_run_id", None),
         "tool": tool,
         "arguments": arguments,
         "identity": identity,
@@ -202,6 +204,7 @@ async def resume(state, messages, *, turn: int) -> None:
         or marker in (m.content or "") for m in messages
     )
     if not delivered:
+        check_cancelled(state)
         from core import tool_registry
         from core.agent_loop import _inject_notice, _persist_messages_checkpoint
 

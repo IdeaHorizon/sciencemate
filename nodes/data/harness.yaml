@@ -1,4 +1,6 @@
 node_type: data
+delegation_summary: >-
+  获取、清洗、转换并核验数据或科学输入（含网格），保留来源、单位和缺测。可只检查现有输入，不运行正式模拟。
 version: "3.0"
 risk_level: medium
 post_run_flow: none

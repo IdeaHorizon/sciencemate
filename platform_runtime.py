@@ -4149,7 +4149,9 @@ class PlatformSession:
                 from core.session_inbox import discard_unread_notices
                 discard_unread_notices(self.state)
         checkpoint_session(self.state, self.messages, status)
-        if status == "cancelled":
+        # Inner unattended iterations share the outer execution and may
+        # still have work to unwind. Publish its terminal exactly once.
+        if status == "cancelled" and (not self._suppress_terminal_result or operation == "run_unattended"):
             self.state.append_transcript("run_end", status="cancelled", execution_id=self.state.execution.id)
         self.state.append_transcript(
             "platform_request_end",
@@ -5256,6 +5258,10 @@ async def serve_jsonl(
                     (binding.get("run_id") and binding["run_id"] != session._app_binding.get("run_id"))):
                 raise RequestError("pause_conflict", "The original pause is no longer active")
             _apply_request_scope(session, raw)
+            # Read at execution, never at queue admission. A reused worker must
+            # forget a previous opt-in if a subsequent request omits it.
+            if op in {"turn", "run_unattended"}:
+                session.state.background_curation = raw.get("background_curation") is True
             # Queue admission cannot update the deadline of the turn still running.
             if op in {"turn", "run_unattended"} or (op == "answer" and binding):
                 session.state.research_deadline = binding.get("research_deadline")

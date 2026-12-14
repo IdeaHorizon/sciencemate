@@ -1,6 +1,8 @@
 "use client";
 
 import type { InputTarget } from "@/lib/generated/chat-request";
+import { TurnQueue } from "./TurnQueue";
+import { recordQueueReceipt, restoreDraft, splitSessionInputs } from "../lib/turn-queue";
 import { InputReceipt } from "./InputReceipt";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
@@ -25,7 +27,7 @@ import { useRunDetail, useRunEvents, useSessionRuns } from "@/features/execution
 import { useProject } from "@/features/projects";
 import { useProjectHeaderSlot } from "@/features/projects/components/ProjectHeaderContext";
 import { pushError, pushInfo, pushSuccess } from "@/stores/notification";
-import { api, type RunDetailResponse } from "@/lib/api";
+import { api, ApiError, type RunDetailResponse } from "@/lib/api";
 import type { ExecutionEvent } from "@/features/execution/lib/execution-event";
 import { showcaseRunBundle } from "../fixtures/showcase-runs";
 import { isImeHandledKey } from "@/shared/keyboard";
@@ -40,6 +42,7 @@ import {
   getSessionProjectTree,
   fetchSessionDiagnostics,
   interruptRun,
+  interjectQueuedInput,
   withdrawQueuedInput,
   resumeSessionCompletion,
   recoverSessionPause,
@@ -74,7 +77,7 @@ import {
   sessionIsDrivenBy,
   sessionAboutFacts,
 } from "../lib/session-presentation";
-import type { ResearchSession } from "../types";
+import type { ResearchSession, SessionMessage } from "../types";
 import { canUseComposer, composerTargets, sessionInputPlan } from "../lib/answer-affordance";
 import { projectSessionLiveBanner } from "../lib/session-live-banner";
 import { pendingReview, reviewPresentation } from "../lib/pending-review";
@@ -272,6 +275,7 @@ export function SessionWorkspace({
   const { user } = useAuth();
   const sessionQuery = useSession(projectId, sessionId, mode);
   const messageQuery = useSessionMessages(projectId, sessionId, mode);
+  const { transcript, queue } = useMemo(() => splitSessionInputs(messageQuery.data ?? []), [messageQuery.data]);
   // A historical stuck Run can predate several newer terminal Runs. Read the
   // bounded server maximum so re-entry never mistakes "latest completed" for
   // "nothing is still active".
@@ -414,19 +418,31 @@ export function SessionWorkspace({
     onError: (error) => pushError(error instanceof Error ? error.message
       : t({ zh: "暂时无法恢复会话", en: "Could not recover the session" })),
   });
+  const messageKey = qk.sessionMessages(projectId, sessionId, mode);
+  const refreshTurn = () => Promise.all([
+    queryClient.invalidateQueries({ queryKey: qk.session(projectId, sessionId, mode) }),
+    queryClient.invalidateQueries({ queryKey: messageKey }),
+  ]);
   const stopMutation = useMutation({
     mutationFn: (runId: string) => interruptRun(runId),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: qk.session(projectId, sessionId, "api") }),
+    onSettled: refreshTurn,
     onError: (error) => {
       pushError(error instanceof Error ? error.message : t({ zh: "停止失败", en: "Could not stop the run" }));
     },
   });
-  // CLI 里一直有、UI 上一直没有的三件：撤销上一次写 / 清对话 / 跳过 dreaming。
   const withdrawMutation = useMutation({
-    mutationFn: (id: string) => withdrawQueuedInput(projectId, sessionId, id),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: qk.sessionMessages(projectId, sessionId, "api") }),
-    onError: (error) => pushError(error.message),
+    mutationFn: (item: SessionMessage) => withdrawQueuedInput(projectId, sessionId, item.commandId!),
+    onSuccess: (_, item) => {
+      queryClient.setQueryData<SessionMessage[]>(messageKey, rows => rows?.map(row =>
+        row.id === item.id ? { ...row, inputStatus: "withdrawn" } : row));
+      setDraft(current => restoreDraft(current, item.content));
+    },
+    onSettled: refreshTurn,
+    onError: error => pushError(error instanceof ApiError && error.status === 409
+      ? t({ zh: "这条消息已开始处理，无法撤回。", en: "This message has already started and can no longer be withdrawn." })
+      : error.message),
   });
+  // CLI 里一直有、UI 上一直没有的三件：撤销上一次写 / 清对话 / 跳过 dreaming。
   // 三个都做成"要么真能操作，要么别放这个按钮"——`stoppableRunId` 那个注释里
   // 记着的教训：端点在、前端从没调过，等于没有。
   const undoMutation = useMutation({
@@ -610,8 +626,7 @@ export function SessionWorkspace({
   }, [projectId, sessionId]);
 
   const initialMessages = useMemo<ChatMessage[]>(() => {
-    if (!messageQuery.data?.length) return [];
-    return messageQuery.data.map((message) => ({
+    return transcript.map((message) => ({
       id: message.id,
       role: message.role,
       text: message.role === "assistant"
@@ -627,7 +642,7 @@ export function SessionWorkspace({
       // `sessions.next_sequence`），所以时间穿插是库里的事实，不靠猜。
       sequence: message.sequence,
     }));
-  }, [messageQuery.data]);
+  }, [transcript]);
 
   const savedMessages = useMemo(() => new Map(messageQuery.data?.map(message => [message.id, message])), [messageQuery.data]);
   const latestStarted = initialMessages.findLast(message => message.inputStatus === "started")?.runId;
@@ -645,6 +660,41 @@ export function SessionWorkspace({
     conversationId: sessionId,
     initialMessages,
     onStreamDone: mode === "api" ? refreshAfterTerminal : undefined,
+    onQueued: (receipt, text) => {
+      queryClient.setQueryData<SessionMessage[]>(messageKey, rows =>
+        recordQueueReceipt(rows, receipt, text, sessionId, user?.id ?? null));
+    },
+    onQueueError: text => setDraft(current => restoreDraft(current, text)),
+  });
+  // A run-start event can reach the browser before the session projection
+  // commits. Keep looking for its owner until normal live polling takes over.
+  useEffect(() => {
+    if (mode !== "api" || liveRunId || (!chat.sending && !queue.length)) return;
+    const timer = setInterval(() => {
+      void queryClient.refetchQueries(
+        { queryKey: qk.session(projectId, sessionId, mode), exact: true },
+        { cancelRefetch: false },
+      );
+    }, 2_000);
+    return () => clearInterval(timer);
+  }, [mode, liveRunId, chat.sending, queue.length, projectId, sessionId, queryClient]);
+
+  const insertMutation = useMutation({
+    mutationFn: ({ item, runId }: { item: SessionMessage; runId: string }) =>
+      interjectQueuedInput(projectId, sessionId, item.commandId!, runId),
+    onSuccess: (receipt, { item }) => {
+      const update = { runId: receipt.runId, sequence: receipt.messageSequence, inputStatus: receipt.status };
+      queryClient.setQueryData<SessionMessage[]>(messageKey, rows => rows?.map(row =>
+        row.id === item.id && row.inputStatus === "queued" ? { ...row, ...update } : row));
+      // Hydration is suspended during this tab's stream. Keep its observer alive.
+      chat.setMessages(rows => rows.some(row => row.id === item.id) ? rows : [...rows, {
+        id: item.id, role: "user", text: item.content, commandId: item.commandId, interjection: true, ...update,
+      }]);
+    },
+    onSettled: refreshTurn,
+    onError: error => pushError(error instanceof ApiError && error.status === 409
+      ? t({ zh: "消息或本轮状态已变化，未插入。请查看最新队列。", en: "The message or turn changed. Check the updated queue." })
+      : error.message),
   });
   // 「别处发起、这个标签页没在流式跟的那一轮」—— 由后端的 view 指名，不再
   // 从 /runs 快照里自己挑。那份快照是进页面时拍的，新会话第一轮跑着的时候
@@ -884,7 +934,7 @@ export function SessionWorkspace({
   turnInFlightRef.current = waitingForInput || backgroundRunActive || chat.sending;
   // 只有"确实还能停"的 run 才给按钮。判据不是"看起来像在跑"，而是后端用
   // **`/stop` 自己那个谓词**算出来的 `canStop` —— 亮着就一定停得掉。
-  const stoppableRunId = view.canStop ? (view.runId ?? chat.terminal.runId ?? null) : null;
+  const stoppableRunId = view.phase === "alive" && view.canStop ? view.runId : null;
   /**
    * 「这个人能不能对这个会话动手」—— 已经在开车的，和**能接管**的，都算。
    *
@@ -1235,26 +1285,36 @@ export function SessionWorkspace({
           draft={draft}
           setDraft={setDraft}
           onSend={() => void send(targets.send)}
-          sending={chat.sending || false}
+          sending={chat.sending}
+          running={turnRunning}
+          queueing={Boolean(targets.send)}
+          composerQueue={<TurnQueue items={queue} actorId={canCompose ? user?.id : undefined}
+            running={turnRunning} stopping={stopping} waitingForInput={waitingForInput}
+            withdrawing={withdrawMutation.isPending ? withdrawMutation.variables.id : null}
+            inserting={insertMutation.isPending ? insertMutation.variables.item.id : null}
+            onInsert={targets.steer ? item => insertMutation.mutate({ item, runId: targets.steer!.run_id }) : undefined}
+            onWithdraw={item => withdrawMutation.mutate(item)} />}
           greeting={t({ zh: "这个会话要研究什么？", en: "What should this research session accomplish?" })}
           emptyDescription={turnRunning
             ? t({ zh: "这个会话正在后台运行，进展会自动显示在这里。", en: "This session is running in the background. Progress will appear here automatically." })
             : undefined}
           placeholder={stopping
             ? t({ zh: "正在停止。现在发送的消息将开启下一轮", en: "Stopping. Send a message for the next turn" })
+            : targets.steer
+            ? t({ zh: "回车加入队列，或点「插入本轮」立即发送", en: "Enter to queue, or choose “Send now” to steer this turn" })
             : turnRunning
-            ? t({ zh: "正在执行，可以继续发消息调整方向或询问进度", en: "Running. Send a message to steer it or ask about progress" })
+            ? t({ zh: "正在启动，可以先写下一条消息", en: "Starting. You can draft your next message" })
             : t({ zh: "描述下一步研究任务，或提一个问题", en: "Describe the next research task or ask a question" })}
           error={chat.error}
-          onStop={view.phase === "alive" && canCompose && (stoppableRunId || (stopping && view.runId))
-            ? () => stopMutation.mutate((stoppableRunId ?? view.runId)!)
+          onStop={canCompose && stoppableRunId
+            ? () => stopMutation.mutate(stoppableRunId)
             : undefined}
           stopping={stopping && (!view.canStop || stopMutation.isPending || stopMutation.isSuccess)}
           // 后端一直支持中途插话（同一入口机械分流成 routed=interject）。
           // 这条路以前只有换个标签页/刷新之后才走得通 —— 发起那一轮的页面
           // 自己被 sending 锁着。接上。
           canInterject={mode === "api" && canCompose}
-          onQueue={canCompose && targets.queue ? () => void send(targets.queue) : undefined}
+          onSteer={canCompose && targets.steer ? () => void send(targets.steer) : undefined}
           onLongPaste={mode === "api" && canCompose ? pasteAsFile : undefined}
           onDropFiles={canCompose ? addFiles : undefined}
           uploadingFiles={uploadingFiles}
@@ -1287,11 +1347,9 @@ export function SessionWorkspace({
             const segments = runSegmentsByMessage.get(message.id);
             const saved = savedMessages.get(message.id);
             const status = saved?.inputStatus ?? message.inputStatus;
-            const commandId = saved?.commandId ?? message.commandId;
             const receipt = <InputReceipt key={message.id} status={status}
-              onWithdraw={canCompose && commandId && (!saved || saved.actorUserId === user?.id) ? () => withdrawMutation.mutate(commandId) : undefined}
-              onEdit={canCompose ? () => setDraft(current => current ? current + "\n" + message.text : message.text) : undefined} />;
-            if (!segments?.length || status === "queued" || status === "withdrawn" || status === "unused") return <>{receipt}{pausePrompt}</>;
+              onEdit={canCompose ? () => setDraft(current => restoreDraft(current, message.text)) : undefined} />;
+            if (!segments?.length || status === "unused") return <>{receipt}{pausePrompt}</>;
             // 插话消息**是** run 的挂载点（messageRunSegments 把 run 名下每条消息
             // 都当挂载点 —— 之后的活动才渲染在它下面）。这里曾经另有一条"没有
             // segment 的用户消息"槽位分支去画它的回执/答复，可带 runId 的消息
@@ -1391,7 +1449,7 @@ export function SessionWorkspace({
             />
           )}
         >
-          {canCompose && view.outcome === "cancelled" && view.runId && !chat.sending && !initialMessages.some(message => message.inputStatus === "queued") && (
+          {canCompose && view.outcome === "cancelled" && view.runId && !chat.sending && queue.length === 0 && (
             <button type="button" className="btn-secondary" onClick={() => {
               const answer = composeText(t({ zh: "继续上次任务，先核对已有成果和已提交作业。", en: "Continue the previous task. Check existing results and submitted jobs first." }));
               if (answer && view.runId) void dispatch(answer, { mode: "continue", run_id: view.runId });
