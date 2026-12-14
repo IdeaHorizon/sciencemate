@@ -12,8 +12,6 @@
 """
 from __future__ import annotations
 
-import asyncio
-import os
 from pathlib import Path
 
 import pytest
@@ -21,7 +19,6 @@ import pytest
 from core.bootstrap import bootstrap
 from core.recall import (
     RecallResult, recall, render_briefing,
-    RESEARCH_PRODUCT_ARTIFACT_TYPES,
 )
 from core.state import State
 
@@ -130,11 +127,12 @@ def _fire(st, node_type="experiment", turn=1):
         HookContext(state=st, harness=h, turn=turn, messages=[]))
 
 
-def test_onboarding_fires_with_no_query_at_all(tmp_path, mem_worktree):
+@pytest.mark.parametrize("inputs", [{}, {"kb_query": "unrelated"}, {"research_question": "unrelated"}])
+def test_onboarding_is_independent_of_query(tmp_path, mem_worktree, inputs):
     """裸调度（node_inputs 空、kb_query 空）也必须送达 —— 这是重建的全部意义。"""
     bootstrap()
     st = _mem_state(tmp_path, mem_worktree)
-    st.hook_state["node_inputs"] = {}
+    st.hook_state["node_inputs"] = inputs
     out = _fire(st)
     assert out is not None
     assert "CANARY" in (out[0].content or "")
@@ -167,36 +165,12 @@ def test_onboarding_is_always_on_for_every_node():
     """记忆没有节点例外 —— 上一代 `_curator`/`_orchestrator` 因下划线前缀
     被排除在 producing 默认之外，于是调度与策展从来收不到任何记忆。"""
     from core.agent_loop import resolve_enabled_hook_names
-    from core.loader import load_harness
+    from core.loader import list_harnesses, load_harness
 
-    for n in ("literature", "hypothesis", "data", "experiment", "postprocess",
-              "writing", "_curator", "_reviewer", "_orchestrator"):
+    nodes = list_harnesses()
+    assert nodes
+    for n in nodes:
         assert "memory_onboarding" in resolve_enabled_hook_names(load_harness(n)), n
-
-
-def test_no_query_gate_survives_anywhere():
-    """墓碑：query 门控。它的死因是同一字段两个消费方语义相反。"""
-    import inspect
-
-    from core import loop_hooks_builtin
-
-    src = inspect.getsource(loop_hooks_builtin._memory_onboarding_on_turn_start)
-    for banned in ("research_question", "kb_query"):
-        assert banned not in src, f"送达又挂上了 {banned} 门控"
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# nodes/hypothesis v0.3 重构（commit 51950f0）丢了两个框架契约：
-# memory_onboarding hook（取代 pre_run_briefing）。
-#
-# **前者已被结构性解决**：记忆送达改成 `memory_onboarding`，它在
-# `_ALWAYS_ON_HOOKS` 里、节点关不掉 —— 记忆没有节点例外，缺口无从产生。
-# 后者（主动检索工具）仍是 owner 侧缺口，继续 xfail 记账（strict=False：
-# owner 补回后自动转 XPASS，不拦 CI）。
-_HYPOTHESIS_CONTRACT_XFAIL = pytest.mark.xfail(
-    reason="nodes/hypothesis v0.3 丢了主动检索工具契约（owner: nidy 待补回）",
-    strict=False,
-)
 
 
 def test_executor_stashes_node_inputs_in_hook_state():

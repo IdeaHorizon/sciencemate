@@ -244,7 +244,7 @@ def return_sealed_finish(ctx):
         return
     delivery_transaction.validate_manifest(ctx.state, manifest)
     delivery = manifest["delivery"]
-    parts = [f"实验交付（{delivery['outcome']}）", delivery["summary"]]
+    parts = [f"实验节点报告的结果（{delivery['outcome']}）", delivery["summary"]]
     if delivery.get("blocker"):
         parts.append(str(delivery["blocker"].get("summary") or ""))
     if delivery.get("limitations"):

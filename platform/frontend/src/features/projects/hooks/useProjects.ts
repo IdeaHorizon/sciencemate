@@ -1,10 +1,13 @@
 "use client";
 
 import { skipToken, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { api } from "@/lib/api";
+import { useAuth } from "@/features/auth";
+import { createProjectSession } from "@/features/sessions/api/session-repository";
+import { api, type Project } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import { useT } from "@/shared/i18n";
 import { pushError } from "@/stores/notification";
+import { createProjectWithSession, NEW_SESSION_TITLE } from "../lib/project-entry";
 
 /**
  * 我的项目 —— 自己建的、是成员的（服务器的 `GET /projects/` 只答这些，管理员也一样）。
@@ -31,13 +34,25 @@ export function useProject(id: string | undefined) {
 export function useCreateProject() {
   const qc = useQueryClient();
   const t = useT();
+  const { user } = useAuth();
   return useMutation({
-    mutationFn: (data: Parameters<typeof api.createProject>[0]) => api.createProject(data),
-    onSuccess: (created) => {
-      qc.setQueryData(qk.projects(), (prev: unknown) => {
-        const current = Array.isArray(prev) ? prev : [];
-        return [created, ...current];
-      });
+    mutationFn: (data: Parameters<typeof api.createProject>[0]) => createProjectWithSession({
+      user,
+      mode: process.env.NEXT_PUBLIC_SESSION_MODE === "demo" ? "fixture" : "api",
+      createProject: () => api.createProject(data),
+      createSession: (projectId) => createProjectSession(projectId, t(NEW_SESSION_TITLE)),
+    }),
+    onSuccess: (result) => {
+      const { project } = result;
+      qc.setQueryData<Project[]>(qk.projects(), (current = []) => [
+        project, ...current.filter((item) => item.id !== project.id),
+      ]);
+      if ("sessionError" in result) {
+        pushError(
+          result.sessionError instanceof Error ? result.sessionError.message : t({ zh: "请重试。", en: "Please try again." }),
+          t({ zh: "项目已创建，未能打开第一个会话", en: "Project created, but the first session could not be opened" }),
+        );
+      }
     },
     onError: (err) => pushError(err instanceof Error ? err.message : t({ zh: "创建项目失败", en: "Project creation failed" })),
   });

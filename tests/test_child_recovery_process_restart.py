@@ -5,9 +5,7 @@ import os
 import subprocess
 import sys
 import time
-from pathlib import Path
 
-import pytest
 
 WORKER = r"""
 import asyncio, json, sys
@@ -109,17 +107,8 @@ asyncio.run(main())
 """
 
 
-@pytest.mark.parametrize("source", ["checkout", "payload"])
-def test_a_killed_parent_rejoins_the_original_child_in_a_new_process(tmp_path, monkeypatch, source):
-    repository = Path(__file__).resolve().parents[1]
-    if source == "payload":
-        from scripts.package import build_server_bundle
-
-        interface = tmp_path / "interface"
-        interface.mkdir()
-        (interface / "index.html").write_text("packaging fixture")
-        monkeypatch.setattr(build_server_bundle, "DIST", tmp_path / "distribution")
-        repository = build_server_bundle.stage("0.5.15", interface) / "harness"
+def test_a_killed_parent_rejoins_the_original_child_in_a_new_process(tmp_path, worker_root):
+    repository = worker_root
     script = tmp_path / "worker.py"
     script.write_text(WORKER)
     env = {

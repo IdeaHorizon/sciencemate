@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Archive, Eraser, FileArchive, GitBranch, Info, Square, Check, ChevronLeft, History, MoreHorizontal, Paperclip, Pencil, Route, Undo2 } from "lucide-react";
 import {
   useAuth,
@@ -271,6 +271,7 @@ export function SessionWorkspace({
   mode?: SessionDataMode;
 }) {
   const t = useT();
+  const router = useRouter();
   const lang = useLanguage();
   const { user } = useAuth();
   const sessionQuery = useSession(projectId, sessionId, mode);
@@ -1166,7 +1167,12 @@ export function SessionWorkspace({
               <button
                 type="button"
                 className="session-menu-sectioned"
-                onClick={() => mutations.archive.mutate(sessionId)}
+                disabled={mutations.archive.isPending}
+                onClick={() => mutations.archive.mutate(sessionId, {
+                  onSuccess: ({ outcome }) => {
+                    if (outcome === "deleted") router.replace(`/projects/${encodeURIComponent(projectId)}/chat`);
+                  },
+                })}
               >
                 <Archive size={13} />{t({ zh: "归档会话", en: "Archive session" })}</button>
             )}

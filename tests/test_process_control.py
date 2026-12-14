@@ -217,7 +217,9 @@ def test_daemonize_detaches_from_the_terminal(tmp_path):
         sys.path.insert(0, {str(ROOT)!r})
         from shared.lib import process_control as pc
         if pc.daemonize():
-            open({str(marker)!r}, "w").write(f"{{os.getpid()}} {{pc.current_group_identity()}}")
+            with open({str(marker)!r} + ".tmp", "w") as out:
+                out.write(f"{{os.getpid()}} {{pc.current_group_identity()}}")
+            os.replace({str(marker)!r} + ".tmp", {str(marker)!r})
             os._exit(0)
         print("parent-returned", flush=True)
         """

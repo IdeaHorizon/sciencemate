@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
 
@@ -23,14 +22,14 @@ async def test_cpu_worker_does_not_block_real_health_stop_or_single_capacity(run
     processes, _, started = cpu_worker
     diagnostic = asyncio.create_task(client.get(url + '/diagnostics', headers=_headers(token)))
     directory = await started()
-    began = time.monotonic()
     health, stop, busy = await asyncio.gather(
         client.get('/health'),
         client.post('/api/v1/runs/no-active-run/interrupt',
                     headers=_headers(token), json={'reason': 'Stop'}),
         client.get(url + '/diagnostics', headers=_headers(token)),
     )
-    assert time.monotonic() - began < 1
+    # All three requests must finish while the original worker still owns capacity.
+    assert not diagnostic.done() and processes[0].poll() is None
     assert health.status_code == 200
     # No model/runtime was started: the real stop route promptly reports that
     # fact, rather than manufacturing a successful scientific cancellation.

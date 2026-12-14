@@ -22,7 +22,8 @@ import {
   X,
 } from "lucide-react";
 import { type Project } from "@/lib/api";
-import { canCreateSessions, useAuth } from "@/features/auth";
+import { useAuth } from "@/features/auth";
+import { canStartSession, NEW_SESSION_TITLE } from "@/features/projects/lib/project-entry";
 import {
   useArchiveProject,
   useDeleteProject,
@@ -141,7 +142,7 @@ function SessionItem({ session, selected, canManage, mode }: {
         confirm: t({ zh: "归档「{name}」？有内容的会话会收进归档并可随时恢复，空会话会被直接移除。", en: "Archive '{name}'? Sessions with content are archived and can be restored; empty ones are removed." }, { name: session.title }),
         onSelect: () => mutations.archive.mutate(session.id, {
           onSuccess: () => {
-            if (selected) router.push(`/projects/${encodeURIComponent(session.projectId)}/chat`);
+            if (selected) router.replace(`/projects/${encodeURIComponent(session.projectId)}/chat`);
           },
         }),
       });
@@ -155,7 +156,7 @@ function SessionItem({ session, selected, canManage, mode }: {
       confirm: t({ zh: "永久删除会话「{name}」及其所有对话和运行记录？此操作不可撤销。", en: "Permanently delete '{name}' and all its messages and runs? This cannot be undone." }, { name: session.title }),
       onSelect: () => mutations.remove.mutate(session.id, {
         onSuccess: () => {
-          if (selected) router.push(`/projects/${encodeURIComponent(session.projectId)}/chat`);
+          if (selected) router.replace(`/projects/${encodeURIComponent(session.projectId)}/chat`);
         },
       }),
     });
@@ -284,8 +285,7 @@ function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnab
   });
   usePendingReviewAlerts(project.name, sessions.data, selectedId, watchesReviews && alertsEnabled);
   const mutations = useSessionMutations(project.id);
-  const drivesThisProject = project.capabilities?.includes("drive") ?? false;
-  const canCreate = canCreateSessions(user) && mode === "api" && drivesThisProject && project.status !== "archived";
+  const canCreate = canStartSession(user, project, mode);
   const canArchive = canCreate;
   const canManageSettings = mode === "api" && Boolean(project.capabilities?.includes("manage_settings"));
   const canArchiveProject = mode === "api" && Boolean(project.can_archive);
@@ -308,7 +308,7 @@ function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnab
 
   const createSession = async () => {
     try {
-      const created = await mutations.create.mutateAsync(t({ zh: "新的研究", en: "New research" }));
+      const created = await mutations.create.mutateAsync(t(NEW_SESSION_TITLE));
       setExpanded(true);
       router.push(`${root}/sessions/${encodeURIComponent(created.id)}`);
     } catch { /* The mutation presents its error and leaves the current session open. */ }
@@ -445,7 +445,11 @@ function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnab
           <span className="project-tree-archived-label">{t({ zh: "已归档", en: "Archived" })}</span>
           {archivedRows.map((session) => <SessionItem key={session.id} session={session} selected={active && session.id === selectedId} canManage={canArchive} mode={mode} />)}
         </>}
-        {sessions.data && live.length === 0 && !(showArchived || selectedArchived || query.trim()) && <Link href={`${root}/chat`} className="project-tree-more">{t({ zh: "开始新的研究", en: "Start new research" })}</Link>}
+        {canCreate && sessions.data && live.length === 0 && !(showArchived || selectedArchived || query.trim()) && (
+          <button type="button" className="project-tree-more" onClick={() => void createSession()} disabled={mutations.create.isPending}>
+            {t({ zh: "新建会话", en: "New session" })}
+          </button>
+        )}
       </div>}
     </section>
   );

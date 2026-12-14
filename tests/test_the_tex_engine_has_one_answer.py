@@ -264,8 +264,9 @@ def test_a_tikz_figure_really_crosses_the_wall_into_tectonics_own_home(monkeypat
             'printf "%%PDF-1.4 fake" > "$out/figure.pdf"\n')
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         monkeypatch.setenv("PATH", os.pathsep.join([str(bindir), "/usr/bin", "/bin"]))
-        if latex.shutil.which("latexmk"):
-            pytest.skip("这台机器的 /usr/bin 里有 latexmk —— 轮不到 tectonic")
+        monkeypatch.setattr(latex, "_texlive_bin_dirs", lambda: ())
+        if latex._resolve_compiler()[0] != "tectonic":
+            pytest.skip("A native TeX installation is on the fixture PATH")
         workspace = tmp_path / "ws"
         work = _write_tikz_work(workspace)
 

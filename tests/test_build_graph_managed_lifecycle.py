@@ -9,6 +9,8 @@ import sys
 
 import pytest
 
+from pid_fixture import sleeping_child, started_pid
+
 from core.state import State
 from nodes.experiment.tools import build_graph
 
@@ -38,17 +40,13 @@ async def test_inflight_probe_reaps_its_real_payload_before_cancel_returns(
     _test_cancellation.execution_for(state).event = asyncio.Event()
     monkeypatch.setattr(build_graph, "sandbox_mount_roots", lambda _: ([tmp_path], []))
     marker = tmp_path / "payload.pid"
-    program = "import os,time;from pathlib import Path;Path('payload.pid').write_text(str(os.getpid()));time.sleep(60)"
+    program = sleeping_child(marker.name)
     command = f"{shlex.quote(sys.executable)} -c {shlex.quote(program)}"
     task = asyncio.create_task(
         build_graph._run(command, state=state, cwd=str(tmp_path), timeout=15)
     )
     try:
-        async with asyncio.timeout(8):
-            while not marker.exists() and not task.done():
-                await asyncio.sleep(0.02)
-        assert marker.exists(), await task
-        pid = int(marker.read_text())
+        pid = await started_pid(marker, task)
         if how == "signal":
             _test_cancellation.execution_for(state).interrupt({"reason": "test stop", "requested_by": "test"})
         else:

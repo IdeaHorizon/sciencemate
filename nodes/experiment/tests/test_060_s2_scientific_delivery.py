@@ -366,7 +366,9 @@ def test_failed_scientific_action_cannot_claim_success_but_replays_honest_failur
         "sample_mean_file",
         "sample_mean_check",
     }
-    assert any("Historical failed actions" in item for item in delivery["limitations"])
+    action, = _experiment_action_starts(state)
+    assert any(action["action_id"] in item and f"exit {executed['returncode']}" in item
+               for item in delivery["limitations"])
     _assert_frozen_delivery(state, failed, "failed")
 
     rows_before = ledger.open_ledger(state).records()

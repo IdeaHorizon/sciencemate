@@ -250,6 +250,7 @@ async def test_real_sandbox_missing_compiler_is_toolchain_missing_not_a_source_e
     python.symlink_to(sys.executable)
     monkeypatch.setattr(sys, "executable", str(python))
     monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setattr(latex, "_texlive_bin_dirs", lambda: ())
     assert shutil.which("latexmk") is None and shutil.which("tectonic") is None
 
     result = await _compile(tmp_path / "run")
@@ -276,6 +277,7 @@ async def test_real_sandbox_compiler_on_path_but_unstartable_is_a_platform_fault
     fake.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", str(bad_bin))
+    monkeypatch.setattr(latex, "_texlive_bin_dirs", lambda: ())
     assert shutil.which("latexmk") == str(fake) and shutil.which("tectonic") is None
 
     result = await _compile(tmp_path / "run")

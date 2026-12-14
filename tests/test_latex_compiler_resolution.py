@@ -1,4 +1,4 @@
-"""compile_latex 的编译器选择：latexmk 优先，缺则 tectonic（Windows 无 LaTeX 的架构答案）。
+"""compile_latex 优先使用 latexmk 和原生引擎，缺少原生工具时使用 tectonic。
 
 真机缘起（09-08 非管理员 Windows）：Windows 上没有任何 LaTeX（pdflatex/xelatex/latexmk
 全无），产品跑到 writing 出 PDF 那步就没工具可用。tectonic 单文件、非管理员、自带按需取包 +
@@ -16,11 +16,12 @@
 from __future__ import annotations
 
 import json
+import os
+from types import SimpleNamespace
 
 import pytest
 
 from shared.tools.library import latex
-
 
 # ── 选择 ─────────────────────────────────────────────────────────────────────
 
@@ -30,10 +31,53 @@ def test_resolve_prefers_latexmk(monkeypatch):
     assert latex._resolve_compiler() == ("latexmk", "/usr/bin/latexmk")
 
 
-def test_resolve_falls_back_to_tectonic_when_no_latexmk(monkeypatch):
+def test_resolve_falls_back_to_tectonic_when_no_native_tex(monkeypatch):
     monkeypatch.setattr(latex.shutil, "which",
                         lambda n: r"C:\afs\tectonic.exe" if n == "tectonic" else None)
     assert latex._resolve_compiler() == ("tectonic", r"C:\afs\tectonic.exe")
+
+
+@pytest.mark.parametrize("engine", ["xelatex", "pdflatex", "lualatex"])
+def test_selected_engine_beats_tectonic_without_latexmk(engine):
+    target = {"tectonic": "/app/tectonic", engine: f"/tex/{engine}"}
+    assert latex._resolve_compiler(engine, which=target.get) == (engine, target[engine])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX service PATH")
+def test_linux_service_finds_compatible_texlive_outside_path(monkeypatch, tmp_path):
+    root = tmp_path / "texlive"
+    bundled = tmp_path / "bundled"
+    dist = root / "2026/bin/x86_64-linux"
+    for directory, names in (
+        (bundled, ["tectonic", "biber"]),
+        (root / "2027/bin/x86_64-linux", ["latexmk", "pdflatex"]),
+        (root / "2027/bin/aarch64-linux", ["latexmk", "xelatex"]),
+        (dist, ["latexmk", "xelatex", "biber", "bibtex"]),
+        (root / "2025/bin/x86_64-linux", ["latexmk", "xelatex"]),
+    ):
+        directory.mkdir(parents=True)
+        for name in names:
+            binary = directory / name
+            binary.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(bundled))
+    monkeypatch.setattr(latex.sys, "platform", "linux")
+    monkeypatch.setattr(latex.os, "uname", lambda: SimpleNamespace(machine="x86_64"))
+    monkeypatch.setattr(latex, "_TEXLIVE_ROOT", root)
+
+    tools = latex.select_host_tools()
+    assert (tools.kind, tools.binary) == ("latexmk", str(dist / "latexmk"))
+    assert tools.engine_binary == str(dist / "xelatex")
+    assert tools.helper("biber") == str(dist / "biber")
+    assert tools.helper("bibtex") == str(dist / "bibtex")
+    assert tools.search_path.split(os.pathsep)[0] == str(dist)
+    assert os.environ["PATH"] == str(bundled)
+    assert latex.absent_compilers() == [] and not latex.no_tex_engine()
+    assert latex.select_host_tools(path_only=True).binary == str(bundled / "tectonic")
+    assert latex._resolve_compiler(which={}.get) == ("latexmk", "latexmk")
+    (dist / "latexmk").unlink()
+    assert latex._resolve_compiler() == ("xelatex", str(dist / "xelatex"))
+    monkeypatch.setenv("PATH", str(root / "2025/bin/x86_64-linux"))
+    assert latex.select_host_tools().binary == str(root / "2025/bin/x86_64-linux/latexmk")
 
 
 def test_resolve_defaults_to_latexmk_when_neither_on_path(monkeypatch):

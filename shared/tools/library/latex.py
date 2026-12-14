@@ -1,24 +1,20 @@
 """Compile single-file or project-style LaTeX sources in the trusted image.
 
-编译器按这个顺序挑（``_resolve_compiler``）：**latexmk** 在则用它（Linux 镜像自带全套
-TeX Live，逐字不变）；缺则 **tectonic**（单文件、自带按需取包 + 多轮 + BibTeX/Biber、
-bundle 版本锁定 —— Windows 上没有任何 LaTeX，随包 tectonic 是 RFC §? 的架构答案，且比
-"host 上碰巧装了什么 TeX"更可复现）。缺少构建管理器时，已有原生引擎由同一入口管理
-多轮编译及参考文献；构建管理器、TeX 引擎与文献程序的缺失分别报告。这不是"host
-依赖的偶然回退"：tectonic 是**故意随产品分发**的那一个。
+优先用 latexmk 和稿件选定的引擎。没有 latexmk 时可直接用选定的原生引擎，
+由本工具管理多轮编译和参考文献。缺少原生工具时才用随包的 tectonic。
 
 **失败分四类，各归各的下一步**（2026-09-09 修：此前四类压成一句"LaTeX 编译失败"，
 界面统一建议"去查你的源码"，于是缺工具链那次模型连查三轮完全正确的稿子）：
 
   编译器跑完拒绝源码  → rejected          模型照 TeX 报错改稿再来
-  两个编译器都不在场  → toolchain_missing 人去装 TeX，模型改稿无用
+  工具链或标准字体缺失 → toolchain_missing 修复环境后再编译
   失败却没有 TeX 报错，且已知能编过的样本在同一条路上也编不过
                       → toolchain_missing 这台机器出不了 PDF（shared/lib/pdf_toolchain 实测）
   有编译器但起不来    → command_failed    平台侧执行环境故障
   人按了停止          → 取消，不是失败
 
 判据由**知道真相的那一层**给：`_run_process` 原样交回 spawn 的 status，
-`_launch_failure` 在失败当时现算"哪些编译器不在 PATH"。
+`_launch_failure` 在失败当时重新检查可用的编译器。
 
 issue #107：这是 writing 节点原本的增强版实现（single-file + structured
 project、CJK 引擎自动选择、PDF 校验、路径逃逸防护）迁移上来的，取代了旧版
@@ -29,15 +25,16 @@ project、CJK 引擎自动选择、PDF 校验、路径逃逸防护）迁移上�
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
-from dataclasses import dataclass
 import hashlib
 import json
 import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
@@ -153,18 +150,31 @@ def missing_build_dependencies(text: str) -> list[dict[str, str]]:
                     line, re.I):
                 continue
             found.setdefault(filename, {"file": filename, "evidence": match.group(0)[:500]})
-    # TeX wraps this diagnostic at its print width, including 'installed'.
-    for match in re.finditer(
-            r"Font [^\n=]*=([^\s=]+)\s+at\s+[^\n]*(?:\n[^\n]*)?"
-            r"not loadable:\s*Metric \(TFM\) file or inst\s*alled\s+font not found", text or "", re.I):
-        filename = match.group(1) + ".tfm"
-        found.setdefault(filename, {"file": filename, "evidence": match.group(0)[:500]})
+    # XeTeX's [lmroman10-italic]:mapping=tex-text; is an OpenType resource.
+    # The same fatal diagnostic also covers classic metrics. TeX can wrap even
+    # in the middle of a word, so unfold only the bounded diagnostic suffix.
+    for match in re.finditer(r"\bFont [^\n=]{1,100}=", text or "", re.I):
+        suffix = text[match.end():match.end() + 256].replace("\r", "").replace("\n", "")
+        failure = re.match(
+            r"(?:\[(?P<otf>lm(?:roman|sans|mono)[a-z0-9-]+)(?:\.otf)?\]\S*|(?P<tfm>[^\s=\[\]]+))"
+            r"\s+at\s+[\d.]+pt\s+not loadable:\s*Metric \(TFM\) file or installed\s*font not found",
+            suffix, re.I)
+        if failure:
+            filename = failure["otf"] + ".otf" if failure["otf"] else failure["tfm"] + ".tfm"
+            found.setdefault(filename, {"file": filename, "evidence": match[0] + failure[0]})
     for filename, item in found.items():
         basename = Path(filename).name
-        standard_font = bool(re.fullmatch(r"(?:cm[a-z]+|ec[a-z]+|lm[a-z]+)\d+\.tfm", basename))
+        standard_font = bool(re.fullmatch(
+            r"(?:(?:cm|ec|lm)[a-z]+\d+\.tfm|lm(?:roman|sans|mono)[a-z0-9-]+\.otf)", basename))
         item["origin"] = ("toolchain_dependency_missing" if basename in _STANDARD_RESOURCES or standard_font
                           else "project_or_toolchain_dependency_missing")
     return list(found.values())[:32]
+
+
+def _standard_dependencies(missing: list[dict[str, str]]) -> list[str]:
+    if any(item["origin"] != "toolchain_dependency_missing" for item in missing):
+        return []
+    return sorted(item["file"] for item in missing)
 
 
 def _safe_output_name(raw: str) -> str | None:
@@ -403,29 +413,51 @@ def _select_engine(requested: str, source_text: str) -> tuple[str | None, str | 
     return ("xelatex" if contains_cjk else "pdflatex"), None
 
 
-#: 我们认得的编译器，**按优先级**。`_resolve_compiler` 和"这台机器有没有 LaTeX"
-#: 这两个问题共用这一份名单 —— 分成两份就会出现"选的时候认 3 个、判缺失时只认 2 个"。
 _COMPILERS = ("latexmk", "tectonic")
 _TEX_ENGINES = ("xelatex", "pdflatex", "lualatex")
+_TEXLIVE_ROOT = Path("/usr/local/texlive")
+
+
+def _texlive_bin_dirs():
+    """Standard host installations often absent from a service's PATH."""
+    if sys.platform == "darwin":
+        yield Path("/Library/TeX/texbin")
+        arch = "universal-darwin"
+    elif sys.platform == "linux":
+        arch = f"{os.uname().machine}-linux"
+    else:
+        return
+    for release in sorted(_TEXLIVE_ROOT.glob("[0-9][0-9][0-9][0-9]"), reverse=True):
+        yield release / "bin" / arch
+
+
+def _host_tex_programs(engine: str = "xelatex") -> dict[str, str | None]:
+    programs = {name: shutil.which(name) for name in (*_COMPILERS, *_TEX_ENGINES)}
+    if engine in _TEX_ENGINES and not programs[engine]:
+        for directory in _texlive_bin_dirs():
+            if binary := shutil.which(str(directory / engine)):
+                # Keep the engine and its driver together. select_host_tools
+                # puts just this directory first for the compiler's children.
+                programs[engine] = binary
+                programs["latexmk"] = shutil.which(str(directory / "latexmk"))
+                break
+    return programs
 
 
 def _resolve_compiler(engine: str = "xelatex", *, which=None) -> tuple[str, str]:
-    """挑编译器 ``(kind, argv0)``：优先 ``latexmk``（全套 TeX，逐字不变）；缺则 ``tectonic``
-    （单文件、自带按需取包 + 多轮 + BibTeX，Windows 无 LaTeX 时随包的那一个）。
+    """Use the selected native engine before falling back to bundled XeTeX.
 
-    这里只回答**先试哪个**，不回答"这台机器到底有没有 LaTeX"。后者由真正起进程的那
-    一层给（`_run_process` 的 status），因为控制面的 ``PATH`` 只是对沙箱环境的猜测 ——
-    今天两者共享文件系统，明天换个隔离后端就未必。两者都不在 PATH 时照常拼 latexmk
-    命令交给 spawn：让**权威的那一层**去说 not-found，而不是在这里替它下结论。
-
-    ``argv0`` 用**解析到的路径**（在时）或裸名。"""
-    which = shutil.which if which is None else which
-    for name in _COMPILERS:
-        found = which(name)
-        if found:
-            return name, found
+    A supplied lookup (e.g. a WSL execution target) is authoritative. If all
+    tools are absent, preserve the spawn layer's missing-program diagnosis.
+    """
+    if which is None:
+        which = _host_tex_programs(engine).get
+    if found := which("latexmk"):
+        return "latexmk", found
     if engine in _TEX_ENGINES and (found := which(engine)):
         return engine, found
+    if found := which("tectonic"):
+        return "tectonic", found
     if engine in _TEX_ENGINES and any(which(name) for name in _TEX_ENGINES):
         # A different engine cannot stand in for the manuscript's selection.
         # Launch the selected name so the missing-program report is precise.
@@ -455,8 +487,10 @@ class HostTexTools:
         return dict(self.bibliography_tools).get(program)
 
 
-def select_host_tools(engine: str = "xelatex") -> HostTexTools:
-    kind, binary = _resolve_compiler(engine)
+def select_host_tools(engine: str = "xelatex", *, path_only: bool = False) -> HostTexTools:
+    # The installer smoke test deliberately excludes the build machine's TeX.
+    kind, binary = (_resolve_compiler(engine, which=shutil.which) if path_only
+                    else _resolve_compiler(engine))
     search_path = os.environ.get("PATH", os.defpath)
     executable = Path(binary)
     if executable.is_absolute() and search_path.split(os.pathsep, 1)[0] != str(executable.parent):
@@ -467,10 +501,9 @@ def select_host_tools(engine: str = "xelatex") -> HostTexTools:
 
 
 def absent_compilers() -> list[str]:
-    """PATH 上缺少的构建管理器（保序）；这不能说明原生 TeX 引擎是否存在。
-
-    **现算**，不缓存：装好 texlive / 放上 tectonic 之后，下一次调用就该自己好起来。"""
-    return [name for name in _COMPILERS if shutil.which(name) is None]
+    """Missing build managers, using the same discovery as compilation."""
+    programs = _host_tex_programs()
+    return [name for name in _COMPILERS if not programs[name]]
 
 
 def no_tex_engine() -> bool:
@@ -478,8 +511,7 @@ def no_tex_engine() -> bool:
     量字宽、测试的 skip 条件都问它，不各自 ``which("xelatex")``。"""
     if execution_target.current().kind == "wsl":
         return False  # Absence has to be established inside the selected distro.
-    return (len(absent_compilers()) == len(_COMPILERS)
-            and not any(shutil.which(name) for name in _TEX_ENGINES))
+    return not any(_host_tex_programs().values())
 
 
 def _launch_failure(
@@ -517,8 +549,9 @@ def _launch_failure(
             execution_target=run.execution_target,
             **common,
         )
-    absent = absent_compilers()
-    engines = [name for name in _TEX_ENGINES if shutil.which(name)]
+    programs = _host_tex_programs(common.get("engine", "xelatex"))
+    absent = [name for name in _COMPILERS if not programs[name]]
+    engines = [name for name in _TEX_ENGINES if programs[name]]
     tail = stderr_text[-1500:]
     if len(absent) == len(_COMPILERS):
         if engines:
@@ -867,10 +900,24 @@ async def run_tex(
                 return status, code, diagnostic, missing_build_dependencies(diagnostic)
 
         status, returncode, current, missing = await compile_once()
-        if (not network and acquire_dependencies and status == "done" and returncode != 0
-                and (missing or not tex_errors(current))):
+        # A preview and the final paper may fail on the same font despite edits.
+        # Always try the real document offline. Do not rerun a completed set of
+        # fixed probes that just failed to supply the same standard resources.
+        should_acquire = (not network and acquire_dependencies and status == "done"
+                          and returncode != 0 and (bool(missing) or not tex_errors(current)))
+        memo = getattr(state, "hook_state", None)
+        dependency_key = None
+        if should_acquire:
             from shared.lib import pdf_toolchain
 
+            if memo is not None and (resources := _standard_dependencies(missing)):
+                dependency_key = {
+                    "files": resources, "identity": pdf_toolchain.identity(host_tools),
+                }
+                if memo.get("_unresolved_tex_dependencies") == dependency_key:
+                    should_acquire = False
+                    stderr_parts.append(b"Previous probes could not supply these dependencies.")
+        if should_acquire:
             trigger = {"kind": "missing_build_dependencies" if missing else "pre_tex_failure",
                        "missing_dependencies": missing}
             failed = await pdf_toolchain.acquire_packages(
@@ -887,6 +934,9 @@ async def run_tex(
             # the source receives exactly one fresh offline compilation budget.
             deadline = asyncio.get_running_loop().time() + timeout
             status, returncode, current, missing = await compile_once()
+            if (dependency_key and not failed and status == "done" and returncode != 0
+                    and _standard_dependencies(missing) == dependency_key["files"]):
+                memo["_unresolved_tex_dependencies"] = dependency_key
             retry_observation = {
                 "network": False, "status": status, "returncode": returncode,
                 "missing_dependencies": missing,
@@ -1176,15 +1226,17 @@ async def _compile_latex(
         errors = tex_errors(diagnostics)
         missing = list(run.missing_dependencies) or missing_build_dependencies(diagnostics)
         if missing:
-            standard = all(item["origin"] == "toolchain_dependency_missing" for item in missing)
+            standard = bool(_standard_dependencies(missing))
             return _error(
                 "LaTeX 构建依赖缺失：" + "、".join(item["file"] for item in missing),
                 error_code=_errs.TOOLCHAIN_MISSING,
                 failure_kind=("toolchain_dependency_missing" if standard else "build_dependency_missing"),
                 missing_dependencies=missing, latex_errors=errors,
+                **({"blocker_owner": "environment"} if standard else {}),
                 recovery=(
-                    "当前工具链缺少标准文章/字体依赖；查看 dependency_acquisitions 的受控取包结果，"
-                    "由平台修复依赖后重编。保持稿件源码，不通过删宏包或改写正文绕过环境缺失。" if standard else
+                    f"{run.compiler} 缺少标准排版依赖。请保留稿件源码，停止反复改稿或重编，"
+                    "先交付可编辑源码并上报环境问题。补齐依赖或启用完整 TeX Live 后再编译。"
+                    if standard else
                     "缺少构建资源；目前不能确认它属于原工程未附的自定义依赖还是工具链。"
                     "核对原工程附件与工具链安装，补齐明确列出的依赖后重编；保留当前源码。"
                 ),
@@ -1328,9 +1380,9 @@ register_tool(
             "把单文件 LaTeX 或完整 LaTeX 项目编译成全新的 PDF。提供 tex_source，"
             "或提供位于当前 run 目录内的 source_dir + main_tex；两种模式二选一。"
             "engine 可选 auto、pdflatex、xelatex、lualatex；auto 检测到 CJK 时优先"
-            "XeLaTeX/LuaLaTeX。优先使用 latexmk，缺失时改用 tectonic（它自带按需取包、"
+            "XeLaTeX。优先使用 latexmk，其次直接运行所选原生引擎，最后使用 tectonic（按需取包、"
             "多轮编译和 BibTeX/Biber；此时 engine 参数无意义——tectonic 就是 XeTeX）。"
-            "两者都不在这台机器上时返回 error_code=toolchain_missing，那是环境缺失、"
+            "找不到编译工具时返回 error_code=toolchain_missing，那是环境缺失、"
             "不是稿件问题，重试和改源码都无效。明确缺宏包/字体时返回具体依赖与受控取包记录，"
             "不通过删宏包改写稿件绕过缺失；未知自定义依赖保留工程或环境归属不确定性。"
             "编译失败却没有 TeX 报错时，框架会用一份"

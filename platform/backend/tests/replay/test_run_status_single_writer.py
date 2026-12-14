@@ -35,21 +35,12 @@ RFC 的验收条款写死了：
 hypothesis→_reviewer→observation 全跑完了）在 UI 上判成了「这一轮没跑完」，
 而且前端据此停止轮询五分钟。
 
-## 为什么迁移做完了这两份仍然 xfail
+## 两份旧事故是检测器的阳性对照
 
-**语料是迁移前的历史现场，代码改了不会让历史数据自己变。** 这两条 run 身上那些
-无依据的 status 是 2026-08-21 当天写下的，永远留在那里 —— 它们的价值是**记住
-病长什么样**，不是证明今天的代码对不对。
-
-"今天的代码还会不会这么写"由另一道闸回答：`tests/test_run_status_has_one_writer.py`
-（AST 扫盘，断言 `run.status` 的写点只剩投影器 + 两处写明理由的转述）。两者分工：
-
-- 扫盘闸：**源码**层面，写点唯一 —— 防的是有人再加一个写者；
-- 回放台：**数据**层面，历史现场留档 —— 防的是"这个病是什么样"被忘掉，
-  以及迁移后新捕获的现场用同一套判据复验。
-
-迁移后的现场要等部署到 node20 之后再用 `scripts/export_run_replay.py` 采一份
-（`post-d11-*.json`），那一份必须**当场通过**，不进 KNOWN_D11_VIOLATIONS。
+保留迁移前的原始事件和落库结果，逐项核对当年缺少依据的状态及判决。
+少报、误报和解析异常都应使测试失败。其余现场（包括有 run.failed 依据的
+provider-connect-lost）必须没有违规。当前写入路径另由
+`tests/test_run_status_has_one_writer.py` 检查。
 """
 from __future__ import annotations
 
@@ -84,63 +75,49 @@ def _cases() -> list[pathlib.Path]:
     return sorted(FIXTURES.glob("*.json"))
 
 
-def _unjustified(case: dict) -> list[str]:
+def _unjustified(case: dict) -> list[tuple[str, dict]]:
     """这份现场里，找不到事件依据的 status 取值。"""
     justified: dict[str, set[str]] = {}
     for event in case.get("lifecycle") or []:
         justified.setdefault(event["runId"], set()).update(
             EVENT_JUSTIFIES.get(event["kind"], set()))
-    findings: list[str] = []
+    findings: list[tuple[str, dict]] = []
     for run in case.get("runs") or []:
         seen = justified.get(run["id"], set())
         summary = run.get("summary") or {}
         # 落库的终态本身。
         if run["status"] not in seen:
-            findings.append(f"{run['nodeType']}: status={run['status']} 无事件依据")
+            findings.append((run["nodeType"], {"status": run["status"]}))
         # summary 里留下的判决痕迹 —— 平台动过手的直接证据。
         verdicts = {k: summary[k] for k in PLATFORM_VERDICT_FIELDS if summary.get(k) is not None}
         if verdicts and "stale_unknown" not in seen:
-            findings.append(f"{run['nodeType']}: 平台判决 {verdicts} 但事件流里没有 run.status_unknown")
+            findings.append((run["nodeType"], verdicts))
     return findings
 
 
-#: D11 迁移**之前**采到的现场，作为病例留档。历史数据不会因为代码改了而改变，
-#: 所以它们永远 xfail —— 新采的现场不许进这张表（进了就是迁移没做对）。
-#: 不在这张表里的用例必须当场通过 ——
-#: 一个把所有输入都判成违规的护栏，等于没有护栏。`provider-connect-lost`
-#: 就是阴性对照：它真的失败了，而且 status 有 `run.failed` 事件撑着，合法。
-KNOWN_D11_VIOLATIONS = {"born-dead", "deploy-interrupted"}
+# 仅记录两份迁移前的历史数据。新现场始终以零违规为准。
+HISTORICAL_FINDINGS = {
+    "born-dead": [
+        ("project_chat", {"staleReason": "app_server_restart", "staleFromStatus": "running"}),
+    ],
+    "deploy-interrupted": [
+        ("project_chat", {"status": "stale_unknown"}),
+        ("project_chat", {"staleReason": "app_server_restart", "staleFromStatus": "running"}),
+        ("observation", {"status": "stale_unknown"}),
+        ("observation", {"staleReason": "app_server_restart", "staleFromStatus": "retrying"}),
+    ],
+}
 
 
-def _expected_xfail(path: pathlib.Path):
-    return pytest.mark.xfail(
-        strict=True, reason="迁移前采到的历史现场：当时平台的猜测直接写进了 run.status",
-    ) if path.stem in KNOWN_D11_VIOLATIONS else ()
-
-
-@pytest.mark.parametrize(
-    "path", [pytest.param(p, marks=_expected_xfail(p)) for p in _cases()],
-    ids=lambda p: p.stem,
-)
-def test_every_recorded_status_has_an_event_behind_it(path: pathlib.Path) -> None:
+@pytest.mark.parametrize("path", _cases(), ids=lambda p: p.stem)
+def test_only_historical_violations_lack_event_evidence(path: pathlib.Path) -> None:
     case = json.loads(path.read_text(encoding="utf-8"))
-    findings = _unjustified(case)
-    assert not findings, (
-        f"{path.stem}：{len(findings)} 处 status 找不到事件依据 —— "
-        f"投影器之外有人写了 run.status\n  " + "\n  ".join(findings)
-    )
+    assert _unjustified(case) == HISTORICAL_FINDINGS.get(path.stem, [])
 
 
 def test_the_replay_corpus_actually_contains_the_known_incidents() -> None:
-    """用例本身要能证明它抓的是真现场，不是空文件。
-
-    没有这条，上面那个 xfail 在 fixtures 被清空时会"通过"（无用例可跑），
-    而护栏消失是静默的 —— 空集合上一切断言都成立，这是护栏最常见的死法。
-    """
+    """防止误删阳性或阴性对照后，参数化测试静默少跑。"""
     cases = _cases()
-    assert len(cases) >= 3, f"回放语料少于 3 份现场：{[p.stem for p in cases]}"
+    assert {*HISTORICAL_FINDINGS, "provider-connect-lost"} <= {p.stem for p in cases}
     total = sum(len(json.loads(p.read_text(encoding='utf-8')).get("lifecycle") or []) for p in cases)
     assert total >= 50, f"语料里只有 {total} 条生命周期事件，不足以构成回放"
-    born_dead = json.loads((FIXTURES / "born-dead.json").read_text(encoding="utf-8"))
-    findings = _unjustified(born_dead)
-    assert findings, "born-dead 这份现场必须仍能复现出「无依据的 status」"

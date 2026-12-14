@@ -6,6 +6,8 @@ import asyncio
 
 import pytest
 
+from pid_fixture import sleeping_child, started_pid
+
 from core.state import State
 from nodes.data.tools import mesh_generator
 
@@ -43,12 +45,7 @@ async def test_async_mesh_review_cancellation_reaps_its_real_process(tmp_path, h
         calls.append("start")
         await run_data_command(
             state,
-            [
-                sys.executable,
-                "-c",
-                "import os,time;from pathlib import Path;"
-                "Path('payload.pid').write_text(str(os.getpid()));time.sleep(60)",
-            ],
+            [sys.executable, "-c", sleeping_child("payload.pid")],
             timeout=20,
         )
         calls.append("after")
@@ -61,11 +58,7 @@ async def test_async_mesh_review_cancellation_reaps_its_real_process(tmp_path, h
 
     task = asyncio.create_task(mesh_generator._run_mesh_worker(state, reviewed))
     try:
-        async with asyncio.timeout(8):
-            while not marker.exists() and not task.done():
-                await asyncio.sleep(0.01)
-        assert marker.exists(), await task
-        pid = int(marker.read_text())
+        pid = await started_pid(marker, task)
         if how == "signal":
             _test_cancellation.execution_for(state).interrupt({"reason": "test stop", "requested_by": "test"})
         else:
@@ -205,12 +198,7 @@ async def test_data_command_timeout_is_bounded_and_reaps_the_payload(tmp_path):
     with pytest.raises(subprocess.TimeoutExpired):
         await run_data_command(
             state,
-            [
-                sys.executable,
-                "-c",
-                "import os,time;from pathlib import Path;"
-                "Path('timed.pid').write_text(str(os.getpid()));time.sleep(60)",
-            ],
+            [sys.executable, "-c", sleeping_child("timed.pid")],
             timeout=1,
         )
     assert not alive(int((state.root / "scratch" / "timed.pid").read_text()))

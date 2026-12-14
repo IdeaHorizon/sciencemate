@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import pytest
 
 import asyncio
 import inspect
@@ -2288,8 +2287,6 @@ def test_static_submit_sequence_accepts_only_linear_direct_payload():
         assert rejection, rejected
 
 
-
-
 # ── E-3：成功自我纠偏的路线拒绝不计入终局门禁证据（route_block_resolution）──
 # core/executor._gate_block_evidence 按 tool_calls 里 result.blocker.kind 计数，
 # 同类 ≥3 次即终局记 gate_block_evidence。瞬时拒绝被后续成功的
@@ -2350,25 +2347,6 @@ def _dispatch_route_block_resolution(state: State, records: list[dict]) -> None:
     assert hook is not None and hook.on_end is not None
     ctx = HookContext(harness=None, state=state, messages=[], turn=9)
     asyncio.run(run_on_end([hook], ctx, SimpleNamespace(tool_calls=records)))
-
-
-@pytest.mark.skip(reason="v2 模型面：route_block_resolution 钩子退役；v3 承接见 action boundary 探针 test_060_s1d_no_route_authority.py / test_060_s1d_natural_flows.py")
-def test_route_block_resolution_hook_is_enabled_in_experiment_harness():
-    """hook 必须在 agent_loop 实际启用集里 —— 只注册不启用 = on_end 永不派发。"""
-    from core.agent_loop import resolve_enabled_hook_names
-    from core.loader import load_harness
-    from core.loop_hooks import get_loop_hook, list_hooks
-    import nodes.experiment.hooks  # noqa: F401 —— 触发 register_loop_hook
-
-    harness = load_harness("experiment")
-    enabled = resolve_enabled_hook_names(harness)
-    assert "route_block_resolution" in enabled
-    hook = get_loop_hook("route_block_resolution")
-    assert hook is not None and hook in list_hooks(enabled)
-    # hooks 模块可能以两个 import 身份被加载（tests 的 sys.path 差异），
-    # 函数对象不必 is 同一个 —— 校验注册的 on_end 确为本修复的实现即可。
-    assert hook.on_end is not None
-    assert hook.on_end.__name__ == "route_block_resolution_on_end"
 
 
 def test_route_block_resolved_by_later_success_leaves_no_gate_evidence(tmp_path):

@@ -397,7 +397,7 @@ async def test_task_cutoff_releases_the_analysis_shell_and_its_sleeping_process(
     work = state.root / "outputs" / "analysis"
     work.mkdir(parents=True, exist_ok=True)
     marker = work / "child-pid"
-    task = asyncio.create_task(_run_bash(state, "echo $$ > child-pid; exec sleep 1800",
+    task = asyncio.create_task(_run_bash(state, "echo $$ > child-pid.tmp && mv child-pid.tmp child-pid && exec sleep 1800",
                                          cwd=str(work), timeout=1800))
     async with asyncio.timeout(10):
         while not marker.is_file():

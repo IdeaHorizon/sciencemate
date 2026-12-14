@@ -207,44 +207,11 @@ def stranded_by_root(configured: Path, recorded: Iterable[str | None]) -> dict[s
 
 
 async def _refuse_to_serve_where_the_data_is_not() -> set[str]:
-    """配置指的根 ≠ 数据实际所在的根，就不许起。
+    """Validate placement and session ownership independently, without migrating at boot.
 
-    ## 这道闸挡的是什么
-
-    Project 仓库与 Session worktree 的路径是**现算**的：
-    `session_path(pid, sid) == <worktree 根>/<pid>/<sid>`（路径即身份，是设计）。
-    现算没问题 —— 有问题的是**根可以在两次启动之间悄悄改变**，而没有任何一层
-    能发现。改变之后：
-
-    * 旧会话：目录查无此处 → 每发一条消息 0.1 秒内 `Session Git worktree is
-      not initialized`。用户看到的是"整个平台停了"。
-    * 新会话：在新根下**重新建**一套仓库 —— 于是数据分裂成两处，谁也不完整。
-    * 健康检查：全绿。它检查的是"库连得上""harness 在不在"，没有一项问
-      "我的数据还在我以为的地方吗"。
-
-    2026-08-21 node20 实测就是这样：43 个会话在一个根下，服务指着另一个根，
-    `/health/ready` 报 `"status":"ready"`。8-19 发生过两次、8-20 被人手工
-    export 修回来、8-21 又来一次 —— 三次都没有任何一层出过声。
-
-    ## 判据取哪一处
-
-    取 `sessions.git_worktree_path`：它在会话创建时被写死成绝对路径
-    （`sessions.py` / `revisions.py` 四处），是"数据当时被放在哪"的**证据**。
-    此前它被写入却从来没有任何代码读过 —— 一个问题两份真相源，其中一份没人
-    看，于是分叉时两边都不报错。这道闸让它变成承重的：
-
-        现算的根（判决，可以变） vs 记录的根（证据，不该被悄悄推翻）
-
-    两者不一致 = 有人在数据底下换了根。不是"降级服务"，是**停下来**：带着
-    错的根服务下去，就是一边给用户看空项目、一边在新地方建第二套数据。
-
-    ## 换根的合法出口
-
-    确实要搬（换机器、换盘、合并两处），走
-    `scripts/relocate_project_data.py` —— 它搬目录、`git worktree repair`、
-    并改写这一列。报错里直接给出这条命令，不让人只能去猜。
-
-    返回工作区索引暂不可读的项目。这些会话的路径仍要位于已配置的数据根内。
+    A recorded Git address can identify a preserved checkout even after the
+    conversation starts writing to primary. The catalogue owns that mapping.
+    Return projects whose catalogue is unreadable so only they stay offline.
     """
     from sqlalchemy import text
 
@@ -282,71 +249,80 @@ async def _refuse_to_serve_where_the_data_is_not() -> set[str]:
     from app.services.project_repository import get_project_repository
 
     repository = get_project_repository()
-    default_paths = []
-    stranded: dict[str, int] = {}
-    catalogues: dict[str, dict | None] = {}
+    by_project: dict[str, list[tuple[str, str]]] = {}
     for project_id, session_id, path in recorded:
-        project = repository.project_path(project_id)
-        if project_id not in catalogues:
-            try:
-                catalogues[project_id] = (
-                    repository.workspace_catalogue(project_id).read() if (project / ".git").is_dir() else {}
-                )
-            except WorkspaceCatalogueError:
-                logger.exception("Could not read the workspace catalogue for project %s", project_id)
-                catalogues[project_id] = None
+        by_project.setdefault(project_id, []).append((session_id, path))
 
-        recorded_path = Path(path).resolve()
-        if recorded_path == project.resolve():
-            continue
+    unavailable: set[str] = set()
+    stranded: dict[str, int] = {}
+    mismatched = []
+    for project_id, sessions in by_project.items():
+        project = repository.project_path(project_id)
+        catalogue = (
+            repository.workspace_catalogue(project_id) if (project / ".git").is_dir() else None
+        )
+        try:
+            data = catalogue.read() if catalogue else {}
+        except WorkspaceCatalogueError:
+            logger.exception("Could not read the workspace catalogue for project %s", project_id)
+            unavailable.add(project_id)
+            data = {}
+
         custom = repository.locations.custom_root(project_id)
-        catalogue = catalogues[project_id]
-        if catalogue is None:
-            known_raw = repository._project_worktrees(project_id, catalogue={}) if custom else configured_raw
-            if _is_under_root(
-                path, logical_root=_logical_path(known_raw), resolved_root=known_raw.resolve()
-            ):
-                continue
-        else:
-            binding = catalogue.get("sessions", {}).get(session_id, {})
-            workspace = catalogue.get("workspaces", {}).get(binding.get("workspace_id"))
-            if workspace:
-                project_wt_dir = repository._project_worktrees(project_id, catalogue=catalogue)
-                project_wt_under_configured = _is_under_root(
-                    project_wt_dir, logical_root=configured_logical, resolved_root=configured
-                )
-                under_configured_or_project = (
-                    bool(custom)
-                    or _is_under_root(
-                        path, logical_root=configured_logical, resolved_root=configured
-                    )
-                    or (
-                        project_wt_under_configured
-                        and _is_under_root(
-                            path,
-                            logical_root=_logical_path(project_wt_dir),
-                            resolved_root=project_wt_dir.resolve(),
-                        )
-                    )
-                )
-                if under_configured_or_project and recorded_path == Path(workspace["path"]).resolve():
-                    continue
-                # Catalogue-bound session does not match its registered workspace or root.
+        project_root = project.resolve()
+        if not data and custom is None:
+            # Old installations have no catalogue. An unreadable catalogue
+            # already quarantines that project. Still check the global root.
+            paths = [path for _, path in sessions if Path(path).resolve() != project_root]
+            for root, count in stranded_by_root(configured_raw, paths).items():
+                stranded[root] = stranded.get(root, 0) + count
+            continue
+
+        project_dir = repository._project_worktrees(project_id, catalogue=data)
+        # A junction may put the physical checkout outside the logical root.
+        # The project directory itself must still be anchored at this installation.
+        anchored = custom is not None or _is_under_root(
+            project_dir, logical_root=configured_logical, resolved_root=configured
+        )
+        project_logical = _logical_path(project_dir)
+        project_resolved = project_dir.resolve()
+        for session_id, path in sessions:
+            recorded_path = Path(path).resolve()
+            at_project = recorded_path == project_root
+            in_project = anchored and _is_under_root(
+                path, logical_root=project_logical, resolved_root=project_resolved
+            )
+            in_default = custom is None and _is_under_root(
+                path, logical_root=configured_logical, resolved_root=configured
+            )
+            if not (at_project or in_project or in_default):
                 root = str(_extract_worktree_root(Path(path)))
                 stranded[root] = stranded.get(root, 0) + 1
                 continue
-            # Pre-catalogue sessions retain their original worktree addresses.
-            if custom is None:
-                default_paths.append(path)
+
+            if data and catalogue is not None:
+                matches = (at_project or in_project) and catalogue.matches_recorded_worktree(
+                    data, session_id, recorded_path
+                )
+            elif not at_project and project_id not in unavailable:
+                # A chosen folder must identify the exact pre-adoption Git checkout.
+                expected = repository.session_path(project_id, session_id)
+                matches = recorded_path == expected.resolve()
+            else:
                 continue
-            if not catalogue and recorded_path == repository.session_path(project_id, session_id).resolve():
-                continue
-        root = str(_extract_worktree_root(Path(path)))
-        stranded[root] = stranded.get(root, 0) + 1
-    for root, count in stranded_by_root(configured_raw, default_paths).items():
-        stranded[root] = stranded.get(root, 0) + count
+            if not matches:
+                mismatched.append(f"{project_id}/{session_id}")
+
     if not stranded:
-        return {project_id for project_id, catalogue in catalogues.items() if catalogue is None}
+        if mismatched:
+            raise RuntimeError(in_both_languages({
+                "zh": "会话的 Git 工作区与项目登记和迁移记录不符，无法启动。"
+                      "请检查以下项目和会话的工作区索引，保留原目录。\n{sessions}",
+                "en": "Session worktree and project records disagree. "
+                      "Check the workspace catalogue for these projects and sessions. "
+                      "Keep the original directories.\n{sessions}",
+            }, sessions="\n".join(sorted(mismatched))))
+        return unavailable
 
     # 起不来的这一刻还没有界面（壳把日志尾巴弹成对话框）：两种语言整段各说一遍。
     raise RuntimeError(in_both_languages({

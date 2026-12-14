@@ -114,8 +114,11 @@ from app import launcher
 _ui, harness = launcher.prepare_the_environment()
 sys.path.insert(0, str(harness))
 from shared.lib import pdf_toolchain
+from shared.tools.library import latex
 
-print(json.dumps(asyncio.run(pdf_toolchain.measure()), ensure_ascii=False))
+# Do not let an installed MacTeX outside this probe's PATH mask a broken bundle.
+tools = latex.select_host_tools(path_only=True)
+print(json.dumps(asyncio.run(pdf_toolchain.measure(host_tools=tools)), ensure_ascii=False))
 """
 
 

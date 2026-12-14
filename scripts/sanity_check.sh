@@ -11,7 +11,7 @@
 #   4. LLM endpoint 通（quick chat ping）
 #   5. LAMMPS binary 存在（如果要跑 pipeline）
 #   6. pytest 全绿（不联网）
-#   7. orchestrator harness 能加载
+#   7. 节点 harness 能加载
 
 set -uo pipefail
 err=0
@@ -151,33 +151,26 @@ else
     fi
 fi
 
-# ── 6. pytest（不联网，快速）──────────────────────────────────────────
+# Use the exit status. Pytest reports both passed and failed counts on a mixed run.
 echo ""
-echo -e "${bold}[6/7] pytest 全套（不联网，~1.7s）${reset}"
-out=$(python -m pytest tests/ \
-    --ignore=tests/run_lammps_pipeline.py \
-    --ignore=tests/run_real_research.py \
-    --ignore=tests/smoke_real_llm.py \
-    --ignore=tests/smoke_quality_check_real_llm.py \
-    -q 2>&1 | tail -1)
-echo "  → $out"
-if echo "$out" | grep -qE "^\.+$|passed"; then
-    echo "  ✓ pytest 全绿"
+echo -e "${bold}[6/7] pytest tests/ cli/tests/${reset}"
+if python -m pytest tests/ cli/tests/ -q; then
+    echo "  ✓ 框架与 CLI 测试通过"
 else
-    echo -e "  ${red}❌ 测试有失败${reset}"
+    echo -e "  ${red}❌ pytest 执行失败${reset}"
     err=$((err+1))
 fi
 
-# ── 7. orchestrator harness ─────────────────────────────────────────────
+# ── 7. 节点 harness ─────────────────────────────────────────────
 echo ""
-echo -e "${bold}[7/7] orchestrator harness 加载${reset}"
+echo -e "${bold}[7/7] 节点 harness 加载${reset}"
 python - <<'PYEOF'
 import sys
 try:
     from core.bootstrap import bootstrap
     bootstrap()
-    from core.loader import load_harness
-    for n in ("_orchestrator", "_curator", "literature", "hypothesis", "analysis"):
+    from core.loader import list_harnesses, load_harness
+    for n in list_harnesses():
         h = load_harness(n)
         print(f"  ✓ {n}: {len(h.tools)} tools")
 except Exception as e:

@@ -2,7 +2,6 @@ import ast
 import asyncio
 import hashlib
 import json
-import pytest
 from pathlib import Path
 
 from core.state import State
@@ -28,7 +27,6 @@ def _save_frozen(state, artifact_type, name, content, metadata=None):
     return saved
 
 
-
 def test_phantom_citation_blocks_log_freeze_and_workflow_outcome(tmp_path: Path):
     state = _non_scientific_state(tmp_path)
     log_id = state.save_artifact(
@@ -45,7 +43,6 @@ def test_phantom_citation_blocks_log_freeze_and_workflow_outcome(tmp_path: Path)
     frozen = _freeze(state, log_id)
     assert frozen["status"] == "error"
     assert "citation_binding" in frozen["failed_checks"]
-
 
 
 def test_markdown_inconclusive_verdict_is_auditable():
@@ -509,16 +506,6 @@ def _supersede(state, artifact_id, reason):
     from nodes.experiment.tools.contract_audit import _supersede_closure_draft
     return asyncio.run(_supersede_closure_draft(
         state=state, artifact_id=artifact_id, reason=reason))
-
-
-@pytest.mark.skip(reason="v2 模型面：closure supersede 退出模型面（060 S1d）；v3 由 finish 一次生成三件套、重入只读回（test_060_s1d_natural_flows）")
-def test_duplicate_log_failure_names_supersede_tool_as_the_way_out(tmp_path: Path):
-    state = _non_scientific_state(tmp_path)
-    _non_scientific_log(state, "original")
-    _non_scientific_log(state, "mistake")
-    integrity = audit_experiment_log_integrity(state)
-    assert integrity["passed"] is False
-    assert "supersede_closure_draft" in integrity["reason"]
 
 
 def test_superseding_the_mistaken_draft_restores_one_canonical_log(tmp_path: Path):

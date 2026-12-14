@@ -15,7 +15,6 @@
 """
 from __future__ import annotations
 
-import pytest
 
 import json
 import re
@@ -297,19 +296,6 @@ def test_extraction_keeps_bare_hostnames_in_table_cells():
 
 
 # ── 装配与非阻断 ──────────────────────────────────────────────────────────
-
-
-@pytest.mark.skip(reason="v2 模型面：turn_one_briefing 退役；data_source_reachability_preflight 现直接列在 loop_hooks；v3 承接见 test_data_source_reachability_preflight_is_a_v3_loop_hook（同文件）")
-def test_hook_is_enabled_in_harness_loop_hooks():
-    """E-3 教训：只在 hooks.py 注册而不进 harness.yaml 的 loop_hooks 就是死代码。"""
-    config = yaml.safe_load(
-        (Path(__file__).resolve().parents[1] / "harness.yaml").read_text(encoding="utf-8")
-    )
-    # K11 起经 turn_one_briefing 合并注入（与其他开局提示拼成一条）。
-    from nodes.experiment import hooks as experiment_hooks
-
-    assert "turn_one_briefing" in config["loop_hooks"]
-    assert "data_source_reachability_preflight" in dict(experiment_hooks._TURN_ONE_BRIEFING_PARTS)
 
 
 def test_hook_observes_only_and_never_blocks_a_tool_call():

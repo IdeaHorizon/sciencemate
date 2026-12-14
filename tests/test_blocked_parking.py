@@ -114,27 +114,24 @@ def test_complete_is_still_terminal(tmp_path):
     assert st.hook_state.get("continuous_phase") == "complete"
 
 
-def test_long_probe_delay_is_interruptible(tmp_path):
-    """复查间隔以小时计 —— /stop 必须秒级生效，不能等到复查点。"""
-    import time
+def test_long_probe_delay_is_interruptible(tmp_path, monkeypatch):
+    """A stop during the first poll must prevent the scheduled recheck."""
+    from unittest.mock import Mock
 
     st = _state(tmp_path)
     cs = chat_mod.ChatState()
+    waits = []
 
-    async def _go():
-        async def _stop_soon():
-            await asyncio.sleep(0.3)
-            st.hook_state["continuous_phase"] = "aborted"
-        task = asyncio.ensure_future(_stop_soon())
-        t0 = time.time()
-        ok = await chat_mod._queue_continuous_followup(
-            st, cs, BLOCKED_REPLY, reason="turn_finished")
-        await task
-        return ok, time.time() - t0
+    async def stop_during_poll(delay):
+        assert not waits, "收到停止后还在等下一次复查"
+        waits.append(delay)
+        st.hook_state["continuous_phase"] = "aborted"
 
-    ok, elapsed = asyncio.run(_go())
-    assert ok is False, "/stop 后不许再排轮"
-    assert elapsed < 10, f"必须秒级中断，实际 {elapsed:.1f}s（复查间隔是 1800s）"
+    monkeypatch.setattr(chat_mod, "asyncio", Mock(wraps=asyncio, sleep=stop_during_poll))
+    queued = asyncio.run(chat_mod._queue_continuous_followup(
+        st, cs, BLOCKED_REPLY, reason="turn_finished"))
+    assert waits and 0 < waits[0] < chat_mod._BLOCKED_PROBE_BASE_S
+    assert not queued and cs.input_queue.empty()
 
 
 @pytest.mark.parametrize("text,detail", [
