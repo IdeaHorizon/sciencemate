@@ -369,11 +369,8 @@ class TaskContractLog:
         """
         from shared.lib import filelock
 
-        try:
-            with filelock.exclusive(self.tasks_dir / ".contract.lock"):
-                yield
-        except OSError as exc:
-            log.debug("task contract lock unavailable: %s", exc)
+        # Failure to lock must never turn CAS into an unprotected append.
+        with filelock.exclusive(self.tasks_dir / ".contract.lock"):
             yield
 
     def append(
@@ -418,6 +415,14 @@ class TaskContractLog:
         with self._lock():
             existing = self.revisions_for(uuid)
             parent = str(parent_revision_digest or "")
+            if selected is not None and selected.task.declaration:
+                # Replay a lost acceptance acknowledgment using the same task
+                # identity. A changed selection still goes through normal CAS.
+                for row in existing:
+                    if (row.parent_revision_digest == parent and row.planned_task == selected.as_dict()
+                            and row.digest == compute_digest(row.as_dict())
+                            and not any(r.parent_revision_digest == row.digest for r in existing)):
+                        return row
             if parent:
                 if not any(r.digest == parent for r in existing):
                     raise TaskContractError(
@@ -449,6 +454,8 @@ class TaskContractLog:
             }
             if selected is not None:
                 payload["planned_task"] = selected.as_dict()
+            elif intended_use == "confirmatory":
+                raise TaskContractError("Select the Analysis proposal and its prospective test")
             payload["digest"] = compute_digest(payload)
             payload["at"] = _now_iso()
             with self.path.open("a", encoding="utf-8") as fh:

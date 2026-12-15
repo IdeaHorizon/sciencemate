@@ -328,15 +328,16 @@ async def test_private_source_work_is_cancelled_with_search(monkeypatch):
     assert cancelled.is_set()
 
 
-def test_model_budget_does_not_expand_when_reading_candidate_pages():
+def test_each_page_is_bounded_and_candidates_after_120_remain_readable():
     state = SimpleNamespace(hook_state={})
     snapshot = {"query": "q", "search_id": "s", "diagnostics": {},
                 "papers": [{"doi": f"10.1/{i}", "title": str(i)} for i in range(160)]}
     for offset in range(0, 120, 30):
         page = academic_tool._page(state, snapshot, offset=offset, limit=30)
         assert len(page["papers"]) == 30
-    assert page["context_budget_remaining"] == 0 and page["next_offset"] is None
-    assert academic_tool._page(state, snapshot, offset=120)["papers"] == []
+    assert page["next_offset"] == 120
+    assert academic_tool._page(state, snapshot, offset=120)["papers"][0]["title"] == "120"
+    assert academic_tool._page(state, snapshot, offset=150)["next_offset"] is None
 
 
 @pytest.mark.asyncio
@@ -477,6 +478,7 @@ async def test_optional_query_planner_cannot_block_original_query_retrieval(prov
     result = await academic_search.run_literature_search({"query": query}, enabled_sources={"arxiv"})
     assert providers.queries[0][0] == query and result["papers"]
     assert result["strategy_diagnostics"]["direct_query"] is True
+    assert any("原词" in flag for flag in academic_tool._coverage(result))
     assert result["strategy_diagnostics"]["query_provenance"] == {
         "origin": "user_query", "query": query, "translation_performed": False}
     assert any(w["code"] == "query_plan_unavailable" for w in result["warnings"])

@@ -140,12 +140,17 @@ def write_grants_file(mapping: dict) -> None:
     """
     if not isinstance(mapping, dict):
         raise ValueError("grants 顶层必须是 {user_id: [grants]} 映射")
+    from core.offline_resources import SCOPED_KINDS, valid_entry
     for who, entries in mapping.items():
         if not isinstance(entries, list):
             raise ValueError(f"{who} 那一节必须是一个列表")
         for entry in entries:
-            if not isinstance(entry, dict) or not str(entry.get("kind", "")).strip():
+            if (not isinstance(entry, dict) or not isinstance(entry.get("kind"), str)
+                    or not entry["kind"].strip()):
                 raise ValueError(f"{who} 底下有一条没写 kind —— 那条钥匙开不了任何门")
+
+            if entry.get("kind") in SCOPED_KINDS and not valid_entry(entry):
+                raise ValueError(f"{who} 的来源授权缺少确切范围、资源或带时区的截止时间")
 
     import yaml
 
@@ -265,7 +270,10 @@ def snapshot(*, force: bool = False) -> tuple[list[Capability], str | None]:
     if not force and _cache is not None and now - _cache[0] < _CACHE_TTL_S:
         return _cache[1], _cache[2]
     grants, err = _load_grants()
-    caps = [_probe(g) for g in grants]
+    # Scoped grants must never be rendered across projects or cached
+    # past a revocation. The per-run inventory handles those separately.
+    from core.offline_resources import SCOPED_KINDS
+    caps = [_probe(g) for g in grants if str(g.get("kind")) not in SCOPED_KINDS]
     _cache = (now, caps, err)
     return caps, err
 

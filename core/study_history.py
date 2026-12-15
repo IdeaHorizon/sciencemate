@@ -34,6 +34,16 @@ def study_version(artifact_id: str, record: dict) -> dict:
                                  "protocol_source_path", "source_sha256")
                                 if meta.get(key)},
     }
+    if record.get("type") == "prospective_test" and matches:
+        try:
+            test = json.loads(body)
+        except ValueError:
+            test = None
+        if isinstance(test, dict):
+            observed["test_for_protocol"] = {key: test[key] for key in
+                ("prereg", "test_id", "test_scope", "analysis_rule", "prior_result_access",
+                 "prior_data_access", "prior_results", "registration_reference",
+                 "goal_sources", "goal_digest") if key in test}
     if record.get("type") == "research_plan":
         observed["plan_revision"] = meta.get("plan_revision") or {"kind": "unclassified"}
     return observed

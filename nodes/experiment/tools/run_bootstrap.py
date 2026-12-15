@@ -71,6 +71,16 @@ def derive_scope(state: Any) -> dict[str, Any]:
     result["task_assignment_kind"] = view.get("assignment_kind")
     result["input_witness"] = view["input_witness"]
     result["node_input_digest"] = view.get("node_input_digest")
+    from core.formal_study import wants_formal
+    if wants_formal(view["inputs"]) and not result.get("startup_blocker"):
+        from core.planned_task_proposal import ProposalPending
+        from .preflight import _selected_formal_test
+        try:
+            _selected_formal_test(state)
+        except ProposalPending as exc:
+            result.update(scope="scientific", scope_status="resolved", prereg_status="invalid",
+                          startup_blocker=_startup_blocker(exc.code, exc.detail),
+                          formal_input_authority="unavailable")
     if view["error"]:
         result["startup_blocker"] = _startup_blocker(**view["error"])
         result["formal_input_authority"] = "unavailable"
@@ -94,7 +104,8 @@ def _derive_scope_inputs(state: Any, inputs: dict[str, Any]) -> dict[str, Any]:
     scientific scope 加 typed startup blocker，而不是让 bootstrap 永久卡在
     initializing。省略 prereg 不构成 scientific 或 operation 的证据。
     """
-    legacy_keys = [key for key in ("prereg_artifact_id", "prereg_version") if key in inputs]
+    from core.formal_study import LEGACY_KEYS, REDISPATCH
+    legacy_keys = LEGACY_KEYS.intersection(inputs)
     typed_present = "prereg_assignment" in inputs
     if legacy_keys:
         status = "mixed_conflict" if typed_present else "legacy_unsupported"
@@ -102,6 +113,7 @@ def _derive_scope_inputs(state: Any, inputs: dict[str, Any]) -> dict[str, Any]:
         reason = ("typed prereg_assignment 不能与 legacy prereg_artifact_id / prereg_version 混用"
                   if typed_present else
                   "v3 只接受 typed prereg_assignment；legacy prereg_artifact_id / prereg_version 不受支持")
+        reason += ". " + REDISPATCH
         return {"scope": "scientific", "category": None, "scope_status": "resolved",
                 "scope_basis": "prereg_signal", "prereg_status": status,
                 "prereg_source": "mixed" if typed_present else "legacy", "prereg": None,

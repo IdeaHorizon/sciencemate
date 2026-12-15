@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from core.formal_study import LEGACY_KEYS, REDISPATCH, formal_binding, wants_formal
+from core.planned_task_proposal import ProposalPending
+from core.prereg_parameters import same_parameters
 
 
 # 执行阶段词表的唯一真相源：safe_run_bash / safe_execute_python / submit_job 的
@@ -34,7 +37,7 @@ def _register_prereg_dispatch_blocker(state: Any, *, kind: str, candidates: list
         "category": "other",
         "summary": "Experiment cannot select the frozen pre_registration for this run; only the orchestrator may declare it.",
         "evidence_paths": [],
-        "requested_action": "Re-dispatch experiment with node_inputs.prereg_artifact_id set to one listed frozen pre_registration artifact ID.",
+        "requested_action": REDISPATCH,
         "suggested_owner": "_orchestrator",
         "retryable_after_change": True,
         "prereg_candidates": candidates,
@@ -147,6 +150,14 @@ def compare_execution_parameters(
                 "reason": "v1 execution_params must contain scientific_params and optional runtime_params only",
                 "blocking_reasons": ["execution_params_structure_invalid"],
             }
+        if contract.get("declaration"):
+            extra = sorted(set(runtime_params) - set(declared_contract.get("runtime_params", {})))
+            if extra:
+                return {
+                    "passed": False, "reason": "Only registered runtime settings may vary during a formal test",
+                    "unexpected_runtime_parameters": extra,
+                    "blocking_reasons": ["execution_runtime_parameters_unregistered"],
+                }
         actual_params = scientific_params
     else:
         expected = contract.get("expected_params")
@@ -181,8 +192,12 @@ def compare_execution_parameters(
             "actual": actual_flat[key],
         }
         for key in expected_flat
-        if key in actual_flat and expected_flat[key] != actual_flat[key]
+        if key in actual_flat and not same_parameters(expected_flat[key], actual_flat[key])
     ]
+    # Flat names are useful diagnostics, never proof of JSON equality. A
+    # nested key, its dotted spelling and an omitted empty map are distinct.
+    if not missing and not unexpected and not mismatched and not same_parameters(expected, actual_params):
+        mismatched.append({"parameter": "<structure>", "expected": expected, "actual": actual_params})
     passed = not missing and not unexpected and not mismatched
     return {
         "passed": passed,
@@ -209,11 +224,73 @@ def compare_execution_parameters(
     }
 
 
+def _selected_formal_test(state, *, read_only_contract=None):
+    inputs = (getattr(state, "hook_state", None) or {}).get("node_inputs") or {}
+    if LEGACY_KEYS.intersection(inputs) and not getattr(state, "task_instance_uuid", None):
+        # Keep legacy non-formal runs readable. A pre-v3 accepted job may
+        # still need to build its toolchain. Never bind a new receipt here.
+        legacy_id = inputs.get("prereg_artifact_id")
+        if not (legacy_id and LEGACY_KEYS.intersection(inputs) == {"prereg_artifact_id"}
+                and "prereg_assignment" not in inputs and not wants_formal(inputs)):
+            raise ProposalPending("legacy_prereg_input_unsupported", REDISPATCH)
+        if read_only_contract is None:
+            from .run_bootstrap import load_run_authority
+            from .run_contract import resolve_run_acceptance, _receipt_prereg_assignment
+            accepted = resolve_run_acceptance(state, bind_if_absent=False)
+            assignment = _receipt_prereg_assignment(accepted.get("receipt"))
+            if (not load_run_authority(state) and accepted.get("passed")
+                    and assignment["kind"] == "bound"):
+                read_only_contract = {"prereg_artifact_id": assignment["artifact_id"]}
+        if not read_only_contract or read_only_contract.get("prereg_artifact_id") != legacy_id:
+            raise ProposalPending("legacy_prereg_input_unsupported", REDISPATCH)
+    binding = formal_binding(state)
+    if binding and LEGACY_KEYS.intersection(inputs):
+        raise ProposalPending("legacy_prereg_input_unsupported", REDISPATCH)
+    if binding is None and wants_formal(inputs):
+        raise ProposalPending("test_declaration_missing", REDISPATCH)
+    if binding is None and "prereg_assignment" in inputs and not getattr(state, "task_instance_uuid", None):
+        from .run_bootstrap import _derive_scope_inputs
+        scope = _derive_scope_inputs(state, inputs)
+        if blocker := scope.get("startup_blocker"):
+            raise ProposalPending(blocker["code"], blocker["reason"] + ". " + REDISPATCH)
+    return binding
+
+
+def formal_launch_block(state, execution_params, *, runner, command, workdir=None):
+    """Validate only formal launches. Preparations cannot become formal observations."""
+    if runner != "submit_job" and execution_params is None:
+        return None
+    try:
+        from .run_bootstrap import load_run_authority
+        recorded = load_run_authority(state)
+        if recorded and recorded.get("task_contract"):
+            from .task_input_view import audit_selected_task_binding
+            original = audit_selected_task_binding(state)
+            if not original["passed"]:
+                raise ProposalPending(original["status"], original["reason"])
+        binding = _selected_formal_test(state)
+        if binding is None:
+            return None
+        from core.study_feedback import check_dispatch, check_implementation
+        check_dispatch(state, binding)
+        comparison = compare_execution_parameters(binding, execution_params)
+        if not comparison["passed"]:
+            raise ProposalPending("formal_parameters_mismatch",
+                                  "Use execution_params.scientific_params from the adopted test. "
+                                  "For a different comparison, return the observations to Analysis.",
+                                  comparison=comparison)
+        check_implementation(state, binding, runner=runner, command=command, workdir=workdir)
+    except ProposalPending as exc:
+        return {"status": "error", "error": exc.detail, "error_code": exc.code,
+                "job_submitted": False, "payload_spawned": False, **exc.facts}
+    return None
+
+
 def audit_execution_contract(
     state: Any, execution_params: dict[str, Any] | None, *, stage: str,
     runner: str | None = None,
 ) -> dict[str, Any]:
-    """Authorize a primary simulation only when it exactly matches frozen prereg parameters."""
+    """Report parameter conformance independently of endpoint rank and job success."""
     try:
         try:
             from tools.run_contract import (
@@ -248,9 +325,7 @@ def audit_execution_contract(
             "reason": (
                 "本轮无法唯一确定 frozen pre_registration，已向 orchestrator 登记 blocker："
                 + "、".join(ambiguous)
-                + "。请保留已有工作并结束本轮；orchestrator 必须在重派时于 node_inputs 里加 "
-                  "prereg_artifact_id=\"<上面其中一个>\" 指名本轮的预注册；"
-                  "跨 session 继承的旧预注册不会自动失效，所以必须显式声明。"
+                + "。请保留已有工作并结束本轮。" + REDISPATCH
             ),
             "blocking_reasons": ["prereg_ambiguous"],
             "candidates": ambiguous,
@@ -273,11 +348,7 @@ def audit_execution_contract(
             "passed": False, "stage": normalized_stage, "applicable": True,
             "reason": (
                 "预注册有未冻结的修订草稿挂着，本轮没有合法的绑定版本：" + items
-                + "。二选一：① hypothesis 完成修订并 freeze_artifact 后重派；"
-                  "② orchestrator 显式声明本轮按旧冻结版跑 —— 重派时在 "
-                  "node_inputs 里同时给 prereg_artifact_id 和 "
-                  "prereg_version=<上面的冻结版号>。不声明就不跑，防止实验"
-                  "抢在修订落地前按旧承诺出结果。"
+                + "。请 Analysis 核对要采纳的冻结版本。" + REDISPATCH
             ),
             "blocking_reasons": ["prereg_amendment_pending"],
             "pending_amendments": pending,
@@ -287,11 +358,25 @@ def audit_execution_contract(
         return {
             "passed": False, "stage": normalized_stage, "applicable": True,
             "reason": (
-                "node_inputs.prereg_artifact_id 指向的预注册不存在或尚未冻结。"
-                "先确认它已 freeze，或改指一份已冻结的。"
+                "选定的预注册不存在或尚未冻结。" + REDISPATCH
             ),
             "blocking_reasons": ["declared_prereg_not_found"],
         }
+    try:
+        formal = _selected_formal_test(state, read_only_contract=contract)
+    except ProposalPending as exc:
+        _register_prereg_dispatch_blocker(state, kind=exc.code)
+        return {"passed": False, "stage": normalized_stage, "applicable": True,
+                "reason": exc.detail, "blocking_reasons": [exc.code]}
+    if formal:
+        return {"applicable": True, "stage": normalized_stage, "runner": runner,
+                "declaration": formal["declaration"], "test_id": formal["test_id"],
+                **compare_execution_parameters(formal, execution_params)}
+    if contract.get("prereg_assignment_invalid") or contract.get("prereg_version_invalid"):
+        _register_prereg_dispatch_blocker(state, kind="prereg_assignment_invalid")
+        return {"passed": False, "stage": normalized_stage, "applicable": True,
+                "reason": REDISPATCH, "blocking_reasons": ["prereg_assignment_invalid"]}
+
     # 这道门问的是"这趟有没有正式结论要交"——直接读那条声明，不再借道
     # analysis_eligible。副作用是被记过执行前提见证的运行也照样进参数等值审计：
     # 见证只记账、不豁免（owner 2026-09-11）。
@@ -394,18 +479,23 @@ def audit_experiment_preflight(
         elif contract.get("contract_source") == "declared_prereg_not_found":
             _register_prereg_dispatch_blocker(state, kind="declared_prereg_not_found", declared_id=str(contract.get("declared_prereg_id") or ""))
         try:
-            selected_prereg = state.read_artifact(selected_prereg_id) if selected_prereg_id else None
-        except Exception:
-            selected_prereg = None
-        selected_meta = (selected_prereg or {}).get("metadata") or {}
-        selected_ok = bool(selected_prereg and selected_meta.get("frozen"))
+            formal = _selected_formal_test(state, read_only_contract=contract)
+        except ProposalPending as exc:
+            formal = None
+            checks.append({"name": "formal_test", "passed": False, "blocking": True,
+                           "reason": exc.detail, "reason_code": exc.code})
+        # Resolve the chosen historical version, never a later draft head.
+        from core.study_history import pinned_protocol
+        selected_ok = bool(selected_prereg_id and pinned_protocol(state, {
+            "artifact_id": selected_prereg_id, "version": contract.get("prereg_version"),
+            "sha256": contract.get("prereg_content_hash")}))
         checks.append({
             "name": "declared_pre_registration",
             "passed": selected_ok,
             "blocking": False,
             "prereg_artifact_id": selected_prereg_id or None,
             "reason": ("declared frozen pre_registration is readable" if selected_ok else
-                       "no uniquely selected frozen pre_registration; declare prereg_artifact_id when multiple preregs exist"),
+                       "no uniquely selected frozen pre_registration. " + REDISPATCH),
         })
         role = contract.get("run_role")
         requested_stage = str(contract.get("stage") or "simulation").strip().lower()
@@ -415,7 +505,7 @@ def audit_experiment_preflight(
         # 身份义务,不由 caller 的 stage 决定（primary ⟹ scientific 已由 run_contract
         # 保证,operation 不得有 primary）。下方独立的 stage 合法性 check 保留不动
         # ——那是 C 类协议校验（值必须是 diagnostic/build/simulation）,不是科学门。
-        scientific_run = bool(role == "primary")
+        scientific_run = bool(formal or role == "primary")
         role_reason = run_role_non_applicability_reason(contract)
         checks[0]["blocking"] = scientific_run
         if not scientific_run and role_reason:
@@ -447,7 +537,7 @@ def audit_experiment_preflight(
                 "valid run roles are primary or secondary"
             ),
         })
-        expected = contract.get("expected_params")
+        expected = formal["scientific_params"] if formal else contract.get("expected_params")
         expected_ok = isinstance(expected, dict) and bool(expected)
         expected_check = {
             "name": "frozen_expected_params",
@@ -458,9 +548,9 @@ def audit_experiment_preflight(
             "reason": (
                 "non-primary run does not require frozen expected_params"
                 if not scientific_run else
-                "primary run has non-empty frozen expected_params"
+                "the selected test has committed scientific parameters"
                 if expected_ok else
-                "primary run requires non-empty frozen pre_registration metadata.expected_params"
+                "the selected test lacks committed scientific parameters"
             ),
         }
         if not scientific_run and role_reason:

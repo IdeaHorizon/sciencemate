@@ -90,7 +90,7 @@ async def test_late_or_mixed_samples_do_not_transfer_to_another_run(monkeypatch)
     assert await watch.notice(1, "r2", "a2", "en") is None
 
 
-async def test_preflight_from_worker_reaches_only_live_session_and_expires(monkeypatch):
+async def test_preflight_from_worker_reaches_only_live_session_and_expires(monkeypatch, db_session):
     manager = HarnessSessionManager()
     data = json.dumps(
         {"type": "progress", "request_id": "req", "experiment_notice_until": time.time() + 6}
@@ -120,7 +120,7 @@ async def test_preflight_from_worker_reaches_only_live_session_and_expires(monke
         sessions, "session_response", AsyncMock(return_value={"executionView": view})
     )
     monkeypatch.setattr(sessions.science_goals, "read_goal", AsyncMock(return_value=None))
-    result = await sessions.session_detail("p", "s", user=None, db=None)
+    result = await sessions.session_detail("p", "s", user=None, db=db_session)
     payload = ExecutionViewOut.model_validate(result["executionView"]).model_dump(by_alias=True)
     assert payload["resourceNotice"]["kind"] == "experiment"
     assert payload["resourceNotice"]["message"] == "这次实验可能会占用较多计算资源。"

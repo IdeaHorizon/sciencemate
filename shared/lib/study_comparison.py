@@ -31,7 +31,8 @@ def bind_comparison(state, comparison):
 def record_return(state, node_type, node_inputs, summary, dispatch_id, output_types):
     """Summary references are frozen in the child, before its return to Analysis."""
     comparison = (node_inputs or {}).get("study_comparison")
-    if (state.node_type != "analysis" or node_type not in {"experiment", "observation", "derivation"}
+    formal = node_type == "experiment" and bool((node_inputs or {}).get("formal_test"))
+    if ((state.node_type != "analysis" and not formal) or node_type not in {"experiment", "observation", "derivation"}
             or not comparison or not dispatch_id):
         return None
     outputs = []
@@ -44,10 +45,14 @@ def record_return(state, node_type, node_inputs, summary, dispatch_id, output_ty
                             "version": item["version"], "content_hash": item["content_hash"]})
         else:
             unversioned.append(item["id"])
-    receipt = {"dispatch_id": dispatch_id, "analysis_run_id": state.run_id,
+    receipt = {"dispatch_id": dispatch_id, "analysis_run_id": state.run_id if state.node_type == "analysis" else None,
                "child_node_type": node_type, "child_run_id": summary.get("run_id"),
                "child_status": summary.get("status") or "unknown", "comparison": comparison,
                "returned_artifacts": outputs, "unversioned_artifact_ids": unversioned,
                "note": "These are registered scientific outputs in the child catalog; other files remain in the child delivery. Inspect the evidence before interpreting this rule."}
-    state.hook_state.setdefault("returned_study_comparisons", {})[dispatch_id] = receipt
+    if formal:
+        from core.study_feedback import record_return as persist
+        receipt = persist(state, receipt)
+    if state.node_type == "analysis":
+        state.hook_state.setdefault("returned_study_comparisons", {})[dispatch_id] = receipt
     return receipt

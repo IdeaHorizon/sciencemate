@@ -380,6 +380,8 @@ def _child_environment(
     child_env = harness_subprocess_env(root, passthrough=(
         HARNESS_HOME_VARIABLE,
         "HARNESS_EXECUTOR", "HARNESS_ENFORCEMENT_POLICY",
+        "HARNESS_ASSIGNED_GPU_UUIDS", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES",
+        "CUDA_DEVICE_ORDER",
         "HARNESS_SANDBOX_CEILING", "HARNESS_SANDBOX_NAMESPACE",
         "HARNESS_SANDBOX_EGRESS_ALLOWLIST", "HARNESS_JOBS_ROOT",
     ))
@@ -715,6 +717,7 @@ class _SocketChannel(_WorkerChannel):
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._reader = reader
         self._writer = writer
+        self.observer_id = ""
 
     @property
     def usable(self) -> bool:
@@ -988,14 +991,20 @@ def terminal_result_on_disk(run: Run) -> tuple[dict | None, str]:
     放在这里而不是执行层：启动对账（`mark_orphaned_harness_runs`）判"无主"之前
     要先问一句"它是不是跑完了只是没人记账"，那一步在这个模块里。
     """
+    last = terminal_event_on_disk(run)
+    return (last["data"], str(last.get("request_id") or "")) if last else (None, "")
+
+
+def terminal_event_on_disk(run: Run, *, request_id: str = "") -> dict | None:
+    """Only a known RPC may claim an error, which could belong to a control call."""
     from app.services.session_event_log import read_events, registry_row
 
     lock_path = _session_lock_path(run.project_id, run.session_id)
     if lock_path is None:
-        return None, ""
+        return None
     events_path = str(registry_row(lock_path).get("events_path") or "").strip()
     if not events_path or not Path(events_path).is_file():
-        return None, ""
+        return None
     last: dict | None = None
     offset = 0
     while True:
@@ -1008,22 +1017,26 @@ def terminal_result_on_disk(run: Run) -> tuple[dict | None, str]:
             break
         offset = batch.offset
         for record in batch.events:
+            if request_id and record.get("request_id") != request_id:
+                continue
             if record.get("type") == "result" and isinstance(record.get("data"), dict):
                 last = record
+            elif request_id and record.get("type") == "error":
+                last = record
     if last is None:
-        return None, ""
+        return None
     created = run.created_at
     if created is not None and created.tzinfo is None:
         created = created.replace(tzinfo=UTC)
     try:
         emitted_at = datetime.fromisoformat(str(last.get("at") or ""))
     except ValueError:
-        return None, ""
+        return None
     if emitted_at.tzinfo is None:
         emitted_at = emitted_at.replace(tzinfo=UTC)
     if created is not None and emitted_at < created:
-        return None, ""
-    return _materialize_event_blobs(last["data"]), str(last.get("request_id") or "")
+        return None
+    return _materialize_event_blobs(last)
 
 
 def _materialize_event_blobs(value: Any) -> Any:
@@ -1155,7 +1168,8 @@ _GRACEFUL_EXIT_WAIT_S = 5.0
 _RELEASE_ACK_TIMEOUT_S = 2.0
 
 
-async def _say_hello(reader, writer, *, spawn_token: str, address: str) -> None:
+async def _say_hello(reader, writer, *, spawn_token: str, address: str,
+                     resume_observer_id: str = "") -> str:
     """报出身份并**等一句回执**。
 
     以前这一步只在 TCP 上做，而且是**单向**的：写完 hello 就当连上了，从不看
@@ -1171,7 +1185,10 @@ async def _say_hello(reader, writer, *, spawn_token: str, address: str) -> None:
     认不出就 `hello_rejected`：我们据此知道"这不是我们 spawn 的那个"，不必再
     反过来盘问它一次（同一个问题两处各问一遍，迟早分叉）。
     """
-    writer.write((json.dumps({"op": "hello", "spawn_token": spawn_token}) + "\n").encode())
+    hello = {"op": "hello", "spawn_token": spawn_token}
+    if resume_observer_id:
+        hello["resume_observer_id"] = resume_observer_id
+    writer.write((json.dumps(hello) + "\n").encode())
     await writer.drain()
     line = await asyncio.wait_for(reader.readline(), timeout=_HANDSHAKE_TIMEOUT_S)
     if not line:
@@ -1189,11 +1206,17 @@ async def _say_hello(reader, writer, *, spawn_token: str, address: str) -> None:
         writer.close()
         with suppress(Exception):
             await writer.wait_closed()
+        if isinstance(answer, dict) and answer.get("reason") == "observer_replaced":
+            raise HarnessSessionStaleError(
+                "A newer observer now owns the worker connection",
+                details={"worker_alive": True, "observer_replaced": True, "safe_to_resubmit": False},
+            )
         raise _ControlHandshakeRejected(
             f"Harness worker at {address} refused our identity "
             f"(spawn token {spawn_token[:8] or '<none>'}…): "
-            f"{str(answer.get('reason') or line[:200])}"
+            f"{str((answer.get('reason') if isinstance(answer, dict) else '') or line[:200])}"
         )
+    return str(answer.get("observer_id") or "")
 
 
 async def _connect_control_address(
@@ -1203,6 +1226,7 @@ async def _connect_control_address(
     timeout_seconds: float = 5.0,
     still_starting: Callable[[], bool] | None = None,
     handshake: bool = True,
+    resume_observer_id: str = "",
 ) -> _SocketChannel:
     """连上 worker 的命令面（unix socket 或 tcp 环回），等它绑好，**并核对它是谁**。
 
@@ -1242,9 +1266,13 @@ async def _connect_control_address(
                 reader, writer = await asyncio.open_unix_connection(
                     str(endpoint), limit=PROTOCOL_LINE_LIMIT_BYTES
                 )
+            channel = _SocketChannel(reader, writer)
             if handshake:
-                await _say_hello(reader, writer, spawn_token=spawn_token, address=address)
-            return _SocketChannel(reader, writer)
+                channel.observer_id = await _say_hello(
+                    reader, writer, spawn_token=spawn_token, address=address,
+                    resume_observer_id=resume_observer_id,
+                )
+            return channel
         except _ControlHandshakeRejected:
             # 连上了，但那头说"你不是 spawn 我的那个后端"。这不是"还没起来"，
             # 重试一万次都一样 —— 立刻抛，别把一次身份不符熬成 5 秒超时。
@@ -1402,6 +1430,10 @@ class _ProjectHarnessSession:
     @property
     def alive(self) -> bool:
         return not self.closed and self.worker.alive
+
+    @property
+    def observing_turn(self) -> bool:
+        return bool(self._conversation_request_id and self.channel.usable)
 
     @property
     def conversation_in_flight(self) -> bool:
@@ -1654,9 +1686,17 @@ class _ProjectHarnessSession:
                 # A process can exit between the liveness check and the write.
                 # Classify that same physical failure once; never replay the RPC.
                 raise await self._closed_control_error() from exc
-            return await self._await_terminal(
-                queue, terminal_types=terminal_types, timeout_seconds=timeout_seconds
-            )
+            try:
+                return await self._await_terminal(
+                    queue, terminal_types=terminal_types, timeout_seconds=timeout_seconds
+                )
+            except HarnessSessionError as exc:
+                # The request was written. Preserve its identity for collection
+                # in this server, exactly as adoption would in a fresh server.
+                if (conversation and timeout_seconds is None and self.alive
+                        and exc.details.get("worker_alive") and not exc.details.get("observer_replaced")):
+                    self.inflight_request_id = request_id
+                raise
 
     @asynccontextmanager
     async def _awaiting(
@@ -1704,7 +1744,7 @@ class _ProjectHarnessSession:
             while True:
                 event = await queue.get()
                 if event is self._EOF:
-                    if timeout_seconds is None and self.worker.alive and reconnects < 3:
+                    if conversation and timeout_seconds is None and self.alive and reconnects < 3:
                         reconnects += 1
                         if await self._reconnect_conversation(queue):
                             continue
@@ -1724,6 +1764,10 @@ class _ProjectHarnessSession:
                     if str(event.get("request_id") or "") != conversation_id:
                         continue
                 if event.get("type") == "error":
+                    # An explicit error for this RPC is a terminal, including
+                    # when recovered after a gap. The worker may remain alive.
+                    if conversation and self.inflight_request_id == conversation_id:
+                        self.inflight_request_id = ""
                     message = event.get("message") or event.get("error") or "Harness RPC failed"
                     # Carry the runtime's declared identity across, not just
                     # its prose. Dropping `code` here collapsed every distinct
@@ -1771,23 +1815,19 @@ class _ProjectHarnessSession:
                 details={"worker_alive": self.worker.alive, "safe_to_resubmit": False},
             ) from exc
 
-    async def _reconnect_conversation(self, queue: asyncio.Queue) -> bool:
-        """Repair this transport without replaying an RPC or replacing its worker.
+    async def _repair_channel(self) -> dict | None:
+        """Replace only the channel of this observer on this worker generation."""
+        from app.services.session_event_log import registry_row
 
-        The existing operation claim remains held. Registering the reader before
-        replay closes the socket/file gap; ingestion and terminal delivery retain
-        their existing source/request identities.
-        """
-        from app.services.session_event_log import read_events, registry_row
-
+        if not self.alive:
+            return None
         lock_path = _session_lock_path(self.project_id, self.session_id)
         if lock_path is None:
-            return False
+            return None
         row = registry_row(lock_path)
         if (row.get("pid") != (self.process.pid if self.process is not None else self.worker.pid)
-                or row.get("spawn_token") != self.spawn_token
-                or not self.spawn_token):
-            return False
+                or row.get("spawn_token") != self.spawn_token or not self.spawn_token):
+            return None
         self.channel.close()
         try:
             channel = await _connect_control_address(
@@ -1795,10 +1835,28 @@ class _ProjectHarnessSession:
                 spawn_token=self.spawn_token,
                 timeout_seconds=3.0,
                 handshake=int(row.get("protocol_version") or 1) >= 2,
+                resume_observer_id=getattr(self.channel, "observer_id", ""),
             )
+        except HarnessSessionStaleError:
+            # A different server performed an explicit adoption. Do not evict
+            # it with a fresh hello, consume its result or stop the worker.
+            await self.detach()
+            raise
         except (OSError, HarnessSessionError):
-            return False
+            return None
+        if not self.alive:
+            channel.close()
+            return None
         self.channel = channel
+        return row
+
+    async def _reconnect_conversation(self, queue: asyncio.Queue) -> bool:
+        """Repair an in-flight RPC without ever sending its command again."""
+        from app.services.session_event_log import read_events
+
+        row = await self._repair_channel()
+        if not row:
+            return False
         self._ensure_reader()
         events_path = str(row.get("events_path") or "")
         offset = 0
@@ -1825,7 +1883,7 @@ class _ProjectHarnessSession:
         request_id: str,
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
-        before_wait: Callable[[], Awaitable[None]] | None = None,
+        before_wait: Callable[[], Awaitable[dict | None]] | None = None,
     ) -> dict:
         """接回**别的后端**发出去、此刻仍在飞的那一轮（P0-4 另一半，issue #785）。
 
@@ -1839,16 +1897,24 @@ class _ProjectHarnessSession:
         同时只能有一个观察者，生命周期由调用方的 `claim()` 持有。
         观察者失败或取消后可以接回同一 RPC，不再维护一份永久的“曾接回”集合。
         """
-        if not self.alive or not getattr(self.channel, "usable", False):
+        if not self.alive:
             raise HarnessSessionStaleError("The project Harness process is no longer alive")
+        if not getattr(self.channel, "usable", False):
+            # A previous collector may have exhausted its short socket retries.
+            # Re-observing a closed channel otherwise loops forever on stale.
+            await self._cancel(self._reader)
+            if not await self._repair_channel():
+                raise HarnessSessionStaleError(
+                    "Cannot yet reconnect to the existing worker",
+                    details={"worker_alive": self.alive, "safe_to_resubmit": False},
+                )
         async with self._awaiting(
             request_id, on_progress, on_protocol_event, conversation=True
         ) as queue:
-            if before_wait is not None:
-                await before_wait()
-            terminal = await self._await_terminal(
-                queue, terminal_types={"result"}, timeout_seconds=None
-            )
+            recovered = await before_wait() if before_wait is not None else None
+            if recovered is not None:
+                queue.put_nowait(recovered)
+            terminal = await self._await_terminal(queue, terminal_types={"result"}, timeout_seconds=None)
         result = terminal.get("data")
         if not isinstance(result, dict):
             raise HarnessSessionError("Harness turn result is missing data")
@@ -2159,6 +2225,10 @@ class _ProjectHarnessSession:
                 timeout_seconds=None,
             )
         except BaseException as exc:
+            if getattr(exc, "details", {}).get("worker_alive"):
+                # A delivered answer may already have been consumed. Only the
+                # worker can re-establish the current question on recovery.
+                raise
             current = (current_pause_result(getattr(exc, "details", None))
                        if getattr(exc, "code", "") == "pause_conflict" else None)
             if current is not None:
@@ -2657,7 +2727,7 @@ class HarnessSessionManager:
         request_id: str,
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
-        before_wait: Callable[[], Awaitable[None]] | None = None,
+        before_wait: Callable[[], Awaitable[dict | None]] | None = None,
     ) -> dict:
         """接回一个别的后端发出去、此刻仍在飞的那一轮（#785）。
 
@@ -2710,6 +2780,12 @@ class HarnessSessionManager:
         """
         session = self._sessions.get(self._key(project_id, session_id))
         return bool(session and session.alive)
+
+    def observer_for(self, project_id: str, session_id: str, run_id: str):
+        session = self._sessions.get(self._key(project_id, session_id))
+        if session and session.alive and session.binding and session.binding.run_id == run_id:
+            return session
+        return None
 
     def owns_request(self, project_id: str, session_id: str, run_id: str, request_id: str) -> bool:
         """Positive ownership of this exact RPC, independent of its observer."""
@@ -2817,7 +2893,7 @@ class HarnessSessionManager:
         不在我们手里，一次正跑着几小时研究的会话会被判成空闲 → 绑定不同 →
         respawn → terminate 掉一次真研究。一个问题一个真相源。
         """
-        if session.conversation_in_flight:
+        if session.conversation_in_flight or getattr(session, "inflight_request_id", ""):
             return True
         activity = read_worker_activity(project_id, session_id)
         return bool(activity and activity.occupied)
@@ -2936,6 +3012,7 @@ class HarnessSessionManager:
                 attempt_id=str(replacement.id),
                 run_id=source.run_id,
                 mounts=source.mounts,
+                resource_writes=source.resource_writes,
                 image_id=source.image_id,
                 ceiling=source.ceiling,
                 network_mode=source.network_mode,
@@ -3737,7 +3814,7 @@ def read_worker_activity(project_id: str, session_id: str):
         # 解析规则走契约（格式只有一份定义）。这里可以依赖它：没有活动文件
         # 时本来就返回 None，契约不可用时退回同一个答案，行为一致。
         activity = worker_activity().read_activity(path)
-    except HarnessContractUnavailable:
+    except (HarnessContractUnavailable, ValueError, TypeError, OverflowError):
         return None
     return activity if activity.present else None
 

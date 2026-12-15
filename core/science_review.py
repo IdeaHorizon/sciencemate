@@ -51,6 +51,13 @@ and contradictions between the evidence and the current manuscript. If even
 success adds little, revise the proposal within the original question. Change
 only the plan for a missing control. Preserve unaffected tests. Change only
 the manuscript for a reporting error. Never optimize for significance.
+Check the original request and amendments against each affected question,
+endpoint, comparison and deliverable. Never silently relax a user constraint.
+Separate method revisions from changes of mandate. A formal comparison with
+missing verification, unresolved Analysis judgment or noncomparable final
+measurements may inform limitations or exploratory findings only. A valid null
+effect is a result. When a citation could reverse a novelty claim, request
+targeted follow-up or narrow the claim to the evidence actually checked.
 Use the host's evidence and cite the specific observation that changes the
 decision. A claim in the last answer is not an independent observation.
 If route_review is true, two rounds produced no new evidence. Compare the failed

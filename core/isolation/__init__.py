@@ -230,6 +230,8 @@ class CommandSpec:
     capabilities: frozenset[str] = frozenset()
     ephemeral: bool = False
     private_cache: bool = False
+    # Physical NVIDIA device minors from the job lease, never user ordinals.
+    gpu_minors: tuple[int, ...] = ()
 
     @property
     def persistent_cache(self) -> bool:
@@ -255,6 +257,16 @@ class CommandSpec:
                 f"unknown capabilities {sorted(caps - CAPABILITIES)}; "
                 f"valid values: {', '.join(sorted(CAPABILITIES))}")
         object.__setattr__(self, "capabilities", caps)
+        if (bool(self.gpu_minors) != ("gpu_runtime" in caps)
+                or any(type(i) is not int or i < 0 for i in self.gpu_minors)
+                or len(set(self.gpu_minors)) != len(self.gpu_minors)
+                or (self.gpu_minors and (self.ephemeral or self.network_access))):
+            raise IsolationContractError("GPU capability requires an exact device set for an offline job")
+        if not self.gpu_minors:
+            # Environment hints cannot enforce a grant, but a CPU command
+            # must not even advertise a device, including legacy adapters.
+            from core.gpu import HIDDEN
+            object.__setattr__(self, "environment", {**(self.environment or {}), **HIDDEN})
 
 
 @runtime_checkable
@@ -359,6 +371,7 @@ def enforcement_record(backend: Backend) -> EnforcementRecord:
         extras={
             "net_scope": net_scope,
             "write_boundary_scope": write_scope,
+            "gpu_device_scope": getattr(backend, "gpu_device_scope", None),
             "job_loopback": job_loopback,
             # 这台机器的 PID 1 会不会收割孤儿僵尸（#1085 B）。受管作业的
             # supervisor 是双 fork 出来的孤儿，框架里没有进程能对它 waitpid，

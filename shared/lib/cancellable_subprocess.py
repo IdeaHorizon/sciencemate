@@ -360,14 +360,8 @@ async def spawn_and_wait(
             sandbox_cwd = str(first if first.is_dir() else first.parent)
         limits = sandbox_limits or _sandbox.SandboxLimits()
         limits = dataclasses.replace(limits, walltime_seconds=max(1, math.ceil(timeout)))
-        # GPU（#893 阶段 1）：这个 run 批到了卡，就只看得见那几张、墙为 CUDA 开口；
-        # 没批就一张都不给看。分配与记账在 core.gpu，授权在 core.capability_grants。
-        from core import gpu as _gpu
-        from core.capability_grants import gpu_lease
-
-        lease = gpu_lease(state)
-        sandbox_environment = {**(sandbox_environment or {}),
-                               **(lease.env() if lease is not None else _gpu.HIDDEN)}
+        # Synchronous commands have no device request. Only a managed GPU
+        # job can consume the run's GPU approval.
         try:
             backend = _isolation.select_backend()
             backend_name = getattr(backend, "name", None)
@@ -383,7 +377,6 @@ async def spawn_and_wait(
                 # Only framework-built acquisition commands set this; regular
                 # model commands are permanently networkless.
                 network_access=bool(network_access),
-                capabilities=frozenset({"gpu_runtime"}) if lease is not None else frozenset(),
                 ephemeral=bool(sandbox_ephemeral),
                 private_cache=sandbox_private_cache,
             )

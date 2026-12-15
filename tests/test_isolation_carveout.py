@@ -452,7 +452,7 @@ def test_allow_list_reports_the_gap_instead_of_pretending(tmp_path: Path):
     allowed, honored, why = layers.allow_list(budget=5)
     assert honored is False
     assert "allow-rules" in why
-    assert allowed == layers.writable, "没兑现时应放行整个根（可用性优先），但要说出来"
+    assert allowed == (), "超预算不能把包含只读资源的整个根放行"
 
 
 def test_the_write_face_never_contains_the_shared_tmp(tmp_path: Path):

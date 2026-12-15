@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from core.formal_study import LEGACY_KEYS, REDISPATCH
 from core.prereg_parameters import declared_execution_contract, valid_execution_contract
 from core.tool_registry import ToolDefinition, register_tool
 from shared.lib.filelock import exclusive
@@ -235,7 +236,7 @@ def _receipt_prereg_assignment(receipt: Any) -> dict[str, Any]:
 def _normalized_prereg_version_input(
     value: Any,
 ) -> tuple[int | None, dict[str, Any] | None]:
-    """Normalize the model-facing exact-version selector without weakening it."""
+    """Read a legacy exact-version selector without recommending it to new callers."""
     if value is None:
         return None, None
     if type(value) is int and value >= 1:
@@ -253,10 +254,7 @@ def _normalized_prereg_version_input(
                 pass
     return None, {
         "provided_type": type(value).__name__,
-        "reason": (
-            "invalid prereg_version: expected null/blank, a positive integer, "
-            "an integer-valued positive float, or a positive integer string"
-        ),
+        "reason": "Invalid historical prereg_version. " + REDISPATCH,
     }
 
 
@@ -1490,9 +1488,8 @@ def load_run_contract(state: Any) -> dict[str, Any]:
     # 是 hook_state['run_contract']，但全仓没有任何地方写过那个键 —— 正路是条
     # 死支，于是永远走兜底猜测。
     #
-    # 现在：node_inputs.prereg_assignment 或 legacy prereg_artifact_id（executor
-    # 已把 node_inputs 落进 hook_state）= 权威声明。没声明始终是 pending；
-    # catalog 仅作为 non-authorizing observation 回传给调度方。
+    # 新派发读取选定的 Core 任务或 typed prereg_assignment。此处仍可解析
+    # 旧记录以复核历史收据，不能由这些字段生成验证性身份。未声明即 pending。
     hook_state = getattr(state, "hook_state", {}) or {}
     node_declared_id = ""
     declared_stage = ""
@@ -1530,12 +1527,9 @@ def load_run_contract(state: Any) -> dict[str, Any]:
                     "pending prereg assignment is represented only by an omitted "
                     "field; callers may provide only bound or none"
                 )
-            if node_declared_id or "prereg_version" in node_inputs:
+            if LEGACY_KEYS.intersection(node_inputs):
                 input_assignment = None
-                input_assignment_error = (
-                    "prereg_assignment cannot be combined with legacy "
-                    "prereg_artifact_id/prereg_version"
-                )
+                input_assignment_error = "prereg_assignment cannot be combined with legacy selectors. " + REDISPATCH
             elif input_assignment and input_assignment["kind"] == "bound":
                 node_declared_id = str(input_assignment["artifact_id"])
                 node_declared_version = int(input_assignment["version"])
@@ -1550,7 +1544,7 @@ def load_run_contract(state: Any) -> dict[str, Any]:
             if node_declared_version is not None and not node_declared_id:
                 node_declared_version_invalid = {
                     "provided_type": type(raw_version).__name__,
-                    "reason": "prereg_version requires prereg_artifact_id",
+                    "reason": "Incomplete historical protocol identity. " + REDISPATCH,
                 }
     forwarded_ids = {
         str(item)
@@ -1612,7 +1606,7 @@ def load_run_contract(state: Any) -> dict[str, Any]:
     #   head 已冻结          → 正常候选，绑 head 版本
     #   head 是未冻结修订稿  → **不许静默退回旧冻结版**（那是"赶在修订落地前
     #     抢跑一轮"的作弊窗口）。fail-loud：要么冻结修订稿再派发，要么调度方
-    #     显式 node_inputs.prereg_version=<旧冻结版号> 声明本轮按旧版跑。
+    #     精确选择已经采纳的任务合同，按其引用的冻结版本执行。
     #   从未冻结过           → 不是候选（草稿的声明不作数）
     frozen: list[tuple[str, dict[str, Any]]] = []          # (id, bound metadata)
     bound_versions: dict[str, tuple[int, str]] = {}        # id -> (version, content_hash)
@@ -2151,8 +2145,7 @@ def observe_current_prereg_binding_witness(state: Any) -> dict[str, Any]:
             )
             if (
                 assignment_error is not None
-                or declared_id
-                or "prereg_version" in node_inputs
+                or LEGACY_KEYS.intersection(node_inputs)
                 or (
                     isinstance(node_inputs.get("prereg_assignment"), dict)
                     and "source" in node_inputs["prereg_assignment"]
@@ -2198,11 +2191,7 @@ def observe_current_prereg_binding_witness(state: Any) -> dict[str, Any]:
                     "passed": False,
                     "status": "prereg_version_invalid",
                     "binding": None,
-                    "reason": (
-                        "live prereg witness requires prereg_version to be a "
-                        "positive integer (or integer string) paired with "
-                        "prereg_artifact_id; null means no exact version selector"
-                    ),
+                    "reason": "Invalid historical protocol selection. " + REDISPATCH,
                 }
     forwarded_ids = {
         str(item)

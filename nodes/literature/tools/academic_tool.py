@@ -2,68 +2,122 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
+import re
+import uuid
+from collections import Counter
+from pathlib import Path
 from typing import Any
 
+from core.kb_history import atomic_write
 from core.tool_request import reserve_keys, reserved_keys
+from shared.contrib.literature_identity import PublicationIdentityIndex, paper_identity
 
 from . import academic_search
 
 PER_CALL = 30
-PER_RUN = 120
-POOL_KEY = "_literature_academic_candidates"
 SEEN_KEY = "_literature_model_paper_keys"
+POOL_KEY = "_literature_academic_candidates"
 
 
-def identity(paper: dict) -> str:
-    return str(paper.get("doi") or "").strip().lower() or "title:" + " ".join(
-        str(paper.get("title") or "").casefold().split()
-    )
+def _save(state, snapshot):
+    if state is None:
+        return
+    if getattr(state, "root", None):
+        path = Path(state.root) / "literature-candidates" / (snapshot["search_id"] + ".json")
+        atomic_write(path, json.dumps(snapshot, ensure_ascii=False).encode())
+    else:
+        state.hook_state.setdefault(POOL_KEY, {})[snapshot["search_id"]] = snapshot
 
 
-def _page(state, snapshot: dict, *, offset: int = 0, limit: int = 20) -> dict:
-    seen = reserved_keys(state, SEEN_KEY)
-    budget = max(0, PER_RUN - len(seen))
-    papers, cursor, overlap = [], offset, []
+def _load(state, search_id):
+    if state is None or not isinstance(search_id, str):
+        return None
+    # Only generated IDs may become path components. Earlier runs kept in-memory pools.
+    if getattr(state, "root", None) and re.fullmatch(r"[a-f0-9]{32}", search_id):
+        path = Path(state.root) / "literature-candidates" / (search_id + ".json")
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    return state.hook_state.get(POOL_KEY, {}).get(search_id)
+
+
+def _coverage(diagnostics):
+    strategy = diagnostics.get("strategy_diagnostics") or {}
+    flags = []
+    if (strategy.get("direct_query") or str(strategy.get("status", "")).startswith("fallback")
+            or (strategy.get("query_provenance") or {}).get("translation_performed") is False):
+        reason = strategy.get("planner_status") or strategy.get("planning_warning") or strategy.get("status") or "direct_query"
+        request_status = strategy.get("translation_request_status")
+        if request_status and request_status != reason:
+            reason = f"{reason}, {request_status}"
+        flags.append(f"使用原词检索，未扩展或翻译（{reason}）。未覆盖的方向需分别补查。")
+    unavailable = diagnostics.get("unavailable_sources") or []
+    if unavailable:
+        flags.append("本轮来源未完成：" + ", ".join(unavailable))
+    warning_codes = sorted({str(w.get("code")) for w in diagnostics.get("warnings") or []
+                            if isinstance(w, dict) and w.get("code")})
+    if warning_codes:
+        flags.append("来源提示：" + ", ".join(warning_codes[:8]))
+    sources = [k for k, v in (diagnostics.get("source_counts") or {}).items() if v]
+    if len(sources) == 1:
+        flags.append("候选仅来自 " + sources[0])
+    return flags
+
+
+def _page(state, snapshot: dict, *, offset: int | None = 0, limit: int = 20, detail=False) -> dict:
+    """Keep source ranks stable. Only implicit continuation skips prior deliveries."""
     candidates = snapshot["papers"]
-    while cursor < len(candidates) and len(papers) < min(PER_CALL, limit) and budget:
-        paper = candidates[cursor]
+    diagnostics = snapshot["diagnostics"]
+    seen = reserved_keys(state, SEEN_KEY)
+    delivered = set(state.hook_state.get(SEEN_KEY, ())) if state else set()
+    cursor = max(0, offset or 0)
+    projected, repeated = [], []
+    count = 1 if detail else min(PER_CALL, max(1, limit))
+    while cursor < len(candidates) and len(projected) < count:
+        index = cursor
         cursor += 1
-        key = identity(paper)
-        if key in seen:
-            if len(overlap) < 5:
-                overlap.append(paper)
+        item = dict(candidates[index])
+        key = paper_identity(item)
+        # A fresh search can promote an earlier hit. Explicit ranks (including
+        # detail reads) must never shift because another query delivered a paper.
+        if offset is None and not detail and key in seen:
             continue
-        papers.append(paper)
+        if key in delivered:
+            repeated.append(index)
         seen.add(key)
-        budget -= 1
-    fallback = not papers and bool(overlap)
-    if fallback:
-        papers = overlap[:min(5, limit)]
-    reserve_keys(state, SEEN_KEY, seen)
-    projected = []
-    for paper in papers:
-        item = dict(paper)
-        authors = item.get("authors") or []
-        item["authors"] = ", ".join(authors[:5]) if isinstance(authors, list) else authors
-        item["abstract"] = str(item.get("abstract") or "")[:500]
-        item["quality_score"] = item.get("score") if item.get("score_breakdown") else None
-        item["score_status"] = "scored" if item.get("score_breakdown") else "not_scored"
+        item["candidate_index"] = index
+        item["quality_score"] = item.get("quality_score", item.get("score")) if item.get("score_breakdown") else None
+        item["score_status"] = "scored" if item["quality_score"] is not None else "not_scored"
         projected.append(item)
+    reserve_keys(state, SEEN_KEY, seen)
+    counts = Counter(str(p.get("source") or "<empty>").split("/", 1)[0].lower() for p in projected)
     return {
-        "status": "success", "query": snapshot["query"], "papers": projected,
-        "total": len(projected), "candidate_count": len(candidates),
-        "search_id": snapshot["search_id"],
-        "next_offset": cursor if cursor < len(candidates) and budget else None,
-        "context_budget_remaining": budget,
-        "candidate_truncated_for_context": len(candidates) > len(projected),
-        "model_visible_per_call_limit": PER_CALL, "model_visible_per_run_limit": PER_RUN,
-        "dedup_fallback_used": fallback, "dedup_fallback_count": len(projected) if fallback else 0,
-        "run_level_dedup_applied": state is not None,
-        "returned_sources": sorted({str(p.get("source") or "").split("/", 1)[0] for p in projected}),
-        **snapshot["diagnostics"],
+        **diagnostics,
+        "status": "success", "search_id": snapshot["search_id"], "query": snapshot["query"],
+        "offset": projected[0]["candidate_index"] if projected else cursor,
+        "next_offset": cursor if cursor < len(candidates) else None, "candidate_count": len(candidates),
+        "coverage": _coverage(diagnostics), "previously_delivered": repeated,
+        "total": len(projected), "papers": projected, "detail": detail,
+        "candidate_truncated_for_context": cursor < len(candidates),
+        "returned_source_counts": dict(counts),
+        "returned_sources": sorted(key for key in counts if key != "<empty>"),
     }
+
+
+def first_page(state, query, papers, diagnostics, limit, **extra):
+    identities = PublicationIdentityIndex()
+    unique = []
+    for paper in papers:
+        if identities.find(paper) is None:
+            unique.append(paper)
+            identities.remember(paper)
+    diagnostics = dict(diagnostics)
+    if not diagnostics.get("source_counts"):
+        diagnostics["source_counts"] = dict(Counter(p["source"] for p in unique if p.get("source")))
+    snapshot = {"search_id": uuid.uuid4().hex, "query": query, "papers": unique,
+                "diagnostics": diagnostics, **extra}
+    _save(state, snapshot)
+    return _page(state, snapshot, limit=limit)
 
 
 async def search(state, query: str, max_results: int = 20, year_from: int | None = None, **options: Any) -> dict:
@@ -121,7 +175,6 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
             except (TypeError, ValueError):
                 return True
         papers = [p for p in papers if within_year(p)]
-    search_id = hashlib.sha256(json.dumps([query, sorted(sources), year_from, include_school], ensure_ascii=False).encode()).hexdigest()[:20]
     diagnostics = {key: result.get(key) for key in (
         "search_plan", "decomposed_queries", "requested_sources", "attempted_sources", "unavailable_sources",
         "source_counts", "warnings", "timings", "strategy_diagnostics", "excluded_low_relevance",
@@ -144,21 +197,16 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
     for paper in papers:
         source = str(paper.get("source") or "")
         diagnostics["source_counts"][source] = diagnostics["source_counts"].get(source, 0) + 1
+    diagnostics["public_candidate_count_before_admission"] = result.get("candidate_count")
     diagnostics["requested_query_mode"] = "question"
     diagnostics["query_result_cache_used"] = False
-    snapshot = {"search_id": search_id, "query": query, "papers": papers, "diagnostics": diagnostics,
-                "public_and_school": public_and_school["papers"], "year_from": year_from}
-    if state:
-        pools = state.hook_state.setdefault(POOL_KEY, {})
-        pools[search_id] = snapshot
-        while len(pools) > 8:
-            del pools[next(iter(pools))]
-    return _page(state, snapshot, limit=min(30, max(1, max_results)))
+    return first_page(state, query, papers, diagnostics, max(1, max_results),
+                      public_and_school=public_and_school["papers"], year_from=year_from)
 
 
-async def read_candidates(state, search_id: str, offset: int = 0, limit: int = 20,
-                          refresh_sources: bool = False, **_) -> dict:
-    snapshot = state.hook_state.get(POOL_KEY, {}).get(search_id) if state else None
+async def read_candidates(state, search_id: str, offset: int | None = None, limit: int = 20,
+                          refresh_sources: bool = False, detail: bool = False, **_) -> dict:
+    snapshot = _load(state, search_id)
     if snapshot is None:
         return {"status": "error", "error": "当前运行没有这次检索的候选，请先调用 search_papers。"}
     if refresh_sources:
@@ -180,20 +228,35 @@ async def read_candidates(state, search_id: str, offset: int = 0, limit: int = 2
                         except (TypeError, ValueError):
                             return True
                     papers = [p for p in papers if in_range(p)]
-                snapshot["papers"] = papers
+                # Keep issued candidate offsets stable when a slow source completes.
+                existing = PublicationIdentityIndex()
+                ordered = snapshot["papers"]
+                previous_length = len(ordered)
+                for old in ordered:
+                    existing.remember(old)
+                for paper in papers:
+                    previous = existing.find(paper)
+                    if previous is None:
+                        ordered.append(paper)
+                        existing.remember(paper)
+                    else:
+                        previous.update(paper)
+                        existing.remember(previous)
+                if len(ordered) > previous_length and not detail:
+                    # This explicit refresh returns the newly appended batch. Earlier
+                    # offsets remain valid when the caller returns to its prior page.
+                    offset = previous_length
                 diagnostics["platform_sources"]["cnki"]["jobs"] = [
                     {k: job.get(k) for k in ("id", "query", "state", "count", "detail")} for job in results]
                 if all(job.get("state") == "completed" for job in results):
                     diagnostics["warnings"] = [w for w in diagnostics.get("warnings", []) if w.get("code") != "cnki_pending"]
                 diagnostics["source_counts"] = {}
-                for paper in papers:
+                for paper in ordered:
                     source = str(paper.get("source") or "")
                     diagnostics["source_counts"][source] = diagnostics["source_counts"].get(source, 0) + 1
-                # New CNKI rows alter the federated order. Re-scan from the front;
-                # run-level identity tracking skips already seen candidates.
-                offset = 0
             else:
                 diagnostics["warnings"] = [w for w in diagnostics.get("warnings", []) if w.get("code") != "cnki_refresh_failed"]
                 diagnostics["warnings"].append({"code": "cnki_refresh_failed", "sources": ["cnki"],
                     "detail": "本次无法读取知网任务的新进度，已保留此前结果。"})
-    return _page(state, snapshot, offset=max(0, offset), limit=min(30, max(1, limit)))
+        _save(state, snapshot)
+    return _page(state, snapshot, offset=offset, limit=limit, detail=detail)

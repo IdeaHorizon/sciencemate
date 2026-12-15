@@ -208,8 +208,8 @@ def _local(state, packages, commands, refresh):
         project={
             "materials": [r.path for r in files if r.present][:32],
             "mounts": {
-                mode: list(map(str, sandbox.manifest_mount_paths(state, mode)))
-                for mode in ("ro", "rw")
+                mode: list(map(str, roots)) for mode, roots in
+                zip(("rw", "ro"), sandbox.model_tool_roots(state))
             },
         },
     )

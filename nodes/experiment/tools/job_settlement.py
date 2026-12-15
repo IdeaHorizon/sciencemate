@@ -242,6 +242,8 @@ def settle_terminal(state: Any, record: dict[str, Any], *, evidence: dict[str, A
     paths = list(observation.get("created", [])) + list(observation.get("modified", []))
     files = [p for p in paths if ((observation.get("identities") or {}).get(p, {}).get("after") or {}).get("kind") == "file"]
     try:
+        from nodes.experiment.tools.study_measurement import terminal as study_terminal
+        measurement = study_terminal(state, nonce, record, observation, derived_state, exit_code)
         stored_observation = _capture.persist_observation(state, f"job-{nonce}", observation)
         row = _ledger.open_ledger(state, write=True).append_once(
             "job_terminal", f"job_terminal:{nonce}", nonce=nonce, scheduler=scheduler, external_id=job_id,
@@ -253,7 +255,7 @@ def settle_terminal(state: Any, record: dict[str, Any], *, evidence: dict[str, A
                if record.get("slurm_target") else {}),
             **({"resource_id": record["resource_id"]} if record.get("resource_id") else {}),
             capture_record=str(_capture.allocate_record_dir(state, f"job-{nonce}")),
-            output_diff=stored_observation, observation_status=observation.get("status"))
+            output_diff=stored_observation, observation_status=observation.get("status"), **measurement)
     except Exception as exc:
         return {"settled": False, "reason": "ledger_write_failed", "nonce": nonce,
                 "derived_state": derived_state, "exit_code": exit_code,

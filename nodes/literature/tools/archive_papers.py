@@ -71,6 +71,7 @@ def _restore_original_metadata(paper: dict[str, Any]) -> bool:
     from core.paths import literature_cache_dir
 
     paper["abstract"] = ""
+    paper.pop("abstract_source", None)
     original_provenance = paper.get("metadata_provenance")
     provenance = dict(original_provenance) if isinstance(original_provenance, dict) else {}
     provenance.pop("abstract", None)
@@ -92,6 +93,7 @@ def _restore_original_metadata(paper: dict[str, Any]) -> bool:
         # Legacy records without field provenance remain unknown.
         if origin:
             provenance["abstract"] = origin
+            paper["abstract_source"] = origin
         return True
 
     # A populated index avoids scanning every query cache on each archive.
@@ -233,7 +235,11 @@ def _archive_one(
     *,
     restore_original_metadata: bool = True,
 ) -> dict[str, Any]:
+    from .reading import reading_state
     record = dict(paper)
+    # Computed fields never come from the caller's summary or a previous review.
+    for key in ("reading_state", "claim_checks", "fulltext_url", "pdf_sha256", "public_copy_attempts"):
+        record.pop(key, None)
     layout = _article_layout(output_dir, record)
     article_dir, index_dir, paper_dir, figure_dir = (layout["article"], layout["index"], layout["paper"], layout["figure"])
     if restore_original_metadata:
@@ -264,6 +270,7 @@ def _archive_one(
         record["image"]["reason"] = "fulltext_budget_exhausted"
         record.update({"article_dir": str(article_dir.resolve()), "index_dir": str(index_dir.resolve()),
                        "paper_dir": str(paper_dir.resolve()), "figure_dir": str(figure_dir.resolve())})
+        record["reading_state"] = reading_state(record)
         record["index_path"] = _write_article_index(record, index_dir)
         return record
 
@@ -278,6 +285,10 @@ def _archive_one(
         record["oa_status"] = result.get("oa_status")
     if result.get("oa_url"):
         record["oa_url"] = result.get("oa_url")
+    if "public_copy_attempts" in result:
+        record["public_copy_attempts"] = result["public_copy_attempts"]
+    if result.get("fulltext_url"):
+        record["fulltext_url"] = result["fulltext_url"]
     record["fetch_attempted"] = list(result.get("attempted_strategies", []))
     record["fetch_failure_reasons"] = dict(result.get("failure_reasons", {}))
     # A PDF may exist even when text extraction is incomplete; image enrichment
@@ -328,6 +339,7 @@ def _archive_one(
         record["fulltext_status"] = "fetch_failed"
     # Set the path before writing so the SQLite catalog receives the complete
     # index location in the same operation (rather than an empty placeholder).
+    record["reading_state"] = reading_state(record)
     record["index_path"] = str((index_dir / "index.json").resolve())
     _write_article_index(record, index_dir)
     return record
@@ -714,8 +726,11 @@ async def _archive_papers(
         },
     )
     return {
-        "status": "success",
-        "artifact_id": artifact["id"],
+        "status": "success", "artifact_id": artifact["id"], "reading": [
+            {"paper_index": i, "title": p.get("title"), "state": p["reading_state"],
+             "text_path": p.get("text_path"), "attempts": p.get("public_copy_attempts", [])}
+            for i, p in enumerate(indexed)
+        ],
         "paper_count": len(indexed),
         "downloaded_count": downloaded_count,
         "fetch_failed_count": sum(p["fulltext_status"] == "fetch_failed" for p in indexed),
@@ -741,7 +756,7 @@ register_tool(
         parameters_schema={
             "type": "object",
             "properties": {
-                "papers_json": {"type": "string", "description": "最终纳入调研的完整论文 JSON 数组；每篇必须保留 search_papers 返回的 source 字段（如 arxiv、semantic_scholar、openalex、crossref）。"},
+                "papers_json": {"type": "string", "description": "最终纳入调研的完整论文 JSON 数组；保留 source。补查关键论文时提供题名、DOI 和 public_sources（已检索到的作者主页、机构库或直接 PDF 的 HTTPS URL 数组），支持仅传一篇。"},
                 "name": {"type": "string", "description": "索引名称；建议与 survey_report 名称一致。"},
                 "classification_json": {
                     "type": "string",

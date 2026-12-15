@@ -168,8 +168,7 @@ class WriteLayers:
         * **枚举是快照**：补集在 prepare 时刻算，运行期在可写根下新建的目录不在清单
           里，会被拒。
         * **宽目录**：几百个条目的可写根会展开成几百条规则。所以有 ``budget``；超了
-          **不**悄悄降级成"放行整个根还说守住了"，而是放行整个根并如实报告这条边界
-          没兑现，由记账把它送到读账的人面前。
+          返回空集合与明确的失败原因，要求调用方在发射前收窄工作目录。
 
         ⚠️ **补集覆盖有一个逃不掉的代价**（2026-09-15 在 Linux CI 上被判据抓到）：
         放行的是"到洞这条链上的兄弟条目"，**链上的目录本身不在清单里**。于是
@@ -192,7 +191,7 @@ class WriteLayers:
                 allowed.append(root)
                 continue
             if not _carve(root, inner, budget, allowed):
-                return self.writable, False, (
+                return (), False, (
                     f"a read-only carve-out under {root} needs more than {budget} "
                     "allow-rules to express on an allow-list backend"
                 )
@@ -217,7 +216,8 @@ class WriteLayers:
 
 def _carve(root: Path, holes: Sequence[Path], budget: int, out: list[Path]) -> bool:
     """放行 ``root`` 但挖掉 ``holes``：逐层枚举兄弟条目。超预算返回 False。"""
-    if any(root == hole for hole in holes):
+    # A sibling symlink is an alias, never a new write grant for its target.
+    if root.is_symlink() or any(root == hole for hole in holes):
         return True  # root 自己就是洞：整个不放行
     inner = [hole for hole in holes if _inside(hole, root) and hole != root]
     if not inner:
@@ -590,6 +590,8 @@ def payload_environment(
         env["TMPPREFIX"] = str(scratch_dir / "tmp" / "zsh")
     for name, value in (extra or {}).items():
         env[str(name)] = str(value)
+    env.pop("HARNESS_ASSIGNED_GPU_UUIDS", None)
+    env.pop("NVIDIA_VISIBLE_DEVICES", None)
     # Windows：模型在这个 shell 里敲的 python 也起在 UTF-8 模式 —— 它写中文文件（数据、
     # 说明）不该 cp1252 崩或乱码。一处回答（platform_env），POSIX 空 dict、无副作用。
     from shared.lib.platform_env import utf8_mode_env

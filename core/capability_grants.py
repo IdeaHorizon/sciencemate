@@ -190,8 +190,12 @@ def _in_deployment_allowlist(host: str) -> bool:
 def _grants(state: Any) -> dict[str, NetworkGrant]:
     """Run-scoped grants survive a worker restart through its existing snapshot."""
     stored = state.hook_state.get("network_grants") or {}
+    # Historical dispatch declarations were made from mutable node state.
+    # Only a person's decision can be inherited across checkpoint boundaries.
     return {host: NetworkGrant(**record) for host, record in stored.items()
-            if record.get("asked_by_run_id") == getattr(state, "run_id", "")}
+            if record.get("asked_by_run_id") == getattr(state, "run_id", "")
+            and (record.get("source", "person") == "person" or (
+                record.get("source") == "dispatch" and str(record.get("basis")).startswith("approved:")))}
 
 
 def _save_grants(state, grants):
@@ -200,7 +204,8 @@ def _save_grants(state, grants):
 
 def granted_hosts(state: Any) -> tuple[str, ...]:
     """本次 run 已经批过的主机，排序后返回（给记账和展示用）。"""
-    return tuple(sorted(_grants(state)))
+    from core.offline_resources import authorized_hosts
+    return tuple(sorted(_grants(state).keys() | authorized_hosts(state).keys()))
 
 
 def is_granted(state: Any, host_or_url: str) -> bool:
@@ -210,7 +215,7 @@ def is_granted(state: Any, host_or_url: str) -> bool:
     ``evil.example.org``。
     """
     host = normalize_host(host_or_url)
-    return bool(host) and host in _grants(state)
+    return bool(host) and host in granted_hosts(state)
 
 
 def _offered_grant(state, result):
@@ -339,38 +344,21 @@ def grant_from_answer(
 
 def grants_ledger(state: Any) -> list[dict[str, Any]]:
     """本次 run 批过的全部授权 —— 给记账/收尾清单用。"""
-    return [g.as_dict() for _, g in sorted(_grants(state).items())]
-
-
-def mint_dispatch_egress_grants(
-    state: Any, hosts: list[str] | tuple[str, ...], *, basis: str = "dispatch_prereg"
-) -> list[str]:
-    """Mint descendant-scoped egress grants for pre-declared hosts at dispatch time (RFC D7)."""
-    grants = _grants(state)
-    minted: list[str] = []
-    for raw in hosts:
-        host = normalize_host(raw)
-        if not host or host in grants:
-            continue
-        grants[host] = NetworkGrant(
-            host=host,
-            reason="Pre-authorized at dispatch from bound preregistration/dispatch policy",
-            source="dispatch",
-            asked_by_node_type=getattr(state, "node_type", "") or "",
-            asked_by_run_id=getattr(state, "run_id", "") or "",
-            scope="descendants",
-            basis=basis,
-        )
-        minted.append(host)
-    if minted:
-        _save_grants(state, grants)
-    return sorted(minted)
+    from core.offline_resources import authorized_hosts
+    return [
+        *(g.as_dict() for _, g in sorted(_grants(state).items())),
+        *({"host": host, "source": "operator", "scope": "project_node", "expires_at": expiry}
+          for host, expiry in sorted(authorized_hosts(state).items())),
+    ]
 
 
 def inherit_network_grants(state: Any, parent: Any) -> list[str]:
     """A run-only decision, including a historical protocol-based grant, ends at that run."""
     grants = _grants(state)
     inherited = []
+    if any(getattr(state, key, None) != getattr(parent, key, None)
+           for key in ("project_id", "tenant_id", "session_id")):
+        return []
     for host, grant in _grants(parent).items():
         if grant.scope != "descendants" or host in grants:
             continue
@@ -386,6 +374,26 @@ def inherit_network_grants(state: Any, parent: Any) -> list[str]:
 # ── 无人值守下没人答 = 没批，并且如实记成被挡住（RFC D6）─────────────────────────
 
 
+def prior_egress_denial(state: Any, metadata: dict[str, Any]) -> dict | None:
+    """A missing human decision only applies to the same operation scope."""
+    from core.execution_target import current
+    if metadata.get("capability") != "network_egress":
+        return None
+    host = normalize_host(metadata.get("host", ""))
+    if not host:
+        return None
+    for blocker in reversed(state.hook_state.get("blockers") or []):
+        if (blocker.get("reported_by") == "framework:capability_grants"
+                and blocker.get("capability") == "egress_host"
+                and blocker.get("denied_run_id") == getattr(state, "run_id", None)
+                and blocker.get("subject") == host
+                and blocker.get("scope") == metadata.get("scope", "run")
+                and blocker.get("execution_target") == current().spec
+                and blocker.get("attempt_id") == getattr(state, "platform_attempt_id", None)):
+            return blocker
+    return None
+
+
 def record_not_granted(state: Any, metadata: dict[str, Any]) -> dict[str, Any] | None:
     """连续档替人按推荐项拒掉了一张授权卡 → 这个 run 缺一个前提，记成 blocker。
 
@@ -394,6 +402,11 @@ def record_not_granted(state: Any, metadata: dict[str, Any]) -> dict[str, Any] |
     （#1254：0.5.6 Windows，一张出网卡 1.2 秒内被替人拒掉，人在旁边连打六次「允许」）。
     """
     from core.blockers import record_blocker
+    from core.execution_target import current
+
+    existing = prior_egress_denial(state, metadata)
+    if existing is not None:
+        return existing
 
     capability = str(metadata.get("capability") or "")
     if capability == GPU_CAPABILITY:
@@ -421,18 +434,18 @@ def record_not_granted(state: Any, metadata: dict[str, Any]) -> dict[str, Any] |
         retryable_after_change=True,
         reported_by="framework:capability_grants",
         facts={"kind": "capability_not_granted", "capability": kind, "subject": subject,
-               "declared_in_prereg": declared},
+               "declared_in_prereg": declared, "scope": metadata.get("scope", "run"),
+               "denied_run_id": getattr(state, "run_id", None),
+               "attempt_id": getattr(state, "platform_attempt_id", None),
+               "execution_target": current().spec},
     )
     return blocker
 
 
 # ── GPU 运行时（#893 阶段 1 / #1174，wangd 10-21 裁决）────────────────────────────
 #
-# 与出网同一条通道、同一套规矩：按 run 给，不落盘，没答就是没批。批了之后这个 run 拿到
-# N 张卡的独占锁（``core.gpu``），它的命令看得见这几张卡（``CUDA_VISIBLE_DEVICES``），
-# Linux 的墙放开 CUDA 运行时要写的 ``/proc``（lujy 在 #1174 实证：驱动给新线程写
-# ``/proc/self/task/<tid>/comm``，被 Landlock 拒就 ``cuInit=304``）。粒度按内核做得到的写：
-# 放开的是整个 ``/proc`` 的写（同一用户自己进程的 comm / oom_score_adj 一类），不装更细。
+# Approval is a per-run concurrent ceiling. Device reservations are short
+# lived and pass to one job. CPU commands have no access to this grant.
 
 #: state 上挂 GPU 授权的属性名。只在内存里。
 _GPU_ATTR = "_capability_gpu"
@@ -447,6 +460,7 @@ class GpuGrant:
     answer: str = ""
     busy: bool = False
     error: str = ""                # 批了但账本读写不了：分不了卡的原因
+    target: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {"capability": GPU_CAPABILITY, "requested": self.requested,
@@ -462,16 +476,26 @@ def gpu_grant(state: Any) -> GpuGrant | None:
 
 def gpu_lease(state: Any):
     """Return this run's approved lease for the currently selected target."""
-    from core import execution_target
+    from core import execution_target, gpu
 
     grant = gpu_grant(state)
     lease = grant.lease if grant is not None else None
     if lease is None:
         return None
     try:
-        return lease if lease.target == execution_target.current().spec else None
-    except execution_target.ExecutionTargetError:
+        if lease.target == execution_target.current().spec and gpu.reserved(lease):
+            return lease
+    except (OSError, execution_target.ExecutionTargetError):
         return None
+    return None
+
+
+def gpu_count_available(state: Any, cap: Any, count: int) -> bool:
+    """A reservation already held by this run counts toward resubmission."""
+    lease = gpu_lease(state)
+    owned = len(lease.indices) if lease else 0
+    return owned >= count or (cap.schedulable and (
+        cap.available_count is None or owned + cap.available_count >= count))
 
 
 def require(state: Any, kind: str, subject: Any, *, reason: str = "") -> dict[str, Any] | None:
@@ -495,11 +519,19 @@ def require(state: Any, kind: str, subject: Any, *, reason: str = "") -> dict[st
     if lease is not None and len(lease.indices) >= gpus:
         return None
     cap = gpu_capability()
-    if not cap.schedulable:
+    if not gpu_count_available(state, cap, gpus):
         return {"status": "error", "error_code": "capability_not_enforceable",
-                "capability": GPU_CAPABILITY, "error": cap.sentence(), "gpu": cap.as_dict(),
+                "capability": GPU_CAPABILITY, "error": f"需要 {gpus} 张。{cap.sentence()}", "gpu": cap.as_dict(),
                 "side_effects": "none"}
     target = _execution_target.current().spec
+    prior = gpu_grant(state)
+    if prior and prior.target == target and prior.requested >= gpus and read_answer(prior.answer):
+        grant_gpu_from_answer(state, gpus, prior.answer, reason=reason, target=target)
+        if gpu_lease(state) is None:
+            return {"status": "error", "error_code": "gpu_reservation_unavailable",
+                    "capability": GPU_CAPABILITY, "side_effects": "none",
+                    "error": "当前任务已获授权，但并发配额、设备或台账暂不可用。请等待已有作业结束或核对设备状态。"}
+        return None
     session_match = _approvals.match_session_grant(
         state,
         {
@@ -539,9 +571,8 @@ def request_gpu_grant(state: Any, gpus: int, reason: str) -> dict[str, Any]:
         f"申请：{gpus} 张",
         f"用途：{reason.strip() or '（调用方没说，这本身是个问题）'}",
         cap.sentence(),
-        "批准后：这几张卡在本 run 结束前只归它用（本平台的其它 run 分不到）；它的命令"
-        "看得见这几张卡；Linux 上墙会放开 CUDA 运行时需要写的 /proc。",
-        "不是隔离：同机不经本平台的程序仍看得见这些卡。批准只在**本次 run** 内有效。",
+        "批准后，本次运行可在并发上限内为各作业申请 GPU。普通命令与只读探测不获卡。",
+        "受管作业只可使用分配的设备。跨用户隔离由站点保障。运行结束时仍在执行的作业会持卡到退出。",
         "批准后由框架续执行原调用；提交涉及其他权限时会另行说明。",
     ])
     result = {
@@ -582,16 +613,18 @@ def grant_gpu_from_answer(state: Any, gpus: int, answer: str | None, *,
     run_id = str(getattr(state, "run_id", "") or "run")
     previous_grant = gpu_grant(state)
     previous = previous_grant.lease if previous_grant is not None else None
-    if previous is not None and previous.target == active and len(previous.indices) >= gpus:
+    if gpu_lease(state) is not None and len(previous.indices) >= gpus:
         return True                  # 已经够用：同一个 run 不重复占卡
+    ceiling = max(gpus, previous_grant.requested
+                  if previous_grant and previous_grant.target == active else 0)
     if previous is not None:
         _gpu.release_run(previous)
     error = ""
     try:
-        lease = _gpu.acquire(run_id, gpus)
+        lease = _gpu.acquire(run_id, gpus, ceiling=ceiling)
     except OSError as exc:
         lease, error = None, f"{exc.__class__.__name__}: {exc}"
-    grant = GpuGrant(requested=gpus, lease=lease, reason=reason, answer=str(answer or ""),
+    grant = GpuGrant(requested=ceiling, lease=lease, reason=reason, answer=str(answer or ""), target=active,
                      busy=lease is None and not error, error=error)
     try:
         setattr(state, _GPU_ATTR, grant)
@@ -614,12 +647,11 @@ def release_gpu(state: Any) -> list[int]:
     from core import gpu as _gpu
 
     grant = gpu_grant(state)
-    if grant is None or grant.lease is None:
+    if grant is None:
         return []
-    freed = _gpu.release_run(grant.lease)
+    freed = _gpu.release_run(grant.lease) if grant.lease is not None else []
     try:
-        setattr(state, _GPU_ATTR, GpuGrant(requested=grant.requested, lease=None,
-                                           reason=grant.reason, answer=grant.answer))
+        setattr(state, _GPU_ATTR, None)
     except Exception:
         pass
     return freed

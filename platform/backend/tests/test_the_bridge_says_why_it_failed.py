@@ -154,3 +154,44 @@ def test_one_shot_bridge_calls_have_exactly_one_implementation() -> None:
         "抄件的代价是同一个字段在两处被同样地丢掉（2026-09-10 就是这么丢的）")
     for gone in ("harness_kb.py", "session_naming.py"):
         assert gone not in spawners, f"{gone} 又自己起子进程了 —— 收口白做了"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_title_request_reaps_its_one_shot_child(bridge_env, monkeypatch):
+    import asyncio
+    from app.services import session_naming
+
+    started = bridge_env / "started"
+    _fake_harness(bridge_env, _child(says="ready", then_prints="") +
+                  "import pathlib, time\npathlib.Path('started').touch()\ntime.sleep(30)\n")
+    launch = asyncio.create_subprocess_exec
+    children = []
+
+    async def capture(*args, **kwargs):
+        proc = await launch(*args, **kwargs)
+        children.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    task = asyncio.create_task(session_naming._ask_harness_for_title(
+        user_id="u1", project_id="p1", message="example", api_key="",
+        base_url="http://localhost:1/v1", model="test"))
+    try:
+        async with asyncio.timeout(10):
+            while not started.exists() and not task.done():
+                await asyncio.sleep(0.01)
+        assert started.exists() and not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        child, = children
+        assert child.returncode is not None
+        assert child.stdout.at_eof() and child.stderr.at_eof()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        for proc in children:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.communicate()

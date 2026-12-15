@@ -118,6 +118,38 @@ function adaptPendingApproval(raw: unknown): SessionPendingApproval | null {
   };
 }
 
+function adaptObservation(raw: unknown): SessionExecutionView["observation"] {
+  if (!raw || typeof raw !== "object") return;
+  const data = raw as Record<string, unknown>;
+  if ((data.observer !== "connected" && data.observer !== "recovering" && data.observer !== "unknown")
+      || typeof data.workerState !== "string") return;
+  const date = (value: unknown) =>
+    typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
+  const field = (value: unknown) => typeof value === "string" && value.trim() || undefined;
+  const study = data.pendingStudy as Record<string, unknown> | null;
+  const pending = study?.owedBy === "analysis" && typeof study.dispatchId === "string"
+    && study.dispatchId && Number.isSafeInteger(study.count) && Number(study.count) > 0;
+  return {
+    workerState: data.workerState,
+    observer: data.observer,
+    heartbeatAt: date(data.heartbeatAt),
+    lastProgressAt: date(data.lastProgressAt),
+    disconnectCount: Number.isSafeInteger(data.disconnectCount) ? Math.max(0, Number(data.disconnectCount)) : 0,
+    firstDisconnectAt: date(data.firstDisconnectAt),
+    lastDisconnectAt: date(data.lastDisconnectAt),
+    pendingStudy: pending ? {
+      dispatchId: String(study.dispatchId),
+      count: Number(study.count),
+      taskKey: field(study.taskKey),
+      testId: field(study.testId),
+      evidenceUse: field(study.evidenceUse),
+      conformance: field(study.conformance),
+      reason: field(study.reason),
+      owedBy: "analysis",
+    } : undefined,
+  };
+}
+
 /**
  * 局面 + 答复入口。**入口缺席时不许静默地把人锁死**。
  *
@@ -134,6 +166,8 @@ export function adaptExecutionView(raw: unknown): SessionExecutionView {
   const recovery = value.pauseRecovery as { id?: unknown; message?: unknown } | undefined;
   const notice = value.resourceNotice as { kind?: unknown; message?: unknown } | null;
   return {
+    observation: value.phase === "alive" && typeof value.runId === "string" && value.runId
+      && !value.stopping ? adaptObservation(value.observation) : undefined,
     resourceNotice: value.phase === "alive" && typeof value.runId === "string" && value.runId
       && !value.stopping && (notice?.kind === "experiment" || notice?.kind === "pressure")
       && typeof notice.message === "string" && notice.message.trim()

@@ -65,6 +65,27 @@ def test_detached_job_runs_to_completion_and_is_inspectable(tmp_path: Path) -> N
     assert "started" in out.read_text()
 
 
+def test_repeating_start_does_not_execute_payload_twice(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    work = tmp_path / "work"
+    work.mkdir()
+    launch = sandbox.prepare_launch(
+        [sys.executable, "-c", "open('starts', 'a').write('1')"],
+        cwd=work, writable_roots=[work], detached=True,
+        stdout_path=tmp_path / "o", stderr_path=tmp_path / "e",
+    )
+    def start(_):
+        return subprocess.run(launch.argv, capture_output=True, text=True, timeout=30,
+                              check=True).stdout.strip()
+    with ThreadPoolExecutor(2) as pool:
+        first, second = pool.map(start, (1, 2))
+    assert first == second
+    assert _wait(lambda: sandbox.inspect_container(first)["status"] == "exited")
+    assert start(3) == first
+    assert (work / "starts").read_text() == "1"
+
+
 def test_detached_bash_script_job_runs_like_submit_job_local(tmp_path: Path) -> None:
     """submit_job scheduler=local 的形状：``[bash_shell(), <job script>]`` 起 detached 作业。
 

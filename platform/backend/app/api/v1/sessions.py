@@ -235,8 +235,12 @@ async def session_detail(
     view = result["executionView"]
     if view["phase"] == "alive" and view.get("runId") and not view.get("stopping"):
         from app.services.harness_sessions import harness_session_manager
+        from app.services.run_observation import live_observation
         from app.services.user_interface import language_for
 
+        view["observation"] = await live_observation(
+            db, project_id=project_id, session_id=session_id, run_id=view["runId"]
+        )
         view["resourceNotice"] = await harness_session_manager.resource_notice(
             project_id, session_id, view["runId"], language_for(user)
         )

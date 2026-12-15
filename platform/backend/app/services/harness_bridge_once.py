@@ -72,6 +72,8 @@ async def ask_once(
         return error(_redact(headline["zh"], secret), en=_redact(headline["en"], secret),
                      evidence=evidence)
 
+    # Validate the request before spawning a short-lived helper.
+    line = (json.dumps(request, ensure_ascii=False) + "\n").encode()
     process = await asyncio.create_subprocess_exec(
         python, "-m", "platform_runtime",
         stdin=asyncio.subprocess.PIPE,
@@ -81,14 +83,20 @@ async def ask_once(
         env=child_env,
         limit=PROTOCOL_LINE_LIMIT_BYTES,
     )
-    line = (json.dumps(request, ensure_ascii=False) + "\n").encode()
     try:
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             process.communicate(line), timeout=timeout_s)
-    except TimeoutError as exc:
-        process.kill()
-        # 杀完还要收尸并把它已经说过的话拿到手 —— 超时最需要 stderr。
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        # Only this one-shot RPC owns its child. The long-lived session worker
+        # has a separate lifecycle. Drain pipes before the caller's loop closes.
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass  # The child exited between the status check and the signal.
         _, late = await process.communicate()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise say({"zh": f"请求超时：{timeout_s:.0f} 秒内没有响应",
                    "en": f"Request timed out: no response within {timeout_s:.0f} seconds"},
                   (late or b"").decode("utf-8", errors="replace")) from exc

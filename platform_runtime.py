@@ -895,6 +895,33 @@ class StdioRequestSource(RequestSource):
         return await asyncio.to_thread(self._stream.readline, limit)
 
 
+class _ObserverStream:
+    """The hello must be the first line, sent only after installing the sink.
+
+    Otherwise replay may finish while new records are still being routed to
+    the old observer. The first live write can race the accept thread.
+    """
+
+    def __init__(self, stream: TextIO, observer_id: str):
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._hello = json.dumps({"type": "hello_ok", "observer_id": observer_id}) + "\n"
+
+    def acknowledge(self) -> None:
+        with self._lock:
+            if self._hello:
+                self._stream.write(self._hello)
+                self._stream.flush()
+                self._hello = ""
+
+    def write(self, text: str) -> int:
+        self.acknowledge()
+        return self._stream.write(text)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+
 class _ConnectionRequestSource(RequestSource):
     """一条一次只认一个连接的命令流，**连接断了不算会话结束**。
 
@@ -920,6 +947,9 @@ class _ConnectionRequestSource(RequestSource):
         self._on_connect = on_connect
         #: 这一次 spawn 的身份凭证。非空 = 每个连接都要先握手报出它。
         self._spawn_token = spawn_token or ""
+        # Only the accept thread changes this identity. A deliberate adoption
+        # replaces it. A reconnect may repair only its own observation.
+        self._observer_id = ""
         self._lock = threading.Lock()
         self._connected = threading.Event()
         self._closing = threading.Event()
@@ -953,10 +983,10 @@ class _ConnectionRequestSource(RequestSource):
     #: （tcp 环回），握手就是唯一的门，不报身份一律拒。
     _requires_identity = False
 
-    def _authenticate(self, rfile, wfile) -> tuple[bool, str]:
+    def _authenticate(self, rfile, wfile) -> tuple[bool, str, str]:
         """这个连接是不是**我们这一次 spawn 的那个后端**。两种传输一份判据。
 
-        返回 `(放不放行, 要还回读流的那一行)`。第二项是为了**不破坏旧后端**：
+        返回 `(放不放行, 要还回读流的那一行, 请求恢复的观察者)`。第二项是为了**不破坏旧后端**：
         v1 的后端在 unix 上不发 hello，第一行直接就是请求 —— 读都读了就得还
         回去，否则它的第一条命令凭空消失。
 
@@ -978,13 +1008,13 @@ class _ConnectionRequestSource(RequestSource):
         不是"查过了，通过"。
         """
         if not self._spawn_token:
-            return True, ""
+            return True, "", ""
         import hmac
 
         try:
             line = rfile.readline(self._HELLO_LIMIT_BYTES)
         except (OSError, ValueError):
-            return False, ""
+            return False, "", ""
         try:
             hello = json.loads(line)
         except (ValueError, TypeError):
@@ -1001,15 +1031,15 @@ class _ConnectionRequestSource(RequestSource):
             # 有），于是"访问权"和"身份"被当成一件事。拆开之后 unix 也查身份，
             # 而 tcp 那道访问门一个字没松。
             if self._requires_identity:
-                return False, ""
+                return False, "", ""
             logging.getLogger("platform_runtime").warning(
                 "control connection did not identify itself — "
                 "accepting it as a pre-handshake backend"
             )
-            return True, line
+            return True, line, ""
         if hmac.compare_digest(str(hello.get("spawn_token") or ""), self._spawn_token):
-            return True, ""
-        return False, ""
+            return True, "", str(hello.get("resume_observer_id") or "")
+        return False, "", ""
 
     def _forget_address(self) -> None:
         return None
@@ -1035,28 +1065,23 @@ class _ConnectionRequestSource(RequestSource):
         # 连接），它以为自己连上了；worker 这头当没发生过，继续 accept。
         # 真正的症状要 60 秒后才出现（没人看 → worker 收摊 → "执行进程中途
         # 退出了"），而那时现场已经没有任何线索指回握手。
-        accepted, pushback = self._authenticate(rfile, wfile)
-        if not accepted:
+        accepted, pushback, resume = self._authenticate(rfile, wfile)
+        if not accepted or (resume and resume != self._observer_id):
             with contextlib.suppress(OSError):
                 wfile.write(json.dumps({
                     "type": "hello_rejected",
-                    "reason": "spawn_token mismatch —— 这不是 spawn 我的那个后端",
+                    "reason": "observer_replaced" if accepted else "spawn_token mismatch",
                 }) + "\n")
                 wfile.flush()
             logging.getLogger("platform_runtime").warning(
-                "control connection rejected: spawn_token mismatch"
+                "control connection rejected: %s", "observer replaced" if accepted else "spawn_token mismatch"
             )
             for handle in (rfile, wfile, conn):
                 with contextlib.suppress(OSError):
                     handle.close()
             return
-        if self._spawn_token and not pushback:
-            # 握手过了就**说一声**。后端据此知道自己连的是对的那个 worker；
-            # 收不到这句就是没连对，当场报错，而不是 60 秒后变成一句
-            # "进程中途退出了"。
-            with contextlib.suppress(OSError):
-                wfile.write(json.dumps({"type": "hello_ok"}) + "\n")
-                wfile.flush()
+        self._observer_id = resume or uuid.uuid4().hex
+        observer = _ObserverStream(wfile, self._observer_id) if self._spawn_token and not pushback else None
         # 换连接是**一个**动作：谁是当前连接、转发面指向谁、从哪一刻起没人看，
         # 三样在同一把锁里一起换（为什么必须如此见 `_drop`）。
         with self._lock:
@@ -1069,7 +1094,10 @@ class _ConnectionRequestSource(RequestSource):
             # 读与写当场返回 —— 下一行换转发面要拿发射器的锁，而那把锁可能正被
             # 一次写进旧连接的发射攥着。
             self._sever(previous[0])
-            self._on_connect(wfile)      # 转发面换到新连接
+            self._on_connect(observer or wfile)
+            if observer:
+                with contextlib.suppress(OSError):
+                    observer.acknowledge()
             self._alone_since = None
             self._connected.set()
         self._hang_up(previous)

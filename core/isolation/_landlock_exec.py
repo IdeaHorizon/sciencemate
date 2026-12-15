@@ -38,6 +38,7 @@ SYS_LANDLOCK_RESTRICT_SELF = 446
 LANDLOCK_CREATE_RULESET_VERSION = 1
 LANDLOCK_RULE_PATH_BENEATH = 1
 WRITE_FILE = 1 << 1
+READ_FILE = 1 << 2
 REMOVE_DIR = 1 << 4
 REMOVE_FILE = 1 << 5
 MAKE_CHAR = 1 << 6
@@ -49,6 +50,7 @@ MAKE_BLOCK = 1 << 11
 MAKE_SYM = 1 << 12
 REFER = 1 << 13
 TRUNCATE = 1 << 14
+IOCTL_DEV = 1 << 15
 PR_SET_NO_NEW_PRIVS = 38
 # Landlock ABI 4：网络访问位（include/uapi/linux/landlock.h）
 NET_BIND_TCP = 1 << 0
@@ -162,6 +164,29 @@ def landlock_abi() -> int:
     return max(0, int(abi))
 
 
+def _filesystem_rules(roots: list[str], handled: int):
+    """The read side is open except for /dev. Device access is opt-in.
+
+    Landlock cannot subtract paths from an allow rule on /. Grant read
+    access to its other children instead, without following aliases. Only
+    standard streams, shared memory, PTYs and the assigned accelerator
+    nodes get device access. Ordinary data roots never enable ioctl.
+    """
+    with os.scandir("/") as entries:
+        for entry in entries:
+            if entry.name != "dev" and not entry.is_symlink():
+                yield entry.path, READ_FILE
+    for name in ("null", "zero", "full", "random", "urandom", "tty", "shm", "pts", "mqueue"):
+        path = "/dev/" + name
+        if not os.path.islink(path) and os.path.exists(path):
+            yield path, handled
+    for root in roots:
+        if root == "/dev":
+            continue  # earlier launcher probes included /dev as a convenience
+        rights = handled if root.startswith("/dev/nvidia") else handled & ~IOCTL_DEV
+        yield root, rights
+
+
 def restrict_writes_to(roots: list[str], *, network: bool = False) -> None:
     """把自己关进「只许写这几个根」的规则集；``network=False`` 时再断网：ABI ≥ 4 用 Landlock
     拒 TCP bind/connect，再加一层 seccomp 禁建 AF_INET / AF_INET6 socket（UDP / DNS / 老内核
@@ -177,12 +202,14 @@ def restrict_writes_to(roots: list[str], *, network: bool = False) -> None:
     )
     if abi < 1:
         raise OSError(ctypes.get_errno(), "landlock_unavailable")
-    handled = (WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_CHAR | MAKE_DIR | MAKE_REG
+    handled = (READ_FILE | WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_CHAR | MAKE_DIR | MAKE_REG
                | MAKE_SOCK | MAKE_FIFO | MAKE_BLOCK | MAKE_SYM)
     if abi >= 2:
         handled |= REFER
     if abi >= 3:
         handled |= TRUNCATE
+    if abi >= 5:
+        handled |= IOCTL_DEV
     if abi >= NET_ABI and not network:
         # 声明网络位、不加任何 net 规则 = 全部 TCP bind/connect 拒绝。判据 C：删掉这一行
         # 的 handled_access_net，`test_landlock_denies_tcp_without_bwrap` 必须转红。
@@ -195,28 +222,14 @@ def restrict_writes_to(roots: list[str], *, network: bool = False) -> None:
     if ruleset_fd < 0:
         raise OSError(ctypes.get_errno(), "landlock_create_ruleset_failed")
     try:
-        # 普通文件只接受这四位，其余一律 EINVAL(22)。
-        #
-        # 2026-09-15 在 Linux CI 上被判据抓到两次：补集覆盖会枚举出**文件**路径
-        # （放行兄弟条目时文件和目录一起出来），整条 landlock_add_rule 因此失败，
-        # 现场只有一句 `landlock_add_rule_failed:<某个 .py>`，而失败会把整套隔离
-        # 打掉 —— 于是连"可写根里已存在的文件"都写不进去，症状离病根很远。
-        #
-        # 第一次我写成"减掉目录专属那几位"，**漏了 REFER**（它也是目录语义：
-        # 跨目录 link/rename），CI 照样 EINVAL。改成**取交集**：列出文件**能**接受
-        # 的，其余全掩掉。减黑名单会漏，取白名单不会 —— 这一位的代价是整套隔离。
-        # 这套 ruleset 只声明**写侧**的位（读和执行不在 handled 里，见上面），
-        # 所以普通文件能接受的就这两位。EXECUTE / READ_FILE 本模块没定义 ——
-        # 写进来会是 NameError，而那会在真机上把整套隔离打掉。
-        file_ok = WRITE_FILE | TRUNCATE
-        for root in roots:
-            fd = os.open(root, os.O_PATH | os.O_CLOEXEC)
+        file_ok = READ_FILE | WRITE_FILE | TRUNCATE | IOCTL_DEV
+        for root, granted in _filesystem_rules(roots, handled):
+            fd = os.open(root, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
             try:
-                try:
-                    is_dir = stat.S_ISDIR(os.stat(fd).st_mode)
-                except OSError:
-                    is_dir = True          # 看不出来就按目录发，行为与旧版一致
-                rights = handled if is_dir else (handled & file_ok)
+                mode = os.fstat(fd).st_mode
+                if stat.S_ISLNK(mode):
+                    raise OSError(errno.ELOOP, "redirected_landlock_root")
+                rights = granted if stat.S_ISDIR(mode) else (granted & file_ok)
                 rule = PathBeneathAttr(rights, fd)
                 if libc.syscall(SYS_LANDLOCK_ADD_RULE, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH,
                                 ctypes.byref(rule), 0) != 0:

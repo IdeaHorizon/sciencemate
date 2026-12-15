@@ -458,10 +458,23 @@ def _collect_unfrozen_manuscript(state: Any, runs: list) -> list[Obligation]:
     )]
 
 
+def _collect_study_returns(state, runs):
+    """A pending decision holds the dependent comparison, never the whole session."""
+    from core.study_feedback import study_status
+    return [Obligation(
+        kind="study_return", owed_by="analysis", claimed_by="framework", blocking=False,
+        source_run_id=row["child_run_id"],
+        what=f"{row['dispatch_id']} · {row['task_key']} / {row['test_id']} · {row['conformance']} · {row['reason']}",
+        acceptance="核对原判据、实际结果和受影响的主张，保留失败与偏差。",
+        discharge_hint="交由 Analysis 用 report_scientific_assessment 引用该 study_dispatch_id 并给出 study_action。",
+        extra={"study_return": row})
+        for row in study_status(state) if row["owed_by"]]
+
+
 # Execution coverage comes from the bound run's evidence and delivery.
 # Historical research_state design_accounting remains readable as commentary.
 _COLLECTORS = (_collect_appeals, _collect_repeated_failure, _collect_unmeasured,
-               _collect_unfrozen_manuscript)
+               _collect_unfrozen_manuscript, _collect_study_returns)
 
 
 # ── 汇总 / 渲染 / 门禁 ──────────────────────────────────────────────────────

@@ -50,7 +50,7 @@ try:
         shell_path_resolution, uses_wsl_paths,
     )
     from .build_resource_guard import build_resource_plan_block
-    from .preflight import EXECUTION_STAGES
+    from .preflight import EXECUTION_STAGES, formal_launch_block
     from .run_contract import record_actual_run_params as _record_actual_run_params
     from .path_roles import (
         IMMUTABLE_ROLES,
@@ -70,7 +70,7 @@ except ImportError:  # loaded as top-level ``tools.safe_bash`` by node runtime
         shell_path_resolution, uses_wsl_paths,
     )
     from tools.build_resource_guard import build_resource_plan_block
-    from tools.preflight import EXECUTION_STAGES
+    from tools.preflight import EXECUTION_STAGES, formal_launch_block
     from tools.run_contract import record_actual_run_params as _record_actual_run_params
     from tools.path_roles import (
         IMMUTABLE_ROLES,
@@ -8860,6 +8860,8 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
     if workdir_argument_error is not None:
         return workdir_argument_error
     execution_params = kw.get("execution_params")
+    if blocked := formal_launch_block(state, execution_params, runner="safe_run_bash", command=cmd, workdir=cwd):
+        return blocked
     bash_write_targets: list[str] = []
     bash_sandbox_roots: tuple[list[Path], list[Path]] | None = None
     explicit_cwd = cwd is not None and bool(str(cwd).strip())
@@ -10011,6 +10013,8 @@ async def _safe_execute_python(state: Any, code: str, timeout: int = 300,
     if workdir_argument_error is not None:
         return workdir_argument_error
     execution_params = kw.get("execution_params")
+    if blocked := formal_launch_block(state, execution_params, runner="safe_execute_python", command=code, workdir=cwd):
+        return blocked
     effect_projection = _project_python_effects(code)
     try:
         from .input_admission import check_consumed_input

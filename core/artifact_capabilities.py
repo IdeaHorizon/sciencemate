@@ -62,6 +62,7 @@ TYPED_ONLY_ARTIFACT_OWNERS: dict[str, frozenset[str]] = {
     # save_artifact 也能造一份，那些判据就只是建议 —— 绕过它只要换个工具名。
     "research_state": frozenset({"analysis"}),
     "planned_task_proposal": frozenset({"analysis"}),
+    "prospective_test": frozenset({"analysis"}),
 }
 
 

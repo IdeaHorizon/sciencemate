@@ -255,6 +255,20 @@
   padding: 6px 0;
   min-width: 0;
 }
+.session-observation {
+  flex: none;
+  width: min(760px, calc(100% - 48px));
+  margin: 4px auto;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-meta);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.session-observation summary { cursor: pointer; }
+.session-observation[open] {
+  max-height: 20vh;
+  overflow-y: auto;
+}
 .session-resource-notice {
   flex: none;
   gap: 6px;

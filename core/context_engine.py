@@ -425,6 +425,11 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
         sections.append(cap)
         _mark("platform_capabilities")
 
+    if state is not None and harness.node_type in {"_orchestrator", "analysis", "experiment", "data"}:
+        from core.offline_resources import render
+        volatile.append(render(state))
+        _mark("task_resources")
+
     # v3.8：工作区绝对路径 + 溯源判据。producing 节点才需要（系统节点不跑实验）。
     if not harness.node_type.startswith("_") or (
         state is not None and getattr(state, "project_worktree", None) is not None

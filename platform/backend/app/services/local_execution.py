@@ -153,6 +153,7 @@ async def _freeze_attempt_sandbox_manifest(
         .resolve(strict=True)
     )
     grants: dict[Path, str] = {workspace: "rw"}
+    resource_writes: set[str] = set()
     runtime = get_project_repository().session_runtime_path(context.project_id, context.session_id)
     if not runtime.resolve().is_relative_to(workspace):
         # Existing conversations retain their exact durable run paths after
@@ -193,6 +194,17 @@ async def _freeze_attempt_sandbox_manifest(
         for path, mode in _resource_sandbox_mounts(resource):
             if path == workspace or path.is_relative_to(workspace):
                 continue
+            if mode == "rw":
+                # A resource can narrow access to genuine external storage.
+                # Never promote the host's runtime/workspace authority to a
+                # process grant, including another conversation's state.
+                repository = get_project_repository()
+                protected = (workspace, runtime.resolve(), harness_root,
+                             repository._project_worktrees(context.project_id).resolve(),
+                             repository.project_path(context.project_id).resolve())
+                if any(path.is_relative_to(root) or root.is_relative_to(path) for root in protected):
+                    raise RuntimeError(f"Writable resource overlaps a protected runtime or project path: {path}")
+                resource_writes.add(str(path))
             existing_mode = grants.get(path)
             if existing_mode is not None and existing_mode != mode:
                 raise RuntimeError(f"Conflicting sandbox modes for deployment binding path {path}")
@@ -234,6 +246,7 @@ async def _freeze_attempt_sandbox_manifest(
             attempt_id=attempt_id,
             run_id=context.run_id,
             mounts=tuple(mounts),
+            resource_writes=tuple(sorted(resource_writes)),
             ceiling=sandbox.SandboxCeiling.from_environment(),
             authorized_risk_classes=tuple(sorted(set(authorized_risk_classes))),
             backend=capability["backend"],
@@ -340,7 +353,7 @@ class RejoinTarget:
     request_id: str
     run_id: str
     disk_result: dict | None = None
-    before_wait: Callable[[], Awaitable[None]] | None = None
+    before_wait: Callable[[], Awaitable[dict | None]] | None = None
 
 
 def retain_detached_execution(task: asyncio.Task[None], *, kind: str = EXECUTION_KIND,
@@ -775,7 +788,11 @@ def rejoin_adopted_session(session: "_ProjectHarnessSession") -> None:
     一个后台任务 —— 它在注册表锁里被调，不许 await。任务按 `REJOIN_KIND` 记在
     分离执行表里：SSE 断开不杀，关机时撤销（worker 不受影响，下一个后端再接）。
     """
+    active = getattr(session, "_observer_task", None)
+    if active is not None and not active.done():
+        return
     task = asyncio.create_task(_rejoin_worker_session(session))
+    session._observer_task = task
     retain_detached_execution(task, kind=REJOIN_KIND, project_id=session.project_id)
 
 
@@ -783,8 +800,17 @@ async def _rejoin_worker_session(session: "_ProjectHarnessSession") -> None:
     # The observer may lose its DB/transport while the scientific RPC keeps
     # running. Retain this one collector, rebuilding its DB transaction each
     # pass, until it obtains the real terminal result. Never resend the RPC.
-    while await _collect_worker_turn(session):
-        await asyncio.sleep(1)
+    delay = 1
+    while not session.closed:
+        try:
+            if not await _collect_worker_turn(session):
+                break
+        except Exception:
+            logger.exception("Observer for %s cannot read its durable turn", session.session_id)
+            if not session.alive:
+                break
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 30)
 
 
 async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
@@ -805,7 +831,9 @@ async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
     """
     from app.database import get_session_factory
     from app.models.execution import REQUIRES_LIVE_RUNTIME_STATUSES
-    from app.services.harness_sessions import _replay_worker_events, terminal_result_on_disk
+    from app.services.harness_sessions import (
+        _replay_worker_events, terminal_event_on_disk, terminal_result_on_disk,
+    )
 
     live_statuses = {status.value for status in REQUIRES_LIVE_RUNTIME_STATUSES}
     factory = get_session_factory()
@@ -839,7 +867,11 @@ async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
             )
             return False
         request_id = session.inflight_request_id
-        disk_result, disk_request_id = terminal_result_on_disk(run)
+        # A live RPC checks the durable log under its claim after registering
+        # a reader. No need to scan the entire session on every failed dial.
+        disk_result, disk_request_id = (
+            (None, "") if request_id and session.alive else terminal_result_on_disk(run)
+        )
         if request_id and disk_request_id != request_id:
             disk_result = None
         if not request_id:
@@ -857,12 +889,17 @@ async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
                 user.id, str(conversation.session_id), run.id, run.session_id
             )
 
-        async def _fill_the_gap() -> None:
+        async def _fill_the_gap() -> dict | None:
             # 断连到重连之间落盘的事件（按源记录幂等）。在飞那一类放在观众
             # 登记**之后**跑（`before_wait`），两段之间才没有缝。
+            # Sample the terminal first. If it exists all preceding transcript
+            # bytes are already durable and the following replay includes them.
+            # Later output is already queued by the registered live reader.
+            recovered = terminal_event_on_disk(run, request_id=request_id) if disk_result is None else None
             async with factory() as replay_db:
                 await _replay_worker_events(replay_db, run=run, owner_user_id=binding.user_id)
                 await replay_db.commit()
+            return recovered
 
         async def _no_observer(_event: dict) -> None:
             return None
@@ -882,7 +919,7 @@ async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
                     before_wait=_fill_the_gap,
                 ),
             )
-            retry = outcome.get("status") == "running" and (
+            retry = outcome.get("status") == "running" and not session.closed and (
                 session.alive or disk_result is not None)
             if not retry and disk_result is not None:
                 session.inflight_request_id = ""
@@ -890,10 +927,10 @@ async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
         except asyncio.CancelledError:
             raise  # 关机：worker 照跑，下一个后端再接
         except Exception:
-            # execute_local_turn 自己把失败落成 run 的终态了（transport_failure）；
-            # 这里只留一条日志，别让一个后台任务的异常变成"未被等待"的警告。
             logger.exception("Rejoining run %s ended in an error", recovered_run_id)
-        return False
+            return bool(disk_result is not None or harness_session_manager.owns_request(
+                session.project_id, session.session_id, recovered_run_id, request_id,
+            ))
 
 
 def interrupted_by_our_own_shutdown(exc: BaseException) -> bool:
@@ -2396,17 +2433,20 @@ async def execute_local_turn(
             # A live owner or its durable terminal result is stronger evidence
             # than an observer exception. Restore observation of this request;
             # never replace the scientific execution with another command.
-            await record_app_event(
-                db, session_id=session_id, kind="run.transport_disconnected", run_id=run_id,
-                payload={
+            from app.services.run_observation import record_disconnect
+
+            if not getattr(exc, "details", {}).get("observer_replaced"):
+                await record_disconnect(db, context, operation_id=operation_id, facts={
                     "workerAlive": harness_session_manager.has_live_runtime(project_id, session_id),
                     "terminalResultAvailable": bool(rejoin and rejoin.disk_result is not None),
                     "observerFailureCode": getattr(exc, "code", "") or type(exc).__name__,
                     "safeToResubmit": False,
-                },
-                dedupe_key=f"transport-disconnected:{run_id}:{operation_id}",
-            )
-            await db.commit()
+                })
+                await db.commit()
+                if rejoin is None:
+                    observer = harness_session_manager.observer_for(project_id, session_id, run_id)
+                    if observer and observer.inflight_request_id:
+                        rejoin_adopted_session(observer)
             return {"reply": "Restoring the execution record for the existing research request.",
                     "command_id": command_id, "run_id": run_id, "session_id": session_id,
                     "status": "running", "model_backend_id": backend_id}

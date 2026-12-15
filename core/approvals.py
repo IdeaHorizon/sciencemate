@@ -673,6 +673,15 @@ async def capture(state, result):
                 )
                 decide(state, _offer(record), "approve", answered_by="session_grant")
                 return await run_approved(state, record["operation_id"])
+            # New operator and session grants always take precedence over an
+            # old automatic denial. Returning to assisted mode allows a person
+            # to decide again. Rephrasing the reason does not create authority.
+            from core.capability_grants import prior_egress_denial
+            from core.pause_driver import unattended
+            if unattended() and (prior := prior_egress_denial(state, record["question"]["metadata"])):
+                denied = decide(state, _offer(record), "deny", answered_by="auto")
+                return {**denied["result"], "blocker_id": prior["blocker_id"],
+                        "error": "No new authorization. Use an approved source or return the gap to Analysis."}
         return _paused(record)
     if own_claim:
         with _record(state, claim["operation_id"]) as (record, path):

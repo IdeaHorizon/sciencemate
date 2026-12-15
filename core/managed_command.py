@@ -102,7 +102,6 @@ async def observe(state, identity):
 
 
 async def run(state, cmd, cwd, wall, profile, timeout):
-    from core.capability_grants import gpu_lease
     from core.research_deadline import remaining
     from shared.lib.shell import posix_shell_argv
 
@@ -125,13 +124,11 @@ async def run(state, cmd, cwd, wall, profile, timeout):
     limits = sandbox.limits_for_profile(profile, walltime_seconds=limit)
     if not sandbox.SandboxCeiling.from_environment().admits(limits):
         raise sandbox.SandboxContractError("Command exceeds the operator ceiling")
-    lease = gpu_lease(state)
     launch = sandbox.prepare_launch(
         posix_shell_argv(cmd), cwd=cwd, writable_roots=wall.writable_roots,
         readonly_roots=wall.readonly_roots, state=state, limits=limits,
         detached=True, managed_command=True, budget_cores=limits.cpus,
         budget_walltime_hours=limit / 3600,
-        gpus=len(lease.indices) if lease else 0, gpu_lease=lease,
     )
     folder = launch.control_dir
     name = launch.container_name

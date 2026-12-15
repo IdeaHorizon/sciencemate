@@ -226,8 +226,13 @@ expected_inputs:
     时间约束。精确绑定 prereg 时它不能覆盖该绑定的科学参数；没有 prereg 的
     scientific 探索则按任务目标选择参数并如实记录来源，不能把模型选择写成用户承诺。
   prereg_assignment: |
-    本次实验采用已冻结的方案时，优先用 run_node 的 forward_artifact_ids 转交选定的
-    pre_registration。Experiment 读取冻结版本与摘要。也可用 kind=bound 显式指定
+    验证性测量使用 run_node 精确选择的 task_instance_uuid 和 task_contract_digest。
+    正式作业用 submit_job 并给出 execution_params.scientific_params，按 formal_test 中的判据与
+    补救上限执行。runtime_params 仅可调整事先列出的运行设置。真实命令、工作目录和文件
+    须与 implementation 一致。验证器 exact_accuracy/v1
+    从登记的 labels 与每次独立的 predictions 复算结果。其他执行只提供诊断证据。
+    指标、对照或测量时点需要改变时，将观测和偏差交回 Analysis。
+    单独使用 forward_artifact_ids 转交文件只提供资料。其他科学任务也可用 kind=bound 显式指定
     artifact_id、version、content_hash；来件中的附加说明只作资料。
     kind=none 加 reason 表示明确无 governing prereg。省略表示未指定；
     科学或操作分类由本次研究任务决定。
