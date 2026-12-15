@@ -146,6 +146,9 @@ async def _task(
                     target_node = selected.task.recommended_node
                     assignment = PreregAssignment.exact(selected.prereg.artifact_id,
                         version=selected.prereg.version, content_hash=selected.prereg.content_hash)
+                elif intended_use == "confirmatory":
+                    from core.formal_study import REDISPATCH
+                    raise ProposalPending("test_declaration_missing", REDISPATCH)
                 elif prereg_artifact_id:
                     # exact 绑定三件齐全才写得进合同（#1099）：只给 id 时从冻结 head
                     # 补 version + content_hash，补不齐 / 对不上账就在这一步拒 ——
@@ -246,7 +249,7 @@ register_tool(
             "      · `no_prereg_reason` = 明说这一趟不绑（这是一个决定，所以要理由）；\n"
             "      · 两个都不给 = **pending_assignment（还没安排）**，不等于「明确不绑」。\n"
             "    改主意就带 `parent_revision_digest` 再写一条，旧的留着 —— 这本账只追加。\n"
-            "    合同为可选记录，不是节点执行许可。显式引用合同用 "
+            "    采纳验证性检验用 proposal_reference 和 planned_task_key，平台核对版本与用途。显式引用合同用 "
             "`task_instance_uuid` + `task_contract_digest`；普通委派直接用 node_type/task。\n"
             "  - `start`：开始做某 task（同一 owner 可并行多个 in_progress）。\n"
             "  - `complete`：标记完成。可选 notes 写完成笔记\n"

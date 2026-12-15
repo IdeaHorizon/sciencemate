@@ -2969,3 +2969,69 @@ entries:
   - file: core/tool_registry.py
     class: B
     why: "科学增强目标的版本已变更，旧版本下生成的调用不能作为新版本的执行记录。须先读取最新约束。"
+  - file: nodes/literature/tools/reading.py
+    class: C
+    why: "read_literature_page 需要可读取的归档 PDF 与有效页坐标，无法打开时返回实际读取错误。"
+  - file: nodes/literature/tools/reading.py
+    class: B
+    why: "save_literature_reading 需要有效的索引、论文序号和问题以关联记录，缺少证据的有效问题仍保存为未知。"
+  - file: nodes/literature/tools/finalize_evidence_package.py
+    class: B
+    why: "显式引用的阅读索引必须存在且可解析，避免将无法关联的记录写为已核验。未指定索引仍可保存。"
+  - file: shared/tools/library/artifacts_extra.py
+    class: A
+    why: 只有 Analysis 能以作者身份登记前瞻检验。
+  - file: shared/tools/library/artifacts_extra.py
+    class: C
+    why: 提供正式执行契约时需要稳定的检验标识，避免丢失复试身份。
+  - file: shared/tools/library/artifacts_extra.py
+    class: B
+    why: 检验只引用 pre_registration，防止把其他记录错冻成协议。
+  - file: shared/tools/library/artifacts_extra.py
+    class: B
+    why: 协议冻结和登记时点分开，登记冲突或缺项时披露已冻结状态并保留原检验。
+  - file: shared/tools/library/artifacts_extra.py
+    class: B
+    why: 从路径导入已有协议字节时返回精确版本，防止创建重复身份。
+  - file: shared/tools/run_node.py
+    class: B
+    why: 正式派发前核对采纳的任务、用途、用户修订与依赖，拒绝失去来源或覆写判据的派发。
+  - file: nodes/experiment/tools/preflight.py
+    class: B
+    why: 正式作业启动前复核原合同、实现和实参，拒绝失配作业，保留未启动事实与独立诊断。
+  - file: shared/tools/library/artifacts_extra.py
+    class: B
+    why: 在历史冻结协议上登记新检验时，版本与正文摘要必须匹配。
+  - file: core/sandbox.py
+    class: A
+    why: "Only an unambiguous subset of frozen writable mounts may be delegated to processes as volumes."
+  - file: core/sandbox.py
+    class: C
+    why: "A serialized resource_writes field must be a list of path strings."
+  - file: core/sandbox.py
+    class: A
+    why: "A malformed explicit volume list must never turn into the more permissive legacy mount projection."
+  - file: core/sandbox.py
+    class: A
+    why: "A redirected resource mount must not grant write access to a new symlink target."
+  - file: core/sandbox.py
+    class: C
+    why: "Native jobs require a non-negative integer device count."
+  - file: core/sandbox.py
+    class: A
+    why: "No GPU job launch may proceed when ownership transfer to its exact job record fails."
+  - file: core/capability_grants.py
+    class: A
+    why: "An existing approval cannot override the concurrent job ceiling or unavailable devices."
+  - file: shared/tools/run_node.py
+    class: B
+    why: 校验相同正式任务的并发派发，防止作业重复启动或沿用其他任务回执。
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: B
+    why: 处置必须指向本会话可核对的正式回执，已失配或缺失的数据不能解除下游前置条件。
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: B
+    why: 持久化 Analysis 选择时核对判定原件，防止并发调用覆盖已采纳版本。
+  - file: shared/tools/library/artifacts_extra.py
+    class: B
+    why: 通用冻结不能替代前瞻检验的完整登记，防止中断后跳过用户修订与既见结果复查。

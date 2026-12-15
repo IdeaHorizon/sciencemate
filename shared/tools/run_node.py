@@ -1207,6 +1207,15 @@ async def _run_node_tool(
         if _identity_error:
             return _identity_error
 
+    if node_type == "experiment":
+        from core.formal_study import dispatch_inputs
+        from core.planned_task_proposal import ProposalPending
+        try:
+            node_inputs = dispatch_inputs(state, _identity, node_inputs or {}, _)
+        except ProposalPending as exc:
+            return {"status": "error", "error_code": exc.code, "error": exc.detail,
+                    "child_started": False, **exc.facts}
+
     if state.node_type == "analysis" and node_type in {"experiment", "derivation", "observation"} and "study_comparison" in (node_inputs or {}):
         from shared.lib.study_comparison import bind_comparison
         try:
@@ -1829,6 +1838,19 @@ async def _run_child_dispatch(state, node_type, node_inputs, child_harness,
     """Normal execution and recovery share execution, pause and parent bookkeeping."""
     from core.conversation_store import UnconfirmedToolOutcome
 
+    if node_type == "experiment" and (node_inputs or {}).get("formal_test"):
+        from core.planned_task_proposal import ProposalPending
+        from core.study_feedback import reserve_dispatch
+        try:
+            prior = reserve_dispatch(state, exec_kwargs, dispatch_id)
+            if prior is not None and summary is None:
+                return {"status": "success" if prior["child_status"] == "completed" else prior["child_status"],
+                        "child_status": prior["child_status"], "child_run_id": prior["child_run_id"],
+                        "child_node_type": node_type, "study_comparison_result": prior,
+                        "recovered": True, "new_child_dispatched": False}
+        except ProposalPending as exc:
+            return {"status": "error", "error_code": exc.code, "error": exc.detail,
+                    "child_started": False, **exc.facts}
     try:
         if summary is None:
             summary = await _execute_with_infra_retry(state, node_type, exec_kwargs)
@@ -1933,6 +1955,7 @@ async def _run_child_background(
         question = (summary.get("pause_event") or {}).get("question", "")
         _BG_PAUSED_CONTINUATIONS[run_id] = {
             "parent_state": parent_state,
+            "dispatch_id": exec_kwargs.get("parent_dispatch_id"),
             "node_type": node_type,
             "node_inputs": node_inputs,
             "child_harness": child_harness,
@@ -2088,6 +2111,7 @@ def finish_background_continuation(run_id: str, summary: dict, *, continuation=N
     out = _finish_child(
         cont["parent_state"], cont["node_type"], cont["node_inputs"], summary,
         cont["child_harness"], cont["autoresolved_note"], task_id=cont.get("task_id"),
+        dispatch_id=cont.get("dispatch_id") or summary.get("parent_dispatch_id"),
     )
     _report_background_done(cont["parent_state"], cont["node_type"], summary, out)
     return True
@@ -2617,7 +2641,8 @@ def _finish_child(
             handoff = manuscript_revision_handoff(state, returned_assessment=assessment)
             if handoff:
                 out["manuscript_revision_handoff"] = handoff
-    if state.node_type == "analysis" and isinstance(node_inputs, dict) and node_inputs.get("study_comparison"):
+    if (isinstance(node_inputs, dict) and node_inputs.get("study_comparison")
+            and (state.node_type == "analysis" or node_inputs.get("formal_test"))):
         from shared.lib.study_comparison import record_return
         comparison = record_return(state, node_type, node_inputs, summary, dispatch_id,
                                    set(child_harness.output_types))
@@ -2636,6 +2661,8 @@ def _finish_child(
                 **({"direction_choice": assessment["direction_choice"]} if assessment.get("direction_choice") else {})})
     if isinstance(summary.get("project_replan_handoff"), dict):
         out["project_replan_handoff"] = summary["project_replan_handoff"]
+    if node_type == "literature" and isinstance(summary.get("literature_follow_up"), dict):
+        out["literature_follow_up"] = summary["literature_follow_up"]
     if isinstance(summary.get("task_proposals"), dict):
         out["task_proposals"] = summary["task_proposals"]
     # The preview is bounded prose; corrective dispatch decisions must retain
@@ -2949,6 +2976,7 @@ _HANDOFF_FIELDS = (
     "child_status",
     "can_start_standard_review",
     "manuscript_revision_handoff",
+    "literature_follow_up",
     "review_started",
     "next_action",
     "stopped_author",
@@ -3338,6 +3366,12 @@ register_tool(
             fields=(*_HANDOFF_FIELDS, "current_delivery", "post_node_review", "outcome",
                     "do_not_resubmit", "error_code", "error", "final_text_preview"),
             priority_paths=(
+                "/literature_follow_up/count", "/literature_follow_up/items/0/source",
+                "/literature_follow_up/items/0/paper", "/literature_follow_up/items/0/page",
+                "/literature_follow_up/items/0/question", "/literature_follow_up/items/0/affected_claim",
+                "/literature_follow_up/items/0/claim_id", "/literature_follow_up/items/0/line",
+                "/literature_follow_up/items/0/location", "/literature_follow_up/items/0/pointer",
+                "/literature_follow_up/items/0/reason",
                 "/returned_assessment/disposition", "/returned_assessment/direction_choice/action",
                 "/returned_assessment/direction_choice/selected_course",
                 "/returned_assessment/direction_choice/decisive_premise",
@@ -3358,7 +3392,7 @@ register_tool(
                 "resume_run_id": {"type": "string", "description": "Exact existing run to continue. Omit for a new dispatch; 'fresh' explicitly requests a new run. A live original executor is never duplicated."},
                 "background": {"type": "boolean", "default": False, "description": "Optional scheduling hint. Shared Project worktrees execute serially in the foreground without a resend; independent workspaces may run in the background."},
                 "task_id": {"type": "string", "description": "Optional existing task-list ID for runtime progress bookkeeping. Ordinary work needs no task-list registration."},
-                "task_instance_uuid": {"type": "string", "description": "Optional existing formal task identity. Omit for ordinary work; if supplied, its real contract must exist."},
+                "task_instance_uuid": {"type": "string", "description": "Select an accepted planned task for confirmatory experiments. Omit for ordinary work."},
                 "task_contract_digest": {"type": "string", "description": "Optional exact revision of the selected existing formal task. Ambiguous revisions are not chosen by recency."},
                 "read_only": {"type": "boolean", "description": "Honor the user's no-source-modification requirement for this child and descendants. Existing evidence/record writes remain accurately reported."},
                 "read_only_note": {"type": "string", "description": "Optional original user wording for the read-only requirement."},

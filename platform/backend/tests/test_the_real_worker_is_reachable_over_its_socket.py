@@ -277,13 +277,14 @@ async def test_a_taken_port_fails_loudly_instead_of_hanging(short_socket_root, m
 async def _worker_on_a_socket(tmp_path, token: str):
     """真 `platform_runtime --serve`，按生产那条路构造命令面（token 从 env 来）。
 
-    socket 不放 `tmp_path`：pytest 的临时目录带着用例全名，macOS 上直接撞
-    `AF_UNIX path too long`（路径上限 ~104 字节）。
+    服务和工作进程共用实际的地址规则，临时目录本身也可能超过内核的字节上限。
     """
     from tests._live_worker import runtime_layout, spawn_worker_async, wait_for_socket
 
+    from app.services.harness_contract import worker_addressing
+
     state_root = runtime_layout(tmp_path, "p-hs", "s-hs")
-    sock = Path(tempfile.mkdtemp()) / "hs.sock"
+    sock = worker_addressing().control_socket_path(tmp_path, "p-hs", str(tmp_path))
     proc = await spawn_worker_async(state_root, sock, spawn_token=token)
     wait_for_socket(sock, timeout=15)
     return proc, sock

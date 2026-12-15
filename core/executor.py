@@ -117,28 +117,13 @@ def _inherit_network_grants(state: State, parent_state: State | None) -> None:
     if parent_state is None:
         return
     from . import approvals as _approvals
-    from .capability_grants import inherit_network_grants, mint_dispatch_egress_grants
+    from .capability_grants import inherit_network_grants
 
     inherited = inherit_network_grants(state, parent_state)
     if inherited:
         state.append_transcript("capability_granted_at_dispatch", capability="egress_host",
                                 hosts=[], inherited_hosts=inherited, basis={"parent_run_id": parent_state.run_id})
     _approvals.inherit_session_grants(state, parent_state)
-    preauth_hosts = parent_state.hook_state.get("preauthorized_egress_hosts")
-    if isinstance(preauth_hosts, (list, tuple)) and preauth_hosts:
-        minted = mint_dispatch_egress_grants(
-            state,
-            list(preauth_hosts),
-            basis=f"dispatch_preauthorized:{parent_state.run_id}",
-        )
-        if minted:
-            state.append_transcript(
-                "capability_granted_at_dispatch",
-                capability="egress_host",
-                hosts=minted,
-                inherited_hosts=[],
-                basis={"parent_run_id": parent_state.run_id, "source": "preauthorized_egress_hosts"},
-            )
 
 
 def _inherit_sandbox_capability(child: State, parent: State) -> None:
@@ -641,6 +626,9 @@ async def execute_node(
 
             from core.reader_edition import for_assignment
             harness = for_assignment(harness, node_inputs)
+            if node_type in {"experiment", "data", "analysis"}:
+                from core.offline_resources import prepare_weights
+                await prepare_weights(state)
             messages = build_messages(harness, state, node_inputs)
             if resumed_messages:
                 from core.session_inbox import restore_forwarded_messages
@@ -1980,6 +1968,10 @@ async def _prepare_final_summary(
     # 只在异常时才出现的字段没法被下游当成契约用。
     if orch_closure is not None:
         summary[ORCHESTRATION_CLOSURE_KEY] = orch_closure
+    if state.node_type == "literature":
+        from shared.lib.literature_handoff import unresolved_citations
+        if follow_up := unresolved_citations(state, summary["artifacts"]):
+            summary["literature_follow_up"] = follow_up
     if state.node_type == "analysis":
         from core.planned_task_proposal import handoff_for_state
         proposals = handoff_for_state(state)

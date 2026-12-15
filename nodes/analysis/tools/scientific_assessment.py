@@ -153,7 +153,7 @@ def _evidence(state, paths, artifact_ids):
 async def _report_scientific_assessment(state, assessment=None, disposition="unresolved",
         basis="insufficient_evidence", manuscript_implications=None,
         evidence_paths=None, artifact_ids=None, project_replan=None, study_dispatch_id=None,
-        study_dispatch_ids=None, direction_choice=None, provisional=False, finding=None,
+        study_dispatch_ids=None, study_action=None, direction_choice=None, provisional=False, finding=None,
         responds_to_message_id=None, **_):
     if assessment is None:
         assessment = finding
@@ -223,13 +223,30 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         return {"status": "error", "error": "Provide study_dispatch_ids as a list of returned dispatch IDs."}
     dispatches = ([study_dispatch_id] if study_dispatch_id is not None else []) + (study_dispatch_ids or [])
     comparisons = state.hook_state.get("returned_study_comparisons") or {}
-    receipts = []
+    from core.study_feedback import resolve_return, validate_action, commit_action
+    receipts, formal = [], []
     for dispatch in dispatches:
-        receipt = comparisons.get(dispatch) if isinstance(dispatch, str) else None
-        if not receipt or receipt["analysis_run_id"] != state.run_id:
+        receipt = resolve_return(state, dispatch)
+        if receipt:
+            if receipt not in formal:
+                formal.append(receipt)
+        else:
+            receipt = comparisons.get(dispatch) if isinstance(dispatch, str) else None
+            if receipt and (receipt.get("analysis_run_id") != state.run_id or receipt.get("task_contract_digest")):
+                receipt = None
+        if not receipt:
             return {"status": "error", "error": "Select an actual comparison dispatch returned to this Analysis run."}
         if receipt not in receipts:
             receipts.append(receipt)
+    if formal or study_action:
+        try:
+            if not formal or len(formal) != len(receipts):
+                raise ValueError("Use study_action only with returned formal study dispatches.")
+            validate_action(state, formal, study_action, provisional=provisional, disposition=disposition, basis=basis)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
+        if study_action:
+            metadata["study_action"] = study_action
     if len(receipts) == 1:
         metadata["study_comparison_result"] = receipts[0]
     if len(receipts) > 1:
@@ -241,13 +258,24 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         metadata["reassesses_project_replan"] = source
     name = "scientific_assessment_" + state.run_id
     previous_id = "analysis_report__" + name
-    previous = state.read_artifact(previous_id)
-    if (previous and true_producer(previous) == ("analysis", state.run_id)
-            and previous.get("content") == assessment and (previous.get("metadata") or {}) == metadata):
-        saved = {"id": previous_id, "path": state._artifact_display_path(state.find_artifact_path(previous_id)),
-                 "version": previous["version"], "reused": True}
+
+    def save_report(existing=None):
+        previous = state.read_artifact(previous_id)
+        if (previous and true_producer(previous) == ("analysis", state.run_id)
+                and previous.get("content") == assessment and (previous.get("metadata") or {}) == metadata):
+            return {"id": previous_id, "path": state._artifact_display_path(state.find_artifact_path(previous_id)),
+                    "version": previous["version"], "reused": True}
+        if existing:
+            raise ValueError("An Analysis report already adjudicated this result. Use a new revision.")
+        return state.save_artifact("analysis_report", name, assessment, metadata=metadata)
+
+    if formal and study_action:
+        try:
+            saved = commit_action(state, formal, study_action, save_report)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
     else:
-        saved = state.save_artifact("analysis_report", name, assessment, metadata=metadata)
+        saved = save_report()
     state._reported_assessment_version = saved["version"]
     if (inputs.get("mode") == "reader_edition" and not provisional and state.project_worktree
             and inputs.get("return_artifact") == "scientific_assessment"):
@@ -295,8 +323,10 @@ register_tool(ToolDefinition(
         "basis": {"type": "string", "description": "existing_evidence, supplemented_evidence or insufficient_evidence. Reading archived results or deriving their implications uses existing evidence. Disclose any newly generated synthetic observations as such, even for seeded code; separate them from new empirical measurements. A label alone does not verify execution."},
         "manuscript_implications": {"type": "array", "items": {"type": "string"}},
         "evidence_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
+        "study_action": {"type": "string", "enum": ["continue", "retry", "revise", "exploratory", "stop"],
+            "description": "Decide a returned formal comparison. Continue requires a currently verified measurement, including a valid negative finding. Revise requires a new registered task. Exploratory and stop never release dependent tests."},
         "study_dispatch_id": {"type": "string", "description": "When interpreting a returned study_comparison_result, cite its dispatch_id to attach the actual pre-dispatch rule, design limits and returned versions to this opinion."},
-        "study_dispatch_ids": {"type": "array", "items": {"type": "string"}, "description": "Related returned comparisons interpreted together in this opinion; each is bound to this Analysis run."},
+        "study_dispatch_ids": {"type": "array", "items": {"type": "string"}, "description": "Related returned comparisons interpreted together in this opinion; cite exact dispatch IDs from this study session."},
         "direction_choice": {"type": "object", "description": "Optional for a consequential choice of research direction. Compare what can actually be learned from a different question, design or stopping now. A proposed course is not authorization or an executed plan.",
                              "properties": {"action": {"type": "string", "enum": list(_COURSES)},
                                             **{key: {"type": "string", "description": value} for key, value in _CHOICE_FIELDS.items()},

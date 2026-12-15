@@ -352,6 +352,10 @@ class SandboxManifest:
     （seatbelt / Landlock / bwrap）本来就是逐条命令构造墙，所以恒为 hardened；
     experiment 的预检认的就是这个词。"""
     queue_limit: int = 8
+    # None is the original v4 representation. Omit it when hashing old attempts.
+    # Platform v4 writers mark the *only* external RW volumes a model may inherit.
+    # Workspaces and runtime mounts remain host grants, never process grants.
+    resource_writes: tuple[str, ...] | None = None
 
     def canonical_payload(self) -> dict[str, Any]:
         return {
@@ -359,6 +363,8 @@ class SandboxManifest:
             "attempt_id": self.attempt_id,
             "run_id": self.run_id,
             "mounts": [{"path": path, "mode": mode} for path, mode in self.mounts],
+            **({"resource_writes": list(self.resource_writes)}
+               if self.resource_writes is not None else {}),
             "ceiling": asdict(self.ceiling),
             "authorized_risk_classes": list(self.authorized_risk_classes),
             "backend": self.backend,
@@ -395,6 +401,11 @@ class SandboxManifest:
         mount_paths = [path for path, _mode in self.mounts]
         if self.mounts != ordered or len(set(mount_paths)) != len(mount_paths):
             raise SandboxContractError("sandbox manifest mounts must be unique and parent-first")
+        if self.resource_writes is not None:
+            writable = {path for path, mode in self.mounts if mode == "rw"}
+            if (tuple(sorted(set(self.resource_writes))) != self.resource_writes
+                    or not writable.issuperset(self.resource_writes)):
+                raise SandboxContractError("resource_writes must be sorted unique frozen rw mounts")
         for raw, mode in self.mounts:
             path = _canonical_existing(raw)
             if path is None:
@@ -419,6 +430,11 @@ def _coerce_ceiling(raw: Mapping[str, Any] | None) -> SandboxCeiling:
 
 
 def parse_manifest(payload: Mapping[str, Any]) -> SandboxManifest:
+    if "resource_writes" in payload and (
+        not isinstance(payload["resource_writes"], (list, tuple))
+        or not all(isinstance(path, str) for path in payload["resource_writes"])
+    ):
+        raise SandboxContractError("invalid sandbox resource_writes")
     mounts: list[tuple[str, str]] = []
     for item in payload.get("mounts") or []:
         if not isinstance(item, Mapping):
@@ -430,6 +446,7 @@ def parse_manifest(payload: Mapping[str, Any]) -> SandboxManifest:
         attempt_id=str(payload.get("attempt_id") or ""),
         run_id=str(payload.get("run_id") or ""),
         mounts=tuple(mounts),
+        resource_writes=tuple(payload["resource_writes"]) if "resource_writes" in payload else None,
         ceiling=_coerce_ceiling(
             payload.get("ceiling") if isinstance(payload.get("ceiling"), Mapping) else None
         ),
@@ -458,6 +475,38 @@ def manifest_mount_paths(state: Any, mode: str) -> list[Path]:
             if path is not None:
                 out.append(path)
     return out
+
+
+def _external_write_volumes(state: Any) -> list[Path]:
+    """Project host mounts down to explicit volumes, including legacy v4 attempts.
+
+    Runtime may be outside the project. A host grant *containing* this run
+    cannot be delegated, even with a read-only hole around state.root. It
+    would still grant writes into every sibling's records.
+    """
+    raw = getattr(state, "sandbox_manifest", None)
+    if not isinstance(raw, Mapping):
+        return []
+    explicit = raw.get("resource_writes")
+    if "resource_writes" in raw and not isinstance(explicit, (list, tuple)):
+        raise SandboxContractError("invalid sandbox resource_writes")
+    protected = [Path(value).resolve() for value in (
+        getattr(state, "project_worktree", None), getattr(state, "root", None)
+    ) if value]
+    resources = []
+    for item in raw.get("mounts") or ():
+        if not isinstance(item, Mapping) or item.get("mode") != "rw":
+            continue
+        original = str(item.get("path") or "")
+        if explicit is not None and original not in explicit:
+            continue
+        path = _canonical_existing(original)
+        if path is None or any(_contains(root, path) or _contains(path, root) for root in protected):
+            continue
+        if path != Path(original):
+            raise SandboxContractError("a frozen rw volume was redirected by a symlink")
+        resources.append(path)
+    return resources
 
 
 def delivery_path_authorized(state, root, target):
@@ -494,13 +543,7 @@ def write_roots_for(state: Any) -> list[Path]:
                 roots.append(run_root)
     if not roots:
         raise SandboxContractError("run has no writable sandbox root")
-    worktree_root = _canonical_existing(worktree) if worktree is not None else None
-    for path in manifest_mount_paths(state, "rw"):
-        # 整个 worktree 被平台冻成 rw 是常态，但节点只能写自己的目录 —— worktree 内
-        # 的 rw 挂载不放宽；worktree 外的显式资源（数据集落盘目录）才加进来。
-        if worktree_root is not None and _contains(worktree_root, path):
-            continue
-        roots.append(path)
+    roots.extend(_external_write_volumes(state))
     return _minimal_roots(roots)
 
 
@@ -553,13 +596,7 @@ def _work_roots(state: Any) -> tuple[list[Path], list[Path]]:
         if declared == scratch:
             resolved.mkdir(parents=True, exist_ok=True)
         writable.append(resolved)
-    for resource in manifest_mount_paths(state, "rw"):
-        # An old broad run mount or a control child is not a model capability.
-        if resource == control or resource.is_relative_to(control):
-            continue
-        if worktree is not None and resource.is_relative_to(Path(worktree).resolve()):
-            continue
-        writable.append(resource)
+    writable.extend(_external_write_volumes(state))
     readonly.extend(manifest_mount_paths(state, "ro"))
     return (_minimal_roots(writable, carve_outs=readonly),
             _minimal_roots(readonly, carve_outs=writable))
@@ -822,6 +859,7 @@ def _native_launch(
     network_access: bool,
     environment: Mapping[str, str] | None,
     capabilities: frozenset[str] = frozenset(),
+    gpu_minors: tuple[int, ...] = (),
 ):
     from core import isolation
 
@@ -849,7 +887,7 @@ def _native_launch(
         limits=applied,
         environment=environment,
         network_access=bool(network_access),
-        capabilities=frozenset(capabilities),
+        capabilities=frozenset(capabilities), gpu_minors=gpu_minors,
     )
     launch = backend.prepare(spec, state=state)
     if launch.cwd_in_argv:
@@ -920,6 +958,8 @@ class NativeJobLaunch:
     control_dir: Path
     image_id: str = ""
     detached: bool = True
+    gpu_assignment: dict[str, Any] | None = None
+    _abort: Any = None
 
     def terminate(self, *, remove: bool = True) -> bool:
         return stop_container(self.container_name, remove=remove)
@@ -927,7 +967,20 @@ class NativeJobLaunch:
     def cleanup(self) -> None:
         # 作业已经起来的话 record 在，控制目录是它的账本，留着；没起来的才清。
         record = self.control_dir / "record.json"
-        if not record.exists() or not read_object(record).get("pid"):
+        if not record.exists():
+            return
+        from shared.lib import filelock
+        with filelock.exclusive(self.control_dir / ".start"):
+            data = read_object(record)
+            if data.get("pid"):
+                return
+            write_object(record, {"status": "cancelled"}, merge=True)
+            if data.get("gpu_assignment"):
+                from core.gpu import release_job
+                release_job(self.control_dir, data)
+        if self._abort is not None:
+            self._abort.close()
+        else:
             cleanup_control_dir(self.control_dir)
 
 
@@ -987,12 +1040,14 @@ class GpuCapability:
     schedulable: bool
     isolated: bool
     reason: str
+    available_count: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "visible": self.visible,
             "schedulable": self.schedulable,
             "isolated": self.isolated,
+            "available_count": self.available_count,
             "reason": self.reason,
         }
 
@@ -1001,26 +1056,12 @@ class GpuCapability:
         seen = ("看不出来（没有 nvidia-smi）" if self.visible is None
                 else f"{self.visible} 张")
         if self.schedulable:
-            return f"GPU：可见 {seen}，受管入口可分配。"
+            return f"GPU：可见 {seen}，{self.reason}"
         return f"GPU：可见 {seen}，但受管入口不可分配 —— {self.reason}"
 
 
 def gpu_capability() -> GpuCapability:
-    """这台机器的 GPU 现状。**可见性与可用性分开回答。**
-
-    全仓只有这一个定义（#893 / #895）。本文件曾在上面另有一份返回 dict 的同名
-    函数（#893 阶段 0，带 `_visible_gpus` 与 `GPU_ISOLATION_NONE`），被这里的定义
-    遮住、一个调用方都没有 —— 两份答案并存，读源码的人分不清哪份在生效。
-
-    ``schedulable``（#893 阶段 1）= 看得见卡 + 当前后端能给 CUDA 开口（linux / win32 /
-    wsl 目标；darwin 没有）+ 还有本平台没分出去的卡。分配与记账在 ``core.gpu``，授权走
-    ``core.capability_grants`` 的 GPU 那一节。``isolated`` 恒为 False：没有 MIG/vGPU，
-    同机不经本平台的程序照样看得见这些卡 —— 分配不是隔离。
-
-    **不要把这两个字段合成一个 ``available``**。合起来就只能二选一地撒谎：
-    说 True 则提交时才撞墙（#893 的现场），说 False 则人看着 4 张空卡
-    被告知"没有 GPU"。
-    """
+    """Visible devices, job eligibility and host-wide exclusivity are separate facts."""
     from core import execution_target
     from core import gpu as _gpu
 
@@ -1046,28 +1087,25 @@ def gpu_capability() -> GpuCapability:
         return GpuCapability(visible=visible, schedulable=False, isolated=False, reason=(
             f"GPU 分配账本读写不了（{exc.__class__.__name__}: {exc}）；修好之前不分卡。"))
     if not free:
-        holders = ", ".join(sorted({str(row.get("run_id")) for row in _gpu.ledger()}))
-        return GpuCapability(visible=visible, schedulable=False, isolated=False, reason=(
-            f"本平台其他运行（{holders}）占用 GPU，暂时无法安全分配；它们结束后可再申请。"))
-    return GpuCapability(visible=visible, schedulable=True, isolated=False, reason=(
-        f"空闲 {len(free)} 张（{backend}）。submit_job(scheduler=local, gpus=N) 时框架替你"
-        "问人：批了这个 run 才看得见卡、独占它们到 run 结束。"
-        "不是隔离 —— 没有 MIG/vGPU，同机不经本平台的程序仍看得见这些卡。"))
+        return GpuCapability(visible=visible, schedulable=False, isolated=False, available_count=0, reason=(
+            "站点未分配可用 GPU、设备被占用或驱动状态不明。请核对站点 UUID 授权与设备状态，"
+            "或使用已获授权的站点队列。CPU 任务不受影响。"))
+    return GpuCapability(visible=visible, schedulable=True, isolated=False, available_count=len(free), reason=(
+        f"可申请 {len(free)} 张（{backend}）。由 submit_job(scheduler=local, gpus=N) 申请，"
+        "只向该作业开放获准设备，释放随作业结束。站点负责跨用户隔离。"))
 
 
 def _gpu_backend() -> tuple[str | None, str]:
-    """能给 GPU 命令开口的后端：linux（Landlock / bwrap 放开 /proc）、win32（Low IL 下 CUDA
-    照常，11-03 9800x3d 实测）、wsl 目标（发行版里 bwrap）。darwin 没有 NVIDIA。"""
     from core import isolation
 
     snapshot = isolation.enforcement_snapshot()
-    name = snapshot.get("backend")
-    if not name:
+    if not snapshot.get("backend"):
         return None, str(snapshot.get("unavailable_reason") or "isolation backend unavailable")
-    if name == "darwin":
-        return None, "macOS 上没有受管的 NVIDIA GPU 路线"
-    return str(snapshot.get("target") if snapshot.get("target") not in (None, "local")
-               else name), ""
+    scope = snapshot.get("gpu_device_scope")
+    if (snapshot["backend"] != "linux" or snapshot.get("target", "local") != "local"
+            or scope not in {"private_dev", "landlock_ioctl"}):
+        return None, "执行后端不能限制可用设备。请使用已授权的站点队列，或改做 CPU 工作"
+    return str(scope), ""
 
 
 # ── 作业内通信：本机多进程 MPI 的回环 TCP（#1166）────────────────────────────
@@ -1151,11 +1189,17 @@ def prepare_launch(
     import secrets
     import sys
 
-    from core import execution_target
+    from core import capability_grants, execution_target, gpu as _gpu
 
+    if type(gpus) is not int or gpus < 0:
+        raise SandboxContractError("gpus must be a non-negative integer")
     lease_indices = tuple(getattr(gpu_lease, "indices", ()) or ())
-    if gpus and (len(lease_indices) < int(gpus)
-                 or getattr(gpu_lease, "target", "local") != execution_target.current().spec):
+    if gpus and (not detached or managed_command or network_access
+                 or len(lease_indices) < gpus or not isinstance(gpu_lease, _gpu.GpuLease)
+                 or gpu_lease.run_id != getattr(state, "run_id", None)
+                 or gpu_lease.target != execution_target.current().spec
+                 or capability_grants.gpu_lease(state) != gpu_lease
+                 or not _gpu.reserved(gpu_lease) or _gpu_backend()[0] is None):
         # 拒绝要带上事实，而且是**和资源画像同一份事实**（#893）。
         # 旧文案只说"原生后端不提供"，于是读到"可见 4×A100"的模型无从对账，
         # 只能一路规划到提交才撞墙 —— 而那时人已经批过一次不可逆的审批。
@@ -1171,9 +1215,8 @@ def prepare_launch(
             + f" 本 run 批到的卡：{list(lease_indices) or '无'}；要用先经人批准"
             + "（core.capability_grants.require(state, 'gpu_runtime', N)）。"
         )
-    from core import gpu as _gpu
-
-    gpu_env = dict(gpu_lease.env()) if (gpus and gpu_lease is not None) else dict(_gpu.HIDDEN)
+    assignment = gpu_lease.narrow(gpus) if gpus else None
+    gpu_env = assignment.env() if assignment else _gpu.HIDDEN
     opened = frozenset({"gpu_runtime"}) if gpus else frozenset()
     environment = {**(environment or {}), **gpu_env}
     if not detached:
@@ -1182,66 +1225,84 @@ def prepare_launch(
             readonly_roots=readonly_roots, limits=limits, network_access=network_access,
             environment=environment, capabilities=opened,
         )
-    if not managed_command and (stdout_path is None or stderr_path is None):
-        raise SandboxContractError("detached jobs need stdout_path and stderr_path")
-    inner = _native_launch(
-        payload_argv, state=state if managed_command else None, cwd=cwd, writable_roots=writable_roots,
-        readonly_roots=readonly_roots, limits=limits, network_access=network_access,
-        environment=environment, capabilities=opened,
-    )
-    name = f"hf-job-{secrets.token_hex(8)}"
-    if state is not None:
-        from core import resource_budget
+    from contextlib import ExitStack
 
-        exhausted = resource_budget.reserve(
-            state,
-            job_key=job_key or name,
-            cores=budget_cores,
-            walltime_hours=budget_walltime_hours,
-            disk_bytes=budget_disk_bytes,
-            source="sandbox.prepare_launch",
+    # Roll back all launch resources on preparation failure. Only the exact
+    # job assignment survives successful transfer; unused cards are returned.
+    with ExitStack() as reservation, ExitStack() as abort:
+        if assignment:
+            reservation.callback(_gpu.release_run, gpu_lease)
+        if not managed_command and (stdout_path is None or stderr_path is None):
+            raise SandboxContractError("detached jobs need stdout_path and stderr_path")
+        inner = _native_launch(
+            payload_argv, state=state if managed_command else None, cwd=cwd, writable_roots=writable_roots,
+            readonly_roots=readonly_roots, limits=limits, network_access=network_access,
+            environment=environment, capabilities=opened,
+            gpu_minors=tuple(d.minor for d in assignment.devices) if assignment else (),
         )
-        if exhausted is not None:
-            raise resource_budget.ResourceBudgetExhaustedError(exhausted)
-    runtime_id = secrets.token_hex(32)
-    control_dir = _jobs_root() / name
-    from shared.lib.private_files import mkdir_private
+        abort.callback(inner.cleanup)
+        name = f"hf-job-{secrets.token_hex(8)}"
+        if state is not None:
+            from core import resource_budget
 
-    mkdir_private(control_dir, exist_ok=False)   # Windows 上 mkdir(0o700) 只认 owner（见 mkdir_private）
-    if managed_command:
-        stdout_path, stderr_path = control_dir / "stdout", control_dir / "stderr"
-    (control_dir / "launch.json").write_text(json.dumps({
-        "execution_limit": limits.walltime_seconds if managed_command and limits else None,
-        "argv": list(inner.argv),
-        "cwd": str(getattr(inner, "cwd", None) or cwd),
-        "env": dict(getattr(inner, "env", None) or os.environ),
-        "stdout_path": str(stdout_path),
-        "stderr_path": str(stderr_path),
-        # 后端那一侧作业结束后要收的东西（linux：这条命令自己的 systemd slice，#1179）。
-        # 前台命令由咽喉在 finally 里 cleanup；detached 作业没人等它，交给监护进程收。
-        "cleanup_argv": list(getattr(inner, "stop_argv", None) or []),
-    }), encoding="utf-8")
-    manifest = getattr(state, "sandbox_manifest", None)
-    if not isinstance(manifest, Mapping):
-        manifest = {}
-    write_object(control_dir / "record.json", {
-        "name": name,
-        "runtime_id": runtime_id,
-        "owner_run_id": manifest.get("run_id"),
-        "owner_attempt_id": manifest.get("attempt_id"),
-        "kind": "job",
-        "namespace": sandbox_namespace(),
-        "status": "created",
-        "created_at": __import__("time").time(),
-    })
-    if gpus and gpu_lease is not None:
-        # 作业也算这几张卡的持有者：run 先结束，卡等作业结束才空出来（core.gpu）。
-        _gpu.attach_job(gpu_lease, control_dir)
-    return NativeJobLaunch(
-        argv=[sys.executable, "-I", "-B", str(_NATIVE_JOB), "start", str(control_dir)],
-        container_name=name,
-        control_dir=control_dir,
-    )
+            exhausted = resource_budget.reserve(
+                state,
+                job_key=job_key or name,
+                cores=budget_cores,
+                walltime_hours=budget_walltime_hours,
+                disk_bytes=budget_disk_bytes,
+                source="sandbox.prepare_launch",
+            )
+            if exhausted is not None:
+                raise resource_budget.ResourceBudgetExhaustedError(exhausted)
+            abort.callback(resource_budget.release, state, job_key=job_key or name, aborted=True)
+        runtime_id = secrets.token_hex(32)
+        control_dir = _jobs_root() / name
+        from shared.lib.private_files import mkdir_private
+
+        mkdir_private(control_dir, exist_ok=False)   # Windows 上 mkdir(0o700) 只认 owner（见 mkdir_private）
+        abort.callback(cleanup_control_dir, control_dir)
+        if managed_command:
+            stdout_path, stderr_path = control_dir / "stdout", control_dir / "stderr"
+        (control_dir / "launch.json").write_text(json.dumps({
+            "execution_limit": (limits or SandboxLimits()).walltime_seconds if (managed_command or gpus) else None,
+            "argv": list(inner.argv),
+            "cwd": str(getattr(inner, "cwd", None) or cwd),
+            "env": dict(getattr(inner, "env", None) or os.environ),
+            "stdout_path": str(stdout_path),
+            "stderr_path": str(stderr_path),
+            # 后端那一侧作业结束后要收的东西（linux：这条命令自己的 systemd slice，#1179）。
+            # 前台命令由咽喉在 finally 里 cleanup；detached 作业没人等它，交给监护进程收。
+            "cleanup_argv": list(getattr(inner, "stop_argv", None) or []),
+        }), encoding="utf-8")
+        manifest = getattr(state, "sandbox_manifest", None)
+        if not isinstance(manifest, Mapping):
+            manifest = {}
+        write_object(control_dir / "record.json", {
+            "name": name,
+            "runtime_id": runtime_id,
+            "owner_run_id": manifest.get("run_id"),
+            "owner_attempt_id": manifest.get("attempt_id"),
+            "gpu_assignment": assignment.as_dict() if assignment else None,
+            "kind": "job",
+            "namespace": sandbox_namespace(),
+            "status": "created",
+            "created_at": __import__("time").time(),
+        })
+        if assignment:
+            try:
+                _gpu.attach_job(assignment, control_dir)
+            except (OSError, ValueError) as exc:
+                write_object(control_dir / "record.json", {"status": "failed", "error": str(exc)}, merge=True)
+                _gpu.release_job(control_dir, read_object(control_dir / "record.json"))
+                raise SandboxContractError(f"GPU reservation could not be attached: {exc}") from exc
+        return NativeJobLaunch(
+            argv=[sys.executable, "-I", "-B", str(_NATIVE_JOB), "start", str(control_dir)],
+            container_name=name,
+            control_dir=control_dir,
+            gpu_assignment=assignment.as_dict() if assignment else None,
+            _abort=abort.pop_all(),
+        )
 
 
 def live_job_pids(run_id: str, attempt_id: str, *, since: float) -> list[int]:
@@ -1276,7 +1337,7 @@ def inspect_container(container_name: str) -> dict[str, Any]:
     found = _job_record(str(container_name))
     if found is None:
         return {"exists": False}
-    _control_dir, record = found
+    control_dir, record = found
     status = str(record.get("status") or "created")
     pid = int(record.get("pid") or 0)
     identity_state = "not_applicable"
@@ -1301,9 +1362,15 @@ def inspect_container(container_name: str) -> dict[str, Any]:
             identity_state = "confirmed"
             if not _pid_alive(pid):
                 status = "dead"
+    gpu_facts = {}
+    if record.get("gpu_assignment"):
+        from core.gpu import job_observation
+        gpu_facts = {"gpu_assignment": record["gpu_assignment"],
+                     "gpu_observation": job_observation(control_dir, record)}
     return {
         "exists": True,
         "managed": True,
+        **gpu_facts,
         "id": record.get("runtime_id"),
         "name": record.get("name"),
         "kind": "job",
@@ -1387,6 +1454,10 @@ def stop_container(
                 group.close()
     elif _pid_alive(int(record.get("pid") or 0)):
         return False
+    if record.get("gpu_assignment"):
+        from core.gpu import release_job
+        if not release_job(control_dir, record):
+            return False
     if remove:
         shutil.rmtree(control_dir, ignore_errors=True)
     else:

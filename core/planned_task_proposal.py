@@ -15,7 +15,7 @@ SCHEMA = "planned-task-proposal/v1"
 ARTIFACT_TYPE = "planned_task_proposal"
 MAX_PROPOSAL_BYTES = 256 * 1024
 MODALITIES = ("measurement", "observation", "derivation")
-INTENDED_USES = ("scientific_evidence", "operational_support")
+INTENDED_USES = ("scientific_evidence", "operational_support", "confirmatory")
 _KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 
@@ -126,6 +126,8 @@ class PlannedTask:
     modality: str
     depends_on: tuple[str, ...] = ()
     artifact_dependencies: tuple[ArtifactReference, ...] = ()
+    test_id: str = ""
+    declaration: ArtifactReference | None = None
 
     def __post_init__(self):
         key = _text(self.key, "planned-task key", limit=128)
@@ -148,6 +150,14 @@ class PlannedTask:
         if not re.fullmatch(r"[a-z_][a-z0-9_]{0,127}", node):
             raise ProposalPending("proposal_invalid", "recommended_node must be a node identifier")
         object.__setattr__(self, "recommended_node", node)
+        if self.test_id or self.declaration is not None or self.intended_use == "confirmatory":
+            if (not isinstance(self.declaration, ArtifactReference) or not self.test_id
+                    or self.intended_use != "confirmatory" or node != "experiment"
+                    or self.modality != "measurement"):
+                raise ProposalPending(
+                    "test_declaration_missing", "Confirmatory measurements require a registered test_id "
+                    "and an Experiment task with modality=measurement.")
+            object.__setattr__(self, "test_id", _text(self.test_id, "test_id", limit=128))
         if (
             not isinstance(self.artifact_dependencies, (tuple, list))
             or len(self.artifact_dependencies) > 128
@@ -163,7 +173,9 @@ class PlannedTask:
 
     def as_dict(self):
         return {
-            **asdict(self),
+            **{k: v for k, v in asdict(self).items() if k not in {"test_id", "declaration"}},
+            **({"test_id": self.test_id, "declaration": self.declaration.as_dict()}
+               if self.declaration else {}),
             "question_ids": list(self.question_ids),
             "workflow_step_ids": list(self.workflow_step_ids),
             "depends_on": list(self.depends_on),
@@ -183,7 +195,11 @@ class PlannedTask:
             "depends_on",
             "artifact_dependencies",
         }
+        if isinstance(value, dict) and ("test_id" in value or "declaration" in value):
+            fields |= {"test_id", "declaration"}
         data = dict(_object(value, fields, "planned task"))
+        if "declaration" in data:
+            data["declaration"] = ArtifactReference.from_dict(data["declaration"])
         refs = data["artifact_dependencies"]
         if not isinstance(refs, list):
             raise ProposalPending("proposal_invalid", "artifact_dependencies requires a list")
@@ -217,6 +233,15 @@ class TaskProposal:
         graph = {task.key: task.depends_on for task in self.tasks}
         if any(set(task.depends_on) - set(keys) for task in self.tasks):
             raise ProposalPending("proposal_invalid", "Task dependency is outside this proposal")
+        formal_keys = {task.key for task in self.tasks if task.declaration}
+        if len(formal_keys) != len({task.test_id for task in self.tasks if task.declaration}):
+            raise ProposalPending("proposal_ambiguous",
+                                  "Use a distinct test_id for each confirmatory measurement.")
+        for task in self.tasks:
+            if task.declaration and set(task.depends_on) - formal_keys:
+                raise ProposalPending("formal_dependency_invalid",
+                                      "Only another registered test can provide a formal decision. "
+                                      "Use artifact_dependencies for frozen inputs.")
         try:
             tuple(TopologicalSorter(graph).static_order())
         except CycleError as exc:
@@ -281,7 +306,7 @@ class TaskProposal:
         return matches[0]
 
 
-def read_proposal(state, reference: ArtifactReference) -> TaskProposal:
+def read_proposal(state, reference: ArtifactReference, *, selected_key: str | None = None) -> TaskProposal:
     record = reference.read(state, artifact_type=ARTIFACT_TYPE)
     from core.artifact_provenance import true_producer
     from core.naming import canonical_node_type
@@ -300,6 +325,8 @@ def read_proposal(state, reference: ArtifactReference) -> TaskProposal:
     proposal.prereg.read(state, artifact_type="pre_registration")
     proposal.workflow.read(state, artifact_type="research_plan", frozen=False)
     for task in proposal.tasks:
+        if selected_key is not None and task.key != selected_key:
+            continue
         for dependency in task.artifact_dependencies:
             dependency.read(state)
     return proposal
@@ -336,10 +363,14 @@ class PlannedTaskSelection:
         )
 
 
-def select_for_contract(state, reference: dict, key: str) -> PlannedTaskSelection:
+def select_for_contract(state, reference: dict, key: str, *, historical=False) -> PlannedTaskSelection:
     ref = ArtifactReference.from_dict(reference)
-    proposal = read_proposal(state, ref)
-    return PlannedTaskSelection(ref, proposal.prereg, proposal.workflow, proposal.select(key))
+    proposal = read_proposal(state, ref, selected_key=key)
+    task = proposal.select(key)
+    if task.declaration:
+        from core.formal_study import declaration_for
+        declaration_for(state, proposal.prereg, task.test_id, task.declaration, historical=historical)
+    return PlannedTaskSelection(ref, proposal.prereg, proposal.workflow, task)
 
 
 def handoff_for_state(state) -> dict | None:

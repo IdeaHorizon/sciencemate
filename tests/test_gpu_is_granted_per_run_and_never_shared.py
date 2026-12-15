@@ -1,17 +1,4 @@
-"""本机 GPU 按 run 批、按卡记账、run 之间不撞（#893 阶段 1 / #1174，wangd 10-21 裁决）。
-
-#893 的原始病症：资源画像说「看得见 4×A100」，提交 GPU 作业却在人批准**之后**才被拒 ——
-那时人的批准已经花掉了。阶段 0 把拒绝挪到了批准之前；阶段 1 让它真能用：
-
-1. 人批了（``submit_job(gpus=N)`` 时框架替模型弹的那张卡），这个 run 拿到 N 张卡的锁，别的 run 分不到；
-2. 它的命令只看得见那几张卡（``CUDA_VISIBLE_DEVICES`` + ``CUDA_DEVICE_ORDER=PCI_BUS_ID``），
-   没批的 run 一张都看不见；
-3. Linux 的墙为批到 GPU 的命令放开 ``/proc`` 的写（lujy 在 #1174 实证：CUDA 驱动给线程写
-   ``/proc/self/task/<tid>/comm``，被 Landlock 拒就 ``cuInit=304``），没批的照旧拒；
-4. run 结束放卡；占卡的进程没了，锁被下一个来分卡的人回收；后台作业还在跑，卡继续算它的。
-
-不是隔离：``isolated`` 恒为 False，同机不经本平台的程序仍看得见这些卡。
-"""
+"""The run approves a GPU ceiling. Only managed GPU jobs can consume it."""
 from __future__ import annotations
 
 from core import cancellation as _test_cancellation
@@ -36,6 +23,8 @@ from core.state import State
 def _jobs_root(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_JOBS_ROOT", str(tmp_path / "jobs"))
     monkeypatch.setattr(gpu, "visible_indices", lambda: [0, 1, 2, 3])
+    monkeypatch.setattr(gpu, "site_devices", lambda: {
+        i: gpu.Device(i, f"GPU-{i}", i + 3) for i in range(4)})
     yield
 
 
@@ -112,11 +101,11 @@ def test_hidden_means_no_device_on_every_platform() -> None:
     assert gpu.HIDDEN["CUDA_VISIBLE_DEVICES"] == "-1"
 
 
-def test_the_lease_names_cards_in_nvidia_smi_order() -> None:
+def test_the_lease_names_physical_devices_by_uuid() -> None:
     lease = gpu.acquire("run-a", 2)
     assert lease is not None
     env = lease.env()
-    assert env["CUDA_VISIBLE_DEVICES"] == "0,1"
+    assert env["CUDA_VISIBLE_DEVICES"] == "GPU-0,GPU-1"
     assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID", (
         "CUDA 默认按「最快的在前」排，和 nvidia-smi 的编号对不上 —— 会用到别人那张卡")
 
@@ -176,7 +165,7 @@ def test_the_card_names_the_capability_the_resume_path_settles() -> None:
     assert pause["status"] == "pause"
     assert meta["type"] == cg.GRANT_PAUSE_TYPE and meta["capability"] == cg.GPU_CAPABILITY
     assert meta["gpus"] == 2
-    assert "不是隔离" in pause["pause_event"]["context"]
+    assert "跨用户隔离由站点" in pause["pause_event"]["context"]
 
 
 def test_the_resume_path_dispatches_gpu_answers_to_the_gpu_grant() -> None:
@@ -248,7 +237,7 @@ def test_an_unknown_capability_never_reaches_a_wall() -> None:
                     capabilities=frozenset({"gpu"}))
 
 
-# ── 4. 咽喉：命令看得见的卡 = 本 run 批到的卡 ─────────────────────────────────
+# ── 4. A run approval cannot be spent by an ordinary command ──
 
 
 class _ThroatState:
@@ -291,13 +280,13 @@ def test_without_a_grant_the_command_sees_no_card(tmp_path) -> None:
 
 
 @pytest.mark.skipif(not _backend_ready(), reason="这台机器没有可用的原生隔离后端")
-def test_with_a_grant_the_command_sees_exactly_its_cards(tmp_path) -> None:
+def test_with_a_grant_an_ordinary_command_still_sees_no_cards(tmp_path) -> None:
     state = _ThroatState()
     assert gpu.acquire("someone-else", 1) is not None           # 0 号被别人占着
     assert cg.grant_gpu_from_answer(state, 2, "允许") is True
     status, rc, out, err = _run_in_wall(state, tmp_path, sys.executable, "-c", _PRINT_ENV)
     assert (status, rc) == ("done", 0), err
-    assert out.split() == ["'1,2'", "PCI_BUS_ID"], out
+    assert out.split()[0] == "'-1'", out
     cg.release_gpu(state)
 
 
@@ -319,8 +308,8 @@ _WRITE_COMM = ("import threading\n"
 
 
 @pytest.mark.skipif(not _linux_wall(), reason="只在 Linux 原生后端上有 /proc 这堵墙")
-def test_the_linux_wall_opens_proc_only_for_a_granted_run(tmp_path) -> None:
-    """#1174 的机制本身：CUDA 驱动写线程名。没批的 run 写不了（cuInit=304 的来源），批了能写。"""
+def test_the_linux_wall_keeps_proc_closed_for_ordinary_commands(tmp_path) -> None:
+    """普通命令无论是否在已有 GPU 授权的 run 内，都不能写 /proc。"""
     status, rc, out, err = _run_in_wall(_ThroatState(), tmp_path, sys.executable, "-c", _WRITE_COMM)
     assert status == "done", err
     assert out.startswith("denied"), f"没批 GPU 的命令写得动 /proc：{out}"
@@ -329,7 +318,7 @@ def test_the_linux_wall_opens_proc_only_for_a_granted_run(tmp_path) -> None:
     assert cg.grant_gpu_from_answer(state, 1, "允许") is True
     status, rc, out, err = _run_in_wall(state, tmp_path, sys.executable, "-c", _WRITE_COMM)
     assert (status, rc) == ("done", 0), err
-    assert out.strip() == "wrote", f"批了 GPU，CUDA 运行时要写的 /proc 还是写不了：{out}"
+    assert out.startswith("denied"), f"CPU command inherited the GPU exception: {out}"
     cg.release_gpu(state)
 
 

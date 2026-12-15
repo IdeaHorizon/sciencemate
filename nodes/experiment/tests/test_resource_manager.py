@@ -595,6 +595,8 @@ def test_schedulable_gpu_is_asked_for_by_the_framework_then_submitted(
 
     monkeypatch.setenv("HARNESS_JOBS_ROOT", str(tmp_path / "jobs"))
     monkeypatch.setattr(gpu, "visible_indices", lambda: [0, 1, 2, 3])
+    monkeypatch.setattr(gpu, "site_devices", lambda: {
+        i: gpu.Device(i, f"GPU-{i}", i + 3) for i in range(4)})
     monkeypatch.setattr(sandbox, "_gpu_backend", lambda: ("linux", ""))
     submitted: list[object] = []
 
@@ -626,7 +628,7 @@ def test_schedulable_gpu_is_asked_for_by_the_framework_then_submitted(
     cg.release_gpu(state)
 
 
-def test_the_local_job_carries_the_runs_cards_to_the_launch():
+def test_the_local_job_carries_the_runs_cards_to_the_launch(tmp_path, monkeypatch):
     """批到的卡要一路送到 prepare_launch —— 否则作业起来看不见卡，卡也不归作业。"""
     import inspect
 
@@ -637,7 +639,10 @@ def test_the_local_job_carries_the_runs_cards_to_the_launch():
         pass
 
     state = _S()
-    lease = gpu.GpuLease((1,), "r")
+    monkeypatch.setenv("HARNESS_JOBS_ROOT", str(tmp_path / "jobs"))
+    monkeypatch.setattr(gpu, "site_devices", lambda: {1: gpu.Device(1, "GPU-1", 4)})
+    lease = gpu.acquire("r", 1, visible=[1])
+    assert lease is not None
     state._capability_gpu = GpuGrant(requested=1, lease=lease)
     assert rm._gpu_lease_for(state, 1) is lease
     assert rm._gpu_lease_for(state, 0) is None

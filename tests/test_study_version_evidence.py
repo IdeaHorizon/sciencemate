@@ -201,4 +201,9 @@ async def test_native_protocol_file_is_recorded_without_copying_ids_or_freezing_
     assert state.artifact_versions(first["artifact_id"])[0]["metadata"]["selected_test"]["analysis_rule"] == "paired MAE"
     assert src.read_bytes().endswith(b"reserved.\r\n")
     other = await _record_prospective_test(state, **{**request, "test_id":"secondary"})
-    assert other["artifact_id"] != first["artifact_id"]
+    # A new test has its own registration, never a second protocol identity.
+    assert other["artifact_id"] == first["artifact_id"]
+    assert other["version"] == second["version"]
+    assert other["declaration"]["artifact_id"] != first["artifact_id"]
+    assert len(state.list_artifacts("pre_registration")) == 1
+    assert len(state.artifact_versions(first["artifact_id"])) == 2

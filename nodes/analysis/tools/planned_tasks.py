@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -86,6 +87,14 @@ async def publish_planned_task_proposal(
         for raw in planned_tasks or []:
             if not isinstance(raw, dict):
                 raise ProposalPending("proposal_invalid", "Each planned task must be a JSON object")
+            if "declaration" in raw:
+                raise ProposalPending("proposal_invalid", "Select a test_id. Core supplies the declaration.")
+            if "test_id" in raw:
+                from core.formal_study import FORMAL_USE, declaration_for
+                if raw.get("intended_use") not in ("scientific_evidence", FORMAL_USE):
+                    raise ProposalPending("proposal_invalid", "A prospective test requires scientific use.")
+                test = declaration_for(state, prereg, raw["test_id"])
+                raw = {**raw, "intended_use": FORMAL_USE, "declaration": test["declaration"]}
             row = PlannedTask.from_dict({"depends_on": [], "artifact_dependencies": [], **raw})
             if set(row.question_ids) - set(questions):
                 raise ProposalPending(
@@ -111,31 +120,40 @@ async def publish_planned_task_proposal(
         name = proposal_name or "for_" + prereg.artifact_id
         # Idempotent publication and recovery of a saved-but-not-frozen record
         # use the same artifact owner, not another proposal cache.
-        existing = next(
-            (
-                item
-                for item in state.list_artifacts(ARTIFACT_TYPE, own_only=True)
-                if item["name"] == name
-            ),
-            None,
-        )
-        if existing is None or (state.read_artifact(existing["id"]) or {}).get("content") != body:
-            saved = save_typed_artifact(
-                state,
-                artifact_type=ARTIFACT_TYPE,
-                name=name,
-                content=body,
-                metadata={"schema": proposal.as_dict()["schema"]},
-                amendment_reason=amendment_reason or None,
+        from core.paths import home
+        from shared.lib.filelock import exclusive
+
+        # Keep selection, save and pin together. A parallel proposal must
+        # never be frozen or returned as this publication's reference.
+        key = hashlib.sha256(str(state.project_worktree or state.root).encode()).hexdigest()
+        with exclusive(home() / "locks" / "planned-task-proposals" / key):
+            existing = next(
+                (
+                    item
+                    for item in state.list_artifacts(ARTIFACT_TYPE)
+                    if item["name"] == name
+                ),
+                None,
             )
-            aid = saved["id"]
-        else:
-            aid = existing["id"]
-        head = state.artifact_head(aid)
-        if not (head.frozen and head.frozen_version == head.version):
-            state.mark_frozen(aid)
-        head = state.artifact_head(aid)
-        reference = ArtifactReference(aid, head.version, head.sha256)
+            if existing is None or (state.read_artifact(existing["id"]) or {}).get("content") != body:
+                saved = save_typed_artifact(
+                    state,
+                    artifact_type=ARTIFACT_TYPE,
+                    name=name,
+                    content=body,
+                    metadata={"schema": proposal.as_dict()["schema"]},
+                    amendment_reason=amendment_reason or None,
+                )
+                aid = saved["id"]
+            else:
+                aid = existing["id"]
+            head = state.artifact_head(aid)
+            if not (head.frozen and head.frozen_version == head.version):
+                state.mark_frozen(aid)
+            head = state.artifact_head(aid)
+            reference = ArtifactReference(aid, head.version, head.sha256)
+            if reference.content_hash != hashlib.sha256(body.encode()).hexdigest():
+                raise ProposalPending("proposal_changed", "The selected proposal changed during publication.")
         return {
             "status": "success",
             "proposal_status": "pending" if proposal.pending_reasons else "ready",
@@ -177,6 +195,7 @@ register_tool(
         description=(
             "plan/revise：将已冻结 prereg 与确切 research_plan 版本的计划工作发布为类型化建议。"
             "每个 stable key 写出 question/step 子集、用途、推荐 executor/modality 和依赖。"
+            "验证性实验选择 record_prospective_test 返回的 test_id，平台绑定判据；其他任务不获得验证性资格。"
             "amend 后发布新版；旧任务仍引用原协议。空映射发布 pending，交 Core/用户补选择。"
             "Core 通过 task(action='contract', proposal_reference=..., planned_task_key=...) 接收；"
             "Analysis 不创建具体 task/run，也不改变任务状态。"
@@ -201,6 +220,7 @@ register_tool(
                         "properties": {
                             "key": {"type": "string"},
                             "objective": {"type": "string"},
+                            "test_id": {"type": "string", "description": "Required for confirmatory measurements."},
                             "question_ids": {"type": "array", "items": {"type": "string"}},
                             "workflow_step_ids": {"type": "array", "items": {"type": "string"}},
                             "intended_use": {"type": "string", "enum": list(INTENDED_USES)},

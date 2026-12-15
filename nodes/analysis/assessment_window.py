@@ -84,6 +84,28 @@ def prior_direction_context(state):
         + json.dumps({"artifact_id": artifact_id, "prior_choices": records}, ensure_ascii=False)
     )]
 
+def returned_study_context(state):
+    """Deliver the pending facts to a new Analysis sibling without forcing an unrelated task."""
+    from core.study_feedback import study_status
+    rows = [row for row in study_status(state) if row["owed_by"]]
+    if not rows:
+        return []
+    visible = [{k: row[k] for k in ("dispatch_id", "child_run_id", "test_id", "task_key", "question_ids",
+                                     "conformance", "reason", "evidence_use", "sources_current", "comparison")}
+               | {"last_observation": (row["observations"] or [None])[-1],
+                  "evidence": row["returned_artifacts"][:4]} for row in rows[:8]]
+    token = hashlib.sha256(json.dumps(visible, sort_keys=True).encode()).hexdigest()
+    if state.hook_state.get("_study_return_context") == token:
+        return []
+    state.hook_state["_study_return_context"] = token
+    return [framework_notice(
+        "Formal results awaiting Analysis judgment in this session. Only handle relevant questions. "
+        "Review actual measurements and prior commitments. Use report_scientific_assessment with "
+        "study_dispatch_id and study_action. Failed comparability cannot support a confirmatory claim. "
+        "A negative effect with valid measurements is admissible. "
+        + json.dumps(visible, ensure_ascii=False)[:12000])]
+
+
 def pending_studies(state, meta=None):
     returned = state.hook_state.get("returned_study_comparisons") or {}
     assessed = state.hook_state.get("assessed_study_dispatches") or {}

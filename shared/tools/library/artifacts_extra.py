@@ -18,7 +18,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from core.prereg_parameters import declared_execution_contract, valid_execution_contract
+from core.prereg_parameters import FORMAL_FIELDS, declared_execution_contract, valid_execution_contract
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
 from shared.lib.artifact_text import artifact_text
@@ -205,6 +205,10 @@ def _run_role_declaration_violations(
         ], {})
 
     declaration = {"run_role": normalized}
+    if expected_params is not None and normalized == "secondary":
+        if not isinstance(expected_params, dict) or not expected_params:
+            return (["expected_params must be a nonempty scientific parameter object."], declaration)
+        declaration["expected_params"] = expected_params
     if normalized == "primary":
         params = expected_params if expected_params is not None else existing.get("expected_params")
         if not isinstance(params, dict) or not params:
@@ -456,6 +460,11 @@ async def _pin_current_version(state, artifact_id, reason="", run_role=None, exp
                 "version": record_version(record),
                 "content_hash": record.get("content_hash"),
                 "frozen_at": metadata.get("frozen_at")}
+
+    from core.formal_study import DECLARATION
+    if record.get("type") == DECLARATION:
+        return {"status": "error", "error": "Retry record_prospective_test with the original request "
+                "to recheck goal and result exposure before completing this declaration."}
 
     # ── 冻结是**所有者对自己承诺的签字**，不能代签 ─────────────────────────
     #
@@ -763,7 +772,7 @@ register_tool(
                     "type": "string",
                     "enum": list(_RUN_ROLES),
                     "description": (
-                        "预注册的实验角色。primary 表示主实验，secondary 表示探索或调试。"
+                        "预注册的实验角色。primary 和 secondary 表示终点地位。验证性用途另由事前登记的检验决定。"
                         "已在产物 metadata 中声明时沿用原值。"
                     ),
                 },
@@ -788,19 +797,58 @@ register_tool(
 
 async def _record_prospective_test(state, *, test_scope, analysis_rule, artifact_id="", version=None,
                                    content_hash="", protocol_path="", test_id="", prior_data_access="",
-                                   registration_reference="", **_):
+                                   registration_reference="", prior_result_access="unknown",
+                                   execution_contract=None, **_):
+    from core.formal_study import record_test
+    from core.planned_task_proposal import ArtifactReference, ProposalPending
+    from core.naming import canonical_node_type
+
+    if canonical_node_type(state.node_type) != "analysis":
+        return {"status": "error", "error": "Analysis owns prospective scientific declarations."}
+    test_id = test_id.strip()
+    if execution_contract is not None and not test_id:
+        return {"status": "error", "error": "Give this formal test a stable test_id."}
     test = {"test_scope": test_scope.strip(), "analysis_rule": analysis_rule.strip()}
     if not all(test.values()) or bool(protocol_path) == bool(artifact_id):
         return {"status": "error", "error": "Give a test scope, analysis rule and one protocol file or artifact"}
     test.update({k: v.strip() for k, v in {"prior_data_access": prior_data_access,
                  "registration_reference": registration_reference}.items() if v.strip()})
+    async def register(aid, selected, digest):
+        # Older unlabelled commitments made at pin time keep their read and
+        # retry semantics. A late test gets its own identity and timestamp.
+        current = state.read_artifact(aid) or {}
+        metadata = current.get("metadata") or {}
+        named = test_id or ("default" if metadata.get("frozen") and not metadata.get("selected_test") else "")
+        if named and selected != current.get("version"):
+            try:
+                historical = ArtifactReference(aid, selected, digest)
+                row = historical.read(state, artifact_type="pre_registration")
+            except ProposalPending as exc:
+                return {**exc.as_dict(), "status": "error", "error": exc.detail}
+            pinned = {"status": "success", "artifact_id": aid, "version": selected,
+                      "already_frozen": True, "content_hash": digest, "frozen_at": row["metadata"]["frozen_at"]}
+        else:
+            pinned = await _pin_current_version(state, aid, test=None if named else test, selection=(selected, digest))
+        if pinned.get("status") != "success" or not named:
+            return pinned
+        reference = ArtifactReference(pinned["artifact_id"], pinned["version"], pinned["content_hash"])
+        try:
+            declaration = record_test(state, reference, named,
+                                      {**test, "prior_result_access": prior_result_access}, execution_contract)
+        except ProposalPending as exc:
+            return {**pinned, **exc.as_dict(), "status": "error", "error": exc.detail,
+                    "protocol_frozen": True}
+        return {**pinned, **declaration}
+
     if artifact_id:
         record = state.read_artifact(artifact_id)
         if not record:
             return {"status": "error", "error": "Protocol artifact is unavailable"}
+        if record.get("type") != "pre_registration":
+            return {"status": "error", "error": "Select the pre_registration artifact."}
         from core.ledger import record_version
-        return await _pin_current_version(state, artifact_id, test=test, selection=(
-            version if version is not None else record_version(record), content_hash or record.get("content_hash")))
+        return await register(artifact_id, version if version is not None else record_version(record),
+                              content_hash or record.get("content_hash"))
 
     from core.paths import home
     from core.secrets import is_sensitive_path
@@ -822,16 +870,26 @@ async def _record_prospective_test(state, *, test_scope, analysis_rule, artifact
     digest = sha256(raw).hexdigest()
     if version is not None or (content_hash and content_hash != digest):
         return {"status": "error", "error": "Native protocol changed or a typed artifact version was supplied"}
-    source_key = json.dumps([relative.as_posix(), test_id], ensure_ascii=False)
+    source_key = json.dumps([relative.as_posix(), ""], ensure_ascii=False)
     name = "study-" + sha256(source_key.encode()).hexdigest()[:28]
     aid = "pre_registration__" + name
-    # The lock is per native protocol and test. Contention never blocks the event loop.
-    key = sha256(os.fsencode(root / name)).hexdigest()
+    # Serialize content alias resolution and registration across native paths.
+    key = sha256(os.fsencode(root)).hexdigest()
     try:
         with exclusive(home() / "locks" / "prospective-tests" / key, blocking=False):
             previous = state.read_artifact(aid) or {}
             meta = previous.get("metadata") or {}
-            if previous.get("content_hash") != digest or meta.get("test_declaration") != test:
+            matches = [{"artifact_id": item["id"], "version": row["version"], "content_hash": digest}
+                       for item in state.list_artifacts("pre_registration")
+                       for row in state.artifact_versions(item["id"])
+                       if row.get("content_hash") == digest and
+                       (item["id"] != aid or previous.get("content_hash") != digest)]
+            if matches:
+                return {"status": "error", "reason_code": "protocol_already_recorded", "matches": matches,
+                        "error": "These protocol bytes already exist. Select an exact artifact_id, version "
+                                 "and content_hash from matches and provide a distinct test_id."}
+            if previous.get("content_hash") != digest or (
+                    not test_id and meta.get("test_declaration") != test):
                 saved = await _save_artifact(state, "pre_registration", name, content=body,
                     metadata={"protocol_source_path": relative.as_posix(), "source_sha256": digest,
                               "test_id": test_id, "test_declaration": test},
@@ -842,7 +900,7 @@ async def _record_prospective_test(state, *, test_scope, analysis_rule, artifact
                 selected = saved["version"]
             else:
                 selected = previous["version"]
-            return await _pin_current_version(state, aid, selection=(selected, digest), test=test)
+            return await register(aid, selected, digest)
     except LockHeld:
         return {"status": "error", "retryable": True, "error": "This test is being recorded; reread and retry"}
 
@@ -852,11 +910,24 @@ register_tool(ToolDefinition(
     description="When adopting a specific future test, give the native UTF-8 protocol_path (or an existing artifact_id), "
                 "data scope and analysis rule. The framework captures the exact bytes and time. State any prior "
                 "access with its basis. External registration requires its own receipt. Optional test_id distinguishes "
-                "several tests sharing one file. Exploratory research needs no such operation.",
+                "several tests sharing one file. Confirmatory work requires a test_id, prior_data_access, "
+                "prior_result_access=unseen and execution_contract v1. On an already frozen protocol "
+                "the declaration is dated now, preserving the original pin. Exploratory work needs no filing.",
     parameters_schema={"type": "object", "properties": {
         **{key: {"type": "string"} for key in ("artifact_id", "protocol_path", "test_id", "content_hash",
                                               "test_scope", "analysis_rule", "prior_data_access", "registration_reference")},
-        "version": {"type": "integer", "minimum": 1}},
+        "version": {"type": "integer", "minimum": 1},
+        "prior_result_access": {"type": "string", "enum": ["unseen", "seen", "unknown"]},
+        "execution_contract": {"type": "object", "properties": {
+            "version": {"type": "integer", "enum": [1]},
+            "scientific_params": {"type": "object"}, "runtime_params": {"type": "object"},
+            "max_remedies": {"type": "integer", "minimum": 0},
+            "randomized": {"type": "boolean"}, "seed_rule": {"type": "string"},
+            "data_sha256": {"type": "string", "description": "Optional exact SHA-256 of verification labels."},
+            "verification": {"type": "object"}, "implementation": {"type": "object"},
+            **{field: {"type": "string"} for field in FORMAL_FIELDS},
+        }, "description": "Supply the scientific measurement, data, success/failure rules and remedy limit "
+                          "not already declared in the protocol. Runtime settings are separate."}},
         "required": ["test_scope", "analysis_rule"],
         "oneOf": [{"required": ["protocol_path"]}, {"required": ["artifact_id"]}]},
     risk_level="medium"), _record_prospective_test)

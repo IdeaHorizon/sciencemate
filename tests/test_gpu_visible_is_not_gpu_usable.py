@@ -46,6 +46,8 @@ def _four_cards(monkeypatch, *, backend: str | None):
     from core import gpu
 
     monkeypatch.setattr(gpu, "visible_indices", lambda: [0, 1, 2, 3])
+    monkeypatch.setattr(gpu, "site_devices", lambda: {
+        i: gpu.Device(i, f"GPU-{i}", i + 3) for i in range(4)})
     monkeypatch.setattr(sandbox, "_gpu_backend",
                         lambda: (backend, "" if backend else "测试：这个后端不给 CUDA 开口"))
 
@@ -120,7 +122,12 @@ def test_wsl_gpu_approval_uses_target_inventory_and_tracks_target_exclusivity(
     monkeypatch.setattr(gpu.shutil, "which", lambda _: None)
     monkeypatch.setattr(isolation, "wsl_gpu_probe",
                         lambda: SimpleNamespace(returncode=0, stdout=b"0\n1\n"))
+    # Simulated future enforceable backend. Actual WSL inventory alone
+    # cannot attest to individual devices.
+    assert not gpu_capability().schedulable
     monkeypatch.setattr(sandbox, "_gpu_backend", lambda: ("wsl:Ubuntu", ""))
+    monkeypatch.setattr(gpu, "site_devices", lambda: {
+        i: gpu.Device(i, f"GPU-{i}", i + 3) for i in (0, 1, 7)})
     first = SimpleNamespace(run_id="first")
     second = SimpleNamespace(run_id="second")
 

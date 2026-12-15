@@ -90,6 +90,7 @@ async def test_only_the_attached_workspace_and_own_runtime_are_writable(db_sessi
 
     manifest, context = await _a_frozen_attempt(db_session, harness_root)
 
+    assert manifest["resource_writes"] == []
     writable = [mount["path"] for mount in manifest["mounts"] if mount["mode"] == "rw"]
     repository = get_project_repository()
     assert set(writable) == {

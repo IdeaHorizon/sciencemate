@@ -766,6 +766,8 @@ def _original_query_group(query: str) -> dict[str, Any]:
 
 def _direct_query_strategy(query: str, diagnostics: dict | None = None, *, reason: str = "planning_unavailable"):
     observed = dict(diagnostics or {})
+    if observed.get("status") and observed["status"] != "direct_query":
+        observed["planner_status"] = observed["status"]
     observed.update(status="direct_query", direct_query=True, planning_warning=reason,
                     query_provenance={"origin": "user_query", "query": query,
                                       "translation_performed": False})

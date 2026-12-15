@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 import psutil
 
-__all__ = ["Memory", "Disk", "logical_cpus", "memory", "disk", "os_description"]
+__all__ = ["Memory", "Disk", "logical_cpus", "available_cpus", "memory", "disk", "os_description"]
 
 
 @dataclass(frozen=True)
@@ -50,6 +50,17 @@ class Disk:
 def logical_cpus() -> int | None:
     """逻辑核数；数不出来（极少见）返回 None。"""
     return os.cpu_count()
+
+
+def available_cpus() -> int | None:
+    """CPU count visible to this worker under the current affinity mask."""
+    try:
+        process = psutil.Process()
+        if hasattr(process, "cpu_affinity"):
+            return len(process.cpu_affinity())
+    except (psutil.Error, OSError):
+        return None
+    return logical_cpus()
 
 
 def memory() -> Memory:

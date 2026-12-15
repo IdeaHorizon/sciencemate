@@ -79,7 +79,7 @@ try:
         query_pbs_job,
         reset_pbs_flavor_cache_for_tests as _reset_pbs_flavor_cache_for_tests,
     )
-    from .preflight import EXECUTION_STAGES
+    from .preflight import EXECUTION_STAGES, formal_launch_block
 except ImportError:
     from tools.build_resource_guard import (
         BuildLimits, active_build_resource_plan, derive_build_limits,
@@ -101,7 +101,7 @@ except ImportError:
         query_pbs_job,
         reset_pbs_flavor_cache_for_tests as _reset_pbs_flavor_cache_for_tests,
     )
-    from tools.preflight import EXECUTION_STAGES
+    from tools.preflight import EXECUTION_STAGES, formal_launch_block
 
 
 # 调度器词表的唯一真相源（判决拆除·第三波「一题一答」，2026-09-02）：以前
@@ -2253,8 +2253,10 @@ def _local_resources() -> dict[str, Any]:
         gpu_cap = sandbox.gpu_capability()
         gpu_execution_supported = gpu_cap.schedulable is True
         gpu_execution_detail = str(gpu_cap.reason or "")
+        gpu_available_count = gpu_cap.available_count
     except Exception as exc:
         gpu_execution_supported = False
+        gpu_available_count = None
         gpu_execution_detail = f"{type(exc).__name__}: {exc}"
     return {
         "scheduler": "local",
@@ -2265,6 +2267,7 @@ def _local_resources() -> dict[str, Any]:
         "memory_available_mb": mem_available_mb,
         "gpus": gpus,
         "gpu_execution_supported": gpu_execution_supported,
+        "gpu_available_count": gpu_available_count,
         "gpu_execution_detail": gpu_execution_detail,
     }
 
@@ -2426,7 +2429,9 @@ def _submission_candidates(resources: list[dict[str, Any]], *, gpus: int = 0) ->
         resource["scheduler"] for resource in resources
         if resource.get("available")
         and _submission_launch_adapter_for(resource["scheduler"]) is not None
-        and (not gpus or resource.get("gpu_execution_supported") is True)
+        and (not gpus or (resource.get("gpu_execution_supported") is True
+                          and (resource.get("gpu_available_count") is None
+                               or resource["gpu_available_count"] >= gpus)))
     ]
 
 
@@ -4452,6 +4457,7 @@ class _NativeLocalJobLaunchAdapter:
                 "sandbox_control_dir": str(launch.control_dir),
                 "sandbox_image": sandbox.image_name(),
                 "sandbox_image_id": launch.image_id,
+                **({"gpu_assignment": launch.gpu_assignment} if getattr(launch, "gpu_assignment", None) else {}),
             },
             opaque=launch,
         )
@@ -4783,6 +4789,7 @@ def _submit_sync_impl(
             }
     output_patterns.update(_bootstrap_log_patterns(scheduler, bootstrap_log_dir))
     output_roots = _normalize_output_roots(output_paths, workdir, runtime_root, remote=remote)
+    study_launch = {}
     try:
         from .ledger import try_record as _ledger_try_record, v3_active as _v3_active
     except ImportError:  # pragma: no cover
@@ -4814,17 +4821,24 @@ def _submit_sync_impl(
                 # 非 v3 run：旧控制面照旧，不由一次提交把它带进新纪元。
                 raise _SkipV3Intent
             from .execution_context import capture as capture_context
-            _ledger_record(
-                state, "intent", nonce=submission_nonce, scheduler=scheduler, job_name=job_name,
-                output_root=str(job_dir), output_roots=[str(r) for r in output_roots],
-                workdir=workdir, queue=queue, route_attempt_id=route_attempt_id,
-                **({"slurm_target": slurm_target, "remote_user": (slurm_probe or {}).get("user"),
-                    "launch_host": slurm_target["host"], "scheduler_cluster": (slurm_probe or {}).get("cluster"),
-                    "scheduler_output_dir": str(sched_output_dir), "bootstrap_log_dir": str(bootstrap_log_dir)} if remote else {}),
-                requested_resources=requested_resources,
-                execution_context=capture_context(
-                    state, execution_params=execution_params, input_observation=input_observation),
-            )
+            from nodes.experiment.tools.study_measurement import intent as study_intent
+            from shared.lib.filelock import exclusive
+            from contextlib import nullcontext
+            guard = (exclusive(Path(state.root) / "study_launch.lock")
+                     if getattr(state, "task_contract_digest", None) else nullcontext())
+            with guard:
+                study_launch = study_intent(state, command, workdir)
+                _ledger_record(
+                    state, "intent", nonce=submission_nonce, scheduler=scheduler, job_name=job_name,
+                    output_root=str(job_dir), output_roots=[str(r) for r in output_roots],
+                    workdir=workdir, queue=queue, route_attempt_id=route_attempt_id,
+                    **({"slurm_target": slurm_target, "remote_user": (slurm_probe or {}).get("user"),
+                        "launch_host": slurm_target["host"], "scheduler_cluster": (slurm_probe or {}).get("cluster"),
+                        "scheduler_output_dir": str(sched_output_dir), "bootstrap_log_dir": str(bootstrap_log_dir)} if remote else {}),
+                    requested_resources=requested_resources, **study_launch,
+                    execution_context=capture_context(
+                        state, execution_params=execution_params, input_observation=input_observation),
+                )
         except _SkipV3Intent:
             pass
         except Exception as exc:
@@ -5106,6 +5120,9 @@ def _submit_sync_impl(
         assert local_workdir is not None
         assert local_mount_roots is not None
         writable, readonly = local_mount_roots
+        if study_launch:
+            from nodes.experiment.tools.study_measurement import pinned_inputs
+            readonly = [*readonly, *pinned_inputs(state, study_launch["study_launch"]), script_path]
         total_cpus = mpi_ranks * cpus_per_rank
         limits = _sandbox.SandboxLimits(
             memory_bytes=max(64 * 1024**2, int(memory_gb * 1024**3)),
@@ -6958,17 +6975,20 @@ def _route_project_ssh(native_submit):
         state: State, command: str, scheduler: str = default_scheduler, *args, **kwargs
     ) -> dict:
         from core.research_deadline import closing
-        if closing(state):
-            supplied = contract.bind(state, command, scheduler, *args, **kwargs).arguments
-            if not supplied.get("dry_run", True):
+        supplied = contract.bind(state, command, scheduler, *args, **kwargs).arguments
+        if not supplied.get("dry_run", True):
+            if closing(state):
                 return {"status": "incomplete", "reason": "research_deadline",
                         "job_submitted": False}
+            if blocked := formal_launch_block(
+                    state, supplied.get("execution_params"), runner="submit_job",
+                    command=command, workdir=supplied.get("workdir")):
+                return blocked
         if scheduler == "ssh" or kwargs.get("resource_id") is not None:
             from .managed_ssh import submit as submit_ssh
 
             if scheduler not in {"auto", "ssh"}:
                 return {"status": "error", "reason": "resource_requires_ssh", "job_submitted": False}
-            supplied = contract.bind(state, command, scheduler, *args, **kwargs).arguments
             extras = supplied.pop("_", {})
             del supplied["state"], supplied["scheduler"]
             return await submit_ssh(state, **supplied, **extras)
@@ -7193,12 +7213,13 @@ async def _submit_job(
 
         requested_gpus = int(gpus)
         gpu_cap = gpu_capability()
-        if not gpu_cap.schedulable:
+        from core.capability_grants import gpu_count_available
+        if not gpu_count_available(state, gpu_cap, requested_gpus):
             return {
                 "status": "error",
                 "error_code": "local_gpu_execution_unsupported",
                 "error": (
-                    f"scheduler=local 现在申请不到 GPU：{gpu_cap.sentence()} "
+                    f"scheduler=local 现在申请不到 {requested_gpus} 张 GPU。{gpu_cap.sentence()} "
                     "本次未生成脚本、未弹确认卡、未提交。"
                     "相同参数重复调用不会改变结果；需改变执行目标或补齐后端能力后再试。"
                 ),

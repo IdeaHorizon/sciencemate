@@ -1407,11 +1407,42 @@ def get_full_text(paper, output_dir: str | None = None) -> dict:
     Returns:
         {"pdf_path": "", "text": "", "source": "...", "model_figures": [...]}
     """
+    output_dir = paper_cache_dir(output_dir)
+    hints = getattr(paper, "public_sources", None)
+    urls = list(hints) if isinstance(hints, list) else []
+    if getattr(paper, "pdf_url", ""):
+        urls.append(paper.pdf_url)
+    if not urls:
+        return _standard_full_text(paper, output_dir)
+
+    from .public_copy import find_public_copy, verify_copy
+    public = find_public_copy(paper, urls, output_dir)
+    if public.get("pdf_path"):
+        return {**public, "attempted_strategies": ["public_copy"]}
+
+    # A failed author link still leaves the local cache and independent OA indexes.
+    result = _standard_full_text(paper, output_dir, public_only=True)
+    source = result.get("source", "none")
+    result["attempted_strategies"] = list(dict.fromkeys(
+        ["public_copy", *result.get("attempted_strategies", []), source]))
+    result["public_copy_attempts"] = public["public_copy_attempts"]
+    if result.get("pdf_path"):
+        try:
+            path = Path(result["pdf_path"])
+            if path.stat().st_size > 24 * 1024 * 1024:
+                raise ValueError("document_too_large")
+            path, text = verify_copy(path.read_bytes(), paper.title, getattr(paper, "doi", ""), output_dir)
+            result.update(pdf_path=path, text=text)
+        except (ImportError, ValueError, RuntimeError, OSError) as exc:
+            result.setdefault("failure_reasons", {})[source] = str(exc)[:120]
+            result.update(pdf_path="", text="", source="none", model_figures=[])
+    return result
+
+
+def _standard_full_text(paper, output_dir, *, public_only=False):
     result = {"pdf_path": "", "text": "", "source": "none", "model_figures": [],
               "attempted_strategies": [], "failure_reasons": {}}
-
-    doi = getattr(paper, 'doi', "") or ""
-    output_dir = paper_cache_dir(output_dir)
+    doi = getattr(paper, "doi", "") or ""
     publisher, _ = _classify_publisher(doi)
     article_is_oa, article_oa_url = _check_article_oa(paper)
     # arXiv 本身是开放存档；其 DOI 形式通常为 10.48550/arXiv.*。
@@ -1489,7 +1520,9 @@ def get_full_text(paper, output_dir: str | None = None) -> dict:
     # 出版商、MDPI 等旧策略保留在代码中，设置
     # HARNESS_ENABLE_PUBLISHER_FETCH=1 后才重新启用。
     _publisher_fetch_enabled = os.environ.get("HARNESS_ENABLE_PUBLISHER_FETCH", "0") == "1"
-    if not _publisher_fetch_enabled:
+    if public_only:
+        strategy_chain = ["arxiv", "unpaywall"]
+    elif not _publisher_fetch_enabled:
         strategy_chain = ["arxiv", "scihub", "unpaywall", "browser"]
         print("  [Fulltext] 使用精简策略: arXiv → Sci-Hub → Unpaywall → 浏览器落地页")
     elif publisher in WAF_PUBLISHERS or publisher in ("Springer", "Elsevier", "Wiley", "TaylorFrancis"):

@@ -49,6 +49,10 @@ class ArtifactPolicy(TypedDict, total=False):
     # ── 科学证据面 ────────────────────────────────────────────────────────
     # 各机制在此声明所需属性。
     study_plan: bool
+    empirical_result: bool
+    """同一数据上的先前结果，无论冻结与否，都要纳入登记时的暴露记录。"""
+    literature_source: Literal["report", "index", "package"]
+    """文献交接面上的出处类型，决定可定位到报告行、索引条目或证据包条目。"""
     science_goal_role: Literal["context", "result"]
     """补充科学增强的设计背景或新增结果。普通分析叙述不能充当新证据。"""
     evidence_record: bool
@@ -157,13 +161,16 @@ _DEFAULT: ArtifactPolicy = {"retention": "transient", "ttl_days": 30}
 # 标准声明 —— owner 加新 artifact_type 时在这里补
 POLICY: dict[str, ArtifactPolicy] = {
     # ─── B 类：永久交付物 ────────────────────────────────────────────────
-    "survey_report":     {"retention": "permanent", "exemplar_candidate": True, "science_goal_role": "result"},
+    "survey_report":     {"retention": "permanent", "exemplar_candidate": True,
+                          "science_goal_role": "result", "literature_source": "report"},
+    "literature_index":  {**_DEFAULT, "literature_source": "index"},
     # v2.1 literature 定向模式（targeted_lookup / contradiction_check /
     # method_lookup）的交付物。未注册会落到默认 transient(30d)，而它是可核验
     # 证据、下游 Analysis 会引用 —— 必须是永久交付物。
     "literature_evidence_package":
-                         {"retention": "permanent", "science_goal_role": "result"},
+                         {"retention": "permanent", "science_goal_role": "result", "literature_source": "package"},
     "planned_task_proposal": {"retention": "permanent"},
+    "prospective_test": {"study_plan": True, "retention": "permanent"},
     "research_plan":     {"study_plan": True, "retention": "permanent", "singleton": True, "exemplar_candidate": True},
     "analysis_research_overview":  {"retention": "transient", "singleton": True},
     "hypothesis_innovation_report":  {"retention": "transient", "singleton": True},
@@ -178,11 +185,12 @@ POLICY: dict[str, ArtifactPolicy] = {
     "review_report":     {"retention": "permanent"},
     "research_intent":   {"retention": "permanent"},
     "research_state":    {**_DEFAULT, "science_goal_role": "context"},
-    "clean_results":     {"retention": "permanent", "discharge_ledger": True},
+    "raw_results":       {**_DEFAULT, "empirical_result": True},
+    "clean_results":     {"retention": "permanent", "discharge_ledger": True, "empirical_result": True},
     # Observation 的 display-ready 结果表：与 clean_results 一样是支撑数据，不是
     # 带裁决理由的权威执行记录，也不能单凭它勾账。逐行来源和表语义由 owner 的
     # save/freeze gate 校验，Writing/Postprocess 无需从 observation_log prose 重建。
-    "observation_results": {"retention": "permanent", "science_goal_role": "result"},
+    "observation_results": {"retention": "permanent", "science_goal_role": "result", "empirical_result": True},
     "dataset_snapshot":  {"retention": "permanent", "science_goal_role": "result"},
     # B 刀后唯一图产物与完成契约：figure 记录（render_figure 铸造，出处三重
     # hash 绑定）。figure_package 已亡（typed 链八收一，见
@@ -190,7 +198,7 @@ POLICY: dict[str, ArtifactPolicy] = {
     "figure":            {"retention": "permanent"},
 
     # ─── C 类：chunk 后可丢原本 ────────────────────────────────────────
-    "experiment_log":    {"retention": "chunk_then_drop",
+    "experiment_log":    {"retention": "chunk_then_drop", "empirical_result": True,
                           "evidence_record": True, "discharge_ledger": True,
                           "cites_kb_claims": True, "exemplar_candidate": True},
     # 检视式取证的权威记录 —— 与 experiment_log 完全对称：能勾账、要查引用、
@@ -199,7 +207,7 @@ POLICY: dict[str, ArtifactPolicy] = {
     # 五个必需字段原本是 observation 节点的五条 quality_check（frozen /
     # credibility / verdict / sampling_discipline / findings）—— 全是"这份记录里
     # 有没有某一段"，全部搬到写入面。
-    "observation_log":   {"retention": "chunk_then_drop",
+    "observation_log":   {"retention": "chunk_then_drop", "empirical_result": True,
                           "evidence_record": True, "discharge_ledger": True,
                           "cites_kb_claims": True},
     # 演绎式取证（2026-08-22）。第三种证据模态：不接触世界，从已承诺的前提
@@ -263,6 +271,14 @@ def ttl_days(artifact_type: str) -> int:
 # 各机制**查这些函数**，不再各自维护名单。加一种新证据类型 = 在上面 POLICY 里
 # 声明一行，闭合账本 / 引用诚信闸 / writing 输入门同时生效；漏声明则一处都不
 # 生效 —— 失效方向从"静默放行"翻转成"整类不被承认"，是响的。
+
+def is_empirical_result(artifact_type: str) -> bool:
+    return bool(get_policy(artifact_type).get("empirical_result"))
+
+
+def literature_source(artifact_type: str) -> Literal["report", "index", "package"] | None:
+    return get_policy(artifact_type).get("literature_source")
+
 
 def is_evidence_record(artifact_type: str) -> bool:
     return bool(get_policy(artifact_type).get("evidence_record"))

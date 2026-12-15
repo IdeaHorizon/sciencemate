@@ -554,8 +554,11 @@ async def _discover_tools(state, group):
             groups.append(group)
     result = dict(status="success", available=names)
     if group in {"project", "connections"}:
+        import asyncio
+
         from core.context_engine import _platform_capability_section
-        result["platform_capabilities"] = _platform_capability_section()
+        from core.offline_resources import render
+        result["platform_capabilities"] = _platform_capability_section() + "\n" + await asyncio.to_thread(render, state)
     return result
 
 

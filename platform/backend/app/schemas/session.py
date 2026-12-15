@@ -152,6 +152,28 @@ class ResourceNoticeOut(ApiModel):
     message: str
 
 
+class PendingStudyOut(ApiModel):
+    dispatch_id: str
+    count: int
+    task_key: str | None = None
+    test_id: str | None = None
+    conformance: str | None = None
+    evidence_use: str | None = None
+    reason: str | None = None
+    owed_by: Literal["analysis"]
+
+
+class RunObservationOut(ApiModel):
+    worker_state: str
+    heartbeat_at: datetime | None = None
+    observer: Literal["connected", "recovering", "unknown"]
+    last_progress_at: datetime | None = None
+    disconnect_count: int
+    first_disconnect_at: datetime | None = None
+    last_disconnect_at: datetime | None = None
+    pending_study: PendingStudyOut | None = None
+
+
 class ExecutionViewOut(ApiModel):
     """一个会话/一条 run 此刻的局面 —— 后端现算，前端只渲染。
 
@@ -167,6 +189,7 @@ class ExecutionViewOut(ApiModel):
     stopping: bool = False
     can_stop: bool
     resource_notice: ResourceNoticeOut | None = None
+    observation: RunObservationOut | None = None
     completions: list[dict[str, Any]] = Field(default_factory=list)
     pause_recovery: PauseRecoveryOut | None = None
     label: str

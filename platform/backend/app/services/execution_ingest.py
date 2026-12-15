@@ -733,6 +733,18 @@ class TranscriptAdapter:
                 },
                 at,
             )
+        if raw_event in ("study_returned", "study_decided") and raw.get("dispatch_id"):
+            # No raw evidence, scripts or unrestricted metadata in the Session
+            # view. Both live ingestion and replay share this projection.
+            fields = {
+                "dispatch_id": "dispatchId", "test_id": "testId", "task_key": "taskKey",
+                "conformance": "conformance", "reason": "reason", "evidence_use": "evidenceUse",
+                "owed_by": "owedBy", "action": "action", "assessment_id": "assessmentId",
+            }
+            return EventDraft("research.checkpoint", EventVisibility.STANDARD, {
+                "kind": raw_event, **{name: str(raw[field])[:300] for field, name in fields.items()
+                                      if isinstance(raw.get(field), str)},
+            }, at)
         if raw_event == "writing_preview_preserved" and raw.get("pdf_sha256") and raw.get("source_revision"):
             return EventDraft("research.checkpoint", EventVisibility.STANDARD, {
                 "kind": "compiled_manuscript", "path": raw.get("path"), "pdfSha256": raw["pdf_sha256"],

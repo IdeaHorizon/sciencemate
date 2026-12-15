@@ -8,25 +8,21 @@ from typing import Any
 
 from core.state import State
 from core.tool_registry import RecordView, ToolDefinition, register_tool
-from core.tool_request import reserve_keys, reserved_keys
-from .academic_tool import PER_CALL, PER_RUN, SEEN_KEY, identity
 
+from .academic_tool import PER_CALL, SEEN_KEY, first_page
 from .filter import compute_quality_score, compute_relevance_score, quality_score_breakdown
 from .search_engines import Paper, SearchManager
 from shared.contrib.literature_identity import paper_identity
 
-# 搜索结果可以很多，但不应把所有候选直接塞入 LLM 上下文。完整结果仍
-# 保存在 SearchManager 的本地缓存；这里只控制工具返回给模型的候选量。
-MODEL_VISIBLE_PER_CALL = PER_CALL
-MODEL_VISIBLE_PER_RUN = PER_RUN
+# The receipt owns local row numbers. candidate_index always points into the
+# persistent search snapshot, even across skipped records and source refreshes.
 _PAPER_VIEW = RecordView(
-    field="papers", columns=("title", "year"),
-    metadata=("search_id", "candidate_count", "context_budget_remaining",
-              "/strategy_diagnostics/translation_request_status",
-              "dedup_fallback_used", "unavailable_sources"),
-    seen_key=SEEN_KEY, identity=identity,
+    field="papers", columns=("title", "year", "candidate_index"),
+    metadata=("search_id", "candidate_count", "/strategy_diagnostics/translation_request_status",
+              "/strategy_diagnostics/planner_status", "unavailable_sources", "coverage",
+              "previously_delivered"),
+    seen_key=SEEN_KEY, identity=paper_identity,
 )
-MODEL_VISIBLE_DEDUP_FALLBACK = 5
 
 _INDEX_REUSABLE_FIELDS = (
     "authors",
@@ -305,35 +301,8 @@ async def _search_papers(
             "metadata_enrichment_seconds": enrichment_seconds,
             "total_seconds": round(time.monotonic() - pipeline_started, 4),
         }
-        # 相关度/总分已经在全部候选上计算完成；只把小批量高分候选交给
-        # LLM。跨多轮 search_papers 调用时，用 DOI/标题做运行级去重和总量
-        # 上限，避免每轮 200+ 原始结果累积进上下文。完整候选仍由
-        # SearchManager 写入本地缓存，不影响后续归档。
-        seen_keys = reserved_keys(state, SEEN_KEY)
-        available = MODEL_VISIBLE_PER_RUN - len(seen_keys)
-        model_visible_papers = []
-        dedup_fallback_used = False
-        if available > 0:
-            for p in candidate_papers:
-                key = identity({"doi": p.doi, "title": p.title})
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                model_visible_papers.append(p)
-                if len(model_visible_papers) >= min(MODEL_VISIBLE_PER_CALL, available):
-                    break
-            reserve_keys(state, SEEN_KEY, seen_keys)
-
-        # Landscape runs often issue focused follow-up queries after broad queries.
-        # If every high-quality candidate was already shown once, returning zero
-        # papers makes the model incorrectly treat the subtopic as empty. Return a
-        # small audit-marked overlap sample instead; do not add it to seen_keys.
-        if not model_visible_papers and candidate_papers:
-            dedup_fallback_used = True
-            model_visible_papers = candidate_papers[:MODEL_VISIBLE_DEDUP_FALLBACK]
-
         result = []
-        for p in model_visible_papers:
+        for p in candidate_papers:
             result.append({
                 "title": p.title or "",
                 "authors": ", ".join(p.authors[:5]) if p.authors else "",
@@ -342,7 +311,7 @@ async def _search_papers(
                 "url": p.url or "",
                 "venue": p.venue or "",
                 "source": getattr(p, 'source', '') or "",
-                "abstract": (p.abstract or "")[:500],
+                "abstract": p.abstract or "", "pdf_url": p.pdf_url or "",
                 "citations": p.citations or 0,
                 "quality_score": round(p.score, 4),
                 "score_breakdown": quality_score_breakdown(p, getattr(p, "relevance_score", 0.0)),
@@ -353,50 +322,31 @@ async def _search_papers(
                 "metadata_provenance": dict(getattr(p, "metadata_provenance", {}) or {}),
             })
 
-        # 来源审计（issue #230）：让 LLM 能自己看出"我要的源到底搜了没、结果来自哪"，
-        # 而不是拿到 20 条就以为白名单生效了。returned_sources 从**切片后的实际返回**
-        # 现算，跟 papers 字段一定对得上。
-        returned_sources = sorted({p["source"].split("/", 1)[0].lower()
-                                   for p in result if p.get("source")})
-        returned_source_counts = {}
-        for p in result:
-            src = (p.get("source") or "").split("/", 1)[0].lower() or "<empty>"
-            returned_source_counts[src] = returned_source_counts.get(src, 0) + 1
-        return {"status": "success", "query": query,
-                "requested_query_mode": effective_crossref_mode,
-                "total": len(result),
-                "candidate_count": len(candidate_papers),
-                "model_visible_count": len(model_visible_papers),
-                "model_visible_per_call_limit": MODEL_VISIBLE_PER_CALL,
-                "model_visible_per_run_limit": MODEL_VISIBLE_PER_RUN,
-                "dedup_fallback_used": dedup_fallback_used,
-                "dedup_fallback_count": len(model_visible_papers) if dedup_fallback_used else 0,
-                "candidate_truncated_for_context": len(candidate_papers) > len(model_visible_papers),
-                "run_level_dedup_applied": state is not None,
-                "papers": result,
-                "requested_sources": audit.get("requested_sources", sorted(enabled_sources)),
-                "attempted_sources": audit.get("attempted_sources", []),
-                "unavailable_sources": audit.get("unavailable_sources", []),
-                "returned_sources": returned_sources,
-                "raw_source_counts": audit.get("raw_source_counts", {}),
-                "deduped_source_counts": audit.get("deduped_source_counts", {}),
-                "returned_source_counts": returned_source_counts,
-                "source_diagnostics": audit.get("source_diagnostics", {}),
-                "from_cache": audit.get("from_cache", False),
-                "warnings": audit.get("warnings", []),
-                "index_reuse": index_reuse,
-                "index_persistence": index_persistence,
-                "metadata_enrichment": {
-                    "policy": "post_dedup_high_value_candidates_only",
-                    "target_count": len(enrichment_targets),
-                    "skipped_complete_cache_hits": complete_preliminary_hits,
-                    "run_level_repeat_suppression": state is not None,
-                    "elapsed_seconds": enrichment_seconds,
-                },
-                "pipeline_timings": pipeline_timings,
-                "query_result_cache_used": False,
-                "local_catalog_added_candidates": False,
-                }
+        diagnostics = {
+            "requested_query_mode": effective_crossref_mode,
+            "requested_sources": audit.get("requested_sources", sorted(enabled_sources)),
+            "attempted_sources": audit.get("attempted_sources", []),
+            "unavailable_sources": audit.get("unavailable_sources", []),
+            "raw_source_counts": audit.get("raw_source_counts", {}),
+            "deduped_source_counts": audit.get("deduped_source_counts", {}),
+            "source_diagnostics": audit.get("source_diagnostics", {}),
+            "from_cache": audit.get("from_cache", False),
+            "warnings": audit.get("warnings", []),
+            "index_reuse": index_reuse,
+            "index_persistence": index_persistence,
+            "metadata_enrichment": {
+                "policy": "post_dedup_high_value_candidates_only",
+                "target_count": len(enrichment_targets),
+                "skipped_complete_cache_hits": complete_preliminary_hits,
+                "run_level_repeat_suppression": state is not None,
+                "elapsed_seconds": enrichment_seconds,
+            },
+            "pipeline_timings": pipeline_timings,
+            "query_result_cache_used": False,
+            "local_catalog_added_candidates": False,
+        }
+
+        return first_page(state, query, result, diagnostics, min(max_results, PER_CALL))
 
     except Exception as e:
         return {"status": "error", "error": f"搜索失败: {type(e).__name__}: {str(e)[:200]}"}
@@ -457,7 +407,7 @@ register_tool(
             "  - crossref_query_mode: full（默认主题检索）或 title（定向补查时按题名/事件词检索 Crossref）\n"
             "  - include_*: 控制各来源开关（关掉的源**不会**出现在结果里；"
             "全部关掉是参数错误，不会回退成全开）\n\n"
-            "**返回**：papers 或 record_page 标题索引。用 read_tool_result(field=/papers/序号) 查详情，先按 next_record_offset 读完本回执，再用 search_id 和 source_next_offset（原始结果为 next_offset）调用 read_literature_candidates+ 来源审计字段；学校库/知网保留自身顺序，不虚构质量分。\n"
+            "**返回**：papers 或 record_page 标题索引。用 read_tool_result(field=/papers/序号) 查详情，用 next_record_offset 续读本回执，再用 search_id 和 source_next_offset（原始结果为 next_offset）调用 read_literature_candidates。candidate_index 是检索内序号，previously_delivered 列出已交付过的候选序号。coverage 提示降级与覆盖缺口；学校库/知网保留自身顺序，不虚构质量分。\n"
             "  - requested_sources / attempted_sources / unavailable_sources / returned_sources\n"
             "  - strategy_diagnostics / timings：准入、复用、补齐和阶段耗时（keywords 模式保留原诊断字段）\n"
             "  - query_result_cache_used 固定为 false：查询结果不缓存，只复用论文 Index\n"
@@ -537,12 +487,18 @@ async def _read_literature_candidates(state, **kwargs):
 register_tool(ToolDefinition(
     name="read_literature_candidates",
     result_view=_PAPER_VIEW,
-    description="读取本次运行已检索并筛选的下一批文献，不重发检索或翻译请求。使用 search_papers 返回的 search_id 和 source_next_offset（原始结果为 next_offset）；知网尚在采集时传 refresh_sources=true 读取原任务新增题录，自动跳过已看条目。遵守每轮上下文预算。",
+    description=(
+        "从本次运行的 search_id 续读，不重发检索。传 offset=source_next_offset（原始结果为 next_offset）"
+        "按原排名读取。省略 offset 自动跳过已交付或同批预留的论文。指定 offset=candidate_index 和 "
+        "detail=true 回读该篇完整题录。长记录用 read_tool_result 读取 /papers/0。"
+        "refresh_sources=true 查询原知网任务，追加新候选并保留原序号。"
+    ),
     parameters_schema={"type": "object", "properties": {
         "search_id": {"type": "string", "minLength": 1},
-        "offset": {"type": "integer", "minimum": 0, "default": 0},
+        "offset": {"type": "integer", "minimum": 0},
         "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
         "refresh_sources": {"type": "boolean", "default": False},
+        "detail": {"type": "boolean", "default": False},
     }, "required": ["search_id"]},
     allowed_node_types=["literature"], risk_level="low",
 ), _read_literature_candidates)

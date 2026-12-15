@@ -260,6 +260,42 @@ function useSeededDraft(setDraft: Dispatch<SetStateAction<string>>, projectId: s
   }, [raw, setDraft, projectId, sessionId]);
 }
 
+function ObservationDetails({ data }: { data: NonNullable<ResearchSession["execution"]["observation"]> }) {
+  const t = useT();
+  const lang = useLanguage();
+  const stamp = (raw: string | null) => raw ? new Date(raw).toLocaleString(lang) : "—";
+  const connection = data.observer === "connected"
+    ? t({ zh: "已连接执行进程", en: "Observer connected" })
+    : data.observer === "recovering"
+      ? t({ zh: "正在恢复执行记录，请勿重复提交", en: "Restoring progress. Do not resubmit." })
+      : t({ zh: "连接状态未知", en: "Connection unknown" });
+  const worker: Record<string, string> = {
+    working: t({ zh: "执行中", en: "Working" }),
+    waiting_human: t({ zh: "等待人工答复", en: "Awaiting input" }),
+    parked: t({ zh: "等待唤醒", en: "Parked" }),
+    idle: t({ zh: "空闲", en: "Idle" }),
+  };
+  const state = Object.hasOwn(worker, data.workerState)
+    ? worker[data.workerState] : t({ zh: "状态未知", en: "Unknown" });
+  const pending = data.pendingStudy;
+  if (data.observer === "unknown" && !data.heartbeatAt && !pending && !data.disconnectCount) return null;
+  return (
+    <details className="session-observation">
+      <summary>
+        {connection}
+        {pending && <> · {t({ zh: `待分析节点复核 ${pending.count} 项`, en: `${pending.count} awaiting analysis` })}</>}
+      </summary>
+      <div>{t({ zh: "工作进程", en: "Worker" })} · {state}</div>
+      <div>{t({ zh: "最近心跳", en: "Last heartbeat" })} {stamp(data.heartbeatAt)}</div>
+      <div>{t({ zh: "最近研究进展", en: "Last research update" })} {stamp(data.lastProgressAt)}</div>
+      {data.disconnectCount > 0 && (
+        <div>{t({ zh: `连接异常 ${data.disconnectCount} 次`, en: `Connection issues × ${data.disconnectCount}` })} · {stamp(data.firstDisconnectAt)} – {stamp(data.lastDisconnectAt)}</div>
+      )}
+      {pending && <div>{[pending.taskKey, pending.testId, pending.evidenceUse, pending.conformance, pending.reason].filter(Boolean).join(" · ")}</div>}
+    </details>
+  );
+}
+
 function ResourceHint({ sessionId, runId, notice, onStop }: {
   sessionId: string;
   runId: string;
@@ -1266,6 +1302,7 @@ export function SessionWorkspace({
           ),
         }}
       >
+        {!stopping && view.observation && <ObservationDetails data={view.observation} />}
         {resourceNotice && view.runId && (
           <ResourceHint
             key={`${view.runId}:${resourceNotice.kind}`}

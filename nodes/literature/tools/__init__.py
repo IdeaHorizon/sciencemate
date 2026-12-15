@@ -8,3 +8,4 @@ from . import search_papers  # noqa: F401
 from . import classify_papers  # noqa: F401
 from . import archive_papers  # noqa: F401
 from . import finalize_evidence_package  # noqa: F401
+from . import reading  # noqa: F401

@@ -147,6 +147,7 @@ async def _finalize_evidence_package(
     evidence_summary: str,
     excluded_papers_json: str = "[]",
     unknowns_json: str = "[]",
+    reading_index_id: str = "",
     **_: Any,
 ) -> dict:
     """Save the mandatory compact artifact for targeted_lookup mode."""
@@ -191,6 +192,31 @@ async def _finalize_evidence_package(
             "查询、为什么没有可纳入的论文（unknowns 是它的落点）"
         )
 
+    if reading_index_id:
+        from shared.contrib.literature_identity import PublicationIdentityIndex, paper_identity
+        from .reading import _manifest, reading_state
+        try:
+            manifest = _manifest(state, reading_index_id)
+        except (TypeError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
+        indexed = PublicationIdentityIndex()
+        for source in manifest["papers"]:
+            indexed.remember(source)
+        for paper in parsed["included_papers"]:
+            # Never transfer the caller's own verification labels across a failed join.
+            paper.pop("reading_state", None)
+            paper.pop("claim_checks", None)
+            source = indexed.find(paper)
+            if source is None:
+                parsed["unknowns"].append({"paper": paper_identity(paper) or paper.get("url"),
+                                           "reason": "阅读索引中没有可唯一匹配的记录"})
+            else:
+                paper["reading_state"] = reading_state(source)
+                paper["claim_checks"] = source.get("claim_checks", [])
+                for check in paper["claim_checks"]:
+                    if check["status"] == "unknown":
+                        parsed["unknowns"].append({"paper": paper_identity(paper), "question": check["question"],
+                                                   "reason": check["reason"]})
     metadata_audit = await _audit_doi_metadata(parsed["included_papers"])
     if metadata_audit["unverified"] or metadata_audit["title_mismatch"]:
         advisories.append(
@@ -205,6 +231,7 @@ async def _finalize_evidence_package(
         "included_papers": parsed["included_papers"],
         "excluded_papers": parsed["excluded_papers"],
         "evidence_summary": evidence_summary.strip(),
+        "reading_index_id": reading_index_id or None,
         "unknowns": parsed["unknowns"],
         "advisories": advisories,
         "metadata_audit": metadata_audit,
@@ -246,6 +273,7 @@ register_tool(
                 "included_papers_json": {"type": ["array", "string"], "items": {}, "description": "纳入论文 JSON 数组"},
                 "excluded_papers_json": {"type": ["array", "string"], "items": {}, "default": "[]", "description": "排除论文及原因 JSON 数组"},
                 "evidence_summary": {"type": "string", "description": "基于检索结果的简短证据结论；证据不足也要明确写出"},
+                "reading_index_id": {"type": "string", "description": "核验后的阅读索引，引用其中与纳入论文相符的已定位引文和未知项。"},
                 "unknowns_json": {"type": ["array", "string"], "items": {}, "default": "[]", "description": "未知项/未解决问题 JSON 数组"},
             },
             "required": ["name", "queries_json", "included_papers_json", "evidence_summary"],

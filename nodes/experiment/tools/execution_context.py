@@ -37,7 +37,18 @@ def capture(
         "parameter_source": "tool_argument_witness" if execution_params is not None else "not_observed",
         "input_verification": input_observation or {"status": "not_selected"},
     }
-    if execution_params is None:
+    from core.formal_study import formal_binding
+    from core.planned_task_proposal import ProposalPending
+
+    try:
+        formal = formal_binding(state, historical=True)
+    except ProposalPending as exc:
+        formal = None
+        context["formal_test_error"] = exc.as_dict()
+    if formal and execution_params is not None:
+        context["formal_test"] = {"test_id": formal["test_id"], "declaration": formal["declaration"]}
+        comparison = {"applicable": True, **compare_execution_parameters(formal, execution_params)}
+    elif execution_params is None:
         comparison = {"applicable": False, "passed": None, "reason": "no parameter claim in this action"}
     elif not isinstance(binding, dict):
         comparison = {"applicable": False, "passed": None, "reason": "no bound prereg to compare"}

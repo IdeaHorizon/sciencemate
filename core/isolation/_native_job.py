@@ -13,7 +13,7 @@ argv（已经是原生后端包过的命令：seatbelt / bwrap / systemd-run）�
 stdout / stderr 落点。``record.json`` 是作业的事实账：pid / group / runtime_id /
 status / exit_code。``core.sandbox.inspect_container`` 读它。
 
-独立脚本，不 import core：它脱离终端后活得比调用方久。脱离终端、整组收摊这些
+独立脚本，只有 GPU 作业需要复核设备台账。脱离终端、整组收摊这些
 **进程控制机制**在 ``shared.lib.process_control``（POSIX 双 fork + 进程组；Windows 的
 命名 Job 属于 win32 后端）—— 本脚本以 ``-I`` 起，仓库根不在 sys.path 上，自己追加。
 """
@@ -24,13 +24,38 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2]))
 
-from shared.lib import process_control  # noqa: E402
+from shared.lib import filelock, process_control  # noqa: E402
 from shared.lib.json_file import read_object, write_object  # noqa: E402
+
+
+def _sample_gpu(control_dir: Path, record: dict, done: threading.Event) -> None:
+    """Keep one bounded, job-specific summary. Sampling never blocks the job deadline."""
+    from core import gpu, jobs
+
+    observed: set[str] = set()
+    samples = 0
+    while not done.is_set():
+        current = jobs.sample_compute_uuids(record["child_pid"])
+        if done.is_set():
+            return
+        if current is not None:
+            samples += 1
+            observed.update(current)
+        try:
+            gpu._write(control_dir / "gpu_observation.json", {
+                "runtime_id": record["runtime_id"], "sampled_at": time.time(),
+                "source": "nvidia-smi.compute-apps", "samples": samples,
+                "last_uuids": current, "observed_uuids": sorted(observed) if samples else None,
+            })
+        except OSError:
+            return
+        done.wait(30)
 
 
 def _run(control_dir: Path) -> int:
@@ -38,6 +63,16 @@ def _run(control_dir: Path) -> int:
     launch = json.loads((control_dir / "launch.json").read_text(encoding="utf-8"))
     record_path = control_dir / "record.json"
     record = read_object(record_path)
+    if record.get("gpu_assignment"):
+        from core.gpu import verify_job_assignment
+        try:
+            if record.get("pid") != os.getpid() or record.get("status") != "starting":
+                return 127
+            verify_job_assignment(control_dir, record)
+        except (OSError, ValueError, KeyError) as exc:
+            write_object(record_path, {"status": "dead", "exit_code": 127, "ended_at": time.time(),
+                                      "error": f"GPU launch refused: {exc}"}, merge=True)
+            return 127
     process_control.current_group_identity()  # Join the Job before any child can spawn.
     stdout = open(launch["stdout_path"], "ab")
     stderr = open(launch["stderr_path"], "ab")
@@ -62,6 +97,10 @@ def _run(control_dir: Path) -> int:
     stdout.close()
     stderr.close()
     record.update({"child_pid": proc.pid, "status": "running"})
+    done = threading.Event()
+    if record.get("gpu_assignment"):
+        record["child_birth_identity"] = process_control.birth_identity(proc.pid)
+        threading.Thread(target=_sample_gpu, args=(control_dir, record, done), daemon=True).start()
     write_object(record_path, record)
     try:
         code = proc.wait(timeout=launch.get("execution_limit"))
@@ -69,6 +108,8 @@ def _run(control_dir: Path) -> int:
         proc.kill()
         code = proc.wait()
         record["walltime_exceeded"] = True
+    finally:
+        done.set()
     record.update({"status": "exited", "exit_code": code, "ended_at": time.time()})
     write_object(record_path, record)
     # 后端交代的收尾（linux：停掉这条作业自己的 systemd slice）。前台命令由咽喉 cleanup，
@@ -127,7 +168,12 @@ def _start(control_dir: Path) -> int:
                    # 事后审计读得到，而不是靠"部署时应该带了 init"这个假设。
                    "reaping_owner": process_control.ORPHAN_REAPING_OWNER,
                    "status": "starting", "started_at": time.time()})
-    write_object(record_path, record)
+    # Repeated starts race only over this record, never over the payload.
+    with filelock.exclusive(control_dir / ".start"):
+        current = read_object(record_path)
+        if current.get("status") != "created" or current["runtime_id"] != record["runtime_id"]:
+            return 0
+        write_object(record_path, record)
     devnull = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(devnull, fd)

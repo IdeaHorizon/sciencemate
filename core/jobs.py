@@ -355,6 +355,31 @@ def observed_gpus() -> dict[int, list[int]] | None:
     `None` 和 `{}` 必须分开：没有 nvidia-smi（CPU 机器 / 容器里看不见）是
     「查不出来」，不是「没有作业在占卡」。查不出来不许当成对得上。
     """
+    contexts = _compute_contexts_by_pid()
+    if contexts is None:
+        return None
+    import subprocess
+    try:
+        inventory = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15)
+        if inventory.returncode != 0:
+            return None
+        index = {}
+        for line in inventory.stdout.splitlines():
+            number, uuid = (s.strip() for s in line.split(","))
+            if not number.isdecimal() or not uuid or uuid in index or int(number) in index.values():
+                return None
+            index[uuid] = int(number)
+        if not index:
+            return None
+        return {pid: sorted(index[uuid] for uuid in uuids) for pid, uuids in contexts.items()}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return None
+
+
+def _compute_contexts_by_pid() -> dict[int, set[str]] | None:
+    """Physical UUIDs held by compute processes, unknown on malformed output."""
     import shutil
     import subprocess
     if not shutil.which("nvidia-smi"):
@@ -362,36 +387,30 @@ def observed_gpus() -> dict[int, list[int]] | None:
     try:
         out = subprocess.run(
             ["nvidia-smi",
-             "--query-compute-apps=pid,gpu_bus_id",
+             "--query-compute-apps=pid,gpu_uuid",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=15)
         if out.returncode != 0:
             return None
-        bus = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,gpu_bus_id",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=15)
-        if bus.returncode != 0:
-            return None
-    except (OSError, subprocess.SubprocessError):
+        by_pid: dict[int, set[str]] = {}
+        for line in out.stdout.splitlines():
+            pid, uuid = (s.strip() for s in line.split(","))
+            if not pid.isdecimal() or not uuid.startswith("GPU-"):
+                return None
+            by_pid.setdefault(int(pid), set()).add(uuid)
+        return by_pid
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
-    bus2idx: dict[str, int] = {}
-    for line in bus.stdout.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) == 2 and parts[0].isdigit():
-            bus2idx[parts[1].lower()] = int(parts[0])
 
-    by_pid: dict[int, list[int]] = {}
-    for line in out.stdout.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) != 2 or not parts[0].isdigit():
-            continue
-        idx = bus2idx.get(parts[1].lower())
-        if idx is None:
-            continue
-        by_pid.setdefault(int(parts[0]), []).append(idx)
-    return by_pid
+def sample_compute_uuids(pid: int) -> list[str] | None:
+    """One sample for a live supervisor's child tree. Never infer utilization."""
+    contexts = _compute_contexts_by_pid()
+    rows = _ps_table()
+    if contexts is None or rows is None or not any(p == pid for p, _, _ in rows):
+        return None
+    tree = _descendant_pids(pid, rows)
+    return sorted({uuid for p in tree for uuid in contexts.get(p, ())})
 
 
 def _ps_table() -> list[tuple[int, int, str]] | None:
@@ -401,7 +420,7 @@ def _ps_table() -> list[tuple[int, int, str]] | None:
     return process_control.process_table()
 
 
-def _descendant_pids(pid: int) -> set[int]:
+def _descendant_pids(pid: int, rows: list[tuple[int, int, str]] | None = None) -> set[int]:
     """pid 及其所有后代。
 
     ⚠️ 只在进程树**没断**时管用。`nohup ... &` 起的守护进程，父 shell 一退出
@@ -409,7 +428,8 @@ def _descendant_pids(pid: int) -> set[int]:
     这种活得比 run 长的守护进程。所以这个函数是**尽力而为**，不是权威判据；
     真正的兜底是 `resolve_live_pids()` 的签名匹配。
     """
-    rows = _ps_table()
+    if rows is None:
+        rows = _ps_table()
     if rows is None:
         return {pid}
     children: dict[int, list[int]] = {}

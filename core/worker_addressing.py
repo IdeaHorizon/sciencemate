@@ -79,9 +79,7 @@ def control_socket_path(runtime_root: Path | str, project_id: str, session_id: s
     name = socket_name(project_id, session_id)
     # 先绝对化再量长度：两个进程必须得到同一个字符串，且长度判据要基于它。
     preferred = Path(runtime_root).expanduser().resolve() / name
-    if len(str(preferred)) <= MAX_UNIX_SOCKET_PATH:
-        return preferred
-    return Path(tempfile.gettempdir()) / "harness-control" / name
+    return _bounded_address(preferred)
 
 
 def control_address(
@@ -162,6 +160,35 @@ def relocated_if_too_long(path: Path | str) -> Path:
     # 同样先绝对化：worker 的 cwd 与 App Server 不同，相对地址在两边不是
     # 同一个文件，而长度判据也会因此看走眼。
     candidate = Path(path).expanduser().resolve()
-    if len(str(candidate)) <= MAX_UNIX_SOCKET_PATH:
+    return _bounded_address(candidate)
+
+
+def _bounded_address(candidate: Path) -> Path:
+    """Both peers must measure encoded bytes, including the fallback itself."""
+    if len(os.fsencode(candidate)) <= MAX_UNIX_SOCKET_PATH:
         return candidate
-    return Path(tempfile.gettempdir()) / "harness-control" / candidate.name
+    temporary = Path(tempfile.gettempdir())
+    fallback = temporary / "harness-control" / candidate.name
+    if max(len(os.fsencode(p)) for p in (fallback, fallback.resolve())) <= MAX_UNIX_SOCKET_PATH:
+        return fallback
+    # A long TMPDIR is legal. Preserve its namespace in a private short directory.
+    if not hasattr(os, "geteuid"):  # Windows uses TCP.
+        return fallback
+    uid = os.geteuid()
+    tag = hashlib.sha256(os.fsencode(temporary.resolve())).hexdigest()[:16]
+    root = Path("/tmp").resolve() / f"hf-control-{uid}-{tag}"
+    from shared.lib.private_files import mkdir_private
+    try:
+        mkdir_private(root, exist_ok=False)
+    except FileExistsError:
+        # Never chmod an existing entry in a shared temporary directory.
+        pass
+    info = root.lstat()
+    if root.is_symlink() or not root.is_dir() or info.st_uid != uid or info.st_mode & 0o077:
+        raise PermissionError("Cannot establish a private worker control directory")
+    path = root / candidate.name
+    if len(os.fsencode(path)) > MAX_UNIX_SOCKET_PATH:
+        path = root / socket_name("relocated", candidate.name)
+    if len(os.fsencode(path)) > MAX_UNIX_SOCKET_PATH:
+        raise OSError("No worker control address fits the Unix socket limit")
+    return path

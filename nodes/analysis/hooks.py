@@ -650,7 +650,8 @@ def _analysis_round_on_turn_start(ctx) -> list | None:
     if (ctx.state.hook_state.get("reader_edit_target") or {}).get("started"):
         return None
     _research_state_snapshot_baseline(ctx)
-    return ((_analysis_round_briefing(ctx) or []) + assessment_window.prior_direction_context(ctx.state)
+    return ((_analysis_round_briefing(ctx) or []) + assessment_window.returned_study_context(ctx.state)
+            + assessment_window.prior_direction_context(ctx.state)
             + (assessment_window.offer(ctx) or [])) or None
 
 

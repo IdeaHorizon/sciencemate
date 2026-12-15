@@ -639,6 +639,10 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
                          "for per-question count mismatches across manuscript tables or against upstream research_state, "
                          "and for any recycled or remapped question labels (e.g. Q1–Q5). Verify the counting basis and "
                          "ensure no recycled label silently transfers a verdict across distinct questions.")
+    if evidence_manifest.get("study_comparisons"):
+        subject_hint += ("审查 evidence_manifest.study_comparisons 的原判据、实际分母、最终阶段测量与 Analysis 处置。"
+                         "仅有诊断、失配、失效或尚未解释的比较不能支持验证性主张。核对文献遗漏与“首次”断言；"
+                         "如实报告失败、未匹配对照与可靠阴性结果是允许的。")
     if evidence_manifest.get("analysis_file_sources"):
         subject_hint += ("evidence_manifest.analysis_file_sources links the Analysis answer to its input and output files. "
                          "For a disputed decision, check which rule the original source actually specifies, the population "

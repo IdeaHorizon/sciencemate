@@ -76,13 +76,30 @@ def _probe_bwrap() -> tuple[str | None, str]:
         return None, "bwrap not installed"
     with tempfile.TemporaryDirectory(prefix="hf-bwrap-probe-") as tmp:
         target = Path(tmp).resolve() / "probe"
-        if not run_ok([exe, "--die-with-parent", "--ro-bind", "/", "/", "--dev-bind", "/dev",
-                       "/dev", "--unshare-net", "/bin/true"]):
+        if not run_ok([*_bwrap_base(exe, ()), "--unshare-net", "/bin/true"]):
             return None, "bwrap cannot create namespaces here (userns disabled?)"
-        if run_ok([exe, "--die-with-parent", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev",
+        if run_ok([*_bwrap_base(exe, ()),
                    "/bin/sh", "-c", f"echo x > '{target}'"]) or target.exists():
             return None, "bwrap did not deny a write under --ro-bind /"
     return exe, ""
+
+
+def _device_paths(minors: tuple[int, ...]) -> tuple[str, ...]:
+    if not minors:
+        return ()
+    return ("/dev/nvidiactl", "/dev/nvidia-uvm", *(f"/dev/nvidia{i}" for i in minors))
+
+
+def _bwrap_base(exe: str, minors: tuple[int, ...]) -> list[str]:
+    # The host's /proc and /dev expose devices outside a job's assignment.
+    # Start from a private PID namespace and the minimal standard devices.
+    argv = [exe, "--die-with-parent", "--ro-bind", "/", "/", "--unshare-pid",
+            "--proc", "/proc", "--dev", "/dev"]
+    if not minors:
+        argv += ["--remount-ro", "/proc"]
+    for path in _device_paths(minors):
+        argv += ["--dev-bind", path, path]
+    return argv
 
 
 #: 网络探针：连本机一个真在听的端口。被拒 = EACCES/EPERM → 0；连上 → 4；别的 → 3。
@@ -143,7 +160,7 @@ def _probe_landlock() -> tuple[int, bool, str, str]:
         allowed = Path(tmp).resolve() / "allowed"
         allowed.mkdir()
         outside = Path(tmp).resolve() / "outside"
-        roots = [str(allowed), "/dev"]
+        roots = [str(allowed)]
         if run_ok([*_landlock_argv(roots, network=True), "/bin/sh", "-c",
                    f"echo x > '{outside}'"]) or outside.exists():
             return 0, False, "none", "landlock did not deny a write outside the allowed root"
@@ -388,6 +405,13 @@ class LinuxBackend:
         return "cgroup" if Invariant.PIDS_CAP in self.capabilities() else None
 
     @property
+    def gpu_device_scope(self) -> str | None:
+        self._probe()
+        if self._bwrap:
+            return "private_dev"
+        return "landlock_ioctl" if self._landlock_abi >= 5 else None
+
+    @property
     def net_scope(self) -> str:
         """NET_DENY 的口径，进记账（``isolation_enforcement.net_scope``）。
 
@@ -504,13 +528,10 @@ class LinuxBackend:
                 continue
         return out
 
-    def _bwrap_argv(self, layers: WriteLayers, *, network: bool, gpu: bool = False) -> list[str]:
+    def _bwrap_argv(self, layers: WriteLayers, *, network: bool,
+                    minors: tuple[int, ...] = ()) -> list[str]:
         assert self._bwrap
-        argv = [self._bwrap, "--die-with-parent", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev"]
-        if gpu:
-            # CUDA 运行时给新线程写 /proc/self/task/<tid>/comm（#1174）；--ro-bind / 把 /proc
-            # 也一起变成只读了。批到 GPU 的 run 把 /proc 可写地挂回来。
-            argv += ["--bind", "/proc", "/proc"]
+        argv = _bwrap_base(self._bwrap, minors)
         if not network:
             # 先铺 tmpfs，再发声明的根 —— 后挂的罩住前面的，所以**声明过**的路径
             # （例如 HARNESS_JOBS_ROOT 下自己那个作业目录）会被下面的 bind 从宿主
@@ -539,6 +560,12 @@ class LinuxBackend:
     def prepare(self, spec: CommandSpec, *, state: Any) -> NativeLaunch:
         del state
         self._probe()
+        if spec.gpu_minors and not self.gpu_device_scope:
+            raise IsolationContractError("No enforceable device boundary for a GPU job")
+        for root in (*spec.writable_roots, *spec.readonly_roots):
+            resolved = Path(root).resolve()
+            if resolved == Path("/") or resolved.is_relative_to("/dev") or resolved.is_relative_to("/proc"):
+                raise IsolationContractError("Process mounts cannot replace the device or PID namespace")
         # 私有 scratch 现在是**所有**分支的事，不再只有 Landlock：共享 /tmp 一挂就等于
         # 把别的 run 的状态目录和 /tmp/hf-jobs/*/record.json 交出去（#872）。
         scratch_dir = private_scratch()
@@ -565,12 +592,13 @@ class LinuxBackend:
                     f"as the writable root, not the worktree root."
                 )
             # 可写根内部声明的只读洞：Landlock 没有 deny 原语，只能靠**补集覆盖**
-            # 表达（放行到洞这条链上的兄弟条目）。超出规则预算时不假装守住 ——
-            # 放行整个根，并把"这条边界本次没兑现"挂在 launch 上进 transcript（#900-B1）。
+            # 表达（放行到洞这条链上的兄弟条目）。超出规则预算时必须收窄工作目录。
             allowed, honored, why = layers.allow_list()
             roots = [str(p) for p in allowed]
             if not honored:
-                unmet.append((Invariant.READONLY_CARVEOUT.value, why))
+                raise IsolationContractError(
+                    f"readonly_carveout_unavailable: {why}; select a narrower working directory"
+                )
             else:
                 # 洞守住了，但代价要说出来：补集覆盖放行的是**兄弟条目**，链上的
                 # 目录本身不在清单里，于是"在可写根里直接新建文件"这项能力没了。
@@ -583,9 +611,7 @@ class LinuxBackend:
                         "这个根挖了只读洞，而纯放行清单表达洞的唯一办法是只放行兄弟条目。"
                         "要在这里新建，请把可写根选在洞的外面。",
                     ))
-            dev = canonical("/dev")
-            if dev is not None:
-                roots.append(str(dev))
+            roots.extend(_device_paths(spec.gpu_minors))
             if "gpu_runtime" in spec.capabilities:
                 # #1174（lujy 实证）：CUDA 驱动初始化时给它新建的辅助线程写
                 # /proc/self/task/<tid>/comm，Landlock 拒了就 cuInit=304。那些线程起在 Landlock
@@ -605,13 +631,8 @@ class LinuxBackend:
             inner = [*exec_shim_argv(), *inner]
         if self._bwrap:
             inner = [*self._bwrap_argv(layers, network=spec.network_access,
-                                         gpu="gpu_runtime" in spec.capabilities),
+                                         minors=spec.gpu_minors),
                      "--", *inner]
-            if "gpu_runtime" in spec.capabilities:
-                unmet.append((
-                    "gpu_runtime",
-                    "本 run 批到了 GPU：/proc 在墙里可写地挂回（CUDA 运行时要写线程名）",
-                ))
         unit = None
         stop: list[str] = []
         witness = None

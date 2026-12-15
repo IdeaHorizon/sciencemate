@@ -94,3 +94,26 @@ def test_identity_is_independent_of_address():
     name = socket_name("proj", "sess")
     for root in ("data/harness_sockets", "/tmp/x", "/tmp/" + "z" * 200):
         assert control_socket_path(root, "proj", "sess").name == name
+
+
+def test_deep_temp_directory_and_multibyte_names_bind_a_real_socket(tmp_path, monkeypatch):
+    import os
+    import socket
+    import pytest
+    if not hasattr(os, "geteuid") or not hasattr(socket, "AF_UNIX"):
+        pytest.skip("POSIX sockets")
+    temporary = tmp_path / ("d" * 120)
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temporary))
+    runtime = Path("/tmp") / ("测" * 32)
+    path = control_socket_path(runtime, "p", "s")
+    assert path.name == socket_name("p", "s")
+    assert len(os.fsencode(path)) <= MAX_UNIX_SOCKET_PATH
+    assert path == relocated_if_too_long(runtime / path.name) == relocated_if_too_long(path)
+    assert not (path.parent.stat().st_mode & 0o077)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+    finally:
+        path.unlink(missing_ok=True)
+        path.parent.rmdir()

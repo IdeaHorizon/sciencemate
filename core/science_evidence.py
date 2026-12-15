@@ -185,6 +185,15 @@ def _inventory(view, ordered, result):
             f"{_short(meta.get('finding') or meta.get('disposition'))} "
             f"可核对依据 {_short('、'.join(observed)) or '未找到'}"
         )
+    from core.study_feedback import review_bindings
+    comparisons = review_bindings(view.state)
+    if comparisons:
+        view.progress.add(sha256_text(json.dumps(comparisons, sort_keys=True)))
+        result["study_comparisons"] = comparisons
+        for row in comparisons[-4:]:
+            context.insert(0, f"检验 {row['test_id']} {row['dispatch_id']} {row['conformance']} "
+                           f"Analysis {row['action'] or '待判断'} 可用范围 {row['evidence_use']} "
+                           f"依据有效 {row['sources_current']} {_short(row['reason'])}")
     return context[:5] + list(sources.values())[:6]
 
 
@@ -325,6 +334,8 @@ def _review(view, paper, meta, result):
                 if row.get("disposition") in {"resolved", "withdrawn"} and row.get("references"):
                     view.progress.add("resolved:" + row["prior_concern_hash"])
     manifest = snapshot.get("evidence_manifest") or {}
+    if result.get("study_comparisons") and manifest.get("study_comparisons") != result["study_comparisons"]:
+        gaps.append("整稿独审未覆盖当前正式检验与 Analysis 处置")
     if manifest:
         if (
             subject.get("evidence_revision") != manifest["revision"]

@@ -10,6 +10,7 @@ import hashlib
 import json
 from typing import Any
 
+from core.formal_study import LEGACY_KEYS
 from core.task_contract import assignment_for_state, compute_digest
 
 
@@ -64,7 +65,7 @@ def resolve_task_inputs(state: Any) -> dict[str, Any]:
 
     reference = {"task_instance_uuid": uuid, "digest": digest, "revision": number}
     witness = {key: inputs.pop(key) for key in
-               ("prereg_assignment", "prereg_artifact_id", "prereg_version") if key in inputs}
+               ("prereg_assignment", *sorted(LEGACY_KEYS)) if key in inputs}
     # A selected but unavailable authority cannot degrade into explicit-none.
     inputs["prereg_assignment"] = None
     result = {"inputs": inputs, "task_contract": reference, "error": None,

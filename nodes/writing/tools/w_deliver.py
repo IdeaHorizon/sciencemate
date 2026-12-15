@@ -183,8 +183,13 @@ def review_evidence_manifest(state: Any, baseline: dict | None = None) -> dict:
     # Links attribute existing evidence. Only the evidence bytes/paths or study
     # history change its scientific revision; rediscovering a source does not.
     consultation_files = {p: consultation_files[p] for p in sorted(paths.intersection(consultation_files))}
+    from core.study_feedback import review_bindings
+    comparisons = review_bindings(state)
+    if comparisons or (baseline or {}).get("study_comparisons"):
+        binding = {"materials": binding, "study_comparisons": comparisons}
     payload = json.dumps(binding, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return {"schema_version": 2, "purpose": "observed_review_evidence", "study_history": study_history,
+            **({"study_comparisons": comparisons} if comparisons else {}),
             "revision": "sha256:" + hashlib.sha256(payload.encode()).hexdigest(), "files": files,
             "protocol_source_candidates": sorted(set(protocol_sources) & paths),
             "saved_calculation_outputs": sorted(paths & saved_outputs),

@@ -163,3 +163,25 @@ async def test_e2e_index_persistence_failure_does_not_hide_search_results(monkey
         "skipped": 0,
         "error_type": "RuntimeError",
     }
+
+
+@pytest.mark.asyncio
+async def test_keyword_page_restores_complete_ranked_record_after_restart(monkeypatch, tmp_path):
+    from nodes.literature.tools import academic_tool, search_papers
+
+    candidates = [complete_paper(f"Topic {i}", f"10.1234/{i}") for i in range(6)]
+    for candidate in candidates:
+        candidate.abstract = "Detailed abstract. " * 100
+    manager = FakeManager(candidates, {})
+    monkeypatch.setattr(search_papers, "SearchManager", lambda: manager)
+    first = await search_papers._dispatch_search_papers(
+        SimpleNamespace(root=tmp_path, hook_state={}), query="Topic", query_mode="keywords", max_results=2)
+    assert first["next_offset"] == 2 and first["candidate_count"] == 6
+    state = SimpleNamespace(root=tmp_path, hook_state={})
+    second = await academic_tool.read_candidates(state, first["search_id"], offset=first["next_offset"])
+    assert [p["candidate_index"] for p in second["papers"]] == [2, 3, 4, 5]
+    exact = await academic_tool.read_candidates(state, first["search_id"], offset=4, detail=True)
+    assert exact["papers"] == [second["papers"][2]]
+    assert exact["papers"][0]["abstract"] == "Detailed abstract. " * 100
+    assert exact["papers"][0]["score_breakdown"]
+    assert exact["previously_delivered"] == [4]
