@@ -16,7 +16,7 @@ import httpx
 from PIL import Image
 
 from app.services.feed import journal_covers as covers
-from app.services.feed.journal_cover_inventory import candidate_index, enriched
+from app.services.feed.journal_cover_inventory import inventory_journals, enriched
 from app.services.feed.link_preview import _assert_reachable_and_public
 
 logger = logging.getLogger(__name__)
@@ -104,7 +104,8 @@ def candidates(journal: covers.Journal, page: dict) -> list[str]:
         raise ValueError("waiting_for_verification")
     source = covers._read(covers.cache_dir() / f"{journal.key}.source.json")
     aliases = [journal.name]
-    if source.get("status") == "resolved" and source.get("source_name"):
+    if (source.get("status") == "resolved" and source.get("source_name")
+            and not covers.issns_conflict(journal.issns, covers._issns(source.get("issns")))):
         aliases.append(source["source_name"])
     title_parts = re.split(r"[|:]|\s[-–—]\s", html.unescape(title))
     title_names = {covers.journal_key(re.sub(r"(?i)^learn about\s+|\s+home$", "", p.strip())) for p in title_parts}
@@ -123,7 +124,9 @@ def candidates(journal: covers.Journal, page: dict) -> list[str]:
         ])
     # Background tabs may not trigger lazy loading. Use declared image URLs too.
     parser.feed(markup)
-    return parser.images[:3]
+    if covers.issns_conflict(journal.issns, tuple(parser.declared_issns)):
+        raise ValueError("homepage_journal_identity_unconfirmed")
+    return parser.cover_images()[:3]
 
 
 class Browser:
@@ -310,10 +313,12 @@ def report(journals: list[covers.Journal], *, running: bool, completed: int = 0)
 
 
 async def warm_missing() -> dict:
+    if not covers.settings.feed_external_fetch_enabled:
+        return {"enabled": False}
     options = config()
     if not options:
         return {"enabled": False}
-    journals = [enriched(j) for j in candidate_index().values()]
+    journals = [enriched(j) for j in await asyncio.to_thread(inventory_journals)]
     browser = Browser(options["cdp_url"])
     try:
         await browser.prune_closed_verifications()

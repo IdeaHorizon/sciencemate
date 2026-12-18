@@ -65,6 +65,9 @@ _KEYCHAIN_PATIENCE_S = 3.0
 
 
 def _keychain_is_available() -> bool:
+    # 独立启动的测试后端也要沿用测试进程的文件存储隔离。
+    if os.environ.get("SCIENCEMATE_TEST_DISABLE_KEYCHAIN") == "1":
+        return False
     return shutil.which("security") is not None
 
 
@@ -96,6 +99,12 @@ def _keychain_read() -> str | None:
 
 
 def _keychain_write(secret: str) -> bool:
+    # 临时 HOME 也能找到 security，但未必有默认钥匙串。此时直接写会弹出
+    # “Reset To Defaults” 对话框，等命令超时已经太晚。只在新建密钥时探测。
+    default = _ask_the_keychain(["security", "default-keychain", "-d", "user"])
+    if default is None or default.returncode != 0 or not default.stdout.strip():
+        return False
+
     done = _ask_the_keychain(
         ["security", "add-generic-password",
          "-s", _KEYCHAIN_SERVICE, "-a", _KEYCHAIN_ACCOUNT, "-w", secret, "-U"])

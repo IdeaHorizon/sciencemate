@@ -21,6 +21,7 @@ const THIS_MACHINE: ModelsClient = {
   remove: (id) => api.deleteModelBackend(id),
   probe: (id) => api.probeModelBackend(id),
   setEnabled: (id, isEnabled) => api.setModelBackendEnabled(id, isEnabled),
+  setConcurrency: (id, capacity) => api.setModelConcurrency(id, capacity),
   roles: () => api.listModelRoles(),
   setRoleDefault: (id, role) => api.setRoleDefaultBackend(id, role),
 };

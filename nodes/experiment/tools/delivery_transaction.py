@@ -407,8 +407,9 @@ def _artifact_metadata(
     delivery: dict[str, Any],
     digest: str,
     artifact_type: str,
+    clean_content: str = "",
 ) -> dict[str, Any]:
-    return {
+    metadata = {
         "record_kind": "experiment_delivery",
         "delivery_id": delivery["delivery_id"],
         "delivery_owner": "finish",
@@ -416,6 +417,20 @@ def _artifact_metadata(
         "envelope_sha256": digest,
         "artifact_role": artifact_type,
     }
+    if artifact_type == "experiment_log" and clean_content:
+        try:
+            clean = json.loads(clean_content)
+        except (TypeError, ValueError):
+            clean = None
+        if isinstance(clean, dict) and isinstance(clean.get("evaluation"), dict):
+            claims = clean["evaluation"].get("claim_evidence")
+            if isinstance(claims, dict):
+                raw_id = artifact_id("raw_results", deterministic_names(state)["raw_results"])
+                for field in ("measured_metrics", "closure_discharges"):
+                    if claims.get(field):
+                        metadata[field] = {key: {**entry, "raw_results_artifact_id": raw_id}
+                                           for key, entry in claims[field].items()}
+    return metadata
 
 
 def _validate_ledger_binding(state: Any, led: _ledger.Ledger) -> None:
@@ -481,7 +496,7 @@ def build_manifest(
             "id": artifact_id(artifact_type, name),
             "content": content,
             "expected_content_hash": content_digest(content),
-            "metadata": _artifact_metadata(state, delivery, digest, artifact_type),
+            "metadata": _artifact_metadata(state, delivery, digest, artifact_type, contents["clean_results"]),
             "prepared": None,
             "frozen": None,
         }
@@ -536,6 +551,8 @@ def validate_manifest(state: Any, manifest: dict[str, Any]) -> None:
     if not isinstance(artifacts, dict) or set(artifacts) != set(TRIO):
         raise DeliveryTransactionError(
             "closure_manifest_triplet_invalid", "manifest does not name exactly the delivery triplet")
+    clean_spec = artifacts["clean_results"]
+    clean_content = clean_spec.get("content") if isinstance(clean_spec, dict) else None
     for artifact_type in TRIO:
         spec = artifacts.get(artifact_type)
         if not isinstance(spec, dict):
@@ -562,7 +579,7 @@ def validate_manifest(state: Any, manifest: dict[str, Any]) -> None:
             raise DeliveryTransactionError(
                 "closure_manifest_metadata_invalid", f"metadata drift for {artifact_type}")
         expected_metadata = _artifact_metadata(
-            state, delivery, manifest["delivery_digest"], artifact_type)
+            state, delivery, manifest["delivery_digest"], artifact_type, clean_content)
         if canonical_digest(md) != canonical_digest(expected_metadata):
             raise DeliveryTransactionError(
                 "closure_manifest_metadata_invalid", f"metadata drift for {artifact_type}")

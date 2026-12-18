@@ -7,7 +7,7 @@
 数据和计算位于**本机或你选择的个人 Linux 服务器**：项目在所选机器上保存为 git 仓库，模型 key 加密后保存在对应机器。
 Python、git、LaTeX（tectonic）、跑实验用的 bash 都随包带，**不用先装任何东西**。
 
-- 当前版本：[v0.5.26](../../releases/tag/v0.5.26) · [下载 macOS 版](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/ScienceMate-0.5.26-arm64.dmg) · [下载 Windows 版](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/ScienceMate-Setup.exe) · 更新日志见 [Releases](../../releases)
+- 当前版本：[v0.5.27](../../releases/tag/v0.5.27) · [下载 macOS 版](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-0.5.27-arm64.dmg) · [下载 Windows 版](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-Setup.exe) · 更新日志见 [Releases](../../releases)
 - 本仓库放的是个人版的**源码**和它的**发布件**（安装包与更新）。安装包就是从这棵树打出来的；从源码运行见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 - 这是**个人版**：全部在你自己的机器上运行。团队共用的组织服务器属于专业版，不在这里发布。
 
@@ -33,10 +33,10 @@ Python、git、LaTeX（tectonic）、跑实验用的 bash 都随包带，**不�
 
 | 平台 | 下载 | 大小 |
 |---|---|---|
-| macOS（Apple Silicon） | [ScienceMate-0.5.26-arm64.dmg](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/ScienceMate-0.5.26-arm64.dmg) | 见发布资产 |
-| Windows 10 / 11（64 位） | [ScienceMate-Setup.exe](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/ScienceMate-Setup.exe) | 见发布资产 |
+| macOS（Apple Silicon） | [ScienceMate-0.5.27-arm64.dmg](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-0.5.27-arm64.dmg) | 见发布资产 |
+| Windows 10 / 11（64 位） | [ScienceMate-Setup.exe](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-Setup.exe) | 见发布资产 |
 
-校验和：[SHA256SUMS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/SHA256SUMS) · 全部文件：[Releases](../../releases/latest)
+校验和：[SHA256SUMS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/SHA256SUMS) · 全部文件：[Releases](../../releases/latest)
 
 - **macOS**：打开 dmg，把 ScienceMate 拖进「应用程序」。应用还没签名，第一次打开会被拦一次：**系统设置 → 隐私与安全性 → 拉到最下面「仍要打开」**，再确认一次。每台机器只需一次。
 - **Windows**：运行 `ScienceMate-Setup.exe`。若 SmartScreen 提示「Windows 已保护你的电脑」，点 **更多信息 → 仍要运行**。每台机器只需一次。
@@ -48,7 +48,7 @@ Python、git、LaTeX（tectonic）、跑实验用的 bash 都随包带，**不�
 一条命令：
 
 ```sh
-curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/install.sh | sh
+curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/install.sh | sh
 ```
 
 装完会自己打开。**不会弹「无法验证开发者」** —— Gatekeeper 只查带隔离标记的文件，那个标记是浏览器保存文件时打上去的，`curl` 不打。
@@ -61,7 +61,7 @@ curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/
 先看再跑：
 
 ```sh
-curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/install.sh -o install.sh
+curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/install.sh -o install.sh
 less install.sh
 sh install.sh
 ```
@@ -77,7 +77,7 @@ sh install.sh
 一条命令（PowerShell）：
 
 ```powershell
-irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/install.ps1 | iex
+irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/install.ps1 | iex
 ```
 
 装完会自己打开。**不会弹「Windows 已保护你的电脑」** —— SmartScreen 只拦带「网络来源标记」的文件，那个标记是浏览器保存文件时打上去的，`irm` 不打。
@@ -92,7 +92,7 @@ irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/install
 先看再跑：
 
 ```powershell
-irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/install.ps1 -OutFile install.ps1
+irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/install.ps1 -OutFile install.ps1
 notepad install.ps1
 .\install.ps1
 ```
@@ -189,6 +189,12 @@ Windows 个人版安装器未附 Authenticode 发布者签名。更新清单使�
 
 ## 出问题了
 
+- 会话菜单里的「下载诊断摘要」提供版本、会话标识和近期事件索引，不包含对话正文或原始日志。若无法打包，请先别刷新窗口，点「一键下载诊断报告」保存本机报告。
+- 如果应用无法启动，下载 [离线诊断工具](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-Offline.zip)，解压后用浏览器打开 ScienceMate-Diagnostics.html。可按需选择启动记录和日志，在本机预览后保存。工具不会自动上传文件。
+- 「下载诊断包（含对话）」可能包含研究内容、工具输出和文件路径。请先检查文件，只通过可信的私密渠道分享。
+
+### 本机排查
+
 1. 看日志最后几十行：
    - macOS：`~/.harness-framework/logs/backend.log`
    - Windows：`%LOCALAPPDATA%\afs\logs\backend.log`
@@ -208,7 +214,7 @@ Windows 个人版安装器未附 Authenticode 发布者签名。更新清单使�
    ```
 
    它会印出数据根、界面、harness、git、模型 shell、PDF 引擎、沙箱各在哪 —— 有一项是 `not found` 就是它。
-3. 还是不行，把上面两样贴到 [Issue](../../issues/new) 里发给我们。
+3. 如需[公开报告问题](../../issues/new)，请只提供版本、操作步骤及已脱敏的错误码。不要上传诊断包、原始日志或密钥。
 
 ---
 

@@ -28,15 +28,15 @@ import { useLanguage, useT } from "@/shared/i18n";
  * 真相源是 Git 里的记录账本（`/repository/records`），不是 DB —— 与 Memory
  * 视图同规。裁决表这种结构化事实在账本的 metadata 里，正文文件里没有。
  */
-export function ResearchStateView({ projectId }: { projectId: string }) {
+export function ResearchStateView({ projectId, sessionId }: { projectId: string; sessionId?: string }) {
   const t = useT();
   const lang = useLanguage();
-  // checkpoint 在 session 分支上；不带 sessionId 读到的是 main（publish 前是空的）
-  const truth = useProjectTruthSession(projectId);
+  const truth = useProjectTruthSession(projectId, sessionId);
   const records = useQuery({
     queryKey: qk.projectRecords(projectId, truth.sessionId ?? ""),
     queryFn: () => api.getProjectRecords(projectId, truth.sessionId, "research_state"),
-    enabled: !truth.isLoading,
+    enabled: !!projectId && !truth.isLoading,
+    refetchOnMount: "always", // 共享工作区的另一会话可能刚写入了新进展。
   });
 
   if (truth.isLoading || records.isLoading) return <Skeleton height={180} />;

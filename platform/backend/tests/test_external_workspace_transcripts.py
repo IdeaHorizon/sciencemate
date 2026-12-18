@@ -72,3 +72,62 @@ async def test_a_missing_detail_page_fails_explicitly_before_any_projection(
             harness_states={},
         )
     assert list((await execution_db.scalars(select(ExecutionEvent))).all()) == []
+
+
+@pytest.mark.asyncio
+async def test_a_large_native_transcript_line_survives_live_ingest_and_replay(
+    execution_db,  # noqa: F811
+):
+    import hashlib
+
+    # Exact offsets from a historical worker, including a multibyte value
+    # crossing page boundaries. The inline preview is deliberately incomplete.
+    start, end = 5_296_078, 12_332_212
+    source = _runtime_transcript("large-native/transcript.jsonl", [])
+    native = {"event": "llm_response", "at": AT, "text": "测" * 2_000_000,
+              "usage": {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14}}
+    pad = end - start - len(json.dumps(native, ensure_ascii=False).encode()) - 2
+    native["text"] += "a" * pad
+    raw = json.dumps(native, ensure_ascii=False).encode()
+    assert len(raw) + 2 == end - start
+    source.write_bytes(b" " * (start - 1) + b"\n" + raw + b"\r\n")
+    event = {"type": "transcript", "transcript_path": str(source), "byte_start": start,
+             "byte_end": end, "event": {"event": "preview"}}
+    service = ExecutionIngestService()
+    for _ in range(2):
+        actual = await ingest_transcript_wrapper(
+            execution_db, service=service, context=_context(), event=event, harness_states={},
+        )
+        assert actual == native
+        await execution_db.commit()
+    stored = list((await execution_db.scalars(select(ExecutionEvent))).all())
+    usage = [item for item in stored if item.kind == "usage.updated"]
+    assert len(usage) == 1
+    assert usage[0].byte_offset == start
+    assert usage[0].raw_line_hash == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_large_wrapper_must_identify_one_complete_bounded_source_line(
+    execution_db,  # noqa: F811
+):
+    from app.services.harness_contract import workspace_transcript_module
+
+    source = _runtime_transcript("invalid-native/transcript.jsonl", [])
+    line = b'{"event":"tool_result","text":"' + b'a' * MAX_TRANSCRIPT_RECORD_BYTES + b'"}\n'
+    source.write_bytes(line + b"{}\n")
+    for start, end in [(1, len(line)), (0, len(line) - 1), (0, len(line) + 3), (0, len(line) + 4)]:
+        with pytest.raises(RuntimeError):
+            await ingest_transcript_wrapper(
+                execution_db, service=ExecutionIngestService(), context=_context(),
+                event={"transcript_path": str(source), "byte_start": start, "byte_end": end},
+                harness_states={},
+            )
+    with source.open("r+b") as stream:
+        stream.truncate(workspace_transcript_module().MAX_TRANSCRIPT_REASSEMBLY_BYTES + 1)
+    with pytest.raises(RuntimeError, match="invalid byte range"):
+        resolve_wrapper(
+            {"transcript_path": str(source), "byte_start": 0, "byte_end": source.stat().st_size},
+            project_id="project-tenant-a", session_id="session-a",
+        )
+    assert (await execution_db.scalar(select(ExecutionEvent))) is None

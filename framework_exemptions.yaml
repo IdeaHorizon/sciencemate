@@ -185,7 +185,7 @@ subprocess_call_sites:
     argv_source: framework
     reason: "win32 启动器给可写根 / .git 打强制完整性标签（icacls /setintegritylevel），argv 是 win32 后端拼的路径；_icacls_text 在打之前/之后读一次 `icacls <路径>` 原文记账（RFC_WORKER_START_IS_NOT_A_GATE §3.9）；载荷本身走 CreateProcessAsUser（ctypes，不经 subprocess），本文件是墙的一部分"
   - file: core/isolation/_native_job.py
-    sites: [_run, _run]
+    sites: [_cleanup, _run]
     argv_source: framework
     reason: "原生 detached 作业的监护进程：Popen 的 argv 来自 core.sandbox.prepare_launch 写好的 launch.json（已经是原生后端包过的命令），替代 Docker Job 容器；作业退出后再跑一次 launch.json 里的 cleanup_argv（后端的 stop_argv：linux 停这条作业自己的 systemd slice，#1179）"
   - file: shared/lib/process_control.py

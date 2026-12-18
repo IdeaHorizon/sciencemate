@@ -53,6 +53,9 @@ def _seed_completed_curator_run(home, pid, run_id=None):
     d.mkdir(parents=True, exist_ok=True)
     (d / "summary.json").write_text(_json.dumps({
         "run_id": run_id, "node_type": "_curator", "status": "completed",
+        "mode": "dreaming",
+        "review_receipt": {"schema": 1, "inventory": {"claims/c": 1},
+                           "reviewed": ["claims/c"], "unchanged": True},
     }), encoding="utf-8")
 
 

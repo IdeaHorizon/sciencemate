@@ -5,9 +5,11 @@ import test from "node:test";
 import { isComposerSendDisabled } from "./composer-keyboard.ts";
 import {
   countLines,
+  draftHasOrphanedPaste,
   draftHasPendingPaste,
   insertAtSelection,
   isLongPaste,
+  localPasteToken,
   LONG_PASTE_MIN_CHARS,
   LONG_PASTE_MIN_LINES,
   pastedFileName,
@@ -65,6 +67,27 @@ test("英文界面的占位同样拦住发送", () => {
   const draft = `see ${pendingPasteToken(4, 812, "en")}`;
   assert.equal(draftHasPendingPaste(draft), true);
   assert.equal(draftHasPendingPaste(`see ${pastedFileReference("sources/a.txt", 812, "en")}`), false);
+});
+
+test("撤销编辑恢复暂存标记后，文件已丢失就拦住发送", () => {
+  for (const lang of ["zh", "en"] as const) {
+    const token = localPasteToken(12, 201, lang);
+    const restored = "before " + token + " after";
+    assert.equal(draftHasOrphanedPaste(restored, [token]), false);
+    assert.equal(draftHasOrphanedPaste(restored, []), true);
+    assert.equal(draftHasOrphanedPaste(restored, [localPasteToken(12, 202, lang)]), true);
+    assert.equal(draftHasOrphanedPaste(restored.replace(token, ""), []), false);
+    assert.equal(draftHasOrphanedPaste(pastedFileReference("sources/pasted.txt", 201, lang), []), false);
+  }
+});
+
+test("混合语言和重复引用逐个核对，任一缺失就拦住发送", () => {
+  const zh = localPasteToken(1, 201, "zh");
+  const en = localPasteToken(2, 3000, "en");
+  const draft = zh + "\n" + en + zh;
+  assert.equal(draftHasOrphanedPaste(draft, [zh]), true);
+  assert.equal(draftHasOrphanedPaste(draft, [en]), true);
+  assert.equal(draftHasOrphanedPaste(draft, [zh, en]), false);
 });
 
 test("上传失败：原文放回占位处，一个字不丢", () => {

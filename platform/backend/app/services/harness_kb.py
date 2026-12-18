@@ -35,11 +35,13 @@ from uuid import uuid4
 from app.config import data_root, settings, the_org_home, the_projects_home
 from app.models.user import User
 from app.services import harness_bridge_once
-from app.services.say import SaidToAPerson
 from app.services.harness_runtime import (
     harness_subprocess_env,
     the_interpreter_that_runs_the_harness,
 )
+from app.services.knowledge_context import KnowledgeContext, locate_workspace
+from app.services.project_repository import ProjectRepositoryError, run_in_repository_thread
+from app.services.say import SaidToAPerson
 
 _TIMEOUT_SECONDS = 30
 
@@ -53,7 +55,7 @@ class HarnessKBError(SaidToAPerson, RuntimeError):
 
 async def query(user: User, project_id: str, entity: str, *,
                 search: str = "", limit: int = 50, offset: int = 0,
-                scope: str = "project") -> list[dict[str, Any]]:
+                scope: str = "project", context: KnowledgeContext | None = None) -> list[dict[str, Any]]:
     """One read against the harness knowledge base.
 
     `entity` is one of concepts / claims / chunks / experiments / memory /
@@ -62,8 +64,7 @@ async def query(user: User, project_id: str, entity: str, *,
     payload = await _ask({
         "op": "kb_query",
         "request_id": f"kb-{uuid4().hex}",
-        "project_id": project_id,
-        "workspace_dir": _workspace_dir(project_id),
+        **_binding(user, project_id, context),
         # 读哪一层。`org` = 全组织共用的那一份（晋升上去的知识），和"某个项目的"
         # 是两件事，所以说出来而不是靠 project_id 空不空推。
         "scope": scope,
@@ -86,13 +87,12 @@ async def query(user: User, project_id: str, entity: str, *,
     return records
 
 
-async def stats(user: User, project_id: str, *, scope: str = "project") -> dict[str, Any]:
+async def stats(user: User, project_id: str, *, scope: str = "project", context: KnowledgeContext | None = None) -> dict[str, Any]:
     """Entity counts straight from `core.api.kb_stats`。`scope="org"` = 组织层那一份。"""
     payload = await _ask({
         "op": "kb_query",
         "request_id": f"kb-{uuid4().hex}",
-        "project_id": project_id,
-        "workspace_dir": _workspace_dir(project_id),
+        **_binding(user, project_id, context),
         "scope": scope,
         "home_dir": str(_home_dir(user)),
         "org_home": str(the_org_home(user.institution_id)),
@@ -103,19 +103,21 @@ async def stats(user: User, project_id: str, *, scope: str = "project") -> dict[
 
 
 async def resolve_proposal(user: User, project_id: str, proposal_id: str, *,
-                           decision: str, reasoning: str) -> dict[str, Any]:
+                           decision: str, reasoning: str,
+                           context: KnowledgeContext | None = None) -> dict[str, Any]:
     """Accept or reject a curator proposal through the harness's own tool.
 
     Writes go the same way reads do.  Resolving a proposal has harness-owned
-    side effects (an accepted skill candidate writes `org/skills/<name>/SKILL.md`)
+    side effects scoped to the chosen project
     and an auditable reasoning requirement — flipping a status field from here
     would skip both.
     """
+    if context and context.capability != "review_decision":
+        raise ValueError("Review capability required")
     payload = await _ask({
         "op": "kb_resolve_proposal",
         "request_id": f"kb-{uuid4().hex}",
-        "project_id": project_id,
-        "workspace_dir": _workspace_dir(project_id),
+        **_binding(user, project_id, context),
         "home_dir": str(_home_dir(user)),
         "org_home": str(the_org_home(user.institution_id)),
         "proposal_id": proposal_id,
@@ -151,12 +153,21 @@ async def adopt(user: User, proposal: dict[str, Any]) -> dict[str, Any]:
     原结论和证据在**那个项目的家**里（`config.the_projects_home`，`_ask` 每一问都说）——
     调用方核过那个项目是这个组织的之后才叫这里。
     """
+    pid = str(proposal.get("project_id") or "")
+    sid = proposal.get("source_session_id")
+    key = proposal.get("source_workspace_id")
+    try:
+        resolved, path = await run_in_repository_thread(locate_workspace, pid, sid, key)
+        if key != resolved:
+            raise ValueError("Unbound historic proposal")
+    except (ValueError, OSError, LookupError, TypeError, ProjectRepositoryError) as exc:
+        raise HarnessKBError("原工作区已变化，请重新提交", en="Source workspace changed. Resubmit the proposal.") from exc
     payload = await _ask({
         "op": "kb_promotion", "action": "adopt",
         "request_id": f"kb-{uuid4().hex}",
         "home_dir": str(_home_dir(user)),
         "org_home": str(the_org_home(user.institution_id)),
-        "project_id": str(proposal.get("project_id") or ""),
+        **KnowledgeContext(pid, sid, key, path, user.id, settings.runtime_tenant_id, "adopt").bridge_fields(),
         "proposal_id": str(proposal.get("id") or ""),
         "by": user.email,
     }, expect="kb_promotion_result")
@@ -256,10 +267,39 @@ async def _ask(request: dict[str, Any], *,
     )
 
 
-def _workspace_dir(project_id: str) -> str | None:
-    if not project_id:
-        return None
-    from app.services.project_repository import get_project_repository
-    repository = get_project_repository()
-    root = repository.project_path(project_id)
-    return str(repository.session_path(project_id, "knowledge-view")) if root.is_dir() else None
+def _binding(user: User, project_id: str, context: KnowledgeContext | None) -> dict:
+    if context:
+        if context.project_id != project_id or context.actor_id != user.id:
+            raise ValueError("Inconsistent knowledge context")
+        return context.bridge_fields()
+    # Trusted legacy service calls can omit a context. HTTP project routes
+    # always supply one, and organisation requests never open a project.
+    key, path = locate_workspace(project_id) if project_id else (None, None)
+    return KnowledgeContext(project_id, None, key, path, user.id,
+                            settings.runtime_tenant_id, "view_session").bridge_fields()
+
+
+async def learning_reviews(
+    user: User,
+    context: KnowledgeContext,
+    *,
+    action: str = "list",
+    key: str | None = None,
+    approval_digest: str | None = None,
+) -> dict:
+    if context.capability != ("view_session" if action == "list" else "review_decision"):
+        raise ValueError("Invalid learning review capability")
+    result = await _ask(
+        {
+            "op": "learning_reviews",
+            "request_id": f"review-{uuid4().hex}",
+            **_binding(user, context.project_id, context),
+            "home_dir": str(_home_dir(user)),
+            "org_home": str(the_org_home(user.institution_id)),
+            "action": action,
+            "id": key,
+            "approval_digest": approval_digest,
+        },
+        expect="learning_reviews_result",
+    )
+    return {k: result[k] for k in ("pending", "recent", "status") if k in result}

@@ -1,10 +1,13 @@
 "use client";
 
+import { FeedbackButton } from "@/features/feedback/FeedbackButton";
+import { outputTarget } from "@/features/feedback/report";
+
 import { useMemo } from "react";
 import { FileText, FlaskConical, Image as ImageIcon, Package, Snowflake } from "lucide-react";
 
 import { WorkspacePanelHost } from "@/features/file-preview/components/WorkspacePanelHost";
-import { useProjectSessions } from "@/features/sessions/hooks/useSessions";
+import { useProjectTruthSession } from "@/features/research-state/hooks/useProjectTruthSession";
 import type { CatalogEntry, CatalogTier } from "@/lib/api";
 import { useWorkspacePanel } from "@/stores/workspace-panel";
 
@@ -58,11 +61,11 @@ function iconFor(entry: CatalogEntry) {
   return FileText;
 }
 
-export function ProjectOutputsView({ projectId }: { projectId: string }) {
+export function ProjectOutputsView({ projectId, sessionId: requestedId }: { projectId: string; sessionId?: string }) {
   const t = useT();
-  const sessions = useProjectSessions(projectId);
-  const sessionId = useMemo(() => (sessions.data ?? [])[0]?.id ?? "", [sessions.data]);
-  const catalog = useProjectCatalog(projectId, sessionId, !sessions.isLoading);
+  const workspace = useProjectTruthSession(projectId, requestedId);
+  const sessionId = workspace.sessionId ?? "";
+  const catalog = useProjectCatalog(projectId, sessionId, !workspace.isLoading);
   const openFile = useWorkspacePanel((state) => state.openFile);
 
   const grouped = useMemo(
@@ -72,7 +75,7 @@ export function ProjectOutputsView({ projectId }: { projectId: string }) {
 
   return (
     <WorkspacePanelHost projectId={projectId} mainClassName="project-outputs-main">
-      {catalog.isLoading && !catalog.data ? (
+      {workspace.isLoading || (catalog.isLoading && !catalog.data) ? (
         <p className="muted">{t({ zh: "正在加载研究成果…", en: "Loading research outputs…" })}</p>
       ) : catalog.error ? (
         <p className="muted">{t({ zh: "无法加载研究成果：{detail}", en: "Couldn't load research outputs: {detail}" }, { detail: String((catalog.error as Error).message) })}</p>
@@ -82,6 +85,7 @@ export function ProjectOutputsView({ projectId }: { projectId: string }) {
         <div className="project-outputs">
           {TIER_ORDER.map((tier) => (
             <TierSection
+              projectId={projectId} sessionId={sessionId}
               key={tier}
               tier={tier}
               entries={grouped[tier]}
@@ -98,7 +102,9 @@ function TierSection({
   tier,
   entries,
   onOpenFile,
+  projectId, sessionId,
 }: {
+  projectId: string; sessionId: string;
   tier: CatalogTier;
   entries: CatalogEntry[];
   onOpenFile: (path: string) => void;
@@ -119,7 +125,7 @@ function TierSection({
       ) : (
         <ul className="project-outputs-list">
           {entries.map((entry) => (
-            <OutputRow key={entry.recordPath} entry={entry} onOpenFile={onOpenFile} />
+            <OutputRow projectId={projectId} sessionId={sessionId} key={entry.recordPath} entry={entry} onOpenFile={onOpenFile} />
           ))}
         </ul>
       )}
@@ -130,7 +136,9 @@ function TierSection({
 function OutputRow({
   entry,
   onOpenFile,
+  projectId, sessionId,
 }: {
+  projectId: string; sessionId: string;
   entry: CatalogEntry;
   onOpenFile: (path: string) => void;
 }) {
@@ -165,6 +173,7 @@ function OutputRow({
           onClick={() => onOpenFile(entry.recordPath)}
           title={entry.recordPath}
         >{t({ zh: "记录", en: "Record" })}</button>
+        <FeedbackButton target={outputTarget(projectId, sessionId, entry)} />
       </div>
     </li>
   );

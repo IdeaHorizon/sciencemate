@@ -149,3 +149,19 @@ test("本机设置弹窗里的模型管理请求永不携带 X-Project，避免�
   assert.equal(sent[6].project, "remote-project-99");
   assert.equal(client.lastModelSyncState("remote-project-99"), "legacy_defaults_only");
 });
+
+test("model concurrency updates target the selected machine even with a remote project open", async () => {
+  const sent: unknown[] = [];
+  const client = new ApiClient((async (input, init) => {
+    const headers = new Headers(init?.headers);
+    sent.push([String(input), init?.method, headers.get("X-Project"), headers.get("X-Remote-Server"), JSON.parse(String(init?.body))]);
+    return Response.json({});
+  }) as typeof fetch);
+  client.askingAbout({ project: "other-project" });
+  await client.setModelConcurrency("local", 4);
+  await client.remoteModels("server-a").setConcurrency("remote", null);
+  assert.deepEqual(sent, [
+    ["/api/v1/settings/model-backends/local/concurrency", "PUT", null, null, { capacity: 4 }],
+    ["/api/v1/settings/model-backends/remote/concurrency", "PUT", null, "server-a", { capacity: null }],
+  ]);
+});

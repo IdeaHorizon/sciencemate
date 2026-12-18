@@ -102,6 +102,7 @@ async def _settle_tree(state, proc, tree, observer, launch, kill_group, *,
     except Exception as exc:
         errors.append(f"tree_discovery_failed:{type(exc).__name__}")
     stop_argv = getattr(launch, "stop_argv", ()) if launch is not None else ()
+    stopped = False
     if launch is not None and (stop_argv or payload_status in {"timeout", "cancelled"}):
         try:
             stopped = await asyncio.to_thread(launch.terminate)
@@ -152,16 +153,18 @@ async def _settle_tree(state, proc, tree, observer, launch, kill_group, *,
     })
     if owner_action_id is not None:
         report["owner"]["action_id"] = owner_action_id
+    if scope_kind == "cgroup":
+        report["scope"]["stop_confirmed"] = stopped is True
+    if not report["cleanup_confirmed"] and scope_kind in {"observed_tree", "cgroup"}:
+        try:
+            report["scope"]["host"] = process_control.local_process_host()
+            if await asyncio.to_thread(process_control.observe_previous_exit, report):
+                report.update(cleanup_confirmed=True, remaining_pids=[], unknown_pids=[],
+                              prior_observation_errors=list(report["errors"]), errors=[],
+                              observation_source="process_tree_reobserved")
+        except Exception as exc:
+            log.warning("Could not reobserve the original process scope: %s", exc)
     if scope_kind == "observed_tree":
-        if not report["cleanup_confirmed"]:
-            try:
-                report["scope"]["host"] = process_control.local_process_host()
-                if await asyncio.to_thread(process_control.observe_previous_exit, report):
-                    report.update(cleanup_confirmed=True, remaining_pids=[], unknown_pids=[],
-                                  prior_observation_errors=list(report["errors"]), errors=[],
-                                  observation_source="process_tree_reobserved")
-            except Exception as exc:
-                log.warning("Could not reobserve the original process scope: %s", exc)
         report["observation_limits"] = [
             "A fast detached descendant that clears its marker before observation is not kernel-contained."
         ]

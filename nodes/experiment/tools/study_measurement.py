@@ -194,6 +194,19 @@ def intent(state, command, workdir):
     return {"study_launch": launch}
 
 
+def _input_problem(state, files):
+    """Report changed or unreadable evidence even when the command itself failed."""
+    for name, expected in files.items():
+        try:
+            actual = _hash(_file(state, name))
+        except (OSError, ValueError):
+            actual = None
+        if actual != expected or actual is None:
+            return {"path": name, "status": "unverifiable" if actual is None else "changed",
+                    "expected_sha256": expected, "actual_sha256": actual}
+    return None
+
+
 def terminal(state, nonce, record, observation, derived_state, exit_code):
     """Save immutable raw bytes with the physical terminal observation, even on a failed gate."""
     if not getattr(state, "task_contract_digest", None):
@@ -206,6 +219,11 @@ def terminal(state, nonce, record, observation, derived_state, exit_code):
         contract = binding["execution_contract"]
         rows = ledger.open_ledger(state).records()
         launch = next(r["study_launch"] for r in _attempts(rows) if r["nonce"] == nonce)
+        files = (contract.get("implementation") or {}).get("files") or {}
+        if problem := _input_problem(state, files):
+            reason = f"Registered study input {problem['status']}: {problem['path']}"
+            return {"study_measurement": {"conformance": "missing", "reason": reason[:300],
+                                          "input_integrity": problem}}
         if derived_state != "COMPLETED" or exit_code != 0:
             raise ValueError("Job did not complete with a verified zero exit")
         if not contract.get("verification"):
@@ -280,6 +298,8 @@ def observations(state, binding, child_id, dispatch):
             return {**result, "reason": "Incomplete, unexpected or unbound attempt"}
         end = ends[0]
         seen = end.get("study_measurement") or {}
+        if seen.get("input_integrity"):
+            return {**result, "reason": seen["reason"], "input_integrity": seen["input_integrity"]}
         if seen.get("conformance") not in ("passed", "failed"):
             return {**result, "reason": seen.get("reason") or result["reason"]}
         if end["derived_state"] != "COMPLETED" or end.get("exit_code") != 0:

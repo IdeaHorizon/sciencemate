@@ -20,10 +20,81 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from app.services import credential_key
+
+
+def test_backend_tests_never_contact_the_host_keychain(monkeypatch, tmp_path) -> None:
+    """即使能找到 security，普通测试也只能用本条测试的数据目录。"""
+    def forbidden(*args, **kwargs):
+        pytest.fail("普通测试不应调用系统钥匙串")
+
+    monkeypatch.setattr(credential_key.settings, "profile", "personal")
+    monkeypatch.setattr(credential_key.shutil, "which", lambda _name: "/usr/bin/security")
+    monkeypatch.setattr(credential_key.subprocess, "run", forbidden)
+
+    assert credential_key.where_the_key_lives() == "(not created yet)"
+    key = credential_key.master_key()
+    assert (tmp_path / "data" / "credential.key").is_file()
+    assert credential_key.master_key() == key
+
+
+def test_a_separately_started_backend_inherits_keychain_isolation() -> None:
+    """独立启动的后端不会继承当前解释器里的 monkeypatch。"""
+    subprocess.run(
+        [sys.executable, "-c", """
+from app.services import credential_key
+credential_key.shutil.which = lambda name: "/usr/bin/security"
+if credential_key._keychain_is_available():
+    raise RuntimeError("The backend subprocess can reach the host keychain")
+"""],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )
+
+
+@pytest.mark.parametrize("status, output", [(1, ""), (0, "  \n")])
+def test_no_default_keychain_never_starts_an_interactive_write(
+    monkeypatch, tmp_path, status, output,
+) -> None:
+    commands = []
+
+    def run(argv, **kwargs):
+        commands.append(argv[1])
+        if argv[1] == "find-generic-password":
+            return subprocess.CompletedProcess(argv, 44, "")
+        assert argv == ["security", "default-keychain", "-d", "user"]
+        return subprocess.CompletedProcess(argv, status, output)
+
+    monkeypatch.setattr(credential_key.settings, "profile", "personal")
+    monkeypatch.setattr(credential_key.subprocess, "run", run)
+    monkeypatch.setattr(credential_key, "_keychain_is_available", lambda: True)
+
+    credential_key.master_key()
+    assert commands == ["find-generic-password", "default-keychain"]
+    assert (tmp_path / "data" / "credential.key").is_file()
+
+
+def test_a_default_keychain_still_receives_new_keys(monkeypatch, tmp_path) -> None:
+    commands = []
+
+    def run(argv, **kwargs):
+        commands.append(argv[1])
+        if argv[1] == "find-generic-password":
+            return subprocess.CompletedProcess(argv, 44, "")
+        return subprocess.CompletedProcess(argv, 0, '    "/test/login.keychain-db"\n')
+
+    monkeypatch.setattr(credential_key.settings, "profile", "personal")
+    monkeypatch.setattr(credential_key.subprocess, "run", run)
+    monkeypatch.setattr(credential_key.shutil, "which", lambda _name: "/usr/bin/security")
+    monkeypatch.delenv("SCIENCEMATE_TEST_DISABLE_KEYCHAIN")
+    credential_key.master_key()
+    assert commands == ["find-generic-password", "default-keychain", "add-generic-password"]
+    assert not (tmp_path / "data" / "credential.key").exists()
 
 
 def _the_keychain_hangs(*_args, **_kwargs):
@@ -39,7 +110,7 @@ def _the_keychain_vanished(*_args, **_kwargs):
 def test_a_key_is_still_minted(monkeypatch, tmp_path, failure) -> None:
     """钥匙串卡住/消失 → 照样拿得到一把密钥，并且它落在文件上。"""
     monkeypatch.setattr(credential_key.settings, "platform_data_root", str(tmp_path))
-    monkeypatch.setattr(credential_key.shutil, "which", lambda _name: "/usr/bin/security")
+    monkeypatch.setattr(credential_key, "_keychain_is_available", lambda: True)
     monkeypatch.setattr(credential_key.subprocess, "run", failure)
 
     key = credential_key.master_key()
@@ -57,7 +128,7 @@ def test_the_same_key_comes_back(monkeypatch, tmp_path, failure) -> None:
     因为它安安静静。
     """
     monkeypatch.setattr(credential_key.settings, "platform_data_root", str(tmp_path))
-    monkeypatch.setattr(credential_key.shutil, "which", lambda _name: "/usr/bin/security")
+    monkeypatch.setattr(credential_key, "_keychain_is_available", lambda: True)
     monkeypatch.setattr(credential_key.subprocess, "run", failure)
 
     assert credential_key.master_key() == credential_key.master_key()
@@ -66,12 +137,12 @@ def test_the_same_key_comes_back(monkeypatch, tmp_path, failure) -> None:
 def test_it_says_where_the_key_actually_lives(monkeypatch, tmp_path) -> None:
     """`where_the_key_lives()` 不许假装用了钥匙串。"""
     monkeypatch.setattr(credential_key.settings, "platform_data_root", str(tmp_path))
-    monkeypatch.setattr(credential_key.shutil, "which", lambda _name: "/usr/bin/security")
+    monkeypatch.setattr(credential_key, "_keychain_is_available", lambda: True)
     monkeypatch.setattr(credential_key.subprocess, "run", _the_keychain_hangs)
 
     credential_key.master_key()
-    assert str(tmp_path) in credential_key.where_the_key_lives()
-    assert "keychain" not in credential_key.where_the_key_lives().lower()
+    # 临时目录名也可能包含 keychain，直接核对实际文件路径和权限。
+    assert credential_key.where_the_key_lives() == f"{tmp_path / 'credential.key'} (0600)"
 
 
 def test_the_wait_is_short_enough_to_be_a_save_button(monkeypatch) -> None:
@@ -93,7 +164,6 @@ def test_every_keychain_call_goes_through_the_one_that_catches(monkeypatch, tmp_
     必须表现为"钥匙串用不了"。哪条路绕过去了，这里就看得见。
     """
     monkeypatch.setattr(credential_key.settings, "platform_data_root", str(tmp_path))
-    monkeypatch.setattr(credential_key.shutil, "which", lambda _name: "/usr/bin/security")
     monkeypatch.setattr(credential_key, "_ask_the_keychain", lambda _argv: None)
 
     assert credential_key._keychain_read() is None

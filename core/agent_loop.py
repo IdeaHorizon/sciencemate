@@ -240,13 +240,21 @@ def _inject_notice(state, messages: list, *, turn: int, source: str,
     transcript 重建不出请求，注入类事故只能靠抓真请求取证。"""
     from core.llm import framework_notice
     message = framework_notice(text)
-    if source == "progress_breaker_warn":
-        from core.context_lifecycle import _slot
-        message.context_slot = "progress_warning"
-        messages[:] = [m for m in messages if _slot(m) != message.context_slot]
+    slots = {
+        "progress_breaker_warn": "progress_warning",
+        "truncation_recovery": "truncation_recovery",
+        "delegation_adjusted": "delegation_direction",
+        "delegation_guidance": "delegation_direction",
+    }
+    message.context_slot = slots.get(source)
     messages.append(message)
     state.append_transcript(
         "framework_notice_injected", turn=turn, source=source, text=text)
+    if message.context_slot:
+        from core.context_lifecycle import _slot
+        from core.conversation_store import render_context_change
+        retained = [m for m in messages if m is message or _slot(m) != message.context_slot]
+        render_context_change(state, messages, retained, turn=turn, source=source)
 
 
 #: 并行预执行的并发上限（CC 的合批上限是 10；科研工具多为网络/盘 IO，6 够用
@@ -412,6 +420,7 @@ _TERMINAL_CAUSES: dict[str, tuple[str, str]] = {
     "hook_terminal_failed":    (TERMINAL_FAILURE, "failed"),
     "provider_void":           (TERMINAL_FAILURE, "void"),
     "provider_protocol":       (TERMINAL_FAILURE, "incomplete"),
+    "memory_output_violation": (TERMINAL_FAILURE, "incomplete"),
     "output_limit":            (TERMINAL_FAILURE, "incomplete"),
     "pause_event":             (TERMINAL_SUSPENDED, "paused"),
     "completion_suspended":    (TERMINAL_SUSPENDED, "suspended"),
@@ -809,6 +818,9 @@ async def _run_loop_body(
         coordinator_tools.describe_delegations(tool_schemas, state, compact=coordinator)
     if coordinator:
         from core import remote_resources
+        # Discovery must reflect this run's filtered schemas, even for a
+        # harness narrowed dynamically from the on-disk coordinator.
+        state.hook_state["_coordinator_granted_tools"] = [t.name for t in tools_for_node]
         all_schemas = tool_schemas
         bound_resources = await remote_resources.bound_resources(state)
         tool_schemas = coordinator_tools.mounted(all_schemas, state.hook_state.get("_coordinator_tool_groups", ()), bound_resources)
@@ -863,13 +875,15 @@ async def _run_loop_body(
     from . import read_progress
 
     progress = ProgressBreaker()
-    # issue #223：截断恢复的 per-run 计数。截断 + 无 tool_calls 不是终止信号，
-    # 是"这一轮白跑了" —— 有界重试，用尽才走终止路径。
+    # Retries belong to one interrupted step. A later, independent step must
+    # not inherit an exhausted retry allowance or a larger output reservation.
     _truncation_retries = 0
+    _empty_under_pressure = False
     #: 连续「撞上限 + 零工具调用 + 输出已退化成复读」的轮数。
     #: 与 _truncation_retries 分开数：那个数的是"给了几次机会"，
     #: 这个数的是"确认坏掉了几轮" —— 后者才是停机依据。
     _degenerate_truncations = 0
+    memory_repair_attempted = False
     # 空轮（回滚重试）的 per-run 计数；任何有产出的一轮清零。
     # 陈旧标记先清：上一次 run_loop 的 _void_turn_final 不许污染本次 status。
     _void_retries = 0
@@ -1154,7 +1168,10 @@ async def _run_loop_body(
         final_result = _hook_terminal_result(harness, state, messages, turn, all_tool_calls)
         if final_result is not None:
             break
-        from .context_lifecycle import prepare_request_client
+        from .context_lifecycle import prepare_request_client, refocus_history
+        if state.hook_state.pop("_refocus_after_stall", False):
+            refocus_history(harness, state, messages, turn=turn, reason="stalled_revision",
+                            output_tokens=_output_budget)
         request_llm, compacted = await prepare_request_client(
             harness, state, messages, llm, turn=turn, output_tokens=_output_budget)
         if compacted:
@@ -1315,6 +1332,9 @@ async def _run_loop_body(
             state.append_transcript(
                 "turn_transition", turn=turn, reason="context_overflow_rolled_back")
             continue
+        from core.continuity_memory import observe_model
+
+        observe_model(state, response)
         # Provider IDs are opaque aliases. They cannot close a different,
         # still-unconfirmed call, including another call in this same response.
         from uuid import uuid4
@@ -1432,19 +1452,38 @@ async def _run_loop_body(
         # finish_reason='length' = 撞到 max_output_tokens 被砍。回复 / tool args
         # 半截 → 用户视角看到"回答没说完"。打 warning + 写 transcript event
         # 让 dogfood 能直接 grep 而不是肉眼盯。
+        empty_limit = (response.finish_reason == "length" and not response.tool_calls
+                       and not (response.content or "").strip())
+        if not empty_limit:
+            _empty_under_pressure = False
+        if response.finish_reason != "length":
+            _degenerate_truncations = 0
         if response.finish_reason == "length":
             log.warning(
-                "⚠️ turn %d 撞到 max_output_tokens=%d 被截断（node=%s）。"
-                "考虑调高 harness.context_config.max_output_tokens。",
-                turn, harness.max_output_tokens, harness.node_type,
+                "turn %d 输出被截断，请求上限 %d（node=%s）。",
+                turn, _send_output_budget, harness.node_type,
             )
             _usage = response.usage or {}
+            from core.progress_breaker import is_degenerate_repetition
+            details = _usage.get("completion_tokens_details")
+            reasoning_tokens = (
+                details.get("reasoning_tokens") if isinstance(details, dict) else None
+            )
+            if type(reasoning_tokens) is not int:
+                reasoning_tokens = _usage.get("reasoning_tokens")
+            # Only an aggregate signal. Never show internal text to the caller
+            # or treat a repetitive reasoning trace as a terminal verdict.
+            reasoning_repetitive = empty_limit and is_degenerate_repetition(
+                response.reasoning_content)
             state.append_transcript(
                 "llm_truncated", turn=turn,
                 max_output_tokens=_send_output_budget,
                 configured_max_output_tokens=harness.max_output_tokens,
                 completion_tokens=_usage.get("completion_tokens"),
-                reasoning_tokens=_usage.get("reasoning_tokens"),
+                reasoning_tokens=reasoning_tokens,
+                reasoning_repetitive=reasoning_repetitive,
+                prompt_tokens=_usage.get("prompt_tokens"),
+                provider_output_counts=getattr(response, "provider_output_counts", None),
                 # 这两个是判断"这一轮到底有没有产出"的依据 —— 全 0 说明预算
                 # 烧光却什么也没吐出来，那才是需要抬预算的场景。
                 content_chars=len(response.content or ""),
@@ -1474,7 +1513,6 @@ async def _run_loop_body(
             # progress_breaker 里的实测分布）：复读的尾部压缩比 ≤0.05，正常
             # 收尾的 ≥0.17。
             from core.progress_breaker import (
-                is_degenerate_repetition,
                 should_not_raise_budget,
                 tail_repetition_ratio,
             )
@@ -1522,7 +1560,13 @@ async def _run_loop_body(
                 _prev_budget = _output_budget
                 # 但只在"内容写不下"时才加。已经在复读了还加预算，等于花钱
                 # 买更长的复读（实测 16,384 → 32,768 就是这么来的）。
-                if should_not_raise_budget(response.content):
+                # Small prompts may genuinely need more reasoning tokens. After
+                # a large or reduced prompt, avoid funding the same empty retry.
+                if reasoning_repetitive:
+                    log.warning("turn %d 推理输出高度重复，收窄历史并保留当前输出额度", turn)
+                elif empty_limit and _empty_under_pressure:
+                    log.warning("turn %d 连续截断且没有可见输出，保留现有预算", turn)
+                elif should_not_raise_budget(response.content):
                     log.warning(
                         "turn %d 输出尾部压缩比 %.4f（疑似复读）—— 不抬输出预算。",
                         turn, _tail_ratio,
@@ -1533,15 +1577,10 @@ async def _run_loop_body(
                 _inject_notice(state, messages, turn=turn,
                                source="truncation_recovery",
                                text=(
-                        f"⚠️ 你上一轮的输出撞到 token 上限（{_prev_budget}）被截断，"
-                        f"且没有发出任何工具调用 —— 那一轮等于白跑。\n"
-                        # 别在这里说假话：没抬预算时写"已提高到 X"，模型会按
-                        # 一个不存在的额度规划输出，下一轮照样撞顶。
-                        + (f"**本轮上限已提高到 {_output_budget}**，但更可能的问题是"
-                           f"你想一次输出太多东西。\n\n"
-                           if _output_budget > _prev_budget else
-                           f"**上限没有提高（仍是 {_output_budget}）** —— 你上一轮的输出"
-                           f"在不断重复同一句话，多给预算只会得到更长的重复。\n\n") +
+                        f"上一轮输出撞到 token 上限（{_send_output_budget}）被截断，"
+                        "未发出工具调用。\n"
+                        + ("未收到可见正文。保留已确认的操作，从当前状态做一个可验证的小步骤。\n\n"
+                           if empty_limit else "请压缩本轮输出，优先解决一个具体问题。\n\n") +
                         "**不要复述**上面注入过的计划/状态/提醒文本（plan_reminder、"
                         "build 状态、engineering_control 之类是给你看的控制信息，"
                         "不是要你输出的内容），复述它们只会再次撞上限。\n\n"
@@ -1551,10 +1590,17 @@ async def _run_loop_body(
                         "  • 要么用不超过 100 字说明你卡在哪、需要什么才能继续。\n"
                         "禁止长篇复盘。"
                     ))
+                reduced = (empty_limit or _degenerate) and refocus_history(
+                    harness, state, messages, turn=turn, output_tokens=_output_budget,
+                    reason="zero_output_truncation" if empty_limit else "repeated_output")
+                _empty_under_pressure = empty_limit and (
+                    reduced or _local_prompt_est >= _send_output_budget
+                )
                 state.append_transcript(
                     "llm_truncation_recovery_injected", turn=turn,
                     attempt=_truncation_retries, max_attempts=_TRUNCATION_RETRIES,
                     budget_before=_prev_budget, budget_after=_output_budget,
+                    empty_limit=empty_limit, history_reduced=reduced,
                 )
                 state.append_transcript(
                     "turn_transition", turn=turn, reason="truncation_recovery")
@@ -1648,6 +1694,23 @@ async def _run_loop_body(
         # LLM 不再调工具 → loop 结束
         if not response.tool_calls:
             final_text = response.content or ""
+
+            # A supported JSON contract is checked against the actual result,
+            # including the one-turn exception. Keep this retry local to the run.
+            if coordinator and final_text.strip():
+                from core.memory_contract import final_output_issue
+                issue = final_output_issue(state, final_text, repairing=memory_repair_attempted)
+                if issue:
+                    if not memory_repair_attempted and turn < _max_turns:
+                        memory_repair_attempted = True
+                        _inject_notice(state, messages, turn=turn, source="memory_output", text=issue)
+                        state.append_transcript("turn_transition", turn=turn, reason="memory_output_repair")
+                        continue
+                    final_result = LoopResult(
+                        max_turns=_max_turns, final_text=issue, turns=turn,
+                        tool_calls=all_tool_calls, messages=messages, status="incomplete",
+                        terminal_cause="memory_output_violation")
+                    break
 
             # ── 收尾闸（v2.1）─────────────────────────────────────────────
             # 节点声明的强制自检必须**真的跑过**才准收尾。实测（E2E 2026-08-07）：
@@ -1824,6 +1887,7 @@ async def _run_loop_body(
 
         # ── (4) 调度每个 tool call ────────────────────────────────────
         _void_retries = 0            # 有产出的一轮 → 空轮计数清零
+        recovered_action = False
         ctx.tool_call_records = []   # 本 turn 的工具调用记录（给 on_turn_end 用）
         _malformed_this_turn: list[str] = []   # #184：本 turn args 崩坏的工具名
         paused_at_call: dict | None = None  # 设为非 None 时 = 本 turn 触发了 pause
@@ -1882,7 +1946,7 @@ async def _run_loop_body(
                     _view = _ctx_view.get(state)
                     _looping = _view is None or _view.is_live(tool_name, args)
                     _cached = _tool_cache.lookup(state, tool_name, args,
-                                                 is_live=_looping)
+                                                 is_live=_looping, delivered=delivered)
                     _executed_for_real = _cached is None
                     if _cached is not None:
                         result = _cached
@@ -1940,6 +2004,18 @@ async def _run_loop_body(
                       "execution_id": f"{call['id']}:{getattr(state, '_tool_dispatches', {}).get(call['id'], '')}"}
             all_tool_calls.append(record)
             ctx.tool_call_records.append(record)
+            if (_truncation_retries and _executed_for_real and tool_name != "write_scratchpad"
+                    and isinstance(result, dict) and result.get("status") == "success"):
+                reads, repeats = read_progress.read_counts(state, [record], delivered)
+                # A bare status, a directory listing or a cached pointer does
+                # not show that the interrupted work actually resumed.
+                new_evidence = result.get("_source_observations") or (
+                    result.get("historical")
+                    and (result.get("content") or result.get("record_page")))
+                if reads:
+                    recovered_action |= bool(new_evidence) and not repeats
+                elif len(result) > 1:
+                    recovered_action = True
             messages.append(LLMMessage(
                 role="tool",
                 tool_call_id=call["id"],
@@ -2003,6 +2079,16 @@ async def _run_loop_body(
                 turn=turn, all_tool_calls=all_tool_calls, max_turns=_max_turns,
             )
 
+        if recovered_action:
+            state.append_transcript("llm_truncation_recovered", turn=turn,
+                                    attempts=_truncation_retries)
+            _truncation_retries = 0
+            _output_budget = harness.max_output_tokens
+            _empty_under_pressure = False
+            render_context_change(
+                state, messages, [m for m in messages if m.context_slot != "truncation_recovery"],
+                turn=turn, source="truncation_recovered")
+
         # All tool protocol pairs are closed before a recall can take effect.
         if final_result := apply_direction(turn):
             break
@@ -2033,6 +2119,7 @@ async def _run_loop_body(
                            text=_decision.diagnosis)
 
         # ── (5) on_turn_end hooks 注入 ────────────────────────────────
+        ctx.delivered_reads = delivered or ()
         post_msgs = await loop_hooks.run_on_turn_end(hooks, ctx)
         if post_msgs:
             for m in post_msgs:

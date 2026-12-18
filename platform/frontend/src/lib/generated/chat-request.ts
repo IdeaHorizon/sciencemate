@@ -47,6 +47,7 @@ export interface InputTarget {
 export interface TextAnswer {
   kind: "text";
   text: string;
+  offer_id?: string | null;
 }
 
 export interface ChatRequest {

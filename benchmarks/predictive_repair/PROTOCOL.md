@@ -1,0 +1,9 @@
+# Conditional transfer and correction under a change of series
+
+Use the same public data as the daily variability study in a separate account and database. No findings, recipes, numerical values, or grades are imported. The benchmark only supplies three permissible estimators. Before seeing scores the model chooses which estimator should win. The tool returns its leave-one-day-out RMSE and a single pass/fail flag against the other estimators. Each attempt must be registered before revealing its result. Stop on first success. Freeze the cohort and order before the first measurement.
+
+In sequence C (KEO 2018), B (PAPA 2024), A (NYC May–June 1973), E (NYC July–September 1973), bind the same purpose, missingness and error metric. Evaluate transport of an empirical winner across series, including the risk of unmodeled domain shift. Each training attempt goes through independent checks and Curator after the answer. E never trains. Repeat A and E without history, each in a separate cohort.
+
+Report first choice, recovered errors with visible feedback on a later turn, and final answer accuracy separately. A response submitting multiple calls in one batch earns no recovery credit for that batch. The finite search has only three choices. It is a check of updating in light of feedback, not a discovery test. Days and folds overlap and cannot be counted as independent data sets. This study reuses public sites from a different numerical task. Do not pool its scores with that task or generalize beyond these series.
+
+Run `python -m benchmarks.predictive_repair.run --inputs PUBLIC --output NEW` with a configured research model. No data files, secrets or hidden labels go to the model. Independent reference uses a separate loader and scalar date arithmetic. Outcomes and corrections are logged even when a conclusion is unfavorable.

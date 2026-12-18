@@ -1,5 +1,4 @@
 import hashlib
-import json
 from types import SimpleNamespace
 
 import httpx
@@ -12,10 +11,37 @@ from nodes.literature.tools.literature_catalog import upsert_paper
 from shared.contrib import paper_image_policy as policy
 
 
+def test_malformed_image_url_leaves_other_records_processable():
+    assert policy.image_url_rejection_reason("https://[broken", paper_doi="10.1234/owner") == "malformed_image_url"
+
+
+@pytest.mark.parametrize(("url", "reason"), [
+    ("https://arxiv.org/static/base/2.0/images/funders/new-foundation.png", "website_brand_asset"),
+    ("https://static.ws.126.net/app/include/common_nav/images/new-app-code.jpg", "website_ui_asset"),
+    ("https://nurimedia-upload.s3.ap-northeast-2.amazonaws.com/service/banner/next.webp", "website_advertisement"),
+    ("https://www.university.test/_upload/tpl/12/template/images/list_banner.jpg", "website_brand_asset"),
+    ("https://static.leiphone.com/uploads/new/banner/new-ad.jpeg", "website_advertisement"),
+    ("https://arxiv.org/html/2611.12345v1/figures/funders.png", ""),
+    ("https://static.ws.126.net/paper/qr-code-experiment.jpg", ""),
+    ("https://imgqn.smm.cn/production/admin/company/different.jpg", ""),
+    ("https://www.nanoge.org/static/abstracts/experiment", ""),
+    ("https://www.nanoge.org/static/events/other-image", ""),
+])
+def test_article_image_policy_scopes_site_decoration_to_its_published_location(url, reason):
+    assert policy.image_url_rejection_reason(url) == reason
+
+
+def test_archived_logo_is_recognized_even_when_its_url_was_lost():
+    logo = {"sha256": "664c4085fc1111ba14efbc65c3b09ed81190509c81954afe321bbe495e8f270f"}
+    assert policy.image_record_needs_replacement(logo)
+    assert not policy.image_record_needs_replacement({"status": "generated", "remote_attempt": logo})
+    assert not policy.image_record_needs_replacement({"status": "unavailable", **logo})
+
+
 @pytest.mark.asyncio
 async def test_proxy_rejects_known_ui_url_before_reading_memory_cache():
     url = "https://openalex.org/brand-assets/openalex-mark-square.png"
-    image_proxy._cache[url] = (b"cached bad image", "image/png")
+    image_proxy._cache[url] = (b"cached bad image", "image/png", url)
     try:
         with pytest.raises(image_proxy.ImageUnavailable, match="website_brand_asset"):
             await image_proxy.fetch(url)
@@ -39,23 +65,54 @@ async def test_proxy_rejects_known_image_bytes_on_new_host(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked", [True, False])
+async def test_redirected_figure_remains_scoped_to_its_article_on_cache_hit(monkeypatch):
+    alias = "https://publisher.test/figure.png"
+    cdn = "https://media.springernature.com/full/springer-static/image/art%3A10.1234%2Fowner/MediaObjects/fig1.png"
+    requested = []
+
+    def serve(request):
+        requested.append(str(request.url))
+        if str(request.url) == alias:
+            return httpx.Response(302, headers={"Location": cdn})
+        return httpx.Response(200, content=b"figure", headers={"Content-Type": "image/png"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(image_proxy.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(serve), **kw))
+    image_proxy.clear_cache()
+    try:
+        with pytest.raises(image_proxy.ImageUnavailable, match="foreign_article_image"):
+            await image_proxy.fetch(alias, paper_doi="10.1234/other")
+        assert await image_proxy.fetch(alias, paper_doi="10.1234/owner") == (b"figure", "image/png")
+        with pytest.raises(image_proxy.ImageUnavailable, match="foreign_article_image"):
+            await image_proxy.fetch(alias, paper_doi="10.1234/other")
+        assert requested == [alias, cdn, alias, cdn]
+    finally:
+        image_proxy.clear_cache()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("url", "blocked"), [
+    ("https://captcha.perfdrive.com/captcha-public/images/ss_captcha.png", True),
+    ("https://publisher.test/fig1.png", False),
+    ("https://arxiv.org/static/base/1.0.1/images/funders/simons-foundation.png", True),
+    ("https://media.springernature.com/lw685/springer-static/image/art%3A10.1234%2Fother/MediaObjects/fig1.png", True),
+    ("https://media.springernature.com/lw685/springer-static/image/art%3A10.1234%2Fcheck/MediaObjects/fig1.png", False),
+])
 async def test_local_catalog_filters_ui_asset_but_keeps_real_figures(
-    tmp_path, monkeypatch, blocked,
+    tmp_path, monkeypatch, url, blocked,
 ):
     figure = tmp_path / "paper" / "figure.png"
     figure.parent.mkdir()
     Image.new("RGB", (300, 180), "red").save(figure)
     upsert_paper(tmp_path, {
-        "doi": "10.1/check", "title": "Real paper",
+        "doi": "10.1234/check", "title": "Real paper",
         "image": {
             "path": str(figure), "status": "available",
-            "url": ("https://captcha.perfdrive.com/captcha-public/images/ss_captcha.png"
-                    if blocked else "https://publisher.test/fig1.png"),
+            "url": url,
         },
     })
     monkeypatch.setattr(feed, "literature_papers_root", lambda: tmp_path)
-    item = SimpleNamespace(extra={"doi": "10.1/check"}, url="https://doi.org/10.1/check")
+    item = SimpleNamespace(extra={}, canonical_key="doi:10.1234/check", url="https://publisher.test/article")
     assert feed._local_literature_figure(item) == (None if blocked else figure)
 
 
@@ -76,3 +133,31 @@ async def test_rejected_catalog_and_remote_image_fall_back_to_generated_cover(tm
     response = await feed.get_item_image("item", user=SimpleNamespace(), db=DB())
     assert response.media_type == "image/svg+xml"
     assert b"Real paper" in response.body
+
+
+@pytest.mark.asyncio
+async def test_funder_image_falls_back_to_cached_journal_cover(monkeypatch, tmp_path):
+    funder = "https://arxiv.org/static/base/1.0.1/images/funders/simons-foundation.png"
+    figure = tmp_path / "old-paper-figure.png"
+    Image.new("RGB", (336, 96), "white").save(figure)
+    doi = "10.1234/experiment"
+    upsert_paper(tmp_path, {
+        "doi": doi, "title": "Battery experiment",
+        "image": {"status": "available", "url": funder, "path": str(figure)},
+    })
+    item = SimpleNamespace(
+        id="battery", extra={"doi": doi}, url="https://doi.org/" + doi,
+        title="Battery experiment", image_url=funder, venue="Battery Journal", domains=[], source_id=None,
+    )
+
+    class DB:
+        async def scalar(self, statement):
+            return item
+
+    monkeypatch.setattr(feed, "literature_papers_root", lambda: tmp_path)
+    monkeypatch.setattr(feed, "_visible_clause", lambda user: True)
+    monkeypatch.setattr(feed.thumbnail, "cache_path", lambda item_id: tmp_path / "no-pdf.png")
+    monkeypatch.setattr(feed.journal_covers, "get_or_schedule", lambda item: ((b"journal cover", "image/jpeg"), False))
+    response = await feed.get_item_image(item.id, user=SimpleNamespace(), db=DB())
+    assert response.headers["X-Feed-Image-Kind"] == "journal_cover"
+    assert response.body == b"journal cover"

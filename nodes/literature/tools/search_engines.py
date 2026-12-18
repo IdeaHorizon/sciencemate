@@ -2114,9 +2114,7 @@ class SearchManager:
         会让边界外的测试跟着漂。缺省按 "full" 处理，直接调本方法的旧调用方行为不变。
         """
         crossref_query_mode = getattr(self, "_crossref_query_mode", "full")
-        from .config import S2_FALLBACK_CROSSREF_MULTIPLIER
         results = []
-        s2_failed = False
         # 每次远程检索独立记录各引擎的请求状态，避免把“失败”伪装成“零匹配”。
         self._last_search_diagnostics = {}
         attempted: set[str] = set()
@@ -2197,10 +2195,6 @@ class SearchManager:
                 for paper in title_result:
                     paper.metadata_provenance["crossref_query_mode"] = "title"
                 by_source["crossref_title"] = title_result
-            s2_result = by_source.get("semantic_scholar", [])
-            if isinstance(s2_result, Exception) or (isinstance(s2_result, list) and len(s2_result) == 0):
-                s2_failed = True
-            
             for r in all_results:
                 if isinstance(r, list):
                     results.extend(r)
@@ -2231,20 +2225,9 @@ class SearchManager:
                 await asyncio.gather(*fill_tasks)
                 attempted.add("crossref")   # 真打了就如实记进审计
             
-            # S2 挂了的补偿检索：**只能用白名单内的源**。原来无条件拿 crossref +
-            # openalex 补偿，等于给被禁用的源发真实请求、并把它们的结果写进 papers.db
-            # —— 下次别的调用从本地索引又把这些禁用源捞出来（issue #230 的二级传播路径）。
-            if s2_failed and "semantic_scholar" in enabled_sources:
-                comp_engines = {}
-                if "crossref" in enabled_sources:
-                    comp_engines["crossref"] = crossref
-                if "openalex" in enabled_sources:
-                    comp_engines["openalex"] = openalex
-                if comp_engines:
-                    asyncio.create_task(
-                        self._run_compensation(comp_engines, query, cr_n, oa_n)
-                    )
-
+            # All enabled sources were already queried above. Only search_all
+            # owns persistence. A detached retry with these engines would run
+            # after the client closes and bypass persist_results=False.
             print(f"  [SearchManager] 远程检索: {len(results)} 篇, 去重后: {len(deduped)} 篇")
             # 出口再兜一层：引擎万一给错 source（笔误 / 新引擎复制粘贴），也不放过去
             deduped, _remote_dropped = filter_papers_by_sources(deduped, enabled_sources)
@@ -2555,42 +2538,3 @@ class SearchManager:
                                 p.venue = pub
         except Exception:
             pass
-
-    def _generate_query_variants_simple(self, query: str) -> list[str]:
-        """简单查询变体生成（替代不小心被删除的 _generate_query_variants）"""
-        words = query.split()
-        if len(words) <= 3:
-            return [query]
-        return [query, " ".join(words[:3])] if len(words) > 3 else [query]
-
-    async def _run_compensation(self, comp_engines: dict, query, cr_n, oa_n):
-        """S2 失败时的后台补偿检索（结果只沉淀进本地索引，不进本次返回）。
-
-        comp_engines 由调用方按白名单过滤后传入（{'crossref': engine, ...}）：
-        补偿不是"绕过白名单去别的源捞"的后门 —— 禁用的源既不发请求，也不许写进 papers.db。
-        """
-        try:
-            from .config import S2_FALLBACK_CROSSREF_MULTIPLIER
-            variants = self._generate_query_variants_simple(query)
-            for variant in variants[:2]:
-                comp_tasks = []
-                if "crossref" in comp_engines:
-                    comp_tasks.append(self._safe_search(
-                        comp_engines["crossref"], variant,
-                        cr_n * S2_FALLBACK_CROSSREF_MULTIPLIER // 2, "CrossRef-comp",
-                    ))
-                if "openalex" in comp_engines:
-                    comp_tasks.append(self._safe_search(
-                        comp_engines["openalex"], variant, oa_n // 2, "OpenAlex-comp",
-                    ))
-                if not comp_tasks:
-                    return
-                comp_results = await asyncio.gather(*comp_tasks, return_exceptions=True)
-                for r in comp_results:
-                    if isinstance(r, list) and self.local_index:
-                        allowed, _ = filter_papers_by_sources(r, set(comp_engines))
-                        if allowed:
-                            self.local_index.add_papers(allowed, query)
-                break
-        except Exception as e:
-            print(f"  [Compensation] 补偿搜索失败: {e}")

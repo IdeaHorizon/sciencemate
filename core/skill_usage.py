@@ -1,6 +1,7 @@
 """Skill usage 跟踪（独立于 KB audit）。
 
-`skill_usage.jsonl` 在 org 层（跨项目共享 usage 统计），每条形如：
+项目自报使用记录按工作区隔离，旧版无项目模式保留组织目录。
+记录含 family_id、revision 和 kind=self_report。示例
   {
     skill_name: "openfoam_debug",
     used_at: ISO,
@@ -12,7 +13,7 @@
   }
 
 用途：
-  - Mode 2 dreaming 用它算 skill 的 success rate / 半年没用过的 skill
+  - 仅用于分析自报情况，不能代替产物或独立验证回执
   - skill_usage_stats 工具暴露给 user / orchestrator
   - 跟 KB audit 完全分开 —— skill 不是 KB entity
 """
@@ -22,7 +23,6 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 
 def _now() -> str:
@@ -37,7 +37,12 @@ def _org_root() -> Path:
     return org
 
 
-def _usage_path() -> Path:
+def _usage_path(state=None) -> Path:
+    if state is not None and getattr(state, "project_id", None):
+        from core.skill_governance import _root
+        folder = _root(state)
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / "skill_usage.jsonl"
     return _org_root() / "skill_usage.jsonl"
 
 
@@ -49,12 +54,18 @@ def record_usage(
     outcome: str = "success",
     applied_during: str | None = None,
     reasoning: str = "",
+    family_id: str = "",
+    revision: str = "",
+    state=None,
 ) -> dict:
     """记录一次 skill 使用。outcome ∈ {success / failure / partial}。"""
     if outcome not in ("success", "failure", "partial"):
         raise ValueError(f"outcome 必须 success/failure/partial，got {outcome!r}")
     record = {
         "skill_name": skill_name,
+        "family_id": family_id,
+        "revision": revision,
+        "kind": "self_report",
         "used_at": _now(),
         "used_by_run_id": used_by_run_id,
         "used_by_node": used_by_node,
@@ -62,16 +73,16 @@ def record_usage(
         "applied_during": applied_during,
         "reasoning": reasoning,
     }
-    path = _usage_path()
+    path = _usage_path(state)
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
     return record
 
 
 def get_usage(skill_name: str | None = None,
-               limit: int | None = None) -> list[dict]:
+               limit: int | None = None, *, state=None, revision: str | None = None) -> list[dict]:
     """读 usage log。skill_name=None 返回全部。"""
-    path = _usage_path()
+    path = _usage_path(state)
     if not path.exists():
         return []
     out: list[dict] = []
@@ -85,15 +96,17 @@ def get_usage(skill_name: str | None = None,
             continue
         if skill_name and r.get("skill_name") != skill_name:
             continue
+        if revision and r.get("revision") != revision:
+            continue
         out.append(r)
     if limit:
         out = out[-limit:]
     return out
 
 
-def usage_stats(skill_name: str) -> dict:
+def usage_stats(skill_name: str, *, state=None, revision: str | None = None) -> dict:
     """返回该 skill 的聚合统计：使用次数 / 成功率 / 最近使用时间 / 等。"""
-    usages = get_usage(skill_name)
+    usages = get_usage(skill_name, state=state, revision=revision)
     n = len(usages)
     if n == 0:
         return {"skill_name": skill_name, "usage_count": 0}
@@ -103,6 +116,8 @@ def usage_stats(skill_name: str) -> dict:
     return {
         "skill_name": skill_name,
         "usage_count": n,
+        "kind": "self_report",
+        "revision": revision,
         "success_count": n_success,
         "failure_count": n_failure,
         "partial_count": n_partial,
@@ -112,10 +127,10 @@ def usage_stats(skill_name: str) -> dict:
     }
 
 
-def all_skill_stats() -> dict[str, dict]:
+def all_skill_stats(*, state=None) -> dict[str, dict]:
     """所有有过 usage 记录的 skill 的统计。"""
-    all_records = get_usage()
+    all_records = get_usage(state=state)
     by_skill: dict[str, list[dict]] = {}
     for r in all_records:
         by_skill.setdefault(r.get("skill_name", "?"), []).append(r)
-    return {name: usage_stats(name) for name in by_skill}
+    return {name: usage_stats(name, state=state) for name in by_skill}

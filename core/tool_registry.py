@@ -705,7 +705,16 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
     # 每工具每 run 只附一次：教训念第二遍不产生价值，只挤占上下文。
     try:
         from core import memory as _memory
-        signature = [(e.entry_id, e.revision) for e in _memory.manual_entries(state) if tool_name in e.tools]
+        addressed = [e for e in _memory.manual_entries(state) if tool_name in e.tools]
+        if addressed and isinstance(result, dict):
+            recovered = _memory.record_tool_recovery(state, tool_name, result, addressed)
+            if recovered:
+                result = {**result, "memory_correction": {
+                    "withdrawn_entries": recovered, "reason": "tool_succeeded",
+                    "note": "本次调用成功，原先关于这个工具总会失败的断言不再适用。",
+                }}
+                addressed = [e for e in addressed if e.entry_id not in recovered]
+        signature = [(e.entry_id, e.revision) for e in addressed]
         _seen = state.hook_state.get("_tool_brief_sent")
         if not isinstance(_seen, dict):
             _seen = {}

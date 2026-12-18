@@ -206,7 +206,7 @@ def upsert_paper(papers_root: str | Path, record: dict[str, Any]) -> None:
 
 def retry_asset_records(
     papers_root: str | Path, limit: int = 20, *, profile_user_id: str | None = None,
-    catalog_keys: list[str] | None = None,
+    catalog_keys: list[str] | None = None, skip_replaced_figures: bool = False,
 ) -> list[dict[str, Any]]:
     """Return records needing assets, optionally scoped to one subscription owner.
 
@@ -226,6 +226,13 @@ def retry_asset_records(
                         WHERE value = ?)
             AND COALESCE(json_extract(metadata_json, '$.literature_preparation'), 'pending') != 'ready'"""
         parameters.append(str(profile_user_id))
+    elif skip_replaced_figures:
+        # A completed replacement by a title card is final for the automatic
+        # repair queue. Ordinary temporary title cards may still be retried.
+        owner_clause = """AND NOT (json_valid(metadata_json)
+            AND json_extract(metadata_json, '$.literature_preparation') IS 'ready'
+            AND json_extract(metadata_json, '$.image.fallback') IS 'title_card'
+            AND json_extract(metadata_json, '$.image.replaced_figure_reason') IS NOT NULL)"""
     if catalog_keys is not None:
         owner_clause += " AND doi IN (SELECT value FROM json_each(?))"
         parameters.append(json.dumps(catalog_keys))

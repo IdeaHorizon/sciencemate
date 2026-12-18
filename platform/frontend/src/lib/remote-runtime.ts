@@ -12,6 +12,7 @@ export type RemoteServer = {
   service_manager: string;
   connected: boolean;
   enabled?: boolean;
+  remember_secret?: boolean;
 };
 
 export type RemoteServerInput = Pick<RemoteServer,
@@ -21,13 +22,24 @@ export type RemoteServerInput = Pick<RemoteServer,
   passphrase?: string;
   fingerprint?: string;
   remember_secret: boolean;
+  use_saved_secret?: boolean;
 };
+
+export function canReuseRemoteLogin(
+  server: Pick<RemoteServer, "id" | "auth_method" | "identity_file" | "remember_secret"> | undefined,
+  form: Pick<RemoteServerInput, "server_id" | "auth_method" | "identity_file">,
+) {
+  return !!server?.remember_secret && server.id === form.server_id
+    && server.auth_method === form.auth_method && (form.auth_method === "password"
+      || (form.auth_method === "key" && form.identity_file === server.identity_file));
+}
 
 export type RuntimeOperation = {
   id: string;
   phase: "connecting" | "uploading" | "installing" | "checking" | "ready" | "host_key" | "failed";
   upload_percent?: number | null;
   done: boolean;
+  busy?: boolean;
   fingerprint?: string;
   error?: string;
   server?: RemoteServer;
@@ -57,6 +69,7 @@ export type RuntimeVersion = {
   remote_version: string | null;
   desktop_version: string | null;
   update_available: boolean;
+  update_idle?: boolean | null;
   supports_unattended: boolean | null;
 };
 
@@ -81,6 +94,14 @@ export function runtimeUpdateOffer(id: string, version?: RuntimeVersion) {
     key: JSON.stringify([id, remote_version, desktop_version]),
     versions: { remote_version, desktop_version },
   };
+}
+
+/** Only a positive result from a runtime with a guarded switch permits automation. */
+export function runtimeUpdateMode(id: string, version: RuntimeVersion, deferred: ReadonlySet<string>) {
+  const offer = runtimeUpdateOffer(id, version);
+  if (!offer) return "none";
+  if (version.update_idle === false) return "wait";
+  return version.update_idle === true && !deferred.has(offer.key) ? "automatic" : "manual";
 }
 
 export type RuntimeUpdateSurface = "project" | "settings" | "session";

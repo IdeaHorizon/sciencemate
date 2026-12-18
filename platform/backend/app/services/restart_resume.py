@@ -325,7 +325,9 @@ async def _resume_one(factory, target: ResumeTarget) -> None:
                         now=datetime.now(UTC),
                     ):
                         return
-                    await _replay_worker_events(db, run=run, owner_user_id=user.id)
+                    await _replay_worker_events(
+                        db, run=run, owner_user_id=user.id, terminal_result=result,
+                    )
                     await db.commit()
                     await execute_local_turn(
                         db,

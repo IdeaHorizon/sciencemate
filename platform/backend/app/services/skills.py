@@ -173,6 +173,7 @@ def project_skills(project_id: str, owner_id: str) -> dict:
                 **record,
                 **metadata,
                 "revisions": sorted(granted),
+                "revoked": sorted(set(record.get("revoked", [])) & granted),
                 "revision_details": {rev: record["revision_details"][rev] for rev in granted},
             }
     return {**config, "skills": list(available.values()), "nodes": nodes()}
@@ -205,6 +206,42 @@ def save_project_skills(
             # A disabled library may still be kept, or disabled/removed, in a project.
             if binding not in old["bindings"]:
                 raise lib.SkillLibraryError("skill_disabled")
+        if not binding["enabled"] and key in authorized and key[2] in record.get("revoked", []):
+            continue
         lib.read_bundle(*key, projects_home=home)
     lib.write_bindings(project_id, bindings, revision, projects_home=home)
     return project_skills(project_id, owner_id)
+
+
+async def method_command(user, context, command: dict) -> dict:
+    """Always use the KB bridge's trusted user, workspace and organization roots."""
+    from uuid import uuid4
+
+    from app.config import the_org_home
+    from app.services import harness_kb
+
+    action = command["action"]
+    capability = (
+        "view_session"
+        if action == "list"
+        else "review_decision"
+        if action in {"accept", "reject"}
+        else "manage_settings"
+    )
+    if context.capability != capability:
+        raise ValueError("Invalid method capability")
+    result = await harness_kb._ask(
+        {
+            "op": "skill_methods",
+            "request_id": f"method-{uuid4().hex}",
+            **harness_kb._binding(user, context.project_id, context),
+            "home_dir": str(harness_kb._home_dir(user)),
+            "org_home": str(the_org_home(user.institution_id)),
+            "command": command,
+        },
+        expect="skill_methods_result",
+    )
+    return {
+        "workspace_id": context.workspace_id,
+        **{k: v for k, v in result.items() if k not in {"request_id", "type"}},
+    }

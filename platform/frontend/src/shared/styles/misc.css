@@ -309,3 +309,16 @@
 }
 
 .not-found-page { max-width: 640px; margin: 15vh auto; padding: 24px; }
+
+.memory-review {
+  margin-top: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.memory-review p { margin: var(--space-1) 0; }
+.memory-review summary { cursor: pointer; }
+.memory-review small { color: var(--color-fg-subtle); }
+.memory-review .memory-row-head { margin: var(--space-2) 0 0; flex-wrap: wrap; }

@@ -18,6 +18,7 @@ from app.auth import get_current_user
 from app.config import settings
 from app.database import get_db
 from app.main import app
+from app.models.project import Project, ProjectStatus
 from app.models.user import User
 
 # DB 侧 project_id 是 UUID 列，harness 侧是目录名 —— 两边必须同值，
@@ -34,8 +35,15 @@ def _write_jsonl(path: Path, records: list[dict]) -> None:
 @pytest_asyncio.fixture
 async def kb_client(db_session, tmp_path, monkeypatch):
     """真 harness 布局 + 打过认证桩的 client。"""
-    user = User(id="u-kb-1", email="kb@example.com", display_name="KB Tester",
+    user = User(id="11111111-1111-4111-8111-444444444444", email="kb@example.com", display_name="KB Tester",
                 hashed_password="x")
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add_all([
+        Project(id=project_id, owner_id=user.id, name="Research")
+        for project_id in (_PROJECT, "22222222-2222-4222-8222-222222222222")
+    ])
+    await db_session.flush()
     state_root = tmp_path / "harness_runtime"
     home = state_root / "users" / user.id
     _write_jsonl(home / "projects" / _PROJECT / "kb_concepts.jsonl", [
@@ -71,7 +79,8 @@ async def kb_client(db_session, tmp_path, monkeypatch):
     # 端到端「桥真的能答」由 tests/test_kb_bridge_query.py 用真进程验。
     from app.services import harness_kb
 
-    async def _fake_query(_user, project_id, entity, *, search="", limit=50, offset=0):
+    async def _fake_query(_user, project_id, entity, *, context, search="", limit=50, offset=0):
+        assert context.project_id == project_id and context.actor_id == user.id
         base = home / "projects" / project_id
         name = {"memory": "memory.jsonl", "proposals": "kb_proposals.jsonl"}.get(
             entity, f"kb_{entity}.jsonl")
@@ -234,7 +243,8 @@ async def test_proposal_actions_go_through_the_harness(kb_client, monkeypatch):
 
     seen = {}
 
-    async def _fake_resolve(_user, project_id, proposal_id, *, decision, reasoning):
+    async def _fake_resolve(_user, project_id, proposal_id, *, context, decision, reasoning):
+        assert context.capability == "review_decision"
         seen.update(project_id=project_id, proposal_id=proposal_id,
                     decision=decision, reasoning=reasoning)
         return {"proposal_id": proposal_id, "decision": decision}
@@ -265,3 +275,176 @@ async def test_project_without_sediment_is_empty_not_500(kb_client):
         resp = await kb_client.get(url)
         assert resp.status_code == 200, f"{url} → {resp.status_code} {resp.text}"
         assert resp.json() == []
+
+@pytest.mark.asyncio
+async def test_denies_unbound_or_inaccessible_project(kb_client, db_session):
+    foreign = User(email="other@example.com", display_name="Other", hashed_password="x",
+                   institution_id="other")
+    db_session.add(foreign)
+    await db_session.flush()
+    other = Project(owner_id=foreign.id, name="Private")
+    db_session.add(other)
+    await db_session.flush()
+    for route in ("kb/concepts", "kb/claims", "memory/entries", "kb/proposals"):
+        assert (await kb_client.get(f"/api/v1/{route}?project_id={other.id}")).status_code == 403
+        empty = await kb_client.get(f"/api/v1/{route}")
+        assert empty.status_code == 200 and empty.json() == []
+        assert (await kb_client.get(f"/api/v1/{route}?session_id=x")).status_code == 422
+    for data in ({"query": "x"}, {"query": "  ", "project_id": _PROJECT}):
+        empty = await kb_client.post("/api/v1/knowledge/search", json=data)
+        assert empty.status_code == 200 and empty.json() == []
+    denied = await kb_client.post("/api/v1/knowledge/search", json={
+        "query": "x", "project_id": other.id,
+    })
+    assert denied.status_code == 403
+    assert (await kb_client.get(
+        f"/api/v1/memory/entries?project_id={_PROJECT}&session_id=unknown")).status_code == 404
+    assert (await kb_client.get(
+        f"/api/v1/memory/entries?project_id={_PROJECT}&workspace_id=unknown")).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_archived_project_can_read_cannot_review(kb_client, db_session):
+    project = await db_session.get(Project, _PROJECT)
+    project.status = ProjectStatus.ARCHIVED
+    await db_session.flush()
+    assert (await kb_client.get(f"/api/v1/kb/proposals?project_id={_PROJECT}")).status_code == 200
+    for action in ("approve", "reject"):
+        response = await kb_client.post(
+            f"/api/v1/kb/proposals/prop_1/{action}?project_id={_PROJECT}&reasoning=long+enough")
+        assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_personal_reviews_use_real_worker_store_and_compare_approval_digest(
+    kb_client, db_session, monkeypatch
+):
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    from app.config import data_root
+    from app.services.harness_imports import harness_module
+
+    curator = harness_module("core.learning_review")
+    actor = "11111111-1111-4111-8111-444444444444"
+    home = (data_root("state") / "users" / actor).resolve()
+    monkeypatch.setattr(settings, "harness_root", str(Path(__file__).resolve().parents[3]))
+    monkeypatch.setattr(settings, "harness_python", sys.executable)
+    monkeypatch.setenv("HARNESS_FRAMEWORK_HOME", str(home))
+    monkeypatch.delenv("HARNESS_FRAMEWORK_USER_ID", raising=False)
+    state = SimpleNamespace(
+        project_id=_PROJECT, run_id="review", project_worktree=None,
+        tenant_id=settings.runtime_tenant_id,
+    )
+    book = curator.Notebook(state, read_only=True)
+    url = f"/api/v1/memory/reviews?project_id={_PROJECT}"
+    initial = await kb_client.get(url)
+    assert initial.status_code == 200, initial.text
+    assert initial.json()["pending"] == [] and not book.path.exists()
+    book = curator.Notebook(state)
+    for n in [1, 2]:
+        obs = curator.observation(book, f"source-{n}", {"interval": n})
+        curator.queue(book, [obs])
+        lease = curator.lease(book, now=time.time(), daily_tokens=20000)
+        curator.close_job(
+            book, lease, "proposed",
+            {"action": "test", "finding": f"interval={n}", "boundary": "hourly", "check": "grid"},
+            now=time.time(),
+        )
+    page = (await kb_client.get(url)).json()
+    assert page["can_review"] and len(page["pending"]) == 2
+    first, second = page["pending"]
+    assert first["sources"][0]["ref"] == "source-2"
+    accept = {"action": "accept", "id": first["id"], "approval_digest": first["approval_digest"]}
+    assert (await kb_client.post(url, json={**accept, "actor": "other"})).status_code == 422
+    assert (await kb_client.post(url, json={**accept, "approval_digest": "0"*64})).status_code == 409
+    assert (await kb_client.post(url, json=accept)).json()["status"] == "accepted"
+    assert (await kb_client.post(url, json=accept)).status_code == 409
+    decline = {"action": "reject", "id": second["id"], "approval_digest": second["approval_digest"]}
+    assert (await kb_client.post(url, json=decline)).json()["status"] == "rejected"
+    result = (await kb_client.get(url)).json()
+    assert not result["pending"]
+    assert [r["status"] for r in result["recent"]] == ["rejected", "accepted"]
+    assert result["recent"][1]["suggestion"] == first["suggestion"]
+    assert {row["body"]["actor"] for row in book.recent("review_decision")} == {actor}
+    assert not book.retrieve("test", {})["records"]
+    project = await db_session.get(Project, _PROJECT)
+    project.status = ProjectStatus.ARCHIVED
+    await db_session.flush()
+    assert not (await kb_client.get(url)).json()["can_review"]
+    assert (await kb_client.post(url, json=accept)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_personal_review_uses_frozen_workspace_ledger_and_fails_on_edited_bytes(
+    kb_client, monkeypatch, tmp_path, harness_domain_registry
+):
+    import sys
+    import time
+
+    from app.config import data_root
+    from app.services.harness_imports import harness_module
+    from app.services.project_repository import get_project_repository, run_in_repository_thread
+
+    curator = harness_module("core.learning_review")
+    state_type = harness_module("core.state").State
+    ledger = harness_module("core.ledger")
+    actor = "11111111-1111-4111-8111-444444444444"
+    home = (data_root("state") / "users" / actor).resolve()
+    monkeypatch.setattr(settings, "harness_python", sys.executable)
+    monkeypatch.setenv("HARNESS_FRAMEWORK_HOME", str(home))
+    monkeypatch.delenv("HARNESS_FRAMEWORK_USER_ID", raising=False)
+    monkeypatch.setenv("HARNESS_LEARNING_REVIEW", "1")
+    monkeypatch.setenv("HARNESS_LEARNING_TOKENS_PER_DAY", "0")
+    repo = get_project_repository()
+    await run_in_repository_thread(
+        repo.initialize_project, project_id=_PROJECT, name="Frozen study",
+        description=None, research_domain=None, owner_id=actor,
+    )
+    catalogue = repo.workspace_catalogue(_PROJECT)
+    await run_in_repository_thread(catalogue.bind, "first")
+    branch = await run_in_repository_thread(catalogue.create, source_id="primary", title="trial")
+    root = Path(branch["path"]).resolve()
+    state = state_type.new(
+        node_type="analysis", base_dir=tmp_path / "runs", project_id=_PROJECT,
+        tenant_id=settings.runtime_tenant_id, project_worktree=root,
+    )
+    book = curator.Notebook(state)
+    for n in (1, 2):
+        record = ledger.write_record(
+            root, artifact_type="analysis_report", name=f"sample-{n}", content=f"interval={n}",
+            directory="analysis", produced_by_node_type="analysis",
+            produced_by_run_id=state.run_id, frozen=True,
+        )
+        curator.kick(state, object(), {"artifacts": [record]})
+        lease = curator.lease(book, now=time.time(), daily_tokens=20000)
+        assert lease["payload"] == [curator.artifact(state, record["id"])]
+        curator.close_job(
+            book, lease, "proposed",
+            {"action": "test", "finding": f"interval={n}", "boundary": "hourly", "check": "grid"},
+            now=time.time(),
+        )
+    url = f"/api/v1/memory/reviews?project_id={_PROJECT}"
+    assert (await kb_client.get(url)).json()["pending"] == []
+    url += "&workspace_id=" + branch["id"]
+    response = await kb_client.get(url)
+    assert response.status_code == 200, response.text
+    edited, intact = response.json()["pending"]
+    assert edited["sources"][0]["kind"] == "ledger"
+
+    async def accept(row):
+        return await kb_client.post(url, json={
+            "action": "accept", "id": row["id"], "approval_digest": row["approval_digest"],
+        })
+
+    before = (root / ledger.LEDGER_RELATIVE).read_bytes()
+    result = await accept(intact)
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "accepted"
+    head = ledger.workspace_store(root).head(edited["sources"][0]["ref"])
+    (root / head.path).write_text("changed after review")
+    assert (await accept(edited)).status_code == 409
+    assert (root / ledger.LEDGER_RELATIVE).read_bytes() == before
+    assert [r["id"] for r in curator.pending_changes(book)] == [edited["id"]]
+    assert [r["id"] for r in book.recent("review_decision")] == [intact["id"]]

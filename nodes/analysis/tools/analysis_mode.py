@@ -177,17 +177,28 @@ def unresolvable_adjudication_evidence(state: State, rows: list[dict] | None = N
     if rows is None:
         rows = resolved_adjudications(state)
     index = evidence_index(state)
+    from core.kb_file_evidence import file_is_current, pinned_artifact_record
+    from .research_state import current_state
+    meta = _meta_of(current_state(state))
+    from core.research_state_reader import question_pins
+
+    def unresolved(ref, pins, artifacts):
+        if ref in artifacts:
+            return not pinned_artifact_record(state, artifacts[ref])
+        if ref in pins:
+            return not file_is_current(state, pins[ref])
+        return ref not in index and ref.rsplit("/", 1)[-1].removesuffix(".json") not in index
+
     bad: list[dict[str, Any]] = []
     for row in rows:
         refs = row.get("evidence")
         refs = [str(x).strip() for x in refs] if isinstance(refs, list) else []
         refs = [x for x in refs if x]
         # 允许证据带路径/后缀写法（experiment/artifacts/foo.json → foo）
-        missing = [
-            ref for ref in refs
-            if ref not in index
-            and ref.rsplit("/", 1)[-1].removesuffix(".json") not in index
-        ]
+        selected = question_pins(meta, row)
+        files = selected.get("file_evidence_pins", {})
+        artifacts = selected.get("artifact_evidence_pins", {})
+        missing = [ref for ref in refs if unresolved(ref, files, artifacts)]
         if missing:
             bad.append({
                 "id": str(row.get("id") or "?"),

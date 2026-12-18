@@ -7,7 +7,7 @@
 2. **论文 PDF 里的插图**：arXiv / bioRxiv 的 feed 与落地页都没有图
    （arXiv 的 og:image 是它自己的 logo），但论文本身有。从 PDF 里裁一张
    出来 —— 那是这篇论文**自己的**图，不是别处借来的。裁不出来就**放弃**，
-   不退而求其次渲染正文页（见 `figure_from_pdf` 里那段实测记录）。
+   不退而求其次渲染正文页。
 3. **生成的封面**：上面两条都拿不到时，画一张带标题与来源的排版卡。
 
 ## 为什么第 3 级不是"随便配一张科学插画"
@@ -24,7 +24,7 @@
   内容。所以 Nature 系走第 3 级。
 - **bioRxiv 在 Cloudflare 后面**（对我们回 429），落地页和 PDF 都取不到，同样
   走第 3 级；`.miss` 记号保证不会每次刷到都再撞一次墙。
-- **arXiv 的插图是矢量的**：`get_images()` 对它返回空，得按绘图指令的密度找。
+- **部分 arXiv 插图是矢量的**：`get_images()` 对它返回空，得按绘图指令的密度找。
   实测有插图的论文一页能有 350–560 条绘图指令，纯理论文章则一条都没有。
 
 ## 为什么按需，不在采集时做
@@ -50,6 +50,7 @@ import httpx
 
 from app.config import data_root
 from app.services.feed.collectors import USER_AGENT
+from app.services.harness_imports import harness_module
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +103,8 @@ def miss_path(item_id: str) -> Path:
     没有它的话，一篇纯理论文章（或者一个 404 的 PDF）会在**每次**有人刷到
     这张卡时重下一遍 PDF —— 缓存只记住成功，就等于只对成功的那部分生效。
     """
-    return cache_dir() / f"{item_id}.miss"
+    # v1 only looked for vector drawings; an old miss can contain a captioned bitmap.
+    return cache_dir() / f"{item_id}.v2.miss"
 
 
 def pdf_url_for(url: str | None) -> str | None:
@@ -189,15 +191,11 @@ async def figure_from_pdf(pdf_url: str) -> bytes | None:
             best_page, best_bbox, best_score = page, bbox, len(drawings)
 
         if best_page is None:
-            # 一张矢量图都没有 —— **不退化成"渲染首页"**。
-            #
-            # 第一版是那么做的，实测（2026-08-24，真部署）结果是一张 300KB 的
-            # 整页正文缩略图：字小到读不了，版面上看着像加载坏了。它比没有图
-            # 更糟，因为读者会以为那就是这篇论文的图。
-            #
-            # 纯理论文章确实存在（实测一篇 31 页的没有任何矢量图），这条路
-            # 交给第三级的生成封面 —— 那个明显是生成的，不冒充任何东西。
-            return None
+            images = harness_module("nodes.literature.tools.paper_images")
+            return images.captioned_pdf_bitmap(
+                doc, max_pages=MAX_PAGES_SCANNED, min_width=MIN_FIGURE_WIDTH,
+                min_height=MIN_FIGURE_HEIGHT, max_page_fraction=MAX_FIGURE_PAGE_FRACTION,
+            )
 
         pixmap = best_page.get_pixmap(clip=best_bbox, dpi=110)
         return bytes(pixmap.tobytes("png"))

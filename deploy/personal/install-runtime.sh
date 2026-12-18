@@ -49,6 +49,9 @@ if [ ! -f "$RELEASE/.installed" ]; then
   touch "$RELEASE/.installed"
 fi
 PYTHON="$RELEASE/platform/backend/.venv/bin/python"
+if [ "${1:-}" = --if-idle ] && [ ! -f "$ENVIRONMENT" ]; then
+  fail update_unconfirmed
+fi
 if [ ! -f "$ENVIRONMENT" ]; then
   "$PYTHON" - "$INSTALL" > "$ENVIRONMENT" <<'PY'
 import pathlib, secrets, shlex, socket, sys
@@ -71,6 +74,35 @@ set -a; . "$ENVIRONMENT"; set +a
 PREVIOUS="$(readlink "$INSTALL/current" || true)"
 rm -f "$INSTALL/current.next"
 ln -s "$RELEASE" "$INSTALL/current.next"
+# A version probe before upload is advisory. Recheck after staging, under
+# install.lock, and close admission on the still-running old service.
+if [ "${1:-}" = --if-idle ]; then
+  [ -n "$PREVIOUS" ] && [ -n "${2:-}" ] || fail update_unconfirmed
+  if "$PYTHON" - "$RUNTIME_PORT" "$2" <<'PY'
+import http.client, json, os, sys
+conn = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=5)
+try:
+    conn.request("POST", "/api/v1/remote-runtime/prepare-update",
+                 json.dumps({"expected_version": sys.argv[2]}),
+                 {"Authorization": "Bearer " + os.environ["REMOTE_RUNTIME_TOKEN"],
+                  "Content-Type": "application/json"})
+    response = conn.getresponse()
+    if response.status == 423:
+        sys.exit(23)
+    if response.status != 200 or json.load(response) != {"ready": True}:
+        sys.exit(1)
+except (OSError, ValueError, http.client.HTTPException):
+    sys.exit(1)
+finally:
+    conn.close()
+PY
+  then
+    SWITCH_STARTED=$SECONDS
+  else
+    [ "$?" -ne 23 ] || fail update_busy
+    fail update_unconfirmed
+  fi
+fi
 mv -Tf "$INSTALL/current.next" "$INSTALL/current"
 cat > "$INSTALL/start.sh" <<'SH'
 #!/usr/bin/env bash
@@ -104,6 +136,13 @@ WantedBy=default.target
 UNIT
 systemctl --user daemon-reload
 systemctl --user enable "$SERVICE.service" >/dev/null
+
+# Do not restart on an expired admission barrier after a slow daemon-reload.
+if [ "${1:-}" = --if-idle ] && (( SECONDS - SWITCH_STARTED >= 45 )); then
+  ln -s "$PREVIOUS" "$INSTALL/current.rollback"
+  mv -Tf "$INSTALL/current.rollback" "$INSTALL/current"
+  fail update_unconfirmed
+fi
 
 if [ "$PREVIOUS" != "$RELEASE" ] || ! systemctl --user is-active --quiet "$SERVICE.service"; then
   systemctl --user restart "$SERVICE.service"

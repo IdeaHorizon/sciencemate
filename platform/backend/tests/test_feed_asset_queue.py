@@ -159,6 +159,35 @@ async def test_subscription_asset_keys_skip_ready_and_cooling_records(db_session
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('bad_url', [
+    'https://media.springernature.com/full/springer-static/image/art%3A10.1234%2Fowner/MediaObjects/figure.png',
+    'https://arxiv.org/static/base/1.0.1/images/funders/simons-foundation.png',
+])
+async def test_ready_subscription_requeues_only_the_article_needing_a_new_figure(db_session, monkeypatch, tmp_path, bad_url):
+    profile = profiles.Profile(user_id='u', journals=frozenset({'waterresearch'}))
+    monkeypatch.setattr(profiles, 'build_profile', AsyncMock(return_value=profile))
+    monkeypatch.setattr(literature_projection, 'literature_papers_root', lambda: tmp_path)
+    figure = 'https://media.springernature.com/full/springer-static/image/art%3A10.1234%2Fowner/MediaObjects/figure.png'
+    for name in ('owner', 'other'):
+        key = f'10.1234/{name}'
+        db_session.add(FeedItem(canonical_key=key, title=f'{name} study', kind='paper',
+            published_at=just_now(), venue='Water Research',
+            extra={'catalog_key': key, 'literature_eligible': True, 'literature_preparation': 'ready'}))
+        [row] = archive_papers.archive_indexes_only([{
+            'doi': key, 'title': f'{name} study', 'profile_user_ids': ['u'],
+            'literature_preparation': 'ready', 'abstract': 'Existing abstract',
+        }], tmp_path)
+        # Simulate the ready rows written by the old release.
+        row['image'] = {'status': 'available', 'url': figure if name == 'owner' else bad_url}
+        row['literature_preparation'] = 'ready'
+        literature_catalog.upsert_paper(tmp_path, row)
+    await db_session.flush()
+    assert await discovery._subscription_asset_keys(db_session, SimpleNamespace(id='u')) == ['10.1234/other']
+    queued = literature_catalog.retry_asset_records(tmp_path, profile_user_id='u', catalog_keys=['10.1234/other', '10.1234/owner'])
+    assert [r['doi'] for r in queued] == ['10.1234/other']
+
+
+@pytest.mark.asyncio
 async def test_no_progress_stops_subscription_asset_batch(monkeypatch):
     from app.services.feed import abstract_backfill
     monkeypatch.setattr(abstract_backfill, 'backfill_subscription_abstracts',

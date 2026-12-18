@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
-import type { RemoteServer, RemoteServerInput } from "@/lib/remote-runtime";
+import { canReuseRemoteLogin, type RemoteServer, type RemoteServerInput } from "@/lib/remote-runtime";
 import { Button } from "@/shared/ui";
 import { useT } from "@/shared/i18n";
 import { pushError } from "@/stores/notification";
@@ -48,9 +48,13 @@ export function RemoteServerForm({ server, onDone, onCancel }: {
     }
   }, [outcome, cache, onDone]);
 
+  const saved = canReuseRemoteLogin(server, form);
+  const savedHint = saved ? t({
+    zh: "留空沿用已保存的凭据", en: "Leave blank to use the saved credential",
+  }) : undefined;
   const connect = (fingerprint?: string) => {
     setOperationId(null);
-    start.mutate({ ...form, ...(fingerprint ? { fingerprint } : {}) });
+    start.mutate({ ...form, use_saved_secret: saved, ...(fingerprint ? { fingerprint } : {}) });
   };
 
   return <form className="runtime-connection-form" onSubmit={(event) => { event.preventDefault(); connect(); }}>
@@ -72,27 +76,33 @@ export function RemoteServerForm({ server, onDone, onCancel }: {
         onChange={(event) => setForm({ ...form, username: event.target.value })}
         placeholder={t({ zh: "留空使用 SSH 配置或当前用户名", en: "Leave blank to use SSH configuration or current username" })} /></label>
       <label>{t({ zh: "认证方式", en: "Authentication" })}<select value={form.auth_method}
-        onChange={(event) => setForm({ ...form, auth_method: event.target.value as RemoteServerInput["auth_method"] })}>
+        onChange={(event) => setForm({ ...form, auth_method: event.target.value as RemoteServerInput["auth_method"],
+          password: "", passphrase: "", remember_secret: false })}>
         <option value="config">{t({ zh: "本机 SSH 配置", en: "Local SSH configuration" })}</option>
         <option value="key">{t({ zh: "SSH 密钥", en: "SSH key" })}</option>
         <option value="password">{t({ zh: "密码", en: "Password" })}</option>
       </select></label>
       {form.auth_method === "key" && <>
         <label>{t({ zh: "本机私钥文件", en: "Local private key file" })}
-          <input required list="runtime-private-keys" value={form.identity_file} onChange={(event) => setForm({ ...form, identity_file: event.target.value })}
+          <input required list="runtime-private-keys" value={form.identity_file} onChange={(event) => setForm({ ...form, identity_file: event.target.value,
+            passphrase: "", remember_secret: false })}
             placeholder="~/.ssh/id_ed25519" />
           <datalist id="runtime-private-keys">{options.data?.keys.map((key) => <option key={key} value={key} />)}</datalist>
         </label>
         <label>{t({ zh: "密钥口令（如有）", en: "Key passphrase (if any)" })}<input type="password" autoComplete="off"
-          value={form.passphrase} onChange={(event) => setForm({ ...form, passphrase: event.target.value })} /></label>
+          placeholder={savedHint} value={form.passphrase} onChange={(event) => setForm({ ...form, passphrase: event.target.value })} /></label>
       </>}
       {form.auth_method === "password" && <label>{t({ zh: "SSH 密码", en: "SSH password" })}
-        <input type="password" required autoComplete="off" value={form.password}
+        <input type="password" required={!saved} placeholder={savedHint} autoComplete="off" value={form.password}
           onChange={(event) => setForm({ ...form, password: event.target.value })} /></label>}
       {form.auth_method !== "config" && <label className="runtime-check">
         <input type="checkbox" checked={form.remember_secret} onChange={(event) => setForm({ ...form, remember_secret: event.target.checked })} />
         {t({ zh: "在本机加密记住密码或密钥口令，便于下次自动连接", en: "Remember the password or passphrase encrypted on this computer for automatic reconnection" })}
       </label>}
+      {form.auth_method !== "config" && !form.remember_secret && <small>{saved
+        ? t({ zh: "连接成功后将删除已保存的凭据。", en: "A successful connection will remove the saved credential." })
+        : t({ zh: "仅本次使用。重启后可能需要重新输入。", en: "For this session only. You may need to sign in after restarting." })
+      }</small>}
       <details><summary>{t({ zh: "高级设置", en: "Advanced" })}</summary>
         <label>{t({ zh: "SSH 端口", en: "SSH port" })}<input type="number" min={1} max={65535} readOnly={!!server}
           value={form.port ?? ""} placeholder="22" onChange={(event) => setForm({ ...form, port: event.target.value ? Number(event.target.value) : null })} /></label>

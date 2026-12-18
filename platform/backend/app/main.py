@@ -301,9 +301,17 @@ async def _refuse_to_serve_where_the_data_is_not() -> set[str]:
                 continue
 
             if data and catalogue is not None:
-                matches = (at_project or in_project) and catalogue.matches_recorded_worktree(
-                    data, session_id, recorded_path
-                )
+                try:
+                    matches = (at_project or in_project) and await asyncio.to_thread(
+                        catalogue.matches_recorded_worktree, data, session_id, recorded_path,
+                    )
+                except WorkspaceCatalogueError:
+                    unavailable.add(project_id)
+                    logger.exception(
+                        "Cannot verify preserved workspace for %s/%s (recorded=%s, primary=%s)",
+                        project_id, session_id, recorded_path, project_root,
+                    )
+                    continue
             elif not at_project and project_id not in unavailable:
                 # A chosen folder must identify the exact pre-adoption Git checkout.
                 expected = repository.session_path(project_id, session_id)

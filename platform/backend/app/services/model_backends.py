@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
+from app.config import model_endpoint_limits_dir, settings
 from app.models.model_backend import ModelBackendConfig, UserModelBackendPreference
 from app.models.user import User, UserRole
 from app.services.model_role_catalog import (
@@ -596,7 +596,8 @@ async def probe_vision_capability(config: ModelBackendConfig) -> tuple[bool | No
         admission = harness_module("core.llm_admission")
         async with (
             asyncio.timeout(_PROBE_TIMEOUT_SECONDS),
-            admission.llm_slot(base, configured=settings.harness_llm_max_concurrent),
+            admission.llm_slot(base, configured=settings.harness_llm_max_concurrent,
+                               limits_dir=model_endpoint_limits_dir()),
             httpx.AsyncClient(timeout=_PROBE_TIMEOUT_SECONDS) as client,
         ):
             admitted = True

@@ -220,3 +220,26 @@ async def test_scrolling_exposure_keeps_pool_and_new_articles_allow_fast_snapsho
     await db_session.commit()
     await pool_cache.get_pool(db_session, user, build, allow_stale=True)
     assert build.call_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+async def test_combined_translation_priority_and_timing(monkeypatch, background):
+    from core.llm import LLMClient
+
+    seen = []
+
+    async def chat(self, *args, **kwargs):
+        seen.append(self.priority)
+        return SimpleNamespace(
+            content='[{"id": 0, "title_zh": "测试标题"}]',
+            transport_timing={"admission_wait_ms": 73, "request_ms": 120},
+        )
+
+    monkeypatch.setattr(LLMClient, "chat", chat)
+    result = await runtime._add_combined_chinese_translations(
+        [{"title": "Test title"}], None, background=background,
+    )
+    assert seen == ["low" if background else "normal"]
+    assert result["task"] == ("feed_translation" if background else "page_translation")
+    assert (result["admission_wait_ms"], result["request_ms"]) == (73, 120)

@@ -31,7 +31,7 @@ import { useT } from "@/shared/i18n";
  *
  * ## 为什么它从会话页搬到了这里
  *
- * 这栏原来整个长在 `SessionWorkspace` 里，只装一样东西（研究进程），因此
+ * 这栏原来整个长在 `SessionWorkspace` 里，只装一样东西（执行过程），因此
  * 拖拽/夹取/持久化那一百来行也长在那里。现在打开一个文件也用这栏，而发起
  * 「打开」的地方不止会话页 —— Project files 是另一条路由。
  *
@@ -39,7 +39,7 @@ import { useT } from "@/shared/i18n";
  * 拖拽的边界条件、SSR 首帧、ResizeObserver 重夹取全部各有一份副本，而它们
  * 分叉时**两边都不会报错**（只是其中一边的右栏在窄屏上会塌）。所以提出来。
  *
- * 研究进程仍由会话页提供内容（它要会话的事件流），这里只负责"它是其中一个
+ * 执行过程仍由会话页提供内容（它要会话的事件流），这里只负责"它是其中一个
  * Tab"。文件页不传 `researchTab`，那一栏就不存在 —— 不是禁用，是不在。
  */
 
@@ -152,7 +152,7 @@ export function WorkspacePanelHost({
     return <div className={mainClassName}>{children}</div>;
   }
 
-  // 「研究进程」不在场时（文件页），落到第一个文件标签；一个都没有就空着。
+  // 「执行过程」不在场时（文件页），落到第一个文件标签；一个都没有就空着。
   const resolvedTabId = resolveActiveTab(activeTabId, {
     hasResearch: Boolean(researchTab),
     hasOutputs: Boolean(outputsTab),
@@ -236,7 +236,7 @@ export function WorkspacePanelHost({
                 {outputsTab && sectionTabId === OUTPUTS_TAB_ID && <button type="button" role="tab" aria-selected={resolvedTabId === OUTPUTS_TAB_ID}
                   className={resolvedTabId === OUTPUTS_TAB_ID ? "is-active" : ""}
                   onClick={() => activate(OUTPUTS_TAB_ID)}>
-                  <Package size={12} />{t({ zh: "产物", en: "Outputs" })}
+                  <Package size={12} />{t({ zh: "成果", en: "Outputs" })}
                 </button>}
                 {progressTab && sectionTabId === PROGRESS_TAB_ID && (
                   <button type="button" role="tab" aria-selected={resolvedTabId === PROGRESS_TAB_ID}
@@ -260,7 +260,7 @@ export function WorkspacePanelHost({
                     className={resolvedTabId === RESEARCH_TAB_ID ? "is-active" : ""}
                     onClick={() => activate(RESEARCH_TAB_ID)}
                   >
-                    <Route size={12} />{t({ zh: "研究进程", en: "Research progress" })}</button>
+                    <Route size={12} />{t({ zh: "执行过程", en: "Run details" })}</button>
                 )}
                 {projectFiles.map((file) => {
                   const id = fileTabId(file);

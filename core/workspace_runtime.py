@@ -162,42 +162,37 @@ def refresh_context(state, messages) -> None:
     if root is None:
         return
     from core import jobs
+    from core.ledger import iter_heads
     from core.llm import framework_notice, framework_notice_body, is_framework_notice
     from core.project_workspace import _git
+    from shared.lib.artifact_policy import science_goal_role
 
     root = Path(root)
     descriptor = identity(state)
     revision_path = locks_for(root) / "revision"
     revision = revision_path.read_text() if revision_path.exists() else ""
     head = _git(root, "rev-parse", "HEAD").strip()
+    # The ledger already contains versions and hashes, even for large tables.
+    # Reading an index must neither read those bodies nor certify their content.
+    entries = [a for a in iter_heads(root) if science_goal_role(a.artifact_type)
+               or a.artifact_type in {"hypothesis", "analysis_report"}]
     refs = []
-    for entry in state.list_artifacts():
-        if entry.get("type") not in {
-            "research_state",
-            "research_plan",
-            "pre_registration",
-            "hypothesis",
-            "observation_log",
-            "experiment_log",
-        }:
+    for entry in entries[-24:]:
+        path = root / entry.path
+        if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
             continue
-        record = state.read_artifact(entry["id"])
-        if not record:
-            continue
-        from core.research_state_reader import metadata_of
-
         refs.append(
             {
-                "id": entry["id"],
-                "type": entry["type"],
-                "version": record.get("version", 1),
-                "content_hash": record.get("content_hash"),
-                "frozen": bool(metadata_of(record).get("frozen")),
-                "created_at": record.get("created_at"),
-                "path": str(state.find_artifact_path(entry["id"])),
+                "id": entry.artifact_id,
+                "type": entry.artifact_type,
+                "version": entry.version,
+                "content_hash": entry.sha256,
+                "frozen": entry.frozen,
+                "produced_by_run_id": entry.produced_by_run_id,
+                "created_at": entry.created_at,
+                "path": str(path),
             }
         )
-    refs = sorted(refs, key=lambda item: str(item.get("created_at") or ""))[-24:]
     knowledge = [
         (path.name, path.stat().st_size, path.stat().st_mtime_ns)
         for path in sorted((root / ".research/knowledge").glob("*.jsonl"))
@@ -254,7 +249,7 @@ def refresh_context(state, messages) -> None:
         + "\n以上是当前项目工作区的持久化记录。先核对这些证据版本和已有作业，再继续研究。"
         "作业的登记状态需要向调度器核实；换会话不构成重新提交实验的理由。"
         "历史对话中的目录若与本视图不同，请使用当前工作区路径；保留目录用于追溯原始证据。"
-        "研究中的草稿与已冻结/已验证结论应按记录区分。\n</current-research-state>"
+        "索引只列最近 24 项相关登记。登记、冻结不代表结论已验证。\n</current-research-state>"
     )
     notice.context_slot = RESEARCH_VIEW_SLOT
     messages.append(notice)

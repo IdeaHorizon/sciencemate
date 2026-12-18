@@ -770,6 +770,8 @@ def choice_for(payload, answer):
                     "This approval expired; inspect the renewed card before approving"
                 )
             raise ApprovalError("An approval must address the current offer_id")
+        if not str(answer.get("choice_id") or "").strip():
+            raise ApprovalError("An approval choice must name an offered action")
         value = resolve_answer(offer, answer)
     else:
         text = str(answer or "").strip().casefold()
@@ -805,6 +807,10 @@ def choice_for(payload, answer):
         value = resolve_answer(offer, text)
     if not isinstance(value, Answer) or value.choice_id not in {"approve", "approve_session", "deny"}:
         raise ApprovalError("This message discusses the operation; it is not an explicit approval")
+    # Notes can add conditions or retract a selection. Do not guess which
+    # part is authoritative. A denial with a reason never extends authority.
+    if isinstance(answer, dict) and value.choice_id != "deny" and value.note.strip():
+        raise ApprovalError("Approval with a note needs separate confirmation")
     return value.choice_id
 
 

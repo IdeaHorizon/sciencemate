@@ -47,6 +47,9 @@ def summarize_kb_record(entity_type: str, r: dict) -> dict:
         "status": r.get("status"),
         "revision": r.get("revision"),
     }
+    if r.get("restriction"):
+        base["restriction"] = _clip(r["restriction"], 120)
+        base["restricted_by"] = [_clip(sid, 100) for sid in (r.get("restricted_by") or [])[:3]]
     if entity_type == "claims":
         base.update({
             "claim_type": r.get("claim_type"),
@@ -60,7 +63,17 @@ def summarize_kb_record(entity_type: str, r: dict) -> dict:
         })
         if judgment := r.get("research_judgment"):
             base["research_judgment"] = {k: judgment.get(k) for k in ("version", "question", "status")}
-            base["research_judgment"]["note"] = _clip(judgment.get("note") or "", 300)
+            from core.scientific_questions import note_excerpt, question_digest
+
+            withdrawn = judgment.get("status") == "withdrawn"
+            reason = judgment.get("withdrawn_reason") if withdrawn else None
+            base["research_judgment"]["note"] = note_excerpt(reason or judgment.get("note") or "")
+            base["question_digest"] = question_digest(r)
+            if r.get("question"):
+                base["question"] = r["question"]
+            # An uncalibrated 0.5 schema default is not a posterior probability.
+            if r.get("confidence") == 0.5:
+                base.pop("confidence")
         dimensions = r.get("scope_dimensions") or {}
         if len(json.dumps(dimensions, ensure_ascii=False).encode()) <= 1200:
             base["scope_dimensions"] = dimensions

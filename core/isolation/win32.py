@@ -51,7 +51,7 @@ from shared.lib.process_control import background_spawn_kwargs
 from pathlib import Path
 from typing import Any
 
-from . import CommandSpec, Invariant
+from . import CommandSpec, Invariant, IsolationContractError
 from ._native import (
     NativeLaunch,
     payload_environment,
@@ -97,6 +97,8 @@ def _probe() -> tuple[frozenset[Invariant], str, bool]:
     for field, invariant in _PROBE_INVARIANTS.items():
         if reported.get(field) is True:
             caps.add(invariant)
+    if reported.get("readonly_file") is not True:
+        caps.discard(Invariant.READONLY_CARVEOUT)
     home = reported.get("payload_home") is True
     if Invariant.WRITE_BOUNDARY not in caps:
         missing = [f for f in _PROBE_INVARIANTS if not reported.get(f)]
@@ -144,6 +146,12 @@ class Win32Backend:
 
     def prepare(self, spec: CommandSpec, *, state: Any) -> NativeLaunch:
         del state
+        if sys.platform == "win32" and spec.readonly_roots:
+            if Invariant.READONLY_CARVEOUT not in self.capabilities():
+                raise IsolationContractError(
+                    "Windows cannot verify read-only files and directories (readonly_carveout). "
+                    "Run python -I core/isolation/_win32_exec.py probe before retrying."
+                )
         scratch_dir = private_scratch()
         layers = write_layers(spec.writable_roots, spec.readonly_roots, scratch_dir=scratch_dir,
                               persistent_cache=spec.persistent_cache)
@@ -167,6 +175,9 @@ class Win32Backend:
             "layers": [[str(path), mode] for path, mode in layers.ordered],
             "writable": [str(p) for p in layers.writable],
             "readonly": [str(p) for p in carve_outs],
+            "readonly_files": [
+                str(p) for p, mode in layers.ordered if mode == "ro" and p.is_file()
+            ],
             "git": [str(p) for p in layers.git],
             "memory_bytes": int(getattr(limits, "memory_bytes", 0) or 0),
             "pids": int(getattr(limits, "pids", 0) or 0),

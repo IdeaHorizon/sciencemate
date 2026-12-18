@@ -227,6 +227,7 @@ def runtime_bundle() -> Path:
 
 async def provision(
     record: dict, credentials: dict, *, target_version: str | None = None,
+    expected_version: str | None = None,
     on_progress: Callable[[str, int | None], None] | None = None,
 ) -> tuple[dict, dict]:
     connection, fingerprint = await connect(record, credentials)
@@ -258,12 +259,41 @@ async def provision(
             on_progress("installing", None)
         command = (
             f"set -eu; cd {shlex.quote(directory)}; "
-            "tar -xzf runtime.tar.gz; bash install-runtime.sh"
+            "tar -xzf runtime.tar.gz || "
+            "{ echo SCIENCEMATE_RUNTIME_ERROR=unpack_failed >&2; exit 1; }; "
+            "bash -n install-runtime.sh || "
+            "{ echo SCIENCEMATE_RUNTIME_ERROR=invalid_script >&2; exit 1; }; "
         )
+        if expected_version:
+            # Older installers silently ignore unknown flags. Never run one
+            # unattended, even if shipped under the expected package name.
+            command += (
+                "grep -Fq '/api/v1/remote-runtime/prepare-update' install-runtime.sh || "
+                "{ echo SCIENCEMATE_RUNTIME_ERROR=update_unconfirmed >&2; exit 1; }; "
+                "bash install-runtime.sh --if-idle " + shlex.quote(expected_version)
+            )
+        else:
+            command += "bash install-runtime.sh"
         # The installer reads/writes the API token on the server. No secrets in argv.
         result = await connection.run(command, check=False, timeout=900)
         if result.exit_status:
             codes = {
+                "unpack_failed": (
+                    "远程运行时解压失败，请检查服务器磁盘空间和压缩包完整性。",
+                    "Remote runtime extraction failed. Check disk space and archive integrity.",
+                ),
+                "invalid_script": (
+                    "远程安装脚本未通过 Bash 语法检查，请更新桌面客户端后重试。",
+                    "Installer failed Bash syntax checks. Update the desktop app and retry.",
+                ),
+                "update_busy": (
+                    "服务器上有新任务，未重启。等待空闲后再更新。",
+                    "New work arrived. The server was not restarted. Wait until it is idle.",
+                ),
+                "update_unconfirmed": (
+                    "无法确认版本和空闲状态，未重启。请检查连接后重试。",
+                    "Cannot verify version and idle state. No restart. Check the connection.",
+                ),
                 "linux_required": (
                     "远程运行目前支持 Linux 服务器。",
                     "Remote runtimes currently require a Linux server.",
@@ -288,7 +318,8 @@ async def provision(
             }
             for code, (zh, en) in codes.items():
                 if f"SCIENCEMATE_RUNTIME_ERROR={code}" in result.stderr.splitlines():
-                    raise ThereIsNoSuchHomeError(zh, en=en, status=502)
+                    status = 423 if code == "update_busy" else 502
+                    raise ThereIsNoSuchHomeError(zh, en=en, status=status)
             raise ThereIsNoSuchHomeError(
                 "远程运行时安装失败。请检查服务器网络、Python 环境和后台服务权限后重试。",
                 en="Remote runtime installation failed. Check server networking, Python and "

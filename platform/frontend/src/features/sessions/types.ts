@@ -67,6 +67,8 @@ export interface RunExecutionView {
   /** 与 `/stop` 端点**同一个谓词**：亮着就一定停得掉。 */
   canStop: boolean;
   stopping?: boolean;
+  stoppingSince?: string | null;
+  transcriptIncomplete?: boolean;
   label: string;
   runId: string | null;
   since: string | null;

@@ -540,6 +540,43 @@ def ordinary_workspace_file(root: Path, target: Path, *, source: bool = False,
     return True
 
 
+#: Framework records written next to the manuscript. They are descriptors, not
+#: manuscript bytes: freezing them also freezes the one tool
+#: (``configure_manuscript_project``) that can re-point the working root.
+MANUSCRIPT_DESCRIPTORS = frozenset({"manuscript_project.json", "manuscript_format.json",
+                                    "compilation_inputs.json"})
+
+
+def manuscript_working_root(worktree) -> Path | None:
+    """The manuscript project's declared editable working root, when it has one."""
+    import json as _json
+
+    root = Path(worktree).resolve()
+    paper = root / _NODE_WORKSPACES["writing"]
+    descriptor = paper / "manuscript_project.json"
+    try:
+        if descriptor.resolve() != descriptor:
+            return None
+        data = _json.loads(descriptor.read_text(encoding="utf-8"))
+        value = data.get("working_root") if isinstance(data, dict) else None
+        if not isinstance(value, str) or not value.strip():
+            return None
+        # Only a specific native project below paper can be editable. Never
+        # let a malformed or redirected descriptor unfreeze the entire tree.
+        relative = Path(value)
+        if relative.anchor or ".." in relative.parts:
+            return None
+        target = root / relative
+        parts = target.relative_to(paper).parts
+        if not parts or parts[0] in {"deliveries", "latex_build", "review_snapshots", "rendered"}:
+            return None
+        if target.resolve() != target or not target.is_dir():
+            return None
+        return target
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _manuscript_sources(root, head):
     metadata = head.metadata or {}
     snapshot = metadata.get("delivery_snapshot") or {}
@@ -547,7 +584,15 @@ def _manuscript_sources(root, head):
              if isinstance(row, dict) and isinstance(row.get("path"), str)]
     if not names and isinstance(metadata.get("source_path"), str):
         names.append(metadata["source_path"])
-    return [(root / name).resolve() for name in names if (root / name).resolve().is_relative_to(root)]
+    paper = root / _NODE_WORKSPACES["writing"]
+    sources = []
+    for name in names:
+        path = (root / name).resolve()
+        if path.parent == paper and path.name in MANUSCRIPT_DESCRIPTORS:
+            continue
+        if path.is_relative_to(root):
+            sources.append(path)
+    return sources
 
 
 def manuscript_publication_paths(state: Any) -> tuple[Path, ...]:

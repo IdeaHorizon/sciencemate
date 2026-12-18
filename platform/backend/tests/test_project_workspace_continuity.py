@@ -586,3 +586,92 @@ def test_legacy_fragmented_research_state_continues_v25_as_v26(repository):
     }
     assert store.record("research_state__v25")["content"] == before["content"]
     assert envelope.read_bytes() == original
+
+
+def test_knowledge_migration_keeps_complete_reachable_revision_history(
+    repository, monkeypatch, tmp_path
+):
+    from app.config import data_root, settings
+    from app.services.harness_imports import harness_module
+
+    monkeypatch.setattr(settings, "harness_state_root", str(tmp_path / "legacy-history"))
+    history = harness_module("core.kb_history")
+    home = data_root("state") / "users/old-owner/projects/p"
+    home.mkdir(parents=True)
+    head = home / "kb_claims.jsonl"
+    old = {"id": "claim-1", "title": "initial"}
+    new = {"id": "claim-1", "title": "corrected"}
+    history.prepare(head, None, old)
+    history.prepare(head, old, new)
+    orphan = history.snapshot(head, {"id": "claim-orphan", "title": "interrupted"})
+    head.write_text(json.dumps(new) + "\n")
+    current = Path(attach(repository, "new").path) / ".research/knowledge/kb_claims.jsonl"
+    assert history.read(current, json.loads(current.read_text()), 1) == old
+    assert not (history.directory(current) / (orphan + ".json")).exists()
+    fork = repository.workspace_catalogue("p").create(source_id="primary", title="fork")
+    fork_head = Path(fork["path"]) / ".research/knowledge/kb_claims.jsonl"
+    assert history.read(fork_head, json.loads(fork_head.read_text()), 1) == old
+
+
+def test_tampered_legacy_revision_is_isolated_as_a_migration_conflict(
+    repository, monkeypatch, tmp_path
+):
+    from app.config import data_root, settings
+    from app.services.harness_imports import harness_module
+
+    monkeypatch.setattr(settings, "harness_state_root", str(tmp_path / "legacy-corrupt"))
+    history = harness_module("core.kb_history")
+    home = data_root("state") / "users/old-owner/projects/p"
+    home.mkdir(parents=True)
+    head = home / "kb_claims.jsonl"
+    record = {"id": "claim-original", "title": "original"}
+    history.prepare(head, None, record)
+    head.write_text(json.dumps(record) + "\n")
+    snapshot = history.directory(head) / (record["_history_hash"] + ".json")
+    snapshot.write_text("{}")
+    current = Path(attach(repository, "new").path)
+    assert not (current / ".research/knowledge/kb_claims.jsonl").exists()
+    assert snapshot.read_text() == "{}"
+    conflicts = repository.workspace_catalogue("p").read()["migration"]["conflicts"]
+    assert any(c["reason"] == "incomplete legacy knowledge history" for c in conflicts)
+
+
+def test_branch_does_not_inherit_pending_reviews_or_skill_approvals(repository):
+    source = Path(attach(repository, "first").path)
+    relative = ".research/knowledge/kb_proposals.jsonl"
+    queue = source / relative
+    queue.parent.mkdir(exist_ok=True, parents=True)
+    rows = [
+        {"proposal_type": "kb_update", "proposal_id": "1", "status": "pending"},
+        {"proposal_type": "skill_candidate", "proposal_id": "2", "status": "approved"},
+        {"proposal_type": "skill_candidate", "proposal_id": "3", "status": "pending"},
+        {"proposal_type": "kb_update", "proposal_id": "4", "status": "rejected"},
+    ]
+    raw = "".join(json.dumps(row) + "\n" for row in rows)
+    queue.write_text(raw)
+    fork = repository.workspace_catalogue("p").create(source_id="primary", title="fork")
+    assert queue.read_text() == raw
+    fork_queue = Path(fork["path"]) / relative
+    assert [json.loads(line) for line in fork_queue.read_text().splitlines()] == [rows[-1]]
+
+
+def test_divergent_legacy_heads_keep_both_histories_out_of_shared_git(
+    repository, monkeypatch, tmp_path
+):
+    from app.config import data_root, settings
+    from app.services.harness_imports import harness_module
+
+    monkeypatch.setattr(settings, "harness_state_root", str(tmp_path / "legacy-divergent"))
+    history = harness_module("core.kb_history")
+    for user in ["owner-a", "owner-b"]:
+        home = data_root("state") / f"users/{user}/projects/p"
+        home.mkdir(parents=True)
+        head = home / "kb_claims.jsonl"
+        record = {"id": "claim-original", "title": user}
+        history.prepare(head, None, record)
+        head.write_text(json.dumps(record) + "\n")
+    current = Path(attach(repository, "new").path)
+    assert not (current / ".research/knowledge/kb_claims.jsonl").exists()
+    assert not (current / ".research/knowledge/.kb_history/kb_claims").exists()
+    conflicts = repository.workspace_catalogue("p").read()["migration"]["conflicts"]
+    assert any(c["reason"] == "divergent legacy knowledge" for c in conflicts)

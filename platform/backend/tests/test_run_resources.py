@@ -142,7 +142,24 @@ async def test_stale_worker_sample_is_discarded(monkeypatch):
     )
     manager._sessions[manager._key("p", "s")] = owner
     monkeypatch.setattr(run_resources, "measure", lambda *_: Usage(90, 1, 100, 5))
+    # A fast thread can finish before sleep(0) resumes. Hold the measured
+    # warning until the worker has moved to its next run.
+    sampled = asyncio.Event()
+    release = asyncio.Event()
+    notice = owner.resources.notice
+
+    async def delayed_notice(*args):
+        result = await notice(*args)
+        sampled.set()
+        await release.wait()
+        assert result and result["kind"] == "pressure"
+        return result
+
+    monkeypatch.setattr(owner.resources, "notice", delayed_notice)
     observation = asyncio.create_task(manager.resource_notice("p", "s", "r", "en"))
-    await asyncio.sleep(0)
-    owner.binding = AppRunBinding("u", "c", "next", "s", "b")
+    try:
+        await asyncio.wait_for(sampled.wait(), timeout=5)
+        owner.binding = AppRunBinding("u", "c", "next", "s", "b")
+    finally:
+        release.set()
     assert await observation is None

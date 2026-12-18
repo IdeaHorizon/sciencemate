@@ -126,13 +126,76 @@ async def test_draft_is_picked_up_by_terminal_scan_without_passing_it_again(tmp_
     from core import kb_promotion as kp
 
     state = _state(tmp_path, "p_pickup")
-    c = _claim(state)
-    await execute_tool("draft_knowledge_card", state, claim_id=c["id"], **_CARD)
+    source, _ = state.write_kb("chunks", {
+        "text": "Routing benchmark protocol and measured costs.",
+        "source": "doi:10.1000/routing-example",
+    })
+    c = _claim(state, sources=[source["id"]])
+    saved = await execute_tool("draft_knowledge_card", state, claim_id=c["id"], **_CARD)
+    assert saved["status"] == "success"
     _make_terminal(state)
 
     scan = kp.promotion_scan(state)          # 注意：没传 drafts=
     assert c["id"] in {x.source_id for x in scan["human_batch"]}, (
         "草稿在盘上，扫盘却没捡起来 —— 起草和晋升又断成两截了")
+
+    [receipt] = kp.offer_to_the_organisation(
+        state, project_id=state.project_id, at="2026-12-15T00:00:00Z"
+    )["queued"]
+    [pending] = kp.review_queue()
+    assert pending["id"] == receipt["proposal_id"]
+    assert pending["source_id"] == c["id"]
+    assert pending["card"]["why"] == _CARD["why"]
+    assert pending["evidence_closure"] == [source["id"]]
+    wrong = kp.adopt(_state(tmp_path, "p_other"), pending["id"],
+                     approved_by="reviewer", at="2026-12-15T00:00:01Z")
+    assert wrong["code"] == "wrong_project"
+    assert state.list_kb("claims", scope_filter="org") == []
+    approved = kp.adopt(state, pending["id"], approved_by="reviewer", at="2026-12-15T00:00:02Z")
+    assert approved["status"] == "success"
+    [published] = state.list_kb("claims", scope_filter="org")
+    assert published["why"] == _CARD["why"]
+    assert published["promoted_from"]["source_id"] == c["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing", "unknown_origin", "foreign", "unverified"])
+async def test_complete_draft_does_not_bypass_evidence_or_scope_checks(tmp_path, case):
+    from core import kb_promotion as kp
+
+    state = _state(tmp_path, "draft_" + case)
+    if case == "missing":
+        # Preserve the old dangling-reference case as a negative control.
+        claim = _claim(state)
+    else:
+        source = {"text": "routing costs", "source": "artifact:unknown"}
+        if case == "foreign":
+            artifact = state.save_artifact("experiment_log", "Router", "routing costs")
+            state.mark_frozen(artifact["id"])
+            source.update(source="doi:10.1000/routing-example", origin_project_id="someone_else",
+                          origin_artifact_id=artifact["id"])
+        if case == "unverified":
+            source["source"] = "doi:10.1000/routing-example"
+        chunk, _ = state.write_kb("chunks", source)
+        claim = _claim(state, sources=[chunk["id"]])
+    saved = await execute_tool("draft_knowledge_card", state, claim_id=claim["id"], **_CARD)
+    assert saved["status"] == "success"
+    if case == "unverified":
+        path = state._kb_path("claims", "project")
+        [row] = state._read_kb_records(path)
+        state._write_kb_records(path, [{**row, "status": "needs_review"}])
+    _make_terminal(state)
+    scan = kp.promotion_scan(state)
+    assert claim["id"] in kp.card_drafts(state)
+    assert not scan["human_batch"]
+    assert any(item["source_id"] == claim["id"] for item in scan["blocked"])
+    result = kp.offer_to_the_organisation(
+        state, project_id=state.project_id, at="2026-12-15T00:00:00Z"
+    )
+    assert not result["queued"] and not kp.review_queue()
+    if case == "foreign":
+        assert not result["landed"] and not state.list_kb("chunks", scope_filter="org")
+    assert not state.list_kb("claims", scope_filter="org")
 
 
 # ── 草稿照落，缺什么标什么（判决拆除 O8）——墙若加回来这几条转红 ─────────────

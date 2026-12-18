@@ -391,7 +391,8 @@ def can_transition_claim_status(from_s: str, to_s: str) -> bool:
 
 
 def is_experiment_id(s: str) -> bool:
-    return isinstance(s, str) and s.startswith("experiment_") and len(s) >= 19
+    # An artifact uses <type>__<name>. It may be arbitrarily long.
+    return isinstance(s, str) and s.startswith("experiment_") and "__" not in s and len(s) >= 19
 
 
 #: 翻 verdict 的契约：reasoning 非空 + evidence_ids 每项是 chunk_/experiment_/claim_ id
@@ -463,7 +464,7 @@ _COMMON_LIFECYCLE = {"status", "last_reviewed_at", "review_history"}
 _FIELDS: dict[str, dict[str, set[str]]] = {
     "concepts": {
         "canonical": {"canonical_name", "concept_type", "description",
-                       "aliases", "attributes"},
+                       "aliases", "attributes", "source_claim_ids"},
         "derived": {"related_to"},
         "lifecycle": {"merged_into_concept_id"},
     },
@@ -545,7 +546,7 @@ _FIELDS: dict[str, dict[str, set[str]]] = {
             "origin_artifact_version", "origin_content_hash",
             # 自产证据晋升到 org 时记源项目 —— 产物是项目级的，跨不过来，
             # 但"哪个项目的哪一版哪个哈希"跨得过来，链就走得通。
-            "origin_project_id",
+            "origin_project_id", "origin_file_pin",
             "offset", "length",
             "author_concept_ids",            # ★ v3 paper 作者 wiring
             "corresponding_author_concept_id",
@@ -1020,6 +1021,8 @@ def merge_kb_record(entity: str, old: dict, new: dict, *, now: str) -> dict:
     # created_by_role 不变（首次创建的 origin 不漂移）
 
     if entity == "concepts":
+        if new.get("source_claim_ids"):
+            merged["source_claim_ids"] = _merge_list_unique(old.get("source_claim_ids"), new["source_claim_ids"])
         merged["canonical_name"] = old["canonical_name"]   # canonical 永不改
         merged["concept_type"] = old["concept_type"]
         merged["description"] = _merge_strings(

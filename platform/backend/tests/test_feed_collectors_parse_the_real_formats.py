@@ -138,6 +138,22 @@ async def test_trusted_science_news_is_not_misclassified_as_a_journal_paper() ->
 
 
 @pytest.mark.asyncio
+async def test_paper_details_keep_the_end_of_rss_and_arxiv_abstracts() -> None:
+    text = "A long discussion of sediment. " * 60 + "Final conclusion."
+    raw = RSS2.replace(b"Version 2 is out.", text.encode())
+    journal = await collectors.collect_rss(_Client(raw), {"url": "https://example.org/feed"})
+    assert journal[0].summary == text
+    atom = ARXIV_ATOM.replace(b"Accounting for information flow on the path space.", text.encode())
+    preprints = await collectors.collect_arxiv(_Client(atom), {"category": "cs.LG"})
+    assert preprints[0].summary == text
+
+    news = await collectors.collect_rss(
+        _Client(raw), {"url": "https://example.org/feed", "content_kind": "news"}
+    )
+    assert len(news[0].summary) <= 1200 and news[0].summary.endswith("…")
+
+
+@pytest.mark.asyncio
 async def test_an_entity_bomb_is_refused_before_parsing() -> None:
     """源在我们控制之外，而 `xml.etree` 对实体炸弹是脆弱的。
 

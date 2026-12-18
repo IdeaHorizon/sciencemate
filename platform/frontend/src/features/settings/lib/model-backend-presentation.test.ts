@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ModelBackend } from "@/lib/api";
-import { deduplicateModelBackends, modelBackendDisplayName, modelBackendModelLabel } from "./model-backend-presentation.ts";
+import { deduplicateModelBackends, modelBackendDisplayName, modelBackendModelLabel, modelConcurrencyGroups } from "./model-backend-presentation.ts";
 
 function backend(overrides: Partial<ModelBackend>): ModelBackend {
   return {
@@ -38,4 +38,17 @@ test("real endpoints remain distinct when provider and model match", () => {
     backend({ id: "two", provider: "openai", model: "model-a", base_url: "https://two.example/v1" }),
   ]);
   assert.equal(items.length, 2);
+});
+
+test("one limit per service across models, excluding older and read-only connections", () => {
+  const limit = { endpoint: "https://one.example", source: "runtime" as const, capacity: 3, fallback: 3 };
+  const groups = modelConcurrencyGroups([
+    backend({ id: "older", editable: true }),
+    backend({ id: "shared", editable: false, concurrency: limit }),
+    backend({ id: "a", display_name: "Chat", editable: true, concurrency: limit }),
+    backend({ id: "b", display_name: "Vision", editable: true, concurrency: limit }),
+    backend({ id: "c", display_name: "Other", editable: true, concurrency: { ...limit, endpoint: "https://two.example" } }),
+  ]);
+  assert.deepEqual(groups.map(({ id, names }) => [id, names]), [["a", ["Chat", "Vision"]], ["c", ["Other"]]]);
+  assert.equal(groups[0].limit.capacity, 3);
 });

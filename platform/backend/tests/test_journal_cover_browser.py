@@ -180,7 +180,7 @@ async def test_timed_out_worker_tab_is_replaced_before_next_journal(monkeypatch)
         return journal.name == "HumanVerification"
     monkeypatch.setattr(browser, "Browser", Browser)
     monkeypatch.setattr(browser, "config", lambda: {"cdp_url": "http://localhost:29222"})
-    monkeypatch.setattr(browser, "candidate_index", lambda: {j.key: j for j in journals})
+    monkeypatch.setattr(browser, "inventory_journals", lambda: journals)
     monkeypatch.setattr(browser, "enriched", lambda j: j)
     monkeypatch.setattr(browser, "process", process)
     monkeypatch.setattr(browser, "report", lambda journals, **kw: kw)

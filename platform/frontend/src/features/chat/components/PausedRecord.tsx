@@ -28,10 +28,7 @@ export function PausedRecord({ pause }: { pause: ChatPause }) {
   const fromLabel = pause.askingNodeType
     ? nodeDisplayName(pause.askingNodeType, lang)
     : t({ zh: "研究助手", en: "Research assistant" });
-  const sortedOptions = useMemo(
-    () => [...pause.options].sort((a, b) => Number(b.recommended) - Number(a.recommended)),
-    [pause.options],
-  );
+
   return (
     <section className="human-input-prompt is-readonly kind-record" aria-label={t({ zh: "已记录的问题", en: "Recorded question" })}>
       <header>
@@ -49,11 +46,11 @@ export function PausedRecord({ pause }: { pause: ChatPause }) {
           <RichText text={brief} />
         </div>
       )}
-      {sortedOptions.length > 0 && (
+      {pause.options.length > 0 && (
         <div className="human-input-choices-block">
           <span className="human-input-section-label">{t({ zh: "原备选方案", en: "Previous options" })}</span>
           <ul className="human-input-record-options">
-            {sortedOptions.map((option) => {
+            {pause.options.map((option) => {
               const said = decisionChoiceText(option.choiceId, option, lang, pause.facts);
               return (
                 <li key={option.id} className={option.recommended ? "is-recommended" : undefined}>

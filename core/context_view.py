@@ -377,9 +377,15 @@ class ContextView:
         else:
             record = self.read_receipt(result_ref)
         content = record["content"]
+        continuation = {}
         if field is not None:
             from .structured_results import field_value
-            value = field_value(json.loads(content), field)
+            original = json.loads(content)
+            value = field_value(original, field)
+            tool = record["key"].partition("|")[0]
+            if (tool in {"read_file", "read_writing_source"} and field == "content"
+                    and isinstance(original, dict) and type(original.get("next_offset")) is int):
+                continuation["source_next_offset"] = original["next_offset"]
             content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         if find is not None:
             if not find or len(find) > min(160, limit):
@@ -394,7 +400,8 @@ class ContextView:
                     tool_call_id=record.get("tool_call_id"), turn=record.get("turn"),
                     content=content[offset:end], offset=offset, total_chars=len(content),
                     truncated=end < len(content), next_offset=end if end < len(content) else None,
-                    **({"field": field} if field is not None else {}))
+                    **({"field": field} if field is not None else {}),
+                    **(continuation if end == len(content) else {}))
 
     def recover(self, tool_name: str, args: dict | None) -> str | None:
         """从 run log 取回某个 key 的最新原文。取不到返回 None。"""

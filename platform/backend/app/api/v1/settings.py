@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.assembly import language_the_person_chose_at_install, system_languages_of_the_person
 from app.auth import get_current_user
+from app.config import model_endpoint_limits_dir, settings
 from app.database import get_db
 from app.models.execution import Run, SessionProjection
 from app.models.model_backend import ModelBackendConfig, UserModelBackendPreference
@@ -27,6 +28,7 @@ from app.schemas.settings import (
 )
 from app.services.user_interface import Language, effective_interface, language_for, language_on_screen, say
 from app.services.model_backends import (
+    HARNESS_COMPATIBLE_PROVIDERS,
     bring_in_what_others_provide,
     tell_the_provider_about_the_choice,
     where_it_comes_from,
@@ -328,7 +330,63 @@ def _validated_roles(requested: list[str] | None, lang: Language) -> list[str]:
     return list(dict.fromkeys(requested))
 
 
+class ModelConcurrencyWrite(SettingsModel):
+    capacity: int | None = Field(strict=True, ge=1, le=128)
+
+
+def _editable_endpoint(config: ModelBackendConfig, user: User) -> str | None:
+    from app.services.harness_runtime import _provider_base_url
+
+    if config.provider not in HARNESS_COMPATIBLE_PROVIDERS or not can_edit_backend(user, config):
+        return None
+    return _provider_base_url(config)
+
+
+def _model_concurrency(config: ModelBackendConfig, user: User) -> dict | None:
+    from app.services.harness_imports import harness_module
+
+    directory = model_endpoint_limits_dir()
+    endpoint = _editable_endpoint(config, user)
+    if directory is None or not endpoint:
+        return None
+    admission = harness_module("core.llm_admission")
+    configured = settings.harness_llm_max_concurrent
+    policy = admission.admission_policy(endpoint, configured=configured, limits_dir=directory)
+    return {
+        "endpoint": admission.endpoint_base(endpoint),
+        "capacity": policy.capacity,
+        "source": policy.source,
+        "fallback": admission.capacity(configured),
+    }
+
+
+@router.put("/model-backends/{backend_id}/concurrency")
+async def put_model_concurrency(
+    backend_id: str,
+    data: ModelConcurrencyWrite,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    lang: Language = Depends(language_on_screen),
+) -> dict:
+    from app.services.harness_imports import harness_module
+
+    config = await get_visible_backend(db, user, backend_id)
+    directory = model_endpoint_limits_dir()
+    endpoint = _editable_endpoint(config, user)
+    if directory is None or not endpoint:
+        raise _not_yours_to_change(config, lang)
+    try:
+        harness_module("core.llm_admission").set_endpoint_capacity(directory, endpoint, data.capacity)
+    except OSError as exc:
+        raise HTTPException(503, detail=say({
+            "zh": "无法保存模型并发上限，请检查数据目录的写入权限。",
+            "en": "Could not save the concurrency limit. Check write access to the data directory.",
+        }, lang)) from exc
+    return _model_concurrency(config, user)
+
+
 def _response(config: ModelBackendConfig, user: User, effective_id: str | None) -> dict:
+    concurrency = _model_concurrency(config, user)
     return {
         "id": config.id,
         "roles": list(config.roles or []),
@@ -343,6 +401,7 @@ def _response(config: ModelBackendConfig, user: User, effective_id: str | None) 
         "model": config.model,
         "base_url": config.base_url,
         "context_window_tokens": config.context_window_tokens,
+        **({"concurrency": concurrency} if concurrency is not None else {}),
         "status": backend_status(config),
         "is_default": config.id == effective_id,
         "scope": {"kind": config.scope_kind, "id": config.scope_id},

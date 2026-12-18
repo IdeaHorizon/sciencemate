@@ -13,6 +13,7 @@ from core.llm import framework_notice
 from core.loop_hooks import HookContext, LoopHook, register_loop_hook
 from shared.lib.external_content import frame_payload
 
+from . import revision_progress
 from .tools.w_brief import load_brief
 from .tools.w_claims import _read_selector, build_final_claim_targets
 from .tools.w_common import paper_dir, read_json
@@ -311,4 +312,11 @@ register_loop_hook(LoopHook(
     on_turn_end=remember_source_reads, context_slot="writing_source_context", background_snapshot=True,
     project_final_request=project_live_source_duplicates,
     description="Keep bounded verbatim consulted sources/calculations recoverable across ordinary compaction.",
+))
+
+
+register_loop_hook(LoopHook(
+    name="writing_revision_progress", context_slot="writing_revision_progress",
+    on_turn_start=revision_progress.begin, on_turn_end=revision_progress.observe,
+    description="Track manuscript revisions separately from evidence acquisition.",
 ))

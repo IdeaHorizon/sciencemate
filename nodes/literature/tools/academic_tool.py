@@ -11,13 +11,28 @@ from typing import Any
 
 from core.kb_history import atomic_write
 from core.tool_request import reserve_keys, reserved_keys
-from shared.contrib.literature_identity import PublicationIdentityIndex, paper_identity
+from shared.contrib.literature_identity import PublicationIdentityIndex, normalize_doi, paper_identity
+from shared.contrib.literature_provenance import selected_metadata_provenance
 
 from . import academic_search
 
 PER_CALL = 30
 SEEN_KEY = "_literature_model_paper_keys"
 POOL_KEY = "_literature_academic_candidates"
+
+
+def delivery_key(paper):
+    """Charge the exact record delivered; identical titles alone can span years."""
+    if doi := normalize_doi(paper.get("doi")):
+        return doi
+    for field in ("url", "arxiv_url", "pdf_url"):
+        match = re.fullmatch(r"https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?",
+                             str(paper.get(field) or ""), re.I)
+        if match:
+            return "arxiv:" + match[1]
+    if identity := paper_identity(paper):
+        return f"{identity}|year:{paper.get('year') or ''}"
+    return paper.get("candidate_ref") or ""
 
 
 def _save(state, snapshot):
@@ -54,8 +69,23 @@ def _coverage(diagnostics):
     unavailable = diagnostics.get("unavailable_sources") or []
     if unavailable:
         flags.append("本轮来源未完成：" + ", ".join(unavailable))
-    warning_codes = sorted({str(w.get("code")) for w in diagnostics.get("warnings") or []
-                            if isinstance(w, dict) and w.get("code")})
+    # A source may have returned hits on one query and failed on another.
+    # Keep that distinction without copying provider response bodies into reports.
+    warnings = [w for w in diagnostics.get("warnings") or [] if isinstance(w, dict)]
+    failures = set()
+    for warning in warnings:
+        if warning.get("code") != "source_request_failed":
+            continue
+        status = warning.get("http_status")
+        reason = "超时" if warning.get("reason") == "timeout" else "请求失败"
+        if isinstance(status, int) and 400 <= status <= 599:
+            reason = f"HTTP {status}"
+        for source in warning.get("sources") or ():
+            if isinstance(source, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,48}", source):
+                failures.add(f"{source}（{reason}）")
+    if failures:
+        flags.append("部分请求未完成，涉及 " + "、".join(sorted(failures)))
+    warning_codes = sorted({str(w["code"]) for w in warnings if w.get("code")})
     if warning_codes:
         flags.append("来源提示：" + ", ".join(warning_codes[:8]))
     sources = [k for k, v in (diagnostics.get("source_counts") or {}).items() if v]
@@ -64,7 +94,7 @@ def _coverage(diagnostics):
     return flags
 
 
-def _page(state, snapshot: dict, *, offset: int | None = 0, limit: int = 20, detail=False) -> dict:
+def _page(state, snapshot: dict, *, offset: int | None = 0, limit: int = 20, detail=False, skip=None) -> dict:
     """Keep source ranks stable. Only implicit continuation skips prior deliveries."""
     candidates = snapshot["papers"]
     diagnostics = snapshot["diagnostics"]
@@ -77,10 +107,14 @@ def _page(state, snapshot: dict, *, offset: int | None = 0, limit: int = 20, det
         index = cursor
         cursor += 1
         item = dict(candidates[index])
-        key = paper_identity(item)
+        key = delivery_key(item)
+        if not key:
+            key = item["candidate_ref"] = f"{snapshot['search_id']}:{index}"
         # A fresh search can promote an earlier hit. Explicit ranks (including
         # detail reads) must never shift because another query delivered a paper.
-        if offset is None and not detail and key in seen:
+        if skip is not None and index in skip:
+            continue
+        if skip is None and offset is None and not detail and key in seen:
             continue
         if key in delivered:
             repeated.append(index)
@@ -93,6 +127,7 @@ def _page(state, snapshot: dict, *, offset: int | None = 0, limit: int = 20, det
     counts = Counter(str(p.get("source") or "<empty>").split("/", 1)[0].lower() for p in projected)
     return {
         **diagnostics,
+        **({"topic": snapshot["topic"]} if snapshot.get("topic") else {}),
         "status": "success", "search_id": snapshot["search_id"], "query": snapshot["query"],
         "offset": projected[0]["candidate_index"] if projected else cursor,
         "next_offset": cursor if cursor < len(candidates) else None, "candidate_count": len(candidates),
@@ -104,13 +139,41 @@ def _page(state, snapshot: dict, *, offset: int | None = 0, limit: int = 20, det
     }
 
 
+def _merge_candidate(previous, incoming, *, refresh=False):
+    """Keep rank and source offsets stable, and translations tied to their own abstract."""
+    merged = dict(previous)
+    if refresh:
+        merged.update(incoming)
+    if doi := previous.get("doi") or incoming.get("doi"):
+        merged["doi"] = doi
+    before, after = previous.get("abstract") or "", incoming.get("abstract") or ""
+    if before != after:
+        old_size, new_size = len(before.strip()), len(after.strip())
+        choose_new = new_size > old_size or (refresh and new_size == old_size)
+        richer = incoming if choose_new else previous
+        for key in ("abstract", "abstract_zh", "abstract_source", "abstract_provenance"):
+            if key in richer:
+                merged[key] = richer[key]
+            else:
+                merged.pop(key, None)
+    merged["metadata_provenance"] = selected_metadata_provenance(previous, incoming, merged)
+    return merged
+
+
 def first_page(state, query, papers, diagnostics, limit, **extra):
-    identities = PublicationIdentityIndex()
+    from .candidate_review import CandidateIdentities
+    papers = list(papers)
+    identities = CandidateIdentities(papers)
     unique = []
+    positions = {}
     for paper in papers:
-        if identities.find(paper) is None:
+        key = identities.key(paper)
+        if key is None or key not in positions:
+            positions[key] = len(unique)
             unique.append(paper)
-            identities.remember(paper)
+        else:
+            pos = positions[key]
+            unique[pos] = _merge_candidate(unique[pos], paper)
     diagnostics = dict(diagnostics)
     if not diagnostics.get("source_counts"):
         diagnostics["source_counts"] = dict(Counter(p["source"] for p in unique if p.get("source")))
@@ -138,6 +201,7 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
         sources.discard("semantic_scholar")
     include_school = options.get("include_school") if options.get("include_school") is not None else not explicit
     private_task = None
+    screening = {}
 
     def progress(event):
         nonlocal private_task
@@ -150,7 +214,8 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
     try:
         result = await academic_search.run_literature_search(
             {"query": query, "limit": 200}, progress,
-            enabled_sources=sources if explicit else None, year_from=year_from,
+            enabled_sources=sources if explicit else None, year_from=year_from, screening=screening,
+            full_abstracts=True,
         )
         extra = await private_task if private_task else {"papers": [], "warnings": [], "sources": {}}
     except asyncio.CancelledError:
@@ -200,12 +265,80 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
     diagnostics["public_candidate_count_before_admission"] = result.get("candidate_count")
     diagnostics["requested_query_mode"] = "question"
     diagnostics["query_result_cache_used"] = False
+    if screening:
+        admission = (result.get("strategy_diagnostics") or {}).get("admission") or {}
+        reasons = Counter(admission.get("excluded_by_reason") or {})
+        diagnostics["screening"] = {
+            "scope": "public", "before": admission.get("candidate_count"),
+            "eligible": admission.get("eligible_count"), "returned": admission.get("returned_count"),
+            "rejected_by": dict(reasons.most_common(3)),
+            "adjacent": sum(r["decision"] == "adjacent" for r in screening["records"]),
+            "follow_up": "read_literature_screening(search_id, adjacent_only=true)",
+        }
     return first_page(state, query, papers, diagnostics, max(1, max_results),
-                      public_and_school=public_and_school["papers"], year_from=year_from)
+                      public_and_school=public_and_school["papers"], year_from=year_from, screening=screening,
+                      topic=options.get("topic"))
+
+
+async def read_screening(state, search_id: str, offset: int = 0, limit: int = 10,
+                         adjacent_only: bool = False, identity: str = "", **_) -> dict:
+    """Independent audit cursor. Inspecting rejected hits must not mark them as delivered."""
+    snapshot = _load(state, search_id)
+    trace = snapshot and snapshot.get("screening")
+    if not trace:
+        return {"status": "error", "error": "当前运行没有该问题检索的筛选记录。"}
+    records = trace["records"]
+    if adjacent_only:
+        records = sorted((r for r in records if r["decision"] == "adjacent"),
+                         key=lambda row: row["relevance"], reverse=True)
+    if identity:
+        records = [r for r in records if r["identity"] == identity]
+    offset = max(0, offset)
+    batch = records[offset:offset + min(PER_CALL, max(1, limit))]
+    end = offset + len(batch)
+    return {"status": "success", "search_id": search_id, "offset": offset,
+            "next_offset": end if end < len(records) else None, "record_count": len(records),
+            "screening": snapshot["diagnostics"]["screening"], "adjacent_only": adjacent_only,
+            "records": batch, "compiled_groups": trace["compiled_groups"],
+            "planner_groups": trace["planner_groups"],
+            "guidance": "相邻论文仅供补查，不能证明缺失的研究条件。可按题名用 search_papers 补查原文。"}
 
 
 async def read_candidates(state, search_id: str, offset: int | None = None, limit: int = 20,
-                          refresh_sources: bool = False, detail: bool = False, **_) -> dict:
+                          refresh_sources: bool = False, detail: bool = False, index_id: str = "", **_) -> dict:
+    if index_id and search_id != "next":
+        return {"status": "error", "error": "按阅读索引继续筛选时请使用 search_id=next。"}
+    if search_id == "next":
+        if offset is not None or refresh_sources or detail:
+            return {"status": "error", "error": "指定序号、刷新来源或回读详情请提供原始 search_id。"}
+        from .candidate_review import CandidatePool
+        pool = CandidatePool(state)
+        screening = None
+        reservation = "literature_review:" + index_id
+        if index_id:
+            from .reading import _manifest
+            try:
+                if index_id not in {r["id"] for r in state.list_artifacts("literature_index", own_only=True)}:
+                    raise ValueError("当前运行没有这份阅读索引。")
+                screening = _manifest(state, index_id).get("screening", [])
+            except (ValueError, TypeError) as exc:
+                return {"status": "error", "error": str(exc)}
+        snapshot, skip = pool.next_batch(reserved_keys(state, SEEN_KEY), screening=screening,
+                                         planned=reserved_keys(None, reservation))
+        if not snapshot:
+            guidance = {"all_screened": "本次返回的候选均已有取舍记录，仍需留意来源覆盖范围。",
+                        "reserved": "待处理条目已在同批请求中预留，请等本批结果返回。",
+                        "empty": "本轮尚无候选，请检查来源覆盖和检索条件。"}
+            return {"status": "success", "papers": [], "delivery_status": skip,
+                    "guidance": guidance.get(skip, "没有新的题名可展示。已送达的论文仍须单独记录取舍理由。")}
+        result = _page(state, snapshot, limit=limit, skip=skip)
+        if index_id:
+            # Sibling reservations live only within this model request. A later
+            # request must see these rows again until a decision is recorded.
+            sid = snapshot["search_id"]
+            reserve_keys(None, reservation, {repr(pool.rows[sid, r["candidate_index"]]) for r in result["papers"]})
+            result.setdefault("topic", snapshot["query"])
+        return result
     snapshot = _load(state, search_id)
     if snapshot is None:
         return {"status": "error", "error": "当前运行没有这次检索的候选，请先调用 search_papers。"}
@@ -240,7 +373,9 @@ async def read_candidates(state, search_id: str, offset: int | None = None, limi
                         ordered.append(paper)
                         existing.remember(paper)
                     else:
-                        previous.update(paper)
+                        merged = _merge_candidate(previous, paper, refresh=True)
+                        previous.clear()
+                        previous.update(merged)
                         existing.remember(previous)
                 if len(ordered) > previous_length and not detail:
                     # This explicit refresh returns the newly appended batch. Earlier

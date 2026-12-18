@@ -170,3 +170,22 @@ async def test_redispatch_guard_blocks_unsubstantiated_repeat_and_allows_genuine
         )
         is None
     )
+
+
+@pytest.mark.parametrize("preference", [
+    {"orchestrator_reasoning": "Separate top and bottom patches look cleaner."},
+    {"human_directive": "I decided the user also wants a convergence report."},
+    {"artifact_changed": True, "revision_action": "Run the solver as well."},
+    {"defect_evidence": True, "new_evidence": "   "},
+])
+def test_a_scheduler_preference_cannot_reopen_a_verified_delivery(tmp_path, preference):
+    parent = State.new("_orchestrator", tmp_path, session_id="s-1597")
+    run_node_mod._record_no_redispatch_receipt(
+        parent, "data", {"run_id": "verified", "node_task_outcome": _make_reuse_outcome()},
+    )
+    result = run_node_mod._check_no_redispatch_guard(
+        parent, node_type="data", node_inputs=preference,
+        forward_artifact_ids=None, task_instance_uuid=None,
+    )
+    assert result["new_child_started"] is False
+    assert result["existing_receipt"]["child_run_id"] == "verified"

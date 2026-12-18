@@ -277,3 +277,117 @@ async def test_temporary_delivery_and_permanent_goal_revision_survive_reopen(st)
     conflict = await run_tool("memory_write", st, section="goal", text=revised, derived_from=[revised],
                               goal_scope="project", previous_goal=original)
     assert conflict["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_universal_tool_failure_stops_at_confirmed_success(st, tmp_path):
+    from core import api
+    from core.memory_delivery import onboarding_slice
+
+    kwargs = dict(text="document listing unavailable", category="tool_failure", tools=["list_artifacts"])
+    created = await run_tool("memory_note", st, **kwargs)
+    assert created["status"] == "success"
+    assert (await run_tool("memory_note", st, **kwargs))["seen"] == 1
+    assert "unavailable" in onboarding_slice(st, "_orchestrator")
+    result = await run_tool("list_artifacts", st)
+    assert "memory_note_on_this_tool" not in result
+    assert result["memory_correction"]["withdrawn_entries"] == [created["entry"]["id"]]
+    reopened = State.new("_orchestrator", tmp_path / "runs", st.project_id,
+                         project_worktree=st.project_worktree)
+    assert not onboarding_slice(reopened, "_orchestrator")
+    assert (await run_tool("memory_recall", reopened))["manual_total"] == 0
+    [history] = api.memory_entries(st.project_id, workspace=st.project_worktree)
+    assert history["status"] == "stale" and history["counterexample_run"] == st.run_id
+
+    # A fresh failure can reopen the same entry, preserving its identity.
+    await run_tool("memory_note", reopened, **kwargs)
+    [active] = M.manual_entries(reopened)
+    assert active.entry_id == created["entry"]["id"] and active.revision == 3
+
+
+@pytest.mark.asyncio
+async def test_build_change_suppresses_only_version_bound_tool_failures(st, monkeypatch):
+    from core.memory_delivery import onboarding_slice, tool_briefing
+    from core.memory_forget import scan_for_forgetting
+
+    monkeypatch.setattr(M, "_runtime_digest", lambda: "v1")
+    await run_tool("memory_note", st, text="Failure marker", category="tool_failure",
+                   tools=["list_artifacts"])
+    await run_tool("memory_note", st, text="Conditional note on partial data",
+                   tools=["list_artifacts"])
+    assert "Failure marker" in onboarding_slice(st, "_orchestrator")
+    monkeypatch.setattr(M, "_runtime_digest", lambda: "v2")
+    assert "Failure marker" not in onboarding_slice(st, "_orchestrator")
+    assert "Failure marker" not in tool_briefing(st, "list_artifacts")
+    assert "Conditional note" in tool_briefing(st, "list_artifacts")
+    [stale] = scan_for_forgetting(st)["decayed"]
+    assert stale["why"] == "runtime_changed"
+
+
+def test_legacy_absolute_tool_failure_gets_narrow_counterexample(st):
+    from core.memory import record_tool_recovery
+
+    tool = "submit_scientific_review"
+    text = "submit_scientific_review therefore always returns 'No actual review subject'."
+    M.memory_path(st).write_text(
+        "<!-- section:manual_pitfall -->\n- " + text + "\n"
+        "  <!-- @ tools=submit_scientific_review,read_artifact | nodes=_orchestrator | run=old -->\n"
+        "<!-- /section:manual_pitfall -->\n")
+    entries = M.manual_entries(st)
+    assert entries[0].failure_tool == tool
+    assert not record_tool_recovery(st, "read_artifact", {"status": "success"}, entries)
+    assert not record_tool_recovery(st, tool, {"status": "error"}, entries)
+    assert not record_tool_recovery(st, tool, {"status": "success", "dry_run": True}, entries)
+    assert record_tool_recovery(st, tool, {"status": "success"}, entries)
+    assert M.manual_entries(st) == []
+    assert M.manual_entries(st, include_inactive=True)[0].text == text
+
+
+def test_unsettled_decisions_are_projected_by_workspace_without_creating_a_store(st, tmp_path):
+    from core import api
+    from core.memory_delivery import situation_block
+    from core.research_learning import Notebook
+
+    st.tenant_id = "team"
+    path = Notebook(st, read_only=True).path
+    assert M.open_decisions(st) == []
+    assert not path.exists()
+    book = Notebook(st)
+    for i in range(5):
+        key = f"d{i}"
+        book.decide(key, question="Can A reproduce?", choice="test A", alternative="B",
+                    falsifier=f"counterexample {i}")
+        if i:
+            book.settle(key, checker="independent", output="result", passed=True)
+    [decision] = book.unresolved(1)
+    assert decision["id"] == "d0"
+    [entry] = api.memory_entries(st.project_id, workspace=st.project_worktree, tenant_id="team")
+    assert entry["kind"] == "decision" and entry["reopen_if"] == "counterexample 0"
+    assert "counterexample 0" in situation_block(st, "_orchestrator")
+    assert api.memory_entries(st.project_id, workspace=tmp_path / "other", tenant_id="team") == []
+    assert api.memory_entries(st.project_id, workspace=st.project_worktree, tenant_id="other") == []
+    book.settle("d0", checker="independent", output="result", passed=False)
+    assert M.open_decisions(st) == []
+
+
+def test_project_memory_archive_and_orientation_share_only_real_legacy_notes(st):
+    from core import api
+
+    path = st.project_worktree / "MEMORY.md"
+    path.write_text(
+        "# Memory\nThis is the project's single, curated memory.\n"
+        "## Goals\n- Establish the Project's measurable research goals.\n"
+        "- 确定这个项目可以衡量的研究目标。\n<!-- hidden -->\n"
+    )
+    assert M.legacy_notes(st) == ""
+    assert not M.legacy_orientation_lines(st)
+    notes = ["- " + "x" * 260, *[f"- Observation {i}" for i in range(10)]]
+    path.write_text(path.read_text() + "\n".join(notes))
+    M.write_section(st, "goal", "Test reproducibility")
+    before = path.read_bytes()
+    records = api.memory_entries(st.project_id, workspace=st.project_worktree)
+    [archived] = [r for r in records if r["kind"] == "legacy"]
+    assert archived["status"] == "archived"
+    assert archived["content"] == "\n".join(notes)
+    assert M.legacy_orientation_lines(st) == ["（长条目请读 MEMORY.md 原文）", *notes[1:8]]
+    assert before == path.read_bytes()

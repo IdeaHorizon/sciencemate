@@ -139,6 +139,8 @@ class _ArticleMeta(HTMLParser):
         self.titles = []
         self.authors = []
         self.arxiv_ids = set()
+        self.dois = set()
+        self.pdf_urls = set()
 
     def handle_starttag(self, tag, attrs):
         if tag == "head":
@@ -155,6 +157,10 @@ class _ArticleMeta(HTMLParser):
                 self.authors.append(value)
             elif value and key == "citation_arxiv_id":
                 self.arxiv_ids.add(value)
+            elif value and key == "citation_doi":
+                self.dois.add(normalize_doi(value))
+            elif value and key == "citation_pdf_url":
+                self.pdf_urls.add(value)
 
     def handle_endtag(self, tag):
         if tag == "head":

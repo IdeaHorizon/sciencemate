@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +69,15 @@ class Skill:
     origin: str = "framework"                          # framework | imported | node:<name> | runtime | library
     source_dir: str | None = None                      # 文件夹绝对路径（None = runtime proposal）
     assets: list[str] = field(default_factory=list)    # examples/* + references/* + validation/* 相对路径
-    revision: str = ""                                # immutable revision of a UI-imported skill
+    revision: str = ""
+    applies_to_nodes: list[str] = field(default_factory=list)
+    family_id: str = ""
+    # Only filled for authenticated immutable bundles, never copied into State.
+    verified_assets: dict[str, bytes] | None = field(default=None, repr=False)
+
+    @property
+    def skill_id(self) -> str:
+        return self.family_id or f"{self.origin}::{self.name}"
 
     def skill_md_path(self) -> str | None:
         """SKILL.md 的绝对路径（诊断 / 落盘用）。
@@ -82,7 +91,7 @@ class Skill:
             return None
         return str(Path(self.source_dir) / "SKILL.md")
 
-    def render_index(self) -> str:
+    def render_index(self, *, load_name: str | None = None) -> str:
         """L1 索引条目：只有路由信号 + 取正文的方式。
 
         **描述是路由信号，不是说明文字** —— 模型靠 description/applies_when 判断
@@ -99,7 +108,7 @@ class Skill:
         applies = _flatten_applies_when(self.applies_when)
         if applies:
             lines.append(f"**适用：** {'；'.join(applies)}")
-        lines.append(f"**正文：** `load_skill('{self.name}')`")
+        lines.append(f"**正文：** `load_skill('{load_name or self.name}')`")
         return "\n".join(lines)
 
     def render_prompt(self) -> str:
@@ -144,19 +153,23 @@ _SKILLS: dict[str, Skill] = {}
 
 
 def register_skill(skill: Skill) -> None:
-    """注册一个 skill（loader 用；也保留给手动 code-time 注册）。
+    """Refresh only the same source. Cross-source names never shadow each other."""
+    if not skill.revision:
+        skill.revision = hashlib.sha256(skill.render_prompt().encode()).hexdigest()
+    _SKILLS[skill.skill_id] = skill
 
-    同名再注册会覆盖（loader 重跑时刷新）。
-    """
-    _SKILLS[skill.name] = skill
+
+def matching(skills: list[Skill], name: str) -> list[Skill]:
+    return [s for s in skills if s.skill_id == name or s.name == name]
 
 
 def get_skill(name: str) -> Skill | None:
-    return _SKILLS.get(name)
+    choices = matching(all_skills(), name)
+    return choices[0] if len(choices) == 1 else None
 
 
 def all_skill_names() -> list[str]:
-    return sorted(_SKILLS.keys())
+    return sorted({s.name for s in all_skills()})
 
 
 def all_skills() -> list[Skill]:
@@ -169,18 +182,28 @@ def clear_registry() -> None:
 
 
 def _is_visible_to(skill: Skill, node_type: str | None) -> bool:
-    """skill 对某个节点是否可见 —— **核心规则就这一条**：
-       node-local skill（origin='node:X'）只对节点 X 可见。
-       framework / imported / runtime origin 对所有节点可见。
-    """
-    if not skill.origin.startswith("node:"):
-        return True
-    if node_type is None:
-        return True   # 调试模式或 caller 不在节点上下文：不过滤
-    owner = skill.origin.split(":", 1)[1]
+    """Node-local ownership and the declared node allowlist intersect."""
     from core.naming import same_node
 
-    return same_node(owner, node_type)
+    if skill.origin == "runtime":
+        return False
+    if node_type is None:
+        return True
+    if skill.applies_to_nodes and not any(same_node(node_type, n) for n in skill.applies_to_nodes):
+        return False
+    return not skill.origin.startswith("node:") or same_node(skill.origin.split(":", 1)[1], node_type)
+
+
+def record_delivery(state: Any, skill: Skill, stage: str) -> None:
+    """Observed deliveries are distinct from self-reports and verified outcomes."""
+    if state is None or not hasattr(state, "append_transcript"):
+        return
+    if stage == "loaded" and skill.revision and getattr(state, "hook_state", None) is not None:
+        state.hook_state.setdefault("_loaded_method_revisions", {})[skill.skill_id] = skill.revision
+    state.append_transcript(
+        f"skill_{stage}", name=skill.name, family_id=skill.skill_id, revision=skill.revision,
+        origin=skill.origin, node_type=state.node_type,
+    )
 
 
 def render_mode() -> str:
@@ -215,24 +238,56 @@ def render_skills(names: list[str], *,
       - 缺失的 skill 名静默跳过（warn 在 loader 那一层）
     """
     effective = mode or render_mode()
-    available = {s.name: s for s in visible_skills_for(
-        node_type, include_deprecated=include_deprecated, state=state)}
-    names = list(dict.fromkeys([*names, *(s.name for s in available.values()
-                                         if s.origin == "library")]))
+    available = visible_skills_for(node_type, include_deprecated=include_deprecated, state=state)
+    names = list(dict.fromkeys([*names, *(s.name for s in available if s.origin == "library")]))
     blocks: list[str] = []
     for name in names:
-        s = available.get(name)
-        if s is None:
+        choices = matching(available, name)
+        if len(choices) > 1:
+            ids = ", ".join(sorted(s.skill_id for s in choices))
+            blocks.append(f"### {name}\n同名技能，请用明确的 ID 调用 load_skill：{ids}")
             continue
-        if s.status == "deprecated" and not include_deprecated:
+        if not choices:
             continue
-        if not _is_visible_to(s, node_type):
-            continue
-        if effective == "full" or s.always_load:
+        s = choices[0]
+        if effective == "full" or s.always_load and (
+            s.origin == "framework" or s.origin.startswith("node:")
+        ):
             blocks.append(s.render_prompt())
         else:
-            blocks.append(s.render_index())
+            blocks.append(s.render_index(load_name=name))
+        record_delivery(state, s, "exposed")
+    if state is not None:
+        _recommend_methods(state, available, blocks)
     return "\n\n".join(blocks)
+
+
+def _recommend_methods(state: Any, available: list[Skill], blocks: list[str]) -> None:
+    """Spend only the automatic recommendation budget, not the explicit bindings."""
+    methods = [s for s in available if s.origin == "method"]
+    if not methods:
+        return
+    from core.knowledge_retrieval import tokens
+    from core.summarizer import estimate_text_tokens
+    inputs = state.hook_state.get("node_inputs") or {}
+    query = inputs.get("task") or inputs.get("experiment_spec") or ""
+    wanted = set(tokens(query))
+    remaining, count = 300, 3
+    ranked = []
+    for s in methods:
+        matched = wanted & set(tokens(" ".join([s.name, s.description, *_flatten_applies_when(s.applies_when)])))
+        if (not matched and not s.skill_id.startswith("checked::")) or len(matching(available, s.name)) != 1:
+            continue
+        ranked.append((-len(matched), s.skill_id, s))
+    for _, _, s in sorted(ranked):
+        index = s.render_index()
+        needed = estimate_text_tokens(index + "\n\n")
+        if not count or needed > remaining:
+            continue
+        blocks.append(index)
+        count -= 1
+        remaining -= needed
+        record_delivery(state, s, "exposed")
 
 
 def visible_skills_for(node_type: str | None, *,
@@ -245,10 +300,18 @@ def visible_skills_for(node_type: str | None, *,
             continue
         if not _is_visible_to(s, node_type):
             continue
+        if (state is not None and s.origin == "imported"
+                and not getattr(state, "node_type", "").startswith("_")
+                and not _is_visible_to(s, state.node_type)):
+            continue
         out.append(s)
     if state is not None:
         from .skill_library import snapshot_skills
+        from .skill_governance import available_methods
 
+        from .autonomous_learning import methods
+        out.extend(available_methods(state, node_type or state.node_type))
+        out.extend(methods(state, node_type or state.node_type))
         out.extend(s for s in snapshot_skills(state, node_type or state.node_type)
-                   if include_deprecated or s.status != "deprecated")
+                   if (include_deprecated or s.status != "deprecated") and _is_visible_to(s, node_type))
     return out

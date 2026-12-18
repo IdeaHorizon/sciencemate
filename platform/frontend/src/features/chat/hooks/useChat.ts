@@ -70,13 +70,13 @@ export function useChat({
   initialMessages = [],
   onStreamDone,
   onQueued,
-  onQueueError,
+  onSendError,
 }: {
   scope: { kind: "global" } | { kind: "project"; projectId: string };
   conversationId: string | null;
   initialMessages?: ChatMessage[];
   onQueued?: (receipt: Record<string, unknown>, text: string) => void;
-  onQueueError?: (text: string) => void;
+  onSendError?: (text: string) => void;
   /** Called only after the server emits a successful SSE `done` event. */
   onStreamDone?: (terminal: ChatTerminalState, meta: Record<string, unknown>) => void;
 }) {
@@ -111,7 +111,7 @@ export function useChat({
   }, []);
 
   const send = useCallback(
-    (answer: Answer, target?: ChatRequest["target"]): SendDispatch => {
+    (answer: Answer, target?: ChatRequest["target"], timeBudget?: ChatRequest["time_budget"]): SendDispatch => {
       // 这里曾经有一句 `if (!text.trim()) return;` —— 第四道各自为政的"有没有
       // 东西可发"闸。8-31 让"选了选项时附言可空"通过了卡片和 workspace 那两道，
       // 这一道原样留着：只点选项不写附言 → 静默 return → 请求根本没出浏览器
@@ -149,7 +149,7 @@ export function useChat({
 
       // 线格式只有一处组装（answer.ts），目标类型从后端模型生成。
       const req = buildChatRequest(answer, { history, conversationId: conversationId ?? null,
-        inputId: userMsg.id, target,
+        inputId: userMsg.id, target, timeBudget,
       });
 
       const appendToken = (token: string) => {
@@ -209,7 +209,9 @@ export function useChat({
         ) {
           void queryClient.invalidateQueries({ queryKey: qk.sessionsPrefix(scope.projectId) });
         }
-        if (queueRequest) onQueueError?.(text);
+        // Before a run has started or produced output, a network error must not
+        // leave the user's only copy in a transient chat bubble.
+        if (!visible && answer.kind === "text" && onSendError) onSendError(text);
         else if (!visible) showTurn();
         if (secondary) {
           // 插话失败只毁这句话本身，正在跑的那一轮不受影响 —— 所以既不改
@@ -304,15 +306,15 @@ export function useChat({
         // （"waiting_human" / ["failed","error","stale_unknown"] / …）是前端
         // 最后几处 run 状态词表，而名单必然漏新写法。
         const doneView = nextTerminal.view;
-        if (doneView?.waitingOn?.kind === "human" && notificationSettings.data?.decision_required) {
+        if (doneView?.waitingOn?.kind === "human" && document.hidden && notificationSettings.data?.decision_required) {
           pushInfo(
             t({ zh: "这个会话在等你回答。", en: "This Session is waiting for your response." }),
             t({ zh: "需要你做决定", en: "Decision needed" }),
           );
         } else if (
-          (doneView?.phase === "interrupted"
-            || doneView?.outcome === "failed"
-            || doneView?.outcome === "cancelled")
+          // A user-requested cancellation already has an inline receipt.
+          doneView?.outcome !== "cancelled"
+          && (doneView?.phase === "interrupted" || doneView?.outcome === "failed")
           && notificationSettings.data?.run_failed
         ) {
           pushError(
@@ -342,7 +344,7 @@ export function useChat({
       if (!secondary) abortRef.current = abort;
       return { kind: secondary ? "interjecting" : "streaming" };
     },
-    [conversationId, messages, scope, sending, queryClient, onStreamDone, onQueued, onQueueError, notificationSettings.data, t, lang],
+    [conversationId, messages, scope, sending, queryClient, onStreamDone, onQueued, onSendError, notificationSettings.data, t, lang],
   );
   sendRef.current = send;
 

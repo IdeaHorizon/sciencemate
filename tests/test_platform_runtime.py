@@ -1238,7 +1238,7 @@ async def test_project_curation_opt_in_is_turn_scoped_on_the_wire(tmp_path):
     requests = [
         dict(op="init", request_id="init", project_id="test", tenant_id="tenant",
              session_id="session", home_dir=str(tmp_path / "home"), workspace_dir=str(project)),
-        dict(op="turn", request_id="first", message="hello"),
+        dict(op="turn", request_id="first", message="What tools are available?"),
         dict(op="run_unattended", request_id="second", message="hello again", background_curation=True),
         dict(op="turn", request_id="third", message="hello once more"),
         dict(op="terminate", request_id="end"),
@@ -1252,3 +1252,138 @@ async def test_project_curation_opt_in_is_turn_scoped_on_the_wire(tmp_path):
     assert ["curate_artifact_ids" in f for f in fields] == [False, True, False]
     assert ["artifact_ids" in f["node_inputs"]["properties"] for f in fields] == [False, True, False], [
         e for e in events if e["type"] == "error"]
+
+
+@pytest.mark.asyncio
+async def test_permission_answers_bind_the_offer_and_only_explicit_grants_resume(
+    tmp_path, monkeypatch
+):
+    """Use an actual permission producer and worker; no network calls or provider."""
+    from platform_runtime import PlatformSession, RequestSource
+
+    # This capability normally belongs to child nodes. Let the root ask
+    # directly so this test exercises its real grant without a second model.
+    start = PlatformSession.start
+
+    async def start_with_grant_tool(session):
+        await start(session)
+        monkeypatch.setattr(
+            session.harness, "tools", [*session.harness.tools, "request_network_access"]
+        )
+
+    monkeypatch.setattr(PlatformSession, "start", start_with_grant_tool)
+    llm = _FakeLLM([
+        LLMResponse(content=None, finish_reason="tool_calls", usage={}, tool_calls=[{
+            "id": "access", "type": "function", "function": {
+                "name": "request_network_access",
+                "arguments": json.dumps({"host": "source.example.invalid", "reason": "测试授权"}),
+            },
+        }]),
+        LLMResponse(content="已确认。", tool_calls=[], finish_reason="stop", usage={}),
+    ])
+    results, errors = {}, {}
+
+    def emit(kind, **payload):
+        if kind == "result":
+            results[payload["request_id"]] = payload["data"]
+        elif kind == "error":
+            errors[payload["request_id"]] = payload["code"]
+
+    def commands():
+        yield dict(op="init", request_id="init", tenant_id="tenant-test", project_id="p",
+                   session_id="s", home_dir=str(tmp_path / "home"))
+        yield dict(op="turn", request_id="ask", message="先问我能否访问数据源")
+        assert results["ask"]["status"] == "paused"
+        offer = results["ask"]["pause_event"]["offer"]["offer_id"]
+        reply = dict(op="answer", pause_id="access")
+        yield dict(reply, request_id="different", answer="同意", text_offer_id="obsolete")
+        yield dict(reply, request_id="missing", answer="同意")
+        yield dict(reply, request_id="number", answer="1", text_offer_id=offer)
+        yield dict(reply, request_id="ordinal", answer="第一个", text_offer_id=offer)
+        yield dict(
+            reply, request_id="english", answer="1", text_offer_id=offer, interface_language="en"
+        )
+        assert "No permission granted" in results["english"]["final_text"]
+        yield dict(reply, request_id="condition", answer="先别执行",
+                   choice={"offer_id": offer, "choice_id": "approve"})
+        yield dict(reply, request_id="session", answer="只限这一次",
+                   choice={"offer_id": offer, "choice_id": "approve_session"})
+        for request_id in ("missing", "number", "ordinal", "condition", "session"):
+            result = results[request_id]
+            assert result["status"] == "paused" and result["dialogue_only"]
+            assert result["pause_event"]["offer"]["offer_id"] == offer
+            assert "尚未授权" in result["final_text"]
+        assert len(llm.seen) == 1
+        yield dict(reply, request_id="confirm", answer="同意", text_offer_id=offer)
+        yield dict(op="terminate", request_id="close")
+
+    class Replies(RequestSource):
+        concurrent_commands = False
+        commands_iter = commands()
+
+        async def readline(self, limit):
+            return json.dumps(next(self.commands_iter)) + "\n"
+
+    await serve_jsonl(Replies(), emit, llm=llm)
+    assert errors == {"different": "pause_conflict"}
+    assert results["confirm"]["status"] == "completed"
+    assert len(llm.seen) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enhanced", [False, True])
+@pytest.mark.parametrize("op", ["turn", "run_unattended"])
+async def test_opening_greeting_does_not_delegate_an_existing_manuscript(tmp_path, enhanced, op):
+    from tests.test_science_goal import policy
+
+    workspace = tmp_path / "paper"
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    paper = workspace / "rev13.tex"
+    paper.write_text("Do not revise this draft.")
+    subprocess.run(["git", "-C", str(workspace), "add", "rev13.tex"], check=True)
+    subprocess.run(["git", "-C", str(workspace), "-c", "user.name=Test", "-c",
+                    "user.email=test@example.invalid", "commit", "-qm", "draft"], check=True)
+    llm = _FakeLLM([])
+    requests = [
+        dict(op="init", request_id="init", project_id="test", tenant_id="tenant",
+             session_id="new", home_dir=str(tmp_path / "home"), workspace_dir=str(workspace)),
+        dict(op=op, request_id="hi", message=" Hi! ", science_goal=policy(enabled=enhanced)),
+        dict(op="terminate", request_id="end"),
+    ]
+    events = []
+    await serve_jsonl(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)),
+                      lambda kind, **p: events.append(dict(p, type=kind)), llm=llm)
+    assert not [e for e in events if e["type"] == "error"]
+    result, = [e["data"] for e in events if e["type"] == "result"]
+    assert result["status"] == "completed" and result["dialogue_only"]
+    assert result["final_text"].startswith("Hello")
+    assert llm.seen == [] and paper.read_text() == "Do not revise this draft."
+    assert not result["artifact_paths"]
+    assert not [e for e in events if e["type"] == "node_dispatched"]
+
+
+@pytest.mark.asyncio
+async def test_explicit_review_in_a_new_session_reaches_the_coordinator(tmp_path):
+    workspace = tmp_path / "paper"
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    (workspace / "rev13.tex").write_text("Existing draft")
+    subprocess.run(["git", "-C", str(workspace), "add", "rev13.tex"], check=True)
+    subprocess.run(["git", "-C", str(workspace), "-c", "user.name=Test", "-c",
+                    "user.email=test@example.invalid", "commit", "-qm", "draft"], check=True)
+    llm = _FakeLLM([
+        LLMResponse(content="复核上一版。", tool_calls=[], finish_reason="stop", usage={}),
+    ])
+    message = "你好，继续复核上一版稿件"
+    requests = [
+        dict(op="init", request_id="init", project_id="test", tenant_id="tenant",
+             session_id="new", home_dir=str(tmp_path / "home"), workspace_dir=str(workspace)),
+        dict(op="turn", request_id="review", message=message),
+        dict(op="terminate", request_id="end"),
+    ]
+    events = []
+    await serve_jsonl(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)),
+                      lambda kind, **p: events.append(dict(p, type=kind)), llm=llm)
+    assert not [e for e in events if e["type"] == "error"]
+    assert len(llm.seen) == 1
+    assert any(message in str(m.content) for m in llm.seen[0][0])
+    assert any(t["function"]["name"] == "run_node" for t in llm.seen[0][1]["tools"])

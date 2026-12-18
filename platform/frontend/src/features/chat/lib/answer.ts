@@ -1,4 +1,4 @@
-import type { ChatPauseOption } from "./chat-terminal.ts";
+import type { ChatPause, ChatPauseOption } from "./chat-terminal.ts";
 import { ContractViolation } from "../../../shared/contract-violation.ts";
 import type {
   ChatMessageIn,
@@ -50,7 +50,7 @@ export type Answer =
       readonly note: string;
     }
   /** 说了一句话：开新一轮、插话、或回答自由文本问题。 */
-  | { readonly kind: "text"; readonly text: NonEmptyText };
+  | { readonly kind: "text"; readonly text: NonEmptyText; readonly offerId?: string };
 
 function nonEmptyText(raw: string): NonEmptyText | null {
   const trimmed = raw.trim();
@@ -58,9 +58,9 @@ function nonEmptyText(raw: string): NonEmptyText | null {
 }
 
 /** 输入框那条路：一句话。空白 → null（发送键灰）。 */
-export function composeText(draft: string): Answer | null {
+export function composeText(draft: string, offerId?: string): Answer | null {
   const text = nonEmptyText(draft);
-  return text ? { kind: "text", text } : null;
+  return text ? { kind: "text", text, ...(offerId ? { offerId } : {}) } : null;
 }
 
 /**
@@ -85,8 +85,27 @@ export function composeAnswer(input: {
       note: input.note.trim(),
     };
   }
-  if (selected) return composeText(selected.value);
-  return composeText(input.note);
+  if (selected) return composeText(selected.value, input.offerId ?? undefined);
+  return composeText(input.note, input.offerId ?? undefined);
+}
+
+/** The visible index, keyboard shortcut and button all refer to the same ordered offer.
+ * Only unqualified ordinals are shortcuts. Questions and conditions stay verbatim.
+ * Permissions are never numeric shortcuts. */
+export function composeReply(draft: string, pause?: ChatPause): Answer | null {
+  if (pause?.kind === "human_input" && pause.offerId &&
+      !pause.options.some(option => option.choiceId === "approve" || option.choiceId === "approve_session")) {
+    const ordinal = /^(?:选(?:择)?\s*|choose\s+)?(?:第\s*)?([1-9]\d*|[一二三四五])(?:\s*[项个种])?[。.]?$/iu
+      .exec(draft.trim().normalize("NFKC"));
+    if (ordinal) {
+      const index = Number(ordinal[1]) || (pause.options.findIndex(
+        (_, i) => (i + 1).toLocaleString("zh-Hans-u-nu-hanidec") === ordinal[1],
+      ) + 1);
+      const selected = pause.options[index - 1];
+      if (selected?.choiceId) return composeAnswer({ selected, note: "", offerId: pause.offerId });
+    }
+  }
+  return composeText(draft, pause?.offerId);
 }
 
 function unreachable(value: never): never {
@@ -104,7 +123,7 @@ export function toWireAnswer(answer: Answer): ChoiceAnswer | TextAnswer {
         note: answer.note,
       };
     case "text":
-      return { kind: "text", text: answer.text };
+      return { kind: "text", text: answer.text, ...(answer.offerId ? { offer_id: answer.offerId } : {}) };
     default:
       return unreachable(answer);
   }

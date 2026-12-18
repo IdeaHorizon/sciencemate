@@ -1,33 +1,27 @@
 """PROFILE.md + PROJECT.md 操作工具（curated 稳定指令层）。
 
-设计原则：
-  - **user 显式确认才能写**。agent 不能直接 update_profile / update_project；
-    必须走 propose_profile_update → user 经 resolve_proposal accept → 落地
-  - 工具暴露：read（任何 agent）+ propose（任何 agent）+ resolve（orchestrator 经
-    人审）
-  - 直接 update 工具留给框架内部 / curator accept_proposal 时用
-
-工具清单：
-  read_profile               读 PROFILE.md（user 全局）+ PROJECT.md（项目级）
-  propose_profile_update     提议改 PROFILE.md / PROJECT.md，进 inbox 等 user 确认
-  _update_profile_md         （内部）真正写文件 —— 由 resolve_proposal accept 路径触发
+个人建议留在用户私有目录，由本人在设置中确认。个人 CLI 可按明确指令处理。
+项目建议保留在当前工作区，应用时重验实际指令和项目规则的版本。
 """
 from __future__ import annotations
 
-import json
-import os
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
+from core import memory
 from core.directives_loader import (
-    read_profile_md, read_project_md,
-    write_profile_md, write_project_md,
-    append_to_section,
+    _profile_path,
+    project_anchor,
+    read_profile_md,
+    read_project_md,
+    write_project_md,
 )
+from core.memory_intent import check_proposal
+from core.memory_preferences import Inbox, digest, edit, read_version
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
+from shared.lib.filelock import exclusive
 
 
 def _now() -> str:
@@ -49,7 +43,7 @@ async def _read_profile(state: State,
     if scope in ("user", "both"):
         out["profile_md"] = read_profile_md()
     if scope in ("project", "both"):
-        proot = state.project_root
+        proot = project_anchor(state)
         out["project_md"] = read_project_md(proot) if proot else None
         out["project_root"] = str(proot) if proot else None
     return out
@@ -92,6 +86,7 @@ async def _propose_profile_update(
     reasoning: str,
     operation: str = "append",
     target_node: str | None = None,
+    supersedes: str | None = None,
     **_: Any,
 ) -> dict:
     """提议改 PROFILE.md / PROJECT.md 的某段。
@@ -107,18 +102,33 @@ async def _propose_profile_update(
     """
     # scope / operation 枚举、new_content / reasoning 非空由 parameters_schema
     # 声明，派发口核一次，这里不再手写。
-    if scope == "project" and not state.project_root:
+    if scope == "project" and not project_anchor(state):
         return {"status": "error",
                 "error": "scope=project 需要 state.project_root（这次 run 没传 project_id）"}
 
-    # 写到 proposals.jsonl（统一 inbox）。复用 proposals.py 的 path 逻辑。
-    from shared.tools.library.proposals import _append_jsonl, _kb_proposals_path
-
-    proposal_id = f"prop_{uuid.uuid4().hex[:8]}"
+    from shared.tools.library.proposals import (
+        _inbox_lock,
+        _kb_proposals_path,
+        _read_jsonl,
+        _rewrite_jsonl,
+    )
+    said = state.hook_state.get("_user_utterances") or []
+    if state.hook_state.get("human_intake_ref"):
+        from core.research_intake import session_human_requests
+        entries = session_human_requests(state)
+        if not entries or entries[-1].get("source") != "user":
+            return {"status": "error", "error": "missing_human_source"}
+        said = [entries[-1]["text"]]
+    if said:
+        reason = check_proposal(said[-1], scope)
+        if reason:
+            return {"status": "error", "error": reason}
+    proposal_id = ("personal_" if scope == "user" else "prop_") + uuid.uuid4().hex
     record = {
         "id": proposal_id,
         "at": _now(),
         "proposed_by_run_id": state.run_id,
+        "origin_request": state.hook_state.get("human_intake_ref"),
         "proposed_by_node_type": state.node_type,
         "proposal_type": (
             "profile_update" if scope == "user" else "project_update"
@@ -136,11 +146,48 @@ async def _propose_profile_update(
         },
         "status": "pending",
     }
-    # PROFILE 走 user 层 proposal 池 —— 但我们当前 proposals.py 只有 KB(项目) +
-    # Skill(org)。为简化：profile/project 提议都写到项目层 kb_proposals.jsonl
-    # （以"项目内的待审议建议"看待；profile_update 后 accept 时落 PROFILE.md）
-    _append_jsonl(_kb_proposals_path(state), record)
-    return {"status": "success", "proposal_id": proposal_id, "scope": scope}
+    try:
+        if scope == "user":
+            inbox = personal_inbox(state)
+            proposal_id = inbox.propose(record, supersedes=supersedes)
+        else:
+            path = _kb_proposals_path(state)
+            with exclusive(_inbox_lock(path)):
+                records = _read_jsonl(path)
+                content = read_version(project_anchor(state) / "PROJECT.md")
+                if edit(content, record["extra"]) == content:
+                    return {"status": "error", "error": "already_effective"}
+                record.update(base=digest(content), law_base=memory.law_digest(memory.laws(state)))
+                found = not supersedes
+                for existing in records:
+                    if existing.get("proposal_type") != "project_update" or existing.get("status") != "pending":
+                        continue
+                    if existing.get("id") == supersedes and existing.get("target_id") == section:
+                        existing["status"] = "superseded"
+                        found = True
+                    elif (existing.get("base") != record["base"] or
+                          existing.get("law_base") != record["law_base"]):
+                        existing["status"] = "stale"
+                    elif existing.get("extra") == record["extra"]:
+                        return {"status": "success", "proposal_id": existing["id"],
+                                "scope": scope, "effective": False, "duplicate": True}
+                if not found:
+                    return {"status": "error", "error": "stale_proposal"}
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _rewrite_jsonl(path, [*records, record])
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "error": str(exc)}
+    return {"status": "success", "proposal_id": proposal_id, "scope": scope, "effective": False,
+            "note": ("个人偏好尚未生效。受管平台请本人在研究设置中确认。"
+                     if scope == "user" else "待确认。通过后只影响当前项目分支。")}
+
+
+def personal_inbox(state: State) -> Inbox:
+    from shared.tools.library.proposals import _managed
+    actor = getattr(state, "actor_id", None)
+    if not actor and _managed(state):
+        raise ValueError("personal_identity_required")
+    return Inbox(_profile_path(), str(actor or "local"))
 
 
 register_tool(
@@ -148,7 +195,7 @@ register_tool(
         name="propose_profile_update",
         description=(
             "提议改 PROFILE.md（user 全局）或 PROJECT.md（项目级）。"
-            "**不直接落** —— 写到 inbox 等 user 经 resolve_proposal accept。"
+            "仅待本人审核。个人草稿仅本人在研究设置中确认，确认前未生效，不要写入项目。"
             "用法：agent 在 chat 中检测到 user 说出**持久性约束**（'以后'/'始终'/"
             "'每次'/'我偏好'）→ 调这个工具记录提议。"
             "scope='user' → PROFILE.md；scope='project' → PROJECT.md。"
@@ -168,6 +215,7 @@ register_tool(
                 "operation": {"type": "string",
                                 "enum": ["append", "replace_section", "replace_all"],
                                 "default": "append"},
+                "supersedes": {"type": "string", "description": "替换同范围同节待审草稿的 ID"},
                 "target_node": {"type": "string",
                                   "description": "可选；PROJECT.md '## 节点级指令' 段下加 '### <node>' 子段时用"},
             },
@@ -189,38 +237,12 @@ def apply_profile_update(state: State, proposal: dict) -> dict:
     返回 {wrote_path: str}。失败抛异常。
     """
     extra = proposal.get("extra") or {}
-    scope = extra.get("scope")
-    section = extra.get("section", "")
-    new_content = extra.get("new_content", "")
-    operation = extra.get("operation", "append")
-
-    if scope == "user":
-        current = read_profile_md() or ""
-        write_fn = lambda content: write_profile_md(content)
-    elif scope == "project":
-        if not state.project_root:
-            raise ValueError("project scope 需要 project_root")
-        current = read_project_md(state.project_root) or ""
-        write_fn = lambda content: write_project_md(state.project_root, content)
-    else:
-        raise ValueError(f"unknown scope: {scope!r}")
-
-    # 操作
-    if operation == "append":
-        new_text = append_to_section(current, section, new_content)
-    elif operation == "replace_section":
-        # 简化实现：找到 section header → 替换至下个 ## 之前
-        import re
-        pattern = re.compile(rf"({re.escape(section)})\s*\n(.*?)(?=^##\s+|\Z)",
-                              re.DOTALL | re.MULTILINE)
-        if pattern.search(current):
-            new_text = pattern.sub(f"{section}\n\n{new_content}\n\n", current)
-        else:
-            new_text = current.rstrip() + f"\n\n{section}\n\n{new_content}\n"
-    elif operation == "replace_all":
-        new_text = new_content
-    else:
-        raise ValueError(f"unknown operation: {operation!r}")
-
-    written = write_fn(new_text)
+    anchor = project_anchor(state)
+    if proposal.get("proposal_type") != "project_update" or extra.get("scope") != "project" or not anchor:
+        raise ValueError("project_review_required")
+    current = read_version(anchor / "PROJECT.md")
+    if (proposal.get("base") != digest(current)
+            or proposal.get("law_base") != memory.law_digest(memory.laws(state))):
+        raise ValueError("stale_project_instructions")
+    written = write_project_md(anchor, edit(current, extra))
     return {"wrote_path": str(written)}

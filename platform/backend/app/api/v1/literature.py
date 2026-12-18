@@ -134,21 +134,28 @@ async def school_fulltext(record_id: str, user: User = Depends(get_current_user)
     return PlainTextResponse(content, headers={"Cache-Control": "private, no-store"})
 
 
-@router.post("/translate", response_model=LiteratureTranslateOut)
-async def translate_literature_page(
+@router.post("/translate", response_model=LiteratureTranslateOut, name="translate_literature_page")
+async def translate_visible_page(
     payload: LiteratureTranslateIn,
     user: User = Depends(get_current_user),
     db=Depends(get_db),
     lang: Language = Depends(language_on_screen),
 ) -> LiteratureTranslateOut:
     """按需翻译当前可见页；独立请求，不阻塞学术索引搜索结果。"""
+    return await translate_literature_page(payload, user=user, db=db, lang=lang)
+
+
+async def translate_literature_page(
+    payload: LiteratureTranslateIn, *, user: User, db,
+    lang: Language = "en", background: bool = False,
+) -> LiteratureTranslateOut:
     backend = await select_effective_backend(db, user, role=bridge.REASONING_ROLE)
     if backend is None:
         raise HTTPException(status_code=503, detail=say(_NO_REASONING_MODEL, lang))
     try:
         result = await bridge.call(
             op="literature_translate_page",
-            payload={"papers": [paper.model_dump() for paper in payload.papers], "generate_summaries": payload.generate_summaries, "translate_titles": payload.translate_titles, "translate_abstracts": payload.translate_abstracts, "combine_translation": payload.combine_translation},
+            payload={**payload.model_dump(), "background_translation": background},
             result_type="literature_translation_result",
             backend=backend,
         )

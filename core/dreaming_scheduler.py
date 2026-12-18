@@ -14,19 +14,22 @@
     "kb_writes_counter_at_mark": 145,
   }
 
-chat.py 主循环检测到 pending → 自动后台跑 _curator(mode='dreaming')，显示"正在
-整理记忆中..."。跑完清 pending。
+完整复审仅在 CLI 明确开启 HARNESS_AUTO_DREAMING=1 后按需调度。
+工作区清单为空时等待新工作，完成后仅消费启动时已知的待办。
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from core.paths import project_dir as _paths_project_dir
+from shared.lib.filelock import exclusive
 
 log = logging.getLogger("dreaming_scheduler")
 
@@ -44,14 +47,14 @@ CANDIDATE_PENDING_THRESHOLD = int(
 _LEDGER_SCAN_LIMIT = 400
 
 
-def last_dreaming_at(project_id: str) -> str | None:
+def last_dreaming_at(project_id: str, *, state=None) -> str | None:
     """上次 curator dreaming 是什么时候 —— **从 run 账本现算**，不读盖章文件。
 
     为什么不盖章：上一代写 `last_dreaming.json`，而 `clear_pending()` 无条件
     调它，`/skip-dreaming` 和 dreaming 失败路径又都调 `clear_pending()` ——
     于是**"跳过"被实现成了"刚做过"**，14 天 stale 时钟被整个推后。
 
-    账本里的事实伪造不了：一个 `status=completed` 的 `_curator` run 是不是
+    账本里的事实伪造不了：有清单且逐项复核完的 dreaming run 是不是
     真的发生过，盘上有 summary.json 为证。跳过不会产生 run，所以也就无章可盖。
 
     再往前一代更糟：判据读的是 `core.curator_audit` 写的审计文件，而
@@ -60,6 +63,7 @@ def last_dreaming_at(project_id: str) -> str | None:
     113 分钟）。教训是同一条：**不可撤销的判断，别建在"希望被写下来的记录"上。**
     """
     from core.paths import runs_parent
+    from core.review_receipts import complete, scope_key
 
     try:
         root = runs_parent(project_id)
@@ -72,6 +76,10 @@ def last_dreaming_at(project_id: str) -> str | None:
                           key=lambda d: d.name, reverse=True)[:_LEDGER_SCAN_LIMIT]
     except OSError:
         return None
+    try:
+        expected_scope = scope_key(state) if state is not None else None
+    except (OSError, ValueError):
+        return None
     for d in run_dirs:
         s = d / "summary.json"
         if not s.is_file():
@@ -80,9 +88,11 @@ def last_dreaming_at(project_id: str) -> str | None:
             rec = json.loads(s.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if rec.get("node_type") != "_curator":
+        if not complete(rec):
             continue
-        if str(rec.get("status")) != "completed":
+        if rec.get("project_id", project_id) != project_id:
+            continue
+        if state is not None and rec.get("review_scope") != expected_scope:
             continue
         stamp = str(rec.get("ended_at") or rec.get("started_at") or "")
         if stamp:
@@ -168,7 +178,22 @@ def _persisted_event_reasons(project_id: str) -> list[str]:
     ]
 
 
+def _pending_lock(project_id):
+    path = _pending_path(project_id)
+    return exclusive(path.with_suffix(".lock")) if path else nullcontext()
+
+
+def pending_snapshot(project_id):
+    with _pending_lock(project_id):
+        return read_pending(project_id), _read_counter(project_id)
+
+
 def mark_pending(project_id: str, *, reason: str) -> None:
+    with _pending_lock(project_id):
+        _mark_pending_locked(project_id, reason=reason)
+
+
+def _mark_pending_locked(project_id: str, *, reason: str) -> None:
     """登记 dreaming 应该跑了。多次 mark 累积 reasons。
 
     只收**事件**理由（写了 dead_end / 争议 flip / KB 写入超阈值）。局面类理由
@@ -186,6 +211,7 @@ def mark_pending(project_id: str, *, reason: str) -> None:
     if reason not in existing["reasons"]:
         existing["reasons"].append(reason)
     existing["pending"] = True
+    existing["event_id"] = uuid.uuid4().hex  # identical reasons can arrive twice
     existing.setdefault("since", datetime.now(timezone.utc).isoformat())
     existing["kb_writes_counter_at_mark"] = _read_counter(project_id)
     tmp = p.with_suffix(p.suffix + ".tmp")
@@ -197,19 +223,16 @@ def mark_pending(project_id: str, *, reason: str) -> None:
     log.info("Marked dreaming pending for %s: %s", project_id, reason)
 
 
-def clear_pending(project_id: str) -> None:
-    """清 pending 标志 + 重置 KB 写入计数器。
-
-    **不盖"刚做过"的章** —— 那正是"跳过被实现成完成"的来源：本函数的三个
-    调用点里有两个跟"是否真做了事"无关（`/skip-dreaming`、dreaming 失败路径
-    的 finally）。"上次什么时候 dream 的"改由 `last_dreaming_at()` 从 run
-    账本现算：跳过不会产生 run，所以无章可盖。
-    """
-    p = _pending_path(project_id)
-    if p and p.exists():
-        p.unlink()
-    _write_counter(project_id, 0)
-    log.info("Cleared dreaming pending for %s", project_id)
+def clear_pending(project_id: str, *, expected=None) -> bool:
+    """Consume a snapshot atomically. A skip never advances the full-review clock."""
+    with _pending_lock(project_id):
+        if expected is not None and expected != (read_pending(project_id), _read_counter(project_id)):
+            return False
+        path = _pending_path(project_id)
+        if path:
+            path.unlink(missing_ok=True)
+        _write_counter(project_id, 0)
+        return True
 
 
 def on_kb_write(project_id: str | None, *, entity: str, record: dict) -> None:
@@ -225,20 +248,20 @@ def on_kb_write(project_id: str | None, *, entity: str, record: dict) -> None:
     if entity not in ("claims", "concepts"):
         return
 
-    new_count = _read_counter(project_id) + 1
-    _write_counter(project_id, new_count)
+    with _pending_lock(project_id):
+        new_count = _read_counter(project_id) + 1
+        _write_counter(project_id, new_count)
 
-    if new_count >= NEW_CLAIM_THRESHOLD:
-        mark_pending(project_id,
-                      reason=f"+{NEW_CLAIM_THRESHOLD} KB writes since last dreaming")
+        if new_count >= NEW_CLAIM_THRESHOLD:
+            _mark_pending_locked(project_id, reason=f"+{NEW_CLAIM_THRESHOLD} KB writes since last dreaming")
 
-    if entity == "claims" and record.get("claim_type") == "dead_end":
-        mark_pending(project_id, reason="new dead_end (cross-project lesson)")
+        if entity == "claims" and record.get("claim_type") == "dead_end":
+            _mark_pending_locked(project_id, reason="new dead_end (cross-project lesson)")
 
-    rh = record.get("review_history") or []
-    flips = sum(1 for e in rh if e.get("from_status") != e.get("to_status"))
-    if flips >= 3:
-        mark_pending(project_id, reason=f"high dispute (flips={flips})")
+        rh = record.get("review_history") or []
+        flips = sum(1 for e in rh if e.get("from_status") != e.get("to_status"))
+        if flips >= 3:
+            _mark_pending_locked(project_id, reason=f"high dispute (flips={flips})")
 
 
 def check_stale(project_id: str, last_dreaming_at_iso: str | None = None) -> str | None:
@@ -285,7 +308,7 @@ def maybe_check_stale_from_audit(project_id: str) -> bool:
     return check_stale(project_id, last_dreaming_at(project_id)) is not None
 
 
-def should_run_dreaming(project_id: str | None) -> tuple[bool, list[str]]:
+def should_run_dreaming(project_id: str | None, *, state=None) -> tuple[bool, list[str]]:
     """该不该起一次 curator dreaming。返 (should_run, reasons)。
 
     两个来源，语义不同，所以来源也不同：
@@ -299,8 +322,14 @@ def should_run_dreaming(project_id: str | None) -> tuple[bool, list[str]]:
     """
     if not project_id:
         return False, []
+    if state is not None:
+        from core.review_receipts import manifest
+        from core.side_effect_contract import promised_read_only
+
+        if state.project_id != project_id or promised_read_only(state) is not None or not manifest(state):
+            return False, []
     reasons: list[str] = _persisted_event_reasons(project_id)
-    stale_reason = check_stale(project_id, last_dreaming_at(project_id))
+    stale_reason = check_stale(project_id, last_dreaming_at(project_id, state=state))
     if stale_reason is not None and stale_reason not in reasons:
         reasons.append(stale_reason)
     return bool(reasons), reasons

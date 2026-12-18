@@ -11,6 +11,7 @@ from app.config import settings
 from app.services import project_homes, remote_servers
 from app.services.other_homes import ThereIsNoSuchHomeError
 from app.services.remote_transport import tunnels
+from app.services.runtime_update import RuntimeUpdateGate
 
 _HOP_HEADERS = {
     "host",
@@ -56,6 +57,7 @@ class RuntimeAuthentication:
 
     def __init__(self, app):
         self.app = app
+        self.updates = RuntimeUpdateGate()
 
     async def __call__(self, scope, receive, send):
         token = settings.remote_runtime_token
@@ -63,6 +65,18 @@ class RuntimeAuthentication:
             supplied = headers_of(scope).get("authorization", "")
             if not hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode()):
                 await reply(send, 401, "A valid runtime device token is required.")
+                return
+            scope.setdefault("state", {})["runtime_updates"] = self.updates
+            if scope["method"] not in {"GET", "HEAD", "OPTIONS"}:
+                if self.updates.switching:
+                    await reply(send, 503, "Runtime update in progress. Please retry shortly.")
+                    return
+                self.updates.writers += 1
+                self.updates.generation += 1
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    self.updates.writers -= 1
                 return
         await self.app(scope, receive, send)
 
@@ -73,7 +87,7 @@ def destination(scope) -> str:
         return ""
     rest = path[len("/api/v1") :]
     # Local settings and connection management must stay local, even with stale context.
-    if rest.startswith(("/remote-servers", "/update", "/connections")):
+    if rest.startswith(("/auth/", "/remote-servers", "/update", "/connections")):
         return ""
     headers = headers_of(scope)
     # Explicit server context is used before a project exists (folder browser / models).
@@ -163,6 +177,10 @@ class PersonalProjectsRelay:
                 async with asyncio.timeout(RESPONSE_HEADERS_TIMEOUT_SECONDS):
                     response = await client.send(request, stream=True)
                 try:
+                    # A challenge to the device token belongs to this server.
+                    # Do not forward its body or WWW-Authenticate to the desktop.
+                    if response.status_code == 401:
+                        raise remote_servers.authentication_required()
                     event_stream = (
                         response.headers.get("content-type", "")
                         .lower()
@@ -229,7 +247,7 @@ class PersonalProjectsRelay:
         except ThereIsNoSuchHomeError as exc:
             if not started:
                 lang = "zh" if headers_of(scope).get("x-interface-language") == "zh" else "en"
-                await reply(send, exc.status, exc.said_in(lang))
+                await reply(send, exc.desktop_status, exc.said_in(lang))
         except (httpx.HTTPError, TimeoutError):
             if not started:
                 await reply(

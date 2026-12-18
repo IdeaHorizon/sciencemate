@@ -383,7 +383,7 @@ def _refresh_derived_state(state, messages, turn, *, harness=None):
         for i, m in enumerate(messages)
         if not (
             is_framework_notice(m) and m.context_slot == "tool_findings"
-            or fresh
+            or getattr(state, "project_worktree", None) is not None
             and (is_framework_notice(m) or (m.role == "system" and i > 0))
             and framework_notice_body(m).startswith(ORIENTATION_PREFIX)
         )
@@ -614,6 +614,41 @@ async def compact(harness, state, messages, llm, turn, estimated_tokens, *, outp
         else:
             reason = archive_error or reason or "protected_context_exceeds_budget"
     return _finish_compaction(harness, state, messages, candidate, strategy, reason, reference, before, target, turn)
+
+
+def refocus_history(harness, state, messages, *, turn, reason, output_tokens=None):
+    """Reduce confirmed history without inferring a smaller provider window.
+
+    Reuse archive's protected user input, named state and unconfirmed effects.
+    A failed archive never licenses dropping a message.
+    """
+    from . import summarizer as sm
+    from .conversation_store import render_context_change
+    from .tool_result_view import project_tool_results
+
+    if not any(m.role == "assistant" for m in messages):
+        return False
+    # Measure the actual request. A 170 KB source may be one 4 KB page on
+    # the wire. Slicing its full JSON would destroy the page and its cursor.
+    projected = project_tool_results(harness, state, messages, output_tokens=output_tokens)
+    before = sm.estimate_tokens(projected)
+    if before < 4096:
+        return False
+    target = min(before // 2, target_tokens(harness, state, output_tokens))
+    ctx = sm.SummarizerContext(harness, state, projected, before, None, turn)
+    reference = sm._context_view_of(state).archive_history(messages, turn=turn)
+    if reference:
+        candidate, reference, error = _archive_projection(ctx, reference, target=target)
+    else:
+        candidate, error = projected, "history_storage_unavailable"
+    if not reference or error or sm.estimate_tokens(candidate) >= before:
+        state.append_transcript("context_refocus_skipped", turn=turn, trigger=reason,
+                                reason=error or "no_reduction")
+        return False
+    result = _finish_compaction(harness, state, projected, candidate, "archive", reason,
+                                reference, before, target, turn)
+    render_context_change(state, messages, result, turn=turn, source=reason)
+    return True
 
 
 async def prepare_request_client(harness, state, messages, source, *, turn, output_tokens):

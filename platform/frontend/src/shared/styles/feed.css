@@ -991,6 +991,30 @@ a.feed-dialog-title:hover {
   line-height: 1.7;
   color: var(--color-fg-muted);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.feed-dialog-summary .feed-math-inline {
+  display: inline-grid;
+  max-width: 100%;
+}
+
+.feed-dialog-summary .feed-math-block {
+  display: block;
+}
+
+.feed-dialog-summary .feed-math-inline > .katex,
+.feed-dialog-summary .feed-math-block {
+  overflow-x: auto;
+  overflow-wrap: normal;
+  white-space: nowrap;
+  scrollbar-width: thin;
+}
+
+.feed-dialog-summary .katex-display {
+  width: max-content;
+  min-width: 100%;
+  margin: .5em 0;
 }
 
 .feed-dialog-actions {

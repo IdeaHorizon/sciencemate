@@ -33,13 +33,12 @@ import {
   useRestoreProject,
 } from "@/features/projects/hooks/useProjects";
 import { useProjectSessions, useSessionMutations, type ResearchSession } from "@/features/sessions";
-import { fetchSessionDiagnostics } from "@/features/sessions/api/session-repository";
+import { useSessionDiagnostics } from "@/features/sessions/hooks/useSessionDiagnostics";
 import { useProjectId, useSessionId } from "@/shared/routing/route-params";
 import { ContextMenu, useContextMenu, type ContextMenuItem } from "@/shared/ui/ContextMenu";
 import { cn } from "@/shared/ui";
-import { saveBlobAs } from "@/shared/save-file";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
-import { useLanguage, useT } from "@/shared/i18n";
+import { useT } from "@/shared/i18n";
 import { useNotificationSettings } from "@/features/settings/useNotificationSettings";
 import { pushError, pushSuccess, useNotifications } from "@/stores/notification";
 import { useSettingsModal } from "@/stores/settings-modal";
@@ -50,13 +49,12 @@ function SessionItem({ session, selected, canManage, mode }: {
   session: ResearchSession; selected: boolean; canManage: boolean; mode: "api" | "fixture";
 }) {
   const t = useT();
-  const lang = useLanguage();
   const router = useRouter();
   const menu = useContextMenu();
   const mutations = useSessionMutations(session.projectId);
   const [renaming, setRenaming] = useState(false);
   const [title, setTitle] = useState(session.title);
-  const [downloadingDiag, setDownloadingDiag] = useState(false);
+  const diagnostics = useSessionDiagnostics(session.projectId, session.id);
   const { settings: interfaceSettings } = useInterfaceSettings();
   const isArchived = session.lifecycleStatus === "archived";
   const review = mode === "api" && !isArchived ? pendingReview(session) : undefined;
@@ -71,18 +69,6 @@ function SessionItem({ session, selected, canManage, mode }: {
       pushSuccess(t({ zh: "已复制会话链接", en: "Session link copied" }));
     } catch {
       pushError(t({ zh: "无法复制链接", en: "Could not copy link" }));
-    }
-  };
-
-  const downloadDiagnostics = async () => {
-    setDownloadingDiag(true);
-    try {
-      const pack = await fetchSessionDiagnostics(session.projectId, session.id, lang);
-      saveBlobAs(pack.blob, pack.filename);
-    } catch (error) {
-      pushError(error instanceof Error ? error.message : t({ zh: "下载诊断包失败", en: "Could not download diagnostics" }));
-    } finally {
-      setDownloadingDiag(false);
     }
   };
 
@@ -125,15 +111,12 @@ function SessionItem({ session, selected, canManage, mode }: {
       icon: <Link2 size={14} />,
       onSelect: () => void copyLink(),
     });
+    if (session.source === "canonical" && session.capabilities.includes("drive")) {
+      for (const { label, disabled, onSelect } of diagnostics) {
+        menuItems.push({ label, icon: <FileArchive size={14} />, disabled, onSelect });
+      }
+    }
     if (!isArchived) {
-      menuItems.push({
-        label: downloadingDiag
-          ? t({ zh: "正在打包诊断…", en: "Packing diagnostics…" })
-          : t({ zh: "下载诊断包", en: "Download diagnostics" }),
-        icon: <FileArchive size={14} />,
-        disabled: downloadingDiag,
-        onSelect: () => void downloadDiagnostics(),
-      });
       menuItems.push({
         label: t({ zh: "归档会话", en: "Archive session" }),
         icon: <Archive size={14} />,
@@ -194,7 +177,7 @@ function SessionItem({ session, selected, canManage, mode }: {
         {!review && session.execution.phase === "alive" && <i className="session-state-dot state-alive" data-waiting={session.execution.waitingOn?.kind} aria-hidden="true" />}
         <span>{session.title}</span>
         {review && <small className="project-tree-review-label">
-          {t(review.kind === "permission" ? { zh: "待授权", en: "Approval needed" } : { zh: "待审核", en: "Needs review" })}
+          {t(review.kind === "permission" ? { zh: "待授权", en: "Approval needed" } : { zh: "待回复", en: "Needs reply" })}
         </small>}
       </Link>}
       {!renaming && <button type="button" className="project-tree-session-menu" aria-haspopup="menu" aria-expanded={Boolean(menu.at)}
@@ -212,8 +195,13 @@ function usePendingReviewAlerts(projectName: string, sessions: ResearchSession[]
   const t = useT();
   const router = useRouter();
   const announced = useRef(new Map<string, { toastId?: string; system?: Notification }>());
+  const initialized = useRef(false);
   useEffect(() => {
     if (!sessions) return;
+    // The sidebar already shows outstanding requests on arrival. Alert only for
+    // newly arriving ones, including a fresh question in the same session.
+    const initial = !initialized.current;
+    initialized.current = enabled;
     const alerts = useNotifications.getState();
     const active = new Set<string>();
     for (const session of sessions) {
@@ -222,11 +210,14 @@ function usePendingReviewAlerts(projectName: string, sessions: ResearchSession[]
       const key = JSON.stringify([session.id, reviewPresentation(pause)]);
       if (!enabled) continue;
       active.add(key);
-      if (announced.current.has(key)) continue;
-      if (session.id === selectedId && !document.hidden) {
+      const notice = announced.current.get(key);
+      if (!document.hidden && (initial || session.id === selectedId)) {
+        if (notice?.toastId) alerts.dismiss(notice.toastId);
+        notice?.system?.close();
         announced.current.set(key, {});
         continue;
       }
+      if (notice) continue;
       const href = reviewSessionHref(session, pause);
       const openReview = () => router.push(href);
       const title = t({ zh: "有事项需要你处理", en: "A decision needs your attention" });

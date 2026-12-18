@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="shell-event" content="">
+<title>ScienceMate · 离线诊断 / Offline diagnostics</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#18283d;font:15px/1.6 system-ui,sans-serif}
+main{max-width:1080px;margin:auto;padding:24px}header,.row,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;padding-bottom:18px;border-bottom:1px solid #d5dde2}header strong{font-size:19px;letter-spacing:-.6px}
+h1{font-size:28px;letter-spacing:-.6px;margin:24px 0 6px;line-height:1.25}h2{font-size:17px;margin:0 0 12px}
+p{margin:5px 0 12px;color:#506276}small{font-size:13px;color:#466073}.grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:20px;align-items:start}
+section{min-width:0;background:white;border:1px solid #d5dde2;border-radius:16px;padding:22px;margin-bottom:14px}
+label{display:block;font-weight:550;margin-top:10px}.row label{flex:1 1 160px;min-width:0}input,textarea,select,button{font:inherit;color:inherit;max-width:100%}
+input,textarea,select{width:100%;display:block;border:1px solid #aab9c4;border-radius:7px;background:white;padding:8px 10px;margin-top:4px;font-weight:400}
+textarea{resize:vertical}button{background:white;border:1px solid #b4c3cc;padding:7px 13px;cursor:pointer;border-radius:8px}
+button:hover{background:#e8f5f4}button:disabled{opacity:.5;cursor:wait}.primary{color:white;background:#08675f;border-color:#08675f}.primary:hover{background:#00544c}
+.accent{color:#00665c;font-weight:600}#preview{font:13px/1.55 ui-monospace,monospace;background:#f5f8fa;min-height:300px;margin:14px 0}
+#drop{padding:12px;border:1px dashed #77999a;border-radius:9px;background:#f5fbfa}#drop input{padding:0;border:0;background:none}
+code{display:block;font-size:14px;overflow-wrap:anywhere;user-select:all}summary{cursor:pointer}details{margin:12px 0}#result,#receipt{overflow-wrap:anywhere;margin-top:10px}
+aside{position:sticky;top:14px;min-width:0}@media(max-width:790px){.grid{grid-template-columns:1fr;gap:0}aside{position:static}main,section{padding:15px}}
+</style></head><body>
+<main><header><strong>ScienceMate</strong><span class="accent" data-en="Offline · No upload">离线运行 · 不会上传</span><button id="language">English</button></header>
+<noscript>请将文件下载到电脑，用浏览器打开并启用 JavaScript。 / Download this file and open it in a browser with JavaScript enabled.</noscript>
+<h1 data-en="Report a problem without opening ScienceMate">打不开软件，也能反馈问题</h1>
+<p data-en="Use this on the affected computer. No sign-in, internet connection or app required.">请在出问题的电脑上操作，无需登录、联网或启动 ScienceMate。</p>
+<div class="grid"><div>
+<section>
+<h2 data-en="1  What happened?">1　遇到了什么情况？</h2>
+<select id="stage" aria-label="故障阶段 / Problem">
+<option value="startup" data-en="App won’t open / stuck starting">双击没反应或卡在启动</option>
+<option value="backend" data-en="Backend stopped / disconnected">后端退出或连接中断</option>
+<option value="webview" data-en="Blank or frozen window">白屏或窗口无响应</option>
+<option value="login" data-en="Sign-in failed">登录失败</option>
+<option value="diagnostics" data-en="Diagnostics export failed">诊断包生成或下载失败</option>
+<option value="update" data-en="Update failed">更新失败</option>
+<option value="other" data-en="Other">其他</option>
+</select>
+<label><span data-en="Approximate local time">大致发生时间（本地时间）</span><input type="datetime-local" id="when"></label>
+<div class="row"><label><span data-en="System">系统</span><select id="os"><option>Windows</option><option>macOS</option><option>Linux</option><option>Other</option></select></label>
+<label><span data-en="App version (optional)">软件版本（可不填）</span><input id="version" placeholder="0.5.25" maxlength="30" autocomplete="off"></label></div>
+<label><span data-en="Last action and what you saw (optional)">最后做了什么？看到了什么？（可选）</span><textarea id="description" rows="2" maxlength="800" spellcheck="false"></textarea></label>
+<label><span data-en="What did you expect? (optional)">原本希望发生什么？（可选）</span><textarea id="expected" rows="1" maxlength="400" spellcheck="false"></textarea></label>
+<small data-en="Leave out passwords, keys and research content. Your notes will be included.">填写的内容会出现在报告中，请勿写入密码、密钥或研究内容。</small>
+</section>
+<section>
+<h2 data-en="2  Add evidence (optional)">2　补充故障线索（可跳过）</h2>
+<p data-en="Choose startup.json, backend.log or shell.log if available. No files? Go to step 3.">有 startup.json、backend.log 或 shell.log 就选上。找不到文件可直接到第 3 步。</p>
+<details open><summary data-en="Where are my logs?">去哪里找？</summary>
+<small data-en="Windows · Win + R, paste and press Enter">Windows · 按 Win + R，粘贴后回车</small><code>%LOCALAPPDATA%\afs\logs</code>
+<small data-en="macOS · Finder, press ⇧⌘G and paste">macOS · 访达中按 ⇧⌘G，粘贴后回车</small><code>~/.harness-framework/logs</code>
+<small data-en="Custom data folder? Look in its logs subfolder.">设置过自定义数据目录的，请打开其中的 logs 文件夹。</small></details>
+<label id="drop"><span data-en="Choose or drop files here">选择文件或拖到这里</span><input type="file" id="files" multiple accept=".log,.json"></label>
+<small data-en="Only fixed signals from the last 512 KiB of each log. No raw logs or paths. Signals can be unrelated to this incident.">每份日志仅读取末尾 512 KiB，只提取预设错误、时间和编号。不会附上日志原文或路径。线索可能来自其他操作。</small>
+<div id="result" role="status"></div><button id="reset" data-en="Clear files">清除已选文件</button>
+</section></div>
+<aside><section>
+<h2 data-en="3  Review and send to your team">3　检查后发给团队</h2>
+<p data-en="Save the JSON and send it in your work chat, or copy the report and paste it there. Saving does not send it.">把下面的 JSON 文件保存后发到工作群，或复制内容粘贴到群里。保存不会自动发送。</p>
+<label style="margin-bottom:12px"><input type="checkbox" id="consent" style="display:inline;width:auto"> <span data-en="Allow the team to count this report by version, OS and problem type">允许团队按版本、系统和故障类型统计本次反馈</span></label>
+<div class="actions"><button class="primary" id="save" data-en="Save report">保存诊断报告</button><button id="copy" data-en="Copy report">复制报告</button><button id="share" hidden data-en="Share…">分享…</button></div>
+<div id="receipt" class="accent" role="status"></div>
+<textarea readonly id="preview" rows="20" spellcheck="false" aria-label="完整报告 / Full report"></textarea>
+<small data-en="The preview is the entire report. If saving fails, select and copy it manually.">上方即为报告全部内容。下载失败时可以直接选中文字复制。请勿转发原始日志。</small>
+</section></aside></div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let en = false;
+const tr = (zh, english) => en ? english : zh;
+const version = s => typeof s === "string" && /^\d{1,5}(\.\d{1,5}){1,3}(-(?:alpha|beta|rc)\.?\d{0,4})?$/.test(s) ? s : "";
+const stamp = new Date();
+const reportId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n=>n.toString(16).padStart(2,"0")).join("");
+const fileName = "ScienceMate-" + reportId.slice(0,12) + ".json";
+$("os").value = /Windows/i.test(navigator.userAgent) ? "Windows" : /Macintosh/i.test(navigator.userAgent) ? "macOS" : /Linux/i.test(navigator.userAgent) ? "Linux" : "Other";
+function setTime(d){ $("when").value = new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16) }
+setTime(stamp);
+const stages = {starting:"startup", ready:"other", no_port:"startup", config_failed:"startup", launch_failed:"startup",
+  startup_exit:"startup", startup_timeout:"startup", backend_exit:"backend", webview_failed:"webview"};
+function shellEvent(raw){
+  const e = JSON.parse(raw);
+  if (!e || typeof e.code !== "string" || !Object.hasOwn(stages,e.code)) throw Error();
+  const time = typeof e.at === "string" ? Date.parse(e.at) : NaN;
+  return {code:e.code, at:Number.isFinite(time)?new Date(time).toISOString():undefined,
+    exit:Number.isInteger(e.exit)&&e.exit>=-2147483648&&e.exit<=4294967295?e.exit:undefined,
+    shell_version:version(e.version)||undefined};
+}
+let shell;
+try {
+  shell = shellEvent(atob(document.querySelector('meta[name="shell-event"]').content));
+  $("stage").value = stages[shell.code];
+  if(shell.at && shell.code !== "ready") setTime(new Date(shell.at));
+  $("version").value = shell.shell_version || "";
+} catch { /* portable mode */ }
+const rules = [
+  [/diagnostics_(deadline|busy|storage_denied|storage_full|temp_unavailable|worker_failed|input_limit|cleanup_unconfirmed|interrupted_for_restart|output_invalid|completion_missing|completion_invalid|client_disconnected)\b/,null],
+  [/WEBVIEW FAILED|WINDOW FAILED/,"webview_failed"],[/backend (?:stopped unexpectedly|exited before it was ready)/i,"backend_exit"],
+  [/not ready within \d+ seconds/i,"startup_timeout"],[/CreateProcess|读配置失败|找不到后端配置/,"launch_failed"],
+  [/No space left on device|disk (?:is )?full|WinError 112\b/i,"storage_full"],
+  [/PermissionError|Permission denied|Access is denied|WinError 5\b/i,"permission_denied"],
+  [/Address already in use|WinError 10048\b/i,"port_busy"],[/ModuleNotFoundError|ImportError|DLL load failed/,"dependency_missing"],
+  [/database is locked/i,"db_locked"],[/sqlite3\.(?:OperationalError|DatabaseError)/,"db_error"],
+  [/MemoryError|out of memory/i,"memory"],[/SSLError|CERTIFICATE_VERIFY_FAILED/,"tls_error"],
+  [/ConnectionRefusedError|WinError 10061\b/,"connection_refused"],[/TimeoutError/,"timeout"],
+  [/Traceback \(most recent call last\)/,"traceback"],[/^timestamp=.*? \| level=(ERROR|CRITICAL) \|/,"error"]
+];
+function extract(text){
+  const items = [];
+  for(const line of text.split(/\r?\n/).reverse()){
+    if(items.length===24) break;
+    const sample = line.length>4096 ? line.slice(0,2048)+" "+line.slice(-2048) : line;
+    const http = sample.match(/ → ([45]\d\d) \((\d{1,9})ms\)/);
+    let code;
+    for(const [re,label] of rules){
+      const match = re.exec(sample);
+      if(match){ code = label || match[0]; break }
+    }
+    if(http && (!code || code==="error")) code = "http_"+http[1];
+    if(!code) continue;
+    const at = sample.match(/^timestamp=(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)(?:[.,]\d{1,6})?/);
+    const request = sample.match(/ \| request_id=([a-f0-9]{8})(?: \||$)/i);
+    const exit = code==="backend_exit" && sample.match(/\(code (\d{1,10})\)/);
+    items.push({code,local_time:at?.[1],request_id:request?.[1],duration_ms:http?Number(http[2]):undefined,exit:exit?Number(exit[1]):undefined});
+  }
+  return items.reverse();
+}
+async function inspect(file){
+  const source = file.name.toLowerCase();
+  const max = source==="startup.json" ? 4096 : 524288;
+  try{
+    const text = await file.slice(-max).text();
+    const signals = source==="startup.json" ? [shellEvent(text)] : extract(text);
+    return {source,truncated:file.size>max,status:signals.length?"signals":"no_match",signals};
+  }catch{ return {source,status:"unreadable",signals:[]} }
+}
+let sources=[],generation=0,busy=false,skipped=0;
+async function choose(files){
+  const current=++generation;
+  const picked = new Map();
+  for(const f of files){
+    const name = f.name.toLowerCase();
+    if(["startup.json","backend.log","shell.log"].includes(name)) picked.set(name,f);
+  }
+  skipped=files.length-picked.size;
+  busy=true; sources=[]; render();
+  const results=await Promise.all(Array.from(picked.values(),inspect));
+  if(current!==generation) return;
+  sources=results;
+  busy=false; render();
+}
+function note(s){
+  return s.trim().replace(/\b(?:sk-[\w-]{8,}|Bearer\s+\S+|(?:api[_-]?key|token|password)\s*[:=]\s*\S+)/gi,"[redacted]");
+}
+function attachment(){return new File([$("preview").value],fileName,{type:"application/json"})}
+function render(){
+  $("receipt").textContent="";
+  for(const id of ["save","copy","share"]) $(id).disabled=busy;
+  const event = shell || sources.find(s=>s.source==="startup.json")?.signals[0];
+  const day = new Date($("when").value);
+  const stage = $("stage").value;
+  const code = event && stages[event.code]===stage && !["ready","starting"].includes(event.code) ? event.code : "reported";
+  $("preview").value=JSON.stringify({schema:"sciencemate.feedback.v1",report_id:reportId,created_at:stamp.toISOString(),
+    occurred_at: Number.isFinite(day.getTime()) ? day.toISOString() : null,os:$("os").value,version:version($("version").value.trim())||event?.shell_version||"unknown",
+    stage,code,statistics_consent:$("consent").checked,description:note($("description").value),expected:note($("expected").value),shell,sources},null,2);
+  $("result").textContent=busy ? tr("正在读取…","Reading…") : sources.map(s=>s.source+" · "+(s.status==="unreadable"?tr("无法读取","Unreadable"):s.signals.length+tr(" 条线索"," signals"))).join(" / ")+(skipped?tr(" 未识别或重复的文件已忽略"," Unknown or duplicate files ignored"):"");
+}
+$("files").onchange = e=>choose(e.target.files);
+document.ondragover = e=>e.preventDefault();
+document.ondrop = e=>{e.preventDefault();$("files").value="";choose(e.dataTransfer.files)};
+$("reset").onclick=()=>{$("files").value="";choose([])};
+for(const id of ["description","expected","stage","os","version","when","consent"]) $(id).oninput=render;
+$("save").onclick=()=>{
+  try {
+    const link=document.createElement("a");link.href=URL.createObjectURL(attachment());link.download=fileName;
+    document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+    $("receipt").textContent=tr("已请求保存，请将文件发到工作群。","Download requested. Send the file in your work chat.");
+  }catch{$("receipt").textContent=tr("无法下载，请复制报告。","Copy the report instead.")}
+};
+$("copy").onclick=async()=>{
+  try{await navigator.clipboard.writeText($("preview").value); $("receipt").textContent=tr("已复制，请粘贴到工作群。","Copied. Paste it in your work chat.")}
+  catch{$("preview").focus();$("preview").select();$("receipt").textContent=tr("已选中，请按 Ctrl+C 或 ⌘C。","Press Ctrl+C or ⌘C.")}
+};
+$("share").onclick=async()=>{
+  try{await navigator.share({files:[attachment()]})}catch(e){if(e.name!=="AbortError")$("receipt").textContent=tr("请改用保存或复制。","Use Save or Copy.")}
+};
+$("language").onclick=()=>{
+  en=!en;document.documentElement.lang=en?"en":"zh-CN";$("language").textContent=en?"中文":"English";
+  for(const el of document.querySelectorAll("[data-en]")){el.dataset.zh??=el.textContent;el.textContent=en?el.dataset.en:el.dataset.zh}
+  render();
+};
+render();
+try{$("share").hidden=!navigator.canShare?.({files:[attachment()]})}catch{}
+</script></body></html>

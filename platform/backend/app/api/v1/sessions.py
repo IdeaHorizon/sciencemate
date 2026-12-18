@@ -1,6 +1,7 @@
 """Canonical Research Session, driver, and membership endpoints."""
 
 import asyncio
+import logging
 import shutil
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
@@ -24,6 +25,7 @@ from app.services import refusals
 from app.services.user_interface import Language, language_on_screen, readable_size, said_of, say
 from app.auth import get_current_user
 from app.config import settings
+from app.core.logging import request_id_var
 from app.database import get_db
 from app.models.execution import Run, RunStatus, SessionMessage, SessionProjection
 from app.services import turn_inputs
@@ -47,7 +49,11 @@ from app.schemas.session import (
 from app.services.app_events import record_app_event
 from app.services.project_repository import ProjectRepositoryError
 from app.services.harness_contract import materials_module
-from app.services.session_diagnostics import arguments_for_session, known_secret_values
+from app.services.session_diagnostics import (
+    arguments_for_session,
+    known_secret_values,
+    recent_activity,
+)
 from app.services import diagnostics_process
 from app.services.session_environment import current_environment
 from app.services.sessions import (
@@ -64,6 +70,7 @@ from app.services.sessions import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 async def _initialize_research_catalogue(db: AsyncSession, project):
@@ -455,18 +462,38 @@ async def session_diagnostics(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db), lang: Language = Depends(language_on_screen),
 ) -> FileResponse:
-    """这个会话的诊断包：全部运行记录 + 同一时段的后端日志，一个 zip。
+    """收集指定的会话运行记录、环境状态和关联的后端日志。
 
-    **能操作这个会话的人**（``drive_session``）才能下载：包里是整棵原始运行目录
-    （工具输出、scratch、事件原件），比界面上任何一处给得都多；组织里只读的成员、
-    审稿人能在界面上看会话，但不该整份拿走别人的运行记录。组织服务器上日志只收
-    点名了这个会话或项目的记录（见 `app.services.session_diagnostics`）。
-
+    工具输出和对话仅允许有 drive_session 权限的人下载。
     生成和脱敏在独立可终止进程，超时/取消后收敛原进程；同一时间只生成一个。
     未完成脱敏不交付，原进程未确认退出不释放容量。科研执行不依赖诊断导出。
     """
-    project, session = await get_session(db, user, project_id, session_id)
-    await require_drive_access(db, user=user, project=project, session_id=session_id)
+    return await _download_diagnostics(
+        db, user, project_id, session_id, request, lang, summary_only=False
+    )
+
+
+@router.get("/{project_id}/sessions/{session_id}/diagnostics/summary")
+async def session_diagnostics_summary(
+    project_id: str, session_id: str, request: Request,
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+    lang: Language = Depends(language_on_screen),
+) -> FileResponse:
+    # A distinct path ensures an older server cannot silently return a full ZIP
+    # to someone who asked for metadata only.
+    return await _download_diagnostics(
+        db, user, project_id, session_id, request, lang, summary_only=True
+    )
+
+
+async def _download_diagnostics(
+    db: AsyncSession, user: User, project_id: str, session_id: str,
+    request: Request, lang: Language, *, summary_only: bool,
+) -> FileResponse:
+    # This is a read. Check both permissions, without taking an active-session
+    # write lock for the duration of the export or having to restore an archive.
+    _, session = await get_session(db, user, project_id, session_id)
+    await require_capability(db, user, project_id, "drive_session")
     if not diagnostics_process.acquire_slot():
         raise HTTPException(
             status_code=429,
@@ -475,7 +502,9 @@ async def session_diagnostics(
                        lang),
             headers={"Retry-After": "30"},
         )
-    return await _build_diagnostics_response(db, project_id, session_id, session, request, lang)
+    return await _build_diagnostics_response(
+        db, project_id, session_id, session, request, lang, summary_only=summary_only
+    )
 
 
 # The same existing one-slot API capacity follows the actual physical owner.
@@ -492,8 +521,68 @@ class _DiagnosticsFileResponse(FileResponse):
             shutil.rmtree(Path(self.path).parent, ignore_errors=True)
 
 
+def _diagnostics_error(code: str, lang: Language, *, summary_only: bool) -> HTTPException:
+    logger.warning("Diagnostics export failed code=%s scope=%s",
+                   code, "summary" if summary_only else "detailed")
+    if code == "diagnostics_deadline":
+        message = say({
+            "zh": "打包超时，请稍后重试。", "en": "The export timed out. Try again later.",
+        } if summary_only else {
+            "zh": "打包超时。请改用「下载诊断摘要」，无需读取大型运行文件。",
+            "en": "The export timed out. Choose Diagnostics summary to skip large run files.",
+        }, lang)
+    elif code == "diagnostics_storage_full":
+        message = say(
+            {
+                "zh": "生成诊断包的机器磁盘空间不足，请清理空间后重试。",
+                "en": "Free up disk space on the machine generating the archive and try again.",
+            },
+            lang,
+        )
+    elif code in ("diagnostics_storage_denied", "diagnostics_temp_unavailable"):
+        message = say(
+            {
+                "zh": "无法写入诊断包，请检查临时目录权限。",
+                "en": "Could not write the archive. Check temporary folder permissions.",
+            },
+            lang,
+        )
+    elif code == "diagnostics_input_limit" and not summary_only:
+        message = say(
+            {
+                "zh": "打包进程收到的诊断信息过大，请改用「下载诊断摘要」。",
+                "en": "The diagnostics input is too large. Choose Diagnostics summary.",
+            },
+            lang,
+        )
+    elif code == "diagnostics_input_limit":
+        message = say(
+            {
+                "zh": "诊断信息超过打包进程的输入上限，请将错误码反馈给支持人员。",
+                "en": "The diagnostics input limit was exceeded. "
+                "Share the error code with support.",
+            },
+            lang,
+        )
+    else:
+        message = say(
+            {
+                "zh": "打包未完成。请重试，若仍失败请反馈错误码和请求编号。",
+                "en": "The export did not finish. "
+                "Retry or share the code and request ID with support.",
+            },
+            lang,
+        )
+    return HTTPException(
+        status_code=503,
+        detail={"code": code, "message": message, "request_id": request_id_var.get()},
+        headers={"Retry-After": "30"},
+    )
+
+
 async def _build_diagnostics_response(
-    db: AsyncSession, project_id: str, session_id: str, session, request: Request, lang: Language
+    db: AsyncSession, project_id: str, session_id: str, session, request: Request, lang: Language,
+    *, summary_only: bool,
 ) -> FileResponse:
     handed_to_owner = False
     bundle = None
@@ -513,22 +602,23 @@ async def _build_diagnostics_response(
     try:
         async with asyncio.timeout(diagnostics_process.WORKER_DEADLINE_SECONDS):
             secrets = await known_secret_values(db)
+            try:
+                timeline = await recent_activity(db, session)
+            except Exception as exc:
+                # A missing projection must not prevent collecting worker files.
+                logger.warning("Diagnostics timeline unavailable (%s)", type(exc).__name__)
+                timeline = {"unavailable": True}
             facts = {
-                "title": session.title,
                 "lifecycle_status": session.lifecycle_status,
                 "created_at": session.created_at,
                 "updated_at": session.updated_at,
                 "model_backend_id": session.model_backend_id,
-                "recovered_from_session_id": session.recovered_from_session_id,
-                "git_branch": session.git_branch,
-                "git_head_commit_sha": session.git_head_commit_sha,
-                "git_worktree_path": session.git_worktree_path,
             }
-            # 条幅读的那一份环境报告，原样进诊断包（窄单 B #1217）。读不出来也要给得出包 —— 写明为什么没有。
+            # 只提取与诊断相关的字段，环境探测失败时仍可导出。
             try:
                 environment = await current_environment(db, project_id=project_id, session_id=session_id)
             except Exception as exc:  # noqa: BLE001 —— 环境报告读不出不该让人拿不到诊断包
-                environment = {"unavailable": f"{type(exc).__name__}: {exc}"}
+                environment = {"unavailable": type(exc).__name__}
             arguments = arguments_for_session(
                 project_id=project_id,
                 session_id=session_id,
@@ -536,21 +626,23 @@ async def _build_diagnostics_response(
                 session_created_at=session.created_at,
                 secrets=secrets,
                 environment=environment,
+                timeline=timeline,
+                request_id=request_id_var.get(),
+                summary_only=summary_only,
             )
             if disconnected.done():
                 raise diagnostics_process.DiagnosticsUnavailable("diagnostics_client_disconnected")
             handed_to_owner = True
             bundle = await diagnostics_process.build_isolated(arguments, is_disconnected=client_disconnected)
-            response = _DiagnosticsFileResponse(bundle.path, media_type="application/zip", filename=bundle.filename)
+            response = _DiagnosticsFileResponse(
+                bundle.path, media_type="application/zip", filename=bundle.filename,
+                headers={"Cache-Control": "no-store"},
+            )
         ready_to_deliver = True
     except TimeoutError:
-        raise HTTPException(status_code=503, detail={"code": "diagnostics_deadline", "message": say({
-            "zh": "诊断包生成超时，请稍后重试。", "en": "The diagnostics bundle timed out. Try again later."}, lang)},
-            headers={"Retry-After": "30"}) from None
+        raise _diagnostics_error("diagnostics_deadline", lang, summary_only=summary_only) from None
     except diagnostics_process.DiagnosticsUnavailable as exc:
-        raise HTTPException(status_code=503, detail={"code": exc.code, "message": say({
-            "zh": "诊断包未生成完成，请稍后重试。", "en": "The diagnostics bundle was not completed. Try again later."}, lang)},
-            headers={"Retry-After": "30"}) from None
+        raise _diagnostics_error(exc.code, lang, summary_only=summary_only) from None
     finally:
         if not handed_to_owner:
             _DIAGNOSTICS_SLOT.release()

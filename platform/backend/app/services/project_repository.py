@@ -493,7 +493,17 @@ class ResearchWorkspaceConflictError(ProjectRepositoryError):
 class WorkspaceCatalogueError(SaidToAPerson, ProjectRepositoryError):
     """An existing workspace catalogue cannot be read safely."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, session: str | None = None) -> None:
+        if session:
+            super().__init__(
+                f"无法核实会话 {session} 的迁移快照或旧工作区归属。"
+                "请保留原目录，恢复工作区或索引后重试。",
+                en="Cannot verify the migration snapshot or previous workspace "
+                   f"of session {session}. "
+                   "Keep the original files and restore the workspace or index before retrying.",
+                evidence=f" ({path})",
+            )
+            return
         super().__init__(
             "无法读取此项目的工作区索引。请检查文件权限，或从备份恢复索引后重试。",
             en="This project's workspace index could not be read. "

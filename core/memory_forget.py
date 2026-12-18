@@ -10,7 +10,7 @@
 分得出的是**适用面**。`applies_to` 让遗忘变成机械作业：
 
   1. 引用失效   条目点名的工具/节点已经不存在了 → 它指着一个不存在的世界
-  2. 触发衰减   适用面久未被任何送达通道命中 → 它可能已经不适用了
+  2. 工具失效   记录时的运行版本已变，或该工具已有成功反例
   3. 矛盾       两条对着干 → **呈现，不裁决**
 
 ## 只留证据，不判决
@@ -29,10 +29,6 @@ from typing import Any
 from core import memory as M
 
 log = logging.getLogger(__name__)
-
-#: 适用面连续多少个 run 没被命中就提议退休。
-#: 取 run 数而不是天数：项目可能停摆三个月，那期间的"没命中"不说明任何事。
-DECAY_RUNS = int(__import__("os").getenv("HARNESS_MEMORY_DECAY_RUNS", "20"))
 
 #: 判定"讲的是同一件事"的措辞近似度下界。低于它说明两条在说不同的事，
 #: 极性相反也不构成矛盾。上界是近似去重阈值（`M.NEAR_DUP_JACCARD`）——
@@ -88,19 +84,10 @@ def scan_for_forgetting(state: Any) -> dict:
                             "不存在的世界，会被无限期注入给读不懂它的节点。"),
                 })
 
-    stale: list[dict] = []
-    try:
-        current = int(state.hook_state.get("_run_ordinal") or 0)
-    except Exception:
-        current = 0
-    if current > DECAY_RUNS:
-        for e in entries:
-            if e.seen <= 1 and not e.defect:
-                stale.append({
-                    "text": e.text[:120], "section": e.section,
-                    "seen": e.seen,
-                    "why": f"入册后适用面一直没再被命中（阈值 {DECAY_RUNS} 个 run）。",
-                })
+    stale = [{"id": entry.entry_id, "text": entry.text[:120],
+              "section": entry.section, "why": entry.inactive_reason,
+              "counterexample_run": entry.counterexample_run}
+             for entry in M.manual_entries(state, include_inactive=True) if entry.inactive_reason]
 
     contradictions: list[dict] = []
     for i, a in enumerate(entries):
@@ -217,6 +204,9 @@ def merge_entries(state: Any, prefixes: list[str], text: str) -> dict:
             hits = [e for e in targets if e.section == section]
             if len(hits) < 2:
                 continue
+            if any(e.failure_tool or e.inactive_reason for e in hits):
+                return {}, {"status": "error", "code": "scoped_failure",
+                            "error": "版本限定的工具故障不得合并成一般性规则。"}
             merged = M.ManualEntry(
                 text=text, section=section,
                 tools=tuple(dict.fromkeys(t for e in hits for t in e.tools)),

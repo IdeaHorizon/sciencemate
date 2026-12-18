@@ -9,7 +9,7 @@ from typing import Any
 from core.state import State
 from core.tool_registry import RecordView, ToolDefinition, register_tool
 
-from .academic_tool import PER_CALL, SEEN_KEY, first_page
+from .academic_tool import PER_CALL, SEEN_KEY, delivery_key, first_page
 from .filter import compute_quality_score, compute_relevance_score, quality_score_breakdown
 from .search_engines import Paper, SearchManager
 from shared.contrib.literature_identity import paper_identity
@@ -18,10 +18,10 @@ from shared.contrib.literature_identity import paper_identity
 # persistent search snapshot, even across skipped records and source refreshes.
 _PAPER_VIEW = RecordView(
     field="papers", columns=("title", "year", "candidate_index"),
-    metadata=("search_id", "candidate_count", "/strategy_diagnostics/translation_request_status",
+    metadata=("search_id", "candidate_count", "screening", "/strategy_diagnostics/translation_request_status",
               "/strategy_diagnostics/planner_status", "unavailable_sources", "coverage",
-              "previously_delivered"),
-    seen_key=SEEN_KEY, identity=paper_identity,
+              "previously_delivered", "topic", "delivery_status", "review_update", "topic_budget"),
+    seen_key=SEEN_KEY, identity=delivery_key,
 )
 
 _INDEX_REUSABLE_FIELDS = (
@@ -148,6 +148,7 @@ async def _search_papers(
     include_crossref: bool | None = None,
     include_cnki: bool | None = None,
     crossref_query_mode: str = "full",
+    topic: str | None = None,
     **_: Any,
 ) -> dict:
     """从多源检索论文（arXiv + bioRxiv + medRxiv + S2 + OpenAlex + PubMed + Crossref + CNKI）。
@@ -346,7 +347,7 @@ async def _search_papers(
             "local_catalog_added_candidates": False,
         }
 
-        return first_page(state, query, result, diagnostics, min(max_results, PER_CALL))
+        return first_page(state, query, result, diagnostics, min(max_results, PER_CALL), topic=topic)
 
     except Exception as e:
         return {"status": "error", "error": f"搜索失败: {type(e).__name__}: {str(e)[:200]}"}
@@ -369,15 +370,50 @@ def _recover_interrupted_search(arguments: dict, *, state: State, tool_call_id: 
     }}
 
 
-async def _dispatch_search_papers(state, query: str, query_mode: str = "question", **kwargs):
+def _topic_budget(state, topic, limit):
+    """Count this run's completed retrievals, never reads or automatic query variants."""
+    if state is None or not topic or not hasattr(state, "hook_state"):
+        return
+    key = " ".join(topic.casefold().split())
+    limits = state.hook_state.get("literature_topic_limits", {})
+    if limit is not None:
+        limits[key] = min(limits.get(key, limit), limit)
+        state.hook_state["literature_topic_limits"] = limits
+    if key not in limits:
+        return
+    from .candidate_review import snapshots
+    ids = [s["search_id"] for s in snapshots(state)
+           if " ".join((s.get("topic") or "").casefold().split()) == key]
+    return dict(limit=limits[key], search_ids=ids, remaining=max(0, limits[key] - len(ids)))
+
+
+async def _dispatch_search_papers(state, query: str, query_mode: str = "question",
+                                  topic_search_limit: int | None = None, **kwargs):
+    topic = kwargs.get("topic")
+    if topic_search_limit is not None and (not topic or not topic.strip()
+                                           or type(topic_search_limit) is not int or topic_search_limit < 1):
+        return {"status": "error", "error": "topic_search_limit requires a topic and a positive integer"}
+    budget = _topic_budget(state, topic, topic_search_limit)
+    if budget and not budget["remaining"]:
+        return {"status": "success", "delivery_status": "topic_search_limit", "papers": [],
+                "topic": topic, "topic_budget": budget,
+                "guidance": "已达到本专题指定的检索次数。没有发送新请求，请回读已有检索，继续逐篇筛选。"}
     # Existing programmatic keyword callers retain their explicit contract. The
     # agent-facing default now uses the same question pipeline as the search UI.
     if query_mode == "keywords" or kwargs.get("crossref_query_mode") == "title":
-        return await _search_papers(state, query, **kwargs)
-    if query_mode != "question":
+        result = await _search_papers(state, query, **kwargs)
+    elif query_mode == "question":
+        from .academic_tool import search
+        result = await search(state, query, **kwargs)
+    else:
         return {"status": "error", "error": "query_mode 必须为 question 或 keywords"}
-    from .academic_tool import search
-    return await search(state, query, **kwargs)
+    if budget:
+        result["topic_budget"] = _topic_budget(state, topic, None)
+    if result.get("search_id") and result.get("candidate_count"):
+        from .reading import extend_survey
+        if update := await extend_survey(state):
+            result["review_update"] = update
+    return result
 
 
 register_tool(
@@ -424,6 +460,9 @@ register_tool(
                     "description": "原始自然语言问题；仅 keywords 模式要求调用方提供检索词。",
                 },
                 "query_mode": {"type": "string", "enum": ["question", "keywords"], "default": "question"},
+                "topic": {"type": "string", "description": "问题所属专题。同一专题的不同检索式沿用相同名称。"},
+                "topic_search_limit": {"type": "integer", "minimum": 1, "description":
+                    "仅当用户明确限制每个专题的检索次数时，在各专题首次检索时填写。回读已有结果不占次数。"},
                 "include_school": {"type": "boolean", "description": "含当前用户学校库；仅 question 模式可用。"},
                 "max_results": {
                     "type": "integer",
@@ -488,6 +527,8 @@ register_tool(ToolDefinition(
     name="read_literature_candidates",
     result_view=_PAPER_VIEW,
     description=(
+        "search_id=next 从各专题中已展示篇数最少的专题取下一批未展示题名，不重发网络查询。"
+        "同时传 index_id 时按阅读索引续筛，优先取筛选较少的专题，包含已展示但未记录判断的论文。"
         "从本次运行的 search_id 续读，不重发检索。传 offset=source_next_offset（原始结果为 next_offset）"
         "按原排名读取。省略 offset 自动跳过已交付或同批预留的论文。指定 offset=candidate_index 和 "
         "detail=true 回读该篇完整题录。长记录用 read_tool_result 读取 /papers/0。"
@@ -495,6 +536,7 @@ register_tool(ToolDefinition(
     ),
     parameters_schema={"type": "object", "properties": {
         "search_id": {"type": "string", "minLength": 1},
+        "index_id": {"type": "string", "description": "仅在 search_id=next 时选填，使用本次运行的阅读索引。"},
         "offset": {"type": "integer", "minimum": 0},
         "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
         "refresh_sources": {"type": "boolean", "default": False},
@@ -502,3 +544,28 @@ register_tool(ToolDefinition(
     }, "required": ["search_id"]},
     allowed_node_types=["literature"], risk_level="low",
 ), _read_literature_candidates)
+
+
+async def _read_literature_screening(state, **kwargs):
+    from .academic_tool import read_screening
+    return await read_screening(state, **kwargs)
+
+
+register_tool(ToolDefinition(
+    name="read_literature_screening",
+    result_view=RecordView(field="records", columns=("title", "decision", "reason", "matched", "missing"),
+                           metadata=("search_id", "record_count", "screening", "adjacent_only", "guidance")),
+    description=(
+        "按 question 模式的 search_id 回查本次公开来源的逐篇筛选依据。传 adjacent_only=true 查相邻工作，"
+        "仅供补查；用 identity 精确查 DOI 或 title:规范化题名。按 next_offset 或 source_next_offset 翻页。"
+        "回执过长时用 read_tool_result 读取 /records/0、compiled_groups（实际条件）和 planner_groups（原分组）。"
+    ),
+    parameters_schema={"type": "object", "properties": {
+        "search_id": {"type": "string", "minLength": 1},
+        "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 30},
+        "adjacent_only": {"type": "boolean", "default": False},
+        "identity": {"type": "string"},
+    }, "required": ["search_id"]},
+    allowed_node_types=["literature"], risk_level="low",
+), _read_literature_screening)

@@ -48,6 +48,21 @@ const TEXT_PAIRS = (t: (n: string) => string) => [
 ] as const;
 
 for (const theme of ["dark", "light"] as const) {
+  test(`${theme} 主题：零用量可辨，token 用量越多蓝色越深`, () => {
+    const card = token(`${theme}-surface-card`);
+    const levels = [0, 1, 2, 3, 4].map((level) => token(`${theme}-usage-${level}`));
+    assert.ok(contrast(card, levels[0]) >= 1.2, "零用量格子与卡片底色太接近");
+    assert.ok(contrast(card, levels[4]) >= 3, "最深的蓝色与卡片底色太接近");
+    for (let i = 1; i < levels.length; i++) {
+      const previous = levels[i - 1];
+      const current = levels[i];
+      assert.ok(contrast(previous, current) >= 1.5, `第 ${i - 1} 档和第 ${i} 档太接近`);
+      if (i > 1) {
+        assert.ok(relativeLuminance(current) < relativeLuminance(previous), `第 ${i} 档应比第 ${i - 1} 档更深`);
+      }
+    }
+  });
+
   test(`${theme} 主题：所有文字/边界组合达标`, () => {
     const t = (n: string) => token(`${theme}-${n}`);
     const failures: string[] = [];

@@ -95,6 +95,17 @@ router = APIRouter()
 FEED_PAGE_SIZE = 21
 
 
+def _item_paper_doi(item: FeedItem) -> str:
+    extra = item.extra if isinstance(item.extra, dict) else {}
+    for identifier in (extra.get("doi"), extra.get("catalog_key"), getattr(item, "canonical_key", "")):
+        value = unquote(str(identifier or "")).strip().lower()
+        match = re.fullmatch(r"(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?(10\.\d{4,9}/[^\s?#]+)", value)
+        if match:
+            return match.group(1)
+    match = re.search(r"10\.\d{4,9}/[^\s?#]+", unquote(str(item.url or "")), re.I)
+    return match.group(0).rstrip(".,;)").lower() if match else ""
+
+
 def _local_literature_figure(item: FeedItem) -> Path | None:
     """Return an already archived literature figure for a feed item's DOI.
 
@@ -103,12 +114,10 @@ def _local_literature_figure(item: FeedItem) -> Path | None:
     lookup and serves a file that is already on the shared literature volume.
     """
     extra = item.extra if isinstance(item.extra, dict) else {}
-    catalog_key = str(extra.get("catalog_key") or extra.get("doi") or "").strip().lower()
+    doi = _item_paper_doi(item)
+    catalog_key = str(extra.get("catalog_key") or extra.get("doi") or doi).strip().lower()
     if not catalog_key:
-        match = re.search(r"10\.\d{4,9}/[^\s?#]+", unquote(str(item.url or "")), re.I)
-        if not match:
-            return None
-        catalog_key = match.group(0).rstrip(".,;)").lower()
+        return None
     root = literature_papers_root()
     catalog = root / "literature_catalog.sqlite3"
     if not catalog.is_file():
@@ -125,7 +134,7 @@ def _local_literature_figure(item: FeedItem) -> Path | None:
     try:
         from shared.contrib.paper_image_policy import image_record_rejection_reason
         metadata = json.loads(row[1] or "{}")
-        if image_record_rejection_reason(metadata.get("image") or {}):
+        if image_record_rejection_reason(metadata.get("image") or {}, paper_doi=doi or metadata.get("doi")):
             return None
         figure = Path(row[0]).resolve()
         # 「标题卡」(title_card) 是 harvester 拿不到真图时生成的自绘占位图：
@@ -685,6 +694,9 @@ async def _build_feed_pool(user: User, db: AsyncSession, lang: Language | None =
             }
     # Full progress statistics scan the literature catalog. The dedicated
     # /progress endpoint computes them; card delivery must not wait for it.
+    if settings.feed_collector_enabled and settings.feed_external_fetch_enabled:
+        from app.services.feed.journal_cover_inventory import observe_recommendations
+        observe_recommendations(feed)
     progress = FeedProgressOut(recommendable=len(feed))
     return FeedTodayOut(
         progress=progress,
@@ -1861,7 +1873,7 @@ async def get_item_image(
     # ① feed 自带的图
     if item.image_url:
         try:
-            body, content_type = await fetch_image(item.image_url)
+            body, content_type = await fetch_image(item.image_url, paper_doi=_item_paper_doi(item))
             return Response(content=body, media_type=content_type, headers=headers)
         except ImageUnavailable as exc:
             # 取不回来就往下走，不是错误 —— 下面还有两级。
@@ -1875,7 +1887,8 @@ async def get_item_image(
 
     pdf_url = thumbnail.pdf_url_for(item.url)
     missed = thumbnail.miss_path(item_id)
-    if pdf_url and not missed.exists():
+    pdf_pending = bool(pdf_url) and not missed.exists()
+    if pdf_pending:
         # 2026-09-01 生产止血：插图补取挪到后台（见 thumbnail.ensure_cached_in_background
         # 的说明——此前在用户请求里排队下载 PDF，实测单请求挂 394 秒，占满浏览器
         # 连接导致整个 UI 点不动）。本次请求立即回③生成封面，下次刷到即真图。
@@ -1883,11 +1896,16 @@ async def get_item_image(
 
     # ③ 期刊封面只读共享缓存；首次获取在后台，不阻塞卡片。
     journal_asset, cover_pending = journal_covers.get_or_schedule(item)
+    fallback_headers = {**headers, "Cache-Control": "private, max-age=300"}
+    if pdf_pending or cover_pending:
+        fallback_headers.update({
+            "X-Feed-Image-Pending": "paper_figure" if pdf_pending else "journal_cover",
+            "Cache-Control": "private, no-store",
+        })
     if journal_asset:
         return Response(
             content=journal_asset[0], media_type=journal_asset[1],
-            headers={**headers, "X-Feed-Image-Kind": "journal_cover",
-                     "Cache-Control": "private, max-age=300"},
+            headers={**fallback_headers, "X-Feed-Image-Kind": "journal_cover"},
         )
 
     # ④ 生成的封面。**不缓存到盘**：它是纯函数算出来的，几百字节，
@@ -1900,8 +1918,5 @@ async def get_item_image(
         venue=venue or "",
         domain=next(iter(item.domains or []), ""),
     )
-    return Response(content=cover, media_type="image/svg+xml", headers={
-        **headers, "X-Feed-Image-Kind": "generated_cover",
-        "Cache-Control": "private, no-store" if cover_pending else "private, max-age=300",
-        **({"X-Feed-Image-Pending": "journal_cover"} if cover_pending else {}),
-    })
+    return Response(content=cover, media_type="image/svg+xml",
+                    headers={**fallback_headers, "X-Feed-Image-Kind": "generated_cover"})

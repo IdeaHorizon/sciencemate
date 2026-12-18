@@ -175,6 +175,18 @@ def question(state, kind="decision_package"):
     )
 
 
+@pytest.mark.parametrize("kind", ["structured_question", "decision_package"])
+def test_only_complete_ordinals_select_the_original_research_choice(tmp_path, kind):
+    pause = question(State.new("_orchestrator", tmp_path), kind)
+    for text in ("1", "选1", "选 1", "[1]", "（1）"):
+        assert exact_pause_answer(pause, text) == {
+            "offer_id": pause.offer_id, "choice_id": "proceed", "note": "",
+        }
+    assert exact_pause_answer(pause, "2")["choice_id"] == "revise"
+    for text in ("1 是什么意思", "不选1", "选1？", "选 1?", "1 只有能撤销才执行", "0", "3"):
+        assert exact_pause_answer(pause, text) is None
+
+
 class Scripted:
     def __init__(self, responses):
         self.responses = iter(responses)

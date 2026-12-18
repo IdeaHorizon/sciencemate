@@ -7,7 +7,7 @@ remain in their respective adapters. Do not import platform_runtime here.
 from __future__ import annotations
 
 from shared.contrib.literature_identity import PublicationIdentityIndex, paper_identity
-from .search_audit import audited_search
+from .search_audit import audited_search, screening_record
 
 import asyncio
 from copy import deepcopy
@@ -801,6 +801,8 @@ async def run_literature_search(
     *,
     enabled_sources: set[str] | None = None,
     year_from: int | None = None,
+    screening: dict | None = None,
+    full_abstracts: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(request, dict):
         raise AcademicSearchError("invalid_request", "JSON request must be an object")
@@ -1011,7 +1013,7 @@ async def run_literature_search(
 
     from nodes.literature.tools.academic_evidence import EvidenceReview
     from nodes.literature.tools.academic_admission import assess_concepts
-    reviewer = EvidenceReview(strategy)
+    reviewer = EvidenceReview(strategy, full_abstracts=full_abstracts)
     reviewer.extra_tasks.append(exact_title_task)
     preview_raw = []
     source_records = []
@@ -1707,6 +1709,13 @@ async def run_literature_search(
             source_counts[source] = source_counts.get(source, 0) + 1
         exclusion_counts: dict[str, int] = {}
         exclusion_samples: dict[str, list[dict[str, Any]]] = {}
+        ranks = {paper_identity(p): i for i, p in enumerate(papers, 1)}
+        if screening is not None:
+            zh = strategy.get("core_concepts_zh") or []
+            screening.update(planner_groups=strategy.get("planner_groups", {}),
+                             compiled_groups={f"g{i+1}": {"en": terms, "zh": zh[i] if i < len(zh) else []}
+                                              for i, terms in enumerate(strategy.get("concept_groups") or [])},
+                             records=[])
         for candidate in scored_papers:
             reason = _academic_exclusion_reason(
                 candidate, core_terms=_academic_core_terms(anchor_query),
@@ -1714,6 +1723,9 @@ async def run_literature_search(
                 method_terms=period_method_terms,
                 strict_core=bool(search_plan),
             )
+            if screening is not None:
+                row = screening_record(candidate, reason, ranks.get(paper_identity(candidate)))
+                screening["records"].append(row)
             if reason:
                 exclusion_counts[reason] = exclusion_counts.get(reason, 0) + 1
                 samples = exclusion_samples.setdefault(reason, [])

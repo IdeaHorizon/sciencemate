@@ -10,7 +10,9 @@ import {
   listResearchWorkspaces, resolveResearchMigration,
 } from "../api/session-repository";
 
-export function ResearchWorkspaces({ projectId, canWrite }: { projectId: string; canWrite: boolean }) {
+export function ResearchWorkspaces({ projectId, canWrite, workspaceId }: {
+  projectId: string; canWrite: boolean; workspaceId?: string;
+}) {
   const t = useT();
   const router = useRouter();
   const client = useQueryClient();
@@ -19,7 +21,7 @@ export function ResearchWorkspaces({ projectId, canWrite }: { projectId: string;
   const [busy, setBusy] = useState(false);
   const [sourceId, setSourceId] = useState<string | null>(null);
   const data = query.data;
-  const source = sourceId ?? data?.activeWorkspaceId ?? "primary";
+  const source = sourceId ?? workspaceId ?? data?.activeWorkspaceId ?? "primary";
   async function perform(action: () => Promise<unknown>) {
     setBusy(true);
     try {
@@ -35,24 +37,31 @@ export function ResearchWorkspaces({ projectId, canWrite }: { projectId: string;
   }
   if (query.error) return <p role="alert">{t({ zh: "研究工作区暂不可用", en: "Research workspace unavailable" })}: {query.error.message}</p>;
   if (!data) return <p>{t({ zh: "正在读取研究状态…", en: "Loading current research…" })}</p>;
+  const workspaces = data.workspaces.length ? data.workspaces : [{ id: "primary", title: t({ zh: "当前研究", en: "Current research" }) }];
+  const available = workspaces.some((workspace) => workspace.id === source);
   return (
     <section className="session-index-group" aria-label={t({ zh: "研究工作区", en: "Research workspace" })}>
-      <p>{t({ zh: "新会话会接着当前工作区的研究继续，包括草稿和已有实验。对话记录保留在各自会话中。", en: "New sessions continue the current workspace, including drafts and existing experiments. Conversation history stays with each session." })}</p>
+      <p>{t({ zh: "新会话会接着所选工作区的研究继续，包括草稿和已有实验。对话记录保留在各自会话中。", en: "New sessions continue the selected workspace, including drafts and existing experiments. Conversation history stays with each session." })}</p>
       <label>{t({ zh: "研究工作区", en: "Research workspace" })}{" "}
         <select value={source} disabled={busy} onChange={(event) => setSourceId(event.target.value)}>
-          {(data.workspaces.length ? data.workspaces : [{ id: "primary", title: t({ zh: "当前研究", en: "Current research" }) }]).map((workspace) => (
-            <option key={workspace.id} value={workspace.id}>{workspace.title}{workspace.id === data.activeWorkspaceId ? t({ zh: " · 默认", en: " · default" }) : ""}</option>
+          {!available && <option value={source} disabled>{t({ zh: "所选工作区暂不可用", en: "Selected workspace unavailable" })}</option>}
+          {workspaces.map((workspace) => (
+            <option key={workspace.id} value={workspace.id}>
+              {workspace.title}
+              {workspace.id === workspaceId ? t({ zh: " · 本会话", en: " · this session" }) : ""}
+              {workspace.id === data.activeWorkspaceId ? t({ zh: " · 默认", en: " · default" }) : ""}
+            </option>
           ))}
         </select>
       </label>{" "}
       {canWrite && <>
-        <button disabled={busy} onClick={() => void perform(() => continueResearch(source))}>{t({ zh: "新开会话继续", en: "Continue in a new session" })}</button>{" "}
-        <button disabled={busy} onClick={() => void perform(async () => {
+        <button disabled={busy || !available} onClick={() => void perform(() => continueResearch(source))}>{t({ zh: "新开会话继续", en: "Continue in a new session" })}</button>{" "}
+        <button disabled={busy || !available} onClick={() => void perform(async () => {
           const workspace = await createResearchWorkspace(projectId, source);
           setSourceId(workspace.id);
           await continueResearch(workspace.id);
         })}>{t({ zh: "创建独立研究分支", en: "Create independent research branch" })}</button>{" "}
-        {source !== data.activeWorkspaceId && <button disabled={busy} onClick={() => void perform(() => activateResearchWorkspace(projectId, source))}>{t({ zh: "设为新会话的默认工作区", en: "Use as default for new sessions" })}</button>}
+        {available && source !== data.activeWorkspaceId && <button disabled={busy} onClick={() => void perform(() => activateResearchWorkspace(projectId, source))}>{t({ zh: "设为新会话的默认工作区", en: "Use as default for new sessions" })}</button>}
       </>}
       {(data.migration.conflicts?.length ?? 0) > 0 && <details open>
         <summary>{t({ zh: "保留的研究版本需要核对", en: "Preserved research needs review" })} ({data.migration.conflicts!.length})</summary>

@@ -2,13 +2,14 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from benchmarks.memory_research.provider import (
-    provider_config,
     client_kwargs,
     install_environment,
+    provider_config,
     stream_setting,
 )
 from benchmarks.memory_research.resources import balance_preflight
@@ -16,7 +17,7 @@ from benchmarks.memory_research.resources import balance_preflight
 
 @pytest.fixture
 def protocol():
-    return {
+    settings = {
         "provider": {
             "name": "test-gateway",
             "base_url": "http://gateway.invalid:17882/v1",
@@ -26,6 +27,10 @@ def protocol():
         "model": "gateway-model",
         "limits": {"request_retries": 1, "request_timeout_seconds": 180, "context_tokens": 64000},
     }
+    # install_environment writes directly to os.environ, including keys that
+    # were absent before the test. Keep the mock gateway out of later runs.
+    with patch.dict("os.environ"):
+        yield settings
 
 
 def test_old_protocol_keeps_original_binding_and_invalid_balance_route_is_rejected(protocol):
@@ -73,8 +78,9 @@ def test_transport_defaults_preserve_old_runs_and_new_streaming_is_explicit(prot
 
 @pytest.mark.asyncio
 async def test_gateway_preflight_uses_tool_transport_not_deepseek_balance(protocol, monkeypatch):
-    from core.llm import LLMClient
     import httpx
+
+    from core.llm import LLMClient
 
     monkeypatch.setenv("EVALUATION_TEST_KEY", "test-secret")
     protocol["transport"] = {"stream": True}

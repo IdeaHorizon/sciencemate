@@ -171,7 +171,9 @@ async def create_project(
             return await other_homes.create_it_elsewhere(
                 data.home, data.model_dump(exclude={"home"}, mode="json"), lang=lang)
         except other_homes.ThereIsNoSuchHomeError as refused:
-            raise HTTPException(status_code=refused.status, detail=refused.said_in(lang)) from refused
+            raise HTTPException(
+                status_code=refused.desktop_status, detail=refused.said_in(lang)
+            ) from refused
 
     from app.services.project_locations import ProjectLocationError
     from app.services.project_repository import ProjectRepositoryError

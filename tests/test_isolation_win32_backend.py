@@ -232,3 +232,35 @@ def test_enforcement_record_names_this_backend_and_its_gaps(roots) -> None:
     # Windows 守不到断网；.git / 资源墙这台机器上守得到（§11 五测全绿）。
     assert set(record["missing_for_attended"]) <= {"net_deny"}
     assert json.dumps(record)
+
+
+def test_existing_input_and_nested_directory_stay_read_only_alongside_output(roots):
+    assert Invariant.READONLY_CARVEOUT in _caps
+    work = roots["mine"]
+    source = work / "existing labels.json"
+    source.write_bytes(b"original")
+    deps = work / "deps"
+    deps.mkdir()
+    program = """
+from pathlib import Path
+source = Path("existing labels.json")
+assert source.read_bytes() == b"original"
+replacement = Path("new.json")
+replacement.write_bytes(b"changed")
+for operation in (lambda: source.write_bytes(b"changed"), source.unlink,
+                  lambda: replacement.replace(source), lambda: Path("deps/out").touch()):
+    try:
+        operation()
+    except PermissionError:
+        continue
+    raise AssertionError("protected input was writable")
+Path("result").write_bytes(source.read_bytes())
+"""
+    for _ in range(2):
+        _, (status, rc, _, error) = _run(
+            program, writable=[work], readonly=[source, deps], cwd=work)
+        assert (status, rc) == ("done", 0), error
+        assert (work / "result").read_bytes() == source.read_bytes() == b"original"
+    # A read-only declaration only lasts for the protected job.
+    _, (status, rc, _, error) = _run(_write_probe(source), writable=[work], readonly=[], cwd=work)
+    assert (status, rc) == ("done", 0), error

@@ -279,7 +279,7 @@ def weak_resource_walls_are_acceptable() -> bool:
 def the_backend_log_is_shared() -> bool:
     """这台后端的日志里有没有别人的事。
 
-    组织服务器上有：很多人的会话走同一台后端，诊断包只能收点名了那个会话或项目的
+    组织服务器上有：很多人的会话走同一台后端，诊断包只能收点名了那个会话的
     记录，别的日志文件一概不收（`services/session_diagnostics.py`）。个人档没有：
     整台机器只有一个人，时间窗内的日志全是他自己的。
     """

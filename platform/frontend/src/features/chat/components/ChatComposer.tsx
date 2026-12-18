@@ -14,7 +14,9 @@ export function ChatComposer({
   draft,
   setDraft,
   onSend,
-  onSteer,
+  onQueue,
+  stopIntent,
+  draftBlocked,
   running = false,
   queueing = false,
   sending,
@@ -32,7 +34,9 @@ export function ChatComposer({
   draft: string;
   setDraft: (v: string) => void;
   onSend: () => void;
-  onSteer?: () => void;
+  onQueue?: () => void;
+  stopIntent?: boolean;
+  draftBlocked?: boolean;
   running?: boolean;
   queueing?: boolean;
   sending?: boolean;
@@ -60,8 +64,9 @@ export function ChatComposer({
   onLongPaste?: (text: string, selection: { start: number; end: number }) => void;
 }) {
   const t = useT();
-  const starting = running && !queueing && !onStop;
+  const starting = running && !onQueue && !queueing && !onStop;
   const sendDisabled = disabled
+    || draftBlocked
     || starting
     || uploadingFiles
     || isComposerSendDisabled(draft, sending, canInterject)
@@ -76,7 +81,9 @@ export function ChatComposer({
     canStop: Boolean(onStop),
     canInterject: Boolean(canInterject),
   });
-  const sendLabel = queueing ? t({ zh: "加入队列", en: "Add to queue" }) : t({ zh: "发送", en: "Send" });
+  const sendLabel = stopIntent ? t({ zh: "请求停止本轮", en: "Request stop" })
+    : onQueue ? t({ zh: "立即发给本轮", en: "Send to this turn" })
+    : queueing ? t({ zh: "加入队列", en: "Add to queue" }) : t({ zh: "发送", en: "Send" });
   const stopLabel = stopping ? t({ zh: "正在停止", en: "Stopping" })
     : starting ? t({ zh: "正在启动", en: "Starting" })
     : showStop ? t({ zh: "停止当前执行", en: "Stop the current execution" })
@@ -112,6 +119,7 @@ export function ChatComposer({
         </div>
       )}
       <textarea
+        aria-label={placeholder}
         value={draft}
         disabled={inputDisabled}
         onChange={(e) => setDraft(e.target.value)}
@@ -120,12 +128,12 @@ export function ChatComposer({
         placeholder={placeholder}
       />
       <div className="composer-actions">
-        {onSteer && draft.trim() && (
-          <button type="button" className="composer-steer" disabled={sendDisabled} onClick={onSteer}>
-            {t({ zh: "插入本轮", en: "Send now" })}
+        {onQueue && !stopIntent && draft.trim() && (
+          <button type="button" className="composer-defer" disabled={sendDisabled} onClick={onQueue}>
+            {t({ zh: "本轮结束后发", en: "Queue for later" })}
           </button>
         )}
-        {showSend && (
+        {showSend && !stopIntent && (
           <button type="button" className="composer-send" disabled={sendDisabled} onClick={onSend}
             aria-label={sendLabel} title={sendLabel}>
             {queueing ? <ListPlus size={16} /> : <ArrowUp size={16} strokeWidth={2.25} />}
@@ -133,7 +141,7 @@ export function ChatComposer({
         )}
         {(running || showStop) && (
           <button type="button" className="composer-stop" disabled={!showStop || stopping}
-            onClick={onStop} aria-label={stopLabel} title={stopLabel}>
+            onClick={stopIntent ? onSend : onStop} aria-label={stopIntent ? sendLabel : stopLabel} title={stopIntent ? sendLabel : stopLabel}>
             {stopping || starting ? <Loader2 className="spin" size={15} /> : <Square size={13} fill="currentColor" />}
           </button>
         )}

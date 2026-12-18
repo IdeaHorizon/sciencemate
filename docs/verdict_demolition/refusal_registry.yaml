@@ -294,6 +294,25 @@ entries:
   - file: nodes/literature/tools/search_papers.py
     class: C
     why: _dispatch_search_papers 的 query_mode 只接受 question 或 keywords，未知模式没有对应的调用协议。
+  # 文献候选补筛和原文核对（#1586、#1588）
+  - file: nodes/literature/tools/academic_tool.py
+    class: B
+    why: read_screening 只能回读当前运行中对应检索的筛选记录，缺失时不能把其他检索的记录或空列表当成原始结果。
+  - file: nodes/literature/tools/academic_tool.py
+    class: C
+    why: read_candidates 按阅读索引跨专题续筛时使用 search_id=next，指定单次检索与跨专题续筛是两种不同的定位方式。
+  - file: nodes/literature/tools/academic_tool.py
+    class: C
+    why: read_candidates 的序号、来源刷新和详情回读依赖原始检索编号，自动选择下一批时无法确定这些参数指向哪次检索。
+  - file: nodes/literature/tools/academic_tool.py
+    class: B
+    why: read_candidates 续筛前核对阅读索引归属和结构，防止把其他运行或损坏索引中的判断计入已筛数量。
+  - file: nodes/literature/tools/archive_papers.py
+    class: B
+    why: _archive_papers 遇到无法解析的同名索引时保留原件并提示换名，避免覆盖已有论文及核验记录。
+  - file: nodes/literature/tools/search_papers.py
+    class: C
+    why: _dispatch_search_papers 设置 topic_search_limit 时必须提供专题和正整数次数，否则无法确定次数限制的归属和数值。
 
   # ── 待答问题仍可对话，答复交回既有驱动器（2026-11-04）────────────────────
   - file: core/pause_dialogue.py
@@ -2780,6 +2799,12 @@ entries:
   - file: nodes/writing/tools/w_deliver.py
     class: B
     why: "The ZIP registered for delivery must have the same hash as the independently rebuilt ZIP."
+  - file: nodes/writing/tools/w_deliver.py
+    class: B
+    why: "An unreadable reading copy cannot be checked for edits before replacement."
+  - file: nodes/writing/tools/w_deliver.py
+    class: B
+    why: "Preserve a reading copy that differs from both the ledger digest and the native export."
   - file: nodes/writing/tools/w_project.py
     class: C
     why: "Source path aliases must be strings."
@@ -3035,3 +3060,150 @@ entries:
   - file: shared/tools/library/artifacts_extra.py
     class: B
     why: 通用冻结不能替代前瞻检验的完整登记，防止中断后跳过用户修订与既见结果复查。
+
+  # 科研学习与工作区隔离。相对 f35740ed1 新增 23 个分支，移除 6 个旧分支。
+  - file: core/kb_promotion.py
+    class: B
+    why: promote 写组织记录前复查项目原件、证据清单、产物冻结和当前状态，任一失效即返回 source_invalid。
+  - file: core/kb_promotion.py
+    class: B
+    why: 复制证据时若源片段已不可读，missing_evidence 指明缺失编号，避免跳过来源继续发布结论。
+  - file: core/kb_promotion.py
+    class: B
+    why: 书目或产物证据写入未返回记录时以 evidence_not_written 停止发布，避免组织结论引用未落地的证据。
+  - file: core/kb_promotion.py
+    class: A
+    why: adopt 只允许从提交提案的工作区读取原件并采纳，不得用同一项目的其他工作区替代。
+  - file: core/kb_promotion.py
+    class: B
+    why: adopt 发现来源、卡片或证据摘要与送审时不同，将旧提案标记为 superseded，防止旧审批作用在新版本上。
+  - file: core/kb_promotion.py
+    class: B
+    why: adopt 在复用既有组织记录前也要核实证据冻结和结论有效状态，失效时不得将该提案标记为已采纳。
+  - file: core/memory_forget.py
+    class: B
+    why: 合并手册条目时保留工具故障的版本范围和失效标记，避免合并后的通用条目丢失这些限制。
+  - file: core/skill_governance.py
+    class: B
+    why: 同一家族已有另一份待审补丁时返回 conflicting_patch 和原提案编号，防止并发提交覆盖正在审阅的差异。
+  - file: core/skill_governance.py
+    class: A
+    why: 达到单次运行的技能提案限额或工作区待审容量时，暂缓受理新增候选并返回 deferred。
+  - file: shared/tools/library/asset_reuse.py
+    class: C
+    why: 资产查询接口仅支持 discover 与 reuse 两种操作，未知操作无法派发。
+  - file: shared/tools/library/asset_reuse.py
+    class: C
+    why: 资产请求解析、文件读取或目录数据库操作失败时返回 asset_catalog_unavailable，无法生成本次查询或复用回执。
+  - file: shared/tools/library/kb.py
+    class: B
+    why: 创建概念时逐一核对所列来源断言，避免保存当前工作区无法解析的引用。
+  - file: shared/tools/library/kb.py
+    class: C
+    why: counterevidence 查询协议只处理 claims，显式指定其他实体类型时提示参数冲突。
+  - file: shared/tools/library/research_learning.py
+    class: A
+    why: 研究记录按项目隔离，无项目身份时不能选择或打开研究账本。
+  - file: shared/tools/library/research_learning.py
+    class: A
+    why: 承诺只读的运行不得通过 forecast 写入事前决策，也不得通过 apply 记录方法引用。
+  - file: shared/tools/library/research_learning.py
+    class: C
+    why: 研究账本工具收到未实现的操作名时返回 unknown_operation。
+  - file: shared/tools/library/research_learning.py
+    class: C
+    why: 请求字段、账本回执、冻结产物的方法引用校验或存储访问出错时返回异常摘要，避免把未完成的读写报告成成功。
+
+  # proposals.py 移除四个旧分支（候选字段缺失、已有同名技能、审批缺名称、组织目录已存在）。
+  # skill_tools.py 移除原先的使用记录查名和手册起草重名拒绝。历史基线分别下调 4、2。
+  - file: shared/tools/library/proposals.py
+    class: C
+    why: 技能提案类型须为已支持的候选或废弃提议，未知类型无法选择处理流程。
+  - file: shared/tools/library/proposals.py
+    class: B
+    why: 提交技能提案时若候选清单、名称解析或修订基线检查失败，返回校验错误并保持待审记录不变。
+  - file: shared/tools/library/proposals.py
+    class: A
+    why: 受管项目审核无权代用户处理个人资料变更，profile_update 必须由个人入口裁决。
+  - file: shared/tools/library/proposals.py
+    class: B
+    why: 技能草稿保存时字段缺失、版本不一致或写入失败均保留原审批状态，避免未保存的修订显示为已接受。
+  - file: shared/tools/library/skill_tools.py
+    class: C
+    why: 短名称命中多个可见技能时返回可选的 family_id，调用方需用唯一标识选择要读取或记录的技能。
+  - file: shared/tools/library/skill_tools.py
+    class: A
+    why: 直接改写废弃标记只留给无项目、无受管身份的旧式导入技能维护入口，项目运行无权改写共享原件。
+  # 当前项目规则、个人建议与本人确认（2026-12-15）
+  - file: core/memory.py
+    class: B
+    why: append_law 在写锁内复核旧规则集摘要，避免用过期版本追加或替换。
+  - file: core/memory.py
+    class: B
+    why: replaces 必须在现行项目规则中唯一命中完整旧正文，防止错改其他条目。
+  - file: core/memory.py
+    class: B
+    why: 替换正文若与另一条现行规则完全相同，保留两个来源并要求调用方消解冲突。
+  - file: core/memory.py
+    class: B
+    why: retire_law 在写锁内复核撤销前的规则集摘要，防止并发编辑改变前缀命中的对象。
+  - file: shared/tools/library/memory_tools.py
+    class: A
+    why: 仅总控可代用户转录项目规则，子节点没有变更权限。
+  - file: shared/tools/library/memory_tools.py
+    class: B
+    why: 当前委托已绑定时必须能追溯到本人发言，不能将生成的上下文或决定备注当成新指令。
+  - file: shared/tools/library/memory_tools.py
+    class: C
+    why: 单独撤销与提交新正文是互斥操作，修改使用原子替换协议。
+  - file: shared/tools/library/memory_tools.py
+    class: A
+    why: 单条规则的字节数不能突破常驻上下文的总预算。
+  - file: shared/tools/library/memory_tools.py
+    class: A
+    why: 持久化必须得到当前用户原话对范围和对象的授权，临时要求、个人偏好或指向不清的更正不能覆盖项目规则。
+  - file: shared/tools/library/profile_tools.py
+    class: A
+    why: 提案的作用域要符合用户委托，禁止将个人偏好放进项目收件箱或把临时要求升级。
+  - file: shared/tools/library/profile_tools.py
+    class: B
+    why: 项目指令已含同一内容时不登记空变更，避免重复审批。
+  - file: shared/tools/library/profile_tools.py
+    class: B
+    why: 被替换草稿必须属于当前项目同一节且仍待审，防止引用失效或跨节覆盖。
+  - file: shared/tools/library/profile_tools.py
+    class: B
+    why: 提案身份、内容校验或持久化失败时返回错误，避免将未入箱的草稿报告为成功。
+  - file: shared/tools/library/proposals.py
+    class: C
+    why: 个人和项目指令更新必须使用专门的提案入口，普通 KB 提案没有指令版本和审批协议。
+  - file: shared/tools/library/proposals.py
+    class: A
+    why: 受管环境禁止通过模型调用的项目审批入口处理个人私有收件箱的提案 ID。
+  - file: shared/tools/library/proposals.py
+    class: A
+    why: 个人 CLI 的模型审批调用必须有本人本轮明确指向该个人提案 ID 的决定。
+  - file: shared/tools/library/proposals.py
+    class: B
+    why: 当前个人收件箱中不存在对应待审项时不能复用已失效的提案 ID。
+  - file: shared/tools/library/proposals.py
+    class: B
+    why: 个人审批的摘要、档案版本校验或文件更新失败时不回报已处理。
+  - file: shared/tools/library/proposals.py
+    class: A
+    why: 模型处理项目指令提案前需核对本人对该提案 ID 的明确批准或拒绝。
+  - file: shared/tools/library/kb.py
+    class: C
+    why: 限制跨语言补充检索的短语数量和长度，超限时提示按查询协议缩短输入。
+  - file: shared/tools/library/memory_tools.py
+    class: B
+    why: 写入或更改长期研究目标须与本轮明确委托的对象和边界一致，避免把临时任务持久化。
+  - file: shared/tools/library/profile_tools.py
+    class: A
+    why: 个人档案提议需要可核验的本人原话，不能将工具返回或他人消息当成授权。
+  - file: shared/tools/library/memory_tools.py
+    class: C
+    why: 项目交接和运行白板的写入协议不接受同时变更用户指令的参数，一次写入只更新一个对象。
+  - file: shared/tools/library/memory_tools.py
+    class: C
+    why: 运行白板只保存临时文本，长期交接的原因、下一步、科学引用与修订号只能提交到项目交接。

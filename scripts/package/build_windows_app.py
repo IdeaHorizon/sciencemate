@@ -541,6 +541,8 @@ def draw_the_icon() -> Path:
 def build_the_shell(app: Path) -> None:
     step("编译壳（csc）")
     binary = app / "ScienceMate.exe"
+    helper = SHELL_DIR.parent / "ScienceMate-Diagnostics.html"
+    shutil.copy2(helper, app / helper.name)
     core = app / "Microsoft.Web.WebView2.Core.dll"
     winforms = app / "Microsoft.Web.WebView2.WinForms.dll"
     for dll in (core, winforms, app / "WebView2Loader.dll"):
@@ -549,6 +551,7 @@ def build_the_shell(app: Path) -> None:
     # winexe：双击不闪控制台窗口。`Console.WriteLine("READY …")` 在调用方重定向了
     # stdout 时照样送得到 —— 装完自检就是这么读的。
     run([CSC, *CSC_FLAGS, "/target:winexe", f"/out:{binary}",
+         f"/resource:{helper},ScienceMate-Diagnostics.html",
          f"/win32icon:{draw_the_icon()}",
          "/r:System.Web.Extensions.dll",
          "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
@@ -983,6 +986,8 @@ def prove_the_footprint_is_there(install_dir: Path, desktop_dir: Path, start_men
     expected = {
         desktop_dir / "ScienceMate.lnk": exe,
         start_menu_root / "ScienceMate" / "ScienceMate.lnk": exe,
+        start_menu_root / "ScienceMate" / "ScienceMate Diagnostics.lnk": install_dir
+        / "ScienceMate-Diagnostics.html",
         # 自检用 `--language zh` 装（见 prove 那一步的命令行）：卸载项叫中文名 —— 走的是中文
         # 文件名那条更容易坏的路（WSH 读成空、ANSI 写不出）。安装器默认英文时它叫
         # 「Uninstall ScienceMate.lnk」（`Footprint.UninstallShortcutName`）。

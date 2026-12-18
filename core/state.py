@@ -346,6 +346,18 @@ class State:
             return self._run_store(), self.root / "artifacts"
         return worktree, Path(self.workspace_records_dir)  # type: ignore[arg-type]
 
+    def artifact_write_target(self, artifact_type: str, name: str, content: str,
+                              *, body_format: str | None = None) -> tuple[str, Path]:
+        """Resolve the save destination without writing or granting access."""
+        from core.naming import canonical_artifact_name, canonical_artifact_type
+
+        kind = canonical_artifact_type(artifact_type)
+        artifact_id = f"{kind}__{_slug(canonical_artifact_name(kind, name))}"
+        store, directory = self._store_for(kind)
+        _, path = store.write_target(artifact_id=artifact_id, artifact_type=kind,
+                                     content=content, directory=directory, body_format=body_format)
+        return artifact_id, path
+
     def artifact_head(self, artifact_id: str) -> "Head | None":
         """账本上的当前状态（路径、版本、冻结…）；不读正文。"""
         for store in self._stores():
@@ -405,12 +417,10 @@ class State:
 
         if _body_format is not None and not _provenance.is_imported({"provenance": provenance}):
             raise ValueError("Explicit body format is only for host-imported source previews")
-        artifact_id = f"{artifact_type}__{_slug(name)}"
+        artifact_id, body_target = self.artifact_write_target(
+            artifact_type, name, content, body_format=_body_format)
         store, directory = self._store_for(artifact_type)
         existing = store.head(artifact_id)
-        _, body_target = store.write_target(artifact_id=artifact_id,
-            artifact_type=artifact_type, content=content, directory=directory,
-            body_format=_body_format)
         # Runtime records remain host-owned. Explicit read-only mount facts
         # still apply to their actual target, independently of quality/freeze.
         if isinstance(self.sandbox_manifest, dict):
@@ -1251,6 +1261,7 @@ class State:
                 concept_to_embed_text,
             )
             from core.kb_vector_index import (
+                project_index,
                 query_across_scopes,
                 rebuild_if_needed,
             )
@@ -1266,7 +1277,7 @@ class State:
         try:
             rebuild_if_needed("org", client=client)
             if self.project_id:
-                rebuild_if_needed("project", self.project_id, client=client)
+                rebuild_if_needed("project", project_index(self), client=client)
         except Exception as e:
             import logging as _l
             _l.getLogger("state.kb").warning(
@@ -1296,7 +1307,7 @@ class State:
         try:
             hits = query_across_scopes(
                 entity, vec, top_k=5,
-                project_id=self.project_id,
+                project_id=project_index(self),
                 exclude_ids=[record.get("id")],
                 min_cosine=0.80,
             )
@@ -1432,11 +1443,11 @@ class State:
             claim_to_embed_text,
             concept_to_embed_text,
         )
-        from core.kb_vector_index import append_one, should_rebuild, rebuild_scope, _source_fingerprints
+        from core.kb_vector_index import append_one, project_index, should_rebuild, rebuild_scope, _source_fingerprints
 
         client = get_default_embedding_client()
         scope = "project" if record.get("scope") == "project" else "org"
-        proj = self.project_id if scope == "project" else None
+        proj = project_index(self) if scope == "project" else None
         if should_rebuild(scope, proj, client=client, check_source=False):
             rebuild_scope(scope, proj, client=client)
         generation = _source_fingerprints(scope, proj)

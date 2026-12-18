@@ -373,6 +373,7 @@ internal static class Shell
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine("WEBVIEW FAILED " + ex.GetType().Name + ": " + ex.Message);
+                    NoteStage("webview_failed");
                     OpenInBrowser(url);
                 }
             };
@@ -399,6 +400,7 @@ internal static class Shell
         {
             // 连窗口都建不出来（无交互桌面等）：退回 V1 的行为，并说清楚。
             Console.Error.WriteLine("WINDOW FAILED " + ex.GetType().Name + ": " + ex.Message);
+            NoteStage("webview_failed");
             OpenInBrowser(url);
             while (!stop.IsSet && StillRunning(backend)) stop.Wait(250);
         }
@@ -417,6 +419,45 @@ internal static class Shell
     /// 「下载诊断包」要后端活着才点得到；后端起不来、中途退出的时候 —— 正是最需要日志
     /// 的时候 —— 只剩壳这一条路。数据根在默认隐藏的 AppData 下，不给路就等于没有日志。
     /// </remarks>
+    private static string lastStage = "";
+    private static string shellVersion = "";
+
+    private static void NoteStage(string code, uint? exit = null)
+    {
+        try
+        {
+            lastStage = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(
+                new { code = code, at = DateTime.UtcNow.ToString("o"), exit = exit, version = shellVersion });
+            Directory.CreateDirectory(LogsDirectory());
+            File.WriteAllText(Path.Combine(LogsDirectory(), "startup.json"), lastStage);
+        }
+        catch (Exception ex) { Console.Error.WriteLine("Startup marker: " + ex.GetType().Name); }
+    }
+
+    internal static void OpenDiagnostics()
+    {
+        const string name = "ScienceMate-Diagnostics.html";
+        try
+        {
+            // Shell-only updates carry their own offline page. Only the marker goes into it.
+            using (var stream = typeof(Shell).Assembly.GetManifestResourceStream(name))
+            using (var reader = new StreamReader(stream))
+            {
+                string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(lastStage));
+                string page = reader.ReadToEnd().Replace("name=\"shell-event\" content=\"\"",
+                    "name=\"shell-event\" content=\"" + encoded + "\"");
+                string path = Path.Combine(Path.GetTempPath(), "ScienceMate-" + Guid.NewGuid().ToString("N") + ".html");
+                using (var writer = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write)))
+                    writer.Write(page);
+                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+                return;
+            }
+        }
+        catch (Exception ex) { Console.Error.WriteLine("Offline report: " + ex.GetType().Name); }
+        try { Process.Start(new ProcessStartInfo(Path.Combine(ShellDirectory(), name)) { UseShellExecute = true }); }
+        catch { OpenLogsFolder(); }
+    }
+
     internal static void OpenLogsFolder()
     {
         try
@@ -443,14 +484,15 @@ internal static class Shell
     /// 中英两段并列（`Speech.Both`）：后端起不来的时候界面还没出来，壳不知道这个人要哪种语言
     /// （wangd 2026-10-19）。每种语言自己是一整段：出了什么事、日志在哪、要不要打开。
     /// </remarks>
-    private static void SayItAndOfferTheLogs(Words what)
+    private static void SayItAndOfferTheLogs(Words what, string code, uint? exit = null)
     {
+        NoteStage(code, exit);
         Console.Error.WriteLine(what.En);
         try
         {
             var answer = MessageBox.Show(WithTheLogs(what, LogsDirectory()),
                 "ScienceMate", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-            if (answer == DialogResult.Yes) OpenLogsFolder();
+            if (answer == DialogResult.Yes) OpenDiagnostics();
         }
         catch (Exception ex) { Console.Error.WriteLine("（连弹窗都失败了：" + ex.Message + "）"); }
     }
@@ -459,8 +501,8 @@ internal static class Shell
     private static string WithTheLogs(Words what, string logs)
     {
         return Speech.Both(
-            what.Zh + "\r\n日志在 " + logs + "\r\n找人帮忙时，把里面的 backend.log 一起发过去。\r\n现在打开日志文件夹吗？",
-            what.En + "\r\nThe logs are in " + logs + "\r\nWhen you ask for help, send backend.log from there.\r\nOpen the logs folder now?");
+            what.Zh + "\r\n日志在 " + logs + "\r\n请检查报告后发到工作群，不要发送原始日志。\r\n现在生成离线诊断报告吗？",
+            what.En + "\r\nThe logs are in " + logs + "\r\nReview and send the report in your work chat. Do not send raw logs.\r\nCreate an offline report now?");
     }
 
     private static void OpenInBrowser(string url)
@@ -709,17 +751,41 @@ internal static class Shell
     private static int Main(string[] args)
     {
         AlsoLogToAFile();
+        NoteStage("starting");
+        try { return RunShell(args); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return LaunchFailed();
+        }
+    }
+
+    private static int LaunchFailed()
+    {
+        SayItAndOfferTheLogs(Speech.Pair("无法启动本地后端。", "The local backend could not start."), "launch_failed");
+        return 3;
+    }
+
+    private static int RunShell(string[] args)
+    {
         DeclareMyself();
         string configPath = args.Length > 0 ? args[0] : Path.Combine(ShellDirectory(), "backend.json");
         if (!File.Exists(configPath))
         {
             Console.Error.WriteLine("找不到后端配置：" + configPath);
             Console.Error.WriteLine("在 exe 旁放一个 backend.json（见文件头注释）。");
+            SayItAndOfferTheLogs(Speech.Pair("找不到后端配置。", "Backend configuration is missing."), "config_failed");
             return 2;
         }
         BackendConfig cfg;
         try { cfg = LoadConfig(configPath); }
-        catch (Exception ex) { Console.Error.WriteLine("读配置失败：" + ex.Message); return 2; }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("读配置失败：" + ex.Message);
+            SayItAndOfferTheLogs(Speech.Pair("无法读取后端配置。", "Could not read backend configuration."), "config_failed");
+            return 2;
+        }
+        shellVersion = cfg.Version;
 
         // 起后端之前先看数据根里有没有比我新的壳（上次更新留下的）。有就换成它并重新拉起
         // 自己 —— 这是壳能被自更新换掉的唯一时机：此刻还没起后端、没开窗口、没锁任何东西。
@@ -746,6 +812,7 @@ internal static class Shell
         // 起后端、等就绪、守着它 —— 后端以退出码 3 退出就再来一遍（自更新）。
         for (;;)
         {
+            NoteStage("starting");
             int port = FreePort();
             string url = "http://127.0.0.1:" + port + "/";
             string logDir = LogsDirectory();
@@ -755,7 +822,7 @@ internal static class Shell
             // 1) 先建 Job。
             IntPtr job;
             try { job = CreateKillOnCloseJob(); }
-            catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 3; }
+            catch (Exception ex) { Console.Error.WriteLine(ex.Message); return LaunchFailed(); }
 
             // 2) 打开可继承的日志句柄，作后端 stdout/stderr。
             var sa = new SECURITY_ATTRIBUTES();
@@ -766,7 +833,7 @@ internal static class Shell
             IntPtr hLog = CreateFileW(logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                 ref sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
             if (hLog == new IntPtr(-1))
-            { Console.Error.WriteLine("建日志失败：" + Marshal.GetLastWin32Error()); return 3; }
+            { Console.Error.WriteLine("建日志失败：" + Marshal.GetLastWin32Error()); return LaunchFailed(); }
 
             // 3) 拼命令行 + 环境块。
             var argList = new List<string>(cfg.Arguments);
@@ -800,7 +867,7 @@ internal static class Shell
             {
                 Console.Error.WriteLine("起后端失败(CreateProcess)：" + Marshal.GetLastWin32Error());
                 CloseHandle(hLog);
-                return 3;
+                return LaunchFailed();
             }
 
             // 5) 先并入 Job，再放行 —— 这一步之前后端一条指令都没跑，无逃逸窗口。
@@ -820,7 +887,7 @@ internal static class Shell
                 {
                     uint code; GetExitCodeProcess(pi.hProcess, out code);
                     SayItAndOfferTheLogs(Speech.Pair("后端没起来就退出了（code " + code + "）。",
-                                                     "The backend exited before it was ready (code " + code + ")."));
+                                                     "The backend exited before it was ready (code " + code + ")."), "startup_exit", code);
                     return 4;
                 }
                 if (HealthReady(url)) { ready = true; break; }
@@ -828,13 +895,14 @@ internal static class Shell
             }
             if (!ready)
             {
-                SayItAndOfferTheLogs(Speech.Pair("后端 90 秒内没有准备好。", "The backend was not ready within 90 seconds."));
+                SayItAndOfferTheLogs(Speech.Pair("后端 90 秒内没有准备好。", "The backend was not ready within 90 seconds."), "startup_timeout");
                 return 5;
             }
 
             // READY 仍然打到 stdout：装完自检靠它认出后端起来了。winexe 没有控制台，
             // 但调用方重定向了 stdout 时这一行照样送得到（打包器自检就是这么读的）。
             Console.WriteLine("READY " + url);
+            NoteStage("ready");
 
             // 后端刚起来就把暂存的更新搬成了当前载荷（apply_staged_at_launch）—— 如果那一版
             // 带了新壳，此刻数据根里已经有它了。换成它并重新拉起自己（Job 随之收掉这个后端，
@@ -860,7 +928,7 @@ internal static class Shell
                 continue;
             }
             SayItAndOfferTheLogs(Speech.Pair("后端意外退出了（code " + exitCode + "）。",
-                                             "The backend stopped unexpectedly (code " + exitCode + ")."));
+                                             "The backend stopped unexpectedly (code " + exitCode + ")."), "backend_exit", exitCode);
             return 4;
         }
     }
@@ -878,6 +946,7 @@ internal sealed class ShellWindow : Form
     private const int MF_SEPARATOR = 0x0800;
     // 系统命令 id 的低 4 位留给系统用，自定义的必须是 16 的倍数且小于 0xF000。
     private const int SC_OPEN_LOGS = 0x1F10;
+    private const int SC_DIAGNOSTICS = 0x1F20;
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetSystemMenu(IntPtr hWnd, bool bRevert);
@@ -894,10 +963,17 @@ internal sealed class ShellWindow : Form
         // 菜单项放不下两行：按这台电脑的系统语言说（同应用第一次打开的判据）。
         AppendMenuW(menu, MF_STRING, new IntPtr(SC_OPEN_LOGS),
                     Speech.In(Speech.OfThisSystem(), "打开日志文件夹", "Open logs folder"));
+        AppendMenuW(menu, MF_STRING, new IntPtr(SC_DIAGNOSTICS),
+                    Speech.In(Speech.OfThisSystem(), "离线诊断与反馈", "Offline diagnostics"));
     }
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == WM_SYSCOMMAND && (m.WParam.ToInt64() & 0xFFF0) == SC_DIAGNOSTICS)
+        {
+            Shell.OpenDiagnostics();
+            return;
+        }
         if (m.Msg == WM_SYSCOMMAND && (m.WParam.ToInt64() & 0xFFF0) == SC_OPEN_LOGS)
         {
             Shell.OpenLogsFolder();

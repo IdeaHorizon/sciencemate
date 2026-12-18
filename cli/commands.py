@@ -106,11 +106,16 @@ async def _handle_slash(text: str, state: State, messages: list[LLMMessage]) -> 
         # Phase F：清当前 project 的 dreaming pending，不让本会话自动跑
         if state.project_id:
             try:
-                from core.dreaming_scheduler import clear_pending
+                from core.dreaming_scheduler import clear_pending, pending_snapshot
 
-                clear_pending(state.project_id)
+                state._dreaming_skipped = True
+                task = getattr(state, "_dreaming_task", None)
+                if task is not None and not task.done():
+                    task.cancel()
+                snapshot = getattr(state, "_dreaming_snapshot", None) or pending_snapshot(state.project_id)
+                cleared = clear_pending(state.project_id, expected=snapshot)
                 terminal._emit_above_prompt(
-                    "（已跳过本次 dreaming pending；下次触发条件满足时再 mark）"
+                    "（本次会话已跳过完整复审。）" if cleared else "（已跳过完整复审，保留后来的待办。）"
                 )
             except Exception as e:
                 terminal._emit_above_prompt(f"（清 dreaming pending 失败：{e}）")

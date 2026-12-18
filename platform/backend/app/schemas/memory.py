@@ -80,8 +80,8 @@ class MemoryEntryResponse(BaseModel):
     tags: list[str] | None
     topic: str | None
     source: dict
-    created_at: datetime
-    updated_at: datetime
+    created_at: datetime | None
+    updated_at: datetime | None
     last_accessed_at: datetime | None
     last_verified_at: datetime | None
     superseded_by_id: str | None

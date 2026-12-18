@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 
+from shared.contrib.literature_identity import paper_identity
+
 PAPER_FIELDS = ("title", "abstract", "authors", "year", "venue", "doi", "url",
                 "source", "pub_type", "publication_category", "metadata_provenance")
 
@@ -19,7 +21,8 @@ def search_code_fingerprint() -> str:
     root = Path(__file__).resolve().parents[3]
     for name in ("nodes/literature/tools/academic_search.py", "nodes/literature/tools/academic_admission.py",
                  "nodes/literature/tools/search_engines.py", "nodes/literature/tools/academic_strategy.py",
-                 "nodes/literature/tools/filter.py", "shared/contrib/literature_identity.py"):
+                 "nodes/literature/tools/filter.py", "nodes/literature/tools/bilingual_strategy.py",
+                 "nodes/literature/tools/academic_evidence.py", "shared/contrib/literature_identity.py"):
         digest.update(name.encode())
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
@@ -44,6 +47,25 @@ def write_search_audit(record: dict) -> bool:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
         return False
+
+
+def screening_record(paper, reason, rank):
+    """Final scored record, after metadata and study-design review. Public sources only."""
+    assessment = paper.get("relevance_assessment") or {}
+    matched = assessment.get("matched_group_ids", [])
+    missing = assessment.get("missing_group_ids", [])
+    raw = (paper.get("score_breakdown") or {}).get("raw") or {}
+    # Use a separate ledger. These near misses never enter the admitted list,
+    # including when the user requires both methods or a specific comparison.
+    adjacent = bool(reason == "facets" and missing and len(matched) >= 2
+                    and len(matched) >= len(missing) and assessment.get("title_coverage"))
+    disposition = "adjacent" if adjacent else "excluded" if reason else "eligible" if rank is None else "returned"
+    return {"identity": paper_identity(paper), "title": paper.get("title"), "doi": paper.get("doi"),
+            "source": paper.get("source"), "year": paper.get("year"), "matched": matched, "missing": missing,
+            "relevance": assessment.get("relevance", raw.get("relevance")), "score": paper.get("score"),
+            "decision": disposition, "reason": reason or ("exact_title" if paper.get("exact_title_match")
+                                                       else assessment.get("tier", "eligible")),
+            "public_rank": rank}
 
 
 def audited_search(function):
@@ -82,6 +104,7 @@ def audited_search(function):
                 progress(event)
 
         try:
+            screening = options.setdefault("screening", {})
             result = await function(payload, progress=on_progress, **options)
         except BaseException as exc:
             record.update(status="cancelled" if type(exc).__name__ == "CancelledError" else "failed",
@@ -106,6 +129,7 @@ def audited_search(function):
             from_cache=result.get("from_cache", False), timings=result.get("timings", {}),
             selection_rules=diagnostic.get("selection_rules", {}),
             admission=diagnostic.get("admission", {}), metadata_reuse=diagnostic.get("metadata_reuse", {}),
+            screening=screening,
             source_audits=diagnostic.get("source_audits", []),
             papers=papers,
             result_sha256=hashlib.sha256(json.dumps(papers, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),

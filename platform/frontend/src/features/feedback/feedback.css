@@ -1,0 +1,27 @@
+button.feedback-action {
+  display: inline-flex; align-items: center; gap: 4px; width: fit-content;
+  border: 0; background: transparent; padding: 3px 5px; min-height: 24px;
+  font: 12px/1.4 var(--font-sans, system-ui), sans-serif; color: var(--muted);
+  cursor: pointer; border-radius: 5px; white-space: nowrap;
+}
+button.feedback-action:is(:hover,:focus-visible) { background: var(--muted-surface); color: var(--blue); }
+.message > .feedback-action { grid-column: 1 / -1; align-self: flex-start; }
+.feedback-dialog {
+  margin: auto; width: min(525px, 96vw); padding: 22px; max-height: 92vh; overflow: auto;
+  color: var(--text); background: var(--surface); font-size: 14px; border: 1px solid var(--line);
+  box-shadow: var(--shadow); border-radius: 14px;
+}
+.feedback-dialog::backdrop { background: rgb(0 0 0 / .35); }
+.feedback-dialog input[type=checkbox] { display: inline; width: auto; margin-right: 6px; }
+.message.user > .feedback-action { margin-left: auto; display: flex; }
+.feedback-dialog h2 { font-weight: 600; font-size: 18px; }
+.feedback-dialog p { color: var(--muted); margin: 10px 0; line-height: 1.5; font-size: 13px; }
+.feedback-dialog label { display: block; margin-top: 10px; }
+.feedback-dialog :is(textarea,input), .feedback-stats textarea {
+  display: block; width: 100%; resize: vertical; margin-top: 5px;
+  color: inherit; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
+}
+.feedback-dialog textarea[readonly], .feedback-stats textarea {
+  font: 12px/1.5 ui-monospace, monospace; background: var(--muted-surface);
+}
+.feedback-buttons { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }

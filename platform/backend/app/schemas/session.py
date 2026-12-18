@@ -187,6 +187,8 @@ class ExecutionViewOut(ApiModel):
     outcome: Literal["ok", "ok_with_warning", "incomplete", "failed", "cancelled"] | None = None
     error: dict[str, Any] | None = None
     stopping: bool = False
+    stopping_since: str | None = None
+    transcript_incomplete: bool = False
     can_stop: bool
     resource_notice: ResourceNoticeOut | None = None
     observation: RunObservationOut | None = None

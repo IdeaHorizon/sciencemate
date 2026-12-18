@@ -1,7 +1,10 @@
 "use client";
 
+import { Suspense } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
+import { projectToolHref, projectToolSession } from "@/features/research-state/lib/research-session";
+import { useSessionId } from "@/shared/routing/route-params";
 import { Archive, BookMarked, FlaskConical, FolderTree, Target } from "lucide-react";
 import { useProject } from "../hooks/useProjects";
 import { projectIdentity } from "../lib/project-identity";
@@ -24,9 +27,15 @@ const DRAWER_TAB_FOR_ROUTE: Record<string, string | undefined> = {
 };
 
 export function ProjectToolbar({ projectId }: { projectId: string }) {
+  return <Suspense fallback={null}><ToolbarContent projectId={projectId} /></Suspense>;
+}
+
+function ToolbarContent({ projectId }: { projectId: string }) {
   const t = useT();
   const language = useLanguage();
   const pathname = usePathname() ?? "";
+  const query = useSearchParams();
+  const sessionId = useSessionId() || projectToolSession(query);
   const project = useProject(projectId);
   const slot = useProjectHeaderSlot();
   const panelOpen = useWorkspacePanel((state) => state.open);
@@ -66,7 +75,7 @@ export function ProjectToolbar({ projectId }: { projectId: string }) {
         {tabs.map(({ id, label, icon: Icon, active }) => (
           <Link
             key={id}
-            href={`${root}/${id}`}
+            href={projectToolHref(projectId, id, sessionId)}
             data-tour={id}
             className={cn("project-workspace-tool", active && "is-active")}
             aria-current={active ? "page" : undefined}

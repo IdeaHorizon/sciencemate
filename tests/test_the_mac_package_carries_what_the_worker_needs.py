@@ -169,6 +169,7 @@ def test_a_build_leaves_one_app_and_spotlight_does_not_list_it(packaging, tmp_pa
     (app / "Contents" / "MacOS" / packaging.BINARY_NAME).write_bytes(b"shell")
     seen_in_staging: list[str] = []
     install_guide: list[str] = []
+    rescue = REPO / "platform/desktop/ScienceMate-Diagnostics.html"
 
     def run(command, **kwargs):
         if command[0] == "ditto":
@@ -176,6 +177,9 @@ def test_a_build_leaves_one_app_and_spotlight_does_not_list_it(packaging, tmp_pa
         elif command[0] == "hdiutil":
             staging = Path(command[command.index("-srcfolder") + 1])
             seen_in_staging.extend(sorted(p.name for p in staging.iterdir()))
+            offline = staging / rescue.name
+            assert offline.is_file() and not offline.is_symlink()
+            assert offline.read_bytes() == rescue.read_bytes()
             applications = staging / "Applications"
             assert applications.is_symlink(), "dmg 缺少 Finder 拖拽安装入口"
             assert applications.readlink() == Path("/Applications"), "拖拽入口没有指向系统应用程序目录"
@@ -190,7 +194,7 @@ def test_a_build_leaves_one_app_and_spotlight_does_not_list_it(packaging, tmp_pa
     assert dmg.read_bytes() == b"dmg"
     suffix = "-Pro" if edition == "pro" else ""
     assert dmg.name == f"ScienceMate{suffix}-9.9.9-arm64.dmg"
-    assert seen_in_staging == ["Applications", "Install.txt", app.name], f"dmg 里装的不对：{seen_in_staging}"
+    assert seen_in_staging == sorted(["Applications", "Install.txt", rescue.name, app.name])
     assert "拖到 Applications（应用程序）" in install_guide[0]
     assert "Drag ScienceMate to Applications" in install_guide[0]
     assert "安装并打开" in install_guide[0] and "Install and Open" in install_guide[0]

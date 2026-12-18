@@ -48,25 +48,31 @@ export function useFeedImageAsset(itemId: string, enabled = true): FeedImageAsse
     const created: string[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
     let retries = 0;
+    let shownKind: FeedImageAsset["kind"] | undefined;
     setAsset(null);
 
     const load = async () => {
       try {
-        const response = await api.fetchWithAuth(`${api.feedImageUrl(itemId)}?presentation=journal-name-20260929`);
+        const response = await api.fetchWithAuth(`${api.feedImageUrl(itemId)}?presentation=article-figure-v4`);
         if (!response.ok) return;
         const blob = await response.blob();
         if (revoked) return;
         const generated = response.headers.get("content-type")?.startsWith("image/svg+xml") ?? false;
         const kind = response.headers.get("X-Feed-Image-Kind") === "journal_cover"
           ? "journal_cover" : generated ? "generated_cover" : "paper_figure";
-        if (created.length === 0 || !generated) {
+        if (kind !== shownKind && (!generated || !shownKind)) {
+          shownKind = kind;
           const src = URL.createObjectURL(blob);
           created.push(src);
           setAsset({ src, generated, kind });
         }
-        // Show the text cover immediately; replace it when the shared cover is ready.
-        if (response.headers.get("X-Feed-Image-Pending") === "journal_cover" && retries++ < 10) {
-          timer = setTimeout(() => { void load(); }, 3000);
+        // Keep showing the fallback while the backend prepares a better image.
+        const pending = response.headers.get("X-Feed-Image-Pending");
+        const preparingPaper = pending === "paper_figure";
+        if ((preparingPaper || pending === "journal_cover") && retries < (preparingPaper ? 4 : 10)) {
+          const delay = preparingPaper ? 3000 * 2 ** retries : 3000;
+          retries++;
+          timer = setTimeout(() => { void load(); }, delay);
         }
       } catch {
         // 取不回来就当没有图。**不显示碎图标** —— 大多数条目本来就没有配图，

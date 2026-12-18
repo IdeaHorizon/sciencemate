@@ -76,7 +76,29 @@ final class Backend {
     private var stopping = false
     /// 后端**自己**退出时（不是我们叫停的）会被调一次：`(退出码)`。
     /// 退出码 3 的意思只有一个 —— 「请重新拉起我」（自更新装好之后用）。
-    var onExit: ((Int32) -> Void)?
+    private let exitLock = NSLock()
+    private var exitHandler: ((Int32) -> Void)?
+    private var pendingExit: Int32?
+
+    // A process can die after the ready probe but before the main thread
+    // installs the callback. Deliver that exit exactly once in either order.
+    func whenExited(_ handler: @escaping (Int32) -> Void) {
+        exitLock.lock()
+        let code = pendingExit
+        pendingExit = nil
+        if code == nil && !stopping { exitHandler = handler }
+        exitLock.unlock()
+        if let code { handler(code) }
+    }
+
+    private func exited(_ code: Int32) {
+        exitLock.lock()
+        let handler = exitHandler
+        exitHandler = nil
+        if handler == nil && !stopping { pendingExit = code }
+        exitLock.unlock()
+        handler?(code)
+    }
 
     /// 后端的地址。窗口标题栏不显示它 —— 用户不需要知道自己在跟一个本机
     /// HTTP 服务说话。
@@ -129,10 +151,9 @@ final class Backend {
 
     func start() throws {
         process.terminationHandler = { [weak self] finished in
-            guard let self = self, !self.stopping else { return }
             // 只有正常 exit 的码才有含义；被信号杀掉的没有"请重启"这回事。
-            let code: Int32 = finished.terminationReason == .exit ? finished.terminationStatus : -1
-            self.onExit?(code)
+            let code = finished.terminationReason == .exit ? finished.terminationStatus : -finished.terminationStatus
+            self?.exited(code)
         }
         try process.run()
     }
@@ -172,7 +193,8 @@ final class Backend {
         let probe = url.appendingPathComponent("health/ready")
         while Date() < deadline {
             if !process.isRunning {
-                return .failure(.backendExited(code: process.terminationStatus, log: tailOfLog()))
+                let code = process.terminationReason == .exit ? process.terminationStatus : -process.terminationStatus
+                return .failure(.backendExited(code: code, log: tailOfLog()))
             }
             var request = URLRequest(url: probe)
             request.timeoutInterval = 3
@@ -194,7 +216,11 @@ final class Backend {
     /// 先 SIGTERM 给它收尾的机会（在飞的那一轮要落盘），两秒不走再 SIGKILL。
     /// 不收摊的代价不是"多一个进程"：下次打开会撞上一个还占着数据根的旧实例。
     func stop() {
+        exitLock.lock()
         stopping = true
+        exitHandler = nil
+        pendingExit = nil
+        exitLock.unlock()
         guard process.isRunning else { return }
         process.terminate()
         let deadline = Date().addingTimeInterval(2.0)
@@ -206,7 +232,12 @@ final class Backend {
     }
 
     func tailOfLog() -> String {
-        guard let text = try? String(contentsOf: logURL, encoding: .utf8) else { return "" }
+        guard let file = try? FileHandle(forReadingFrom: logURL) else { return "" }
+        defer { try? file.close() }
+        guard let size = try? file.seekToEnd(),
+              (try? file.seek(toOffset: size > 32768 ? size - 32768 : 0)) != nil,
+              let bytes = try? file.read(upToCount: 32768) else { return "" }
+        let text = String(decoding: bytes, as: UTF8.self)
         return text.split(separator: "\n").suffix(25).joined(separator: "\n")
     }
 
@@ -279,6 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         cleanupOldShellFiles()
         if replaceMyselfIfANewerShellIsStaged() { return }
 
+        noteStage("starting")
         let configuration = WKWebViewConfiguration()
         // 界面是本机服务的同源页面，用不着任何跨站能力。
         configuration.websiteDataStore = .default()
@@ -329,6 +361,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// 出错页上那个按钮的地址。只在这个壳里有意义：点了由 `decidePolicyFor` 截下来，
     /// 打开日志文件夹，不做任何导航。
     private static let openLogsURL = "sciencemate-logs:open"
+    private static let diagnosticsURL = "sciencemate-diagnostics:open"
+    private var latestStage = Data()
+
+    // Keep a single bounded marker even when Python never starts. No paths, argv or logs.
+    private func noteStage(_ code: String, exit: Int32? = nil) {
+        var event: [String: Any] = ["at": ISO8601DateFormatter().string(from: Date()), "code": code]
+        event["version"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        event["exit"] = exit
+        guard let data = try? JSONSerialization.data(withJSONObject: event) else { return }
+        latestStage = data
+        try? FileManager.default.createDirectory(at: logsDirectory(), withIntermediateDirectories: true)
+        try? data.write(to: logsDirectory().appendingPathComponent("startup.json"), options: .atomic)
+    }
+
+    @objc func openDiagnostics(_ sender: Any?) {
+        let name = "ScienceMate-Diagnostics.html"
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent(name)
+        #if EMBED_OFFLINE
+        if let data = Data(base64Encoded: offlinePageBase64) {
+            let page = String(decoding: data, as: UTF8.self).replacingOccurrences(
+                of: "name=\"shell-event\" content=\"\"",
+                with: "name=\"shell-event\" content=\"\(latestStage.base64EncodedString())\"")
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("ScienceMate-\(UUID()).html")
+            if (try? page.write(to: url, atomically: true, encoding: .utf8)) != nil,
+               NSWorkspace.shared.open(url) { return }
+        }
+        #endif
+        if let bundled, NSWorkspace.shared.open(bundled) { return }
+        openLogsFolder(sender)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if backend != nil { noteStage("webview_failed") }
+    }
 
     /// 「帮助 → 打开日志文件夹」和出错页上的按钮都走这里。
     ///
@@ -543,6 +609,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     ///
     /// 现在：组织是本机后端握着的几条连接，项目出生时挑一个家。壳只管起后端。
     private func startBackend() {
+        noteStage("starting")
         let generation = UUID()
         backendGeneration = generation
         let resources = Bundle.main.resourceURL!
@@ -563,6 +630,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     DispatchQueue.main.async {
                         guard self?.backendGeneration == generation else { backend.stop(); return }
                         self?.backend = backend
+                        self?.noteStage("ready")
                         // 后端刚起来就把暂存的更新搬成了当前载荷 —— 那一版带了新壳的话，
                         // 此刻数据根里已经有它。换成它并重新拉起自己（applicationWillTerminate
                         // 会收掉这个后端，新壳再起一个）。首次启动时 didFinishLaunching 已经
@@ -571,13 +639,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                         // 后端自己退出：码 3 = 装好了更新、请重新拉起（重挑端口、重指
                         // webview，走的就是这同一条 startBackend）。别的码 = 事故，把
                         // 日志尾巴给人看，而不是留一个失联的白窗口。
-                        backend.onExit = { [weak self] code in
+                        backend.whenExited { [weak self, weak backend] code in
                             DispatchQueue.main.async {
-                                guard self?.backendGeneration == generation else { return }
+                                guard self?.backendGeneration == generation, let backend else { return }
                                 self?.backend = nil
                                 if code == Backend.restartExitCode {
                                     self?.startBackend()
                                 } else {
+                                    self?.noteStage("backend_exit", exit: code)
                                     self?.showMessage(Speech.pair("后端退出了（code \(code)）。",
                                                                   "The backend stopped (code \(code))."),
                                                       evidence: backend.tailOfLog())
@@ -601,6 +670,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             } catch {
                 DispatchQueue.main.async {
                     guard self?.backendGeneration == generation else { return }
+                    self?.noteStage("launch_failed")
                     self?.showMessage(Speech.pair("起不来。", "Could not start."),
                                       evidence: error.localizedDescription)
                 }
@@ -632,7 +702,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    private func show(_ error: ShellError) { showMessage(error.said, evidence: error.evidence) }
+    private func show(_ error: ShellError) {
+        switch error {
+        case .noPort: noteStage("no_port")
+        case .backendExited(let code, _): noteStage("startup_exit", exit: code)
+        case .neverBecameReady: noteStage("startup_timeout")
+        }
+        showMessage(error.said, evidence: error.evidence)
+    }
 
     /// 失败也要有个界面。一个白窗口 + 一个 Dock 图标是最难查的一种失败。
     ///
@@ -643,9 +720,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             raw.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
         }
         let logsPath = escape(logsDirectory().path)
-        let heading = Speech.pair("没能启动", "Could not start")
-        let logs = Speech.pair("完整的日志在 <code>\(logsPath)</code>。找人帮忙时，把里面的 backend.log 一起发过去。",
-                               "The full logs are in <code>\(logsPath)</code>. When you ask for help, send backend.log from there.")
+        let heading = Speech.pair("应用遇到了问题", "Something went wrong")
+        let logs = Speech.pair("<a href=\"\(Self.diagnosticsURL)\">生成离线诊断报告</a>。检查后把报告发到工作群。请勿直接发送 <code>\(logsPath)</code> 里的原始日志。",
+                               "<a href=\"\(Self.diagnosticsURL)\">Create an offline report</a>. Review and send it in your work chat. Do not send raw logs from <code>\(logsPath)</code>.")
         let open = Speech.pair("<a href=\"\(Self.openLogsURL)\">打开日志文件夹</a>（菜单栏「帮助」里也有）",
                                "<a href=\"\(Self.openLogsURL)\">Open the logs folder</a> (also in the Help menu)")
         func section(_ pick: (Words) -> String, _ lang: String) -> String {
@@ -691,6 +768,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // 「帮助」：出了事去哪找日志。放这里是因为它不依赖后端 —— 后端死了它也在。
         let helpItem = NSMenuItem()
         let help = NSMenu(title: Speech.t("帮助", "Help"))
+        let diagnose = NSMenuItem(title: Speech.t("离线诊断与反馈", "Offline Diagnostics"),
+                                  action: #selector(openDiagnostics(_:)), keyEquivalent: "")
+        diagnose.target = self
+        help.addItem(diagnose)
         let openLogs = NSMenuItem(title: Speech.t("打开日志文件夹", "Open Logs Folder"),
                                   action: #selector(openLogsFolder(_:)), keyEquivalent: "")
         openLogs.target = self
@@ -722,6 +803,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
+        if url.absoluteString == Self.diagnosticsURL && action.navigationType == .linkActivated {
+            openDiagnostics(nil)
+            decisionHandler(.cancel)
+            return
+        }
         if url.absoluteString == Self.openLogsURL {
             openLogsFolder(nil)
             decisionHandler(.cancel)

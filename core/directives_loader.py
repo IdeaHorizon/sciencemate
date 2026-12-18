@@ -99,6 +99,12 @@ def read_profile_md() -> str | None:
     return _compose(_read_text(_profile_path()), _read_text(_research_settings_path()))
 
 
+def project_anchor(state) -> Path | None:
+    """All readers and approved changes target the bound branch."""
+    anchor = getattr(state, "project_worktree", None) or getattr(state, "project_root", None)
+    return Path(anchor) if anchor else None
+
+
 def read_project_md(project_root: Path | None) -> str | None:
     """读项目 PROJECT.md。不存在返回 None。"""
     return _read_text(_project_md_path(project_root))
@@ -250,9 +256,7 @@ def load_directives_for_node(state, node_type: str) -> dict:
     审计问的是「这一轮用的是哪一份」，答案只能由这一轮自己给出。
     """
     personal = read_profile_md()
-    project_worktree = getattr(state, "project_worktree", None)
-    project_anchor = project_worktree or getattr(state, "project_root", None)
-    project_md_full = read_project_md(Path(project_anchor)) if project_anchor else None
+    project_md_full = read_project_md(project_anchor(state))
     project_relevant = extract_relevant_project_directives(project_md_full, node_type)
 
     return {

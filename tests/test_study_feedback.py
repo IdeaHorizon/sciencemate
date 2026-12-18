@@ -346,6 +346,7 @@ async def _native_job_and_decision(project, monkeypatch, caller):
     parent = host if caller == "_orchestrator" else _run(host, "analysis")
     parent.hook_state["_callable_nodes"] = ["experiment"]
     base = host.project_worktree / "experiments"
+    before = {name: measure._hash(base / name) for name in ("labels.json", "evaluate.py")}
     target = base / "out" / "result-0.json"
     replies = []
 
@@ -368,6 +369,8 @@ async def _native_job_and_decision(project, monkeypatch, caller):
                            node_inputs={"required_outputs": [{"id": "pairs", "kind": "file", "path": str(target)}]},
                            **identity)
     receipt = result.get("study_comparison_result") or {}
+    assert {name: measure._hash(base / name) for name in before} == before
+    assert target.is_file()
     assert receipt.get("conformance") == "passed", (result, replies)
     analyst = parent if caller == "analysis" else _run(host, "analysis")
     decision = await execute("report_scientific_assessment", analyst, assessment="Zero difference on the holdout.",
@@ -462,3 +465,43 @@ def test_local_process_through_manuscript_review(tmp_path, monkeypatch, caller, 
     assert result["evidence_use"] == "verified_measurement"
     if visual_fixture:
         assert facts["ready"], facts["gaps"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [False, True])
+async def test_failed_attempt_keeps_input_integrity_evidence_across_recovery(
+    project, missing,  # noqa: F811
+):
+    parent, child, _ = await _study(project)
+    base = child.project_worktree / "experiments"
+    source = base / "labels.json"
+    original = measure._hash(source)
+    owner = ledger.open_ledger(child, write=True)
+    context = execution_context.capture(
+        child, execution_params={"scientific_params": CONTRACT["scientific_params"]})
+    owner.append("intent", nonce="broken", scheduler="local", output_root=str(base),
+                 output_roots=[str(base)], execution_context=context,
+                 **measure.intent(child, COMMAND, str(base)))
+    owner.append("submission_attempted", nonce="broken", scheduler="local",
+                 output_baseline=job_settlement.capture_submission_outputs(child, "broken"))
+    owner.append("job_bound", nonce="broken", scheduler="local", external_id="j")
+    if missing:
+        source.unlink()
+    else:
+        source.write_text("changed")
+    job = dict(scheduler="local", job_id="j", submission_nonce="broken",
+               command=COMMAND, workdir=str(base))
+    settled = job_settlement.settle_terminal(child, job, evidence={"exit_code": 1})
+    assert settled["settled"]
+    seen = settled["record"]["study_measurement"]
+    assert seen["input_integrity"] == {
+        "path": "experiments/labels.json", "expected_sha256": original,
+        "actual_sha256": None if missing else measure._hash(source),
+        "status": "unverifiable" if missing else "changed",
+    }
+    receipt = _return(parent, child, status="failed")
+    assert receipt["conformance"] == "missing" and receipt["evidence_use"] == "diagnostic"
+    assert receipt["input_integrity"] == seen["input_integrity"]
+    assert receipt["reason"] == seen["reason"] and "labels.json" in receipt["reason"]
+    assert _return(parent, child, status="failed") == receipt
+    assert study_feedback.review_bindings(parent)[0]["input_integrity"] == seen["input_integrity"]

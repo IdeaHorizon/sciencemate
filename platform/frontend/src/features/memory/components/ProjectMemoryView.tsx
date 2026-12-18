@@ -1,66 +1,83 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-
-import { getProjectRepositoryFile } from "@/features/sessions/api/session-repository";
+import { api } from "@/lib/api";
 import { useProjectTruthSession } from "@/features/research-state/hooks/useProjectTruthSession";
-import { qk } from "@/lib/query/keys";
+import { researchMemoryKey } from "@/features/research-state/lib/research-session";
+import { useT } from "@/shared/i18n";
 import { Badge, Card, Empty, Skeleton } from "@/shared/ui";
 
-import { entryId, parseProjectMemory } from "../lib/project-memory";
-import { useT } from "@/shared/i18n";
+import { PersonalReviews } from "./PersonalReviews";
+import { entryId, groupMemory } from "../lib/project-memory";
 
-/**
- * Project Memory —— 直接读 Git 仓库根的 MEMORY.md（v2.1 起的唯一真相源）。
- *
- * 此前 Memory 页只读 DB 的 memory_entries；而 Project v2 下 harness 真正写的
- * 是别处（收敛前甚至写在用户家目录），Git 那份没人写。收敛之后 curator 写
- * Git、DB 降级为检索投影 —— UI 必须看 Git 那份，否则展示的是另一份数据。
- */
-export function ProjectMemoryView({ projectId }: { projectId: string }) {
+export function ProjectMemoryView({ projectId, sessionId }: { projectId: string; sessionId?: string }) {
+  const truth = useProjectTruthSession(projectId, sessionId);
+  if (!projectId || truth.isLoading) return <Skeleton height={140} />;
+  return (
+    <div className="memory-list">
+      <PersonalReviews key={JSON.stringify([projectId, truth.sessionId])} projectId={projectId} sessionId={truth.sessionId} />
+      <MemorySections projectId={projectId} sessionId={truth.sessionId} />
+    </div>
+  );
+}
+
+function MemorySections({ projectId, sessionId }: { projectId: string; sessionId?: string }) {
   const t = useT();
-  // MEMORY.md 由 curator 在 session 分支上 checkpoint —— 同 Research state，
-  // 不带 sessionId 读 main 会在 publish 前显示"还没有记忆"。
-  const truth = useProjectTruthSession(projectId);
   const { data, isLoading, error } = useQuery({
-    queryKey: [...qk.projectMemory(projectId), truth.sessionId ?? "main"],
-    queryFn: () => getProjectRepositoryFile(projectId, "MEMORY.md", truth.sessionId),
-    enabled: !truth.isLoading,
+    queryKey: researchMemoryKey(projectId, sessionId),
+    queryFn: () => api.listMemoryEntries(projectId, sessionId),
+    refetchOnMount: "always",
   });
-
-  if ((isLoading || truth.isLoading) && !data) return <Skeleton height={140} />;
+  if (isLoading) return <Skeleton height={140} />;
   if (error) {
     return (
       <Empty
         title={t({ zh: "无法加载项目记忆", en: "Project memory is unavailable" })}
-        hint={t({ zh: "请稍后重试。", en: "Please try again later." })}
+        hint={t({ zh: "请核对工作区后重试。", en: "Check the workspace and try again." })}
       />
     );
   }
 
-  const sections = parseProjectMemory(data?.content ?? "");
-  if (sections.length === 0) {
+  const sections = groupMemory(data ?? []);
+  if (!sections.size) {
     return (
       <Empty
         title={t({ zh: "还没有项目记忆", en: "No project memory yet" })}
-        hint={t({ zh: "研究中的决策和发现会自动记录在这里。", en: "Decisions and findings are recorded here automatically as research goes on." })}
+        hint={t({ zh: "项目记录的目标、决定和经验会显示在这里。", en: "Recorded goals, decisions and lessons will appear here." })}
       />
     );
   }
-
+  const headings: Record<string, string> = {
+    goal: t({ zh: "研究目标", en: "Research goal" }),
+    law: t({ zh: "科研铁律", en: "Research rules" }),
+    decision: t({ zh: "待核决策", en: "Open decisions" }),
+    narrative: t({ zh: "决策与理由", en: "Decisions and rationale" }),
+    manual_pitfall: t({ zh: "已知问题", en: "Known problems" }),
+    manual_method: t({ zh: "研究方法", en: "Methods" }),
+    history: t({ zh: "历史记录 · 不再自动使用", en: "History · no longer applied" }),
+    legacy: t({ zh: "旧版记录", en: "Legacy notes" }),
+  };
+  const reasons: Record<string, string> = {
+    tool_succeeded: t({ zh: "工具已有成功记录", en: "A later call succeeded" }),
+    runtime_changed: t({ zh: "运行版本已变", en: "Runtime changed" }),
+  };
   return (
     <div className="memory-list">
-      {sections.map((section) => (
-        <Card key={section.heading}>
+      {[...sections].map(([kind, entries]) => (
+        <Card key={kind}>
           <Card.Body>
             <div className="memory-row-head">
-              <Badge size="sm" kind="info">{section.heading}</Badge>
+              <Badge size="sm" kind={kind === "history" ? "muted" : "info"}>
+                {Object.hasOwn(headings, kind) ? headings[kind] : kind}
+              </Badge>
             </div>
-            {section.entries.map((entry, index) => {
-              const id = entryId(entry);
+            {entries.map((entry) => {
+              const id = entryId(entry.content);
+              const reason = String(entry.source.reason ?? "");
               return (
-                <p className="memory-content" key={`${section.heading}-${index}`}>
-                  {id && <Badge size="sm" kind="muted">{id}</Badge>} {entry}
+                <p className="memory-content" style={{ whiteSpace: "pre-line" }} key={entry.id}>
+                  {id && <Badge size="sm" kind="muted">{id}</Badge>} {entry.content}
+                  {reason && <small> · {Object.hasOwn(reasons, reason) ? reasons[reason] : reason}</small>}
                 </p>
               );
             })}

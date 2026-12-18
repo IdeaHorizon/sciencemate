@@ -23,8 +23,9 @@ import type {
   SessionMessage,
 } from "../types";
 import { say, type Language } from "@/shared/i18n";
+import { resultCode } from "@/features/feedback/report";
 import { ContractViolation } from "@/shared/contract-violation";
-import { diagnosticsFailureMessage, diagnosticsFilename } from "../lib/diagnostics";
+import { diagnosticsFailureMessage, diagnosticsFilename, looksLikeDiagnosticsZip, type DiagnosticsScope } from "../lib/diagnostics";
 import type { EnvironmentRepairResult, SessionEnvironment } from "../lib/environment";
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -226,25 +227,69 @@ export async function undoLastSessionWrite(projectId: string, sessionId: string)
   }>(`/projects/${projectId}/sessions/${sessionId}/undo`, { method: "POST" });
 }
 
-/**
- * 这个会话的诊断包（zip）：全部运行记录 + 同时段的后端日志，密钥已抹。
- * 组织项目上这条请求由本机后端转交给那台服务器（`app/relay.py`），界面不用管。
- */
+export class DiagnosticsError extends ApiError {
+  readonly code: string;
+  readonly requestId: string | null;
+  elapsed?: number;
+
+  constructor(message: string, status: number, code: unknown, requestId: string | null = null) {
+    super(message, status);
+    this.code = resultCode(code, "http_" + status);
+    this.requestId = requestId;
+  }
+}
+
+/** The summary has its own route. Never retry with a detailed archive on an old server. */
 export async function fetchSessionDiagnostics(
   projectId: string,
   sessionId: string,
   lang: Language,
-): Promise<{ blob: Blob; filename: string }> {
+  scope: DiagnosticsScope,
+): Promise<{ blob: Blob; filename: string; requestId: string | null }> {
+  const cancel = new AbortController();
+  // The server's worker has 45 s. A disconnected proxy may never send any response.
+  const timer = setTimeout(() => cancel.abort(), 55000);
+  try {
+    return await readDiagnostics(projectId, sessionId, lang, scope, cancel.signal);
+  } catch (error) {
+    if (cancel.signal.aborted) throw new DiagnosticsError(say({
+      zh: "等待诊断包超时。可以直接下载本机报告。", en: "The server timed out. Download the local report instead.",
+    }, lang), 0, "client_timeout", error instanceof DiagnosticsError ? error.requestId : null);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readDiagnostics(projectId: string, sessionId: string, lang: Language, scope: DiagnosticsScope, signal: AbortSignal) {
+  const suffix = scope === "summary" ? "/summary" : "";
   const response = await api.fetchWithAuth(
-    `${API_BASE_URL}/projects/${projectId}/sessions/${sessionId}/diagnostics`,
-  );
+    `${API_BASE_URL}/projects/${projectId}/sessions/${sessionId}/diagnostics${suffix}`, { signal },
+  ).catch(() => {
+    throw new DiagnosticsError(say({
+      zh: "诊断请求未收到响应。请检查应用与服务器的连接后重试。",
+      en: "No response to the diagnostics request. Check the server connection and try again.",
+    }, lang), 0, "network");
+  });
+  const requestId = response.headers.get("X-Request-ID");
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new ApiError(diagnosticsFailureMessage(response.status, body?.detail, lang), response.status);
+    const code = body?.detail?.code ?? body?.code;
+    throw new DiagnosticsError(diagnosticsFailureMessage(response.status, body?.detail ?? body, lang, requestId, scope),
+      response.status, typeof code === "string" && code.startsWith("diagnostics_") ? code : null,
+      typeof body?.detail?.request_id === "string" ? body.detail.request_id : requestId);
+  }
+  const blob = await response.blob().catch(() => null);
+  if (!blob || !await looksLikeDiagnosticsZip(blob)) {
+    throw new DiagnosticsError(say({
+      zh: "未收到完整的诊断 ZIP 文件，请重新下载。{id}",
+      en: "The diagnostics ZIP was invalid or incomplete. Download it again. {id}",
+    }, lang, { id: requestId ?? "" }), response.status, "invalid_zip", requestId);
   }
   return {
-    blob: await response.blob(),
-    filename: diagnosticsFilename(response.headers.get("Content-Disposition"), sessionId),
+    blob,
+    filename: diagnosticsFilename(response.headers.get("Content-Disposition"), sessionId, scope),
+    requestId,
   };
 }
 
@@ -284,6 +329,8 @@ export type AddedFile = {
   committed: boolean;
 };
 
+export class MaterialNameConflict extends ApiError {}
+
 /**
  * 把一份文件交进**这个会话的工作区**。平台上传文件的唯一入口。
  *
@@ -320,6 +367,9 @@ export async function addFileToSession(
         : typeof detail?.message === "string"
           ? detail.message
           : say({ zh: "上传失败（HTTP {status}）", en: "Upload failed (HTTP {status})" }, lang, { status: response.status });
+    if (response.status === 409 && detail?.code === "material_name_conflict") {
+      throw new MaterialNameConflict(message, response.status);
+    }
     throw new ApiError(message, response.status);
   }
   return response.json() as Promise<AddedFile>;

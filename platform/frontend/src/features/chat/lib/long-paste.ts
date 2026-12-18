@@ -1,18 +1,6 @@
 import { say, type Language, type Phrase } from "../../../shared/i18n/language.ts";
 
-/**
- * 长粘贴不进输入框，转成工作区里的一份文件。
- *
- * 为什么：输入框是受控的 `<textarea>`，草稿挂在会话页的 state 上 —— 贴进
- * 几千行之后，**每敲一个字**整个会话页都带着这几十万字符重渲一遍，浏览器
- * 很快就卡到像死掉（wangd 2026-09-23）。几千行的东西本来也不是「一句话」，
- * 是一份材料；材料在平台上只有一个落点：会话工作区 `sources/`（同「添加
- * 文件」那条上传通道，agent 下一轮就能按路径读，框架每轮把「用户交来了哪些
- * 文件」当事实递给它）。
- *
- * 输入框里只留一行引用，写明文件路径和行数 —— 用户看得见自己贴了什么去了
- * 哪儿，模型读这句话时也知道「上面那段」指的是哪份文件。
- */
+// Keep long pastes out of the controlled textarea. The File stays local until Send.
 
 /** 超过任一条就转文件。一段几十行的代码/报错照常贴进来，几百行起就是材料了。 */
 export const LONG_PASTE_MIN_LINES = 200;
@@ -43,6 +31,13 @@ const PENDING: Phrase = {
   zh: "[粘贴的文本 #{seq}（{lines} 行）正在上传…]",
   en: "[Pasted text #{seq} ({lines} lines) uploading…]",
 };
+const LOCAL: Phrase = {
+  zh: "[暂存文本 #{seq}（{lines} 行）]",
+  en: "[Local paste #{seq} ({lines} lines)]",
+};
+export function localPasteToken(seq: number, lines: number, lang: Language): string {
+  return say(LOCAL, lang, { seq, lines });
+}
 const SAVED: Phrase = {
   zh: "[粘贴的文本（{lines} 行）已存为 {path}]",
   en: "[Pasted text ({lines} lines) saved as {path}]",
@@ -74,13 +69,25 @@ export function replaceToken(draft: string, token: string, replacement: string):
 }
 
 /** 从占位模板本身推出识别式 —— 手写一份正则，改文案时两边就分叉了。 */
-const PENDING_PATTERN = new RegExp(
-  Object.values(PENDING)
+function pastePattern(templates: Phrase): string {
+  return Object.values(templates)
     .map((template) => template
       .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
       .replace(/\\\{(seq|lines)\\\}/g, "\\d+"))
-    .join("|"),
-);
+    .join("|");
+}
+
+const PENDING_PATTERN = new RegExp(pastePattern(PENDING));
+const LOCAL_PATTERN = new RegExp(pastePattern(LOCAL), "g");
+
+/** Undo can restore a local marker after its File has already been discarded. */
+export function draftHasOrphanedPaste(text: string, validTokens: readonly string[]): boolean {
+  const attached = new Set(validTokens);
+  for (const [token] of text.matchAll(LOCAL_PATTERN)) {
+    if (!attached.has(token)) return true;
+  }
+  return false;
+}
 
 /** 还有没回来的上传就不许发：发出去的会是一句「上传中…」，模型拿不到那份文件。 */
 export function draftHasPendingPaste(draft: string): boolean {

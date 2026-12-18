@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { projectSessionLiveBanner } from "./session-live-banner.ts";
+import { isProgressQuestion, progressAnswer } from "./progress-question.ts";
 import type { ExecutionEvent } from "../../execution/lib/execution-event.ts";
 
 function ev(seq: number, kind: string, extra: Partial<ExecutionEvent> = {}): ExecutionEvent {
@@ -65,4 +66,42 @@ test("surfaces waiting decision banner with question and header badge", () => {
     assert.equal(banner.headline, "你想往哪个方向做？");
     assert.equal(banner.fromNode, "选题方向");
   }
+});
+
+
+test("status questions do not consume a mixed instruction or an explicit queue request", () => {
+  for (const text of ["仿真现在执行到哪一步了？最近一次进展是什么？", "进度如何？", "Status?", "/progress"]) {
+    assert.equal(isProgressQuestion(text), true, text);
+  }
+  for (const text of ["", "更新进度表", "进度如何？把文件发给我", "跑完再报告进展", "stop", "Status? Resume now."]) {
+    assert.equal(isProgressQuestion(text), false, text);
+  }
+});
+
+test("only the active run's confirmed events inform an in-flight progress answer", () => {
+  const id = "run_root::_orchestrator->experiment@d1";
+  const events = [
+    ev(1, "run.started", { visibility: "summary", runId: "run_root", payload: { nodeType: "project_chat", owningRun: true } }),
+    ev(2, "run.started", { visibility: "summary", runId: id, parentRunId: "run_root", payload: { nodeType: "experiment" } }),
+    ev(3, "step.started", { runId: id, parentRunId: "run_root", payload: { stepId: "one", title: "experiment" } }),
+    ev(4, "agent.message", { runId: id, parentRunId: "run_root", payload: { turn: 3, text: "仿真已完成第二批计算，正在核对结果。" } }),
+    ev(5, "agent.message", { runId: "other", payload: { text: "其他任务" } }),
+    ev(6, "agent.message", { sessionId: "different", runId: id, payload: { text: "其他会话" } }),
+    ev(7, "agent.message", { runId: id, parentRunId: "run_root", visibility: "trace", payload: { text: "内部记录" } }),
+  ];
+  const answer = progressAnswer(events, "s", "run_root", "zh");
+  assert.match(answer, /最近记录于/);
+  assert.match(answer, /第二批计算/);
+  assert.doesNotMatch(answer, /其他|内部记录/);
+  assert.match(progressAnswer(events, "s", "next", "zh"), /还没有可确认/);
+});
+
+test("progress uses spoken summary updates, including their original timestamp", () => {
+  const events = [
+    ev(1, "run.started", { visibility: "summary", runId: "run_root" }),
+    ev(2, "orchestrator.said", { visibility: "summary", runId: "run_root", payload: { text: "已完成首批仿真，正在检查结果。" } }),
+    ev(3, "usage.updated", { visibility: "summary", runId: "run_root" }),
+  ];
+  assert.match(progressAnswer(events, "s", "run_root", "zh"), /最近记录于.*首批仿真/);
+  assert.match(progressAnswer(events.slice(0, 1), "s", "run_root", "zh"), /还没有可确认/);
 });

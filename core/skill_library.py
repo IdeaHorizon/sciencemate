@@ -17,7 +17,7 @@ import yaml
 
 from core.naming import canonical_node_type
 from core.paths import projects_root
-from core.skill_loader import load_skill_from_folder
+from core.skill_loader import skill_from_text
 from shared.lib.filelock import exclusive
 from shared.lib.private_files import mkdir_private
 
@@ -207,6 +207,7 @@ def import_bundle(
             **metadata,
             "owner_id": owner_id,
             "enabled": previous.get("enabled", True),
+            "revoked": previous.get("revoked", []),
             "revisions": sorted(set(previous.get("revisions", [])) | {revision}),
             "revision_details": {**previous.get("revision_details", {}), revision: metadata},
         }
@@ -229,6 +230,14 @@ def read_bundle(
     owner_id: str, name: str, revision: str, *, projects_home: Path | None = None
 ) -> dict[str, bytes]:
     root = bundle_path(owner_id, name, revision, projects_home)
+    if root.resolve() != library_root(projects_home).resolve() / owner_id / name / revision:
+        raise SkillLibraryError("unsafe_path")
+    if revision in read_record(owner_id, name, projects_home=projects_home).get("revoked", []):
+        raise SkillLibraryError("revoked_revision")
+    return _checked_files(root, name, revision)
+
+
+def _checked_files(root: Path, name: str, revision: str) -> dict[str, bytes]:
     if not root.is_dir() or root.is_symlink():
         raise SkillLibraryError("skill_not_found")
     files: dict[str, bytes] = {}
@@ -312,17 +321,15 @@ def snapshot_skills(state: Any, node_type: str) -> list:
                     record = read_record(owner, name)
                     if not record["enabled"]:
                         continue
-                    files = read_bundle(owner, name, revision)
-                    # A run owns its asset bytes, too: no later edit can change
-                    # what load_skill returns halfway through this run.
-                    folder = Path(state.root) / "skill_assets" / name
-                    for rel, content in files.items():
-                        target = folder / rel
-                        mkdir_private(target.parent)
-                        target.write_bytes(content)
-                    snapshot.append(
-                        {**binding, "source_dir": folder.relative_to(state.root).as_posix()}
-                    )
+                    if revision not in record.get("revisions", []) or revision in record.get("revoked", []):
+                        continue
+                    # A read-only project-scoped grant is shared by every run
+                    # pinning exactly this binding. No asset bytes in run trees.
+                    receipt = {k: binding[k] for k in ("owner_id", "name", "revision", "nodes")}
+                    grant = _grant_path(state.project_id, receipt)
+                    if not grant.exists():
+                        _write(grant, receipt)
+                    snapshot.append(receipt)
                 _write(path, snapshot)
                 state.append_transcript(
                     "skill_snapshot",
@@ -334,15 +341,79 @@ def snapshot_skills(state: Any, node_type: str) -> list:
     for binding in normalize_node_bindings(state.hook_state[cache_key]):
         if node_type not in binding["nodes"]:
             continue
-        folder = Path(state.root) / safe_asset_path(binding["source_dir"])
-        skill = load_skill_from_folder(folder, origin="library")
+        try:
+            folder, files = _frozen_files(state, binding)
+        except SkillLibraryError as exc:
+            if str(exc) != "revoked_revision":
+                raise
+            state.append_transcript("skill_unavailable", revision=binding["revision"],
+                                    name=binding["name"], reason="revoked_revision")
+            continue
+        skill = skill_from_text(files["SKILL.md"].decode("utf-8-sig").replace("\r\n", "\n"),
+                                folder, origin="library", verified_files=files,
+                                revision=binding["revision"])
         if skill is None:
             raise SkillLibraryError("skill_not_found")
-        skill.assets = sorted(
-            p.relative_to(folder).as_posix()
-            for p in folder.rglob("*")
-            if p.is_file() and p.name != "SKILL.md"
-        )
-        skill.revision = binding["revision"]
+        if skill.applies_to_nodes and node_type not in {
+            canonical_node_type(n) for n in skill.applies_to_nodes
+        }:
+            continue
+        owner = hashlib.sha256(binding["owner_id"].encode()).hexdigest()
+        skill.family_id = f"library:{owner}::{skill.name}"
         out.append(skill)
     return out
+
+
+def _grant_path(project_id: str, binding: dict) -> Path:
+    key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    return library_root() / ".grants" / _identifier(project_id) / (key + ".json")
+
+
+def _frozen_files(state: Any, binding: dict) -> tuple[Path, dict[str, bytes]]:
+    owner, name, revision = (binding[k] for k in ("owner_id", "name", "revision"))
+    if "source_dir" in binding:
+        # Portable exports and old runs already own a copy. Never turn these
+        # paths into authority to read from the owner's live library.
+        folder = Path(state.root) / safe_asset_path(binding["source_dir"])
+        if folder.resolve() != Path(state.root).resolve() / "skill_assets" / _identifier(name, _NAME):
+            raise SkillLibraryError("unsafe_path")
+        record = _read(_personal(owner) / name / "record.json", {})
+        if revision in record.get("revoked", []):
+            raise SkillLibraryError("revoked_revision")
+        return folder, _checked_files(folder, name, revision)
+    if _read(_grant_path(state.project_id, binding), None) != binding:
+        raise SkillLibraryError("missing_skill_grant")
+    return bundle_path(owner, name, revision), read_bundle(owner, name, revision)
+
+
+def export_snapshot(state: Any, destination: Path) -> None:
+    """Export one run's pinned library as an offline, independently verifiable copy.
+
+    The caller checks export permission. Only write into an empty destination.
+    Deleting a failed export must never delete the existing run.
+    """
+    snapshot = _read(Path(state.root) / "skill_snapshot.json", [])
+    destination = Path(destination)
+    mkdir_private(destination, exist_ok=False)
+    portable = []
+    for binding in normalize_node_bindings(snapshot):
+        _, files = _frozen_files(state, binding)
+        relative = Path("skill_assets") / _identifier(binding["name"], _NAME)
+        for name, content in files.items():
+            path = destination / relative / name
+            mkdir_private(path.parent)
+            path.write_bytes(content)
+        portable.append({**binding, "source_dir": relative.as_posix()})
+    _write(destination / "skill_snapshot.json", portable)
+
+
+def revoke_revision(owner_id: str, name: str, revision: str, *,
+                    projects_home: Path | None = None) -> None:
+    """Owner withdrawal, distinct from ordinary disable. Keep bytes for audit."""
+    root = _personal(owner_id, projects_home)
+    with exclusive(root / ".lock"):
+        record = read_record(owner_id, name, projects_home=projects_home)
+        if revision not in record["revisions"]:
+            raise SkillLibraryError("skill_not_found")
+        record["revoked"] = sorted(set(record.get("revoked", [])) | {revision})
+        _write(root / name / "record.json", record)

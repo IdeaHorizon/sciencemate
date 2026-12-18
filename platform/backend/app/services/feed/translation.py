@@ -85,7 +85,9 @@ class FeedTranslationWorker:
                         started = time.monotonic()
                         async with factory() as db:
                             current_user = await db.get(User, user_id)
-                            result = await translate_literature_page(payload, user=current_user, db=db)
+                            result = await translate_literature_page(
+                                payload, user=current_user, db=db, background=True,
+                            )
                         logger.info("Feed background translation: papers=%s elapsed=%.2fs status=%s diagnostics=%s",
                                     len(part), time.monotonic() - started, result.status, result.diagnostics)
                     except asyncio.CancelledError:

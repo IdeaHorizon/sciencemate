@@ -10,6 +10,29 @@ import pytest
 from app.services import redaction
 
 
+def test_many_json_tokens_do_not_repeat_disk_discovery_or_cache_credentials(monkeypatch):
+    from app.services import harness_imports
+    from app.services.session_diagnostics import Redactor
+
+    first = Redactor(["ordinary-credential-one"])
+    second = Redactor(["ordinary-credential-two"])
+    original = harness_imports.harness_root
+    lookups = []
+
+    def counted():
+        lookups.append(1)
+        return original()
+
+    monkeypatch.setattr(harness_imports, "harness_root", counted)
+    redaction._literal_redactor.cache_clear()
+    for scrub, value in [(first, "ordinary-credential-one"), (second, "ordinary-credential-two")]:
+        row = json.dumps({"kind": "tool_result", "output": value, "password": "synthetic-password"})
+        data, count = scrub((row + "\n").encode() * 1000)
+        assert count == 2000 and data.count(b"tool_result") == 1000
+        assert value.encode() not in data and b"synthetic-password" not in data
+    assert len(lookups) <= 1
+
+
 def test_valid_arrays_and_escaped_json_keep_data_and_remove_actual_sensitive_fields():
     nested = {'contents': [r'\"' * 16000, json.dumps({'password': 'private-value-42', 'evidence': '原始科学文字'})],
               'meta': {'token': {'anything': 'another-private-42'}},

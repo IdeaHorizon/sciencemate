@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import time
@@ -26,6 +27,26 @@ def _by_path(name: str):
 pr, rk = _by_path("payload_release"), _by_path("release_keys")
 
 
+def test_public_build_uses_original_source_commit_and_rejects_dirty_tree(tmp_path, monkeypatch):
+    exporter = _by_path("export_public_tree")
+    source = tmp_path / "source"
+    source.mkdir()
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    subprocess.run(["git", "-C", str(source), "-c", "user.name=test", "-c",
+                    "user.email=test@example.org", "commit", "--allow-empty", "-qm", "source"],
+                   check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    assert pr.release_source_commit(source) == sha
+    monkeypatch.setattr(exporter, "REPO", source)
+    public = tmp_path / "public"
+    public.mkdir()
+    (public / "app.py").write_text("clean")
+    exporter.make_it_a_repository(public)
+    assert pr.release_source_commit(public) == sha
+    (public / "app.py").write_text("dirty")
+    assert not pr.release_source_commit(public)
+
+
 @pytest.fixture
 def staged(tmp_path):
     h = tmp_path / "harness"; (h / "core").mkdir(parents=True)
@@ -45,6 +66,7 @@ def test_the_version_has_exactly_one_source() -> None:
 
 
 def test_a_signed_payload_carries_marker_manifest_and_signature(staged, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(pr, "release_source_commit", lambda repo: "b" * 40)
     monkeypatch.setenv("HARNESS_FRAMEWORK_HOME", str(tmp_path / "home"))
     public = rk.generate()
     monkeypatch.setattr(pr, "baked_public_key", lambda: public)
@@ -53,6 +75,7 @@ def test_a_signed_payload_carries_marker_manifest_and_signature(staged, tmp_path
     manifest = pr.build_the_payload(h, u, tmp_path / "out", version="1.2.3")
 
     assert manifest["_signed"] is True and manifest["version"] == "1.2.3"
+    assert manifest["source_commit"] == "b" * 40
     assert (h / pr.VERSION_MARKER).read_text().strip() == "1.2.3", "载荷里没写版本标记"
     out = tmp_path / "out"
     assert (out / "manifest.json.sig").is_file()

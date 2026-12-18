@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ApiClient } from "./api.ts";
 import {
-  availabilityPollInterval, canKeepCachedSession, changeProjectRuntime, runtimeCheckTarget,
+  availabilityPollInterval, canKeepCachedSession, canReuseRemoteLogin, changeProjectRuntime, runtimeCheckTarget,
   runtimeUpdateOffer, runtimeUpdateStep, runtimeVersionSummary, shouldPromptRuntimeUpdate,
+  runtimeUpdateMode,
 } from "./remote-runtime.ts";
 
 function recordingClient(payload: unknown = {}) {
@@ -76,7 +77,32 @@ test("remote sessions prompt once per server and version pair while settings sta
   assert.equal(shouldPromptRuntimeUpdate("session", next.key, deferred), true);
 });
 
-test("only an explicit update posts the confirmed versions to the desktop", async () => {
+test("automation waits for an idle runtime, skips unknown or deferred offers and pins both versions", async () => {
+  const id = "remote:lab";
+  const deferred = new Set<string>();
+  const version = {
+    name: "lab", remote_version: "0.5.22", desktop_version: "0.5.24",
+    supports_unattended: true, update_available: true,
+  };
+  const idle = { ...version, update_idle: true };
+  assert.equal(runtimeUpdateMode(id, version, deferred), "manual");
+  assert.equal(runtimeUpdateMode(id, { ...version, update_idle: null }, deferred), "manual");
+  assert.equal(runtimeUpdateMode(id, { ...version, update_idle: false }, deferred), "wait");
+  assert.equal(runtimeUpdateMode(id, idle, deferred), "automatic");
+  assert.equal(runtimeUpdateMode("", idle, deferred), "none");
+  assert.equal(runtimeUpdateMode(id, { ...idle, update_available: false }, deferred), "none");
+  const offer = runtimeUpdateOffer(id, idle)!;
+  const { client, requests } = recordingClient();
+  await client.updateRemoteRuntime(id, { ...offer.versions, automatic: true });
+  assert.deepEqual(JSON.parse(String(requests[0].init.body)), {
+    remote_version: "0.5.22", desktop_version: "0.5.24", automatic: true,
+  });
+  deferred.add(offer.key);
+  assert.equal(runtimeUpdateMode(id, idle, deferred), "manual");
+  assert.equal(runtimeUpdateMode("remote:second", idle, deferred), "automatic");
+});
+
+test("a legacy server requires an explicit update with the confirmed versions", async () => {
   const { client, requests } = recordingClient({
     name: "lab", remote_version: "0.5.20", desktop_version: "0.5.22",
     supports_unattended: false, update_available: true,
@@ -187,4 +213,15 @@ test("cached conversations remain readable when a background refresh fails", () 
   assert.equal(canKeepCachedSession(undefined, messages), false);
   assert.equal(canKeepCachedSession(session, undefined), false);
   assert.equal(session.status, "running");
+});
+
+test("saved SSH logins stay bound to the selected server, method and key", () => {
+  const server = { id: "remote:a", auth_method: "key" as const, identity_file: "key", remember_secret: true };
+  const form = { ...server, server_id: server.id };
+  assert.equal(canReuseRemoteLogin(server, form), true);
+  assert.equal(canReuseRemoteLogin(undefined, form), false);
+  assert.equal(canReuseRemoteLogin({ ...server, remember_secret: false }, form), false);
+  assert.equal(canReuseRemoteLogin(server, { ...form, server_id: "remote:b" }), false);
+  assert.equal(canReuseRemoteLogin(server, { ...form, identity_file: "other" }), false);
+  assert.equal(canReuseRemoteLogin(server, { ...form, auth_method: "password" }), false);
 });

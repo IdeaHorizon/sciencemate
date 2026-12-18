@@ -132,9 +132,9 @@ export function toChatPause(
     context: pending.context ?? undefined,
     askingNodeType: pending.askingNodeType ?? undefined,
     askingRunId: pending.runId,
-    // 是哪一类由**呈递自己**说（后端 `_pending_approval` 一处判）。这里曾经
-    // 拿 run 状态词去猜，而那是前端本不该持有的词表。
-    kind: pending.kind,
+    // Older servers classified capability grants as generic questions.
+    kind: details.some(choice => choice.choiceId === "approve" || choice.choiceId === "approve_session")
+      ? "permission" : pending.kind,
     // 呈递的身份与事实：answer_preview 里 offer_id 为空串就是这里此前没带。
     offerId: typeof offer?.offer_id === "string" ? offer.offer_id : undefined,
     facts: (offer && typeof offer.facts === "object" && offer.facts !== null)

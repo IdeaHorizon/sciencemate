@@ -461,6 +461,34 @@ async def _write_delivery_block(db, *, run_id: str, payload: dict | None) -> Non
             pass
 
 
+def _delivery_workspace(
+    repo, project_id: str, session_id: str, recorded_path: str | None,
+) -> tuple[Path, bool] | None:
+    """Resolve a verified local checkpoint target and whether it can auto-publish.
+
+    workspace() can fall back to the active workspace for an unknown session.
+    A historical run must never publish whichever branch is active today.
+    """
+    from app.services.research_workspaces import PRIMARY
+
+    catalogue = repo.workspace_catalogue(project_id)
+    data = catalogue.read()
+    binding = data.get("sessions", {}).get(session_id)
+    if not binding:
+        return None
+
+    # Resolve the actual checkout even for an independent branch so broken
+    # worktrees still pass through the existing recovery diagnostics.
+    workspace = repo.session_status(project_id, session_id)
+    if workspace.workspace_id != binding["workspace_id"]:
+        return None
+    if not recorded_path or not catalogue.matches_recorded_worktree(
+        data, session_id, Path(recorded_path).resolve()
+    ):
+        return None
+    return Path(workspace.path), workspace.workspace_id == PRIMARY
+
+
 async def deliver_completed_run(
     db,
     *,
@@ -469,15 +497,15 @@ async def deliver_completed_run(
     session,
     user,
     state_root: Path,
+    reconciling: bool = False,
 ) -> dict[str, Any] | None:
     """幂等保存一个已完成 root run 的实际工作与输出。
 
-    已交付（存在 _delivery_marker 的 revision）→ 返回 None，不重复发。
+    独立分支只在当轮结束时保存本地记忆，由用户显式发布。
     否则：flush 脏 MEMORY.md → 读取实际文件身份与观察 → 走既有 Session publish。
     publish 的真实权限、HEAD 与冲突规则保持不变，不以科学审批决定文件可用性。
     """
     from fastapi import HTTPException
-    from sqlalchemy import select
 
     from app.services.project_repository import get_project_repository
     from app.services.session_changes import PublishConflictsFoundError, publish_session
@@ -487,9 +515,18 @@ async def deliver_completed_run(
     if await already_delivered(repo, str(project.id), run_id):
         return None
 
-    worktree = Path(
-        (await run_in_repository_thread(repo.session_status, str(project.id), str(session.session_id))).path
+    if str(session.project_id) != str(project.id):
+        return None
+    target = await run_in_repository_thread(
+        _delivery_workspace, repo, str(project.id), str(session.session_id),
+        session.git_worktree_path,
     )
+    if target is None:
+        return None
+    worktree, auto_publish = target
+    if reconciling and not auto_publish:
+        # An older run cannot claim a later branch edit as its checkpoint.
+        return None
 
     flushed = await _flush_curator_memory_if_dirty(
         repo, project=project, session=session, run_id=run_id, worktree_root=worktree
@@ -501,6 +538,9 @@ async def deliver_completed_run(
         # 「不可撤销的事发生后，别把判据建在希望被保存下来的记录上」。
         await db.commit()
 
+    if not auto_publish:
+        return None
+
     delivery = await stage_and_publish_deliverables(
         db, project=project, session=session, user=user,
         state_root=state_root, worktree_root=worktree,
@@ -508,7 +548,7 @@ async def deliver_completed_run(
 
     commit_sha = None
     publish_error = None
-    # 总是发布：对已完成的自主 run，把这一轮的改动送上 main 就是交付本身。
+    # 主工作区的自主 run 完成后，沿用项目的自动发布规则。
     # demo / 单轮课题常常没有冻结产物、只有 checkpoint 的 git 提交 —— 那也要发。
     # 真的一点改动都没有时返回 None（不新建提交 → 不写 trailer），对账器会在
     # 时间窗内重试，无害。有内容发出 → 提交带 Delivered-Run trailer → 幂等守卫
@@ -616,11 +656,14 @@ async def reconcile_pending_deliveries(db, *, limit: int = 20) -> list[dict[str,
         try:
             outcome = await deliver_completed_run(
                 db, run_id=run_id, project=project, session=session,
-                user=user, state_root=state_root,
+                user=user, state_root=state_root, reconciling=True,
             )
             if outcome is not None:
                 await db.commit()
                 results.append(outcome)
+            elif block:
+                # Report a repaired checkout once, even if its branch stays private.
+                results.append({"run_id": run_id, "workspace_recovered": True})
         except Exception as exc:  # noqa: BLE001 - 一个 run 失败不带塌对账循环
             try:
                 await db.rollback()

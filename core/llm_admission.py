@@ -21,13 +21,12 @@ acquire = 对某个槽位文件拿到排他锁，release = 释放锁。进程崩
 
 优先级两档：
   normal —— 前台（用户在等的 run）：可用全部槽位。
-  low    —— 后台代谢（curator dreaming）：多个槽位时给前台预留余量。
-            单槽时共享同一个入口锁与请求槽。等候者拿着入口锁等请求槽，
-            拿到请求槽就放开入口。这样同一进程连续调用时不会越过已经
-            在等待请求槽的项目。入口的竞争不保证严格的先来先得。
+  low    —— 后台代谢和资讯翻译。多个槽位时给前台预留余量。
+            单槽时共享入口锁与请求槽。只有前台能在等待时保留入口锁，
+            后台每次未获准就释放入口。相同优先级不保证严格先来先得。
 
-配置：HARNESS_LLM_MAX_CONCURRENT 默认 1。每个端点独立，可按实测容量调大。
-显式配置 0 可关闭准入。
+个人版可按服务地址调整上限。未单独设置的地址沿用 HARNESS_LLM_MAX_CONCURRENT
+（默认 8，显式设为 0 关闭准入）。排队时重新读取设置，在途请求正常完成。
 """
 from __future__ import annotations
 
@@ -37,7 +36,8 @@ import logging
 import os
 import random
 import tempfile
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
@@ -50,7 +50,9 @@ log = logging.getLogger(__name__)
 _SLOW_WAIT_WARN_S = 30.0
 
 _ENV_CAP = "HARNESS_LLM_MAX_CONCURRENT"
-_DEFAULT_CAP = 1
+_DEFAULT_CAP = 8
+LIMITS_DIR_ENV = "HARNESS_LLM_ENDPOINT_LIMITS_DIR"
+MAX_ENDPOINT_CAP = 128
 
 #: 拿不到槽位时的轮询间隔（秒）。带抖动，避免多个等待者同步唤醒。
 _POLL_BASE_S = 0.5
@@ -59,14 +61,66 @@ _POLL_BASE_S = 0.5
 _RESERVE_DIVISOR = 4
 
 
-def capacity(configured: str | None = None) -> int:
-    """Resolve the configured endpoint limit. Only zero disables admission."""
+@dataclass(frozen=True)
+class AdmissionPolicy:
+    capacity: int
+    source: str
+
+
+def endpoint_base(endpoint: str) -> str:
+    """Use the same address as the chat client, including for provider defaults."""
+    return endpoint.strip().rstrip("/").removesuffix("/v1")
+
+
+def _endpoint_key(endpoint: str) -> str:
+    return hashlib.sha1((endpoint_base(endpoint) or "default").encode()).hexdigest()[:12]
+
+
+def _limits_dir() -> Path | None:
+    directory = os.getenv(LIMITS_DIR_ENV)
+    return Path(directory) if directory else None
+
+
+def admission_policy(
+    endpoint: str, *, configured: str | None = None, limits_dir: Path | None = None,
+) -> AdmissionPolicy:
+    limits_dir = limits_dir or _limits_dir()
+    if endpoint and limits_dir is not None:
+        path = limits_dir / _endpoint_key(endpoint)
+        try:
+            limit = int(path.read_text(encoding="ascii"))
+            if 1 <= limit <= MAX_ENDPOINT_CAP:
+                return AdmissionPolicy(limit, "endpoint")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            log.warning("Cannot read model concurrency setting for %s", path.name)
     value = os.getenv(_ENV_CAP) if configured is None else configured
     try:
-        v = int(value or _DEFAULT_CAP)
+        limit = int(value) if value is not None else -1
     except ValueError:
-        v = _DEFAULT_CAP
-    return v if v >= 0 else _DEFAULT_CAP
+        limit = -1
+    if limit >= 0:
+        return AdmissionPolicy(limit, "runtime")
+    return AdmissionPolicy(_DEFAULT_CAP, "default")
+
+
+def capacity(configured: str | None = None) -> int:
+    """Deployment fallback for endpoints without an override."""
+    return admission_policy("", configured=configured).capacity
+
+
+def set_endpoint_capacity(limits_dir: Path, endpoint: str, limit: int | None) -> None:
+    """Publish one override atomically so active workers never read a partial value."""
+    from core.kb_history import atomic_write
+
+    path = limits_dir / _endpoint_key(endpoint)
+    if limit is None:
+        path.unlink(missing_ok=True)
+    elif 1 <= limit <= MAX_ENDPOINT_CAP:
+        atomic_write(path, str(limit).encode("ascii"))
+    else:
+        raise ValueError("Model endpoint capacity is out of range")
 
 
 #: 槽位目录名的版本号。**改变槽位文件的权限约定时必须 +1**：老目录和老
@@ -102,7 +156,7 @@ def _slots_dir(endpoint: str) -> Path:
     mkdir 的 mode 会被 umask 削掉（umask=002 → 0775 → 第二个用户 open() 直接
     EACCES，2026-08-14 node20 现场），所以创建后显式 chmod 一次。
     """
-    h = hashlib.sha1((endpoint or "default").encode()).hexdigest()[:12]
+    h = _endpoint_key(endpoint)
     d = Path(tempfile.gettempdir()) / f"harness-llm-slots-v{_DIR_VERSION}-{h}"
     try:
         d.mkdir(exist_ok=True)
@@ -172,17 +226,76 @@ class LLMAdmissionUnavailable(RuntimeError):
     """The endpoint's shared admission slots could not be opened."""
 
 
-async def _wait_for_lock(paths: list[Path], cap: int, priority: str) -> IO:
-    fh = None
+def _claim(paths: list[Path]) -> IO | None:
+    fh, usable = _try_acquire(paths)
+    if not usable:
+        raise LLMAdmissionUnavailable(
+            f"Cannot open shared model concurrency slots in {paths[0].parent}"
+        )
+    return fh
+
+
+def _slot_files(directory: Path) -> list[Path]:
+    return [p for p in directory.glob("slot-*.lock") if p.stem[5:].isdecimal()]
+
+
+def _held_slots(paths: list[Path]) -> int:
+    """Include in-flight requests above a recently lowered limit."""
+    held = 0
+    for path in paths:
+        fh = _open_slot(path)
+        if fh is None:
+            continue
+        with fh:
+            try:
+                filelock.acquire(fh, blocking=False)
+            except filelock.LockHeld:
+                held += 1
+    return held
+
+
+async def _wait_for_slot(
+    endpoint: str, priority: str, configured: str | None, limits_dir: Path | None,
+) -> IO | None:
     waited_s = 0.0
     warned = False
-    while fh is None:
-        fh, usable = _try_acquire(paths)
-        if fh is None and usable == 0:
-            raise LLMAdmissionUnavailable(
-                f"Cannot open shared model concurrency slots in {paths[0].parent}"
-            )
-        if fh is None:
+    directory = None
+    with ExitStack() as entrance:
+        turn = None
+        while True:
+            cap = admission_policy(endpoint, configured=configured, limits_dir=limits_dir).capacity
+            if cap == 0:
+                return None
+            if directory is None:
+                directory = _slots_dir(endpoint)
+            # At capacity one, keep the next turn while waiting. On a live
+            # increase, stop reserving the entrance and use the larger pool.
+            if cap == 1 and turn is None:
+                turn = _claim([directory / "next.lock"])
+                if turn is not None:
+                    entrance.enter_context(turn)
+            elif cap > 1 and turn is not None:
+                entrance.close()
+                turn = None
+
+            if cap > 1 or turn is not None:
+                paths = [directory / f"slot-{i}.lock" for i in _allowed_slots(cap, priority)]
+                fh = _claim(paths)
+                if fh is not None:
+                    # Only probe other locks if a previous, larger limit could
+                    # still be in use. Count our claim too, before sending.
+                    files = _slot_files(directory) if limits_dir else []
+                    if len(files) <= cap or _held_slots(files) <= cap:
+                        return fh
+                    fh.close()
+
+            # A background poll may use an idle serial endpoint, but must
+            # never reserve the next turn while another request is running.
+            # A foreground waiter can then retain next.lock until admission.
+            if priority == "low" and turn is not None:
+                entrance.close()
+                turn = None
+
             delay = _POLL_BASE_S + random.uniform(0, 0.3)
             waited_s += delay
             if waited_s >= _SLOW_WAIT_WARN_S and not warned:
@@ -194,53 +307,24 @@ async def _wait_for_lock(paths: list[Path], cap: int, priority: str) -> IO:
                 )
             from core.cancellation import run
             await run(asyncio.sleep(delay), where="llm.admission")
-    return fh
 
 
 @asynccontextmanager
-async def llm_slot(endpoint: str, *, priority: str = "normal", configured: str | None = None):
+async def llm_slot(
+    endpoint: str, *, priority: str = "normal", configured: str | None = None,
+    limits_dir: Path | None = None,
+):
     """Hold a shared endpoint slot from request start through transport cleanup."""
-    cap = capacity(configured)
-    if cap == 0:
-        yield None
-        return
-    directory = _slots_dir(endpoint)
-    paths = [directory / f"slot-{i}.lock" for i in _allowed_slots(cap, priority)]
-    # Release the single-slot entrance as soon as a request starts, so a
-    # waiting project can reserve the next turn while that request is in flight.
-    # Multiple slots retain their independent foreground/background pools.
-    turn = (await _wait_for_lock([directory / "next.lock"], cap, priority)
-            if cap == 1 else nullcontext())
-    with turn:
-        fh = await _wait_for_lock(paths, cap, priority)
+    fh = await _wait_for_slot(endpoint, priority, configured, limits_dir or _limits_dir())
     try:
         yield fh
     finally:
-        try:
-            filelock.release(fh)
-        finally:
+        if fh is not None:
             fh.close()
 
 
 def waiters_snapshot(endpoint: str) -> dict:
     """诊断用：当前占用中的槽位数 / 上限。不加锁，只探测。"""
-    cap = capacity()
-    if cap <= 0:
-        return {"capacity": 0, "held": 0}
-    held = 0
-    d = _slots_dir(endpoint)
-    for i in range(cap):
-        p = d / f"slot-{i}.lock"
-        if not p.exists():
-            continue
-        fh = _open_slot(p)
-        if fh is None:
-            continue  # 打不开的槽位诊断不了，但诊断工具不该自己抛
-        try:
-            filelock.acquire(fh, blocking=False)
-            filelock.release(fh)
-        except OSError:
-            held += 1
-        finally:
-            fh.close()
+    cap = admission_policy(endpoint).capacity
+    held = _held_slots(_slot_files(_slots_dir(endpoint))) if cap else 0
     return {"capacity": cap, "held": held}

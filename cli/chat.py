@@ -21,6 +21,20 @@ from . import commands, terminal
 from . import input as input_io
 
 
+def _maybe_start_dreaming(state, llm, chat_state):
+    task = getattr(state, "_dreaming_task", None)
+    if (os.getenv("HARNESS_AUTO_DREAMING") != "1" or not state.project_id
+            or not getattr(state, "_research_dispatched", False)
+            or getattr(state, "_dreaming_skipped", False)
+            or getattr(state, "_dreaming_attempted", False)
+            or (task is not None and not task.done())):
+        return task
+    state._dreaming_task = asyncio.create_task(
+        runtime._run_dreaming_background(state, llm, state.project_id, chat_state=chat_state)
+    )
+    return state._dreaming_task
+
+
 async def _run_repl() -> int:
     input_io.enable_line_editing()
     # dotenv is a terminal convenience.  The App Server imports this module
@@ -237,31 +251,13 @@ async def _run_repl() -> int:
 
     state.append_transcript("chat_session_start", project_id=args.project_id)
 
-    # dreaming 状态摘一行（进 banner 的「记忆」行）
-    dreaming_line: str | None = None
-    try:
-        from core.loop_hooks_builtin import _check_dreaming_due
-
-        is_due, last_at = _check_dreaming_due(state, max_age_days=7)
-        if is_due:
-            if last_at:
-                dreaming_line = terminal._amber(f"💤 上次整理 {last_at}（>7天）") + terminal._dim(
-                    " · 说 'dream' 可再整理"
-                )
-            else:
-                dreaming_line = terminal._amber("💤 从未整理过") + terminal._dim(
-                    " · 说 'dream' 让它扫 KB 找过期/synthesis/opportunity"
-                )
-    except Exception:
-        pass
-
     terminal._print_startup_banner(
         run_id=state.run_id,
         project_id=args.project_id,
         is_continue=is_continue,
         n_messages=len(messages),
         model=os.getenv("LLM_MODEL", "?"),
-        dreaming_line=dreaming_line,
+        dreaming_line=None,
     )
     if not args.verbose:
         print(
@@ -416,26 +412,9 @@ async def _run_repl() -> int:
     llm.stream_reasoning_display = terminal._reasoning_display
 
 
-    # Phase F: 检测 dreaming pending，启动时自动后台跑（不审批 / 显示进度）
+    # Full sweeps have separate explicit operator consent and run at most once
+    # after project work. The shared incremental scheduler lives in chat.py.
     dreaming_task: asyncio.Task | None = None
-    if args.project_id:
-        try:
-            from core.dreaming_scheduler import should_run_dreaming
-
-            should_dream, reasons = should_run_dreaming(args.project_id)
-            if should_dream:
-                terminal.note_activity("后台整理记忆")
-                terminal._emit_above_prompt(
-                    terminal._dim("💤 后台整理记忆中… ")
-                    + terminal._dim(f"（{', '.join(reasons[:3])}；不阻塞对话）")
-                )
-                dreaming_task = asyncio.create_task(
-                    runtime._run_dreaming_background(
-                        state, llm, args.project_id, chat_state=chat_state
-                    )
-                )
-        except Exception as e:
-            logging.warning("dreaming auto-trigger 失败：%s", e)
 
     try:
         # 心跳间隔：turn / dreaming 期间定期刷「仍在工作」，避免长时间静默像卡死。
@@ -727,18 +706,11 @@ async def _run_repl() -> int:
             )
             runtime._save_conversation(state, messages)
 
+            dreaming_task = _maybe_start_dreaming(state, llm, chat_state)
+
     finally:
-        # Phase F: 等后台 dreaming task（如果有）完成或 cancel
         if dreaming_task is not None and not dreaming_task.done():
-            print("💤 等后台 dreaming 跑完（按 Ctrl-C 再次中断）...")
-            try:
-                await asyncio.wait_for(dreaming_task, timeout=120)
-            except (TimeoutError, asyncio.CancelledError):
-                dreaming_task.cancel()
-                try:
-                    await dreaming_task
-                except (asyncio.CancelledError, Exception):
-                    pass
+            dreaming_task.cancel()
 
         # stdin 是 daemon thread，进程退出自动终止，不需要显式 cancel —— 但它
         # 阻塞在 readline 里会把 TTY 留在 raw 态，这里立刻复原（atexit 兜底再来一次）。

@@ -605,3 +605,79 @@ def test_empty_manuscript_opinion_retry_exposes_small_call_without_creating_a_re
     assert not reviewer.list_artifacts("review_critique", own_only=True)
     hook.on_llm_response(ctx, LLMResponse(content="Visible text", tool_calls=[], finish_reason="stop", usage={}))
     assert hook.on_turn_start(ctx) is None
+
+
+def test_review_finds_the_only_unrun_item_on_the_last_page(tmp_path, monkeypatch):
+    """Use the actual reviewer loop, projected model messages and saved critique."""
+    from core.llm import LLMResponse
+    from nodes.writing.tests.test_author_delivery import _rendered
+    from nodes.writing.tests.test_project_native_review import _NativeReviewerScript
+    from nodes.writing.tools import w_referee
+
+    author = _bound_author(tmp_path)
+    _rendered(author)
+    report = author.save_artifact(
+        "experiment_log",
+        "run",
+        "# 执行结果\n" + "部分承诺仍待核对。\n" * 5000 + "## 逐项核对\n对照组复算 C-913 NOT_RUN\n",
+    )
+    table = author.save_artifact(
+        "clean_results",
+        "raw-data",
+        json.dumps(list(range(20000)) + ["END_OF_LARGE_TABLE"]),
+    )
+
+    class CheckEvidence(_NativeReviewerScript):
+        async def chat(self, messages, **kwargs):
+            assert all("END_OF_LARGE_TABLE" not in (m.content or "") for m in messages)
+            if self.step == 0:
+                self.subject_id = author.hook_state["writing_active_review"]["subject_artifact_id"]
+                return self._call("read_artifact", artifact_id=self.subject_id)
+            last = next(m for m in reversed(messages) if m.role == "tool")
+            result = json.loads(last.content)
+            assert result["status"] == "success", last.content[:180]
+            if self.step == 1:
+                return self._call("read_artifact", artifact_id=table["id"])
+            if self.step == 2:
+                assert result["truncated"] and "report_index" not in result
+                return self._call("read_artifact", artifact_id=report["id"])
+            if self.step == 3:
+                assert "C-913" not in last.content
+                (marker,) = result["report_index"]["markers"]
+                return self._call(
+                    "read_artifact",
+                    artifact_id=result["artifact_id"],
+                    version=result["version"],
+                    offset=marker["offset"],
+                )
+            if self.step == 4:
+                (row,) = (
+                    line for line in result["artifact"]["content"].splitlines() if "NOT_RUN" in line
+                )
+                return self._call(
+                    "submit_scientific_review",
+                    review={
+                        "summary": f"Report v{result['version']} records {row}. "
+                        "The claimed comparison lacks this check.",
+                        "verdict": "major_concerns",
+                        "unverified_checks": [
+                            "Only the status row was checked. Raw values were not verified."
+                        ],
+                    },
+                )
+            return LLMResponse(
+                content="Review saved.",
+                tool_calls=[],
+                finish_reason="stop",
+                usage={"total_tokens": 1},
+            )
+
+    script = CheckEvidence(author)
+    monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: script)
+    result = asyncio.run(w_referee._referee_review(author))
+    assert result["status"] == "success", result
+    critique = author.read_artifact(result["critique_artifact_id"])
+    assert critique["produced_by_run_id"] == result["reviewer_run_id"]
+    opinion = json.loads(critique["content"])
+    assert "对照组复算 C-913 NOT_RUN" in opinion["summary"]
+    assert "Raw values were not verified" in str(opinion["unverified_checks"])

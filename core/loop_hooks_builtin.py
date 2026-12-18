@@ -263,29 +263,42 @@ def _kb_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
     last_check = ctx.state.hook_state.get(_KB_DELTA_KEY)
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    if last_check is None:
-        ctx.state.hook_state[_KB_DELTA_KEY] = now_iso
-        return None
-
     # v3.1（审计 规模项）：kb_delta 曾每 turn 全量读+解析所有 KB jsonl —— KB
     # 到几千条后成为每轮固定开销。绝大多数 turn 没有 KB 写入：先用
     # (mtime_ns, size) 指纹判断文件组是否变过，没变直接跳过全量扫描。
     fp_key = _KB_DELTA_KEY + "_file_fps"
     old_fp: dict = ctx.state.hook_state.get(fp_key) or {}
+    from pathlib import Path
+    from core.knowledge_retrieval import is_current, judgment_label, read_scope
     new_fp: dict = {}
-    for entity in _KB_ENTITIES:
+    paths = set()
+    for entity in (*_KB_ENTITIES, "chunks", "experiments"):
         for scope in ("org", "project"):
             try:
                 p = ctx.state._kb_path(entity, scope)
             except Exception:
                 continue
-            if p is None:
-                continue
-            try:
-                st_ = p.stat()
-                new_fp[str(p)] = (st_.st_mtime_ns, st_.st_size)
-            except OSError:
-                new_fp[str(p)] = None
+            if p is not None:
+                paths.add(p)
+                if scope == "project":
+                    paths.add(p.parent / "kb_edges.jsonl")
+    # A research judgment can land before KB projection, including while a
+    # concurrent reader is still running. Watch the ledger as well as KB files.
+    root = getattr(ctx.state, "project_worktree", None)
+    if root:
+        from core.ledger import workspace_store
+        paths.add(workspace_store(root).ledger_path)
+        for rel in ctx.state.hook_state.get("_kb_watched_files", []):
+            if isinstance(rel, str) and not Path(rel).is_absolute() and ".." not in Path(rel).parts:
+                paths.add(Path(root) / rel)
+    if getattr(ctx.state, "root", None):
+        paths.add(Path(ctx.state.root) / "records.jsonl")
+    for p in paths:
+        try:
+            st_ = p.stat()
+            new_fp[str(p)] = [st_.st_mtime_ns, st_.st_ctime_ns, st_.st_size, st_.st_ino]
+        except OSError:
+            new_fp[str(p)] = None
     ctx.state.hook_state[fp_key] = new_fp
     if old_fp and new_fp == old_fp:
         ctx.state.hook_state[_KB_DELTA_KEY] = now_iso
@@ -295,16 +308,33 @@ def _kb_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
     all_new: list[tuple[str, list[dict]]] = []
     all_updated: list[tuple[str, list[dict]]] = []
     withheld: list[dict] = []
-    from core.knowledge_retrieval import is_current
+    previous = ctx.state.hook_state.get("_kb_restrictions", {})
+    restricted = {}
+    watched = set()
+    last_check = last_check or now_iso
+    kb_read = read_scope(ctx.state)
     for entity in _KB_ENTITIES:
-        records = ctx.state.list_kb(entity)
+        records = kb_read.views(entity)
         new: list[dict] = []
         updated: list[dict] = []
         for r in records:
             created = r.get("created_at", "")
             updated_at = r.get("updated_at", "") or created
-            if (created > last_check or updated_at > last_check) and not is_current(r):
-                withheld.append(r)
+            for pin in (r.get("research_judgment") or {}).get("file_pins") or []:
+                if isinstance(pin, dict) and isinstance(pin.get("project_path"), str):
+                    watched.add(pin["project_path"])
+            if root:
+                for pin in (r.get("research_judgment") or {}).get("artifact_pins") or []:
+                    head = workspace_store(root).head(pin.get("artifact_id"), include_saves=False)
+                    if head:
+                        watched.add(head.path)
+            if not is_current(r):
+                key = r.get("id")
+                if r.get("restriction"):
+                    restricted[key] = [r["restriction"], (r.get("research_judgment") or {}).get("version")]
+                if (created > last_check or updated_at > last_check
+                        or restricted.get(key) != previous.get(key)):
+                    withheld.append(r)
                 continue
             if created > last_check:
                 new.append(r)
@@ -315,7 +345,12 @@ def _kb_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
         if updated:
             all_updated.append((entity, updated))
 
+    initial = _KB_DELTA_KEY not in ctx.state.hook_state
     ctx.state.hook_state[_KB_DELTA_KEY] = now_iso
+    ctx.state.hook_state["_kb_restrictions"] = restricted
+    ctx.state.hook_state["_kb_watched_files"] = sorted(watched)
+    if initial:
+        return None
 
     if not all_new and not all_updated and not withheld:
         return None
@@ -328,9 +363,21 @@ def _kb_delta_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
         lines.append("⏸ 以下 KB 条目未生效、待复审或已退出使用，不作为当前知识。"
                      "如果此前送达过，请以本次状态为准；完整历史仍可按 ID 核查：")
         lines.append(render_frame("\n".join(
-            f"- {r.get('id', '?')}: status={r.get('status', '?')}, adoption={r.get('adoption', 'not_declared')}"
-            for r in withheld), via="kb"))
+            f"- {r.get('id', '?')}: status={r.get('status', '?')}, adoption={r.get('adoption', 'not_declared')} "
+            f"{judgment_label(r)}"
+            for r in withheld[:8]), via="kb",
+            witnesses=[(r.get("id"), record_view(r)) for r in withheld[:8]]))
+        if len(withheld) > 8:
+            lines.append(f"另有 {len(withheld) - 8} 条失效。依赖此前 KB 材料前，请先按 ID 重新核验。")
 
+    # Bound the ordinary feed independently of corrections. Never send a
+    # partial row without its conditions or judgment.
+    available = 8
+    for group in (all_updated, all_new):
+        for _, entries in group:
+            del entries[available:]
+            available -= len(entries)
+        group[:] = [(e, entries) for e, entries in group if entries]
     if all_new:
         total = sum(len(n) for _, n in all_new)
         lines.append(f"📚 KB 新增（turn {ctx.turn}）：自上轮以来新写入 {total} 条 KB 条目：")
@@ -379,9 +426,16 @@ def _format_kb_brief(entity: str, r: dict) -> str:
     if entity == "claims":
         srcs = r.get("sources") or []
         ct = r.get("claim_type") or "?"
+        from core.knowledge_retrieval import judgment_label
+        scope = json.dumps(r.get("scope_dimensions") or {}, ensure_ascii=False, sort_keys=True)
+        if len(scope) > 200:
+            scope = "条件过长，使用前必须按 ID 核验"
+        elif scope == "{}":
+            scope = "未知，不得假定普适"
         return (f"- [claim {rid}] [{ct}/{r.get('status', 'provisional')}] "
                 f"{(r.get('claim_text') or '')[:120]} "
-                f"(sources={len(srcs)}, conf={r.get('confidence', 0.5)})")
+                f"(sources={len(srcs)}, conf={r.get('confidence', 0.5)}) "
+                f"scope={scope} {judgment_label(r)}")
     return f"- [{entity} {rid}]"
 
 
@@ -554,7 +608,7 @@ def _check_dreaming_due(state, max_age_days: int = 7) -> tuple[bool, str | None]
     """
     from core.dreaming_scheduler import last_dreaming_at
 
-    last_at = last_dreaming_at(getattr(state, "project_id", None) or "")
+    last_at = last_dreaming_at(getattr(state, "project_id", None) or "", state=state)
     if not last_at:
         return True, None
     try:
@@ -827,6 +881,18 @@ def _memory_onboarding_on_turn_start(ctx: HookContext) -> list[LLMMessage] | Non
 # 节点自己的目录上，给它等于把"锚点是谁"这个已经错过一次的问题再交给模型。
 
 _USER_FILES_KEY = "_user_files_fingerprint"
+_MATERIAL_SLOT = "material_observation"
+_MATERIAL_CHANGE_SLOT = "material_change"
+
+
+def _retire_material_notice(ctx: HookContext, *, include_listing: bool) -> None:
+    from .conversation_store import render_context_change
+
+    retire = {_MATERIAL_CHANGE_SLOT}
+    if include_listing:
+        retire.add(_MATERIAL_SLOT)
+    updated = [m for m in ctx.messages if not (is_framework_notice(m) and m.context_slot in retire)]
+    render_context_change(ctx.state, ctx.messages, updated, turn=ctx.turn, source="user_files")
 
 
 def _user_files_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
@@ -836,48 +902,111 @@ def _user_files_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
     try:
         from core import materials
 
-        present = materials.inventory(worktree)
+        present = materials.inventory(worktree, require_complete=True)
     except Exception as e:                      # 仪表盘缺一格不该让整轮注入失败
         log.debug("user files inventory failed: %s", e)
+        _retire_material_notice(ctx, include_listing=True)
+        ctx.state.hook_state["_material_inventory_unavailable"] = True
+        ctx.state.hook_state.pop("_routed_workspace_revision", None)
         return None
 
-    seen: list = ctx.state.hook_state.get(_USER_FILES_KEY) or []
-    known = {tuple(item) for item in seen}
-    current = [(item.name, item.sha256) for item in present]
-    ctx.state.hook_state[_USER_FILES_KEY] = [list(item) for item in current]
+    # A checkpoint records a listing, not a read receipt. A known empty list is
+    # different from a new chat where no comparison is possible.
+    scope = [
+        getattr(ctx.state, "project_id", None),
+        getattr(ctx.state, "session_id", None),
+        str(worktree),
+    ]
+    seen = ctx.state.hook_state.get(_USER_FILES_KEY)
+    previous = None
+    if isinstance(seen, dict) and seen.get("scope") == scope:
+        previous = seen.get("files")
+    elif isinstance(seen, list) and all(isinstance(row, list) and len(row) == 2 for row in seen):
+        # Older conversation checkpoints stored [name, sha256].
+        previous = {
+            f"{materials.MATERIALS_RELATIVE}/{name}": [digest, None] for name, digest in seen
+        }
+    if not isinstance(previous, dict) or any(
+        not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str)
+        for pair in previous.values()
+    ):
+        previous = None
+    current = {item.path: [item.sha256, item.present] for item in present}
+    baseline = previous is not None
+    previous = previous or {}
+    added = [item for item in present if item.path not in previous] if baseline else []
+    changed = [
+        item for item in present if item.path in previous and previous[item.path][0] != item.sha256
+    ]
+    availability = [item for item in present if item.path in previous
+                    and previous[item.path][0] == item.sha256
+                    and previous[item.path][1] not in (None, item.present)]
+    absent = sorted(previous.keys() - current.keys())
+    changes = bool(added or changed or availability or absent)
+    recovered = ctx.state.hook_state.pop("_material_inventory_unavailable", False)
+    if changes:
+        # A receipt can change even before a Git commit. Unversioned cached
+        # listings and previous tool findings must not masquerade as current.
+        from .tool_call_cache import note_mutation
 
-    first_look = not seen
-    fresh = [item for item in present if (item.name, item.sha256) not in known]
-    if not present or (not first_look and not fresh):
+        note_mutation(ctx.state)
+    if changes or recovered:
+        ctx.state.hook_state.pop("_routed_workspace_revision", None)
+    # A previous delta is historical after a new user request. Do not replay it
+    # as a fresh change when a later compaction retains only named snapshots.
+    if changes or not baseline or ctx.turn == 1:
+        _retire_material_notice(ctx, include_listing=changes or not baseline)
+    ctx.state.hook_state[_USER_FILES_KEY] = {"scope": scope, "files": current}
+    if not changes and ((baseline and not recovered) or not present):
         return None
 
-    if first_look:
-        lines = [f"## 📎 用户交来的文件（{len(present)} 份，在这个工作区里）", ""]
-        lines.extend(materials.describe(present))
+    lines = [f"## 📎 工作区材料登记（当前 {len(present)} 份）"]
+    if not changes:
+        lines.append("登记清单恢复可读，与上次有效观察一致。" if baseline
+                     else "本会话还没有上次清单，无法判断哪些是新材料。")
+        rows = materials.describe(present[:12])
+        total = len(present)
     else:
-        lines = [f"## 📎 用户刚交来 {len(fresh)} 份文件", ""]
-        lines.extend(materials.describe(fresh))
+        lines.append("与本会话上次观察到的清单相比：")
+        rows = []
+        total = len(changed) + len(added) + len(availability) + len(absent)
+        for item in changed[:12]:
+            old = previous[item.path][0]
+            label = (
+                f"同路径登记摘要变化（原 {old[:12]}）"
+                if old and item.sha256
+                else "摘要不全，差异未知"
+            )
+            rows.append(label + " " + materials.describe([item])[0])
+        rows.extend("新增路径 " + line for line in materials.describe(added[:12 - len(rows)]))
+        for item in availability[:12 - len(rows)]:
+            label = "文件恢复可见" if item.present else "文件不再可见"
+            rows.append(label + " " + materials.describe([item])[0])
+        for path in absent[:12 - len(rows)]:
+            rows.append(f"清单未见 `{path}`（原摘要 {previous[path][0][:12] or '未知'}）")
+    lines.extend(rows)
+    if total > len(rows):
+        lines.append(
+            f"另有 {total - len(rows)} 项未展开。当前清单见 `{materials.materials_dir(worktree)}`。"
+        )
     lines += [
         "",
-        "这些是**用户给的输入**，路径就是身份：`read_file` 直接读，`run_bash` 里"
-        "按这个绝对路径解压/统计（sandbox 里同路径可见）。要当研究证据用就走 "
-        "`import_artifact`（出处会永久标成 imported）。",
-        "别让用户自己「把文件放到某个地址」—— 他手上没有 shell，"
-        "文件已经在上面了。",
+        "这里只比较登记路径和摘要，未核对文件内容或对结论的影响。备注仅作材料说明。"
+        "按需用 read_file 读取可用原件，登记外部证据用 import_artifact。",
     ]
     ctx.state.append_transcript(
         "user_files_injected", turn=ctx.turn,
         node_type=ctx.harness.node_type,
-        n_total=len(present), n_new=len(present) if first_look else len(fresh))
-    return [LLMMessage(role="user", content="\n".join(lines))]
+        n_total=len(present), baseline_known=baseline, n_new=len(added),
+        n_changed=len(changed), n_unlisted=len(absent), n_availability=len(availability))
+    slot = _MATERIAL_CHANGE_SLOT if changes else _MATERIAL_SLOT
+    return [LLMMessage(role="user", content="\n".join(lines), context_slot=slot)]
 
 
 register_loop_hook(LoopHook(
     name="user_files",
     description=(
-        "每轮 LLM 调用前把「用户交来了哪些文件」作为机械事实注入（绝对路径 + "
-        "大小 + sha256 + 备注）。首轮给全量，之后只给新增。"
-        "替代前端往输入草稿里塞路径的老告知通道。"
+        "基于本会话上次观察的路径与登记摘要提示材料变化。首次仅陈述现有清单。"
     ),
     on_turn_start=_user_files_on_turn_start,
     emits=("user_files_injected",),
@@ -1048,8 +1177,8 @@ register_loop_hook(LoopHook(
 # 本 hook 把三样机械事实开局摆到**每个绑定了 worktree 的节点**面前：
 #   1. 项目目录里各节点交付了什么（一行一节点，带产物数与最新几个 id）
 #   2. 最新 research_state 的裁决摘要（version/verdict/未裁决假说）
-#   3. MEMORY.md 的前几行（索引头 —— 想深读自己 read_file）
-# 全部来自扫盘，不问模型、不猜。约 1KB，每 state 注入一次。
+#   3. MEMORY.md 中尚未分节的历史补注
+# 全部来自扫盘，不问模型、不猜。版本未变时不重复注入。
 
 _ORIENTATION_KEY = "_project_orientation_shown"
 
@@ -1143,15 +1272,10 @@ def build_orientation_snapshot(state) -> str | None:
                     + (f"（{head}）" if ids else "") + readme_line)
 
     # 空项目（画图/调研一次性任务的开局）什么都不注入 —— 没内容的定向是噪音。
-    memory = root / "MEMORY.md"
-    has_memory = False
-    if memory.is_file():
-        try:
-            has_memory = any(l.strip() for l in
-                             memory.read_text(encoding="utf-8").splitlines()[:8])
-        except OSError:
-            pass
-    if not rows and not has_memory:
+    from core.memory import legacy_orientation_lines
+
+    notes = legacy_orientation_lines(state)
+    if not rows and not notes:
         return None
 
     lines = [
@@ -1190,14 +1314,9 @@ def build_orientation_snapshot(state) -> str | None:
         # 改造时返回值形状变了），只有一条断言正文的测试抓到了。
         log.warning("orientation: research_state 摘要生成失败", exc_info=True)
 
-    # 3) MEMORY.md 索引头（叙事层权威：curator）
-    if has_memory:
-        try:
-            head_lines = memory.read_text(encoding="utf-8").splitlines()[:8]
-            lines += ["", "**项目记忆**（MEMORY.md 头部；深读自己 read_file）：",
-                      *[f"  {l}" for l in head_lines if l.strip()]]
-        except OSError:
-            pass
+    if notes:
+        lines += ["", "**历史补注**（MEMORY.md，供查证，不构成本次授权）：",
+                  *[f"  {line}" for line in notes]]
 
     # 4) 这台执行主机提供什么算力软件（部署声明，机器生成）
     #
@@ -1233,14 +1352,24 @@ def build_orientation_snapshot(state) -> str | None:
 
 def _project_orientation_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
     state = ctx.state
-    if getattr(state, "project_worktree", None) is None \
-            or state.hook_state.get(_ORIENTATION_KEY):
+    if getattr(state, "project_worktree", None) is None:
         return None
-    state.hook_state[_ORIENTATION_KEY] = True
+    previous = state.hook_state.get(_ORIENTATION_KEY)
+    revision = state.hook_state.get("_research_view_revision") or True
+    if previous and (ctx.turn != 1 or previous == revision):
+        return None
     text = build_orientation_snapshot(state)
+    from .conversation_store import render_context_change
+
+    messages = getattr(ctx, "messages", [])
+    updated = [m for m in messages if not (
+        (is_framework_notice(m) or m.role == "system")
+        and framework_notice_body(m).startswith(ORIENTATION_PREFIX))]
+    render_context_change(state, messages, updated, turn=ctx.turn, source="project_orientation")
+    state.hook_state[_ORIENTATION_KEY] = revision
     if text is None:
         return None
-    return [LLMMessage(role="system", content=text)]
+    return [LLMMessage(role="system", content=text, context_slot="orientation")]
 
 
 _ORG_ORIENTATION_KEY = "_org_orientation_shown"
@@ -1292,7 +1421,7 @@ register_loop_hook(LoopHook(
 register_loop_hook(LoopHook(
     name="project_orientation",
     description=(
-        "开局注入项目现状（各节点交付面 / research_state 摘要 / MEMORY.md 索引头），"
+        "开局注入项目现状（各节点交付面 / research_state 摘要 / MEMORY.md 历史补注），"
         "全部机械扫盘。Workspace-First 的定向层：全局可读 ≠ 全局了解。"
     ),
     on_turn_start=_project_orientation_on_turn_start,
@@ -1353,8 +1482,8 @@ register_loop_hook(LoopHook(
 _SITUATION_MARKER = "📍 **局面**"
 
 
-def _latest_research_state(state) -> tuple[str | None, str | None]:
-    """返回 (最新 research_state 的绝对路径, verdict)；没有则 (None, None)。
+def _latest_research_state(state) -> tuple[str | None, dict | None]:
+    """返回 (最新 research_state 的绝对路径, 同一版本记录)；没有则 (None, None)。
 
     worktree 是权威（v2.1 产物落节点 Git 目录）；未绑 Project 的 run 退回
     本 run artifacts。路径给**绝对路径** —— 地图必须给能直接粘进工具的坐标
@@ -1372,13 +1501,12 @@ def _latest_research_state(state) -> tuple[str | None, str | None]:
         if found is None:
             return None, None
         _version, record, path = found
-        verdict = (record.get("metadata") or {}).get("verdict")
-        return str(Path(path).resolve()), verdict
+        return str(Path(path).resolve()), record
     # 未绑 Project 的 run（CLI / fixture）：退回本 run artifacts 查存在性
     try:
         for a in state.list_artifacts():
             if a.get("type") == "research_state":
-                return f"artifact:{a.get('id')}（read_artifact 可读）", None
+                return f"artifact:{a.get('id')}（read_artifact 可读）", state.read_artifact(a["id"])
     except Exception:
         pass
     return None, None
@@ -1386,7 +1514,7 @@ def _latest_research_state(state) -> tuple[str | None, str | None]:
 
 def _detect_situation(state) -> tuple[str, list[str]]:
     """机械判定当前局面。返回 (situation_key, 注入正文行)。"""
-    rs_path, verdict = _latest_research_state(state)
+    rs_path, record = _latest_research_state(state)
     deadline = (getattr(state, "research_deadline", None) or {}).get("deadline_at")
     lines = [f"- 本次授权的截止时间：{deadline}"] if deadline else []
     from core.research_situation import manuscript_facts
@@ -1396,26 +1524,45 @@ def _detect_situation(state) -> tuple[str, list[str]]:
         lines.append("- 本执行树的资源账：" + json.dumps(budget, ensure_ascii=False))
     lines.extend(manuscript_facts(state))
     if rs_path is None:
+        # 未登记判断的工作区也可能已经有材料、冻结承诺或完成的实验。
         lines.append("本项目尚无已登记的 research_state。")
+        lines.extend(_research_facts(state))
         return "fresh", lines
 
-    from core.research_state_reader import HEAD_STEM, metadata_of
+    from core.research_state_reader import metadata_of
 
-    lines.append(f"- 最新 research_state：`{rs_path}`" + (f"（verdict={verdict}）" if verdict else ""))
-    record = state.read_artifact(HEAD_STEM) or {}
+    record = record or {}
     meta = metadata_of(record)
+    verdict = meta.get("verdict")
+    lines.append(
+        f"- 最新 research_state：`{rs_path}`" + (f"（verdict={verdict}）" if verdict else "")
+    )
     version = meta.get("version") or record.get("version")
     if version:
         lines.append(f"- 研究判断 v{version}，记录者：{record.get('produced_by_run_id') or '来源未登记'}")
     for name, value in (("科学问题", meta.get("research_question")),
                         ("修订依据", meta.get("change_reason")),
-                        ("未决分歧", meta.get("gaps"))):
+                        ("未决分歧", meta.get("gaps")),
+                        ("当时建议的下一步（非授权）", meta.get("next_steps")),
+                        ("当时引用的分析意见版本", meta.get("scientific_assessment_refs"))):
         if value:
-            lines.append(f"- {name}：" + json.dumps(value, ensure_ascii=False)[:400])
-    for row in (meta.get("hypotheses") or [])[:6]:
+            rendered = json.dumps(value, ensure_ascii=False)
+            if len(rendered) > 400 and isinstance(value, list):
+                rendered = (
+                    json.dumps(value[0], ensure_ascii=False) + f"（共 {len(value)} 项，详见原记录）"
+                )
+            lines.append(f"- {name}：" + (rendered if len(rendered) <= 400 else "详见该版研究记录"))
+    hypotheses = meta.get("hypotheses")
+    for row in hypotheses[:6] if isinstance(hypotheses, list) else []:
         if isinstance(row, dict):
             item = {k: row[k] for k in ("id", "status", "proposition", "note", "evidence") if row.get(k)}
-            lines.append("- 研究意见：" + json.dumps(item, ensure_ascii=False)[:480])
+            rendered = json.dumps(item, ensure_ascii=False)
+            if len(rendered) > 480:
+                identity = {k: item[k] for k in ("id", "status", "evidence") if k in item}
+                rendered = json.dumps(identity, ensure_ascii=False) + "（理由详见该版研究记录）"
+            lines.append(
+                "- 研究意见：" + (rendered if len(rendered) <= 480 else "详见该版研究记录")
+            )
     lines.extend(_research_facts(state, rs_path=rs_path, verdict=verdict))
     return "in_research", lines
 
@@ -1447,6 +1594,11 @@ def _situation_overlays(state) -> list[str]:
     """跨局面的附加事实（后台子节点 / continuous），都便宜、都机械。"""
     out: list[str] = []
     from core.session_driver import autonomy_mode
+
+    out.append("- 派单与验收回到本会话用户原话。只要求明确交付物和确保其正确可用的必要条件。"
+               "允许合理默认值时尊重承办者的有效选择。自拟阈值、额外求解、收敛分析和报告"
+               "若非必需，只列为可选建议。已有可靠验证就复用，返修须指出未满足的原要求"
+               "或会影响可用性的具体缺陷及证据。")
     mode = autonomy_mode(state)
     guidance = {
         "assisted": "协作。已授权的工作直接做。尚未确定的关键研究方向、重要方案取舍和核心结论，"
@@ -1479,7 +1631,8 @@ def _situation_overlays(state) -> list[str]:
         from core.research_situation import research_under_way
 
         observed = "已发现项目研究记录" if research_under_way(state) else "未发现可续办的项目研究记录"
-        out.append(f"- 自动续办已启用，{observed}。")
+        out.append(f"- 自动续办已启用，{observed}。仅续办本会话实际受托的工作。"
+                   "其他会话的稿件、评审和待办只作背景，问候不授权查看或执行旧任务。")
     return out
 
 
@@ -1498,16 +1651,19 @@ def _situation_router_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None
     state = ctx.state
     if state.node_type != "_orchestrator":
         return None
-    # Only a live policy change justifies refreshing the prompt between tool rounds.
+    # No prompt churn between tool rounds unless policy, materials or work changed.
     mode = state.hook_state.get("autonomy_mode")
+    workspace = state.hook_state.get("_research_view_revision")
     science = getattr(state, "science_goal", None)
     revision = science.context_version if science and science.engaged else None
     if (ctx.turn != 1 and state.hook_state.get("_routed_approval_mode") == mode
+            and state.hook_state.get("_routed_workspace_revision") == workspace
             and state.hook_state.get("_routed_science_revision") == revision):
         return None
 
     situation, text = current_situation_notice(state)
     state.hook_state["_routed_approval_mode"] = mode
+    state.hook_state["_routed_workspace_revision"] = workspace
     state.hook_state["_routed_science_revision"] = revision
     current = [m for m in ctx.messages
                if (is_framework_notice(m) or m.role == "system")

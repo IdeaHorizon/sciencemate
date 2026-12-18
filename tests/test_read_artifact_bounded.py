@@ -191,3 +191,82 @@ def test_old_cut_window_recovers_only_observed_strings_and_marks_partial():
     middle = compact(body, offset=400)
     assert not middle["opinion_excerpt"]["concern_index"]["entries"]
     assert middle["content_excerpt"] == body
+
+
+def test_report_window_boundaries_preserve_character_offsets():
+    from types import SimpleNamespace
+
+    from shared.tools.builtin import _read_artifact_window
+
+    state = SimpleNamespace(find_artifact_path=lambda _: None)
+    for n in (19_999, 20_000, 20_001, 39_000):
+        text = "文" * (n - 8) + " NOT_RUN"
+        rec = dict(id="demo", version=1, type="experiment_log", content=text, metadata={})
+
+        def read(offset):
+            return _read_artifact_window(state, rec, "demo", offset)
+
+        first = read(0)
+        assert first["truncated"] is (n > 20_000)
+        if n <= 20_000:
+            assert "report_index" not in first and first["artifact"]["content"] == text
+            continue
+        assert first["next_offset"] == 20_000
+        tail = read(first["next_offset"])
+        assert "report_index" not in tail
+        assert first["artifact"]["content"] + tail["artifact"]["content"] == text
+        index = first["report_index"]
+        assert index["outside_window"] == [20_000, n]
+        assert "NOT_RUN" in read(index["markers"][0]["offset"])["artifact"]["content"]
+
+
+def test_report_index_reaches_original_version_after_an_update(tmp_path):
+    from core.tool_result_view import MAX_PAGE_BYTES, page_result
+    from shared.tools.builtin import _compact_artifact_read
+
+    state = _state(tmp_path)
+    text = "# 研究概况\n" + "逐项核对\n" * 9000 + "## 局限性\n- 第十三项 未执行\n"
+    saved = state.save_artifact("experiment_log", "long", text)
+    first = asyncio.run(execute("read_artifact", state, artifact_id=saved["id"]))
+    address = {k: first[k] for k in ("artifact_id", "version")}
+    index = first["report_index"]
+    offset = index["sections"][-1]["offset"]
+    assert text[offset:].startswith("## 局限性")
+    assert "第十三项" not in json.dumps(first, ensure_ascii=False)
+    assert index["markers"][-1]["marker"] == "未执行"
+    page = page_result(
+        first, json.dumps(first), "report", MAX_PAGE_BYTES, compactor=_compact_artifact_read
+    )
+    assert len(page.encode()) <= MAX_PAGE_BYTES
+    assert json.loads(page)["report_index"] == index
+    newer = state.save_artifact("experiment_log", "long", "Revision without the old rows")
+    assert newer["version"] > address["version"]
+    tail = asyncio.run(execute("read_artifact", state, offset=offset, **address))
+    assert tail["artifact"]["content"] == text[offset:] and not tail["file_path"]
+
+
+def test_report_index_caps_headings_and_markers_and_excludes_large_json(tmp_path):
+    from shared.lib.report_navigation import report_index
+
+    text = ("### " + "长标题" * 90 + "\nfailed\n") * 1000 + "## 局限\nmissing\n"
+    index = report_index(text, "experiment_log", 20_000)
+    assert index["sampled"] and index["section_count"] == 1001
+    assert len(index["sections"]) == len(index["markers"]) == 8
+    assert index["marker_count"] > 500
+    assert index["sections"][-1]["title"] == "局限" and index["markers"][-1]["marker"] == "missing"
+    assert len(json.dumps(index, ensure_ascii=False).encode()) < 2000
+    state = _state(tmp_path)
+    payload = json.dumps([{"status": "not_run"}] * 20_000 + ["private-tail"])
+    saved = state.save_artifact("experiment_log", "table", payload)
+    first = asyncio.run(execute("read_artifact", state, artifact_id=saved["id"]))
+    assert "report_index" not in first and "private-tail" not in json.dumps(first)
+    assert len(first["artifact"]["content"]) == _MAX_ARTIFACT_CHARS
+    assert "execute_python" in first["instruction"]
+
+
+def test_report_offsets_are_not_bound_to_diverged_working_bytes(tmp_path):
+    state = _state(tmp_path)
+    saved = state.save_artifact("experiment_log", "edited", "recorded")
+    state.find_artifact_path(saved["id"]).write_text("# Live\n" + "x" * 21000 + " NOT_RUN")
+    view = asyncio.run(execute("read_artifact", state, artifact_id=saved["id"]))
+    assert "report_index" not in view and "version" in view["coverage_note"]

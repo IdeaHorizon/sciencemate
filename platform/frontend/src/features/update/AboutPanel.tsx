@@ -1,6 +1,7 @@
 "use client";
 
 import { RefreshCw } from "lucide-react";
+import { FeedbackSettings } from "@/features/feedback/FeedbackSettings";
 
 import { DeveloperSourcePanel } from "@/features/update/DeveloperSourcePanel";
 import { UpdateConnectionPanel } from "@/features/update/UpdateConnectionPanel";
@@ -130,6 +131,7 @@ export function AboutPanel() {
       {/* 开发者模式和更新用同一个 restart：一条路，「即将重启」那句话也只写一次。 */}
       {status?.connection_editable && <UpdateConnectionPanel
         mode={status.connection_mode ?? "system"} busy={busy} check={check} />}
+      <FeedbackSettings version={status?.installed_version} />
       <DeveloperSourcePanel phase={phase} restart={restart} />
     </div>
   );

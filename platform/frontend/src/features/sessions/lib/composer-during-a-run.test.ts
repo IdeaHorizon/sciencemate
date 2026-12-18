@@ -1,5 +1,5 @@
 import test from "node:test";
-import { composerTargets } from "./answer-affordance.ts";
+import { canInterruptRun, composerTargets } from "./answer-affordance.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
@@ -91,10 +91,20 @@ test("分支 chip 点了必须有回答，哪怕答案是「没有改动」", ()
 test("输入框把补充、排队和停止期间的新消息交给显示的那一轮", () => {
   const live = { phase: "alive", runId: "r1" } as const;
   assert.deepEqual(composerTargets(live, false, false), {
-    send: { run_id: "r1", mode: "next" }, steer: { run_id: "r1", mode: "steer" },
+    send: { run_id: "r1", mode: "steer" }, queue: { run_id: "r1", mode: "next" },
   });
   assert.deepEqual(composerTargets(live, true, false), {});
   assert.deepEqual(composerTargets(live, true, true), { send: { run_id: "r1", mode: "after_stop" } });
   assert.deepEqual(composerTargets({ ...live, phase: "ended" }, false, false), {});
   assert.deepEqual(composerTargets({ ...live, runId: null }, false, false), {});
+});
+
+test("启动时复查停止状态仍只允许中断原来那一轮", () => {
+  const active = { phase: "alive" as const, runId: "a", canStop: true, stopping: false };
+  assert.equal(canInterruptRun("a", undefined), false);
+  assert.equal(canInterruptRun("a", { ...active, canStop: false }), false);
+  assert.equal(canInterruptRun("a", { ...active, stopping: true }), false);
+  assert.equal(canInterruptRun("a", { ...active, phase: "ended" }), false);
+  assert.equal(canInterruptRun("a", { ...active, runId: "b" }), false);
+  assert.equal(canInterruptRun("a", active), true);
 });

@@ -236,7 +236,7 @@ def _hard_directive(tool_name: str, n: int, led: dict) -> dict:
 
 
 def lookup(state, tool_name: str, args: dict | None,
-           *, is_live: bool = True) -> dict | None:
+           *, is_live: bool = True, delivered=None) -> dict | None:
     """要不要替这次调用作答。返回 None = 照常执行真实工具。
 
     四条出口：
@@ -317,8 +317,12 @@ def lookup(state, tool_name: str, args: dict | None,
             out["next_offset"] = next_unread_position(
                 state, reference, out["field"], out["offset"], entry["result"].get("total_chars"),
             )
-        elif type(entry["result"].get("next_offset")) is int:
-            out["source_next_offset"] = entry["result"]["next_offset"]
+        else:
+            from .read_progress import cached_page_hint
+            if tool_name in {"read_file", "read_writing_source"}:
+                out.update(cached_page_hint(state, reference, delivered) or {})
+            if out.get("next_offset") is None and type(entry["result"].get("next_offset")) is int:
+                out["source_next_offset"] = entry["result"]["next_offset"]
     # status 原样继承产生方盖的章，没有就不凭空盖（v3.3 在这里硬写 "success"，
     # 把失败结果说成了成功 —— 那条 run 里 105 次）。
     src = entry["result"]

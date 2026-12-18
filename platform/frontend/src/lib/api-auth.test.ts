@@ -362,3 +362,35 @@ test("every request says which language the screen is in, so errors come back in
   await client.fetchWithAuth("http://api.test/anything");
   assert.equal(new Headers(requests.at(-1)?.headers).get("X-Interface-Language"), "zh");
 });
+
+test("a remote challenge preserves the local identity and session creation", async () => {
+  const seen: Headers[] = [];
+  const client = new ApiClient((async (_input, init) => {
+    const headers = new Headers(init?.headers);
+    seen.push(headers);
+    if (headers.has("X-Remote-Server")) return new Response(null, { status: 401 });
+    return Response.json({ id: "local" });
+  }) as typeof fetch);
+  client.setToken("local-token");
+  client.onUnauthorized(() => client.clearToken());
+  client.askingAbout({ project: "remote-project" });
+  await assert.rejects(client.listProjectFolders(undefined, "remote:test"));
+  assert.equal(client.authToken(), "local-token");
+  await client.getCurrentUser();
+  assert.equal(seen[1].has("X-Project"), false);
+  client.askingAbout({ project: "new-local-project" });
+  await client.fetchWithAuth("/api/v1/projects/new-local-project/sessions", { method: "POST" });
+  assert.equal(seen[2].get("Authorization"), "Bearer local-token");
+});
+
+test("a delayed challenge cannot discard a newer local login", async () => {
+  const client = new ApiClient((async () => new Response(null, { status: 401 })) as typeof fetch);
+  client.onUnauthorized(() => client.clearToken());
+  client.setToken("old");
+  const delayed = client.fetchWithAuth("/api/v1/auth/me");
+  client.setToken("new");
+  await delayed;
+  assert.equal(client.authToken(), "new");
+  await client.fetchWithAuth("/api/v1/auth/me");
+  assert.equal(client.hasToken(), false);
+});

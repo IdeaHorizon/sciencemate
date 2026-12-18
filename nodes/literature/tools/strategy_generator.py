@@ -123,17 +123,8 @@ def _call_llm(
                          {"role": "user", "content": user_prompt}],
             "temperature": temperature, "max_tokens": max_tokens,
         }
-        # Keyword planning needs a short structured response. V4 otherwise uses
-        # the entire completion allowance for reasoning and returns no JSON.
-        # This is scoped to this task, not the user's research/chat model config.
-        if re.search(r"deepseek-v4", str(config.get("model") or ""), re.I):
-            request_body["thinking"] = {"type": "disabled"}
-            # Compatible gateways may forward reasoning_effort while ignoring
-            # thinking. `low` still enables reasoning; both switches must agree.
-            request_body["reasoning_effort"] = "none"
-            if diagnostics is not None:
-                diagnostics["thinking_mode_requested"] = "disabled"
-                diagnostics["reasoning_effort_requested"] = "none"
+        from .strategy_transport import structured_options, unsupported_template
+        request_body.update(structured_options(config["model"], diagnostics))
         if stream:
             from .strategy_transport import request_completion
             payload = asyncio.run(request_completion(
@@ -144,12 +135,14 @@ def _call_llm(
             ))
         else:
             with httpx.Client(timeout=timeout, event_hooks={"response": [_on_response]}) as client:
-                resp = client.post(
-                    f"{config['api_base']}/chat/completions",
-                    json=request_body,
-                    headers={"Authorization": f"Bearer {config['api_key']}"}
-                    if config["api_key"] else {},
-                )
+                url = f"{config['api_base']}/chat/completions"
+                headers = {"Authorization": f"Bearer {config['api_key']}"} if config["api_key"] else {}
+                resp = client.post(url, json=request_body, headers=headers)
+                if unsupported_template(resp, request_body):
+                    request_body.pop("chat_template_kwargs")
+                    if diagnostics is not None:
+                        diagnostics["template_fallback"] = "unsupported"
+                    resp = client.post(url, json=request_body, headers=headers)
                 if diagnostics is not None:
                     diagnostics["response_read_elapsed"] = round(time.perf_counter() - started, 3)
                     diagnostics["response_bytes"] = len(resp.content)

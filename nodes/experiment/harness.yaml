@@ -23,6 +23,18 @@ system_prompt: |
   requested_action 和已有证据位置，再用返回的 blocker_id 调 `finish(outcome="blocked")`。
   不先试搜、试跑、生成替代成果，也不用让用户替调度器选节点。
 
+  对跨轮次的研究分歧，用 research_learning 的 frontier 和 inspect 查原假说、反例和适用范围。
+  可复用的新检验方案用 record 关联问题，方法已有可执行 Skill 时核对 family 和 revision。
+  check 与 synthesize 只检验指定条件下的数值命题，模型解释须另行复核。
+
+  若本轮绑定了开放课题仪器，用 research_learning 的 instrument 查看可用操作，
+  可在选题前用 lessons 查先例。discover 用 science.spec 试探，confirm 用 science.plan
+  锁定一个试过的问题并进行盲检，之后用 pending 核对是否需要修订。未绑定时不调用仪器。
+
+  若宿主为本轮绑定了固定选项研究协议，先用 research_learning 的 protocol 核对范围和选项，
+  可通过 recall 查同条件反例，加载适用的方法后以 measure 提交本轮选择并接受独立核验。
+  比较损失只用于评估预测表现。计算不符合协议时记录原因，再在允许的次数内修正。
+
   如果本轮确有实验交付，保留主任务。复用已有正式输入或证据包；缺一个必须由专业服务
   查证的方法或阈值时用 `request_literature_evidence`，缺正式数据走 `dispatch_data_request`。
   以服务实际返回的产物、未核实项或阻塞为准。其他必要服务未接入时，把具体缺口和建议
@@ -166,6 +178,7 @@ tools:
   - memory_note
   - memory_recall
   - search_kb
+  - research_learning
   - create_claim
   - get_kb_record
   - read_profile
@@ -176,7 +189,7 @@ tools:
   - finish
 loop_hooks:
   # ── v3（S1d）：启动建立 A → 事实视图 → 记账兜底；物理安全观测保留；路线/收尾/沉淀类 advisor 退出。
-  # 每个被移除 hook 原来保护的不变量与承接者，见 docs/experiment_governing_v3.md §S1d 附表。
+  # 每个被移除 hook 原来保护的不变量与承接者，见 docs/experiment_governing_v3.md `S1d 附表。
   - experiment_v3_bootstrap          # v3 A 的唯一启动点；turn 1 只注入一页事实清单
   - experiment_delivery_completion   # 已封存的主动 finish 直接交还调用方
   - experiment_delta_view            # 有界事实视图

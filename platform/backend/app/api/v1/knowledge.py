@@ -12,11 +12,14 @@ need: searching what the agents learned.  See `app.services.harness_kb`.
 """
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
+from app.database import get_db
 from app.models.user import User
 from app.schemas.knowledge import KBSearchRequest, KBSearchResult
 from app.services import harness_kb
+from app.services.knowledge_context import optional_read_context
 
 router = APIRouter()
 
@@ -25,6 +28,7 @@ router = APIRouter()
 async def search_kb(
     data: KBSearchRequest,
     user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
     """Search the knowledge the agents actually sedimented.
 
@@ -35,12 +39,15 @@ async def search_kb(
     an empty table".  Ranking is therefore explainable (earliest match first)
     rather than a relevance score this service did not compute.
     """
+    ctx = await optional_read_context(data.project_id, data.session_id, data.workspace_id, user, db)
+    if ctx is None or not data.query.strip():
+        return []
     hits: list[dict] = []
     # claims / concepts / chunks 三类都搜 —— 用户问"知识库里有没有提到 X"，
     # 不该因为它被记成 concept 而不是 claim 就搜不到。
     for entity in ("claims", "concepts", "chunks"):
         for record in await harness_kb.query(
-            user, data.project_id or "", entity,
+            user, ctx.project_id, entity, context=ctx,
             search=data.query, limit=data.top_k,
         ):
             hits.append(_as_search_result(entity, record))

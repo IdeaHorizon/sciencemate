@@ -24,14 +24,15 @@
  * `onboarding_done` 只管一件事：**要不要再教一遍**。它从不代表任何东西配好了。
  */
 
-import { useCallback, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
-import { ArrowRight, Building2, Compass, Cpu, LayoutDashboard, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { ArrowRight, Compass, Cpu, LayoutDashboard, X } from "lucide-react";
 import { InterestPicker } from "@/features/feed/components/InterestPicker";
 import { useCapabilities, useHasCapability } from "@/features/capabilities";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
 import { LANDING_OPTIONS } from "@/features/settings/lib/landing-options";
 import { api, type DefaultLanding, type ModelRole } from "@/lib/api";
+import { qk } from "@/lib/query/keys";
 import { Button } from "@/shared/ui";
 import { pushError } from "@/stores/notification";
 import { useLanguage, useT, type Phrase } from "@/shared/i18n";
@@ -41,6 +42,7 @@ import { GuidedTour } from "./GuidedTour";
 import { WORKSPACE_STOPS } from "./lib/tour-stops";
 import { ModelConnectionFields, draftIsComplete, emptyDraft, type ConnectionDraft } from "./ModelConnectionFields";
 import { keyIsOptional, keyStorageLine, providerForApi } from "./lib/providers";
+import { saveMainModel } from "./lib/main-model";
 import { coversTheMainRole, stepsToShow, type OnboardingFacts, type OnboardingStep } from "./lib/steps";
 
 const STEP_TITLE: Record<OnboardingStep, Phrase> = {
@@ -55,7 +57,6 @@ const STEP_ICON: Record<OnboardingStep, typeof Cpu> = {
 
 export function FirstRun() {
   const t = useT();
-  const router = useRouter();
   const preference = useInterfaceSettings();
   const { capabilities } = useCapabilities();
   const canConnect = useHasCapability("connections");
@@ -157,7 +158,7 @@ export function FirstRun() {
             </footer>
           </div>
         )}
-        {step === "landing" && <LandingStep onDone={advance} lastStep={last} />}
+        {step === "landing" && <LandingStep onDone={advance} />}
 
         <p className="onboarding-foot">{t({ zh: "每一步都可以跳过，之后随时可以补上。", en: "Every step can be skipped and filled in later." })}</p>
       </section>
@@ -190,6 +191,8 @@ function ModelStep({
   // 里正记着这个坑的实测：一位研究员因为界面把他指向一堵墙，认定平台不支持配
   // 审图模型。别再撞第二次。
   const sharedWithOthers = useHasCapability("auth");
+  const client = useQueryClient();
+  const savedIds = useRef(new Map<string, string>());
   const [roles, setRoles] = useState<ModelRole[]>([]);
   const [main, setMain] = useState<ConnectionDraft>(emptyDraft());
   const [extras, setExtras] = useState<Record<string, ConnectionDraft>>({});
@@ -217,18 +220,16 @@ function ModelStep({
     }
     setSaving(true);
     try {
-      const saved = await api.saveModelBackend({
-        provider: providerForApi(main.provider.id),
-        display_name: `${t(main.provider.label)} · ${main.model.trim()}`,
-        model: main.model.trim(),
-        base_url: main.baseUrl.trim(),
-        // 没填就不带这个字段（和设置页一样）：后端不收空串，一个空的密钥框会变成一次 422。
-        api_key: main.apiKey.trim() || undefined,
-        ...(required ? { roles: [required.id] } : {}),
+      await saveMainModel({
+        api, client, t, roleId: required?.id, savedIds: savedIds.current,
+        connection: {
+          provider: providerForApi(main.provider.id),
+          display_name: `${t(main.provider.label)} · ${main.model.trim()}`,
+          model: main.model.trim(),
+          base_url: main.baseUrl.trim(),
+          api_key: main.apiKey.trim() || undefined,
+        },
       });
-      // 「被授权服务这个角色」和「是这个角色的默认」是两件事，各有各的端点。
-      // 只做前一件的话，这条连接会躺在那儿不被选中 —— 用户填完了却还是开不了工。
-      if (required && saved?.id) await api.setRoleDefaultBackend(saved.id, required.id).catch(() => undefined);
       // 可选角色各存各的连接。其中一条存不上不该把已经存好的主模型一起退回去 ——
       // 它们是各自独立的东西，失败也各自说。
       for (const [roleId, draft] of Object.entries(extras)) {
@@ -248,6 +249,10 @@ function ModelStep({
           pushError(cause instanceof Error ? cause.message
             : t({ zh: "可选模型保存失败", en: "That optional model could not be saved" }));
         }
+      }
+      if (Object.values(extras).some(draftIsComplete)) {
+        void client.invalidateQueries({ queryKey: qk.modelBackends() });
+        void client.invalidateQueries({ queryKey: qk.modelRoles() });
       }
       onSaved();
     } catch (cause) {
@@ -307,7 +312,7 @@ function ModelStep({
 }
 
 /** 最后一步：启动时显示哪一页。纯偏好，没有"没配好"这回事，所以它不单独构成新手引导。 */
-function LandingStep({ onDone, lastStep }: { onDone: () => void; lastStep: boolean }) {
+function LandingStep({ onDone }: { onDone: () => void }) {
   const t = useT();
   const preference = useInterfaceSettings();
   const [choice, setChoice] = useState<DefaultLanding>(preference.settings.default_landing);

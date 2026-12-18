@@ -48,6 +48,8 @@ from .library import cross_model               # noqa: F401  list_alternative_mo
 from .library import tasks                     # noqa: F401  task(action=...) first-class TaskList (v2.0)
 from .library import blockers                  # noqa: F401  generic node -> orchestrator blocker reports
 from .library import concede                   # noqa: F401  对 blocking 义务的公开让步（判决拆除批 0）
+from .library import asset_reuse               # noqa: F401
+from .library import research_learning        # noqa: F401
 from .library import memory_tools             # noqa: F401  memory_write / memory_note / memory_maintain / memory_recall
 from .library import remote_resources         # noqa: F401  Project Resources / SSH / durable remote jobs
 from .library import tool_results             # noqa: F401  read-only historical tool receipts

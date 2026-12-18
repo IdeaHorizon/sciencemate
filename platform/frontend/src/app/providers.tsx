@@ -12,6 +12,8 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { queryClient } from "@/lib/query/client";
 import { ToastRoot } from "@/shared/ui/ToastRoot";
+import { QuickDownloadHost } from "@/features/feedback/QuickDownload";
+import { FeedbackHost } from "@/features/feedback/FeedbackButton";
 import { AuthProvider } from "@/features/auth";
 import { CapabilitiesProvider } from "@/features/capabilities";
 import { InterfaceSettingsProvider } from "@/features/settings/InterfaceSettingsProvider";
@@ -28,6 +30,8 @@ export function Providers({ children }: { children: React.ReactNode }) {
         <InterfaceSettingsProvider>
           {children}
           <ToastRoot />
+          <FeedbackHost />
+          <QuickDownloadHost />
         </InterfaceSettingsProvider>
       </AuthProvider>
       </CapabilitiesProvider>

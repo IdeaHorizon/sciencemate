@@ -1,0 +1,2 @@
+# The SSH installer always runs in Bash, including on Windows-built desktops.
+deploy/personal/*.sh text eol=lf
