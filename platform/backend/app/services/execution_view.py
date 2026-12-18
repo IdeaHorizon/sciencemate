@@ -381,6 +381,8 @@ def build(
         # 能不能停，只问「现在有没有活体运行时」+「这个人有没有资格驱动」。
         # 不看状态长相：一条 status 说 running 而进程早没了的 run，停不了。
         "stopping": stopping,
+        "stoppingSince": (run.summary or {}).get("interruptionRequestedAt") if stopping else None,
+        "transcriptIncomplete": bool((run.summary or {}).get("transcriptIncomplete")),
         "canStop": bool(live_runtime and may_drive and not (stopping and run.summary.get("interruptionDeliveredAt"))),
         # 「能不能发」不在这里 —— 见模块头：那是 `answer` 回答的问题，而且它
         # 必须和"让位给谁"一起回答，否则就会重演把人锁在中间的那 6 小时。

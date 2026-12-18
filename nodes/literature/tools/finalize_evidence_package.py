@@ -11,7 +11,42 @@ import httpx
 
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
+from shared.contrib.literature_identity import normalize_doi, normalize_title
 from .reference_metadata import compare_reference_metadata
+
+
+def _preprint_key(paper):
+    """Versioned arXiv links often lose the version suffix in the handoff."""
+    for field in ("url", "arxiv_url", "source_url"):
+        match = re.fullmatch(r"https?://arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5})(v\d+)?(?:\.pdf)?",
+                             str(paper.get(field) or ""), re.I)
+        if match:
+            return match.groups()
+    return None, None
+
+
+def _reading_match(paper, indexed, sources):
+    source = indexed.find(paper)
+    arxiv, version = _preprint_key(paper)
+    if not arxiv:
+        return source
+    # Never let a similar title transfer a quotation from a different
+    # preprint or an explicitly different version of the same preprint.
+    if source and not _preprint_key(source)[0]:
+        return source
+    matches = []
+    for row in sources:
+        identifier, other_version = _preprint_key(row)
+        if identifier != arxiv or (version and other_version and version != other_version):
+            continue
+        if paper.get("doi") and row.get("doi") and normalize_doi(paper["doi"]) != normalize_doi(row["doi"]):
+            continue
+        if paper.get("title") and row.get("title"):
+            titles = {re.sub(r"\s+:", ":", normalize_title(p["title"])) for p in (paper, row)}
+            if len(titles) > 1 and source is not row:
+                continue
+        matches.append(row)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _json_list(raw: str | list, field: str) -> tuple[list[Any] | None, str | None]:
@@ -139,6 +174,228 @@ async def _audit_doi_metadata(papers: list[Any]) -> dict[str, int]:
     return counts
 
 
+def _check_survey(state, content, index, manifest):
+    """A later, free-form revision can mention a lead absent from the original notes."""
+    from .citation_review import update_citations
+    from .reading import _check, _render
+
+    content.pop("survey", None)
+    for entry in state.list_artifacts("survey_report", own_only=True):
+        if entry["name"] != index["name"]:
+            continue
+        report = state.read_artifact(entry["id"])
+        bound = (report.get("metadata") or {}).get("reading_index")
+        if bound and bound != content["reading_index_id"]:
+            continue
+        linked = report["content"].strip() == _render(entry["name"], manifest).strip()
+        content["survey"] = {"id": entry["id"], "content_hash": report["content_hash"],
+                             "version": report["version"],
+                             "alignment": "generated_from_index" if linked else "separate_text"}
+        if draft := index["metadata"].get("survey_draft"):
+            content["survey"]["draft"] = draft
+        if aliases := index["metadata"].get("alternate_drafts"):
+            content["survey"]["alternate_drafts"] = aliases
+        if not linked:
+            # Personal edits stay intact. Treat new mentions as leads only.
+            review = dict(manifest, synthesis=report["content"],
+                          key_citations=[dict(row) for row in manifest.get("key_citations", [])])
+            update_citations(state, review, [], _check)
+            return review
+        break
+    return manifest
+
+
+def _missing_text_reason(ordinary, attempts):
+    # Downstream readers have a short reason and a pointer back to the full
+    # per-address history. Keep the same ordering as the survey.
+    failures = [a["source"] + " " + a["outcome"] for a in ordinary]
+    for attempt in attempts:
+        routes = attempt.get("routes")
+        if routes:
+            failures.extend(r["outcome"] for r in routes)
+        else:
+            failures.append(attempt["outcome"])
+    return "未获得可核对的全文" + ("。依次尝试 " + "、".join(failures) if failures else "")
+
+
+def _confirm_excluded_doi(item, topic, manifest):
+    """Keep a DOI written after the title out of title normalization.
+
+    A hyphen is significant in a DOI. Promote the given identifier only
+    when the same screened exclusion confirms both title and identifier.
+    """
+    if item.get("doi") or not isinstance(item.get("title"), str):
+        return
+    match = re.search(r"[(（]\s*(?:doi\s*[:：]\s*|https?://(?:dx\.)?doi\.org/)"
+                      r"(10\.\d{4,9}/[^\s()（）]+)\s*[)）]\s*$", item["title"], re.I)
+    if not match:
+        return
+    title = normalize_title(item["title"][:match.start()])
+    doi = normalize_doi(match[1])
+    for row in manifest.get("screening", []):
+        if (row.get("decision") == "exclude" and row.get("search_id") and not row.get("unmatched_at_review")
+                and (not topic or row.get("topic") == topic) and normalize_doi(row.get("identity")) == doi
+                and title and normalize_title(row.get("candidate")) == title):
+            item["doi"] = doi
+            return
+
+
+def _apply_reading(state, content, manifest):
+    """Join in both directions and replace only the gaps derived from this index."""
+    from shared.contrib.literature_identity import PublicationIdentityIndex, paper_identity
+    from .public_copy import evidence_url
+    from .reading import (evidence_summary, handoff_check, public_attempts, reading_state,
+                          standard_attempts, unresolved_check)
+
+    record = state.read_artifact(content["reading_index_id"])
+    content["reading_index_version"] = record.get("version")
+    content["reading_index_hash"] = record.get("content_hash")
+    manifest = _check_survey(state, content, record, manifest)
+    generated, accounted = [], set()
+    indexed = PublicationIdentityIndex()
+    for source in manifest["papers"]:
+        indexed.remember(source)
+    for paper in content["included_papers"]:
+        # Never transfer the caller's own verification labels across a failed join.
+        for key in ("reading_state", "claim_checks", "standard_attempts", "public_copy_attempts",
+                    "fulltext_url", "doi_source", "full_text", "fulltext", "fulltext_status", "key_pages"):
+            paper.pop(key, None)
+        source = _reading_match(paper, indexed, manifest["papers"])
+        checks = (source or {}).get("claim_checks") or []
+        if not checks or any(c["status"] == "unknown" for c in checks):
+            # A free-form role or finding can contain the same unsupported
+            # inference that was just removed from the overall synthesis.
+            for key in ("role", "finding", "findings", "conclusion", "summary", "claim", "claims", "evidence"):
+                paper.pop(key, None)
+        if source is None:
+            generated.append({"paper": paper_identity(paper) or paper.get("url"),
+                              "reason": "阅读索引中没有可唯一匹配的记录"})
+        else:
+            accounted.add(paper_identity(source))
+            paper["reading_state"] = reading_state(source)
+            paper["claim_checks"] = [handoff_check(c) for c in source.get("claim_checks", [])]
+            for key in ("fulltext_url", "doi_source"):
+                if source.get(key):
+                    paper[key] = evidence_url(source[key])
+            attempts = public_attempts(source)
+            ordinary = standard_attempts(source)
+            if ordinary:
+                paper["standard_attempts"] = ordinary
+            if attempts:
+                paper["public_copy_attempts"] = attempts
+            if source.get("fulltext_status") != "downloaded":
+                generated.append({"paper": paper_identity(paper), "reason": _missing_text_reason(ordinary, attempts),
+                                  "standard_attempts": ordinary, "attempts": attempts})
+            for check in paper["claim_checks"]:
+                if check["status"] == "unknown":
+                    generated.append({"paper": paper_identity(paper), **unresolved_check(check)})
+    excluded = set()
+    for row in content["excluded_papers"]:
+        if isinstance(row, dict):
+            item = row.get("paper", row)
+            if isinstance(item, dict) and row.get("reason"):
+                _confirm_excluded_doi(item, row.get("topic") or item.get("topic"), manifest)
+                source = _reading_match(item, indexed, manifest["papers"])
+                if source is not None:
+                    excluded.add(paper_identity(source))
+    citations = manifest.get("key_citations", [])
+    for lead in citations:
+        target = lead.get("target")
+        decision = lead["decision"]
+        reason = ""
+        if decision == "unknown":
+            reason = lead["reason"]
+        elif decision == "include" and target not in accounted:
+            reason = "阅读记录要求纳入，证据包未列入对应论文"
+        elif decision == "exclude" and target not in excluded:
+            reason = "阅读记录要求排除，证据包缺少对应的排除理由"
+        elif target in accounted and target in excluded:
+            reason = "同一论文同时出现在纳入与排除记录"
+        if reason:
+            generated.append({"paper": target or lead["label"], "label": lead["label"],
+                              "source": lead["source"], "source_page": lead["source_page"],
+                              "question": lead["question"], "reason": reason})
+    # Include checked material omitted from both lists, even when a citation
+    # was not explicitly flagged. Do not require the entire search pool.
+    key_targets = {row.get("target") for row in citations}
+    for paper in manifest["papers"]:
+        key = paper_identity(paper)
+        if paper.get("claim_checks") and key not in accounted | excluded | key_targets:
+            generated.append({"paper": key, "reason": "已阅读的论文尚未说明纳入或排除理由",
+                              "questions": [r["question"] for r in paper["claim_checks"]]})
+    for key in ("screening", "key_citations", "screening_coverage", "screening_failures"):
+        if manifest.get(key):
+            content[key] = manifest[key]
+        else:
+            content.pop(key, None)
+    content["unknowns"].extend(generated)
+    _explain_coverage(content)
+    summary = manifest.get("synthesis") or content["evidence_summary"]
+    content["evidence_summary"] = evidence_summary(manifest, summary, generated)
+
+
+def _explain_coverage(content):
+    from .citation_review import qualified_text
+    coverage = content.get("screening_coverage")
+    if coverage and (coverage["unscreened"] or coverage["source_incomplete"]):
+        parts = []
+        if coverage["unscreened"]:
+            parts.append(f"{coverage['unscreened']} 条未筛选，其中 {coverage['unseen']} 条未送达，"
+                         f"{coverage['awaiting_decision']} 条已送达但待判断")
+        if coverage["source_incomplete"]:
+            parts.append("部分来源未完成")
+        content["evidence_summary"] = qualified_text(content["evidence_summary"], True)
+        content["unknowns"].append({"reason": "。".join(parts),
+                                    "unscreened": coverage["unscreened"], "status": coverage["status"]})
+
+
+def _store_package(state, name, content, user_gap_count):
+    from .citation_review import qualify_notes, screening_note
+    # Unknowns and dispositions also go directly to downstream nodes, even
+    # when the main summary was generated from verified excerpts.
+    for key in ("unknowns", "excluded_papers", "included_papers"):
+        content[key] = qualify_notes(content[key], bool(content["unknowns"]))
+    content["excluded_papers"] = [screening_note(row) for row in content["excluded_papers"]]
+    metadata = {"mode": content["mode"], "included_count": len(content["included_papers"]),
+                "excluded_count": len(content["excluded_papers"]), "unknown_count": len(content["unknowns"]),
+                "advisories": content["advisories"], "metadata_audit": content["metadata_audit"],
+                "manual_unknown_count": user_gap_count}
+    if content.get("reading_index_id"):
+        metadata["reading_index"] = content["reading_index_id"]
+    return state.save_artifact(artifact_type="literature_evidence_package", name=name,
+                               content=json.dumps(content, ensure_ascii=False, indent=2), metadata=metadata)
+
+
+def refresh_bound_packages(state, index_id, manifest, *, pool=None, stop=None):
+    """Refresh only typed packages written here by this run, with no further network work."""
+    from .reading import _managed_revision
+
+    updated = []
+    for item in state.list_artifacts("literature_evidence_package", own_only=True):
+        record = state.read_artifact(item["id"])
+        if not _managed_revision(state, item["id"], record):
+            continue
+        meta = record.get("metadata") or {}
+        if meta.get("reading_index") != index_id or "manual_unknown_count" not in meta:
+            continue
+        content = json.loads(record["content"])
+        if content.get("reading_index_id") != index_id:
+            continue
+        count = meta["manual_unknown_count"]
+        content["unknowns"] = content["unknowns"][:count]
+        if index_id:
+            _apply_reading(state, content, manifest)
+        elif pool and (coverage := pool.coverage(content.get("screening", ()), stop)):
+            content["screening_coverage"] = coverage
+            _explain_coverage(content)
+        else:
+            continue
+        if content != json.loads(record["content"]):
+            saved = _store_package(state, item["name"], content, count)
+            updated.append(saved["id"])
+    return updated
+
+
 async def _finalize_evidence_package(
     state: State,
     name: str,
@@ -193,30 +450,11 @@ async def _finalize_evidence_package(
         )
 
     if reading_index_id:
-        from shared.contrib.literature_identity import PublicationIdentityIndex, paper_identity
-        from .reading import _manifest, reading_state
+        from .reading import _manifest, synchronize_review
         try:
             manifest = _manifest(state, reading_index_id)
         except (TypeError, ValueError) as exc:
             return {"status": "error", "error": str(exc)}
-        indexed = PublicationIdentityIndex()
-        for source in manifest["papers"]:
-            indexed.remember(source)
-        for paper in parsed["included_papers"]:
-            # Never transfer the caller's own verification labels across a failed join.
-            paper.pop("reading_state", None)
-            paper.pop("claim_checks", None)
-            source = indexed.find(paper)
-            if source is None:
-                parsed["unknowns"].append({"paper": paper_identity(paper) or paper.get("url"),
-                                           "reason": "阅读索引中没有可唯一匹配的记录"})
-            else:
-                paper["reading_state"] = reading_state(source)
-                paper["claim_checks"] = source.get("claim_checks", [])
-                for check in paper["claim_checks"]:
-                    if check["status"] == "unknown":
-                        parsed["unknowns"].append({"paper": paper_identity(paper), "question": check["question"],
-                                                   "reason": check["reason"]})
     metadata_audit = await _audit_doi_metadata(parsed["included_papers"])
     if metadata_audit["unverified"] or metadata_audit["title_mismatch"]:
         advisories.append(
@@ -236,25 +474,26 @@ async def _finalize_evidence_package(
         "advisories": advisories,
         "metadata_audit": metadata_audit,
     }
-    artifact = state.save_artifact(
-        artifact_type="literature_evidence_package",
-        name=name.strip(),
-        content=json.dumps(content, ensure_ascii=False, indent=2),
-        metadata={
-            "mode": content["mode"],
-            "included_count": len(parsed["included_papers"]),
-            "excluded_count": len(parsed["excluded_papers"]),
-            "unknown_count": len(parsed["unknowns"]),
-            "advisories": advisories,
-            "metadata_audit": metadata_audit,
-        },
-    )
+    user_gap_count = len(content["unknowns"])
+    if reading_index_id:
+        synchronize_review(state, reading_index_id, manifest)
+        _apply_reading(state, content, manifest)
+    if "screening_coverage" not in content:
+        from .candidate_review import CandidatePool
+        if coverage := CandidatePool(state).coverage(content.get("screening", ())):
+            content["screening_coverage"] = coverage
+            _explain_coverage(content)
+    artifact = _store_package(state, name.strip(), content, user_gap_count)
     result = {"status": "success", "artifact_id": artifact["id"],
               "included_count": len(parsed["included_papers"]),
               "unknown_count": len(parsed["unknowns"]),
               "metadata_audit": metadata_audit}
     if advisories:
         result["advisories"] = advisories
+    if content.get("survey"):
+        result["survey_alignment"] = content["survey"]["alignment"]
+        if result["survey_alignment"] == "separate_text":
+            result["review_note"] = "综述已单独改写，新增引文需核实。用 save_literature_reading 同步最终结论和依据。"
     return result
 
 

@@ -219,7 +219,7 @@ def kb_stats(project_id: str | None = None, *, workspace: Path | None = None) ->
         root = org_root()
         scope = "org"
     else:
-        root = workspace / ".research/knowledge" if workspace else projects_root() / project_id
+        root = _project_knowledge(project_id, workspace)
         scope = f"project:{project_id}"
     return {
         "scope": scope,
@@ -248,79 +248,110 @@ def kb_show(entity: str, kb_id: str) -> dict | None:
     return None
 
 
+class _KnowledgeReader:
+    """A read-only, workspace-scoped State surface. Never create run directories."""
+
+    def __init__(self, project_id: str | None, workspace: Path | None, session_id: str | None):
+        self.project_id = project_id
+        self.project_worktree = workspace
+        self.session_id = session_id
+        self._cache: dict[tuple[str, str | None], list[dict]] = {}
+
+    def list_kb(self, entity: str, scope_filter: str | None = None) -> list[dict]:
+        if entity not in ("claims", "concepts", "chunks", "experiments"):
+            raise ValueError("Unknown KB entity")
+        key = (entity, scope_filter)
+        if key not in self._cache:
+            roots = []
+            if self.project_id and scope_filter != "org":
+                roots.append(("project", _project_knowledge(self.project_id, self.project_worktree)))
+            if scope_filter != "project":
+                roots.append(("org", org_root()))
+            by_id = {}
+            for scope, root in roots:
+                for record in _read_jsonl(root / f"kb_{entity}.jsonl"):
+                    if isinstance(record, dict) and record.get("id"):
+                        by_id.setdefault(record["id"], {**record, "scope": scope})
+            self._cache[key] = list(by_id.values())
+        return self._cache[key]
+
+    def get_kb_record(self, entity: str, kb_id: str) -> dict | None:
+        return next((r for r in self.list_kb(entity) if r["id"] == kb_id), None)
+
+
+def _project_knowledge(project_id: str, workspace: Path | None) -> Path:
+    if workspace is not None and ((workspace / ".research/workspace.json").is_file()
+                                  or (workspace / ".research/knowledge").is_dir()):
+        return workspace / ".research/knowledge"
+    return projects_root() / project_id
+
+
 def kb_list(entity: str = "claims", project_id: str | None = None,
-            limit: int = 50, offset: int = 0, *, workspace: Path | None = None) -> list[dict]:
-    """列一个 entity 的全部 record（project 层 shadow org 层，同 id 只出一次）。
+            limit: int = 50, offset: int = 0, *, workspace: Path | None = None,
+            session_id: str | None = None, query: str = "", effective: bool = False) -> list[dict]:
+    """History retains marked exceptions. Effective search excludes them before paging."""
+    from core.knowledge_retrieval import effective_views, is_current
 
-    `kb_search` 只能按关键词找，`kb_stats` 只给计数 —— 前端的列表页要的是
-    「把这个项目的 concept / claim 摊开给我看」。口径与 `State.list_kb` 一致：
-    project 先、org 后，先见者赢。
-    """
-    roots = []
-    if project_id:
-        roots.append(workspace / ".research/knowledge" if workspace else projects_root() / project_id)
-    roots.append(org_root())
-    seen: set[str] = set()
-    out: list[dict] = []
-    for root in roots:
-        for r in _read_jsonl(root / f"kb_{entity}.jsonl"):
-            rid = r.get("id")
-            if not rid or rid in seen:
-                continue
-            seen.add(rid)
-            out.append(r)
-    return out[offset:offset + limit]
+    state = _KnowledgeReader(project_id, workspace, session_id)
+    records = effective_views(state, entity, state.list_kb(entity))
+    if effective:
+        records = [row for row in records if is_current(row)]
+    if query:
+        fields = ("id", "canonical_name", "claim_text", "experiment_text", "text", "description", "aliases")
+        records = [row for row in records
+                   if query.casefold() in " ".join(str(row.get(k, "")) for k in fields).casefold()]
+    page = records[offset:offset + limit]
+    # A history view can include stale lifecycle fields. Make the current judgment
+    # explicit so no client labels an invalidated entry as verified.
+    return [{**row, "restriction": "not_current"}
+            if not is_current(row) and not row.get("restriction") else row for row in page]
 
 
-def memory_entries(project_id: str, limit: int = 50, *, workspace: Path | None = None) -> list[dict]:
-    """项目记忆 —— MEMORY.md 的五个节。
-
-    记忆现在**只有一个落盘物**：Project worktree 根下的 `MEMORY.md`
-    （见 `core/memory.py`）。候选队列、topic 分文件、episodes 都已删除 ——
-    候选队列是"在出生时设门"，实测 47% 从未被加工。
-
-    返回每节一条；手册两节额外展开成条目，供 UI 列表渲染。
-    """
+def memory_entries(project_id: str, limit: int = 50, *, workspace: Path | None = None,
+                   tenant_id: str | None = None) -> list[dict]:
+    """Read the same sections, scope, and open decisions as the agent."""
+    import hashlib
+    from types import SimpleNamespace
     from core import memory as M
 
-    class _S:            # api 层没有 State，记忆只需要 worktree 路径
-        project_worktree = None
-
     root = workspace or projects_root() / project_id
-    if not root.is_dir():
-        return []
-    st = _S()
+    st = SimpleNamespace(project_worktree=workspace, project_id=project_id,
+                         run_id="memory-view", tenant_id=tenant_id)
+    decisions = M.open_decisions(st)
     st.project_worktree = root
-    if M.memory_path(st) is None or not M.memory_path(st).is_file():
-        return []
-
     out: list[dict] = []
     for name in (M.SECTION_GOAL, M.SECTION_LAW, M.SECTION_NARRATIVE):
+        if name == M.SECTION_LAW:
+            for law in M.laws(st):
+                out.append({"kind": name, "title": M.SECTION_TITLE[name], **law.as_dict(),
+                            "id": "law-" + hashlib.sha256(law.text.encode()).hexdigest()[:16]})
+            continue
         body = M.read_section(st, name)
         if body.strip():
             out.append({"kind": name, "title": M.SECTION_TITLE[name],
                         "content": body})
-    for e in M.manual_entries(st):
+    out.extend(decisions)
+    for e in M.manual_entries(st, include_inactive=True):
         out.append({"kind": e.section, "title": M.SECTION_TITLE[e.section],
                     **e.as_dict()})
+    # Legacy records outside section markers remain visible as history, never as rules.
+    legacy = M.legacy_notes(st)
+    if legacy:
+        out.append({"kind": "legacy", "id": "legacy", "content": legacy, "status": "archived"})
     return out[:limit]
 
 
 def kb_search(query: str, entity: str = "claims",
               project_id: str | None = None, limit: int = 20, *, workspace: Path | None = None) -> list[dict]:
-    q = query.lower()
-    paths = []
     if project_id:
-        root = workspace / ".research/knowledge" if workspace else projects_root() / project_id
-        paths.append(root / f"kb_{entity}.jsonl")
-        paths.append(org_root() / f"kb_{entity}.jsonl")
-    else:
-        # 跨项目搜
-        paths.append(org_root() / f"kb_{entity}.jsonl")
-        if projects_root().exists():
-            for p in projects_root().iterdir():
-                if p.is_dir():
-                    paths.append(p / f"kb_{entity}.jsonl")
+        return kb_list(entity, project_id, limit=limit, workspace=workspace, query=query, effective=True)
+    # The CLI's explicit all-projects mode remains separate from the org-only bridge.
+    q = query.lower()
+    paths = [org_root() / f"kb_{entity}.jsonl"]
+    if projects_root().exists():
+        for p in projects_root().iterdir():
+            if p.is_dir():
+                paths.append(p / f"kb_{entity}.jsonl")
     out: list[dict] = []
     for path in paths:
         for r in _read_jsonl(path):
@@ -339,7 +370,7 @@ def kb_search(query: str, entity: str = "claims",
 
 def pending_proposals(project_id: str | None = None, *, workspace: Path | None = None) -> list[dict]:
     if project_id:
-        roots = [workspace / ".research/knowledge" if workspace else projects_root() / project_id]
+        roots = [_project_knowledge(project_id, workspace)]
     elif projects_root().exists():
         roots = [p for p in projects_root().iterdir() if p.is_dir()]
     else:
@@ -348,7 +379,7 @@ def pending_proposals(project_id: str | None = None, *, workspace: Path | None =
     for root in roots:
         for r in _read_jsonl(root / "kb_proposals.jsonl"):
             if r.get("status") == "pending":
-                r["_project_id"] = root.name
+                r["_project_id"] = project_id or root.name
                 out.append(r)
     return out
 

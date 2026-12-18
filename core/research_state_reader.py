@@ -145,11 +145,36 @@ def read_for_state(state: Any, version: int | None = None) -> dict[str, Any]:
     }
 
 
-def judgment_from_row(version, protocol, row):
+def question_pins(metadata, row):
+    """Select the evidence seen by this question, including mixed-age rows."""
+    source = (metadata.get("question_pins") or {}).get(str(row.get("id")).strip(), metadata)
+    return {k: source[k] for k in ("file_evidence_pins", "artifact_evidence_pins") if k in source}
+
+
+def judgment_from_row(version, protocol, row, *, file_pins=None, artifact_pins=None):
     """The scientific owner's opinion, separate from a KB lifecycle decision."""
-    return {"version": version, "status": row.get("status"), "question": row.get("id"),
+    pins = [file_pins[ref.strip()] for ref in row.get("evidence") or []
+            if isinstance(ref, str) and ref.strip() in (file_pins or {})]
+    artifacts = [artifact_pins[ref.strip()] for ref in row.get("evidence") or []
+                 if isinstance(ref, str) and ref.strip() in (artifact_pins or {})]
+    from core.scientific_questions import FIELDS
+
+    # Ref -> hash preserves the linkage when two paths or spellings resolve to
+    # the same content. Independent replication is a separate scientific claim.
+    hashes = {}
+    for ref in row.get("evidence") or []:
+        if isinstance(ref, str):
+            key = ref.strip()
+            pin = (artifact_pins or {}).get(key) or (file_pins or {}).get(key)
+            if pin and pin.get("sha256"):
+                hashes[key] = pin["sha256"]
+    return {**{k: row[k] for k in FIELDS if row.get(k)},
+            **({"evidence_pins": hashes} if hashes else {}),
+            **({"file_pins": pins} if pins else {}),
+            **({"artifact_pins": artifacts} if artifacts else {}),
+            "version": version, "status": str(row.get("status") or "").strip().lower(), "question": row.get("id"),
             "protocol_version": protocol or {}, "proposition": row.get("proposition"),
-            "note": row.get("note"), "evidence": row.get("evidence") or [],
+            "note": row.get("note") or row.get("withdrawn_reason"), "evidence": row.get("evidence") or [],
             "scope_dimensions": row.get("scope_dimensions") or {}}
 
 
@@ -178,9 +203,15 @@ def current_claim_views(state, claims):
         for row in metadata.get("hypotheses") or []:
             if not isinstance(row, dict):
                 continue
-            key = (protocol.get("artifact_id"), None if protocol else scope, str(row.get("id")).upper())
+            qid = str(row.get("id")).strip().upper()
+            inventory = metadata.get("frozen_prereg_hypotheses")
+            bound = protocol and (inventory is None or qid in inventory)
+            key = (protocol.get("artifact_id") if bound else None, None if bound else scope, qid)
             if key in wanted:
-                decisions[key] = judgment_from_row(version, protocol, row)
+                pins = question_pins(metadata, row)
+                decisions[key] = judgment_from_row(
+                    version, protocol, row, file_pins=pins.get("file_evidence_pins"),
+                    artifact_pins=pins.get("artifact_evidence_pins"))
     views = []
     for claim in claims:
         key = (claim.get("prereg_artifact_id"), claim.get("working_study_scope"), str(claim.get("hypothesis_id")).upper())
@@ -193,13 +224,36 @@ def current_claim_views(state, claims):
             # A cached project-level opinion can be from an unmerged worktree.
             views.append({**claim, "status": "needs_review"} if projected else claim)
             continue
-        view = {**claim, "research_judgment": decision}
+        view = {**claim, "research_judgment": decision, "_judgment_current": True}
         if decision.get("proposition"):
             view["claim_text"] = decision["proposition"]
-        if decision.get("scope_dimensions"):
-            view["scope_dimensions"] = decision["scope_dimensions"]
-        if projected != decision and claim.get("status") == "validated":
-            view["status"] = "provisional"
+        # Empty conditions explicitly remove any earlier scope. Never fall
+        # back to stale conditions or an older forecast after a correction.
+        view["scope_dimensions"] = decision.get("scope_dimensions") or {}
+        from core.scientific_questions import prediction, substance
+        view["predicted_outcome"] = prediction(decision, str(view.get("claim_text") or ""))
+        if substance(projected or {}) != substance(decision):
+            if claim.get("status") == "validated":
+                view["status"] = "provisional"
+        else:
+            # A plan-only ledger save must not invalidate pending Curator
+            # work or add another scientific revision.
+            view["_judgment_version"] = projected["version"]
+            history = claim.get("review_history") or []
+            if history and history[-1].get("research_judgment"):
+                # Initial citations remain in history. The current comparison
+                # may use an entirely different set of measurements.
+                view["sources"] = history[-1].get("evidence_ids") or []
+        if decision.get("file_pins"):
+            from core.kb_file_evidence import file_is_current
+            if not all(file_is_current(state, pin) for pin in decision["file_pins"]):
+                view["restriction"] = "file_changed_or_unavailable"
+        if decision.get("artifact_pins"):
+            from core.kb_file_evidence import pinned_artifact_record
+            if not all(pinned_artifact_record(state, pin) for pin in decision["artifact_pins"]):
+                view["restriction"] = "artifact_changed_or_unavailable"
+        if decision["status"] in {"refuted", "withdrawn"}:
+            view.setdefault("restriction", "research_" + decision["status"])
         if decision["status"] == "withdrawn" or (decision["status"] != "supported" and claim.get("status") == "validated"):
             view["status"] = "needs_review"
         views.append(view)

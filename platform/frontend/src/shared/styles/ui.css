@@ -260,6 +260,16 @@
   max-width: 400px;
   pointer-events: none;
 }
+/* Keep incoming notices away from the chat input and its stop control. */
+body:has(.session-document-canvas .composer) .ui-toast-root {
+  top: var(--space-4);
+  bottom: auto;
+  max-width: min(400px, calc(100vw - 2 * var(--space-6)));
+  max-height: 40dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
 .ui-toast {
   display: flex;
   align-items: flex-start;
@@ -314,4 +324,3 @@
   cursor: pointer;
 }
 .ui-toast-action:hover { border-color: var(--color-fg-muted); }
-

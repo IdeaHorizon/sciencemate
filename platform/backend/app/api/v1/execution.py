@@ -31,6 +31,7 @@ from app.models.execution import (
     RunAttempt,
     RunStatus,
     SessionProjection,
+    ASSERTS_ACTIVE_WORK,
     CANCELLABLE_RUN_STATUSES,
     STREAM_TERMINAL_RUN_STATUSES,
 )
@@ -708,6 +709,37 @@ async def _iter_local_run_stream_frames(
                 yield normalize_transient(transient_queue.get_nowait())
 
             async with follower_sessions() as follower_db:
+                run_status = await follower_db.scalar(
+                    select(Run.status).where(
+                        Run.tenant_id == tenant_id,
+                        Run.id == run_id,
+                        Run.session_id == session_id,
+                    )
+                )
+                active_command = await follower_db.scalar(
+                    select(Command.id).where(
+                        Command.tenant_id == tenant_id,
+                        Command.run_id == run_id,
+                        # 「这条命令还没有结果」—— 读事实，不读状态词。
+                        Command.result.is_(None),
+                        Command.error.is_(None),
+                    )
+                )
+                # The event query includes the parent's direct children. Use
+                # the same relationship for liveness, even for opaque run IDs.
+                can_end = run_status in terminal_statuses and active_command is None
+                if can_end:
+                    active_child = await follower_db.scalar(
+                        select(Run.id).where(
+                            Run.tenant_id == tenant_id,
+                            Run.session_id == session_id,
+                            Run.parent_run_id == run_id,
+                            Run.status.in_(ASSERTS_ACTIVE_WORK),
+                        ).limit(1)
+                    )
+                    can_end = active_child is None
+                # Drain durable events after checking liveness so a child's
+                # final committed event cannot fall between these two reads.
                 events = list(
                     (
                         await follower_db.scalars(
@@ -730,22 +762,6 @@ async def _iter_local_run_stream_frames(
                         )
                     ).all()
                 )
-                run_status = await follower_db.scalar(
-                    select(Run.status).where(
-                        Run.tenant_id == tenant_id,
-                        Run.id == run_id,
-                        Run.session_id == session_id,
-                    )
-                )
-                active_command = await follower_db.scalar(
-                    select(Command.id).where(
-                        Command.tenant_id == tenant_id,
-                        Command.run_id == run_id,
-                        # 「这条命令还没有结果」—— 读事实，不读状态词。
-                        Command.result.is_(None),
-                        Command.error.is_(None),
-                    )
-                )
             for event in events:
                 cursor = event.sequence
                 payload = _event_response(event, lang).model_dump(
@@ -759,7 +775,7 @@ async def _iter_local_run_stream_frames(
             # Flush it before emitting the terminal boundary.
             while not transient_queue.empty():
                 yield normalize_transient(transient_queue.get_nowait())
-            if run_status in terminal_statuses and active_command is None:
+            if can_end:
                 yield "end", {
                     "runId": run_id,
                     "status": run_status,

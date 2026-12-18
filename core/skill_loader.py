@@ -28,6 +28,7 @@ SKILL.md 形态：
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -86,7 +87,7 @@ def parse_skill_md(text: str) -> tuple[dict, str]:
 def load_skill_from_folder(skill_dir: Path, *, origin: str = "framework") -> Skill | None:
     """从一个 skill folder 读 SKILL.md，构造 Skill 对象。
 
-    可见性完全由 origin 决定（看 Skill.origin docstring）—— **不需要额外字段**。
+    显式节点范围只能缩小 origin 的可见范围。
     找不到 SKILL.md 或 frontmatter 缺 name → 返回 None + log warning。
     """
     skill_md = skill_dir / "SKILL.md"
@@ -99,7 +100,24 @@ def load_skill_from_folder(skill_dir: Path, *, origin: str = "framework") -> Ski
         log.warning("读 %s 失败：%s", skill_md, e)
         return None
 
+    # The old accept path discarded node constraints and silently promoted
+    # project candidates to the whole organization. Keep the files for review
+    # but do not grant access from a historical "validated" label.
+    if origin == "imported" and re.search(r"<!--\s*accepted from proposal\s+", text):
+        log.warning("Legacy project skill requires owner review at %s", skill_dir)
+        return None
+    return skill_from_text(text, skill_dir, origin=origin)
+
+
+def skill_from_text(text: str, skill_dir: Path, *, origin: str,
+                    verified_files: dict[str, bytes] | None = None,
+                    revision: str | None = None) -> Skill | None:
+    """A verified bundle must be parsed from checked bytes, not re-opened by path."""
     fm, body = parse_skill_md(text)
+    node_list = _as_list(fm.get("applies_to_nodes"))
+    if not all(isinstance(node, str) and node.strip() for node in node_list):
+        log.warning("Invalid skill node filter at %s", skill_dir)
+        return None
     name = fm.get("name") or skill_dir.name   # fallback：用文件夹名
     if not name:
         log.warning("跳过 %s：frontmatter 缺 name 且文件夹名空", skill_dir)
@@ -109,16 +127,25 @@ def load_skill_from_folder(skill_dir: Path, *, origin: str = "framework") -> Ski
     if not description:
         log.warning("Skill %r 缺 description（推荐补一行）", name)
 
-    # 扫 assets
-    assets: list[str] = []
-    for sub in _ASSET_SUBDIRS:
-        sub_dir = skill_dir / sub
-        if sub_dir.is_dir():
-            for f in sorted(sub_dir.rglob("*")):
-                if f.is_file() and not f.name.startswith("."):
-                    assets.append(f.relative_to(skill_dir).as_posix())
-
+    if verified_files is None:
+        assets, content_hash = [], hashlib.sha256(text.encode())
+        for sub in _ASSET_SUBDIRS:
+            for asset in sorted((skill_dir / sub).rglob("*")):
+                if not asset.is_file() or asset.name.startswith("."):
+                    continue
+                if not asset.resolve().is_relative_to(skill_dir.resolve()):
+                    log.warning("Skill asset outside bundle at %s", skill_dir)
+                    return None
+                rel = asset.relative_to(skill_dir).as_posix()
+                assets.append(rel)
+                content_hash.update(rel.encode() + b"\0" + hashlib.sha256(asset.read_bytes()).digest())
+        revision = content_hash.hexdigest()
+    else:
+        assets = sorted(set(verified_files) - {"SKILL.md"})
     return Skill(
+        verified_assets=verified_files,
+        revision=revision or "",
+        applies_to_nodes=node_list,
         name=str(name),
         description=description,
         body_markdown=body.strip(),
@@ -126,8 +153,9 @@ def load_skill_from_folder(skill_dir: Path, *, origin: str = "framework") -> Ski
         tools_used=_as_list(fm.get("tools_used")),
         expected_outcome=str(fm.get("expected_outcome") or "").strip(),
         relevant_concepts=_as_list(fm.get("relevant_concepts")),
-        status=str(fm.get("status") or "validated"),
-        always_load=bool(fm.get("always_load") or False),
+        status=("proposed" if origin == "library" and fm.get("status") != "deprecated"
+                else str(fm.get("status") or "validated")),
+        always_load=bool(fm.get("always_load")) and (origin == "framework" or origin.startswith("node:")),
         origin=origin,
         source_dir=str(skill_dir),
         assets=assets,
@@ -168,7 +196,7 @@ def load_skills_in_dir(parent_dir: Path, *, origin: str) -> int:
 def load_all_skills(framework_root: Path | None = None) -> dict[str, int]:
     """扫所有 skill 来源并加载进 registry。
 
-    顺序（按 register 覆盖优先级倒序写：后注册的覆盖前面的同名）：
+    不同来源的同名技能独立注册，按限定 ID 读取。
       1. shared/skills/*/SKILL.md          → origin=framework
       2. nodes/*/skills/*/SKILL.md         → origin=node:<name>
       3. $HARNESS_FRAMEWORK_ORG_HOME 或 $HARNESS_FRAMEWORK_HOME/org/skills/*/SKILL.md

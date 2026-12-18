@@ -29,6 +29,7 @@ from pydantic import BaseModel
 from app.auth import get_current_user
 from app.models.user import User
 from app.services import harness_kb
+from app.services.knowledge_context import KnowledgeContext, optional_read_context, review_context
 from app.services.user_interface import Language, language_on_screen, say
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,7 @@ class ConceptResponse(BaseModel):
     claim_count: int
     project_usage_count: int
     aliases: list[str] = []
+    restriction: str | None = None
     last_refined_at: datetime | None
 
 
@@ -55,6 +57,9 @@ class ClaimResponse(BaseModel):
     confidence: str
     artifact_id: str
     is_verified: bool
+    research_judgment: dict | None = None
+    restriction: str | None = None
+    restricted_by: list[str] | None = None
     concept_ids: list[str] | None
     conditions: dict | None
     status: str = "active"
@@ -95,7 +100,8 @@ def _as_concept(record: dict[str, Any]) -> ConceptResponse:
         canonical_name=str(record.get("canonical_name") or ""),
         concept_type=str(record.get("concept_type") or "unknown"),
         short_definition=record.get("description"),
-        living_summary=derived.get("living_summary"),
+        living_summary=None if record.get("restriction") else derived.get("living_summary"),
+        restriction=record.get("restriction"),
         source_count=len(record.get("sources") or []),
         claim_count=len(record.get("claim_ids") or []),
         project_usage_count=int(derived.get("project_usage_count") or 0),
@@ -125,7 +131,10 @@ def _as_claim(record: dict[str, Any]) -> ClaimResponse:
         confidence=confidence,
         artifact_id=str(record.get("origin_artifact_id") or ""),
         # 「已核验」在 harness 里是 claim 生命周期状态，不是一个独立布尔。
-        is_verified=status in ("supported", "verified"),
+        is_verified=not record.get("restriction") and status in ("supported", "verified", "validated"),
+        research_judgment=record.get("research_judgment"),
+        restriction=record.get("restriction"),
+        restricted_by=record.get("restricted_by"),
         concept_ids=[str(c) for c in (record.get("concept_ids") or [])] or None,
         conditions=record.get("scope_dimensions") or None,
         status=status,
@@ -153,9 +162,9 @@ def _as_synthesis(record: dict[str, Any]) -> SynthesisResponse:
 def _as_proposal(record: dict[str, Any]) -> ProposalResponse:
     return ProposalResponse(
         id=str(record.get("id") or ""),
-        proposed_content=str(record.get("content") or record.get("text") or ""),
+        proposed_content=str(record.get("content") or record.get("text") or record.get("proposed_action") or ""),
         proposed_layer=str(record.get("scope") or record.get("layer") or "project"),
-        proposed_type=str(record.get("kind") or record.get("type") or "memory"),
+        proposed_type=str(record.get("proposal_type") or record.get("kind") or record.get("type") or "memory"),
         proposed_confidence=str(record.get("confidence") or "medium"),
         proposed_topic=record.get("topic"),
         reasoning=record.get("reasoning") or record.get("rationale"),
@@ -166,6 +175,12 @@ def _as_proposal(record: dict[str, Any]) -> ProposalResponse:
     )
 
 
+async def _records(user: User, ctx: KnowledgeContext | None, entity: str, limit: int = 500):
+    if ctx is None:
+        return []
+    return await harness_kb.query(user, ctx.project_id, entity, context=ctx, limit=limit)
+
+
 # ── Concepts ───────────────────────────────────────────────────────────────
 
 @router.get("/concepts", response_model=list[ConceptResponse])
@@ -174,10 +189,10 @@ async def list_concepts(
     concept_type: str | None = Query(None),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    project_id: str | None = Query(None),
+    ctx: KnowledgeContext | None = Depends(optional_read_context),
     user: User = Depends(get_current_user),
 ):
-    concepts = await harness_kb.query(user, project_id or "", "concepts", limit=500)
+    concepts = await _records(user, ctx, "concepts")
     if query:
         needle = query.lower()
         concepts = [
@@ -196,11 +211,11 @@ async def list_concepts(
 @router.get("/concepts/{concept_id}", response_model=ConceptResponse)
 async def get_concept(
     concept_id: str,
-    project_id: str | None = Query(None),
+    ctx: KnowledgeContext | None = Depends(optional_read_context),
     user: User = Depends(get_current_user),
     lang: Language = Depends(language_on_screen),
 ):
-    matches = await harness_kb.query(user, project_id or "", "concepts", limit=500)
+    matches = await _records(user, ctx, "concepts")
     record = next((c for c in matches if c.get("id") == concept_id), None)
     if record is None:
         raise HTTPException(404, say({"zh": "找不到这个概念", "en": "Concept not found"}, lang))
@@ -211,10 +226,10 @@ async def get_concept(
 async def get_concept_claims(
     concept_id: str,
     limit: int = Query(50, ge=1, le=200),
-    project_id: str | None = Query(None),
+    ctx: KnowledgeContext | None = Depends(optional_read_context),
     user: User = Depends(get_current_user),
 ):
-    claims = await harness_kb.query(user, project_id or "", "claims", limit=500)
+    claims = await _records(user, ctx, "claims")
     linked = [c for c in claims if concept_id in (c.get("concept_ids") or [])]
     return [_as_claim(c) for c in linked[:limit]]
 
@@ -226,10 +241,10 @@ async def list_claims(
     status: str | None = Query(None),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    project_id: str | None = Query(None),
+    ctx: KnowledgeContext | None = Depends(optional_read_context),
     user: User = Depends(get_current_user),
 ):
-    claims = await harness_kb.query(user, project_id or "", "claims", limit=500)
+    claims = await _records(user, ctx, "claims")
     claims.sort(key=lambda c: str(c.get("created_at") or ""), reverse=True)
     # synthesis 有自己的视图，别在 claim 列表里重复出现。
     claims = [c for c in claims if c.get("claim_type") != "synthesis"]
@@ -245,11 +260,11 @@ async def list_syntheses(
     status: str | None = Query(None),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    project_id: str | None = Query(None),
+    ctx: KnowledgeContext | None = Depends(optional_read_context),
     user: User = Depends(get_current_user),
 ):
     """harness 把 synthesis 折进 claims，用 `claim_type` 区分（见 kb_schema）。"""
-    everything = await harness_kb.query(user, project_id or "", "claims", limit=500)
+    everything = await _records(user, ctx, "claims")
     everything.sort(key=lambda c: str(c.get("created_at") or ""), reverse=True)
     items = [c for c in everything if c.get("claim_type") == "synthesis"]
     if status:
@@ -263,46 +278,44 @@ async def list_syntheses(
 async def list_proposals(
     status: str | None = Query("pending"),
     limit: int = Query(50, ge=1, le=200),
-    project_id: str | None = Query(None),
+    ctx: KnowledgeContext | None = Depends(optional_read_context),
     user: User = Depends(get_current_user),
 ):
-    proposals = await harness_kb.query(user, project_id or "", "proposals", limit=limit)
+    proposals = await _records(user, ctx, "proposals", limit=limit)
     return [_as_proposal(p) for p in proposals[:limit]]
 
 
 @router.post("/proposals/{proposal_id}/approve")
 async def approve_proposal(
     proposal_id: str,
-    project_id: str = Query(...),
+    ctx: KnowledgeContext = Depends(review_context),
     reasoning: str = Query(..., min_length=5),
     user: User = Depends(get_current_user),
     lang: Language = Depends(language_on_screen),
 ):
     """Accept a curator proposal — through the harness's own `resolve_proposal`.
 
-    Not a status flip: accepting can have side effects the harness owns (a
-    skill candidate writes `org/skills/<name>/SKILL.md`), and the reasoning is
-    what keeps the queue auditable.  Same path the agent takes.
+    The harness records the reviewer and reason in the authorized workspace.
     """
-    return await _resolve(user, project_id, proposal_id, "accepted", reasoning, lang)
+    return await _resolve(user, ctx, proposal_id, "accepted", reasoning, lang)
 
 
 @router.post("/proposals/{proposal_id}/reject")
 async def reject_proposal(
     proposal_id: str,
-    project_id: str = Query(...),
+    ctx: KnowledgeContext = Depends(review_context),
     reasoning: str = Query(..., min_length=5),
     user: User = Depends(get_current_user),
     lang: Language = Depends(language_on_screen),
 ):
-    return await _resolve(user, project_id, proposal_id, "rejected", reasoning, lang)
+    return await _resolve(user, ctx, proposal_id, "rejected", reasoning, lang)
 
 
-async def _resolve(user: User, project_id: str, proposal_id: str,
+async def _resolve(user: User, ctx: KnowledgeContext, proposal_id: str,
                    decision: str, reasoning: str, lang: Language) -> dict[str, Any]:
     try:
         return await harness_kb.resolve_proposal(
-            user, project_id, proposal_id, decision=decision, reasoning=reasoning
+            user, ctx.project_id, proposal_id, context=ctx, decision=decision, reasoning=reasoning
         )
     except harness_kb.HarnessKBError as exc:
         # 把 harness 的拒绝原样透出去（"已经处理过了" / "理由太短"），别翻译成

@@ -554,6 +554,11 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
         # 宪法：用户所立，权威最高，排在被模型改写过的任何状态之前。
         constitution = constitution_block(state) or ""
         state.hook_state["_memory_constitution_text"] = constitution
+        if harness.node_type == "_orchestrator" and state.project_worktree and state.hook_state.get("human_intake_ref"):
+            sections.append(
+                "本轮个人设置、项目设置及有效规则已随系统输入提供。若没有列出适用约定，按本次请求完成，"
+                "不要补造默认值。仅为确认现行约定无需重复查找。")
+            _mark("memory_scope")
         if constitution:
             sections.append(constitution)
             _mark("memory_constitution")
@@ -898,17 +903,16 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
     # 段 3.5：相关 KB 内容（**总是注入** —— 除非显式 kb_query='_disable'）
     # KB 不是 opt-in：项目级知识是所有节点的共享前提。
     if not scoped_document and harness.kb_query != "_disable":
-        effective_query = (
-            harness.kb_query.strip()
-            if harness.kb_query
-            else _derive_kb_query(
-                harness,
-                node_inputs,
-            )
-        )
-        kb_hits = _search_kb_for_context(state, effective_query)
-        kb_totals = _kb_totals(state)
-        any_kb_data = any(kb_totals.values())
+        # Prefer the concrete decision over a node's generic default query.
+        task = next((v.strip() for k in ("research_question", "task", "query")
+                     if isinstance(v := (node_inputs or {}).get(k), str) and v.strip()), "")
+        effective_query = task[:300] or (harness.kb_query or "").strip() or _derive_kb_query(harness, node_inputs)
+        from core.knowledge_retrieval import read_scope
+        corrections = []
+        kb_read = read_scope(state)
+        kb_hits = _search_kb_for_context(kb_read, effective_query, corrections=corrections)
+        kb_totals = _kb_totals(kb_read)
+        any_kb_data = any(kb_totals.values()) or bool(corrections)
         any_hit = any(kb_hits.values())
 
         if any_kb_data:
@@ -916,6 +920,8 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
             # ── Phase D（v0.3.2+）启发式注入头：让 LLM 知道 KB 是参考不是 ground truth ──
             sections.append("## 项目 KB 状态（💡 历史记录参考，**不是 ground truth**）")
             for entity, health in (state.hook_state.get("_knowledge_retrieval") or {}).items():
+                if health.get("semantic") == "partial":
+                    sections.append(f"{entity} 部分范围缺少可靠语义索引，已保留词项检索。")
                 if health.get("semantic") == "unavailable":
                     sections.append(f"{entity} 当前使用词项检索，语义检索不可用；零命中不代表没有相关知识。")
             # v3：4 个 entity；claim_type 内含 hypothesis/synthesis/question/etc 子类
@@ -946,6 +952,13 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
                 "- 看到 ⚠️ disputed 标的 claim → 这是 active controversy，不是定论\n"
                 "- 看到 superseded 标的 claim → 跳到 `superseded_by` 指的新版"
             )
+            if corrections:
+                from shared.lib.external_content import record_view, render_frame
+                from core.knowledge_retrieval import judgment_label
+                sections.append("### 已反驳或撤回的研究判断，仅用于纠错，禁止作为正向依据")
+                sections.append(render_frame(
+                    "\n".join(f"- {r.get('id')} {judgment_label(r)}" for r in corrections), via="kb",
+                    witnesses=[(r.get("id"), record_view(r)) for r in corrections]))
             if any_hit:
                 # 条目正文可能来自外部（文献转述、晋升上来的 org 卡）—— 进 prompt 只许
                 # 走数据框，入库见证一并呈现（#730）。
@@ -963,7 +976,7 @@ def _build_user_prompt(harness: NodeHarness, state: State, node_inputs: dict) ->
                     "\n\n".join(hit_lines), via="kb",
                     witnesses=[(r.get("id"), record_view(r))
                                for records in kb_hits.values() for r in records]))
-            else:
+            elif not corrections:
                 sections.append(
                     f"（用 query={effective_query!r} 没命中，但 KB 里有上面提到的"
                     f"那些条目。你可以用别的 query 再查。）"
@@ -1047,22 +1060,33 @@ _CLAIM_TYPE_PRIORITY: dict[str, int] = {
 }
 
 
-def _search_kb_for_context(state: State, query: str) -> dict[str, list[dict]]:
+def _search_kb_for_context(state: State, query: str, *, corrections=None) -> dict[str, list[dict]]:
     """Use the same retrieval/health contract as tools and experience recall."""
     from core.knowledge_retrieval import retrieve
 
-    return {entity: retrieve(state, entity, query, limit=cap)["records"]
-            for entity, cap in _FORCED_INJECT_ENTITIES.items()}
+    hits = {}
+    # Bound the actual text, without dropping restrictions from a partial row.
+    remaining = 4000
+    for entity, cap in _FORCED_INJECT_ENTITIES.items():
+        result = retrieve(state, entity, query, limit=cap)
+        if corrections is not None:
+            corrections.extend(result["corrections"])
+        hits[entity] = []
+        for row in result["records"]:
+            cost = len(_format_kb_entry_rich(entity, row).encode())
+            if cost <= remaining:
+                hits[entity].append(row)
+                remaining -= cost
+    return hits
 
 
 def _kb_totals(state: State) -> dict[str, int | dict]:
     """v3 4 entity 的总数 + claims 按 claim_type 分布。"""
+    from core.knowledge_retrieval import is_current, read_scope
+    state = read_scope(state)
     totals: dict[str, int | dict] = {}
     for entity in ("concepts", "claims", "experiments", "chunks"):
-        recs = state.list_kb(entity)
-        invalid = _INVALID_STATUSES_INJECT.get(entity, set())
-        if invalid:
-            recs = [r for r in recs if r.get("status") not in invalid]
+        recs = [r for r in state.views(entity) if is_current(r)]
         totals[entity] = len(recs)
         if entity == "claims":
             from collections import Counter
@@ -1094,13 +1118,15 @@ def _format_kb_entry_rich(entity: str, r: dict) -> str:
         repl = r.get("replication_count", 0)
         conf = r.get("confidence", 0.5)
         labels = [
-            f"status={status}",
+            f"lifecycle={status}",
+            "review only until scope and computation checked",
             f"cited_sources={cited}",
             f"revision={r.get('revision', 0)}",
         ]
         if repl > 0:
             labels.append(f"replications={repl}")
-        labels.append(f"conf={conf}")
+        if conf != 0.5:
+            labels.append(f"conf={conf}")
         # 争议 / 过期标记
         rh = r.get("review_history") or []
         flips = sum(1 for e in rh if e.get("from_status") != e.get("to_status"))
@@ -1109,10 +1135,14 @@ def _format_kb_entry_rich(entity: str, r: dict) -> str:
         if r.get("superseded_by"):
             labels.append(f"⬆ superseded_by={r['superseded_by']}")
 
+        label = "question" if r.get("research_judgment") else "text"
         lines = [
             f"- `{rid}` [{ct}, {', '.join(labels)}]",
-            f"  text: {(r.get('claim_text') or '')[:160]}",
+            f"  {label}: {(r.get('claim_text') or '')[:160]}",
         ]
+        from core.knowledge_retrieval import judgment_label
+        if current := judgment_label(r):
+            lines.append(f"  {current}")
         scope_dims = r.get("scope_dimensions") or {}
         if scope_dims:
             import json
@@ -1137,7 +1167,8 @@ def _format_kb_entry_rich(entity: str, r: dict) -> str:
                 op = fc_struct.get("comparison") or fc_struct.get("op", "?")
                 th = fc_struct.get("threshold", "?")
                 lines.append(f"  falsification: {m} {op} {th}")
-            pred = r.get("predicted_outcome")
+            from core.scientific_questions import prediction
+            pred = prediction(r, str(r.get("claim_text") or ""))
             if pred:
                 lines.append(f"  predicted: {pred[:150]}")
         return "\n".join(lines)

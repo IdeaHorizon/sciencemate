@@ -292,15 +292,20 @@ def record_return(state, receipt):
         receipt = {**receipt, **{k: fact[k] for k in (
             "test_id", "task_key", "task_instance_uuid", "task_contract_digest", "proposal",
             "workflow", "prereg", "declaration", "question_ids")}, **result}
-        if receipt["child_status"] != "completed":
-            receipt.update(conformance="missing", reason="Execution did not complete")
+        if result.get("input_integrity"):
+            receipt.update(conformance="missing")
+        elif receipt["child_status"] != "completed":
+            detail = result.get("reason") or ""
+            receipt.update(conformance="missing",
+                           reason=f"Execution did not complete. {detail}"[:350])
         elif not _pins_current(state, receipt) or receipt["unversioned_artifact_ids"]:
             receipt.update(conformance="missing", reason="Versioned output unavailable or changed")
         receipt["evidence_use"] = "verified_measurement" if receipt["conformance"] == "passed" else "diagnostic"
         fact["receipt"] = receipt
         _save(state, fact)
     state.append_transcript("study_returned", owed_by="analysis", **{k: receipt[k] for k in
-        ("dispatch_id", "child_run_id", "test_id", "task_key", "conformance", "reason", "evidence_use")})
+        ("dispatch_id", "child_run_id", "test_id", "task_key", "conformance", "reason",
+         "evidence_use", "input_integrity") if k in receipt})
     return receipt
 
 
@@ -386,5 +391,5 @@ def review_bindings(state):
         "dispatch_id", "test_id", "task_contract_digest", "question_ids", "declaration", "goal_digest",
         "returned_artifacts", "assessment", "action", "decision_history", "sources_current", "evidence_use",
         "goal_sources", "data_version", "data_sha256", "comparison", "max_remedies",
-        "conformance", "reason", "observations", "exhausted")}
+        "conformance", "reason", "observations", "exhausted", "input_integrity")}
         for row in study_status(state)]

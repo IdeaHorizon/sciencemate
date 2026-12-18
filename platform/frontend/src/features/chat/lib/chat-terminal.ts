@@ -102,7 +102,7 @@ function normalizeOption(value: unknown, index: number): ChatPauseOption | null 
 
 function pauseKind(pause: Record<string, unknown> | null, metadata: Record<string, unknown> | null): ChatPause["kind"] {
   const value = stringValue(pause?.pause_kind, pause?.type, pause?.kind, metadata?.type, metadata?.kind);
-  if (value === "highrisk_confirm" || value === "permission") return "permission";
+  if (value === "highrisk_confirm" || value === "capability_grant" || value === "permission") return "permission";
   if (value === "decision_package" || value === "decision") return "decision";
   return "human_input";
 }

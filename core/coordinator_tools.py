@@ -7,11 +7,21 @@ GROUPS = {
     "workspace": {"inspect_environment", "search_files", "execute_python", "extract_material"},
     "sources": {"web_fetch", "list_artifacts", "read_artifact", "import_artifact", "save_artifact", "freeze_artifact"},
     "project": {"query_project_status", "task", "write_scratchpad", "concede_obligation", "run_nodes_parallel"},
-    "knowledge": {"search_kb", "propose_org_correction", "list_proposals", "resolve_proposal", "curator_audit"},
+    "knowledge": {"search_kb", "research_learning", "propose_org_correction", "list_proposals", "resolve_proposal", "curator_audit"},
     "memory": {"load_skill", "memory_write", "memory_note", "memory_recall", "read_profile", "propose_profile_update"},
     "consult": {"consult_other_model"},
     "connections": {"resource"},
 }
+
+
+def mount_for_request(state, message: str) -> None:
+    """Expose relevant capabilities on the first call of a real human turn."""
+    from core.memory_intent import memory_requested
+
+    if memory_requested(message):
+        groups = state.hook_state.setdefault("_coordinator_tool_groups", [])
+        if "memory" not in groups:
+            groups.append("memory")
 
 
 def _brief_inputs(fields):
@@ -22,6 +32,7 @@ def _brief_inputs(fields):
         "properties": {
             "reconsider_direction": fields["reconsider_direction"],
             "complete_manuscript": {"type": "boolean", "description": "Writing owns the whole article and revisions."},
+            "revision_items": fields["revision_items"],
             "material_paths": {"type": "array", "items": {"type": "string"},
                                "description": "Evidence and supporting files, including contrary results."},
             "edit_target": {"type": "string", "description": (

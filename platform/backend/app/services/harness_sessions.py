@@ -923,7 +923,9 @@ async def reattach_session(
     return session
 
 
-async def _replay_worker_events(db: AsyncSession, *, run: Run, owner_user_id: str) -> None:
+async def _replay_worker_events(
+    db: AsyncSession, *, run: Run, owner_user_id: str, terminal_result: dict | None = None,
+) -> None:
     """把这条 run 在"后端不在"那段时间里产生的持久事实补进库（P0-3）。
 
     补齐是**幂等**的（水位现算），所以这里不需要判断"到底断了多久" ——
@@ -971,6 +973,11 @@ async def _replay_worker_events(db: AsyncSession, *, run: Run, owner_user_id: st
             run.id, report.ingested, report.already_known, report.malformed, report.failed,
         )
     if report.failed:
+        # A matching worker result is independent proof of cancellation.
+        # Missing history must never promote a run to successful completion.
+        if terminal_result is not None and terminal_result.get("status") == "cancelled":
+            terminal_result["_transcript_incomplete"] = True
+            return
         raise HarnessSessionError(
             "The execution history still contains an uncommitted source record",
             code="harness_transcript_ingest_failed", error_type="TranscriptIngestError",
@@ -1644,7 +1651,19 @@ class _ProjectHarnessSession:
         include_binding: bool = True,
     ) -> dict:
         if not self.alive or not getattr(self.channel, "usable", False):
-            raise await self._closed_control_error()
+            error = await self._closed_control_error()
+            # This is the only boundary where we know no write was attempted.
+            # A send error or a lost reply may follow a successful delivery.
+            if (error.details.get("worker_alive") and conversation
+                    and payload.get("op") in {"turn", "run_unattended"}
+                    and not payload.get("system_continuation")
+                    and str(payload.get("message") or "").strip()):
+                raise HarnessSessionError(
+                    "The control connection closed before this message could be sent",
+                    code="harness_message_not_sent",
+                    details={**error.details, "request_dispatched": False},
+                ) from error
+            raise error
         request_id = str(payload["request_id"])
         # 授权范围与派活方绑定是**会话属性**，不是某个 op 的参数 —— 所以在唯一
         # 的收发口上挂，而不是让每个 op 各自记得带。
@@ -1785,6 +1804,10 @@ class _ProjectHarnessSession:
                 if event.get("type") in terminal_types:
                     failure = self._ingest_errors.get(str(event.get("request_id") or ""))
                     if failure:
+                        data = event.get("data")
+                        if (conversation and event.get("type") == "result"
+                                and isinstance(data, dict) and data.get("status") == "cancelled"):
+                            return {**event, "data": {**data, "_transcript_incomplete": True}}
                         raise HarnessSessionError(
                             "The worker replied, but a transcript record could not be ingested. "
                             "Inspect this session's existing execution before retrying; the control "
@@ -2175,6 +2198,8 @@ class _ProjectHarnessSession:
         binding: AppRunBinding,
         answer: str,
         choice: dict | None = None,
+        text_offer_id: str | None = None,
+        interface_language: str = "zh",
         review_pending: PendingReview | None = None,
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
@@ -2182,7 +2207,7 @@ class _ProjectHarnessSession:
         # 占用由调用方的 `claim()` 持有 —— 同 turn：取得和释放在一个 with 里，
         # 这里不再自己加锁，也没有标志要清。
         if review_pending is not None and (
-            answer or choice is not None or self.pending_review() != review_pending
+            answer or choice is not None or text_offer_id or self.pending_review() != review_pending
         ):
             raise HarnessSessionStaleError(
                 "The original pause or its approval settings have changed", code="review_superseded"
@@ -2196,8 +2221,10 @@ class _ProjectHarnessSession:
             raise HarnessSessionStaleError(
                 "No addressable live pause is bound to this user, conversation, and Run"
             )
-        answered = str((choice or {}).get("offer_id") or "").strip()
-        if answered and self.offer_id and answered != self.offer_id:
+        # Recheck after acquiring the worker claim. Its pause may have
+        # changed since HTTP admission even if the same run is still alive.
+        answered = text_offer_id or str((choice or {}).get("offer_id") or "").strip()
+        if answered and answered != self.offer_id:
             if answered in self.expired_offer_ids:
                 raise HarnessApprovalExpiredError(answered=answered, live=self.offer_id)
             raise HarnessAnswerSupersededError(answered=answered, live=self.offer_id)
@@ -2213,11 +2240,13 @@ class _ProjectHarnessSession:
                     "request_id": f"answer-{uuid4().hex}",
                     "pause_id": consumed[0],
                     "answer": answer,
+                    "interface_language": interface_language,
                     **({"review_pending": True} if review_pending is not None else {}),
                     # 人点的那个按钮的**身份**。带上它，harness 侧判定答复是一次
                     # 集合成员检查；不带才回落到按文案解析 —— 而文案解析正是
                     # 2026-08-19 静默丢弃人工授权的那条路。
                     **({"choice": choice} if choice else {}),
+                    **({"text_offer_id": text_offer_id} if text_offer_id else {}),
                 },
                 terminal_types={"result"},
                 on_progress=on_progress,
@@ -3186,6 +3215,8 @@ class HarnessSessionManager:
         session_id: str,
         answer: str,
         choice: dict | None = None,
+        text_offer_id: str | None = None,
+        interface_language: str = "zh",
         review_pending: PendingReview | None = None,
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
@@ -3232,6 +3263,8 @@ class HarnessSessionManager:
                 ),
                 answer=answer,
                 choice=choice,
+                interface_language=interface_language,
+                **({"text_offer_id": text_offer_id} if text_offer_id else {}),
                 **({"review_pending": review_pending} if review_pending is not None else {}),
                 on_progress=on_progress,
                 on_protocol_event=on_protocol_event,

@@ -39,6 +39,8 @@ class KBSearchRequest(BaseModel):
     """Hybrid search: vector similarity + keyword + quality weighting."""
     query: str
     project_id: str | None = None
+    session_id: str | None = None
+    workspace_id: str | None = None
     scope: KBScope | None = None
     quality_tiers: list[QualityTier] | None = None
     tags: list[str] | None = None

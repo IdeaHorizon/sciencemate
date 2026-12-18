@@ -10,8 +10,10 @@ import type { InstructionFile, SessionInstructions } from "../types";
  */
 export const instructionsClient = {
   readPersonal: (): Promise<InstructionFile> => api.readInstructionFile("/me/instructions"),
-  writePersonal: (content: string): Promise<InstructionFile> =>
-    api.writeInstructionFile("/me/instructions", content),
+  writePersonal: (content: string, expected?: string): Promise<InstructionFile> =>
+    api.writeInstructionFile("/me/instructions", content, expected),
+  reviewPersonal: (id: string, digest: string, accept: boolean) =>
+    api.reviewPersonalDraft(id, digest, accept),
   readProject: (projectId: string): Promise<InstructionFile> =>
     api.readInstructionFile(`/projects/${encodeURIComponent(projectId)}/instructions`),
   writeProject: (projectId: string, content: string): Promise<InstructionFile> =>

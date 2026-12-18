@@ -77,6 +77,3 @@ PER_SOURCE_LIMITS = {
     "openalex": 200,
     "google_scholar": 100,
 }
-
-# S2 限流时 CrossRef 的补偿倍数
-S2_FALLBACK_CROSSREF_MULTIPLIER = 3

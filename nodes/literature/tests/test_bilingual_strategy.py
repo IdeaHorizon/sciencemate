@@ -8,6 +8,74 @@ def concept(zh, en):
     return {'zh': [zh], 'en': [en]}
 
 
+@pytest.mark.parametrize("question,either", [
+    ("combining machine unlearning with pruning or quantization of large language models", True),
+    ("large language models: machine unlearning with either quantisation or pruning", True),
+    ("大语言模型的机器遗忘与剪枝或者量化相结合", True),
+    ("large language models: machine unlearning with both pruning and quantization", False),
+    ("大语言模型机器遗忘，要求同时剪枝和量化", False),
+])
+def test_user_alternatives_survive_focused_promotion(monkeypatch, question, either):
+    from nodes.literature.tools.academic_admission import assess_concepts
+
+    def call(system, user, *, diagnostics, **kwargs):
+        diagnostics.update(status="ok", finish_reason="stop")
+        # Focused promotion used to require the additional method even for OR.
+        core = [concept("机器遗忘", "machine unlearning"),
+                concept("剪枝", "pruning"), concept("大语言模型", "large language models")]
+        core[0]["en"].append("model unlearning")
+        # The planner may use US spelling even when the user used British English.
+        extra = {"zh": ["量化"], "en": ["quantization"]}
+        return json.dumps({"core_concepts": [
+            {**c, "role": "method" if i == 1 else "subject", "background_optional": False}
+            for i, c in enumerate(core)], "search_groups": [{"additional_concepts": [extra]}]})
+
+    monkeypatch.setattr(sg, "_call_llm", call)
+    plan, diag = bs.generate(question)
+    assert diag["translation_valid"]
+    assert plan["english_query"].count(" AND ") == (2 if either else 3)
+    assert plan["bilingual_queries"][0]["zh"].count(" * ") == (2 if either else 3)
+    if "quantisation" in question:
+        assert "quantisation" in plan["english_query"] and "quantization" in plan["english_query"]
+    for method in ("pruning", "quantization", "quantisation"):
+        title = "Large language model unlearning through selective " + method
+        assert assess_concepts({"title": title}, plan)["tier"] == ("direct" if either else "excluded")
+    assert assess_concepts({"title": "Large language model unlearning through pruning and quantization"},
+                           plan)["tier"] == "direct"
+    assert assess_concepts({"title": "Large language model pruning and quantization"}, plan)["tier"] == "excluded"
+
+
+@pytest.mark.parametrize("user,generated", [("characterisation", "characterization"),
+                                            ("characterization", "characterisation")])
+def test_scientific_spellings_preserve_the_operator_and_never_relax_another_facet(user, generated):
+    from nodes.literature.tools.academic_admission import assess_concepts
+
+    data = {"core_concepts": [concept("聚合物", "polymer"), concept("表征", generated),
+                              concept("制备", "synthesis")], "search_groups": [{}]}
+    for form, size in [("either {} or synthesis", 2), ("both {} and synthesis", 3)]:
+        plan = bs.compile_plan(json.dumps(data), "polymer " + form.format(user))
+        assert len(plan["concept_groups"]) == size
+        for spelling in (user, generated):
+            assert spelling in plan["english_query"]
+            assert assess_concepts({"title": "Polymer " + spelling}, plan)["tier"] == (
+                "direct" if size == 2 else "excluded")
+            assert assess_concepts({"title": spelling + " and synthesis"}, plan)["tier"] == "excluded"
+        assert assess_concepts({"title": "Polymer synthesis and " + user}, plan)["tier"] == "direct"
+        assert assess_concepts({"title": "Polymer characteristics"}, plan)["tier"] == "excluded"
+    merged = {"en": [generated, "synthesis"], "zh": ["表征", "制备"]}
+    with pytest.raises(ValueError, match="independent_terms_merged"):
+        bs._check_source_alternatives(merged, "both " + user + " and synthesis", "core")
+
+
+@pytest.mark.parametrize("question", ["Use both diffusion and convection in the model",
+                                      "模型必须同时考虑扩散和对流"])
+def test_repair_must_split_both_even_if_planner_called_them_synonyms(question):
+    data = {"core_concepts": [{"zh": ["扩散", "对流"], "en": ["diffusion", "convection"]}],
+            "search_groups": [{}]}
+    with pytest.raises(ValueError, match="independent_terms"):
+        bs.compile_plan(json.dumps(data), question)
+
+
 def umbrella_plan():
     return {'retrieval_mode': 'focused', 'core_concepts': [
         {**concept('先进材料', 'advanced materials'), 'role': 'subject',

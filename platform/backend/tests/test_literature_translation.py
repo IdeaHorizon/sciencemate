@@ -62,6 +62,11 @@ async def test_api_passes_feed_summary_option_to_runtime(monkeypatch):
     payload = LiteratureTranslateIn(papers=[{"key": "a", "title": "Veterinary medicine"}], generate_summaries=False)
     await literature.translate_literature_page(payload, user=SimpleNamespace(), db=AsyncMock())
     assert call.await_args.kwargs["payload"]["generate_summaries"] is False
+    assert call.await_args.kwargs["payload"]["background_translation"] is False
+    await literature.translate_literature_page(
+        payload, user=SimpleNamespace(), db=AsyncMock(), background=True,
+    )
+    assert call.await_args.kwargs["payload"]["background_translation"] is True
 
 
 @pytest.mark.asyncio

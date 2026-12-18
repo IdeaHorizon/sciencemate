@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ScienceMate · 故障统计</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#18283d;font:15px/1.6 system-ui,sans-serif}
+main{max-width:1130px;margin:auto;padding:25px}header,.tools,.numbers{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:1px solid #d5dde2;padding-bottom:18px;font-size:19px;letter-spacing:-.6px}
+h1{font-size:27px;margin:22px 0 0}h2{font-size:18px;margin:0 0 4px}p{margin:6px 0 14px;color:#506276}small{font-size:13px;color:#08675f}
+section,.box{min-width:0;background:white;border:1px solid #d5dde2;border-radius:13px;padding:20px;margin-bottom:16px}
+.box{flex:1 1 170px;color:#506276;padding:14px 20px}.box b{display:block;font-size:28px;color:#08675f;font-weight:600}
+button,input::file-selector-button{font:inherit;background:white;border:1px solid #b4c3cc;padding:7px 13px;cursor:pointer;border-radius:8px}
+input{max-width:100%}input::file-selector-button{color:white;background:#08675f;border-color:#08675f}button:hover{background:#e8f5f4}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px}th,td{padding:9px 12px;text-align:left;border-bottom:1px solid #e5e9ee}
+th{background:#f4f6f8;color:#466073;font-weight:500}td:nth-child(n+4){font-variant-numeric:tabular-nums}
+#status{margin-top:12px}summary{cursor:pointer;color:#08675f}
+</style></head><body>
+<main>
+<header><strong>ScienceMate　·　团队工具</strong><small>本机汇总　不上传　关闭即清空</small></header>
+<h1>故障统计</h1>
+<p>选择收到的 JSON 文件，可同时导入同事授权的反馈和导出的计数。每次选择会替换上一批文件。</p>
+<section>
+<div class="tools"><input id="files" type="file" multiple accept=".json" aria-label="导入报告"><button id="clear">清空</button><button id="export" disabled>保存汇总 JSON</button></div>
+<div id="status" role="status">等待选择文件。不读取 ZIP、原始日志或聊天记录。</div>
+</section>
+<div class="numbers">
+<div class="box">授权反馈<b id="manual">0</b></div>
+<div class="box">授权计数样本<b id="samples">0</b></div>
+<div class="box">出现异常的样本<b id="affected">0</b></div>
+<div class="box">跳过未授权反馈<b id="skipped">0</b></div>
+</div>
+<section><h2>主动反馈</h2><p>同一报告编号只计一次。这里只反映收到的反馈数量，无法推算全体用户的失败率。</p>
+<div class="scroll"><table><thead><tr><th>版本</th><th>系统</th><th>阶段</th><th>错误码</th><th>反馈数</th></tr></thead><tbody id="reports"></tbody></table></div></section>
+<section><h2>自动计数</h2><p>同一窗口重复导出时，按每个结果码取最大累计值。样本指一次授权期间的窗口，不能视为独立人数。</p>
+<div class="scroll"><table><thead><tr><th>版本</th><th>系统</th><th>阶段</th><th>结果码</th><th>次数</th><th>涉及样本</th><th>阶段总次数</th><th>阶段失败率</th></tr></thead><tbody id="counts"></tbody></table></div>
+<details><summary>如何解读</summary>
+<p>同组的总次数和失败率按版本、系统和阶段计算，各错误码行会重复显示，不能相加。前端异常没有成功次数，不计算比率。自动计数与主动反馈可能来自同一事件，请分开查看。ok 表示操作返回成功，诊断下载只统计是否启动保存。</p>
+<p>每次导入只显示预设字段，不展示反馈正文和用户标识。只接受单个文件不超过 32 KiB 的诊断 JSON。</p></details></section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const stages={startup:"启动",backend:"后端",webview:"白屏",login:"登录",message:"消息",artifact:"研究成果",update:"更新",
+  diagnostics:"诊断包",other:"其他",summary:"诊断摘要",chat:"对话流",frontend:"界面异常"};
+const result=/^(?:ok|network|client_timeout|invalid_zip|save_failed|stream_closed|stream_error|uncaught|unhandled|http_[45]\d\d|diagnostics_(?:deadline|storage_full|storage_denied|temp_unavailable|worker_failed|input_limit|cleanup_unconfirmed|interrupted_for_restart|output_invalid|completion_missing|completion_invalid|client_disconnected))$/;
+const manualCodes=/^(?:reported|no_port|config_failed|launch_failed|startup_exit|startup_timeout|backend_exit|webview_failed)$/;
+function ensure(ok){if(!ok)throw Error()}
+function parse(d){
+  const manual=d.schema==="sciencemate.feedback.v1";
+  ensure(manual || d.schema==="sciencemate.metrics.v1");
+  if(manual && d.statistics_consent!==true) return null;
+  const id=manual?d.report_id:d.sample_id;
+  ensure(typeof id==="string" && /^[a-f0-9]{32}$/.test(id));
+  ensure(["macOS","Windows","Linux","Other"].includes(d.os));
+  ensure(typeof d.version==="string" && /^(?:unknown|\d{1,5}(\.\d{1,5}){1,3}(-(?:alpha|beta|rc)\.?\d{0,4})?)$/.test(d.version));
+  const items=manual?[{stage:d.stage,code:d.code,count:1}]:d.counts;
+  ensure(Array.isArray(items)&&items.length&&items.length<=128);
+  for(const {code,stage,count} of items){
+    ensure(typeof code==="string"&&Number.isInteger(count)&&count>0&&count<=1000000);
+    if(manual){
+      ensure(["startup","backend","webview","login","diagnostics","update","other","message","artifact"].includes(stage));
+      ensure(manualCodes.test(code)||(stage==="diagnostics"&&code!=="ok"&&result.test(code)));
+    }else{
+      ensure(["chat","artifact","login","update","diagnostics","summary","frontend"].includes(stage)&&result.test(code));
+    }
+  }
+  return {manual,id,os:d.os,version:d.version,items};
+}
+let serial=0,output=[];
+function display(records,skipped,invalid,duplicates){
+  const groups=new Map(),samples=new Set(),affected=new Set();
+  let reports=0;
+  for(const {manual,id,os,version,items} of records.values()){
+    if(manual) reports++; else samples.add(id);
+    for(const [key,count] of items){
+      const [stage,code]=key.split(" ");
+      const group=[manual,version,os,stage].join(" ");
+      if(!groups.has(group))groups.set(group,{version,os,stage,manual,total:0,errors:0,codes:new Map()});
+      const g=groups.get(group);
+      g.total+=count;
+      if(code!=="ok"){g.errors+=count;if(!manual)affected.add(id)}
+      if(!g.codes.has(code))g.codes.set(code,{events:0,samples:0});
+      g.codes.get(code).events+=count;g.codes.get(code).samples++;
+    }
+  }
+  output=[];
+  for(const g of groups.values()) for(const [code,r] of g.codes){
+    const hasRate=!g.manual&&g.stage!=="frontend";
+    output.push({source:g.manual?"reports":"counts",version:g.version,os:g.os,stage:g.stage,code,events:r.events,
+      samples_with_code:r.samples,attempts:hasRate?g.total:null,failure_pct:hasRate?Number((100*g.errors/g.total).toFixed(2)):null});
+  }
+  output.sort((a,b)=>Number(a.code==="ok")-Number(b.code==="ok")||b.events-a.events);
+  for(const section of ["reports","counts"]){
+    const body=$(section);body.replaceChildren();
+    for(const r of output.filter(row=>row.source===section)){
+      const cells=[r.version,r.os,stages[r.stage],r.code,r.events];
+      if(section==="counts")cells.push(r.samples_with_code,r.attempts??"—",r.failure_pct===null?"—":r.failure_pct+"%");
+      const row=body.insertRow();for(const value of cells)row.insertCell().textContent=value;
+    }
+    if(!body.rows.length){const c=body.insertRow().insertCell();c.colSpan=section==="counts"?8:5;c.textContent="暂无数据"}
+  }
+  $("manual").textContent=reports;$("samples").textContent=samples.size;$("affected").textContent=affected.size;
+  $("skipped").textContent=skipped;$("export").disabled=!output.length;
+  $("status").textContent="有效报告或样本 "+records.size+" 份　·　合并重复 "+duplicates+" 份　·　无效或不支持 "+invalid+" 份";
+}
+async function load(files){
+  const task=++serial;let skipped=0,invalid=0,duplicates=0;
+  const records=new Map();$("export").disabled=true;$("status").textContent="正在本机读取…";
+  for(const file of files){
+    if(task!==serial)return;
+    try{
+      ensure(file.name.toLowerCase().endsWith(".json")&&file.size<=32768);
+      const d=parse(JSON.parse(await file.text()));
+      if(!d){skipped++;continue}
+      const key=(d.manual?"r":"c")+d.id;
+      if(!records.has(key))records.set(key,{manual:d.manual,id:d.id,os:d.os,version:d.version,items:new Map()});
+      else {duplicates++;if(d.manual)continue}
+      const record=records.get(key);
+      ensure(record.version===d.version&&record.os===d.os);
+      for(const item of d.items){
+        const name=item.stage+" "+item.code;
+        record.items.set(name,Math.max(record.items.get(name)||0,item.count));
+      }
+    }catch{invalid++}
+  }
+  if(task===serial)display(records,skipped,invalid,duplicates);
+}
+$("files").onchange=e=>load(Array.from(e.target.files));
+$("clear").onclick=()=>{$("files").value="";load([])};
+$("export").onclick=()=>{
+  const link=document.createElement("a");link.href=URL.createObjectURL(new Blob([JSON.stringify(output,null,2)],{type:"application/json"}));
+  link.download="ScienceMate-statistics.json";document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+};
+</script></body></html>

@@ -1,11 +1,17 @@
 "use client";
 
-
+import { Suspense } from "react";
+import { useSearchParams } from "next/navigation";
 import { ProjectFilesView } from "@/features/sessions/components/ProjectFilesView";
 import { useProjectId } from "@/shared/routing/route-params";
 import { useT } from "@/shared/i18n";
 
 export default function ProjectFilesPage() {
+  return <Suspense fallback={null}><ProjectFilesContent /></Suspense>;
+}
+
+function ProjectFilesContent() {
+  const sessionId = useSearchParams().get("sessionId") || undefined;
   const t = useT();
   const projectId = useProjectId();
   // 从地址栏读，不从服务端 params 读：静态导出下后者永远是占位段 `_`。
@@ -20,13 +26,13 @@ export default function ProjectFilesPage() {
           <h1 className="page-title">{t({ zh: "项目文件", en: "Project files" })}</h1>
           <p className="page-subtitle">
             {t({
-              zh: "这个项目中的所有文件。每次执行改动了哪些文件，可以在对应会话里查看；要添加自己的文件，在会话中点「添加文件」。",
-              en: "All the files in this project. To see what a run changed, open its session; to add your own files, use Add a file in a session.",
+              zh: "这里列出当前工作区的文件。回到会话可以查看本轮改动或添加文件。",
+              en: "Files in this workspace. Return to the session to review changes or add files.",
             })}
           </p>
         </div>
       </header>
-      <ProjectFilesView projectId={projectId} />
+      <ProjectFilesView projectId={projectId} sessionId={sessionId} />
     </div>
   );
 }

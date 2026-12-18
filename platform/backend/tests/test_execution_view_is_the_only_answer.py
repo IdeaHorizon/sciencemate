@@ -261,3 +261,20 @@ def test_no_verdict_about_the_future_is_written_into_run_summary() -> None:
     assert not offenders, (
         f"这些地方又把「能不能续」这条判决写进了 run.summary：{offenders}"
     )
+
+
+def test_stop_clock_and_incomplete_history_survive_the_session_api():
+    from app.schemas.session import ExecutionViewOut
+
+    stamp = "2026-12-18T01:00:00+00:00"
+    summary = {"interruptionRequestedAt": stamp, "interruptionDeliveredAt": stamp}
+    active = _run("running", summary=summary)
+    waiting = view.build(active, observed_status="running", live_runtime=True)
+    wire = ExecutionViewOut.model_validate(waiting).model_dump(by_alias=True)
+    assert wire["stopping"] and wire["stoppingSince"] == stamp
+    assert not wire["canStop"] and wire["outcome"] is None
+    ended = _run("cancelled", summary={**summary, "transcriptIncomplete": True})
+    stopped = view.build(ended, observed_status="cancelled")
+    wire = ExecutionViewOut.model_validate(stopped).model_dump(by_alias=True)
+    assert wire["outcome"] == "cancelled" and wire["transcriptIncomplete"]
+    assert not wire["stopping"] and wire["stoppingSince"] is None

@@ -58,6 +58,107 @@ def providers(monkeypatch, tmp_path):
     return SimpleNamespace(index=index, queries=queries, enrichment=enrichment, crossref=crossref_calls, rows=rows)
 
 
+@pytest.mark.parametrize("question,requirements,missing", [
+    ("combining pruning and machine unlearning in language models order of operations",
+     [("language models", "语言模型"), ("order of operations", "顺序")], ["g4"]),
+    ("pruning meets unlearning model compression forgetting",
+     [("model compression", "模型压缩"), ("forgetting", "遗忘")], ["g3", "g4"]),
+    ("combining machine unlearning with pruning or quantization of large language models",
+     [("quantization", "量化"), ("large language models", "大语言模型")], []),
+])
+@pytest.mark.asyncio
+async def test_public_screening_survives_empty_page_and_restart(providers, monkeypatch, tmp_path,
+                                                               question, requirements, missing):
+    from nodes.literature.tools import bilingual_strategy, strategy_generator
+    from core.paths import literature_cache_dir
+
+    def planner(system, user, *, diagnostics, **kwargs):
+        diagnostics["status"] = "ok"
+        return json.dumps({"core_concepts": [
+            {"en": [en], "zh": [zh], "role": "method", "background_optional": False}
+            for en, zh in [("unlearning", "遗忘"), ("pruning", "剪枝"), *requirements]],
+            "search_groups": [{}]})
+
+    monkeypatch.setattr(strategy_generator, "_call_llm", planner)
+    monkeypatch.setattr(academic_strategy, "generate_academic_strategy", bilingual_strategy.generate)
+    providers.rows[:] = [
+        Paper(title="LLM-Eraser: Optimizing Large Language Model Unlearning through Selective Pruning",
+              doi="10.1145/3690624.3709312", source="crossref", abstract="A selective pruning method."),
+        Paper(title="Cosmic distances", doi="10.1145/unrelated", source="crossref")]
+    state = SimpleNamespace(root=tmp_path, hook_state={})
+    result = await _dispatch_search_papers(state, question, include_arxiv=True, include_cnki=False)
+    assert result["status"] == "success"
+    assert result["candidate_count"] == (0 if missing else 1)
+    assert result["screening"]["before"] == 2
+    assert result["screening"]["eligible"] == result["candidate_count"]
+    assert result["screening"]["adjacent"] == int(bool(missing))
+    audit_id = result["strategy_diagnostics"]["audit_id"]
+    audit = json.loads((literature_cache_dir() / "search_audits" / (audit_id + ".json")).read_text())
+    trace = audit["screening"]
+    assert len(trace["planner_groups"]["core"]) == 4
+    assert len(trace["compiled_groups"]) == (4 if missing else 3)
+    assert "records" not in result["strategy_diagnostics"]
+    restarted = SimpleNamespace(root=tmp_path, hook_state={})
+    page = await academic_tool.read_screening(restarted, result["search_id"], limit=1)
+    row = page["records"][0]
+    assert row["identity"] == "10.1145/3690624.3709312"
+    assert row["matched"] == [g for g in trace["compiled_groups"] if g not in missing]
+    assert row["missing"] == missing
+    assert row["reason"] == ("facets" if missing else "direct")
+    assert row["relevance"] >= .4
+    assert row["identity"] == trace["records"][0]["identity"]
+    assert page["next_offset"] == 1
+    tail = await academic_tool.read_screening(restarted, result["search_id"], offset=1)
+    assert tail["records"][0]["identity"] == "10.1145/unrelated" and tail["next_offset"] is None
+    neighbours = await academic_tool.read_screening(restarted, result["search_id"], adjacent_only=True)
+    assert [n["identity"] for n in neighbours["records"]] == ([row["identity"]] if missing else [])
+    assert not restarted.hook_state.get(academic_tool.SEEN_KEY)
+
+
+@pytest.mark.asyncio
+async def test_model_sees_empty_result_reason_and_can_follow_adjacent_titles(providers, monkeypatch, tmp_path):
+    from core.agent_loop import run_loop
+    from core.harness import NodeHarness
+    from core.llm import LLMResponse
+    from core.state import State
+
+    question = "river particle sedimentation in viscous fluids"
+    plan = {"english_query": question, "concept_groups": [["river"], ["particle"], ["sedimentation"]],
+            "bilingual_queries": [{"label": "topic", "en": question, "zh": "河流颗粒沉降"}]}
+    monkeypatch.setattr(academic_strategy, "generate_academic_strategy", lambda q: (deepcopy(plan), {}))
+    state = State.new("literature", tmp_path / "runs")
+    names = ["search_papers", "read_literature_screening"]
+
+    class Reader:
+        async def chat(self, messages, **_):
+            results = [m for m in messages if m.role == "tool"]
+            if not results:
+                args = {"query": question, "include_cnki": False}
+            else:
+                receipt = json.loads(results[-1].content)
+                assert len(results[-1].content.encode()) <= 4096
+                receipt_counts = receipt["screening"]
+                assert receipt_counts["before"] == 47 and receipt_counts["eligible"] == 0
+                assert receipt_counts["rejected_by"]["facets"] == receipt_counts["adjacent"] == 45
+                assert names[1] in receipt_counts["follow_up"]
+                if results[-1].name == names[1]:
+                    page = receipt["record_page"]
+                    assert page["rows"][0][1:] == [providers.rows[0].title, "adjacent", "facets",
+                                                   ["g2", "g3"], ["g1"]]
+                    assert receipt["source_next_offset"] == 30
+                    return LLMResponse(content="done", tool_calls=[], finish_reason="stop", usage={})
+                assert receipt["candidate_count"] == 0
+                args = {"search_id": receipt["search_id"], "adjacent_only": True, "limit": 30}
+            call = {"id": str(len(results)), "type": "function",
+                    "function": {"name": names[len(results)], "arguments": json.dumps(args)}}
+            return LLMResponse(content="", tool_calls=[call], finish_reason="tool_calls", usage={})
+
+    harness = NodeHarness(node_type="literature", max_turns=4, tools=names)
+    run = await run_loop(harness, state, [], Reader())
+    assert run.status == "completed"
+    assert not state.hook_state.get(academic_tool.SEEN_KEY)
+
+
 @pytest.mark.asyncio
 async def test_ui_and_e2e_share_admission_order_and_cache(providers):
     ui = await runtime.run_literature_search({"query": "颗粒沉降"})

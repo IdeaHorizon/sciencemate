@@ -1,11 +1,9 @@
 "use client";
 
-import { useMemo } from "react";
-
 import { WorkspacePanelHost } from "@/features/file-preview/components/WorkspacePanelHost";
 import { useWorkspacePanel } from "@/stores/workspace-panel";
 
-import { useProjectSessions } from "../hooks/useSessions";
+import { useProjectTruthSession } from "@/features/research-state/hooks/useProjectTruthSession";
 import { ProjectFileTree } from "./ProjectFileTree";
 import { useT } from "@/shared/i18n";
 
@@ -25,22 +23,17 @@ import { useT } from "@/shared/i18n";
  * 展开还把对话挤下去。会话里留的是「本轮改了什么」（SessionChangesPanel）——
  * 那才是打开会话想知道的。
  *
- * 树按**最近一个会话**的工作区取：Project = Git 仓库，会话是它的 worktree，
- * 正在进行的工作只在会话分支上看得到。没有会话时后端回落到项目主干。
+ * 优先使用进入完整页时的会话。没有会话时后端回落到项目主干。
  */
-export function ProjectFilesView({ projectId }: { projectId: string }) {
+export function ProjectFilesView({ projectId, sessionId: requestedId }: { projectId: string; sessionId?: string }) {
   const t = useT();
-  const sessionsQuery = useProjectSessions(projectId);
-  const sessionId = useMemo(() => {
-    const rows = sessionsQuery.data ?? [];
-    return rows[0]?.id ?? "";
-  }, [sessionsQuery.data]);
-
+  const workspace = useProjectTruthSession(projectId, requestedId);
+  const sessionId = workspace.sessionId ?? "";
   const openFile = useWorkspacePanel((state) => state.openFile);
 
   return (
     <WorkspacePanelHost projectId={projectId} mainClassName="project-files-main">
-      {sessionsQuery.isLoading ? (
+      {workspace.isLoading ? (
         <p className="muted">{t({ zh: "正在加载…", en: "Loading…" })}</p>
       ) : (
         <ProjectFileTree

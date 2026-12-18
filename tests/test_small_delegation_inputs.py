@@ -227,3 +227,5 @@ def test_same_work_and_verification_fields_in_both_dispatch_schemas():
     batch = props("run_nodes_parallel")["jobs"]["items"]["properties"]
     for key in ("node_type", "task", "verification_depth"):
         assert single[key] == batch[key]
+    assert (single["node_inputs"]["properties"]["revision_items"]
+            == batch["node_inputs"]["properties"]["revision_items"])

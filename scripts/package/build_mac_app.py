@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import base64
 import tempfile
 import socket
 import contextlib
@@ -421,9 +422,34 @@ def build_the_shell(app: Path) -> None:
     step("编译壳")
     binary = app / "Contents" / "MacOS" / BINARY_NAME
     binary.parent.mkdir(parents=True, exist_ok=True)
-    run(["swiftc", "-O", "-target", "arm64-apple-macos13.0",
-         "-framework", "AppKit", "-framework", "WebKit",
-         str(SHELL / "Shell.swift"), str(SHELL / "Installation.swift"), "-o", str(binary)])
+    helper = SHELL.parent / "ScienceMate-Diagnostics.html"
+    resources = app / "Contents" / "Resources"
+    resources.mkdir(exist_ok=True)
+    shutil.copy2(helper, resources / helper.name)
+    # Shell-only updates also need a copy, even on old installations.
+    with tempfile.TemporaryDirectory() as tmp:
+        embedded = Path(tmp) / "Offline.swift"
+        encoded = base64.b64encode(helper.read_bytes()).decode("ascii")
+        embedded.write_text(f'let offlinePageBase64 = "{encoded}"\n', encoding="ascii")
+        run(
+            [
+                "swiftc",
+                "-O",
+                "-D",
+                "EMBED_OFFLINE",
+                "-target",
+                "arm64-apple-macos13.0",
+                "-framework",
+                "AppKit",
+                "-framework",
+                "WebKit",
+                str(SHELL / "Shell.swift"),
+                str(SHELL / "Installation.swift"),
+                str(embedded),
+                "-o",
+                str(binary),
+            ]
+        )
 
 
 def build_the_icon(app: Path) -> None:
@@ -585,6 +611,7 @@ def make_the_dmg(app: Path, edition: str = "personal") -> Path:
         # 是同一个 inode，`cp -R` 会把它们展开成 143 份实体副本 —— 实测 dmg 因此
         # 从 213 MB 涨到 499 MB，比它装的那个 .app（409 MB）还大。
         run(["ditto", str(app), str(staging / app.name)])
+        shutil.copy2(SHELL.parent / "ScienceMate-Diagnostics.html", staging)
         # Finder 拖拽安装和双击安装共存；快捷方式必须指向系统目录，不能打进一份目录副本。
         os.symlink("/Applications", staging / "Applications")
         (staging / "Install.txt").write_text(

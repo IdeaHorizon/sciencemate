@@ -65,6 +65,8 @@ class TextAnswer(BaseModel):
 
     kind: Literal["text"]
     text: str = Field(..., min_length=1)
+    # Free text can refer to a question without selecting an option.
+    offer_id: str | None = Field(default=None, pattern=r"^\S+$")
 
     @field_validator("text")
     @classmethod
@@ -387,6 +389,8 @@ def _local_execution_stream(
                         project=worker_project,
                         on_progress=on_progress,
                         choice=choice_payload,
+                        **({"text_offer_id": data.answer.offer_id}
+                           if isinstance(data.answer, TextAnswer) and data.answer.offer_id else {}),
                         **({"answer_run_id": answer_run_id} if answer_run_id else {}),
                         **({"research_deadline": deadline} if deadline else {}),
                     )
@@ -534,18 +538,17 @@ async def project_chat_stream(
             if owner and (owner.summary or {}).get("interruptionRequestedAt"):
                 paused = None
 
-    # ── 先按「这次提交是什么」分派，再看别的 ───────────────────────────────
-    #
-    # 判别在入口解析时已经完成（`data.answer.kind`）。下面每个分支只处理一种
-    # 提交；穷举由 `assert_never` 保证 —— 加第三种提交而漏了分支是类型错误。
+    # Both a click and a reply to a displayed question must address that
+    # presentation. Never turn a late reply into a new task or an interjection.
     match data.answer:
-        case ChoiceAnswer():
-            # 点选项 = 回答**停着等人的那个 pause**。它只能投给一个活着且停着
-            # 的 worker；没有就响亮地 409 —— 这张卡已经过期（重启、别人先答了、
-            # 会话没了）。此前这条路排在占用分流**之后**：worker 在飞时人点的
-            # 选项会被当成插话文案投进收件箱，choice_id 原地丢失，卡片原样留着。
+        case ChoiceAnswer() | TextAnswer(offer_id=str()):
             if data.target:
-                raise HTTPException(422, "A choice must address the original question")
+                raise HTTPException(422, _say({
+                    "zh": "答复只能发送给原问题，不能同时指定另一轮任务。",
+                    "en": (
+                        "A reply must address the original question without targeting another turn."
+                    ),
+                }, lang))
             if paused is None:
                 raise HTTPException(
                     status_code=409,
@@ -570,7 +573,7 @@ async def project_chat_stream(
             live_offer = _hsm.paused_offer_id(str(project.id), str(conversation.session_id))
             expired_offers = _hsm.paused_expired_offer_ids(str(project.id), str(conversation.session_id))
             answered_offer = (data.answer.offer_id or "").strip()
-            if answered_offer and live_offer and answered_offer != live_offer:
+            if answered_offer and answered_offer != live_offer:
                 if answered_offer in expired_offers:
                     raise HTTPException(
                         status_code=409,

@@ -16,7 +16,7 @@ import { ResearchFlowView } from "@/features/execution/components/ResearchFlowVi
 import { useT, useLanguage } from "@/shared/i18n";
 
 /**
- * 右栏「研究进程」面板：因果研究流程图与决策驾驶舱。
+ * 右栏「执行过程」面板：因果研究流程图与决策驾驶舱。
  *
  * 顶部固定呈现现状（此刻在做什么）、四阶段进度与假说裁决摘要；
  * 主体按真实因果时间线纵向呈现完整研究流程、关键决策拐点、以及
@@ -160,7 +160,7 @@ export function SessionInspectorPanel({
     <div
       ref={containerRef}
       className="session-inspector-content"
-      aria-label={t({ zh: "研究进程", en: "Research progress" })}
+      aria-label={t({ zh: "执行过程", en: "Run details" })}
     >
       <ResearchFlowView
         model={flow}

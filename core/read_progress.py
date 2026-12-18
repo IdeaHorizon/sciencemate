@@ -123,6 +123,33 @@ def next_unread_position(state, reference, field, offset, total, *, unit="receip
     return offset
 
 
+def source_cursor(state, reference):
+    """Report only ranges acknowledged on the wire, even after compaction."""
+    pages = state.hook_state.get(_STATE, {}).get("paged_sources", {})
+    if reference not in pages:
+        return None
+    total = pages[reference]
+    return {"result_ref": reference, "field": "content", "total_chars": total,
+            "next_offset": next_unread_position(state, reference, "content", 0, total)}
+
+
+def cached_page_hint(state, reference, delivered):
+    """A full result in the local cache can be just one page on the wire."""
+    hint = source_cursor(state, reference)
+    if not hint:
+        return None
+    visible = any(m.context_slot == RESULT_SLOT + reference for m in delivered or ())
+    hint.update(offset=0, already_in_context=False, first_page_visible=visible)
+    if hint["next_offset"] is not None:
+        hint["note"] = ("只交付了部分内容。用 read_tool_result 传同一 result_ref、"
+                        "field=content、offset=next_offset 续读。"
+                        "定位指定条目可从 offset=0 用 find。")
+    else:
+        hint["note"] = ("本次读取范围已分批交付。需要回查时用 read_tool_result 传同一 "
+                        "result_ref、field=content 和 find。")
+    return hint
+
+
 def _cover(coverage, span):
     key, start, end = span
     merged = []
@@ -197,6 +224,10 @@ def _record(view, messages, ledger, *, manifests=None):
             except (KeyError, ValueError):
                 original = None
             if isinstance(original, dict):
+                if (name in {"read_file", "read_writing_source"}
+                        and page.get("field") == "content"
+                        and isinstance(original.get("content"), str)):
+                    ledger.setdefault("paged_sources", {})[reference] = len(original["content"])
                 # Requesting the whole observation again would deliver the same
                 # initial view. Later pages still advance their own coverage.
                 previews[_observation_key(name, original, receipt.get("key"))] = True
@@ -228,7 +259,10 @@ def _covered_queries(ledger, records, workspace_changed):
         query_key = canonical_key(name, record.get("args"))
         queries.append(query_key)
         if "repeat_count" in result and result.get("result_ref"):
-            reads.append(result.get("already_in_context") is not False and result["result_ref"] in receipts)
+            visible = (
+                result.get("first_page_visible") or result.get("already_in_context") is not False
+            )
+            reads.append(visible and result["result_ref"] in receipts)
         elif name != "read_tool_result" and _observation_key(name, result, query_key) in previews:
             reads.append(True)
         else:
@@ -238,6 +272,28 @@ def _covered_queries(ledger, records, workspace_changed):
         if reads and all(reads):
             return sorted(queries)
     return None
+
+
+def read_counts(state, records, delivered):
+    """Return (read calls, already visible reads), including mixed tool batches.
+
+    Reading the next page or retrieving evidence lost to compaction must not
+    count as a repeated observation. Do not mutate the consecutive guard.
+    """
+    ledger = state.hook_state.get(_STATE, {})
+    visible = None
+    reads = repeats = 0
+    for record in records:
+        if not is_cacheable(record["name"]):
+            continue
+        reads += 1
+        if not delivered or not _covered_queries(ledger, [record], False):
+            continue
+        if visible is None:
+            visible = {}
+            _record(get(state), delivered, visible)
+        repeats += bool(_covered_queries(visible, [record], False))
+    return reads, repeats
 
 
 def unchanged_batch(state, records, *, workspace_changed, delivered):

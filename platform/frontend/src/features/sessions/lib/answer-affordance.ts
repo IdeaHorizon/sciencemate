@@ -45,12 +45,48 @@ export function composerTargets(
   view: Pick<RunExecutionView, "phase" | "runId">,
   waitingForInput: boolean,
   stopping: boolean,
-): { send?: InputTarget; steer?: InputTarget } {
+): { send?: InputTarget; queue?: InputTarget } {
   const run_id = view.runId;
   if (!run_id || view.phase !== "alive") return {};
   if (stopping) return { send: { run_id, mode: "after_stop" } };
   if (waitingForInput) return {};
-  return { send: { run_id, mode: "next" }, steer: { run_id, mode: "steer" } };
+  return { send: { run_id, mode: "steer" }, queue: { run_id, mode: "next" } };
+}
+
+/** A just-started run can be visible before its worker can be interrupted.
+ * Rechecking must never redirect a stop to the next run in this session. */
+export function canInterruptRun(runId: string, view?: Pick<RunExecutionView, "phase" | "runId" | "canStop" | "stopping">) {
+  return Boolean(runId && view?.runId === runId && view.phase === "alive" && view.canStop && !view.stopping);
+}
+
+/** Explicit dialog controls only. Conditional questions, quotes, and stopping a
+ * particular subtask go to the current run as text, never to the cancel API.
+ * Preserve instructions after a stop as an editable draft, not a new run. */
+export function stopRequest(draft: string): { remainder: string } | null {
+  const line = draft.trim();
+  if (/[\r\n?？]/u.test(line)) return null;
+  const match = /^(?:(?:请|麻烦)?(?:先)?(?:停一下|暂停一下|停一停|停下|停|暂停|停止|取消本轮|别再跑了|别跑了|别再继续了|不要再跑了)(?:当前执行|当前任务|本轮任务|本轮|这次执行|运行|执行)?|(?:please\s+)?(?:stop|pause)(?:\s+(?:now|this run|the current run))?)(?:[。.!！…\s]*|[，,。！!]\s*(.+))$/iu.exec(line);
+  if (!match) return null;
+  const remainder = match[1]?.trim() ?? "";
+  if (/^(?:会|是否|能否|要是|假如|如果|when\b|if\b|will\b|would\b)/iu.test(remainder)) return null;
+  return { remainder };
+}
+
+/** Stay on this turn by default. Only a leading, explicit deferral queues work. */
+export function requestsNextTurn(draft: string): boolean {
+  return /^\s*(?:等?(?:本轮|这轮|这次)?(?:跑完|做完|完成|结束)(?:后|以后)?再|(?:下一轮|下轮)(?:请|再|帮|做|执行|[，,：:\s])|(?:after (?:this|the current) (?:run|turn)(?: finishes)?|next turn)[,: ]+\S)/iu.test(draft)
+    && !/[?？]/u.test(draft);
+}
+
+/** Only a standalone time-limit clause for a new task. Keep measurements,
+ * quotations, hypothetical limits and multiple time values as ordinary text. */
+export function taskMinutes(raw: string): number | undefined {
+  if (raw.length > 1600 || /[?？“”「」"'"`\r\n]/u.test(raw)) return;
+  const draft = raw.normalize("NFKC");
+  if (draft.match(/\d+\s*(?:分钟|小时|minutes?\b|hours?\b)/giu)?.length !== 1) return;
+  const clause = /(?:^|[，,。；;!！])\s*(?:(?:这次|本次|本轮)?(?:最多(?:用|运行|花)?|限时|时间上限(?:为)?)\s*([1-9]\d{0,4})\s*(分钟|小时)|(?:time limit[: ]+|(?:spend |take )?at most |up to )([1-9]\d{0,4})\s*(minutes?|hours?))\s*(?=$|[，,。；;!！.])/iu.exec(draft);
+  if (!clause) return;
+  return Number(clause[1] ?? clause[3]) * (/^(?:小时|hours?)$/iu.test(clause[2] ?? clause[4]) ? 60 : 1);
 }
 
 export function sessionInputPlan(input: {

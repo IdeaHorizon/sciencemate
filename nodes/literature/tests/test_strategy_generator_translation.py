@@ -480,6 +480,28 @@ def test_keyword_planning_bounds_v4_reasoning_without_sending_vendor_options_to_
     assert strategy_generator._call_llm("Plan keywords", "research query") == "valid reply"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_qwen_short_keyword_request_recovers_if_gateway_rejects_template(monkeypatch, stream):
+    import httpx
+    config = {"api_base": "https://example.invalid", "api_key": "test", "model": "Qwen/Qwen3-8B"}
+    monkeypatch.setattr(strategy_generator, "LLM_CONFIG", config)
+    sent = []
+
+    def handle(request):
+        sent.append(json.loads(request.content))
+        if "chat_template_kwargs" in sent[-1]:
+            return httpx.Response(422, json={"error": "unknown parameter chat_template_kwargs"})
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "valid"}}]})
+
+    client = httpx.AsyncClient if stream else httpx.Client
+    monkeypatch.setattr(httpx, client.__name__, lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    diag = {}
+    assert strategy_generator._call_llm("plan", "topic", diagnostics=diag, stream=stream) == "valid"
+    assert len(sent) == 2 and sent[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in sent[1] and "chat_template_kwargs" not in config
+    assert diag["template_fallback"] == "unsupported"
+
+
 def test_streaming_keyword_call_uses_consistent_nonreasoning_options_and_records_output(monkeypatch):
     import httpx
     monkeypatch.setattr(strategy_generator, "LLM_CONFIG", {

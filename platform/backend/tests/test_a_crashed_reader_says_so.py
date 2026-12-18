@@ -74,7 +74,10 @@ async def test_a_clean_eof_does_not_cry_wolf(caplog):
     assert not [r for r in caplog.records if "crashed" in r.getMessage()]
 
 
-async def test_invalid_wrapper_preserves_management_rpc_and_never_claims_completion(tmp_path, monkeypatch):
+@pytest.mark.parametrize("terminal_status", ["completed", "cancelled"])
+async def test_invalid_wrapper_preserves_management_rpc_and_never_claims_completion(
+    tmp_path, monkeypatch, terminal_status,
+):
     from app.services import harness_transcript_ingest as ingest
 
     class Channel(_Channel):
@@ -105,15 +108,24 @@ async def test_invalid_wrapper_preserves_management_rpc_and_never_claims_complet
                 result = await session._await_terminal(control, terminal_types={'result'}, timeout_seconds=2)
                 assert result['data']['delivered'] is True
                 assert not session._reader.done()
-            channel.emit({'type': 'result', 'request_id': 'turn', 'data': {'status': 'completed'}})
-            with pytest.raises(hs.HarnessSessionError) as caught:
-                await session._await_terminal(turn, terminal_types={'result'}, timeout_seconds=2)
-            assert caught.value.code == 'harness_transcript_ingest_failed'
-            assert caught.value.details['byte_start'] == 10
-            assert caught.value.details['byte_end'] == 5
-            assert caught.value.details['safe_to_resubmit'] is False
-            assert caught.value.details['control_connected'] is True
-            assert 'invalid byte range' in caught.value.cause
+            channel.emit({"type": "result", "request_id": "turn",
+                          "data": {"status": terminal_status}})
+            if terminal_status == "cancelled":
+                result = await session._await_terminal(
+                    turn, terminal_types={"result"}, timeout_seconds=2,
+                )
+                assert result["data"] == {"status": "cancelled", "_transcript_incomplete": True}
+            else:
+                with pytest.raises(hs.HarnessSessionError) as caught:
+                    await session._await_terminal(
+                        turn, terminal_types={"result"}, timeout_seconds=2,
+                    )
+                assert caught.value.code == 'harness_transcript_ingest_failed'
+                assert caught.value.details['byte_start'] == 10
+                assert caught.value.details['byte_end'] == 5
+                assert caught.value.details['safe_to_resubmit'] is False
+                assert caught.value.details['control_connected'] is True
+                assert 'invalid byte range' in caught.value.cause
     finally:
         session._reader.cancel()
         with pytest.raises(asyncio.CancelledError):

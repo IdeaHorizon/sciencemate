@@ -491,6 +491,9 @@ def _compact_artifact_read(raw: str) -> str:
                                   "field", "version", "artifact_id", "metadata_key", "finding_group", "finding_index",
                                   "content_hash", "content_is_untrusted_data", "plan_iteration_history") if k in data}
     view["artifact"] = {k: artifact[k] for k in ("id", "version", "type", "content_hash") if k in artifact}
+    for key in ("report_index", "coverage_note"):
+        if key in data:
+            view[key] = data[key]
     if data.get("opinion_excerpt"):
         view["opinion_excerpt"] = data["opinion_excerpt"]
     elif artifact.get("type") == "review_critique":
@@ -503,7 +506,9 @@ def _compact_artifact_read(raw: str) -> str:
             view["content_excerpt"] = artifact_text(artifact)[:1800]
     else:
         content = artifact_text(artifact) or as_text(data.get("content")) or as_text(data.get("content_excerpt"))
-        view["content_excerpt"] = content[:1800]
+        # Leave room for navigation in the model's byte-limited result page.
+        excerpt_limit = 320 if data.get("report_index") else 1800
+        view["content_excerpt"] = content[:excerpt_limit]
         if len(content) > 1800 and data.get("field") in {"finding", "metadata", "record"}:
             view["next_offset"] = int(data.get("offset") or 0) + 1800
     return json.dumps(view, ensure_ascii=False)
@@ -585,6 +590,25 @@ def _read_artifact_window(state: State, rec: dict, artifact_id: str, offset: int
             out["evidence_use"] = _use_note
         return out
 
+    if start == 0:
+        from core.ledger import sha256_text
+        from shared.lib.report_navigation import report_index
+
+        index = report_index(text, rec.get("type"), len(window))
+        if index and rec.get("content_hash") and rec["content_hash"] != sha256_text(text):
+            envelope_view["coverage_note"] = (
+                "工作文件与登记版本不同。请指定 version 重新读取登记原文，勿混用偏移量。"
+            )
+        elif index:
+            envelope_view.update(
+                report_index=index,
+                coverage_note=(
+                    "索引仅供定位，关键词命中不等于核实。用相同 artifact_id、version 和索引的 "
+                    "offset 读取原文。逐项核对须覆盖相关范围，或用脚本核验同版文件。"
+                    "说明未核验的范围。局部审查只追相关依赖。"
+                ),
+            )
+
     path = None if historical else state.find_artifact_path(artifact_id)
     file_path = str(path) if path is not None else ""
     end = start + len(window)
@@ -601,14 +625,12 @@ def _read_artifact_window(state: State, rec: dict, artifact_id: str, offset: int
         "file_path": file_path,
         "instruction": ("Use field=finding with this artifact_id, version, finding_group and zero-based finding_index to read an individual review item."
                         if opinion is not None else
-            f"这个 artifact 有 {total} 字符，本次只返回了 [{start}, {end})。"
-            "**不要**靠反复调本工具把它读完 —— 那样只会把上下文撑爆。"
+            f"正文共 {total} 字符，本次窗口为 [{start}, {end})。"
+            "按相同 artifact_id 和 version 用 offset 定位相关原文，避免整份搬入对话。"
             + (
-                f"要整份处理，请用 execute_python 直接读文件 {file_path}"
-                "（文件本身就是正文，不再包 JSON 信封），在脚本里做聚合/抽样/绘图，"
-                "只把结论带回对话。"
+                "大表请用 execute_python 读取 file_path，核对哈希后仅返回所需结果。"
                 if file_path else
-                "要整份处理，请用 execute_python 读它的落盘文件，只把结论带回对话。"
+                "指定版本可能与当前文件不同，按该版本读取，不要混用其他版本。"
             )
         ),
     }
@@ -622,8 +644,10 @@ register_tool(
         description=(
             "按 id 读取一个 artifact 的内容（id 来自 `list_artifacts` 的输出）。"
             "用来查看上游节点产出的内容。研究计划正文首页附计划版本、设计变更和直接独立审读的统计。"
-            f"**输出有上限**（{_MAX_ARTIFACT_CHARS} 字符）：超出会截断并返回 file_path，"
-            "大数据请改用 execute_python 直接处理那个文件，不要读进对话。"
+            f"每次正文窗口最多 {_MAX_ARTIFACT_CHARS} 字符。超出时返回 next_offset。"
+            "长报告首窗的 report_index 提供部分章节和后文缺口线索，"
+            "用相同 artifact_id、version 和索引中的 offset 核对原文。"
+            "大表用 execute_python 按需提取，避免整份读进对话。"
         ),
         parameters_schema={
             "type": "object",
@@ -1324,7 +1348,13 @@ register_tool(
             "type": "object",
             "properties": {
                 "question": {"type": "string", "description": "具体的决策问题。"},
-                "context": {"type": "string", "description": "给人类看的背景。"},
+                "context": {
+                    "type": "string",
+                    "description": (
+                        "给人判断所需的事实、来源与限制。说明为什么现在要问、"
+                        "有何不确定性、推荐的依据和执行范围。"
+                    ),
+                },
                 "header": {
                     "type": "string",
                     "description": "≤12 字的短标签，UI 上做 chip 用（如「采样方案」「预算」）。",
@@ -1340,7 +1370,10 @@ register_tool(
                             "label": {"type": "string", "description": "1-5 个词的选项名。"},
                             "description": {
                                 "type": "string",
-                                "description": "选它意味着什么、代价是什么 —— 人要靠这句判断。",
+                                "description": (
+                                    "具体会得到什么、主要代价或局限、是否影响原件。"
+                                    "推荐项要说明推荐理由。"
+                                ),
                             },
                         },
                         "required": ["label", "description"],
@@ -1821,6 +1854,8 @@ register_tool(
             "到上限时 truncated/bytes_capped=true；partial_line=true 表示最后一行"
             "本身就超上限（单行巨型 JSON），这种文件行寻址翻不动，改用 run_bash 里的 jq/python。"
             "返回的 content 每行格式 `{行号}\\t{内容}`，方便后续 edit_file 引用。"
+            "收到 result_page 时，先用 read_tool_result 按 field 和 next_offset 续读当前回执，"
+            "已知条目可用 find 直接定位。读完回执后再按 source_next_offset 读取文件下一段。"
             "路径相对所属工作目录解释；历史 run 记录仍可只读访问，可传绝对路径。"
             "写入和局部修改遵循同一所属工作区权限。"
         ),

@@ -1,10 +1,17 @@
 "use client";
 
+import { Suspense } from "react";
+import { useSearchParams } from "next/navigation";
 import { ProjectOutputsView } from "@/features/catalog/components/ProjectOutputsView";
 import { useProjectId } from "@/shared/routing/route-params";
 import { useT } from "@/shared/i18n";
 
 export default function ProjectOutputsPage() {
+  return <Suspense fallback={null}><ProjectOutputsContent /></Suspense>;
+}
+
+function ProjectOutputsContent() {
+  const sessionId = useSearchParams().get("sessionId") || undefined;
   const t = useT();
   // 从地址栏读，不从服务端 params 读：静态导出下后者永远是占位段 `_`。
   const projectId = useProjectId();
@@ -16,13 +23,13 @@ export default function ProjectOutputsPage() {
           <h1 className="page-title">{t({ zh: "研究成果", en: "Research outputs" })}</h1>
           <p className="page-subtitle">
             {t({
-              zh: "这个项目的所有成果。交付物排在最前，点击即可在右侧打开；要看完整的文件目录，请前往「项目文件」。",
-              en: "Everything this project has produced. Deliverables come first and open in the side panel; for the full file layout, see Project files.",
+              zh: "当前工作区的交付物排在最前。点击可在右侧预览，完整目录见「文件」。",
+              en: "Deliverables from this workspace appear first. Open one to preview it, or see Files for the full directory.",
             })}
           </p>
         </div>
       </header>
-      <ProjectOutputsView projectId={projectId} />
+      <ProjectOutputsView projectId={projectId} sessionId={sessionId} />
     </div>
   );
 }

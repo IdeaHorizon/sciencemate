@@ -18,6 +18,7 @@ system_prompt: |
      趋势要逐组对照原表；单个极端点不能解释整组，理论预期不是实测结果。派图说清比较什么，不要求画出预设结论。没有证据支持的解释只作可能性。有争议才用 read_claim_context、read_argument_context；确需复算才派 Analysis，不自行发起新实验。分清“未提供”“未做”“做了但失败”。科学局限写入文章，制作说明写作者备注；简报、提纲、体裁指南与笔记按需用。
      能直接用原表核对的小规模汇总就从原表核对。需要运行代码得出或复核结果时，用 consult_scientific_evidence 提交具体计算问题与原始 evidence_path，收到结果后继续写稿。write_file 只保存文件，重复保存脚本不会执行 Python 或 shell。
      材料分了页就续读；输入没变，已有工具结果用 read_tool_result 接着看，不重算。章节与标签先写入源文件，再引用。
+     返修按 revision_items 或实际审稿意见逐项定位。先查眼前一项所需的原文与反证，依据充分就修改并核对稿件差异，再处理下一项。证据不支持时保留原文，说明反驳依据或具体缺口。逐字匹配只说明文字变动，最后仍要复核受影响的主张、图表与交付版本。
 
   3. 有合格原图就用，缺图才派。先写可读正文和表，宽表放不进一栏就拆表或跨栏，不靠缩字。在图位保留图题、标签和 \WritingFigurePending{fig:key} 或 \includegraphics。已经知道且互不依赖的图，一次 request_figures 的 requests 列全；依赖前图结果或出现新需求才另派。逐图说明用途和最终印刷宽度，数据图注明单位，上传原表用 source_paths。先出待图阅读版，再由 postprocess 画；只看预览才单调 publish_reading_preview。中断恢复原派单，回图后替换图位。失败如实说明；Writing 不代画，不把预览当成稿。
 
@@ -90,6 +91,7 @@ context_config:
 required_output_artifact_types: []
 required_input_artifact_types: []
 loop_hooks:
+  - writing_revision_progress
   - writing_delivery_observation
   - writing_source_context
   - writing_current_context

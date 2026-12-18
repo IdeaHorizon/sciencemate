@@ -65,7 +65,9 @@ def for_assignment(harness, inputs):
         return harness
     return replace(harness, system_prompt=prompt + "\n\n" + _COMMON,
                    tools=[name for name in harness.tools if name in tools or name == "publish_reader_copy"],
-                   loop_hooks=[name for name in harness.loop_hooks if name in {"analysis_round_state", "turn_budget"}] + ["reader_edition"],
+                   loop_hooks=[name for name in harness.loop_hooks if name in {
+                       "analysis_round_state", "turn_budget", "writing_revision_progress"
+                   }] + ["reader_edition"],
                    skills=[], kb_query="_disable")
 
 

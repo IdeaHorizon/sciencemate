@@ -507,7 +507,7 @@ function FailedToolHistory({
  * - 运行中：直接呈现子节点最新的人话意图（narration）、当前活跃动作脉冲、步数/操作进度
  *   与最近 2–3 条里程碑，告别黑盒般的「正在分析工具结果」。
  * - 结束后：优先呈现子节点得出的结论与关键产出文件（过滤内部记账 JSON），并支持原地展开
- *   查看完整执行过程，或一键跳转右侧「研究进程」面板对照流程图。
+ *   查看完整执行过程，或一键跳转右侧「执行过程」面板对照流程图。
  */
 function NodeStatusCard({
   step,
@@ -662,8 +662,8 @@ function NodeStatusCard({
             type="button"
             className="chat-run-node-inspect"
             onClick={openThisRun}
-            aria-label={t({ zh: "在右侧研究进程中查看", en: "Inspect in Research progress panel" })}
-            title={t({ zh: "在右侧研究进程中查看", en: "Inspect in Research progress panel" })}
+            aria-label={t({ zh: "查看这一步的执行过程", en: "Inspect in Run details panel" })}
+            title={t({ zh: "查看这一步的执行过程", en: "Inspect in Run details panel" })}
           >
             <ArrowUpRight size={13} aria-hidden />
           </button>
@@ -725,7 +725,7 @@ function NodeStatusCard({
           })}
           {openThisRun && (
             <button type="button" className="chat-run-node-drawer-link" onClick={openThisRun}>
-              {t({ zh: "在右侧研究进程中查看完整轨迹", en: "Open full trace in Research progress" })}
+              {t({ zh: "查看完整执行过程", en: "Open full trace in Run details" })}
               <ArrowUpRight size={12} aria-hidden />
             </button>
           )}

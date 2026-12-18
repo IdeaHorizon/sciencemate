@@ -154,6 +154,27 @@ def read_section(state: Any, name: str) -> str:
     return m.group("body").strip() if m else ""
 
 
+def open_decisions(state: Any) -> list[dict]:
+    """Read opaque, workspace-local forecasts separately from user-authored rules."""
+    if not getattr(state, "project_id", None):
+        return []
+    import sqlite3
+    from core.research_learning import Notebook
+    try:
+        rows = Notebook(state, read_only=True).unresolved(limit=3)
+        return [{
+            "kind": "decision", "title": "待核决策", "id": "decision-" + row["id"],
+            "content": (f'{row["body"]["question"]} → {row["body"]["choice"]}'
+                        f'。重新评估条件：{row["body"]["falsifier"]}'),
+            "run_id": row["body"]["run"], "reopen_if": row["body"]["falsifier"],
+            "created_at": datetime.fromtimestamp(row["at"], timezone.utc).isoformat(),
+        } for row in rows]
+    except (AttributeError, KeyError, OSError, ValueError, TypeError, sqlite3.Error) as exc:
+        # An unavailable optional projection cannot block delivery of user rules.
+        log.warning("Cannot read open project decisions: %s", type(exc).__name__)
+        return []
+
+
 def _prologue(document: str) -> str:
     """所有分节之外的正文 —— 人手写的、或本机制之前的历史内容。
 
@@ -164,6 +185,42 @@ def _prologue(document: str) -> str:
     for n in SECTIONS:
         rest = _block_re(n).sub("", rest)
     return rest.strip()
+
+
+def legacy_notes(state: Any) -> str:
+    """保留未分节的历史正文，过滤模板、标题与注释。历史视图不截断人工记录。"""
+    text = re.sub(r"<!--.*?-->", "", _prologue(read_document(state)), flags=re.DOTALL)
+    lines = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(
+            (
+                "#",
+                "这是这个项目唯一的记忆，由整理后的条目组成。",
+                "This is the project's single, curated memory.",
+                "This is the canonical, curated memory for the research Project.",
+            )
+        ):
+            continue
+        if line in {"- 确定这个项目可以衡量的研究目标。",
+                    "- Set the project's measurable research goals.",
+                    "- Establish the Project's measurable research goals."}:
+            continue
+        lines.append(raw)
+    return "\n".join(lines).strip()
+
+
+def legacy_orientation_lines(state: Any) -> list[str]:
+    """只取未分节的历史补注。已分节内容由 memory_delivery 按各自来源送达。"""
+    lines = []
+    for raw in legacy_notes(state).splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        lines.append(line if len(line) <= 240 else "（长条目请读 MEMORY.md 原文）")
+        if len(lines) == 8:
+            break
+    return lines
 
 
 def _render(document: str, name: str, body: str) -> str:
@@ -348,16 +405,33 @@ def laws(state: Any) -> list[LawEntry]:
     return parse_laws(read_section(state, SECTION_LAW))
 
 
-def append_law(state: Any, *, text: str, derived_from: Iterable[str]) -> dict:
+def law_digest(rules: Iterable[LawEntry]) -> str:
+    """CAS check for corrections, including rules added by another node."""
+    return hashlib.sha256("\n".join(e.render() for e in rules).encode()).hexdigest()
+
+
+def append_law(state: Any, *, text: str, derived_from: Iterable[str],
+               replaces: str | None = None, expected: str | None = None) -> dict:
     """立一条铁律。正文由调用方抽象，出处由框架核验（核验在工具层）。"""
     text = " ".join((text or "").split())
-    srcs = tuple(dict.fromkeys(s.strip() for s in derived_from if s and s.strip()))
+    srcs = tuple(dict.fromkeys(" ".join(s.split()) for s in derived_from if s and s.strip()))
+    if not text or not srcs or any("<!--" in s or "-->" in s for s in (text, *srcs)):
+        raise MemoryError_("铁律和出处必须有内容，不能带结构标记。")
     with _locked(state):
         doc = read_document(state)
         existing = parse_laws(read_section(state, SECTION_LAW))
-        norm = _norm(text)
+        if expected is not None and law_digest(existing) != expected:
+            return {"status": "error", "code": "stale_law", "error": "请重新读取现行规则。"}
+        if replaces is not None:
+            hits = [i for i, rule in enumerate(existing) if rule.text == replaces]
+            if len(hits) != 1:
+                return {"status": "error", "code": "stale_law", "error": "旧规则已变化或不唯一。"}
+            if replaces != text:
+                existing.pop(hits[0])
         for e in existing:
-            if _norm(e.text) == norm:
+            if e.text == text:
+                if replaces and replaces != text:
+                    return {"status": "error", "code": "conflicting_law", "error": "新规则已经存在。"}
                 return {"status": "success", "created": False,
                         "note": "这条铁律已经在了，没有重复添加。"}
         entry = LawEntry(text=text, derived_from=srcs, at=_now()[:10])
@@ -370,10 +444,11 @@ def append_law(state: Any, *, text: str, derived_from: Iterable[str]) -> dict:
                 "（memory_write(section='law', retire=<正文前缀>)），"
                 "或者把过程细节挪去手册（memory_note）。")
         _write_document(state, _render(doc, SECTION_LAW, body))
-    return {"status": "success", "created": True, "entry": entry.as_dict()}
+    return {"status": "success", "created": True, "entry": entry.as_dict(),
+            "replaced": bool(replaces), "revision": law_digest(existing)}
 
 
-def retire_law(state: Any, prefix: str) -> dict:
+def retire_law(state: Any, prefix: str, *, expected: str | None = None) -> dict:
     """撤一条铁律 —— 只有用户能撤，判据在工具层。
 
     定位判据是**唯一匹配**，不是前缀长度。长度阈值是个 Latin 中心的坏判据：
@@ -386,6 +461,8 @@ def retire_law(state: Any, prefix: str) -> dict:
                 "error": "给一段正文前缀"}
     with _locked(state):
         existing = parse_laws(read_section(state, SECTION_LAW))
+        if expected is not None and law_digest(existing) != expected:
+            return {"status": "error", "code": "stale_law", "error": "请重新读取现行规则。"}
         hits = [e for e in existing if _norm(e.text).startswith(p)]
         if len(hits) > 1:
             return {"status": "error", "code": "ambiguous_prefix",
@@ -403,6 +480,24 @@ def retire_law(state: Any, prefix: str) -> dict:
 
 
 # ── 手册条目 ────────────────────────────────────────────────────────────────
+
+
+def _runtime_digest() -> str:
+    from core.runtime_build import facts
+    return str(facts().get("sourceSha256") or "")
+
+
+def _legacy_tool_failure(entry: "ManualEntry") -> str:
+    # Only literal universal failure claims about a tool already named by the
+    # author. Ordinary conditional warnings must survive successful calls.
+    if entry.section != SECTION_PITFALL:
+        return ""
+    for tool in entry.tools:
+        if re.search(r"(?<![a-zA-Z0-9_])" + re.escape(tool)
+                     + r"(?:\s+therefore)?\s*(?:always (?:fails?|returns? (?:an? )?['\x22‘“]?(?:no |error|failure))"
+                       r"|总是失败|始终失败|每次都失败)", entry.text, re.I):
+            return tool
+    return ""
 
 
 @dataclass
@@ -428,6 +523,11 @@ class ManualEntry:
     updated_at: str = ""
     evidence_runs: tuple[str, ...] = ()
     evidence_commits: tuple[str, ...] = ()
+    failure_tool: str = ""
+    runtime_digest: str = ""
+    counterexample_run: str = ""
+    inactive_reason: str = ""  # Computed at read time, never authoritative.
+
 
     def __post_init__(self) -> None:
         from core.naming import canonical_node_type, canonical_tool_name
@@ -436,8 +536,12 @@ class ManualEntry:
         # bytes and the lesson text unchanged, including during forgetting.
         self.nodes = tuple(dict.fromkeys(canonical_node_type(node) for node in self.nodes))
         self.tools = tuple(dict.fromkeys(canonical_tool_name(tool) for tool in self.tools))
+        if not self.failure_tool:
+            self.failure_tool = _legacy_tool_failure(self)
         if not self.entry_id:
             signature = f"{self.section}|{_exact_norm(self.text)}"
+            if self.failure_tool:
+                signature += f"|failure:{self.failure_tool}"
             self.entry_id = "mem_" + hashlib.sha256(signature.encode()).hexdigest()[:16]
         self.evidence_runs = tuple(dict.fromkeys((*self.evidence_runs, *((self.run_id,) if self.run_id else ()))))
         self.evidence_commits = tuple(dict.fromkeys((*self.evidence_commits, *((self.commit,) if self.commit else ()))))
@@ -452,6 +556,12 @@ class ManualEntry:
             bits.append("run=" + self.run_id)
         if self.commit:
             bits.append("commit=" + self.commit)
+        if self.failure_tool:
+            bits.append("failure_tool=" + self.failure_tool)
+        if self.runtime_digest:
+            bits.append("runtime_digest=" + self.runtime_digest)
+        if self.counterexample_run:
+            bits.append("counterexample_run=" + self.counterexample_run)
         if self.evidence_runs:
             bits.append("runs=" + ",".join(self.evidence_runs))
         if self.evidence_commits:
@@ -477,6 +587,9 @@ class ManualEntry:
                 "commit": self.commit, "seen": self.seen,
                 "last_seen": self.last_seen, "defect": self.defect,
                 "section": self.section, "id": self.entry_id, "revision": self.revision,
+                "failure_tool": self.failure_tool, "runtime_digest": self.runtime_digest,
+                "counterexample_run": self.counterexample_run,
+                "reason": self.inactive_reason, "status": "stale" if self.inactive_reason else "active",
                 "created_at": self.created_at, "updated_at": self.updated_at,
                 "evidence_runs": list(self.evidence_runs), "evidence_commits": list(self.evidence_commits)}
 
@@ -509,6 +622,8 @@ def parse_entries(body: str, section: str) -> list[ManualEntry]:
             tools=tuple(t for t in (m.get("tools") or "").split(",") if t),
             nodes=tuple(t for t in (m.get("nodes") or "").split(",") if t),
             run_id=m.get("run", ""), commit=m.get("commit", ""),
+            failure_tool=m.get("failure_tool", ""), runtime_digest=m.get("runtime_digest", ""),
+            counterexample_run=m.get("counterexample_run", ""),
             seen=_positive_int(m.get("seen")), last_seen=m.get("last", ""),
             defect=bool(m.get("defect")), section=section,
             entry_id=m.get("id", ""), revision=_positive_int(m.get("revision")),
@@ -532,11 +647,60 @@ def parse_entries(body: str, section: str) -> list[ManualEntry]:
     return entries
 
 
-def manual_entries(state: Any, *, section: str | None = None) -> list[ManualEntry]:
+def manual_entries(state: Any, *, section: str | None = None,
+                   include_inactive: bool = False) -> list[ManualEntry]:
+    """Use the same validity rules for recall, onboarding, deltas, and tool hints."""
     out: list[ManualEntry] = []
+    document = read_document(state)
+    local = (getattr(state, "hook_state", None) or {}).get("_tool_recoveries", {})
     for name in (MANUAL_SECTIONS if section is None else (section,)):
-        out += parse_entries(read_section(state, name), name)
+        block = _block_re(name).search(document)
+        if not block:
+            continue
+        for entry in parse_entries(block.group("body"), name):
+            if entry.counterexample_run or local.get(entry.entry_id) == entry.revision:
+                entry.inactive_reason = "tool_succeeded"
+            elif entry.runtime_digest and entry.runtime_digest != _runtime_digest():
+                entry.inactive_reason = "runtime_changed"
+            if include_inactive or not entry.inactive_reason:
+                out.append(entry)
     return out
+
+
+def record_tool_recovery(state: Any, tool_name: str, result: dict,
+                         entries: list[ManualEntry]) -> list[str]:
+    """A successful call contradicts a universal failure, not a scoped warning.
+
+    Commit only if the exact delivered revision still exists. A read-only
+    assignment can correct its own context but cannot modify the worktree.
+    """
+    if (result.get("status") != "success" or result.get("error")
+            or result.get("skipped") or result.get("dry_run")):
+        return []
+    node = getattr(state, "node_type", None)
+    targets = {e.entry_id: e.revision for e in entries
+               if e.failure_tool == tool_name and (not e.nodes or node in e.nodes)}
+    if not targets:
+        return []
+    from core.side_effect_contract import promised_read_only
+
+    state.hook_state.setdefault("_tool_recoveries", {}).update(targets)
+    run_id = getattr(state, "run_id", None)
+    if run_id and not promised_read_only(state):
+        def archive(rows):
+            changed = False
+            keep = [row for row in rows if row.section == SECTION_PITFALL]
+            for row in keep:
+                if targets.get(row.entry_id) == row.revision and not row.counterexample_run:
+                    row.counterexample_run = run_id
+                    row.updated_at = _now()
+                    row.revision += 1
+                    changed = True
+            return ({SECTION_PITFALL: keep} if changed else {}), changed
+
+        update_manual(state, archive)
+    state.append_transcript("memory_tool_recovered", tool=tool_name, revisions=targets)
+    return list(targets)
 
 
 # ── 去重（整体平移自上一代 —— 审计认定这是全系统唯一扎实的一段）────────────
@@ -582,7 +746,7 @@ def _now() -> str:
 
 def append_manual(state: Any, *, text: str, section: str,
                   tools: Iterable[str] = (), nodes: Iterable[str] = (),
-                  run_id: str = "", commit: str = "") -> dict:
+                  run_id: str = "", commit: str = "", tool_failure: bool = False) -> dict:
     """零门禁入册 —— 但过机械约束。
 
     正文相同（仅归一空白/NFC）才合并并累计适用面与出处；相似条目保留。到
@@ -594,6 +758,11 @@ def append_manual(state: Any, *, text: str, section: str,
         raise MemoryError_(f"section 必须 ∈ {list(MANUAL_SECTIONS)}")
     tools = tuple(dict.fromkeys(t.strip() for t in tools if t and t.strip()))
     nodes = tuple(dict.fromkeys(n.strip() for n in nodes if n and n.strip()))
+    if tool_failure and (section != SECTION_PITFALL or len(tools) != 1):
+        raise MemoryError_("工具故障只绑定一个明确的工具。条件性建议请记为普通 pitfall。")
+    failure_tool = (ManualEntry(text=text, section=section, tools=tools,
+                                failure_tool=tools[0] if tool_failure else "").failure_tool)
+    runtime_digest = _runtime_digest() if failure_tool else ""
     if not tools and not nodes:
         raise MemoryError_(
             "applies_to 必填：至少给 tools 或 nodes 其一。"
@@ -615,7 +784,14 @@ def append_manual(state: Any, *, text: str, section: str,
         similar = []
         for e in existing:
             en = _norm(e.text)
-            if _exact_norm(e.text) == _exact_norm(text):
+            if _exact_norm(e.text) == _exact_norm(text) and e.failure_tool == failure_tool:
+                if failure_tool:
+                    if run_id and run_id in e.evidence_runs:
+                        return {"status": "success", "created": False, "section": section,
+                                "id": e.entry_id, "revision": e.revision, "seen": e.seen,
+                                "note": "同一次运行中已记录，未新增独立复发。"}
+                    e.counterexample_run = ""
+                    e.runtime_digest = runtime_digest
                 return _bump(state, section, existing, e, doc, tools=tools, nodes=nodes,
                              run_id=run_id, commit=commit)
             et = _shingles(en)
@@ -628,6 +804,7 @@ def append_manual(state: Any, *, text: str, section: str,
         now = _now()
         entry = ManualEntry(text=text, tools=tools, nodes=nodes,
                             run_id=run_id, commit=commit, seen=1,
+                            failure_tool=failure_tool, runtime_digest=runtime_digest,
                             last_seen=now[:10], section=section, created_at=now, updated_at=now)
         existing.append(entry)
         _write_document(state, _render(
@@ -665,7 +842,7 @@ def _bump(state: Any, section: str, entries: list[ManualEntry],
 def update_manual(state: Any, transform):
     """Maintenance transaction: resolve, transform and commit under one file lock."""
     with _locked(state):
-        updates, receipt = transform(manual_entries(state))
+        updates, receipt = transform(manual_entries(state, include_inactive=True))
         document = read_document(state)
         for section, entries in updates.items():
             if section not in MANUAL_SECTIONS:

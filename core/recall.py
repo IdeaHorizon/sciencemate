@@ -171,7 +171,8 @@ def _ensure_index_warm(state) -> None:
     import os
     if os.getenv("HARNESS_DISABLE_SEMANTIC_DEDUP") == "1":
         return
-    scope_key = f"project:{state.project_id}" if getattr(state, "project_id", None) else "org"
+    from core.kb_vector_index import project_index
+    scope_key = f"project:{project_index(state)}"
     if _RECALL_INDEX_WARMED.get(scope_key):
         return
     try:
@@ -180,7 +181,7 @@ def _ensure_index_warm(state) -> None:
         client = get_default_embedding_client()
         rebuild_if_needed("org", client=client)
         if getattr(state, "project_id", None):
-            rebuild_if_needed("project", state.project_id, client=client)
+            rebuild_if_needed("project", project_index(state), client=client)
         _RECALL_INDEX_WARMED[scope_key] = True
     except Exception as e:
         log.debug("recall index warm skipped: %s", e)
@@ -218,11 +219,11 @@ def _fill_claim_buckets(
         hits = [(r["id"], (r.get("retrieval") or {}).get("semantic_score", 0), r.get("scope")) for r in records]
     else:
         try:
-            from core.kb_vector_index import query_across_scopes
+            from core.kb_vector_index import project_index, query_across_scopes
             # 多取一些（k*5 covers 3 个 bucket 的总额）然后 categorize
             hits = query_across_scopes(
                 "claims", qvec, top_k=k_per_category * 5,
-                project_id=state.project_id, min_cosine=min_cosine,
+                project_id=project_index(state), min_cosine=min_cosine,
             )
         except Exception as e:
             log.debug("recall claim query failed: %s", e)
@@ -385,9 +386,9 @@ def _fill_load_bearing_capital(state, result, *, cap: int | None = None) -> None
     except Exception as e:
         log.debug("card drafts unavailable: %s", e)
         return
-    lb = [c for c in claims
-          if isinstance(c.get("card_draft"), dict) and c.get("card_draft")
-          and c.get("status") not in ("superseded", "refuted")]
+    from core.knowledge_retrieval import effective_views, is_current
+    lb = [c for c in effective_views(state, "claims", claims)
+          if isinstance(c.get("card_draft"), dict) and c.get("card_draft") and is_current(c)]
 
     def _drafted_at(c) -> str:
         hist = c.get("card_draft_history") or []

@@ -128,6 +128,21 @@ def the_build_id() -> str:
         return ""
 
 
+def release_source_commit(repo: Path) -> str:
+    """保留本地试打包能力。无法对应到干净源码的包不能用于正式发布。"""
+    try:
+        if subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=repo, timeout=60).returncode:
+            return ""
+        sha, parents, subject = subprocess.check_output(
+            ["git", "log", "-1", "--format=%H%n%P%n%s"], cwd=repo, timeout=10,
+        ).decode("utf-8", errors="replace").split("\n", 2)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    if not parents and subject.startswith("public tree export from "):
+        return subject.removeprefix("public tree export from ").strip()
+    return sha
+
+
 def write_the_version_marker(staged_harness: Path, version: str) -> Path:
     vendor_pure_python_deps(staged_harness)
     marker = staged_harness / VERSION_MARKER
@@ -447,6 +462,7 @@ def build_the_payload(staged_harness: Path, staged_ui: Path, out_dir: Path,
         # 老客户端不认识这个键，忽略（parse_manifest 只核 schema/unit/size，不核未知键）。
         "edition": edition,
         "build": the_build_id(),
+        "source_commit": release_source_commit(REPO),
         "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "archive": archive.name,
         "sha256": hashlib.sha256(blob).hexdigest(),

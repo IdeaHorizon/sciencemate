@@ -1,40 +1,13 @@
-"""一个会话的诊断包：「这里出了什么事」需要的记录，打成一个 zip 交到人手里。
+"""会话诊断导出。摘要仅含有限的状态、标识、环境告警码和时间线。
 
-## 为什么要有它
-
-会话出了问题，能说清原因的记录都在磁盘上，但用户够不着：
-
-- 会话自己的记录在 `<数据根>/project-worktrees/<项目>/<会话>/.research/runtime/runs/`
-  下面。Windows 上数据根在默认隐藏的 AppData 里，再往下还有两层按 id 起名的目录。
-  科研用户找不到，也不该要他们去找。
-- **一个会话不止一个 run 目录。** 调度器派出去的节点子 run 和调度器自己的
-  `orchestrator__…` 目录平级，按时间戳起名。只拷调度器那一个，节点里真正出错的
-  那部分就丢了。所以这里收的是整个 runs 根。
-- 后端日志（壳把后端的 stdout/stderr 接到 `<数据根>/logs/backend.log`）是整台
-  后端的，按会话 id 搜只能搜到 HTTP 访问行，worker 的报错不带会话 id。所以这里
-  按**时间窗**截：从会话创建前一点到现在。
-
-## 包里有什么
-
-    README.txt          给人看：里面有什么、有没有密钥
-    manifest.json       版本、平台、会话、每个文件收了多少、哪些没收以及为什么
-    runs/<run>/…        会话的全部 run 目录（调度器 + 子 run），原样
-    logs/backend.log    后端日志按时间窗截出的一段
-    logs/<其它>.log     日志目录里别的日志（Windows 壳的 shell.log 等）的尾部
-
-## 两条边界
-
-- **密钥出门前抹掉。** 这个包是要发给别人的。库里每一个模型后端的 key 都按原值
-  替换；再过一遍后端统一的「什么算密钥」（`app.services.redaction`：名字像密钥的
-  JSON 字段、私钥、连接串、AWS key、Bearer、sk-/pk_ token）—— 与界面入库脱敏是同一个
-  判断，不另抄一份。不做界面那套截断和路径缩写：诊断包要的是原样的证据。
-- **只有能操作这个会话的人能下载**（`drive_session`）。包里是整棵原始运行目录，
-  比界面上任何一处给得都多。
-- **组织服务器上的后端日志是很多人共用的。** 那里只收点名了这个会话或这个项目
-  的那几条记录，别的日志文件一概不收；个人档整台机器只有一个人，时间窗内全收。
+详细包额外收调度器和各子 run 的指定记录、与本会话关联的后端日志和环境信息。
+不遍历 scratch、外置大附件、快照或缓存。个人版只在权限告警时附权限记录。
+只有能操作这个会话的人能下载。内容和文件名经过密钥过滤，详细包仍可能含
+完整对话、工具输入输出和路径，需要分享者先检查。
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import platform
@@ -49,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: 日志目录在数据根下的名字。壳（`platform/desktop/*`）把后端输出接到这里。
@@ -121,6 +94,82 @@ async def known_secret_values(db: AsyncSession) -> list[str]:
     return values
 
 
+def _code(value: object) -> str | None:
+    """Only display single bounded identifiers, never free-form errors or paths."""
+    return (
+        value
+        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,127}", value)
+        else None
+    )
+
+
+def _read_error(exc: OSError) -> str:
+    # str(exc) usually contains the full path including the user's login name.
+    return f"读不到：{type(exc).__name__} (errno={exc.errno})"
+
+
+async def recent_activity(db: AsyncSession, session) -> dict:
+    """Bounded index of what the server saw, even if a worker never wrote a file.
+
+    Never load event payloads, prompts or whole run summaries for this index.
+    Sequence numbers are shared with chat messages, so gaps are expected.
+    """
+    from app.models.execution import ExecutionEvent, Run, SessionMessage
+
+    def scope(model):
+        return (
+            model.tenant_id == session.tenant_id,
+            model.workspace_id == session.workspace_id,
+            model.project_id == session.project_id,
+            model.session_id == session.session_id,
+        )
+
+    async def newest(statement, limit: int) -> dict:
+        rows = (await db.execute(statement.limit(limit + 1))).mappings().all()
+        items = [
+            {key: _code(value) if isinstance(value, str) else value for key, value in row.items()}
+            for row in reversed(rows[:limit])
+        ]
+        return {"items": items, "has_older": len(rows) > limit}
+
+    runs = select(
+        Run.id, Run.parent_run_id, Run.node_type, Run.status, Run.retry_count,
+        Run.created_at, Run.started_at, Run.updated_at, Run.ended_at,
+        func.substr(Run.summary["failure"]["code"].as_string(), 1, 96).label("failure_code"),
+    ).where(*scope(Run)).order_by(Run.created_at.desc(), Run.id.desc())
+    events = (
+        select(
+            ExecutionEvent.sequence,
+            ExecutionEvent.occurred_at,
+            ExecutionEvent.ingested_at,
+            ExecutionEvent.run_id,
+            ExecutionEvent.attempt_no,
+            ExecutionEvent.kind,
+            ExecutionEvent.origin,
+        )
+        .where(*scope(ExecutionEvent))
+        .order_by(ExecutionEvent.sequence.desc())
+    )
+    # SessionMessage references the authorized session's globally unique PK.
+    # Include only headers, to distinguish missing input from a failed reply.
+    messages = (
+        select(
+            SessionMessage.sequence,
+            SessionMessage.created_at,
+            SessionMessage.role,
+            SessionMessage.run_id,
+            SessionMessage.command_id,
+        )
+        .where(SessionMessage.session_id == session.session_id)
+        .order_by(SessionMessage.sequence.desc())
+    )
+    return {
+        "runs": await newest(runs, 20),
+        "events": await newest(events, 100),
+        "messages": await newest(messages, 20),
+    }
+
+
 @dataclass
 class _Ledger:
     """manifest 里「收了什么、没收什么」的那两张表，和整包的体积账。"""
@@ -142,6 +191,8 @@ def _zip_time(moment: datetime) -> tuple[int, int, int, int, int, int]:
     local = moment.astimezone() if moment.tzinfo else moment
     if local.year < 1980:  # zip 的时间从 1980 年算起
         local = datetime(1980, 1, 1)
+    if local.year > 2107:
+        local = datetime(2107, 12, 31, 23, 59, 58)
     return (local.year, local.month, local.day, local.hour, local.minute, local.second)
 
 
@@ -164,6 +215,15 @@ def _add(
         ledger.skipped.append(
             {"path": arcname, "reason": "整包到了上限", "bytes": original_bytes})
         return False
+    # ZIP member names are visible separately from the redacted manifest.
+    try:
+        name_bytes = arcname.encode("utf-8")
+    except UnicodeEncodeError:
+        ledger.skipped.append({"path": "[UNENCODABLE]", "reason": "文件名无法编码为 UTF-8"})
+        return False
+    if redact(name_bytes)[1]:
+        ledger.skipped.append({"path": "[REDACTED]", "reason": "文件名含敏感信息"})
+        return False
     data, hits = redact(data)
     info = zipfile.ZipInfo(arcname, date_time=_zip_time(modified))
     info.compress_type = zipfile.ZIP_DEFLATED
@@ -183,7 +243,7 @@ def _read_tail(path: Path, size: int, cap: int) -> bytes:
     """最后 `cap` 字节，从下一个完整行开始。"""
     with path.open("rb") as handle:
         handle.seek(max(0, size - cap))
-        data = handle.read()
+        data = handle.read(cap)
     if size > cap:
         newline = data.find(b"\n")
         if 0 <= newline < len(data) - 1:
@@ -192,11 +252,8 @@ def _read_tail(path: Path, size: int, cap: int) -> bytes:
 
 
 def _run_files(runs_root: Path) -> tuple[list[Path], list[tuple[Path, OSError]]]:
-    """runs 根下的每个普通文件，以及进不去的目录。调度器目录与每个 run 的顶层记录排在前面。
-
-    到整包上限时先丢的是 `event_blobs/`、`scratch/` 这些深处的大件，而不是
-    `events.jsonl` / `transcript.jsonl`。
-    """
+    """Only known evidence files at the root or directly inside each run."""
+    allowed = {"events.jsonl", "transcript.jsonl", "activity.json", "execution.json"}
     found: list[Path] = []
     unreadable: list[tuple[Path, OSError]] = []
 
@@ -206,22 +263,93 @@ def _run_files(runs_root: Path) -> tuple[list[Path], list[tuple[Path, OSError]]]
         unreadable.append((Path(exc.filename or runs_root), exc))
 
     for directory, subdirectories, names in os.walk(runs_root, followlinks=False, onerror=_note):
-        subdirectories.sort()
-        found.extend(Path(directory) / name for name in sorted(names))
+        here = Path(directory)
+        if here == runs_root:
+            subdirectories[:] = sorted(
+                name for name in subdirectories
+                if not name.startswith(".") and name not in {"scratch", "event_blobs", "cache"}
+            )
+        else:
+            subdirectories.clear()
+        found.extend(here / name for name in names if name in allowed)
 
-    def priority(path: Path) -> tuple[int, int, str]:
-        relative = path.relative_to(runs_root)
-        nested = len(relative.parts) > 2
-        orchestrator = relative.parts[0].startswith("orchestrator__")
-        return (int(nested), int(not orchestrator), relative.as_posix())
+    return sorted(
+        found, key=lambda path: (not path.parent.name.startswith("orchestrator__"), path)
+    ), unreadable
 
-    return sorted(found, key=priority), unreadable
+
+_RUNTIME_METADATA = (
+    "transcript_path", "state_dir", "runtime_root", "workspace_dir", "project_root",
+    "runtime_identity", "durable_sink", "conversation_path", "pause_pending_path",
+    "system_prompt", "reasoning_content", "base_url",
+)
+
+
+def _trim_record(line: bytes, *, session_id: str, activity: bool = False) -> bytes:
+    """Keep the event and its measurements, not the entire injected model context."""
+    def omitted(reason: str) -> bytes:
+        return json.dumps({"diagnostics_omitted": reason, "bytes": len(line)}).encode() + b"\n"
+
+    # Never expand an unbounded JSON value in the collector. The event store
+    # normally externalizes large values, but older transcripts may not.
+    if len(line) > 2 * 1024 * 1024:
+        return omitted("record_too_large")
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        # Older runs also contain plain-text trace lines. Keep them subject
+        # to the same secret scrubber, but never pass through broken objects.
+        if activity or line.lstrip().startswith((b"{", b"[")):
+            return omitted("invalid_json")
+        return line
+    if not isinstance(row, dict):
+        return omitted("unexpected_record")
+    changed = False
+    for item in (row, row.get("event"), row.get("data")):
+        if not isinstance(item, dict):
+            continue
+        if item.get("session_id") and item["session_id"] != session_id:
+            return omitted("different_session")
+        for key in _RUNTIME_METADATA:
+            if key in item:
+                del item[key]
+                changed = True
+        binding = item.get("model_binding")
+        if isinstance(binding, dict) and "base_url" in binding:
+            del binding["base_url"]
+            changed = True
+        kind = item.get("event")
+        if kind == "loop_seed":
+            # Each turn repeats all history. Keep only the current user text
+            # in the original transcript, not again in its transport wrapper.
+            messages = item.pop("messages", None)
+            if item is row and isinstance(messages, list) and messages:
+                last = messages[-1]
+                if (isinstance(last, dict) and last.get("role") == "user"
+                        and isinstance(last.get("content"), str)):
+                    item["messages"] = [{"role": "user", "content": last["content"]}]
+            changed = True
+        elif kind == "hook_injection":
+            for key in ("messages", "contents", "previews"):
+                item.pop(key, None)
+            changed = True
+    if activity:
+        row.pop("command", None)
+        row.pop("app_binding", None)
+        changed = True
+    if not changed:
+        return line
+    try:
+        return json.dumps(row, ensure_ascii=False).encode() + b"\n"
+    except (ValueError, RecursionError):
+        return omitted("invalid_record")
 
 
 def _collect_runs(
-    archive: zipfile.ZipFile, ledger: _Ledger, redact: Redactor, runs_root: Path | None
+    archive: zipfile.ZipFile, ledger: _Ledger, redact: Redactor, runs_root: Path | None,
+    *, session_id: str,
 ) -> None:
-    if runs_root is None or not runs_root.is_dir():
+    if runs_root is None or runs_root.is_symlink() or not runs_root.is_dir():
         ledger.skipped.append({"path": "runs/", "reason": "这个会话在这台机器上没有运行记录目录"})
         return
     files, unreadable = _run_files(runs_root)
@@ -229,18 +357,21 @@ def _collect_runs(
         try:
             relative = directory.relative_to(runs_root).as_posix()
         except ValueError:
-            relative = str(directory)
-        ledger.skipped.append({"path": f"runs/{relative}".rstrip("/") + "/", "reason": f"读不到：{exc}"})
+            relative = "[unknown]"
+        ledger.skipped.append(
+            {"path": f"runs/{relative}".rstrip("/") + "/", "reason": _read_error(exc)}
+        )
     if not files and not unreadable:
-        # README 承诺「runs/ 这个会话的全部运行记录」；一个都没有时要说清是目录空着，
-        # 不是没收 —— worker 在建 run 目录之前就死掉的会话（lujy 10-15）就是这样。
-        ledger.skipped.append({"path": "runs/", "reason": "运行记录目录存在但是空的：这个会话没有任何 run 起来过"})
+        # Absence of files alone does not prove that no run was ever started.
+        ledger.skipped.append(
+            {"path": "runs/", "reason": "可收集的记录为空，没有任何 run 文件符合收集范围"}
+        )
     for path in files:
         arcname = "runs/" + path.relative_to(runs_root).as_posix()
         try:
             info = os.lstat(path)
         except OSError as exc:
-            ledger.skipped.append({"path": arcname, "reason": f"读不到：{exc}"})
+            ledger.skipped.append({"path": arcname, "reason": _read_error(exc)})
             continue
         if not stat.S_ISREG(info.st_mode):
             # 套接字（worker.sock）、符号链接这类不是记录，打不进包，也不该跟过去。
@@ -258,10 +389,23 @@ def _collect_runs(
                 data = _read_tail(path, size, FILE_CAP_BYTES)
                 note = f"只留了最后 {len(data)} 字节"
             else:
-                data = path.read_bytes()
+                if ledger.total_bytes + size > TOTAL_CAP_BYTES:
+                    ledger.skipped.append(
+                        {"path": arcname, "reason": "整包到了上限", "bytes": size}
+                    )
+                    continue
+                with path.open("rb") as handle:
+                    data = handle.read(size)
         except OSError as exc:
-            ledger.skipped.append({"path": arcname, "reason": f"读不到：{exc}"})
+            ledger.skipped.append({"path": arcname, "reason": _read_error(exc)})
             continue
+        if path.suffix == ".jsonl":
+            filtered = io.BytesIO()
+            for line in io.BytesIO(data):
+                filtered.write(_trim_record(line, session_id=session_id))
+            data = filtered.getvalue()
+        elif path.name == "activity.json":
+            data = _trim_record(data, session_id=session_id, activity=True)
         _add(
             archive, ledger, redact, arcname, data,
             original_bytes=size,
@@ -282,7 +426,7 @@ def slice_backend_log(
 
     一条记录 = 带 `timestamp=` 的那一行 + 它后面不带时间戳的续行（traceback、
     uvicorn 自己打的行）。续行跟着它前面那条走，时间窗和点名都按整条判。
-    `naming` 给了就只留提到其中任何一个的记录（组织服务器上用）。
+    `naming` 给了就只留提到其中任何一个的记录（两种部署都用）。
     """
     size = path.stat().st_size
     start = max(0, size - scan_bytes)
@@ -290,14 +434,23 @@ def slice_backend_log(
     kept_bytes = 0
     dropped_for_cap = 0
     records_in_window = 0
-    needles = tuple(name.encode() for name in naming) if naming else None
+    named = None
+    if naming:
+        identifiers = b"|".join(re.escape(name.encode()) for name in naming)
+        named = re.compile(rb"(?<![a-zA-Z0-9_-])(?:" + identifiers + rb")(?![a-zA-Z0-9_-])")
+
+    session_route = re.compile(rb"(?:/sessions/|\bsession_id=)([a-zA-Z0-9_-]+)")
+    target = naming[0].encode() if naming else None
 
     def settle(record: list[bytes] | None, in_window: bool) -> None:
         nonlocal kept_bytes, dropped_for_cap, records_in_window
         if not record or not in_window:
             return
+        # A traceback mentioning our ID must not pull in another session.
+        if named is not None and not named.search(record[0]):
+            return
         text = b"".join(record)
-        if needles is not None and not any(needle in text for needle in needles):
+        if target and any(match[1] != target for match in session_route.finditer(text)):
             return
         records_in_window += 1
         if len(text) > cap_bytes:
@@ -334,7 +487,7 @@ def slice_backend_log(
         "dropped_oldest_for_size": dropped_for_cap,
         "scanned_from_byte": start,
         "file_bytes": size,
-        "filter": "records naming this session or project" if naming else "all records in window",
+        "filter": "records naming this session" if naming else "all records in window",
     }
     return b"".join(kept), facts
 
@@ -346,37 +499,44 @@ def _collect_logs(
     logs_dir: Path,
     *,
     since_local: datetime,
-    naming: tuple[str, ...] | None,
+    naming: tuple[str, ...],
+    include_permissions: bool,
 ) -> dict:
-    facts: dict = {"dir": str(logs_dir)}
+    facts: dict = {}
+    if logs_dir.is_symlink():
+        ledger.skipped.append({"path": "logs/", "reason": "不读取链接目录"})
+        return facts
     backend_log = logs_dir / BACKEND_LOG_NAME
-    if backend_log.is_file():
-        try:
-            data, slice_facts = slice_backend_log(
-                backend_log, since_local=since_local, naming=naming
-            )
-        except OSError as exc:
-            ledger.skipped.append({"path": f"logs/{BACKEND_LOG_NAME}", "reason": f"读不到：{exc}"})
-        else:
-            facts[BACKEND_LOG_NAME] = slice_facts
-            _add(
-                archive, ledger, redact, f"logs/{BACKEND_LOG_NAME}", data,
-                original_bytes=slice_facts["file_bytes"],
-                modified=datetime.fromtimestamp(backend_log.stat().st_mtime),
-                note="按时间窗截出的一段",
-            )
-    else:
+    try:
+        info = backend_log.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("Not a regular file")
+        modified = datetime.fromtimestamp(info.st_mtime)
+        data, slice_facts = slice_backend_log(backend_log, since_local=since_local, naming=naming)
+    except FileNotFoundError:
         ledger.skipped.append({
             "path": f"logs/{BACKEND_LOG_NAME}",
             "reason": "这台机器的数据根里没有后端日志（组织服务器的日志通常在系统日志里）",
         })
-    if naming is not None:
-        # 组织服务器上别的日志是整台机器的，谁的都有。不收。
+    except OSError as exc:
+        ledger.skipped.append({"path": f"logs/{BACKEND_LOG_NAME}", "reason": _read_error(exc)})
+    else:
+        facts[BACKEND_LOG_NAME] = slice_facts
+        if data:
+            _add(
+                archive, ledger, redact, f"logs/{BACKEND_LOG_NAME}", data,
+                original_bytes=slice_facts["file_bytes"], modified=modified,
+                note="仅收录关联到本会话的日志",
+            )
+        else:
+            ledger.skipped.append(
+                {"path": f"logs/{BACKEND_LOG_NAME}", "reason": "没有匹配本会话的记录"}
+            )
+    if not include_permissions:
         return facts
-    if not logs_dir.is_dir():
-        return facts
-    for path in sorted(logs_dir.iterdir()):
-        if path.name == BACKEND_LOG_NAME:
+    for name in ("permissions.jsonl", "permissions-snapshot.json"):
+        path = logs_dir / name
+        if not path.is_file():
             continue
         arcname = f"logs/{path.name}"
         try:
@@ -385,7 +545,7 @@ def _collect_logs(
                 continue
             data = _read_tail(path, info.st_size, OTHER_LOG_TAIL_BYTES)
         except OSError as exc:
-            ledger.skipped.append({"path": arcname, "reason": f"读不到：{exc}"})
+            ledger.skipped.append({"path": arcname, "reason": _read_error(exc)})
             continue
         _add(
             archive, ledger, redact, arcname, data,
@@ -402,28 +562,91 @@ def _as_utc(moment: datetime | None) -> datetime | None:
     return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
-def _readme(session_id: str, generated: datetime) -> str:
+def _overview(manifest: dict) -> str:
+    timeline = manifest["timeline"]
+    app = manifest["app"]
+    lines = [
+        f"版本 / Version  {app['version'] or '—'}  ·  {app['profile']}  ·  {app['os']}",
+        f"生成时间 / Generated  {manifest['generated_at']}",
+        f"会话 / Session  {manifest['session']['id']}",
+        f"导出请求 / Export request  {manifest['request_id'] or '—'}",
+    ]
+    if timeline.get("unavailable"):
+        lines.append("无法读取运行时间线 / Timeline unavailable")
+    else:
+        runs = timeline.get("runs", {}).get("items", [])
+        events = timeline.get("events", {}).get("items", [])
+        if runs:
+            run = runs[-1]
+            lines.append(f"最近启动 / Latest run  {run.get('id')}  ·  {run.get('node_type') or '—'}"
+                         f"  ·  {run.get('status')}  ·  重试 / Retries {run.get('retry_count')}")
+            failure = next(
+                (r for r in reversed(runs) if r.get("failure_code") or r.get("status") == "failed"),
+                None,
+            )
+            if failure:
+                lines.append(f"最近失败的运行 / Failed run  "
+                             f"{failure.get('id')}  ·  {failure.get('failure_code') or '—'}"
+                             f"  ·  {failure.get('ended_at') or failure.get('updated_at') or '—'}")
+        else:
+            lines.append("未找到运行记录 / No recorded runs")
+        if events:
+            event = events[-1]
+            lines.append(f"最后事件 / Last event  #{event.get('sequence')}  "
+                         f"{event.get('kind') or '—'}"
+                         f"  ·  {event.get('occurred_at')}")
+        if any(timeline.get(key, {}).get("has_older") for key in ("runs", "events", "messages")):
+            lines.append("只显示近期记录 / Earlier records omitted")
+    environment = manifest["environment"]
+    if environment.get("unavailable"):
+        lines.append("未取得环境状态 / Environment unavailable")
+    elif environment.get("warnings"):
+        codes = [w["code"] for w in environment["warnings"] if w.get("code")]
+        lines.append("环境告警 / Warnings  " + ", ".join(codes[:5]))
+    if manifest["skipped"]:
+        lines.append(f"未收集项 / Skipped  {len(manifest['skipped'])}  ·  详见 / See manifest.json")
+    return "\n".join(lines) + "\n\n"
+
+
+def _readme(manifest: dict) -> str:
+    summary_only = manifest["scope"] == "summary"
+    overview = _overview(manifest)
+    feedback = (
+        "\n反馈时请注明出错时间和时区、当时的操作、预期结果、实际现象和能否复现。请勿附上密码或密钥。\n"
+        "When reporting an issue, include the time and time zone, action, expected "
+        "and actual results, "
+        "and whether it happens again. Omit passwords and credentials.\n"
+    )
+    if summary_only:
+        return (
+            "ScienceMate 会话诊断摘要 / Session diagnostics summary\n\n"
+            f"{overview}"
+            "请先看 manifest.json 的 timeline。"
+            "它列出最近 20 次运行、100 条事件和 20 条消息的索引。\n"
+            "has_older 表示还有更早记录。摘要含项目、会话和运行标识，请在分享前检查。\n"
+            "未收集对话、工具输入输出、运行文件或机器日志。\n\n"
+            "See timeline in manifest.json for the latest 20 runs, "
+            "100 event headers and 20 message headers.\n"
+            "has_older indicates earlier records. "
+            "Check project, session and run IDs before sharing.\n"
+            "No conversation, tool inputs or outputs, run files or machine logs are included.\n"
+        ) + feedback
     return (
         "ScienceMate 会话诊断包\n"
         "======================\n\n"
-        f"会话：{session_id}\n"
-        f"生成时间：{generated.astimezone().isoformat(sep=' ', timespec='seconds')}\n\n"
+        f"{overview}"
         "里面有什么：\n"
-        "  runs/          这个会话的全部运行记录（调度器和它派出的每个节点），\n"
-        "                 包括完整的对话、工具调用和输出。\n"
-        "  logs/          这台机器的后端日志里和这个会话同一时段的部分。\n"
-        "  manifest.json  版本、平台，以及每个文件收了多少、哪些没收和原因。\n\n"
-        "密钥（模型服务的 key、口令、令牌、连接串、私钥等）在打包时已经抹掉（显示为 [REDACTED]）。\n"
-        "对话内容和研究过程没有抹。发给别人之前，请确认你愿意分享这些内容。\n\n"
+        "  manifest.json  版本、平台、近期运行和事件索引（timeline）、文件清单和缺失原因。\n"
+        "  runs/          运行记录，可能含完整对话、工具调用和输出。\n"
+        "  logs/          环境状态与本会话的后端日志。个人版有权限变更告警时另附权限记录。\n\n"
+        "不附外置大附件、缓存或整机日志。重复的上下文已精简，diagnostics_omitted 标明跳过的记录。\n"
+        "检测到的密钥已替换为 [REDACTED]。分享前请检查对话、研究内容、路径和日志。\n\n"
         "---\n\n"
         "ScienceMate session diagnostics\n\n"
-        "runs/ holds every run record of this session (the orchestrator and each node it\n"
-        "dispatched), including the full conversation and tool output. logs/ holds the\n"
-        "part of this machine's backend log from the same period. Secrets (model API keys,\n"
-        "passwords, tokens, connection strings, private keys) were replaced with [REDACTED];\n"
-        "the research content was not. Check that you are happy\n"
-        "to share it before sending it to anyone.\n"
-    )
+        "Start with timeline, included and skipped in manifest.json. Detected secrets were\n"
+        "replaced with [REDACTED]. Check conversations, research content, tool output, paths\n"
+        "and logs before sharing. Large external event attachments are omitted.\n"
+    ) + feedback
 
 
 def _environment_summary(environment: dict) -> dict:
@@ -457,18 +680,22 @@ def write_diagnostics_bundle(
     destination_dir: Path | None = None,
     now: datetime | None = None,
     environment: dict | None = None,
+    timeline: dict | None = None,
+    request_id: str | None = None,
+    summary_only: bool = False,
 ) -> DiagnosticsBundle:
     """Write a redacted temporary ZIP; HTTP runs this inside its owned process."""
     generated = now or datetime.now(UTC)
     created = _as_utc(session_created_at) or generated
     since_local = created.astimezone().replace(tzinfo=None) - LOG_WINDOW_LEAD
-    # 日志是很多人共用的（组织服务器）：只收点名了这个会话或项目的记录。
-    naming = (session_id, project_id) if shared_log else None
+    # A project can contain sessions belonging to different people.
+    naming = (session_id,)
     redact = Redactor(secrets)
     ledger = _Ledger()
 
     stamp = generated.astimezone().strftime("%Y%m%d-%H%M%S")
-    filename = f"session-diagnostics-{session_id[:8]}-{stamp}.zip"
+    prefix = "session-diagnostics-summary" if summary_only else "session-diagnostics"
+    filename = f"{prefix}-{session_id[:8]}-{stamp}.zip"
     handle = tempfile.NamedTemporaryFile(
         prefix="session-diagnostics-", suffix=".zip", delete=False,
         dir=str(destination_dir) if destination_dir else None,
@@ -476,22 +703,41 @@ def write_diagnostics_bundle(
     path = Path(handle.name)
     try:
         with handle, zipfile.ZipFile(handle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            _collect_runs(archive, ledger, redact, runs_root)
-            log_facts = _collect_logs(
-                archive, ledger, redact, logs_dir, since_local=since_local, naming=naming
-            )
-            # 会话顶部条幅读的那一份环境报告（能力位 + 每条 environment_warning 的事实与提案）。
-            # 原文进 logs/，摘要进 manifest 的 environment 节；没有就写明没有，不省略。
-            if environment is None:
-                environment = {"unavailable": "这次打包没有拿到环境报告"}
-            environment_bytes = json.dumps(environment, ensure_ascii=False, indent=2, default=str).encode()
-            _add(
-                archive, ledger, redact, f"logs/{ENVIRONMENT_FILENAME}", environment_bytes,
-                original_bytes=len(environment_bytes), modified=generated.astimezone().replace(tzinfo=None),
-                note="会话条幅读的那一份环境报告",
-            )
+            sources = {}
+            if summary_only:
+                environment_facts = _summary_environment(environment)
+            else:
+                _collect_runs(archive, ledger, redact, runs_root, session_id=session_id)
+                if environment is None:
+                    environment = {"unavailable": "这次打包没有拿到环境报告"}
+                environment = _detailed_environment(environment)
+                sources["logs"] = _collect_logs(
+                    archive,
+                    ledger,
+                    redact,
+                    logs_dir,
+                    since_local=since_local,
+                    naming=naming,
+                    include_permissions=not shared_log
+                    and any(
+                        w["code"] == "data_root_permissions_changed"
+                        for w in environment.get("warnings", [])
+                    ),
+                )
+                environment_bytes = json.dumps(
+                    environment, ensure_ascii=False, indent=2, default=str
+                ).encode()
+                environment_facts = _environment_summary(environment)
+                if not _add(
+                    archive, ledger, redact, f"logs/{ENVIRONMENT_FILENAME}", environment_bytes,
+                    original_bytes=len(environment_bytes), modified=generated,
+                    note="会话环境告警与能力状态",
+                ):
+                    environment_facts.pop("file", None)
             manifest = {
                 "format": 1,
+                "scope": "summary" if summary_only else "detailed",
+                "request_id": request_id,
                 "generated_at": generated.isoformat(),
                 "app": {
                     "version": app_version,
@@ -500,12 +746,14 @@ def write_diagnostics_bundle(
                     "os": platform.platform(),
                     "python": platform.python_version(),
                 },
-                "session": {"id": session_id, "project_id": project_id, **session_facts},
-                "environment": _environment_summary(environment),
-                "sources": {
-                    "runs_root": str(runs_root) if runs_root is not None else None,
-                    "logs": log_facts,
+                "session": {
+                    "id": session_id,
+                    "project_id": project_id,
+                    **_summary_facts(session_facts),
                 },
+                "timeline": timeline if timeline is not None else {"unavailable": True},
+                "environment": environment_facts,
+                "sources": sources,
                 "limits": {
                     "file_cap_bytes": FILE_CAP_BYTES,
                     "total_cap_bytes": TOTAL_CAP_BYTES,
@@ -515,7 +763,7 @@ def write_diagnostics_bundle(
                 "included": ledger.included,
                 "skipped": ledger.skipped,
             }
-            # manifest 自己也过一遍抹除：会话标题、路径里理论上也可能带着 key。
+            # 文件清单和人读的概览也必须经过脱敏。
             manifest_bytes, _ = redact(
                 json.dumps(manifest, ensure_ascii=False, indent=2, default=str).encode()
             )
@@ -525,7 +773,7 @@ def write_diagnostics_bundle(
             )
             archive.writestr(
                 zipfile.ZipInfo("README.txt", date_time=_zip_time(generated)),
-                _readme(session_id, generated).encode(),
+                redact(_readme(manifest).encode())[0],
                 compress_type=zipfile.ZIP_DEFLATED,
             )
     except BaseException:
@@ -544,6 +792,47 @@ def session_runs_root(project_id: str, session_id: str) -> Path | None:
         return None
 
 
+def _summary_facts(facts: dict) -> dict:
+    return {key: facts.get(key) for key in (
+        "lifecycle_status", "created_at", "updated_at", "model_backend_id",
+    )}
+
+
+def _summary_environment(report: dict | None) -> dict:
+    if report is None or "unavailable" in report:
+        return {"unavailable": True}
+    warnings = report.get("warnings")
+    return {
+        "source": _code(report.get("source")),
+        "warnings": [
+            {k: _code(item.get(k)) for k in ("code", "severity")} for item in warnings[:50]
+            if isinstance(item, dict)
+        ] if isinstance(warnings, list) else [],
+    }
+
+
+def _detailed_environment(report: dict | None) -> dict:
+    if not report or "unavailable" in report:
+        return {"unavailable": True}
+    data = _summary_environment(report)
+    warnings = report.get("warnings")
+    if isinstance(warnings, list):
+        originals = (w for w in warnings[:50] if isinstance(w, dict))
+        for item, original in zip(data["warnings"], originals):
+            for key in ("path", "changed_by_us", "errno", "winerror"):
+                if isinstance(original.get(key), (str, bool, int)):
+                    item[key] = original[key]
+    capabilities = report.get("capabilities")
+    if isinstance(capabilities, dict):
+        data["capabilities"] = {
+            k: v for k, v in capabilities.items() if _code(k) and isinstance(v, bool)
+        }
+    for key in ("repeated", "escalated"):
+        if isinstance(report.get(key), int):
+            data[key] = report[key]
+    return data
+
+
 def arguments_for_session(
     *,
     project_id: str,
@@ -552,6 +841,9 @@ def arguments_for_session(
     session_created_at: datetime | None,
     secrets: Iterable[str],
     environment: dict | None = None,
+    timeline: dict | None = None,
+    request_id: str | None = None,
+    summary_only: bool = False,
 ) -> dict:
     """Resolve host configuration for the isolated collector; do not collect here."""
     from app.assembly import profile_name, the_backend_log_is_shared
@@ -565,15 +857,20 @@ def arguments_for_session(
     return dict(
         project_id=project_id,
         session_id=session_id,
-        session_facts=session_facts,
+        session_facts=_summary_facts(session_facts),
         session_created_at=session_created_at,
-        runs_root=session_runs_root(project_id, session_id),
+        runs_root=None if summary_only else session_runs_root(project_id, session_id),
         logs_dir=the_data_root() / LOGS_DIRNAME,
         secrets=secrets,
         shared_log=the_backend_log_is_shared(),
         profile_label=profile_name(),
         app_version=version,
-        environment=environment,
+        environment=_summary_environment(environment)
+        if summary_only
+        else _detailed_environment(environment),
+        timeline=timeline,
+        request_id=request_id,
+        summary_only=summary_only,
     )
 
 

@@ -28,6 +28,49 @@ async def test_plan_endpoint_and_stream_preserve_both_languages(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["plan", "search", "stream"])
+async def test_original_query_survives_response_validation(monkeypatch, endpoint):
+    from nodes.literature.tools import academic_strategy
+    from nodes.literature.tools.academic_search import run_literature_search_plan
+
+    query = "超标量处理器设计"
+    monkeypatch.setattr(academic_strategy, "generate_academic_strategy",
+                        lambda question: ({"bilingual_queries": []}, {}))
+    node_plan = await run_literature_search_plan({"query": query})
+    paper = {"title": "Superscalar processor design", "source": "crossref",
+             "publication_category": "期刊文章"}
+
+    async def bridge(**kwargs):
+        if kwargs["op"] == "literature_search_plan":
+            return dict(node_plan)
+        return {**node_plan, "papers": [paper], "total": 1}
+
+    monkeypatch.setattr(literature.bridge, "call", bridge)
+    monkeypatch.setattr(literature, "select_effective_backend", AsyncMock(return_value=object()))
+    monkeypatch.setattr(literature, "_school_search", AsyncMock(return_value=[]))
+    payload = LiteratureSearchIn(query=query)
+    context = {"user": object(), "db": AsyncMock()}
+    if endpoint == "plan":
+        result = (await literature.plan_literature(payload, **context)).model_dump()
+    elif endpoint == "search":
+        result = (await literature.search_literature(payload, **context)).model_dump()
+    else:
+        stream = await literature.search_literature_stream(payload, **context)
+        events = [json.loads(chunk.removeprefix("data: ")) async for chunk in stream.body_iterator]
+        result = events[-1]
+        assert result["type"] == "done"
+
+    assert result["search_plan"] == node_plan["search_plan"]
+    (group,) = result["search_plan"]
+    assert group["id"] == "original"
+    assert group["query"] == group["zh"] == query and group["en"] == ""
+    assert group["origin"] == "user_query" and group["translation_status"] == "not_performed"
+    assert result["strategy_diagnostics"]["query_provenance"]["translation_performed"] is False
+    if endpoint != "plan":
+        assert [p["title"] for p in result["papers"]] == [paper["title"]]
+
+
+@pytest.mark.asyncio
 async def test_plan_failure_is_explicit(monkeypatch):
     from fastapi import HTTPException
     monkeypatch.setattr(literature,'select_effective_backend',AsyncMock(return_value=object()))

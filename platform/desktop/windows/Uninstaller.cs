@@ -90,6 +90,7 @@ internal static class Uninstaller
             paths.Add(Path.Combine(Footprint.DesktopDir(null), Footprint.ProductName + ".lnk"));
             string startMenu = Footprint.StartMenuDir(null);
             paths.Add(Path.Combine(startMenu, Footprint.ProductName + ".lnk"));
+            paths.Add(Path.Combine(startMenu, "ScienceMate Diagnostics.lnk"));
             // 没有清单就不知道当初装的是哪种语言 —— 两种名字都找（RemoveShortcuts 只删指向这份安装的）。
             foreach (string name in Footprint.EveryUninstallShortcutName())
                 paths.Add(Path.Combine(startMenu, name));
@@ -110,6 +111,7 @@ internal static class Uninstaller
                 string target = Footprint.ShortcutTarget(lnk);
                 bool mine = target != null
                     && (Footprint.SamePath(target, Path.Combine(installDir, Footprint.ShellExeName))
+                        || Footprint.SamePath(target, Path.Combine(installDir, "ScienceMate-Diagnostics.html"))
                         || Footprint.SamePath(target, Path.Combine(installDir, Footprint.UninstallerExeName)));
                 if (!mine)
                 {

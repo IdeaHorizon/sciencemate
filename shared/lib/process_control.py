@@ -400,8 +400,16 @@ def observe_previous_exit(receipt):
     marker = scope.get("launch_marker")
     root = receipt.get("root") or {}
     processes = receipt.get("known_processes") or []
-    if (receipt.get("cleanup_confirmed") is not False or receipt.get("basis") != "observed_tree"
-            or scope.get("kind") != "observed_tree" or scope.get("host") != local_process_host()
+    observed = receipt.get("basis") == "observed_tree" and scope.get("kind") == "observed_tree"
+    # A PID scan cannot prove kernel teardown. Require the backend's positive
+    # stop acknowledgement and the original host/boot, never a wall-clock guess.
+    stopped_cgroup = (
+        receipt.get("basis") == "kernel_scope" and scope.get("kind") == "cgroup"
+        and scope.get("backend") == "linux" and isinstance(scope.get("unit"), str)
+        and bool(scope["unit"].strip()) and scope.get("stop_confirmed") is True
+    )
+    if (receipt.get("cleanup_confirmed") is not False or not (observed or stopped_cgroup)
+            or scope.get("host") != local_process_host()
             or not isinstance(marker, str) or not re.fullmatch(r"[0-9a-f]{32}", marker)
             or receipt.get("payload_status") != "done" or type(receipt.get("payload_returncode")) is not int
             or not processes or root not in processes or any(not isinstance(row, dict)
@@ -423,6 +431,48 @@ def observe_previous_exit(receipt):
             return False
         time.sleep(0.02)
     return True
+
+
+def _readable_children_map(known: set[int]) -> dict[int, list[int]] | None:
+    """Linux fallback for psutil versions that leak EACCES from the global PPID scan.
+
+    A protected unrelated entry may be skipped. Failure to inspect our own
+    known processes or to read the process table must remain visible.
+    """
+    children: dict[int, list[int]] = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as handle:
+                raw = handle.read().decode("utf-8", "replace")
+            # Field 2 is comm and may contain spaces and ')'; field 4 is ppid.
+            fields = raw[raw.rindex(")") + 2:].split()
+            children.setdefault(int(fields[1]), []).append(int(name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            if int(name) in known:
+                return None
+        except (OSError, ValueError, IndexError):
+            return None
+    return children
+
+
+def _descendants_of(pid: int, children_map: dict[int, list[int]]) -> list[int]:
+    found: list[int] = []
+    stack, seen = [pid], {pid}
+    while stack:
+        for child in children_map.get(stack.pop(), ()):
+            if child not in seen:
+                seen.add(child)
+                found.append(child)
+                stack.append(child)
+    return found
 
 
 class ProcessTree:
@@ -453,18 +503,31 @@ class ProcessTree:
 
     def sample(self) -> None:
         """Observe descendants while their parents still expose the relationship."""
+        children_map = None
         for pid, identity in list(self.identities.items()):
             if not alive(pid) or identity_matches(pid, identity) is not True:
                 continue
-            try:
-                children = psutil.Process(pid).children(recursive=True)
-            except (psutil.NoSuchProcess, psutil.ZombieProcess):
-                continue
-            except (psutil.AccessDenied, psutil.Error) as exc:
-                self._error(f"descendants_unreadable:{pid}:{type(exc).__name__}")
-                continue
-            for child in children:
-                self._remember(child.pid)
+            if children_map is None:
+                try:
+                    for child in psutil.Process(pid).children(recursive=True):
+                        self._remember(child.pid)
+                    continue
+                except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                    continue
+                except PermissionError:
+                    if not sys.platform.startswith("linux"):
+                        self._error(f"descendants_unreadable:{pid}:PermissionError")
+                        continue
+                    children_map = _readable_children_map(set(self.identities))
+                    if children_map is None:
+                        self._error("descendants_unreadable:proc_scan")
+                        return
+                except psutil.Error as exc:
+                    self._error(f"descendants_unreadable:{pid}:{type(exc).__name__}")
+                    continue
+            if identity_matches(pid, identity) is True:
+                for child in _descendants_of(pid, children_map):
+                    self._remember(child)
 
     def _marked(self) -> None:
         if not self.marker or _WINDOWS:

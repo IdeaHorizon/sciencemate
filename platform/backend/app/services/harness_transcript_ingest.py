@@ -268,11 +268,16 @@ def resolve_wrapper(
     byte_end = int(event.get("byte_end") or 0)
     # Read the same protocol budget as the configured worker, without importing
     # a runtime before the standalone backend has selected its checkout.
-    maximum = workspace_transcript_module().MAX_TRANSCRIPT_RECORD_BYTES
+    codec = workspace_transcript_module()
+    budget = codec.MAX_TRANSCRIPT_RECORD_BYTES
+    maximum = getattr(codec, "MAX_TRANSCRIPT_REASSEMBLY_BYTES", budget)
+    size = byte_end - byte_start
     if (
         byte_start < 0
-        or byte_end <= byte_start
-        or byte_end - byte_start > maximum
+        or size <= 0
+        or size > maximum
+        or byte_end > transcript_path.stat().st_size
+        or (size > budget and transcript_path.name != "transcript.jsonl")
     ):
         raise RuntimeError(
             "Harness transcript wrapper has an invalid byte range "
@@ -289,6 +294,52 @@ def file_identity_of(path: Path) -> str:
     """
     stat = path.stat()
     return f"{stat.st_dev:x}:{stat.st_ino:x}"
+
+
+def _read_native_record(
+    transcript_path: Path, byte_start: int, byte_end: int, budget: int,
+) -> tuple[bytes, dict[str, Any]]:
+    """Read one source fact without trusting the wrapper's inline preview."""
+    size = byte_end - byte_start
+    with transcript_path.open("rb") as source:
+        if size > budget:
+            # Large legacy lines must be complete, newline-aligned JSONL.
+            # Read bounded pages, preserving UTF-8 and the original hash across
+            # page boundaries. Never accept a partial line or a second record.
+            if byte_start:
+                source.seek(byte_start - 1)
+                if source.read(1) != b"\n":
+                    raise RuntimeError("Transcript record starts inside a line")
+            pages = bytearray()
+            while len(pages) < size:
+                page = source.readline(min(budget, 256 * 1024, size - len(pages)))
+                if not page:
+                    raise RuntimeError("Transcript record was truncated")
+                pages.extend(page)
+                if page.endswith(b"\n"):
+                    break
+            if len(pages) != size or not pages.endswith(b"\n"):
+                raise RuntimeError("Expected exactly one complete transcript record")
+            pages.pop()
+            if pages.endswith(b"\r"):
+                pages.pop()
+            raw_line = bytes(pages)
+            del pages
+        else:
+            source.seek(byte_start)
+            raw_line = source.read(size)
+            if len(raw_line) != size:
+                raise RuntimeError("Transcript record was truncated")
+            raw_line = raw_line.rstrip(b"\r\n")
+    try:
+        native = json.loads(raw_line)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Transcript bytes [{byte_start},{byte_end}) of {transcript_path} are not JSON"
+        ) from exc
+    if not isinstance(native, dict):
+        raise RuntimeError("A transcript record must be a JSON object")
+    return raw_line, native
 
 
 async def ingest_transcript_wrapper(
@@ -319,19 +370,16 @@ async def ingest_transcript_wrapper(
     transcript_path, byte_start, byte_end = resolve_wrapper(
         event, project_id=context.project_id, session_id=context.session_id
     )
-    with transcript_path.open("rb") as source:
-        source.seek(byte_start)
-        raw_line = source.read(byte_end - byte_start).rstrip(b"\r\n")
+    codec = workspace_transcript_module()
+    budget = codec.MAX_TRANSCRIPT_RECORD_BYTES
+    if byte_end - byte_start > budget:
+        raw_line, native = await asyncio.to_thread(
+            _read_native_record, transcript_path, byte_start, byte_end, budget
+        )
+    else:
+        raw_line, native = _read_native_record(transcript_path, byte_start, byte_end, budget)
     try:
-        native = json.loads(raw_line)
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Transcript bytes [{byte_start},{byte_end}) of {transcript_path} are not JSON"
-        ) from exc
-    if not isinstance(native, dict):
-        raise RuntimeError("A transcript record must be a JSON object")
-    try:
-        native = workspace_transcript_module().restore_workspace_record(native, transcript_path)
+        native = codec.restore_workspace_record(native, transcript_path)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         raise RuntimeError(f"Invalid external workspace record: {exc}") from exc
     file_identity = file_identity_of(transcript_path)

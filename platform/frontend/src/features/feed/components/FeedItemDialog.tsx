@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { renderFeedAbstract } from "../lib/feed-abstract";
 import { retainDetailTranslation, type DetailTranslation } from "../lib/feed-detail-translation";
 import { ExternalLink, X } from "lucide-react";
 import { Badge } from "@/shared/ui";
@@ -21,6 +22,11 @@ import { useFeedImageAsset } from "../hooks/useFeedImage";
 import { HandoffAction } from "./HandoffAction";
 import { FeedSaveAction } from "./FeedSaveAction";
 import { FeedAttribution } from "./FeedAttribution";
+
+function DetailSummary({ text, paper }: { text: string | null; paper: boolean }) {
+  const content = useMemo(() => paper && text ? renderFeedAbstract(text) : text, [paper, text]);
+  return content ? <p className="feed-dialog-summary">{content}</p> : null;
+}
 
 /**
  * 点开一张卡之后的详情窗。
@@ -158,7 +164,7 @@ export function FeedItemDialog({
           {Boolean(item.extra.school_library) && <p className="feed-dialog-attribution">{say({ zh: "学校馆藏：{name}", en: "School library: {name}" }, lang, { name: String(item.extra.school_library) })}</p>}
 
           {/* 摘要**不截断** —— 这正是打开详情要看的东西。 */}
-          {(displayedSummaryZh || item.summary) && <p className="feed-dialog-summary">{displayedSummaryZh || item.summary}</p>}
+          <DetailSummary text={displayedSummaryZh || item.summary} paper={item.kind === "paper"} />
 
           <div className="feed-dialog-actions">
             {typeof item.extra.school_fulltext_url === "string" && item.extra.school_fulltext_url && (

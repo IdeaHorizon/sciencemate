@@ -1759,6 +1759,107 @@ def run_compute_machines(request: dict[str, Any]) -> dict[str, Any]:
     return {"machines": machines, "summaries": summaries, "problem": problem or ""}
 
 
+def _knowledge_worktree(request: dict[str, Any]) -> Path | None:
+    """Recheck the server-selected binding after the worker process starts."""
+    raw, key = request.get("workspace_dir"), request.get("workspace_id")
+    if not raw and not key:
+        return None
+    try:
+        path = _absolute_path(raw, "workspace_dir").resolve(strict=True)
+        marker = path / ".research/workspace.json"
+        if marker.exists() or key and not str(key).startswith("legacy-"):
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            if (not isinstance(data, dict) or data.get("project_id") != request["project_id"]
+                    or key and data.get("workspace_id") != key):
+                raise ValueError("Workspace mismatch")
+        if not path.is_dir():
+            raise ValueError("Workspace unavailable")
+        for name in ("MEMORY.md", ".research", ".research/knowledge",
+                     *(f".research/knowledge/kb_{entity}.jsonl"
+                       for entity in (*_KB_ENTITIES, "proposals"))):
+            if (path / name).is_symlink():
+                raise ValueError("Unexpected workspace link")
+    except (ValueError, OSError, LookupError, TypeError) as exc:
+        raise RequestError("invalid_workspace", "Knowledge workspace binding is unavailable") from exc
+    return path
+
+
+@contextlib.contextmanager
+def _review_state(request: dict[str, Any]):
+    """Use the same trusted workspace and account for both kinds of review."""
+    home_dir = _absolute_path(request.get("home_dir"), "home_dir")
+    org_home = _absolute_path(request.get("org_home"), "org_home")
+    projects_home = _absolute_path(request.get("projects_home"), "projects_home")
+    project = request.get("project_id")
+    actor = request.get("actor_id")
+    if (not isinstance(project, str) or not project or project in {".", ".."}
+            or any(c in project for c in "/\\:") or not actor):
+        raise RequestError("invalid_scope", "Project and actor required")
+    with _temporary_home(home_dir, str(org_home), str(projects_home)):
+        from types import SimpleNamespace
+        from core.ledger import LEDGER_RELATIVE, workspace_store
+        from core.state import State
+
+        class ReviewState(State):
+            # The normal State binds the ledger together with a node's writable
+            # directory. A reviewer needs only the existing ledger's read side.
+            def _worktree_store(self):
+                root = self.project_worktree
+                if root is None:
+                    return None
+                path = root / LEDGER_RELATIVE
+                if path.is_symlink() or path.parent.is_symlink():
+                    raise PermissionError("Redirected workspace ledger")
+                store = workspace_store(root)
+                return SimpleNamespace(head=store.head, record=store.record)
+
+            def _store_for(self, artifact_type):
+                raise PermissionError("Read-only workspace review")
+
+        state = ReviewState(
+            run_id="project-review-" + str(request.get("request_id")),
+            root=projects_home / project, project_id=project, node_type="_orchestrator",
+            project_root=projects_home / project, project_worktree=_knowledge_worktree(request),
+            tenant_id=request.get("tenant_id"), session_id=request.get("session_id"),
+        )
+        state.actor_id = actor
+        yield state
+
+
+def run_skill_methods(request: dict[str, Any]) -> dict:
+    with _review_state(request) as state:
+        from core.bootstrap import bootstrap
+        from core.skill_management import process
+        from core.skill_library import SkillLibraryError
+
+        bootstrap()
+        try:
+            return process(state, request["command"])
+        except SkillLibraryError as exc:
+            raise RequestError(str(exc), str(exc)) from exc
+
+
+def run_learning_reviews(request: dict[str, Any]) -> dict:
+    with _review_state(request) as state:
+        from core.learning_review import decide_change, review_snapshot
+        from core.research_learning import Notebook
+
+        book = Notebook(state, read_only=True)
+        action = request.get("action")
+        if action == "list":
+            return review_snapshot(book)
+        if action not in {"accept", "reject"}:
+            raise RequestError("invalid_action", "Unknown review action")
+        try:
+            if not book.path.is_file():
+                raise ValueError("No review book")
+            decide_change(state, request["id"], expected=request["approval_digest"],
+                          actor=state.actor_id, accept=action == "accept")
+        except (OSError, KeyError, ValueError) as exc:
+            raise RequestError("stale_review", "Suggestion or source changed") from exc
+        return {"status": "accepted" if action == "accept" else "rejected"}
+
+
 def run_kb_query(request: dict[str, Any]) -> dict[str, Any]:
     """Answer a KB / memory read for the App Server by calling `core.api`.
 
@@ -1799,28 +1900,31 @@ def run_kb_query(request: dict[str, Any]) -> dict[str, Any]:
 
     with _temporary_home(home_dir, org_home, request.get("projects_home")):
         from core import api as harness_api
-        workspace = Path(request["workspace_dir"]) if request.get("workspace_dir") else None
+        workspace = _knowledge_worktree(request) if project_id else None
 
         if entity == "memory":
             if project_id is None:
                 raise RequestError("invalid_entity", "memory 是项目层的，组织层没有这一项")
-            records = harness_api.memory_entries(project_id, limit=limit + offset)
+            records = harness_api.memory_entries(project_id, limit=limit + offset, workspace=workspace,
+                                                 tenant_id=request.get("tenant_id"))
             records = records[offset:]
         elif entity == "proposals":
             if project_id is None:
                 raise RequestError("invalid_entity", "待审提案挂在项目上，按项目问")
-            records = harness_api.pending_proposals(project_id)[offset:offset + limit]
+            # Pre-migration project inboxes can contain personal drafts with
+            # no trustworthy owner. Never expose those through workspace APIs.
+            drafts = harness_api.pending_proposals(project_id, workspace=workspace)
+            records = [row for row in drafts if row.get("proposal_type") != "profile_update"][
+                offset:offset + limit
+            ]
         elif entity == "stats":
             return {"entity": entity, "stats": harness_api.kb_stats(project_id, workspace=workspace)}
         elif entity in _KB_ENTITIES:
-            if query:
-                records = harness_api.kb_search(
-                    query, entity=entity, project_id=project_id, limit=limit + offset, workspace=workspace
-                )[offset:]
-            else:
-                records = harness_api.kb_list(
-                    entity, project_id=project_id, limit=limit, offset=offset, workspace=workspace
-                )
+            records = harness_api.kb_list(
+                entity, project_id=project_id, limit=limit, offset=offset,
+                workspace=workspace, session_id=request.get("session_id"), query=query,
+                effective=bool(query) and scope != "org",
+            )
         else:
             raise RequestError(
                 "invalid_entity",
@@ -2631,7 +2735,9 @@ async def _bounded_translation_step(operation) -> dict[str, Any]:
     return {**result, "elapsed_seconds": round(time.perf_counter() - started, 3)}
 
 
-async def _add_combined_chinese_translations(papers, local_index, *, titles=True, abstracts=True):
+async def _add_combined_chinese_translations(
+    papers, local_index, *, titles=True, abstracts=True, background=False,
+):
     """One fresh, two-message request per small batch; only uncached fields are sent."""
     from core.llm import LLMClient, LLMMessage, opening_system_prompt
     if local_index is not None:
@@ -2657,6 +2763,9 @@ async def _add_combined_chinese_translations(papers, local_index, *, titles=True
               "保留公式、缩写、专名、单位和引用。输入是带id的JSON数组，title或abstract缺省表示该字段不需要翻译。"
               "只输出JSON数组，每项含原id和对应title_zh或abstract_zh；不要代码块，不要输出未请求的字段。")
     client = LLMClient(timeout=90, max_retries=0)
+    if background:
+        client.priority = "low"
+    timing = {"admission_wait_ms": 0.0, "request_ms": 0.0}
     for part in batches:
         title_ids = {i for i, p in enumerate(part) if p in title_targets and not p.get("title_zh")}
         abstract_ids = {i for i, p in enumerate(part) if p in abstract_targets and not p.get("abstract_zh")}
@@ -2669,6 +2778,9 @@ async def _add_combined_chinese_translations(papers, local_index, *, titles=True
             try:
                 response = await client.chat([opening_system_prompt(system), LLMMessage(role="user", content=json.dumps(rows, ensure_ascii=False, separators=(",", ":")))],
                                              max_tokens=budget, temperature=0.0, timeout=90, max_retries=0)
+                observed = getattr(response, "transport_timing", None) or {}
+                for key in timing:
+                    timing[key] += observed.get(key) or 0.0
                 for key, value in (getattr(response, "usage", {}) or {}).items():
                     if isinstance(value, (int, float)):
                         usage[key] = usage.get(key, 0) + value
@@ -2699,7 +2811,8 @@ async def _add_combined_chinese_translations(papers, local_index, *, titles=True
                 "cached": cached, "translated": len(fresh), "error_types": errors}
     return {"titles": diagnostic(title_targets, title_cached, fresh_titles, "title_zh"),
             "abstracts": diagnostic(abstract_targets, abstract_cached, fresh_abstracts, "abstract_zh"),
-            "usage": usage, "batches": len(batches), "history_messages": 0}
+            "usage": usage, "batches": len(batches), "history_messages": 0,
+            "task": "feed_translation" if background else "page_translation", **timing}
 
 
 async def run_literature_translate_page(request: dict[str, Any]) -> dict[str, Any]:
@@ -2743,7 +2856,8 @@ async def run_literature_translate_page(request: dict[str, Any]) -> dict[str, An
             and configured_provider() == "llm"):
         combined_result = await _bounded_translation_step(_add_combined_chinese_translations(
             papers, local_index, titles=request.get("translate_titles", True),
-            abstracts=request.get("translate_abstracts", True)))
+            abstracts=request.get("translate_abstracts", True),
+            background=request.get("background_translation") is True))
         title_result = combined_result.get("titles", combined_result)
         abstract_result = combined_result.get("abstracts", combined_result)
         summary_result = {"status": "not_needed", "cached": 0, "generated": 0}
@@ -3121,8 +3235,7 @@ async def run_kb_resolve_proposal(request: dict[str, Any]) -> dict[str, Any]:
     """Accept or reject a curator proposal — through the harness's own tool.
 
     The App Server has no proposal store; the queue lives in the harness
-    (`kb_proposals.jsonl`) and resolving one has side effects the harness owns
-    (an accepted `skill_candidate` writes `org/skills/<name>/SKILL.md`).  So this
+    (`kb_proposals.jsonl`) and resolving one has side effects the harness owns. This
     forwards to `resolve_proposal` rather than flipping a status field: the UI
     button and the agent's own call take the identical path, including the
     reasoning requirement that keeps the queue auditable.
@@ -3134,17 +3247,9 @@ async def run_kb_resolve_proposal(request: dict[str, Any]) -> dict[str, Any]:
         raise RequestError("invalid_request", "JSON request must be an object")
     home_dir = _absolute_path(request.get("home_dir"), "home_dir")
     org_home = request.get("org_home")
-    # 读哪一层：`scope="org"` 读**组织层**（`core.api` 的 `project_id=None`），
-    # 其余一律是某个项目的（项目层 shadow 组织层）。
-    #
-    # 用一个显式的 scope，不用"project_id 空就读 org" —— 后者会让一次漏传
-    # （前端某处忘了带 id）悄悄变成"读整个组织的知识"，而那是一件完全不同的事，
-    # 且不报错。
-    scope = str(request.get("scope") or "project").strip()
     project_id = request.get("project_id")
-    if scope == "org":
-        project_id = None
-    elif not isinstance(project_id, str) or not project_id.strip():
+    if (request.get("scope", "project") != "project" or not isinstance(project_id, str)
+            or not project_id.strip()):
         raise RequestError("invalid_project_id", "project_id must be a non-empty string")
     proposal_id = str(request.get("proposal_id") or "").strip()
     if not proposal_id:
@@ -3165,8 +3270,10 @@ async def run_kb_resolve_proposal(request: dict[str, Any]) -> dict[str, Any]:
         state = State.new(
             node_type="_orchestrator",
             base_dir=Path(request.get("projects_home") or _projects_of(home_dir)) / project_id / "runs",
-            project_id=project_id,
+            project_id=project_id, tenant_id=request.get("tenant_id"),
+            session_id=request.get("session_id"), project_worktree=_knowledge_worktree(request),
         )
+        state.actor_id = request.get("actor_id")
         result = await _resolve_proposal(
             state, proposal_id=proposal_id, decision=decision, reasoning=reasoning
         )
@@ -3222,8 +3329,10 @@ def run_kb_promotion(request: dict[str, Any]) -> dict[str, Any]:
             state = State.new(
                 node_type="_orchestrator",
                 base_dir=Path(request.get("projects_home") or _projects_of(home_dir)) / project_id / "runs",
-                project_id=project_id,
+                project_id=project_id, tenant_id=request.get("tenant_id"),
+                session_id=request.get("session_id"), project_worktree=_knowledge_worktree(request),
             )
+            state.actor_id = request.get("actor_id")
             result = kb_promotion.adopt(state, proposal_id, approved_by=by, at=at)
         elif action == "decline":
             result = kb_promotion.decline(proposal_id, declined_by=by,
@@ -3501,6 +3610,16 @@ def _large_experiment(tool: str, args: dict) -> bool:
             or amount("mpi_ranks", 1) * amount("cpus_per_rank", 1) >= 4)
 
 
+def _opening_greeting(message: str) -> str | None:
+    """Only a standalone salutation. A suffix, attachment or request stays on the normal path."""
+    text = message.strip().rstrip("!！.。?？~～").strip().casefold()
+    if text in {"hi", "hello", "hey"}:
+        return "Hello! How can I help?"
+    if text in {"你好", "您好", "你好呀", "嗨", "哈喽"}:
+        return "你好！有什么我可以帮你的？"
+    return None
+
+
 class PlatformSession:
     """One long-lived project session backed by the real in-memory harness.
 
@@ -3547,9 +3666,9 @@ class PlatformSession:
 
         self._inbox = Inbox()
         #: 派活方自报的绑定（App Server 的 user/conversation/run/session）。
-        #: worker **不解释**它，只在自报活动时如实带出去 —— 那是后端重启后
-        #: 重建"这条 run 还有主"的唯一依据。
+        #: 账号必须和 worker 私有目录匹配。原绑定随活动自报供后端恢复。
         self._app_binding: dict[str, Any] = {}
+        self._worker_owner_id: str | None = None
         self._warned_experiments: set[str] = set()
         self._retired_sandbox_attempt_ids: set[str] = set()
         #: 无人值守循环期间压住内层 turn 的终止事件；终止只能有一个。
@@ -3973,6 +4092,7 @@ class PlatformSession:
         )
 
         existing = chat._load_conversation(self.state)
+        self._new_conversation = existing is None
         if existing is None:
             return chat.build_messages(self.harness, self.state, node_inputs={})
         recover_interrupted_decision_actions(self.state)
@@ -4338,6 +4458,24 @@ class PlatformSession:
         # 对用户没有区别 —— 区别只在框架内部。
         try:
             from core.session_driver import run_turn
+
+            # A project can contain other sessions' papers and unresolved
+            # reviews. A greeting does not delegate any of them to this worker.
+            opening = getattr(self, "_new_conversation", False)
+            self._new_conversation = False
+            if opening and self.state.project_worktree and not system_continuation:
+                if greeting := _opening_greeting(message):
+                    from core.llm import LLMMessage
+
+                    self.messages.extend([
+                        LLMMessage(role="user", content=message),
+                        LLMMessage(role="assistant", content=greeting),
+                    ])
+                    return await self._operation_end(
+                        operation="turn", status="completed", final_text=greeting,
+                        before_artifacts=before, tokens_used_before=tokens_used_before,
+                        dialogue_only=True,
+                    )
 
             async with self._inbox_consumer():
                 outcome = await run_turn(
@@ -4946,6 +5084,8 @@ class PlatformSession:
         answer: str,
         choice: dict[str, Any] | None = None,
         *,
+        text_offer_id: str | None = None,
+        interface_language: str = "zh",
         review_pending: bool = False,
     ) -> dict[str, Any]:
         """`choice` = `{offer_id, choice_id}`，人点的那个按钮的**身份**。
@@ -4974,10 +5114,19 @@ class PlatformSession:
                 "pause_not_addressable",
                 "the current pause has no pending_tool_call_id and cannot be answered safely",
             )
-        if pause_id != current_pause_id:
+        if choice is not None and not str(choice.get("choice_id") or "").strip():
+            raise RequestError("invalid_choice", "A choice must name an offered action")
+        if text_offer_id is not None and (
+            not isinstance(text_offer_id, str) or not text_offer_id.strip()
+            or choice is not None or review_pending
+        ):
+            raise RequestError("invalid_answer", "text_offer_id requires a text answer")
+        answered_offer = text_offer_id or (choice or {}).get("offer_id")
+        if (pause_id != current_pause_id
+                or (answered_offer and answered_offer != pending.pause_event.offer_id)):
             raise RequestError(
                 "pause_conflict",
-                "pause_id does not match the current in-memory pause",
+                "The answer does not match the current in-memory pause or offer",
                 details=self._current_pause_details(),
             )
         if review_pending and (answer or choice is not None):
@@ -5043,11 +5192,24 @@ class PlatformSession:
                         operation="answer", status="paused", final_text="",
                         before_artifacts=before, tokens_used_before=tokens_used_before,
                     )
+                from core.pause_dialogue import (
+                    discuss_pause,
+                    exact_pause_answer,
+                    permission_reply_hint,
+                )
+
+                hint = permission_reply_hint(
+                    pending.pause_event, answer, choice, text_offer_id, language=interface_language,
+                )
+                if hint:
+                    return await self._operation_end(
+                        operation="answer", status="paused", dialogue_only=True,
+                        final_text=hint, before_artifacts=before,
+                        tokens_used_before=tokens_used_before,
+                    )
                 dialogue_only = False
                 final_text = ""
                 if choice is None:
-                    from core.pause_dialogue import discuss_pause, exact_pause_answer
-
                     selection = exact_pause_answer(pending.pause_event, answer)
                     if selection is None:
                         with cancellation.bind_run(self.state):
@@ -5374,14 +5536,20 @@ async def serve_jsonl(
                     raise RequestError("invalid_answer", "review_pending must be a boolean")
                 if not isinstance(answer, str) or not (answer.strip() or choice or recheck):
                     raise RequestError("invalid_answer", "answer must be a non-empty string")
+                reply = {
+                    "pause_id": pause_id.strip(), "answer": answer, "choice": choice,
+                    **({"text_offer_id": raw["text_offer_id"]} if "text_offer_id" in raw else {}),
+                    **(
+                        {"interface_language": "en"}
+                        if raw.get("interface_language") == "en"
+                        else {}
+                    ),
+                    **({"review_pending": True} if recheck else {}),
+                }
                 if goal and goal.running:
-                    await session.run_unattended(request_id, "", pending_answer={
-                        "pause_id": pause_id.strip(), "answer": answer,
-                        "choice": choice, "review_pending": recheck,
-                    })
+                    await session.run_unattended(request_id, "", pending_answer=reply)
                 else:
-                    await session.answer(request_id, pause_id.strip(), answer, choice=choice,
-                                         **({"review_pending": True} if recheck else {}))
+                    await session.answer(request_id, **reply)
         except RequestError as exc:
             _emit_error(request_id, exc.code, type(exc).__name__, str(exc), identity, exc.details, exc=exc)
         except ProjectBusyError as exc:
@@ -5724,24 +5892,51 @@ def _shutdown(source: RequestSource) -> None:
             closer()
 
 
+def _request_actor(session: PlatformSession, raw: dict) -> str:
+    """Bind one authenticated account to the worker's existing private home.
+
+    The App Server respawns on owner changes. A reused worker must never switch
+    accounts in place. A sync RPC cannot clear an active turn's identity, and
+    a fresh conversation cannot inherit a previous turn's authorization.
+    """
+    binding = raw.get("app_binding")
+    opening = raw.get("op") in {"turn", "run_unattended", "answer"}
+    if opening:
+        session.state.actor_id = None
+        getattr(session.state, "hook_state", {}).pop("approval_principal", None)
+    owner = getattr(session, "_worker_owner_id", None)
+    # A legacy worker without an App binding can still serve its project.
+    # A users/<id> pathname alone never authenticates a personal writer.
+    if binding is None and not owner:
+        return ""
+    home = getattr(session, "home_dir", None)
+    if home and Path(home).parent.name == "users":
+        # app.services.instructions.harness_home_for always uses users/<id>.
+        owner = Path(home).name
+    actor = binding.get("user_id") if isinstance(binding, dict) else None
+    if actor is None and not (owner and opening):
+        return ""
+    if (not isinstance(actor, str) or not actor.strip() or actor.strip() != actor
+            or (owner and actor != owner)
+            or (binding.get("session_id") and binding["session_id"] != session.state.session_id)):
+        raise RequestError("invalid_scope", "Account does not match this worker session")
+    return actor
+
+
 def _apply_request_scope(session: "PlatformSession", raw: dict) -> None:
     """把每条请求都带着的**会话级**字段应用到会话上。"""
     app_binding = raw.get("app_binding")
+    actor = _request_actor(session, raw)
     present = (False, False, False)
     if isinstance(app_binding, dict):
         if app_binding.get("run_id") != getattr(session, "_app_binding", {}).get("run_id"):
             session._warned_experiments = set()
-        # worker 不解释它，只在自报活动时如实带出去 —— 那是后端重启后重建
-        # "这条 run 还有主"的唯一依据。
+        # Keep the authenticated binding in the activity report for server recovery.
         session._app_binding = {
             str(k): v for k, v in app_binding.items() if isinstance(k, str)
         }
         if not hasattr(session.state, "hook_state"):
             session.state.hook_state = {}
-        session.state.hook_state["approval_principal"] = str(app_binding.get("user_id") or "")
-        from core.platform_services import bind_worker
-        bind_worker(user_id=str(app_binding.get("user_id") or ""),
-                    project_id=session.state.project_id, session_id=session.state.session_id)
         attempt_id = str(app_binding.get("sandbox_attempt_id") or "")
         manifest = app_binding.get("sandbox_manifest")
         manifest_hash = str(app_binding.get("sandbox_manifest_hash") or "")
@@ -5770,6 +5965,13 @@ def _apply_request_scope(session: "PlatformSession", raw: dict) -> None:
             session.state.platform_attempt_id = attempt_id
             session.state.sandbox_manifest = dict(manifest)
             session.state.sandbox_manifest_hash = manifest_hash
+        if actor:
+            from core.platform_services import bind_worker
+            bind_worker(user_id=actor, project_id=session.state.project_id,
+                        session_id=session.state.session_id)
+            session._worker_owner_id = actor
+            session.state.actor_id = actor
+            session.state.hook_state["approval_principal"] = actor
     declared = raw.get("authorized_risk_classes")
     if declared is not None:
         if not isinstance(declared, list) or not all(isinstance(c, str) for c in declared):
@@ -6078,6 +6280,10 @@ def main(argv: list[str] | None = None) -> int:
                 elif isinstance(raw, dict) and raw.get("op") == "compute_machines":
                     emit("compute_machines_result", request_id=request_id,
                          **run_compute_machines(raw))
+                elif isinstance(raw, dict) and raw.get("op") == "learning_reviews":
+                    emit("learning_reviews_result", request_id=request_id, **run_learning_reviews(raw))
+                elif isinstance(raw, dict) and raw.get("op") == "skill_methods":
+                    emit("skill_methods_result", request_id=request_id, **run_skill_methods(raw))
                 elif isinstance(raw, dict) and raw.get("op") == "kb_query":
                     # 只读查询：不起 LLM、不建 run 目录，直接转发 core.api。
                     emit("kb_query_result", request_id=request_id,

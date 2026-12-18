@@ -91,14 +91,25 @@ class LiteratureQueryGroup(LiteratureModel):
     zh: str
 
 
+class LiteratureOriginalQueryGroup(LiteratureQueryGroup):
+    id: Literal["original"]
+    query: str
+    origin: Literal["user_query"]
+    translation_status: Literal["not_performed"]
+
+
+LiteraturePlanGroup = LiteratureQueryGroup | LiteratureOriginalQueryGroup
+
+
 class LiteraturePlanOut(LiteratureModel):
     query: str
-    search_plan: list[LiteratureQueryGroup]
+    search_plan: list[LiteraturePlanGroup]
+    strategy_diagnostics: dict = Field(default_factory=dict)
 
 
 class LiteratureSearchOut(LiteratureModel):
     query: str
-    search_plan: list[LiteratureQueryGroup] = Field(default_factory=list)
+    search_plan: list[LiteraturePlanGroup] = Field(default_factory=list)
     decomposed_queries: list[str] = Field(default_factory=list)
     papers: list[LiteraturePaperOut] = Field(default_factory=list)
     total: int = 0

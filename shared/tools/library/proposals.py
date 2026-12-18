@@ -1,14 +1,7 @@
-"""统一 Proposal Inbox（v2.1 瘦身：合并 KB 和 Skill 的 4 套 proposal 工具）。
+"""Workspace proposal inbox.
 
-3 个工具替代旧的 7 个：
-  - propose             写一条 proposal（按 proposal_type 自动路由到 kb_proposals.jsonl 或 skill_proposals.jsonl）
-  - list_proposals      浏览（自动合并三层文件）
-  - resolve_proposal    accept / reject（skill_candidate 时自动落 SKILL.md）
-
-物理存储：project/kb_proposals.jsonl（target 是 scope=project 的 KB record，
-或 profile/project update）、org/kb_proposals.jsonl（target 是 scope=org 的
-KB record —— 2026-07 新增，见 _kb_proposal_write_path 的根因说明）、
-org/skill_proposals.jsonl（skill 类）。
+Project skill approvals save private drafts only. Existing organization
+records have a separate inbox and never inherit a project reviewer.
 """
 from __future__ import annotations
 
@@ -19,9 +12,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from core.memory_intent import owner_authorized
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
-
+from shared.lib.filelock import exclusive
 
 # ── proposal_type 分类 ──────────────────────────────────────────────────────
 
@@ -46,7 +40,7 @@ _KB_PROPOSAL_TYPES = {
     # 天然在）；**curator** 做语义判断：去重、定 claim_type、挂 concept、
     # 决定收不收。生产方零学习成本，KB claim 只有 curator 一个写入口。
     "kb_claim_candidate",
-    # PROFILE/PROJECT 更新（也走项目层 inbox —— 提议本就 project-scoped）
+    # Retain the old type for recognition only. New profile proposals are private.
     "profile_update",
     "project_update",
     # memory promotion / archive 候选（curator dreaming 写）
@@ -63,7 +57,7 @@ _ALL_PROPOSAL_TYPES = _KB_PROPOSAL_TYPES | _SKILL_PROPOSAL_TYPES
 
 
 def _layer_of(proposal_type: str) -> str:
-    """proposal 应该落到哪一层：'kb'（项目层）或 'skill'（org 层）。"""
+    """proposal 应该落到哪一层：'kb'（项目层）或 'skill'（项目层）。"""
     if proposal_type in _KB_PROPOSAL_TYPES:
         return "kb"
     if proposal_type in _SKILL_PROPOSAL_TYPES:
@@ -87,20 +81,27 @@ def _org_root() -> Path:
 
 
 def _kb_proposals_path(state: State) -> Path:
-    """项目层 kb_proposals.jsonl —— 本项目自己的 proposal（含 profile_update /
-    project_update，这两类天然项目特定，恒落本项目文件，见 profile_tools.py）。"""
-    base = state.project_root if state.project_root else state.root
-    base.mkdir(parents=True, exist_ok=True)
-    return base / "kb_proposals.jsonl"
+    """Workspace proposals. Never store personal preferences in project data."""
+    return state._kb_path("claims", "project").with_name("kb_proposals.jsonl")
+
+
+def _inbox_lock(path: Path) -> Path:
+    import hashlib
+
+    from core.paths import projects_root
+    key = hashlib.sha256(str(path.resolve()).encode()).hexdigest()
+    return projects_root().parent / ".proposal-locks" / (key + ".lock")
+
+
+def _managed(state: State) -> bool:
+    return bool(getattr(state, "actor_id", None) or (
+        state.project_worktree and (Path(state.project_worktree) / ".research/workspace.json").is_file()
+    ))
 
 
 def _org_kb_proposals_path() -> Path:
     """org 共享 KB proposal 队列 —— target 是 scope=org 的 KB record 时落这里。"""
     return _org_root() / "kb_proposals.jsonl"
-
-
-def _skill_proposals_path() -> Path:
-    return _org_root() / "skill_proposals.jsonl"
 
 
 def _kb_proposal_write_path(state: State, target_record: dict | None) -> Path:
@@ -117,7 +118,7 @@ def _kb_proposal_write_path(state: State, target_record: dict | None) -> Path:
     否则（scope=project，或没有真实 KB target，如 profile/project update）→
     仍写本项目文件。
     """
-    if target_record is not None and target_record.get("scope") == "org":
+    if not _managed(state) and target_record is not None and target_record.get("scope") == "org":
         return _org_kb_proposals_path()
     return _kb_proposals_path(state)
 
@@ -138,6 +139,11 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 
 def _append_jsonl(path: Path, record: dict) -> None:
+    with exclusive(_inbox_lock(path)):
+        _append_locked(path, record)
+
+
+def _append_locked(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -172,7 +178,7 @@ async def _propose(
       KB 类（→ project/kb_proposals.jsonl）:
         kb_claim_status_flip / kb_synthesis_candidate / kb_merge_candidate /
         kb_staleness / kb_contradiction_review / kb_scope_conflict / kb_other
-      Skill 类（→ org/skill_proposals.jsonl）:
+      Skill 类（→ project/kb_proposals.jsonl）:
         skill_candidate          - 新增 skill 候选；extra 必须含 skill={...}
         skill_deprecation_candidate - 废弃 skill 候选；extra 应含 skill_name
     """
@@ -180,10 +186,13 @@ async def _propose(
     # 派发口核一次；框架内部直调方（skill_tools / artifacts_extra）传的是
     # 自己拼的非空值。
 
+    if proposal_type in ("profile_update", "project_update"):
+        return {"status": "error", "error": "use_propose_profile_update"}
     # KB 类 proposal：target_id 必须是 <entity_singular>_<hex> 形式
     target_record: dict | None = None
     if _layer_of(proposal_type) == "kb":
-        from shared.lib.kb_schema import ENTITIES as _KB_ENT, entity_singular as _es
+        from shared.lib.kb_schema import ENTITIES as _KB_ENT
+        from shared.lib.kb_schema import entity_singular as _es
         if target_entity not in _KB_ENT:
             return {"status": "error",
                     "error": (f"KB proposal target_entity={target_entity!r} 非法。"
@@ -202,9 +211,17 @@ async def _propose(
                     "error": (f"target_id={target_id!r} 在 KB 中不存在（已 supersede "
                               f"或 typo）。先用 get_kb_record 确认。")}
 
-    write_path = (_skill_proposals_path() if _layer_of(proposal_type) == "skill"
-                  else _kb_proposal_write_path(state, target_record))
+    if _layer_of(proposal_type) == "skill" and proposal_type not in _SKILL_PROPOSAL_TYPES:
+        return {"status": "error", "error": "unsupported_skill_proposal"}
+    write_path = _kb_proposal_write_path(state, target_record)
+    with exclusive(_inbox_lock(write_path)):
+        return _file_proposal(state, write_path, proposal_type, target_entity, target_id,
+                              proposed_action, reasoning, confidence, dict(extra or {}))
 
+
+def _file_proposal(state: State, write_path: Path, proposal_type: str, target_entity: str,
+                   target_id: str, proposed_action: str, reasoning: str,
+                   confidence: float | None, extra: dict) -> dict:
     # ── v3.4 负结果留痕（E2E#2：343/369 被 rejected、同 target 重提最多 74 次）──
     # 被拒绝的提议此前没有任何记忆 —— curator 每个 cycle 重新"发现"同一提议、
     # 换个措辞再提，user/框架再拒，无限循环。机械规则：
@@ -266,19 +283,6 @@ async def _propose(
                                   f"{to_status}（{p.get('at')}）；本次 propose 已忽略以防 thrash"),
                     }
 
-    # skill_candidate 特殊：extra 必须有合法的 skill 数据
-    if proposal_type == "skill_candidate":
-        skill_data = (extra or {}).get("skill", {})
-        required = ("name", "description", "body_markdown")
-        missing = [k for k in required if not skill_data.get(k)]
-        if missing:
-            return {"status": "error",
-                    "error": f"skill_candidate proposal 的 extra.skill 缺：{missing}"}
-        from core.skill_registry import get_skill
-        if get_skill(skill_data["name"]) is not None:
-            return {"status": "error",
-                    "error": f"skill {skill_data['name']!r} 已存在；想改直接编辑 SKILL.md"}
-
     proposal_id = f"prop_{uuid.uuid4().hex[:8]}"
     record = {
         "id": proposal_id,
@@ -295,12 +299,23 @@ async def _propose(
         "status": "pending",
         "extra": extra or {},
     }
-    _append_jsonl(write_path, record)
+    if proposal_type == "skill_candidate":
+        from core.skill_governance import plan_proposal
+        try:
+            duplicate = plan_proposal(state, record, _read_jsonl(write_path))
+            if duplicate:
+                return duplicate
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
+    _append_locked(write_path, record)
     out = {"status": "success", "proposal_id": proposal_id,
            "layer": _layer_of(proposal_type),
-           "routed_to": ("org_kb" if write_path == _org_kb_proposals_path()
+           "routed_to": ("org_kb" if write_path != _kb_proposals_path(state)
                          else ("skill" if _layer_of(proposal_type) == "skill"
                                else "project_kb"))}
+    if proposal_type == "skill_candidate":
+        out.update(family_id=record["family_id"], revision=record["revision"],
+                   action="patch" if record["expected_head"] else "draft")
     if (extra or {}).get("prior_rejected_count"):
         out["prior_rejected_count"] = extra["prior_rejected_count"]
         out["last_rejected_at"] = extra.get("last_rejected_at")
@@ -321,8 +336,8 @@ register_tool(
             "kb_scope_conflict / kb_other —— 落项目层还是 org 共享层，由 "
             "target_id 指向的 KB record 自己的 scope 决定（scope=org → 落 org "
             "共享队列，不会塞进本项目的私有 inbox）\n"
-            "  Skill 类（org 层）: skill_candidate（extra.skill={name,description,"
-            "body_markdown,...}）/ skill_deprecation_candidate\n"
+            "  Skill 类（项目草稿，审批保存不等于启用）: skill_candidate（extra.skill={name,description,"
+            "body_markdown,applies_to_nodes,contract:{intent,inputs,outputs,checks}}，修订时给 extra.expected_head）/ skill_deprecation_candidate\n"
             "reasoning 非空，说清为什么；高风险动作（refute validated claim / merge claims / "
             "新 skill）必走这里，不直接执行。"
             "同 target 有被拒历史时照提，但 prior_rejected_count 会挂在提案上供人裁。"
@@ -383,7 +398,7 @@ async def _list_proposals(
     detail: str = "compact",
     **_: Any,
 ) -> dict:
-    """列出 proposals。自动从 KB 层（项目 + org 共享）+ Skill 层（org）合并读取。
+    """列出项目提案。非受管本地 CLI 还可查看本地组织 KB。
 
     每条 item 附带 `_origin_layer`（'project_kb' / 'org_kb' / 'skill'），方便
     triage 时分清"这是我这个项目自己的事"还是"这是全 org 共享的积压"——
@@ -395,19 +410,36 @@ async def _list_proposals(
     单次 list_proposals 回 183 条 = 11k tokens）。想看某条全量：detail='full'
     并配 type_filter / status 把结果集缩小。
     """
-    kb_props = _read_jsonl(_kb_proposals_path(state))
+    # Older unauthenticated rows do not carry a trustworthy personal owner.
+    items = [row for row in _read_jsonl(_kb_proposals_path(state))
+             if row.get("proposal_type") != "profile_update"]
+    if any(row.get("proposal_type") == "project_update" for row in items):
+        from core import memory
+        from core.directives_loader import project_anchor
+        from core.memory_preferences import digest, read_version
+        anchor = project_anchor(state)
+        base = digest(read_version(anchor / "PROJECT.md")) if anchor else None
+        laws = memory.law_digest(memory.laws(state))
+        for row in items:
+            if (row.get("proposal_type") == "project_update" and row.get("status") == "pending"
+                    and (row.get("base") != base or row.get("law_base") != laws)):
+                row["status"] = "stale"
+    kb_props = [p for p in items if p.get("proposal_type") not in _SKILL_PROPOSAL_TYPES]
+    skill_props = [p for p in items if p.get("proposal_type") in _SKILL_PROPOSAL_TYPES]
     for p in kb_props:
         p["_origin_layer"] = "project_kb"
-    org_kb_props = _read_jsonl(_org_kb_proposals_path())
+    org_kb_props = [] if _managed(state) else _read_jsonl(_org_kb_proposals_path())
     for p in org_kb_props:
         p["_origin_layer"] = "org_kb"
-    skill_props = _read_jsonl(_skill_proposals_path())
     for p in skill_props:
         p["_origin_layer"] = "skill"
 
     all_items: list[dict] = []
     if layer_filter in (None, "kb", "project_kb"):
         all_items.extend(kb_props)
+    if not _managed(state) and layer_filter is None and type_filter in (None, "profile_update"):
+        from shared.tools.library.profile_tools import personal_inbox
+        all_items.extend(personal_inbox(state).pending())
     if layer_filter in (None, "kb", "org_kb"):
         all_items.extend(org_kb_props)
     if layer_filter in (None, "skill"):
@@ -455,7 +487,7 @@ register_tool(
         replayable_read=True,
         description=(
             "列出所有 proposals（默认 status=pending）。"
-            "自动合并项目 KB 层 + org 共享 KB 层 + org Skill 层三个文件。"
+            "读取项目 KB 与 Skill 提案。非受管本地 CLI 还可查看本地组织 KB。"
             "每条附带 _origin_layer 标注来源（project_kb 是本项目自己的事；"
             "org_kb 是全 org 共享积压，可能来自完全不相关的课题）。"
             "可按 layer_filter('kb'=项目+org KB 都要 / 'project_kb' / 'org_kb' / "
@@ -492,14 +524,12 @@ register_tool(
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _find_proposal(state: State, proposal_id: str) -> tuple[dict | None, Path | None, list[dict]]:
-    """在三层文件里找 proposal（项目 KB / org 共享 KB / org skill）。
-    返回 (proposal, path_it_lives_in, all_records_in_that_path)。"""
-    for path in (_kb_proposals_path(state), _org_kb_proposals_path(),
-                 _skill_proposals_path()):
-        records = _read_jsonl(path)
-        for p in records:
-            if p.get("id") == proposal_id:
-                return p, path, records
+    """Organization and personal proposals cannot be resolved via project review."""
+    path = _kb_proposals_path(state)
+    records = _read_jsonl(path)
+    for p in records:
+        if p.get("id") == proposal_id:
+            return p, path, records
     return None, None, []
 
 
@@ -510,16 +540,28 @@ async def _resolve_proposal(
     reasoning: str,
     **_: Any,
 ) -> dict:
-    """处理 proposal：accepted / rejected。
+    """Review one project proposal under the same lock as submission."""
+    if proposal_id.startswith("personal_"):
+        if _managed(state):
+            return {"status": "error", "error": "personal_review_required"}
+        if not owner_authorized(state, proposal_id, decision):
+            return {"status": "error", "error": "explicit_owner_decision_required"}
+        from shared.tools.library.profile_tools import personal_inbox
+        inbox = personal_inbox(state)
+        row = next((p for p in inbox.pending() if p["id"] == proposal_id), None)
+        if not row:
+            return {"status": "error", "error": "stale_proposal"}
+        try:
+            inbox.resolve(proposal_id, row["digest"], accept=decision == "accepted")
+        except (OSError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
+        return {"status": "success", "proposal_id": proposal_id,
+                "decision": decision, "proposal_type": "profile_update"}
+    with exclusive(_inbox_lock(_kb_proposals_path(state))):
+        return _resolve_locked(state, proposal_id, decision, reasoning)
 
-    accepted 的副作用：
-      - skill_candidate → 自动落 SKILL.md 到 org/skills/<name>/
-      - 其它 KB proposal → 仅标记 accepted；具体执行动作由 caller 显式调对应工具
 
-    rejected → 仅标记，不执行任何动作。
-
-    decision 枚举与 reasoning 非空由 parameters_schema 声明、派发口核一次。
-    """
+def _resolve_locked(state: State, proposal_id: str, decision: str, reasoning: str) -> dict:
     proposal, path, records = _find_proposal(state, proposal_id)
     if proposal is None:
         return {"status": "error", "error": f"proposal {proposal_id!r} 不存在"}
@@ -527,11 +569,13 @@ async def _resolve_proposal(
         return {"status": "error",
                 "error": f"proposal 当前 status={proposal.get('status')}, 不能再 resolve"}
 
+    if proposal.get("proposal_type") == "profile_update":
+        return {"status": "error", "error": "personal_review_required"}
     side_effect = None
 
-    # accept profile_update / project_update → 真正写 PROFILE/PROJECT.md
-    if (decision == "accepted"
-        and proposal.get("proposal_type") in ("profile_update", "project_update")):
+    if proposal.get("proposal_type") == "project_update" and not owner_authorized(state, proposal_id, decision):
+        return {"status": "error", "error": "explicit_owner_decision_required"}
+    if decision == "accepted" and proposal.get("proposal_type") == "project_update":
         try:
             from shared.tools.library.profile_tools import apply_profile_update
             apply_result = apply_profile_update(state, proposal)
@@ -540,35 +584,12 @@ async def _resolve_proposal(
             return {"status": "error",
                     "error": f"apply_profile_update 失败：{type(e).__name__}: {e}"}
 
-    # accept skill_candidate → 落 SKILL.md
-    elif (decision == "accepted"
-        and proposal.get("proposal_type") == "skill_candidate"):
-        skill_data = (proposal.get("extra") or {}).get("skill", {})
-        skill_name = skill_data.get("name")
-        if not skill_name:
-            return {"status": "error", "error": "skill_candidate proposal 缺 skill.name"}
-
-        org_skills_dir = _org_root() / "skills"
-        if (org_skills_dir / skill_name).exists():
-            return {"status": "error",
-                    "error": f"org/skills/{skill_name}/ 已存在"}
-
-        # 复用 skill_tools 里的 _write_skill_md helper
-        from shared.tools.library.skill_tools import _write_skill_md
-        _write_skill_md(
-            org_skills_dir, skill_data,
-            origin_note=f"accepted from proposal {proposal_id} at {_now()} "
-                         f"by run {state.run_id}; reviewer: {reasoning}",
-        )
-
-        # 加载进 registry
-        from core.skill_loader import load_skill_from_folder
-        from core.skill_registry import register_skill
-        loaded = load_skill_from_folder(org_skills_dir / skill_name, origin="imported")
-        if loaded:
-            register_skill(loaded)
-
-        side_effect = {"wrote_skill_md": str(org_skills_dir / skill_name / "SKILL.md")}
+    elif decision == "accepted" and proposal.get("proposal_type") == "skill_candidate":
+        from core.skill_governance import save_draft
+        try:
+            side_effect = save_draft(state, proposal)
+        except (KeyError, OSError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
 
     # 更新 proposal status
     for p in records:
@@ -576,6 +597,7 @@ async def _resolve_proposal(
             p["status"] = decision
             p["reviewed_at"] = _now()
             p["reviewer_node"] = state.node_type
+            p["reviewer_actor_id"] = getattr(state, "actor_id", None)
             p["reviewer_run_id"] = state.run_id
             p["reviewer_reasoning"] = reasoning
             break
@@ -593,8 +615,8 @@ register_tool(
         name="resolve_proposal",
         description=(
             "处理 pending proposal：accepted / rejected。"
-            "副作用：skill_candidate + accepted → 自动落 SKILL.md 到 org/skills/"
-            "<name>/。其它 KB proposal accepted 只标记，**具体执行动作要 caller 显式调"
+            "副作用：skill_candidate + accepted → 保存未验证项目草稿，不共享、不启用。"
+            "其它 KB proposal accepted 只标记，**具体执行动作要 caller 显式调"
             "对应工具**（update_claim_status / create_synthesis / 等）。"
             "reasoning 非空，说清为什么这么裁。"
         ),

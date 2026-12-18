@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { NextConfig } from "next";
 
 // 构建不许依赖一次去 Vercel 的外网请求。Next 默认在 `next build` 收尾时上报使用统计；
@@ -7,7 +9,13 @@ import type { NextConfig } from "next";
 // 放在这里而不是 CI 的环境变量：CI、打包、本地构建读的是同一份配置，一处就都关了。
 process.env.NEXT_TELEMETRY_DISABLED = "1";
 
+// Embed the rescue page at build time. A failed backend cannot serve a separate file.
+const rescuePage = readFileSync(resolve(process.cwd(), "../desktop/ScienceMate-Diagnostics.html"), "base64");
+const buildVersion = readFileSync(resolve(process.cwd(), "../../pyproject.toml"), "utf8")
+  .match(/^version = "([^"]+)"/m)?.[1] ?? "unknown";
+
 const nextConfig: NextConfig = {
+  env: { SCIENCEMATE_RESCUE_PAGE: rescuePage, SCIENCEMATE_BUILD_VERSION: buildVersion },
   // 个人档要把 UI 装进一个 Python wheel 里：构建期用 Node，运行期不许再需要它。
   // `output: "export"` 产出纯静态文件，由 App Server 自己 serve。
   // 环境变量而不是写死：`next dev` 与本地跨端口调试仍要 rewrites（export 模式

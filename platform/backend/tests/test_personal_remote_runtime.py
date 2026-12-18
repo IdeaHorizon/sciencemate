@@ -662,7 +662,8 @@ async def test_update_rechecks_versions_and_preserves_login_choice(
         assert (method, url) == ("GET", "/api/v1/remote-runtime")
         return live
 
-    async def install(server, credentials, *, target_version, on_progress):
+    async def install(server, credentials, *, target_version, on_progress, expected_version):
+        assert expected_version is None
         installs.append(target_version)
         assert server["fingerprint"] == record["fingerprint"]
         assert credentials["passphrase"] == PASSWORD
@@ -711,6 +712,164 @@ async def test_update_rechecks_versions_and_preserves_login_choice(
     assert not (await client.get(path + "/version", headers=headers)).json()["update_available"]
 
 
+async def test_auto_update_requires_live_idle_evidence_and_rechecks_the_result(
+    runtime_client, ssh_server, monkeypatch,  # noqa: F811
+):
+    from app import version
+    from app.api.v1 import remote_servers as endpoint
+
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    record, _, _ = ssh_server
+    path = f"/api/v1/remote-servers/{record['id']}/update"
+    store.save(record, {"api_token": TOKEN}, remember_secret=False)
+    monkeypatch.setattr(version, "installed_version", lambda: "0.5.27")
+    live = {"version": "0.5.26", "protocol": 1, "personal": True}
+    request = {"automatic": True, "remote_version": "0.5.26", "desktop_version": "0.5.27"}
+    installs = []
+
+    async def describe(*args):
+        return live
+
+    async def install(server, credentials, *, target_version, on_progress, expected_version):
+        installs.append((expected_version, target_version))
+        # The installer claiming success is insufficient. The first restart
+        # still serves the old release, only the second reaches the target.
+        if len(installs) == 2:
+            live["version"] = target_version
+        return {**server, "version": target_version}, credentials
+
+    monkeypatch.setattr(store, "ask_connected", describe)
+    monkeypatch.setattr(endpoint, "provision", install)
+    for signal in [None, "yes", 1, False]:
+        live["update_idle"] = signal
+        response = await client.post(path, headers=headers, json=request)
+        assert response.status_code == (423 if signal is False else 409)
+    assert not installs
+    live["update_idle"] = True
+    for expected in ["failed", "ready"]:
+        response = await client.post(path, headers=headers, json=request)
+        assert response.status_code == 202
+        op = response.json()["operation_id"]
+        async with asyncio.timeout(5):
+            while not (result := await endpoint.installation_status(op))["done"]:
+                await asyncio.sleep(0.01)
+        assert result["phase"] == expected
+        if expected == "failed":
+            assert store.get(record["id"])["version"] == record["version"]
+    assert installs == [("0.5.26", "0.5.27")] * 2
+    assert (await client.post(path, headers=headers, json=request)).status_code == 409
+
+
+@pytest.mark.parametrize("status", [
+    "running", "waiting_compute", "waiting_human", "suspended", "stale_unknown",
+    "unknown_future_state", "queued_input", "completed",
+])
+async def test_switch_checks_all_sessions_and_pending_inputs(
+    runtime_client, status,  # noqa: F811
+):
+    from app.models.execution import Command, Run, SessionProjection
+    from app.services.runtime_update import RuntimeUpdateGate
+    from app.services.turn_inputs import PENDING
+
+    _, factory = runtime_client
+    scope = dict(tenant_id="t", workspace_id="w", project_id="p", session_id="s")
+    async with factory() as db:
+        db.add(SessionProjection(**scope))
+        await db.flush()
+        if status == "queued_input":
+            db.add(Command(**scope, kind=PENDING, actor_user_id="u", idempotency_key="k"))
+        else:
+            db.add(Run(**scope, id="run", status=status))
+        await db.flush()
+        assert await RuntimeUpdateGate().idle(db) is (status == "completed")
+
+
+async def test_ssh_switch_authenticates_rechecks_and_closes_admission(
+    runtime_client, monkeypatch,  # noqa: F811
+):
+    from fastapi import FastAPI
+
+    from app import version
+    from app.api.v1.remote_servers import runtime_router
+    from app.database import get_db
+    from app.services.harness_sessions import harness_session_manager
+
+    _, factory = runtime_client
+    app = FastAPI()
+    app.include_router(runtime_router, prefix="/api/v1")
+
+    async def session():
+        async with factory() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = session
+    wrapped = RuntimeAuthentication(app)
+    monkeypatch.setattr(settings, "remote_runtime_token", TOKEN)
+    monkeypatch.setattr(version, "installed_version", lambda: "0.5.26")
+    working = False
+    monkeypatch.setattr(harness_session_manager, "is_anyone_working", lambda: working)
+    url = "/api/v1/remote-runtime"
+    path = url + "/prepare-update"
+    req = {"expected_version": "0.5.26"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=wrapped), base_url="http://test"
+    ) as client:
+        assert (await client.post(path, json=req)).status_code == 401
+        client.headers["Authorization"] = f"Bearer {TOKEN}"
+        assert (await client.get(url)).json()["update_idle"] is True
+        stale = await client.post(path, json={"expected_version": "0.5.25"})
+        assert stale.status_code == 409
+        working = True  # Work started during the upload.
+        assert (await client.post(path, json=req)).status_code == 423
+        assert (await client.get(url)).json()["update_idle"] is False
+        working = False
+        assert (await client.post(path, json=req)).json() == {"ready": True}
+        assert (await client.post("/api/v1/projects/", json={})).status_code == 503
+        assert (await client.get(url)).json()["update_idle"] is False
+        wrapped.updates.until = 0  # The SSH installer went away.
+        assert (await client.get(url)).json()["update_idle"] is True
+
+
+async def test_request_started_during_the_idle_query_invalidates_the_switch():
+    from app.services.runtime_update import RuntimeUpdateGate
+
+    gate = RuntimeUpdateGate()
+    gate.writers = 1
+
+    class Database:
+        async def scalar(self, query):
+            gate.generation += 1
+            return False
+
+    assert not await gate.idle(Database(), reserve=True)
+    assert not gate.switching
+
+
+async def test_old_installer_cannot_silently_ignore_the_upgrade_guard(
+    ssh_server, tmp_path, monkeypatch
+):
+    from app.services import remote_transport
+
+    record, _, commands = ssh_server
+    bundle = tmp_path / "sciencemate-runtime-1.2.3.tar.gz"
+    script = tmp_path / "install-runtime.sh"
+    monkeypatch.setattr(remote_transport, "runtime_bundle", lambda: bundle)
+    for capable in (False, True):
+        script.write_text(
+            ("# /api/v1/remote-runtime/prepare-update\n" if capable else "")
+            + 'test "$1" = --if-idle && test "$2" = 1.2.2 || exit 2\n'
+            + "echo SCIENCEMATE_RUNTIME_ERROR=update_busy >&2; exit 1\n"
+        )
+        with tarfile.open(bundle, "w:gz") as archive:
+            archive.add(script, arcname=script.name)
+        with pytest.raises(ThereIsNoSuchHomeError) as caught:
+            await provision(record, {}, target_version="1.2.3", expected_version="1.2.2")
+        assert caught.value.status == (423 if capable else 502)
+        assert "未重启" in caught.value.message
+    assert TOKEN not in " ".join(commands)
+
+
 async def test_old_runtime_approval_validation_error_is_actionable(monkeypatch):
     async def endpoint(*args):
         return "http://runtime"
@@ -729,6 +888,59 @@ async def test_old_runtime_approval_validation_error_is_actionable(monkeypatch):
     assert "无人值守" in error.value.said_in("zh")
     assert "Unattended" in error.value.said_in("en")
     assert PASSWORD not in error.value.said_in("en")
+
+
+@pytest.mark.parametrize("expired", ["ssh", "device"])
+async def test_remote_login_loss_cannot_log_out_the_desktop(
+    runtime_client, ssh_server, real_backend, expired,  # noqa: F811
+):
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    record, _, _ = ssh_server
+    record["runtime_port"] = real_backend["port"]
+    server = record["id"]
+    if expired == "ssh":
+        record.update(auth_method="password", identity_file="")
+    store.save(record, {"api_token": "invalid-device-token"}, remember_secret=False)
+    project_homes.this_one_lives_at("remote-auth-test", server)
+    stale = {**headers, "X-Project": "remote-auth-test"}
+    store._write(store._path(server, ".projects.json"), b'[{"id":"remote-auth-test"}]')
+
+    # Both the streaming proxy and non-proxied creation can encounter a
+    # challenge before (SSH) or after (device token) opening the tunnel.
+    for response in [
+        await client.get("/api/v1/projects/remote-auth-test", headers=headers),
+        await client.get("/api/v1/sessions/test/events/stream", headers=stale),
+        await client.get(
+            "/api/v1/projects/folders", headers={**headers, "X-Remote-Server": server}
+        ),
+        await client.post("/api/v1/projects/", headers=headers,
+                          json={"name": "Remote test", "home": server}),
+    ]:
+        assert response.status_code == 409, response.text
+        assert "www-authenticate" not in response.headers
+        assert "invalid-device-token" not in response.text
+        assert response.json()["detail"]
+    available = await client.get(f"/api/v1/remote-servers/{server}/availability", headers=headers)
+    assert available.json()["state"] == "authentication_required"
+    cached = next(item for item in await store.list_projects() if item["id"] == "remote-auth-test")
+    assert cached["home"]["needs_sign_in"] and not cached["home"]["reachable"]
+
+    identity = await client.get("/api/v1/auth/me", headers=stale)
+    assert identity.status_code == 200, identity.text
+    local = await client.post("/api/v1/projects/", headers=stale, json={"name": "Local after 401"})
+    assert local.status_code == 201, local.text
+    created = await client.post(
+        f"/api/v1/projects/{local.json()['id']}/sessions",
+        headers=stale, json={"title": "Still signed in"},
+    )
+    assert created.status_code == 201, created.text
+
+    store.save(record, {"api_token": TOKEN, "password": PASSWORD}, remember_secret=False)
+    checked = await client.get(f"/api/v1/remote-servers/{server}/availability", headers=headers)
+    assert checked.json()["state"] == "online"
+    assert (await client.get("/api/v1/projects/folders",
+                             headers={**headers, "X-Remote-Server": server})).status_code == 200
 
 
 async def test_server_checks_do_not_expire_the_desktop_login_when_ssh_needs_a_password(
@@ -958,3 +1170,76 @@ async def test_remote_session_can_list_and_switch_across_multiple_desktop_person
     )
     assert switched.status_code == 200, switched.text
     assert switched.json()["modelBackendId"] == remote_pro_id
+
+
+@pytest.mark.parametrize("broken_archive", [False, True])
+async def test_install_failure_identifies_the_stage_without_echoing_stderr(
+    ssh_server, tmp_path, monkeypatch, broken_archive
+):
+    from app.services import remote_transport
+
+    record, _, _ = ssh_server
+    bundle = tmp_path / "sciencemate-runtime-1.2.3.tar.gz"
+    if broken_archive:
+        bundle.write_bytes(b"broken archive")
+    else:
+        script = tmp_path / "install-runtime.sh"
+        script.write_bytes(f"if then {TOKEN}\n".encode())
+        with tarfile.open(bundle, "w:gz") as archive:
+            archive.add(script, arcname=script.name)
+    monkeypatch.setattr(remote_transport, "runtime_bundle", lambda: bundle)
+    with pytest.raises(ThereIsNoSuchHomeError) as caught:
+        await provision(record, {})
+    assert caught.value.status == 502
+    assert ("解压失败" if broken_archive else "Bash 语法检查") in caught.value.message
+    assert TOKEN not in caught.value.message
+
+
+async def test_remembered_ssh_login_survives_restart_and_reconfiguration(
+    runtime_client, ssh_server, real_backend, monkeypatch,  # noqa: F811
+):
+    from app.api.v1 import remote_servers as api
+
+    client, _ = runtime_client
+    headers = _headers(await _token(client, "researcher@atrium.local"))
+    record, _, _ = ssh_server
+    record.update(auth_method="password", identity_file="", runtime_port=real_backend["port"])
+    key = record["id"]
+    store.save(record, {"password": PASSWORD, "api_token": TOKEN}, remember_secret=True)
+
+    for _ in range(3):
+        await tunnels.close()
+        store._session_credentials.clear()
+        listed = await client.get("/api/v1/remote-servers", headers=headers)
+        assert listed.json()["items"][0]["remember_secret"] is True
+        assert PASSWORD not in listed.text and TOKEN not in listed.text
+        result = await store.ask(key, "GET", "/api/v1/remote-runtime")
+        assert result["personal"]
+
+    # Only the explicit, pinned connection can reuse credentials. Never infer
+    # consent for a new record from a matching hostname.
+    def fake_install(record, credentials, lang, *, remember_secret):
+        assert credentials == {"password": PASSWORD}
+        assert "use_saved_secret" not in record and "remember_secret" not in record
+        store.save(record, {**credentials, "api_token": TOKEN}, remember_secret=remember_secret)
+        return {"operation_id": "test"}
+
+    monkeypatch.setattr(api, "_start_install", fake_install)
+    data = {field: record[field] for field in ("name", "host", "username", "port", "auth_method")}
+    data.update(use_saved_secret=True, remember_secret=True, password="")
+    for payload in [data, {**data, "server_id": key, "auth_method": "key"},
+                    {**data, "server_id": key, "host": "other.invalid"}]:
+        response = await client.post(
+            "/api/v1/remote-servers/connect", headers=headers, json=payload,
+        )
+        assert response.status_code == 409
+    for remember in [True, False]:
+        response = await client.post(
+            "/api/v1/remote-servers/connect", headers=headers,
+            json={**data, "server_id": key, "remember_secret": remember},
+        )
+        assert response.status_code == 202, response.text
+        store._session_credentials.clear()
+        assert bool(store.saved_login(record)) is remember
+        assert ("password" in store.credentials_for(key)) is remember
+    assert store.credentials_for(key) == {"api_token": TOKEN}

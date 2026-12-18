@@ -68,12 +68,12 @@ export function summarizePauseFacts(facts: Record<string, unknown> | undefined, 
  *   already displayed open-by-default inside `<details open>`.
  * - For `decision` / `human_input`: strips decorative `═══` banners, `NODE COMPLETED:`
  *   headers, and CLI-only `"批准请回复..."` / `"Reply with..."` lines, keeping the
- *   first 1–3 substantive lines (alerts, produced takeaways, remaining issues).
+ *   substantive lines, including late caveats and negative values.
  */
 export function extractPauseBrief(
   context: string | undefined,
   kind: "permission" | "decision" | "human_input",
-  maxChars = 320,
+  maxChars = Infinity,
 ): string | null {
   if (kind === "permission" || !context) return null;
   const rawLines = context.split(/\r?\n/);
@@ -91,12 +91,11 @@ export function extractPauseBrief(
     if (/^[•\-*]\s+[a-z0-9_]+__[A-Za-z0-9_-]{12,}$/.test(line)) continue;
 
     const cleaned = line
-      .replace(/^[\p{Extended_Pictographic}️‍•\-*\s]+/u, "")
+      .replace(/^(?:[\p{Extended_Pictographic}️‍•]+|[-*](?=\s))\s*/u, "")
       .replace(/\s+/g, " ")
       .trim();
     if (!cleaned) continue;
     kept.push(cleaned);
-    if (kept.length >= 3) break;
   }
   if (kept.length === 0) return null;
   const joined = kept.join("\n");

@@ -70,7 +70,9 @@ def page_result(payload, text, reference, budget, *, historical=False, compactor
         return _encode({**status, "truncated": True,
                         "note": "The complete result could not be archived."})
     response = {**summary, "result_page": page}
-    if not historical and type(payload.get("next_offset")) is int:
+    if historical and type(payload.get("source_next_offset")) is int:
+        response["source_next_offset"] = payload["source_next_offset"]
+    elif not historical and type(payload.get("next_offset")) is int:
         response["source_next_offset"] = payload["next_offset"]
     if _size(_encode(response)) > budget - 6:
         response = {**status, "result_page": page}
@@ -106,6 +108,9 @@ def page_result(payload, text, reference, budget, *, historical=False, compactor
             end = middle - 1
     page["content"] = body[:start]
     page["next_offset"] = offset + start if offset + start < total else None
+    if historical and page["next_offset"] is not None:
+        response.pop("source_next_offset", None)
+    page["truncated"] = page["next_offset"] is not None
     return _encode(response)
 
 

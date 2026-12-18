@@ -39,6 +39,7 @@ async def test_first_remote_operation_or_single_discovery(tmp_path, monkeypatch,
             fields = selection["properties"]
             assert fields["complete_manuscript"]["type"] == "boolean"
             assert fields["material_paths"]["items"]["type"] == "string"
+            assert fields["revision_items"]["items"]["required"] == ["location", "check"]
             assert {"edit_target", "artifact_id", "review_target"} <= fields.keys()
             assert selection.get("additionalProperties", True) is not False
             if len(rounds) == 1 and bound:

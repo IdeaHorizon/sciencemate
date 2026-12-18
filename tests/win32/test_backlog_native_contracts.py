@@ -38,9 +38,12 @@ class WindowsBacklogContracts(unittest.TestCase):
             "print(window() or 0)\n"
             "print('done', file=sys.stderr)\n"
         )
-        write_object(record, {"runtime_id": "console-test"})
+        cleanup_out = self.base / "cleanup-window"
+        cleanup = probe + "open(sys.argv[1], 'w').write(str(window() or 0))"
+        write_object(record, {"runtime_id": "console-test", "status": "created"})
         write_object(self.base / "launch.json", {
             "argv": [sys.executable, "-I", "-B", "-c", probe],
+            "cleanup_argv": [sys.executable, "-I", "-B", "-c", cleanup, str(cleanup_out)],
             "cwd": str(self.base), "env": dict(os.environ),
             "stdout_path": str(out), "stderr_path": str(err), "execution_limit": 10,
         })
@@ -58,6 +61,12 @@ class WindowsBacklogContracts(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0, result)
         self.assertEqual(err.read_bytes().strip(), b"done")
         self.assertEqual(out.read_bytes().strip(), b"0", "Job launcher got a console window")
+        while not (result := read_object(record)).get("cleanup"):
+            if time.monotonic() >= deadline:
+                self.fail(f"Cleanup did not finish: {result}")
+            time.sleep(0.05)
+        self.assertEqual(result["cleanup"], {"status": "exited", "exit_code": 0})
+        self.assertEqual(cleanup_out.read_text(), "0", "Cleanup got a console window")
 
     def test_long_default_cwd_and_exact_write_receipt(self):
         from core.project_workspace import resolve_tool_path, working_directory
@@ -199,9 +208,11 @@ assert len(blocked) == 2
         from core.isolation.win32 import Win32Backend
 
         backend = Win32Backend()
-        for abandoned in (False, True):
-            with self.subTest(abandoned=abandoned):
-                root = self.base / str(abandoned)
+        from itertools import product
+
+        for abandoned, single_file in product((False, True), repeat=2):
+            with self.subTest(abandoned=abandoned, single_file=single_file):
+                root = self.base / f"{abandoned}-{single_file}"
                 business, scratch = root / "business", root / "scratch"
                 business.mkdir(parents=True)
                 scratch.mkdir()
@@ -227,7 +238,8 @@ assert len(blocked) == 2
                         state=SimpleNamespace(),
                     )
                     for code, rw, ro in [
-                        (first_code, [scratch], [business]),
+                        (first_code, [scratch, business], [marker]) if single_file
+                        else (first_code, [scratch], [business]),
                         (second_code, [business], []),
                     ]
                 ]

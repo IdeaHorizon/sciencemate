@@ -45,6 +45,7 @@ PROFESSIONAL = (
 
 #: 内部件：既不是专业版，也不公开（CI、内网部署、过程文档、运维脚本）。
 INTERNAL = (
+    "AGENTS.md",
     ".gitea/",
     "deploy/platform/",
     "deploy/imagegen-service/",
@@ -178,7 +179,12 @@ def make_it_a_repository(tree: Path) -> str:
 
     git("init", "-q", "-b", "main")
     git("add", "-A")
-    git("-c", "user.name=export", "-c", "user.email=export@localhost", "commit", "-q", "-m", "public tree export")
+    # 公开树的根提交不是 Forgejo 跑 CI 的提交。把原始版本带到个人版打包机。
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+    if subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=REPO).returncode:
+        source = "uncommitted"
+    git("-c", "user.name=export", "-c", "user.email=export@localhost",
+        "commit", "-q", "-m", f"public tree export from {source}")
     return git("rev-parse", "--short", "HEAD")
 
 

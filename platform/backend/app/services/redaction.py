@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import json
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 REDACTED = "[REDACTED]"
@@ -159,12 +160,21 @@ def _string_end(text: str, start: int) -> int | None:
     return None
 
 
+@cache
+def _literal_redactor():
+    # Resolve the shared implementation once in this process. Re-locating the
+    # harness on disk for every JSON key/value exhausted the worker deadline.
+    # Never cache credentials, source text, or redacted results.
+    from app.services.harness_imports import harness_module
+
+    return harness_module("shared.lib.secret_values").redact_values_counted
+
+
 def _finish_scrub(text: str, count: int, known_secrets: tuple[str, ...]) -> tuple[str, int]:
     # Identify sensitive keys before replacing literal values: a configured
     # credential named "password" must not hide the password field itself.
     if known_secrets:
-        from app.services.harness_imports import harness_module
-        text, known_hits = harness_module("shared.lib.secret_values").redact_values_counted(text, known_secrets)
+        text, known_hits = _literal_redactor()(text, known_secrets)
         count += known_hits
     safe, hits = scrub_secret_values(text)
     return safe, count + hits

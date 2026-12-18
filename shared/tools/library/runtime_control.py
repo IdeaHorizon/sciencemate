@@ -546,8 +546,12 @@ from core.coordinator_tools import GROUPS as _TOOL_GROUPS
 async def _discover_tools(state, group):
     from core.loader import load_harness
     from core.tool_registry import list_tools_for_node
-    granted = list_tools_for_node(state.node_type, load_harness(state.node_type).tools, state=state)
-    names = [tool.name for tool in granted if tool.name in _TOOL_GROUPS.get(group, ())]
+    granted = state.hook_state.get("_coordinator_granted_tools")
+    if granted is None:
+        # Direct tool calls outside a coordinator run use the default harness.
+        default = load_harness(state.node_type).tools
+        granted = [tool.name for tool in list_tools_for_node(state.node_type, default, state=state)]
+    names = [name for name in granted if name in _TOOL_GROUPS.get(group, ())]
     if names:
         groups = state.hook_state.setdefault("_coordinator_tool_groups", [])
         if group not in groups:
@@ -564,6 +568,6 @@ async def _discover_tools(state, group):
 
 register_tool(ToolDefinition(
     name="discover_tools", allowed_node_types=["_orchestrator"], workspace_access="none",
-    description="Mount one capability family for this conversation. Returned tools can be called on the next request. workspace: inspect the local environment, compute, extract or search files; sources: fetch, read, register or freeze evidence; project: project status, parallel work and tasks; connections: manage resource bindings.",
+    description="Mount one capability family for this turn. Returned tools can be called on the next request. memory: load_skill, project rules and goals, lessons, or private preference drafts; knowledge: scientific findings, evidence and curator review; consult: another model; workspace: inspect the local environment, compute, extract or search files; sources: fetch, read, register or freeze evidence; project: project status, parallel work and tasks; connections: manage resource bindings.",
     parameters_schema={"type": "object", "properties": {"group": {"type": "string", "enum": list(_TOOL_GROUPS)}}, "required": ["group"]},
 ), _discover_tools)

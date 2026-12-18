@@ -37,6 +37,7 @@ from xml.etree import ElementTree
 import httpx
 
 from app.services.feed import canonical
+from app.services.feed.paper_abstract import paper_abstract
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 #: 单次抓取的超时。源慢不该拖住整轮采集。
 FETCH_TIMEOUT_SECONDS = 30.0
 
-#: 摘要截断长度。卡片上本来也放不下更多，而整段摘要会把库撑大。
+#: 仅用于新闻和链接预览。论文详情和译文需要完整摘要。
 SUMMARY_MAX_CHARS = 1200
 
 #: 自报家门。匿名爬别人的接口既不礼貌，出问题时对方也找不到人。
@@ -313,7 +314,7 @@ def _arxiv_entries(root: ElementTree.Element) -> list[CollectedItem]:
                 kind="paper",
                 title=title,
                 url=abs_url,
-                summary=_summary(entry.findtext(f"{_ATOM}summary")),
+                summary=paper_abstract(entry.findtext(f"{_ATOM}summary")),
                 authors=[
                     name
                     for author in entry.findall(f"{_ATOM}author")
@@ -398,14 +399,18 @@ async def collect_rss(client: httpx.AsyncClient, config: dict) -> list[Collected
             )
 
     content_kind = str(config.get("content_kind") or "").strip().lower()
-    if content_kind == "news" or venue in TRUSTED_SCIENCE_NEWS_VENUES:
-        for item in items:
+    is_news = content_kind == "news" or venue in TRUSTED_SCIENCE_NEWS_VENUES
+    for item in items:
+        if is_news:
+            item.summary = _summary(item.summary)
             item.kind = "news"
             item.extra = {
                 **item.extra,
                 "feed_acquisition_routes": ["bignews"],
                 "editorial_authority": 0.85,
             }
+        else:
+            item.summary = paper_abstract(item.summary)
     return items
 
 
@@ -436,7 +441,7 @@ def _rdf_items(root: ElementTree.Element, venue: str) -> list[CollectedItem]:
                 kind="paper",
                 title=title,
                 url=link,
-                summary=_summary(body),
+                summary=body,
                 # dc:creator 在这些 feed 里是**多个同名元素**，一个作者一个。
                 # `findtext` 只取第一个 —— 那会把合著者集体抹掉。
                 authors=[
@@ -473,7 +478,7 @@ def _rss2_items(channel: ElementTree.Element, venue: str) -> list[CollectedItem]
                 kind="paper",
                 title=title,
                 url=link or guid,
-                summary=_summary(description),
+                summary=description,
                 authors=_rss_authors(node),
                 venue=venue,
                 image_url=_extract_image(node, description),
@@ -512,7 +517,7 @@ def _atom_items(feed: ElementTree.Element, venue: str) -> list[CollectedItem]:
                 kind="paper",
                 title=title,
                 url=link or entry_id,
-                summary=_summary(body),
+                summary=body,
                 authors=[
                     name
                     for author in entry.findall(f"{_ATOM}author")
@@ -573,7 +578,7 @@ async def collect_hf_daily_papers(
                 kind="paper",
                 title=title,
                 url=f"https://arxiv.org/abs/{arxiv}",
-                summary=_summary(str(paper.get("summary") or "")),
+                summary=paper_abstract(paper.get("summary")),
                 authors=authors,
                 venue="arXiv",
                 published_at=_parse_datetime(

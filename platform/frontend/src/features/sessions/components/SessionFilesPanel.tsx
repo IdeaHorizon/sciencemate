@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { projectToolHref } from "@/features/research-state/lib/research-session";
 import { ArrowUpRight } from "lucide-react";
 import { ProjectFileTree } from "./ProjectFileTree";
 import { useT } from "@/shared/i18n";
@@ -23,7 +24,7 @@ export function SessionFilesPanel({
           <p>{t({ zh: "点击任意文件即可在右侧直接预览。", en: "Click any file to preview it directly in this panel." })}</p>
         </div>
         <Link
-          href={`/projects/${encodeURIComponent(projectId)}/files`}
+          href={projectToolHref(projectId, "files", sessionId)}
           className="workspace-drawer-popout"
           title={t({ zh: "打开完整文件页", en: "Open full files view" })}
           aria-label={t({ zh: "打开完整文件页", en: "Open full files view" })}

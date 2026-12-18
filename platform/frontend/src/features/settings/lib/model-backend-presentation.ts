@@ -1,4 +1,4 @@
-import type { ModelBackend } from "@/lib/api";
+import type { ModelBackend, ModelConcurrency } from "@/lib/api";
 import { say, type Language } from "../../../shared/i18n/language.ts";
 
 function normalizedProvider(provider: string) {
@@ -22,6 +22,18 @@ export function modelBackendModelLabel(backend: Pick<ModelBackend, "provider" | 
   return normalizedProvider(backend.provider) === "demo"
     ? say({ zh: "本机确定性运行时", en: "Deterministic local runtime" }, lang)
     : backend.model;
+}
+
+export function modelConcurrencyGroups(backends: readonly ModelBackend[]) {
+  const groups = new Map<string, { id: string; names: string[]; limit: ModelConcurrency }>();
+  for (const backend of backends) {
+    const limit = backend.concurrency;
+    if (!backend.editable || !limit) continue;
+    const group = groups.get(limit.endpoint);
+    if (group) group.names.push(backend.display_name);
+    else groups.set(limit.endpoint, { id: backend.id, names: [backend.display_name], limit });
+  }
+  return [...groups.values()];
 }
 
 export function deduplicateModelBackends(backends: readonly ModelBackend[]) {

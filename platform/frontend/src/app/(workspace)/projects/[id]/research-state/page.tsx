@@ -1,13 +1,20 @@
 "use client";
 
-
+import { Suspense } from "react";
+import { useSearchParams } from "next/navigation";
 import { ResearchStateView } from "@/features/research-state/components/ResearchStateView";
+import { projectToolSession } from "@/features/research-state/lib/research-session";
 import { useProjectId } from "@/shared/routing/route-params";
 import { useT } from "@/shared/i18n";
 
 export default function ResearchStatePage() {
+  return <Suspense fallback={null}><ResearchStateContent /></Suspense>;
+}
+
+function ResearchStateContent() {
   const t = useT();
   const projectId = useProjectId();
+  const sessionId = projectToolSession(useSearchParams());
   // 从地址栏读，不从服务端 params 读（静态导出下后者是占位段 `_`）。
   return (
     <div className="page">
@@ -22,7 +29,7 @@ export default function ResearchStatePage() {
           </p>
         </div>
       </header>
-      <ResearchStateView projectId={projectId} />
+      <ResearchStateView projectId={projectId} sessionId={sessionId} />
     </div>
   );
 }

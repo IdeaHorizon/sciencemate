@@ -86,7 +86,7 @@ def test_dreaming_due_when_no_history():
     print("  ✓ 无历史 → dreaming_due=True")
 
 
-def _seed_curator_run(home: Path, pid: str, when) -> str:
+def _seed_curator_run(home: Path, state: State, when) -> str:
     """在 run 账本里种一次跑完的 curator run。
 
     判据从 `curator_audit`（全仓零写入方，永远判"从未跑过"）改成 run 账本 ——
@@ -94,13 +94,17 @@ def _seed_curator_run(home: Path, pid: str, when) -> str:
     """
     import json as _json
 
+    from core.review_receipts import scope_key
+    pid = state.project_id
     stamp = when.isoformat()
     run_id = f"{int(when.timestamp())}-cccccc"
     d = home / "projects" / pid / "runs" / run_id
     d.mkdir(parents=True, exist_ok=True)
     (d / "summary.json").write_text(_json.dumps({
         "run_id": run_id, "node_type": "_curator", "status": "completed",
-        "ended_at": stamp,
+        "ended_at": stamp, "mode": "dreaming", "review_scope": scope_key(state),
+        "review_receipt": {"schema": 1, "inventory": {"claims/c": 1},
+                           "reviewed": ["claims/c"], "unchanged": True},
     }), encoding="utf-8")
     return stamp
 
@@ -110,7 +114,7 @@ def test_dreaming_due_when_recent():
     with tempfile.TemporaryDirectory() as td:
         state = make_state(Path(td), project_id="p_recent")
         stamp = _seed_curator_run(
-            Path(td), "p_recent", datetime.now(timezone.utc) - timedelta(days=1))
+            Path(td), state, datetime.now(timezone.utc) - timedelta(days=1))
         is_due, last_at = _check_dreaming_due(state, max_age_days=7)
         assert is_due is False
         assert last_at == stamp
@@ -122,7 +126,7 @@ def test_dreaming_due_when_stale():
     with tempfile.TemporaryDirectory() as td:
         state = make_state(Path(td), project_id="p_stale")
         stamp = _seed_curator_run(
-            Path(td), "p_stale", datetime.now(timezone.utc) - timedelta(days=10))
+            Path(td), state, datetime.now(timezone.utc) - timedelta(days=10))
         is_due, last_at = _check_dreaming_due(state, max_age_days=7)
         assert is_due is True
         assert last_at == stamp

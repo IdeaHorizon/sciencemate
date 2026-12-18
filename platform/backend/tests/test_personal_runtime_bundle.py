@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import subprocess
 import tarfile
 from pathlib import Path
@@ -25,12 +26,12 @@ def test_runtime_archive_contains_its_installer_and_core_but_no_local_state(tmp_
         "platform/backend/app/pro/internal.py": "# private edition\n",
         "core/agent_loop.py": "# agent\n",
         "platform_runtime.py": "# entry point\n",
-        "deploy/personal/install-runtime.sh": "#!/bin/sh\nexit 0\n",
+        "deploy/personal/install-runtime.sh": "#!/bin/bash\nset -Eeuo pipefail\n[[ 1 == 1 ]]\n",
     }
     for name, content in sources.items():
         path = tree / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_bytes(content.encode())
     subprocess.run(["git", "add", "."], cwd=tree, check=True)
     (tree / "platform/backend/app/password.txt").write_text("private local file")
     monkeypatch.setattr(builder, "REPO", tree)
@@ -45,6 +46,20 @@ def test_runtime_archive_contains_its_installer_and_core_but_no_local_state(tmp_
         assert archive.extractfile("harness/PAYLOAD_VERSION").read() == b"1.2.3"
         first_build = archive.extractfile("BUILD_ID").read()
         assert len(first_build) == 16
+    # Simulate an existing Windows checkout, independent of git autocrlf.
+    installer = tree / "deploy/personal/install-runtime.sh"
+    expected = installer.read_bytes()
+    windows_bytes = expected.replace(b"\n", b"\r\n")
+    installer.write_bytes(windows_bytes)
+    with tarfile.open(builder.build()) as archive:
+        script = archive.extractfile("install-runtime.sh").read()
+        assert script == expected
+        assert archive.getmember("install-runtime.sh").mode == 0o755
+        assert archive.extractfile("BUILD_ID").read() == first_build
+    assert installer.read_bytes() == windows_bytes
+    if shutil.which("bash"):
+        subprocess.run(["bash", "-n"], input=script, check=True)
+        subprocess.run(["bash"], input=script, check=True)
     # Reconnecting to a changed source checkout stages a new release, even before a version bump.
     (tree / "core/agent_loop.py").write_text("# updated agent\n")
     with tarfile.open(builder.build()) as archive:

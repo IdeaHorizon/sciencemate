@@ -15,6 +15,7 @@ import os
 import shutil
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -113,6 +114,16 @@ def workspace_relocation(
         return str(path)
 
     return relocated
+
+
+@lru_cache(maxsize=256)
+def _snapshot_identity(archive: Path, stamp: tuple[int, ...]) -> tuple[str, str, str, str]:
+    """Cache only the identity of an immutable manifest, invalidating on replacement or edit."""
+    snapshot = json.loads(archive.read_text(encoding="utf-8"))
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("files"), dict):
+        raise ValueError("Invalid archived workspace manifest")
+    digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+    return digest, snapshot["session_id"], snapshot["branch"], Path(snapshot["path"]).name
 
 
 def _legacy_id(session_id: str) -> str:
@@ -514,37 +525,101 @@ class WorkspaceCatalogue:
         current, previous = cls._legacy_runtime_paths(source)
         return current if current.is_dir() or not previous.is_dir() else previous
 
+    @staticmethod
+    def _legacy_knowledge_files(head: Path) -> dict[Path, str]:
+        """Only committed, reachable snapshots belong to the imported research."""
+        from app.services.harness_imports import harness_module
+
+        history = harness_module("core.kb_history")
+        if head.is_symlink() or not head.is_file():
+            raise ValueError("Unexpected legacy knowledge path")
+        raw = head.read_bytes()
+        files = {head: hashlib.sha256(raw).hexdigest()}
+        directory = history.directory(head)
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                raise ValueError("Invalid legacy knowledge head")
+            key = record.pop("_history_hash", None)
+            if key is None and not record.get("_previous_hash"):
+                continue  # Unversioned legacy rows have no external dependencies.
+            if key != history.digest(record):
+                raise ValueError("Legacy knowledge head mismatch")
+            if directory.is_symlink() or directory.parent.is_symlink():
+                raise ValueError("Unexpected history directory")
+            seen = set()
+            while key is not None:
+                if (
+                    not isinstance(key, str)
+                    or len(key) != 64
+                    or any(char not in "0123456789abcdef" for char in key)
+                    or key in seen
+                ):
+                    raise ValueError("Invalid legacy revision reference")
+                seen.add(key)
+                path = directory / (key + ".json")
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("Missing legacy revision")
+                snapshot = path.read_bytes()
+                value = json.loads(snapshot)
+                if (
+                    not isinstance(value, dict)
+                    or value.get("id") != record.get("id")
+                    or history.digest(value) != key
+                ):
+                    raise ValueError("Legacy revision integrity mismatch")
+                files[path] = hashlib.sha256(snapshot).hexdigest()
+                key = value.get("_previous_hash")
+        return files
+
     def _adopt_knowledge(self, data: dict) -> None:
         """Adopt per-user legacy projections into the same versioned evidence view."""
         candidates: dict[str, list[dict]] = {}
-        paths = [
-            path
-            for home in self._legacy_project_homes()
-            for path in sorted(home.glob("kb_*.jsonl"))
-        ]
-        for path in paths:
-            digest = _hash_file(path)
+        paths = []
+        blocked: set[str] = set()
+        heads: dict[str, str] = {}
+        for home in self._legacy_project_homes():
+            for head in sorted(home.glob("kb_*.jsonl")):
+                try:
+                    files = self._legacy_knowledge_files(head)
+                except (OSError, ValueError):
+                    blocked.add(head.name)
+                    data["migration"]["conflicts"].append(
+                        {
+                            "path": ".research/knowledge/" + head.name,
+                            "source_path": str(head),
+                            "candidates": [],
+                            "reason": "incomplete legacy knowledge history",
+                        }
+                    )
+                    continue
+                paths.extend((home, head.name, path, digest) for path, digest in files.items())
+        for home, name, path, digest in paths:
             blob = self.directory / "archive/blobs" / digest[:2] / digest[2:]
             blob.parent.mkdir(parents=True, exist_ok=True)
             if not blob.exists():
                 shutil.copyfile(path, blob)
             if _hash_file(blob) != digest:
                 raise ValueError(f"Legacy knowledge changed during adoption: {path}")
-            relative = ".research/knowledge/" + path.name
+            relative = ".research/knowledge/" + path.relative_to(home).as_posix()
+            heads[relative] = name
             candidates.setdefault(relative, []).append(
                 {
                     "workspace_id": "knowledge-"
-                    + hashlib.sha256(str(path.parent).encode()).hexdigest()[:12],
+                    + hashlib.sha256(str(home).encode()).hexdigest()[:12],
                     "record": {"sha256": digest, "mode": 0o600},
                     "source_path": str(path),
                 }
             )
-        changed = []
+        missing = []
         for relative, proposals in candidates.items():
             target = self.root / relative
             hashes = {p["record"]["sha256"] for p in proposals}
             current = _hash_file(target) if target.is_file() else None
             if len(hashes) > 1 or (current and current not in hashes):
+                blocked.add(heads[relative])
                 data["migration"]["conflicts"].append(
                     {
                         "path": relative,
@@ -554,14 +629,20 @@ class WorkspaceCatalogue:
                     }
                 )
             elif current is None:
-                if self._archive_only(relative, proposals[0]["record"]):
-                    raise ValueError(
-                        f"Legacy knowledge requires private review before adoption: {relative}"
-                    )
-                self._materialize(relative, proposals[0]["record"])
-                changed.append(relative)
+                missing.append(relative)
+        # A divergent head must not import either user's historical bytes into Git.
+        # Publish heads last, once every referenced blob is in place.
+        changed = [path for path in missing if heads[path] not in blocked]
+        for relative in changed:
+            if self._archive_only(relative, candidates[relative][0]["record"]):
+                raise ValueError(
+                    f"Legacy knowledge requires private review before adoption: {relative}"
+                )
+        for relative in sorted(changed, key=lambda path: path.endswith(".jsonl")):
+            self._materialize(relative, candidates[relative][0]["record"])
         if changed:
-            self.repository._git(self.root, "add", "--", *changed)
+            for start in range(0, len(changed), 100):
+                self.repository._git(self.root, "add", "--", *changed[start : start + 100])
             self.repository._git(
                 self.root,
                 "commit",
@@ -642,18 +723,22 @@ class WorkspaceCatalogue:
             return  # Divergent journals remain in the explicit migration review.
         home = candidates.pop()
         touched = []
-        for path in sorted(home.glob("kb_*.jsonl")):
-            relative = ".research/knowledge/" + path.name
+        files = {}
+        for head in sorted(home.glob("kb_*.jsonl")):
+            files.update(self._legacy_knowledge_files(head))
+        for path, digest in files.items():
+            relative = ".research/knowledge/" + path.relative_to(home).as_posix()
             destination = target / relative
             if destination.exists():
                 continue
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, destination)
-            if _hash_file(destination) != _hash_file(path):
+            if _hash_file(destination) != digest:
                 raise ValueError("Legacy knowledge changed while creating research branch")
             touched.append(relative)
         if touched:
-            self.repository._git(target, "add", "--", *touched)
+            for start in range(0, len(touched), 100):
+                self.repository._git(target, "add", "--", *touched[start : start + 100])
             self.repository._git(
                 target,
                 "commit",
@@ -1032,6 +1117,7 @@ class WorkspaceCatalogue:
 
     def bind(self, session_id: str, workspace_id: str | None = None) -> dict:
         data = self.ensure()
+        self._verify_preserved_checkout(data, session_id)
         existing = data["sessions"].get(session_id)
         if existing is not None and (
             workspace_id is None or existing["workspace_id"] == workspace_id
@@ -1079,6 +1165,45 @@ class WorkspaceCatalogue:
             _atomic_json(self.path, data)
             return binding
 
+    def _verify_preserved_checkout(self, data: dict, session_id: str) -> None:
+        """Check the immutable adoption receipt and both sides of Git's link.
+
+        A relocated installation retains the old absolute path in its archive.
+        Never reconstruct a checkout from that address, or overwrite later edits.
+        """
+        binding = data["sessions"].get(session_id)
+        source = data["workspaces"].get(_legacy_id(session_id))
+        if (not binding or binding.get("workspace_id") != PRIMARY or not source
+                or source.get("unavailable") or not source.get("legacy_snapshot")):
+            return
+        path = Path(source["path"])
+        try:
+            digest = source["legacy_snapshot"]
+            if (not isinstance(digest, str) or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)):
+                raise ValueError("Invalid archive identifier")
+            archive = self.directory / "archive" / "snapshots" / f"{digest}.json"
+            info = archive.stat()
+            stamp = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            branch = f"session/{session_id}"
+            if (archive.is_symlink() or _snapshot_identity(archive, stamp)
+                    != (digest, session_id, branch, path.name)):
+                raise ValueError("Legacy snapshot mismatch")
+            marker = path / ".git"
+            prefix, separator, target = marker.read_text(encoding="utf-8").strip().partition(": ")
+            metadata = (path / target).resolve(strict=True)
+            if (prefix != "gitdir" or not separator or marker.is_symlink()
+                    or metadata.parent != self.git_dir / "worktrees"):
+                raise ValueError("Invalid legacy Git worktree link")
+            common = metadata / (metadata / "commondir").read_text(encoding="utf-8").strip()
+            back = metadata / (metadata / "gitdir").read_text(encoding="utf-8").strip()
+            head = (metadata / "HEAD").read_text(encoding="utf-8").strip()
+            if (common.resolve() != self.git_dir or back.resolve() != marker.resolve()
+                    or head != "ref: refs/heads/" + branch):
+                raise ValueError("Legacy checkout belongs to a different Git workspace")
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            raise WorkspaceCatalogueError(self.path, session=session_id) from exc
+
     def matches_recorded_worktree(self, data: dict, session_id: str, recorded: Path) -> bool:
         """Validate a bound session's historical Git address without changing its binding.
 
@@ -1101,6 +1226,7 @@ class WorkspaceCatalogue:
         if key == PRIMARY and current != self.root.resolve():
             return False
         if recorded == current:
+            self._verify_preserved_checkout(data, session_id)
             return True
         if key != PRIMARY:
             return False
@@ -1130,6 +1256,7 @@ class WorkspaceCatalogue:
         origin = Path(source["path"])
         if origin.resolve() != recorded:
             return False
+        self._verify_preserved_checkout(data, session_id)
         # Use the layout chosen at adoption. A chat may never have run, and
         # creating or removing a directory afterwards must not change its owner.
         runtime = Path(binding["runtime_path"]).resolve()
@@ -1138,6 +1265,7 @@ class WorkspaceCatalogue:
     def workspace(self, session_id: str) -> dict:
         data = self.read()
         if data:
+            self._verify_preserved_checkout(data, session_id)
             key = data["sessions"].get(session_id, {}).get("workspace_id", data["active"])
             return data["workspaces"][key]
         # Git's worktree metadata is an address index. Reading it does not
@@ -1160,6 +1288,8 @@ class WorkspaceCatalogue:
 
     def runtime_path(self, session_id: str) -> Path:
         data = self.read()
+        if data:
+            self._verify_preserved_checkout(data, session_id)
         binding = data.get("sessions", {}).get(session_id)
         if binding is not None:
             return Path(binding["runtime_path"])
@@ -1251,6 +1381,7 @@ class WorkspaceCatalogue:
                 self._normalize_layout(data, root=path, workspace_id=key)
             if source_id.startswith("legacy-"):
                 self._seed_legacy_knowledge(source_path, path, key)
+            self._isolate_review_queue(path, key)
             self.descriptor(workspace)
             from app.services.project_repository import _materials_if_available
 
@@ -1259,6 +1390,37 @@ class WorkspaceCatalogue:
                 materials.materialize(path)
             _atomic_json(self.path, data)
             return workspace
+
+    def _isolate_review_queue(self, root: Path, workspace_id: str) -> None:
+        """A fork inherits research, never open reviews or skill activation rights."""
+        relative = ".research/knowledge/kb_proposals.jsonl"
+        path = root / relative
+        if not path.is_file():
+            return
+        kept = []
+        original = path.read_bytes()
+        for line in original.splitlines(keepends=True):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("status", "pending") != "pending" and (
+                row.get("proposal_type") != "skill_candidate"
+            ):
+                kept.append(line)
+        filtered = b"".join(kept)
+        if filtered == original:
+            return
+        # This worktree is private until its descriptor and catalogue are published.
+        path.write_bytes(filtered)
+        self.repository._git(root, "add", "--", relative)
+        self.repository._git(
+            root,
+            "commit",
+            "-m",
+            "research: leave source reviews and skill decisions in their own workspace",
+            "-m",
+            f"Workspace-ID: {workspace_id}",
+        )
 
     def _assert_snapshot_safe(self, source: Path) -> None:
         from app.config import settings

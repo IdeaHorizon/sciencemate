@@ -1,4 +1,5 @@
 import { qk } from "../../../lib/query/keys.ts";
+import { researchMemoryKey, researchReviewKey } from "../../research-state/lib/research-session.ts";
 
 export type QueryInvalidationTarget = {
   queryKey: readonly unknown[];
@@ -32,6 +33,9 @@ export function sessionTerminalInvalidationTargets(
     { queryKey: qk.sessionConflicts(projectId, sessionId), exact: true },
     { queryKey: qk.sessions(projectId, "api"), exact: true },
     { queryKey: qk.artifacts(projectId), exact: true },
+    { queryKey: researchMemoryKey(projectId, sessionId), exact: true },
+    { queryKey: researchReviewKey(projectId, sessionId), exact: true },
+    { queryKey: qk.projectRecords(projectId, sessionId), exact: true },
     { queryKey: qk.projectRecordsHistory(projectId, sessionId), exact: true },
     { queryKey: qk.projectCatalog(projectId, sessionId), exact: true },
   ];

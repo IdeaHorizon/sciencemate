@@ -1,14 +1,6 @@
-"""全文获取模块
+"""先查本地缓存和配置的全文来源。仍缺正文时，才跟进传入的公开链接。"""
 
-优先级：
-1. Unpaywall OA PDF（合法免费）
-2. Sci-Hub（学术用途）
-3. arXiv（预印本）
-4. Browser 抓摘要（兜底）
-
-注意：如果学校 VPN/代理可用，配置 HTTP_PROXY 环境变量
-"""
-
+import hashlib
 import os
 import re
 import time
@@ -22,6 +14,7 @@ from urllib.parse import quote
 import httpx
 
 from core import paths as _paths
+from shared.contrib.literature_identity import normalize_doi, normalize_title
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +331,9 @@ def fetch_full_text_via_unpaywall(doi: str, output_dir: str | None = None,
         result["oa_status"] = data.get("oa_status", "")
         result["is_oa"] = data.get("is_oa", False)
 
+        if data.get("is_oa") is False:
+            result["oa_check"] = "not_oa"
+            return result
         if not data.get("is_oa"):
             return result
 
@@ -385,7 +381,7 @@ def fetch_full_text_via_unpaywall(doi: str, output_dir: str | None = None,
                             return {"pdf_path": output_path, "text": text,
                                     "source": "unpaywall", "oa_status": result["oa_status"],
                                     "is_oa": True, "oa_check": "oa",
-                                    "oa_url": result.get("oa_url", ""),
+                                    "oa_url": pdf_url, "oa_title": data.get("title"), "oa_doi": data.get("doi"),
                                     "oa_landing_url": result.get("oa_landing_url", "")}
                         else:
                             os.remove(output_path)
@@ -1397,49 +1393,71 @@ def fulltext_capabilities() -> dict:
     }
 
 
-def get_full_text(paper, output_dir: str | None = None) -> dict:
-    """获取论文全文的统一接口（出版商感知策略）.
+def get_full_text(paper, output_dir: str | None = None, *, deadline: float | None = None,
+                  previous: dict | None = None) -> dict:
+    """先走缓存和已配置的常规渠道。仅在缺少可用全文时跟进已有的公开链接。"""
+    from .public_copy import MAX_BYTES, cached_verified_copy, evidence_url, find_public_copy, verified_text
 
-    根据出版商选择最优策略链，避免对强 WAF 出版商做无谓的尝试：
-      - 所有出版商：先走 arXiv/Unpaywall/出版商/浏览器等合法来源
-      - 默认按 arXiv → Sci-Hub → Unpaywall 逐个尝试；旧出版社策略可显式开启
-
-    Returns:
-        {"pdf_path": "", "text": "", "source": "...", "model_figures": [...]}
-    """
     output_dir = paper_cache_dir(output_dir)
+    cached = cached_verified_copy(paper, output_dir)
+    if cached:
+        return cached
     hints = getattr(paper, "public_sources", None)
-    urls = list(hints) if isinstance(hints, list) else []
-    if getattr(paper, "pdf_url", ""):
-        urls.append(paper.pdf_url)
-    if not urls:
-        return _standard_full_text(paper, output_dir)
+    urls = [getattr(paper, "pdf_url", "")]
+    if isinstance(hints, list):
+        # Prefer a known document over scraping a page for its link. Preserve
+        # the supplied order among documents and among landing pages.
+        urls.extend(sorted((u for u in hints if isinstance(u, str)),
+                           key=lambda u: not evidence_url(u).lower().endswith(".pdf")))
+    # A second call for a single new lead in this run can reuse the first
+    # lookup. New identifiers or access information warrant a fresh lookup.
+    if (previous and hints and previous.get("fulltext_status") in {"not_oa", "oa_unknown", "fetch_failed"}
+            and all((getattr(paper, key, None) or "") == (previous.get(key) or "")
+                    for key in ("doi", "url", "is_oa", "oa_url", "pdf_url"))):
+        result = {"source": previous["fulltext_status"],
+                  "attempted_strategies": list(previous.get("fetch_attempted", [])),
+                  "failure_reasons": dict(previous.get("fetch_failure_reasons", {}))}
+    else:
+        result = _standard_full_text(paper, output_dir)
+    if result.get("pdf_path") and result.get("source"):
+        result.setdefault("attempted_strategies", [result["source"]])
+    if not any(urls) or not getattr(paper, "title", ""):
+        return result
 
-    from .public_copy import find_public_copy, verify_copy
-    public = find_public_copy(paper, urls, output_dir)
-    if public.get("pdf_path"):
-        return {**public, "attempted_strategies": ["public_copy"]}
-
-    # A failed author link still leaves the local cache and independent OA indexes.
-    result = _standard_full_text(paper, output_dir, public_only=True)
-    source = result.get("source", "none")
-    result["attempted_strategies"] = list(dict.fromkeys(
-        ["public_copy", *result.get("attempted_strategies", []), source]))
-    result["public_copy_attempts"] = public["public_copy_attempts"]
-    if result.get("pdf_path"):
+    # The standard chain can return a JSON index in pdf_path. It cannot
+    # substitute for the paper, even if it contains a long abstract.
+    path = Path(result.get("pdf_path") or "")
+    if path.suffix.lower() == ".pdf":
         try:
-            path = Path(result["pdf_path"])
-            if path.stat().st_size > 24 * 1024 * 1024:
+            if path.stat().st_size > MAX_BYTES:
                 raise ValueError("document_too_large")
-            path, text = verify_copy(path.read_bytes(), paper.title, getattr(paper, "doi", ""), output_dir)
-            result.update(pdf_path=path, text=text)
+            doi = normalize_doi(getattr(paper, "doi", ""))
+            # Some proceedings omit the DOI on the PDF itself. An exact
+            # Unpaywall record can link the download to the requested DOI,
+            # but cannot override another DOI printed on the document.
+            linked = bool(doi and result.get("source") == "unpaywall"
+                          and normalize_doi(result.get("oa_doi")) == doi
+                          and normalize_title(result.get("oa_title")) == normalize_title(paper.title)
+                          and evidence_url(result.get("oa_url") or ""))
+            data = path.read_bytes()
+            result["text"] = verified_text(data, paper.title, doi, linked_doi=linked)
+            if linked:
+                result.update(fulltext_url=evidence_url(result["oa_url"]),
+                              doi_source="https://api.unpaywall.org/v2/" + doi,
+                              pdf_sha256=hashlib.sha256(data).hexdigest())
+            return result
         except (ImportError, ValueError, RuntimeError, OSError) as exc:
-            result.setdefault("failure_reasons", {})[source] = str(exc)[:120]
+            result.setdefault("failure_reasons", {})[result["source"]] = str(exc)[:120]
             result.update(pdf_path="", text="", source="none", model_figures=[])
+    public = find_public_copy(paper, urls, output_dir, deadline=deadline)
+    strategies = result.setdefault("attempted_strategies", [])
+    if "public_copy" not in strategies:
+        strategies.append("public_copy")
+    result.update(public)
     return result
 
 
-def _standard_full_text(paper, output_dir, *, public_only=False):
+def _standard_full_text(paper, output_dir):
     result = {"pdf_path": "", "text": "", "source": "none", "model_figures": [],
               "attempted_strategies": [], "failure_reasons": {}}
     doi = getattr(paper, "doi", "") or ""
@@ -1495,18 +1513,16 @@ def _standard_full_text(paper, output_dir, *, public_only=False):
     if doi and not article_is_oa and not arxiv_known_oa:
         oa_probe = fetch_full_text_via_unpaywall(doi, output_dir)
         if oa_probe.get("text") and len(oa_probe.get("text", "")) > 500:
-            return {"pdf_path": oa_probe["pdf_path"], "text": oa_probe["text"],
-                    "source": oa_probe.get("source", "unpaywall"),
-                    "is_oa": True, "oa_status": oa_probe.get("oa_status", ""),
-                    "oa_url": oa_probe.get("oa_url", "")}
+            return {**oa_probe, "source": oa_probe.get("source", "unpaywall"),
+                    "is_oa": True, "attempted_strategies": ["unpaywall"]}
         if oa_probe.get("oa_check") == "oa" or oa_probe.get("is_oa"):
             article_is_oa = True
             article_oa_url = oa_probe.get("oa_url", "") or oa_probe.get("oa_landing_url", "")
         elif oa_probe.get("oa_check") == "not_oa":
-            return {"pdf_path": "", "text": "", "source": "not_oa",
+            return {"pdf_path": "", "text": "", "source": "not_oa", "attempted_strategies": ["unpaywall"],
                     "is_oa": False, "oa_status": oa_probe.get("oa_status", "")}
         else:
-            return {"pdf_path": "", "text": "", "source": "oa_unknown",
+            return {"pdf_path": "", "text": "", "source": "oa_unknown", "attempted_strategies": ["unpaywall"],
                     "is_oa": False, "oa_status": oa_probe.get("oa_status", ""),
                     "oa_reason": "unpaywall_unavailable_or_unconfigured"}
 
@@ -1520,9 +1536,7 @@ def _standard_full_text(paper, output_dir, *, public_only=False):
     # 出版商、MDPI 等旧策略保留在代码中，设置
     # HARNESS_ENABLE_PUBLISHER_FETCH=1 后才重新启用。
     _publisher_fetch_enabled = os.environ.get("HARNESS_ENABLE_PUBLISHER_FETCH", "0") == "1"
-    if public_only:
-        strategy_chain = ["arxiv", "unpaywall"]
-    elif not _publisher_fetch_enabled:
+    if not _publisher_fetch_enabled:
         strategy_chain = ["arxiv", "scihub", "unpaywall", "browser"]
         print("  [Fulltext] 使用精简策略: arXiv → Sci-Hub → Unpaywall → 浏览器落地页")
     elif publisher in WAF_PUBLISHERS or publisher in ("Springer", "Elsevier", "Wiley", "TaylorFrancis"):
@@ -1543,6 +1557,8 @@ def _standard_full_text(paper, output_dir, *, public_only=False):
         strategy_chain = [s for s in strategy_chain if s != "scihub"]
 
     for strategy in strategy_chain:
+        if not doi and strategy not in {"arxiv", "pdf_url"}:
+            continue
         result["attempted_strategies"].append(strategy)
         if strategy == "arxiv":
             pdf_path, text = _try_arxiv(paper, output_dir) or (None, None)
@@ -1551,8 +1567,7 @@ def _standard_full_text(paper, output_dir, *, public_only=False):
         elif strategy == "unpaywall" and doi:
             upw = fetch_full_text_via_unpaywall(doi, output_dir)
             if upw.get("text") and len(upw["text"]) > 500:
-                return {"pdf_path": upw["pdf_path"], "text": upw["text"],
-                        "source": upw["source"], "oa_status": upw.get("oa_status", "")}
+                return {**upw, "attempted_strategies": result["attempted_strategies"]}
             # Unpaywall 查到 OA 但 httpx 下载失败 → 记住 OA URL 给后续策略
             upw_oa_url = upw.get("oa_url", "")
             if upw.get("is_oa") and (upw_oa_url or upw.get("oa_landing_url")):
@@ -1643,7 +1658,7 @@ def _standard_full_text(paper, output_dir, *, public_only=False):
             "title": title,
             "authors": authors if isinstance(authors, list) else [authors],
             "year": getattr(paper, 'year', 0) or 0,
-            "abstract": abstract[:2000] if abstract else "",
+            "abstract": abstract,
             "venue": venue,
             "keywords": keywords,
             "citations": citations,
@@ -1658,7 +1673,7 @@ def _standard_full_text(paper, output_dir, *, public_only=False):
         
         result["pdf_path"] = index_path
         result["source"] = "index"
-        result["text"] = abstract[:2000] if abstract else title
+        result["text"] = abstract or title
         print(f"  [Index] 📝 仅索引: {doi[:40]}... (无全文)")
     
     # 后处理：对成功下载的 PDF 自动提取模型图

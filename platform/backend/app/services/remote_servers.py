@@ -47,6 +47,8 @@ def runtime_versions(record: dict, info: dict, desktop: str | None) -> dict:
         "desktop_version": desktop,
         "update_available": bool(remote and desktop and is_newer(desktop, remote)),
         "supports_unattended": unattended,
+        "update_idle": info.get("update_idle")
+        if type(info.get("update_idle")) is bool else None,
     }
 
 
@@ -135,6 +137,19 @@ def save(record: dict, credentials: dict, *, remember_secret: bool | None) -> di
     return record
 
 
+def saved_login(record: dict) -> dict[str, str]:
+    """Return only the pinned connection's opt-in login, never its device token."""
+    key = {"password": "password", "key": "passphrase"}.get(record.get("auth_method"))
+    if not key or not record.get("fingerprint"):
+        return {}
+    try:
+        value = _saved_credentials(record["id"]).get(key)
+    except ThereIsNoSuchHomeError:
+        # A damaged key must not prevent listing or repairing other connections.
+        return {}
+    return {key: value} if value else {}
+
+
 def credentials_for(server_id: str) -> dict:
     if server_id not in _session_credentials:
         _session_credentials[server_id] = _saved_credentials(server_id)
@@ -160,14 +175,14 @@ def cached_projects(server_id: str) -> list[dict]:
     return _json(_path(server_id, ".projects.json"), [])
 
 
-def home(record: dict, *, reachable: bool) -> dict:
+def home(record: dict, *, reachable: bool, needs_sign_in: bool = False) -> dict:
     return {
         "kind": "remote",
         "connection_id": record["id"],
         "name": record["name"],
         "url": record["host"],
         "reachable": reachable,
-        "needs_sign_in": False,
+        "needs_sign_in": needs_sign_in,
     }
 
 
@@ -176,6 +191,15 @@ async def ask(server_id: str, method: str, path: str, **kwargs):
     if record is None:
         raise ThereIsNoSuchHomeError("找不到这台服务器。", en="Server not found.")
     return await ask_connected(record, credentials_for(server_id), method, path, **kwargs)
+
+
+def authentication_required() -> ThereIsNoSuchHomeError:
+    # The remote body and authentication headers can contain private server data.
+    return ThereIsNoSuchHomeError(
+        "远程服务器需要重新认证，请在运行环境设置中重新连接该服务器。",
+        en="The remote server requires authentication. Reconnect it in Runtime environments.",
+        status=401,
+    )
 
 
 async def ask_connected(record: dict, credentials: dict, method: str, path: str, **kwargs):
@@ -195,6 +219,8 @@ async def ask_connected(record: dict, credentials: dict, method: str, path: str,
             en="Cannot reach the server; remote task status is unconfirmed.",
             status=503,
         ) from exc
+    if response.status_code == 401:
+        raise authentication_required()
     if response.is_error:
         try:
             body = response.json()
@@ -226,16 +252,19 @@ async def list_projects() -> list[dict]:
     from app.services import project_homes
 
     async def one(record):
+        needs_sign_in = False
         try:
             async with asyncio.timeout(6):
                 projects = await ask(record["id"], "GET", "/api/v1/projects/")
             _write(_path(record["id"], ".projects.json"), json.dumps(projects).encode())
             project_homes.these_live_at(record["id"], [item["id"] for item in projects])
             reachable = True
-        except (ThereIsNoSuchHomeError, TimeoutError):
+        except (ThereIsNoSuchHomeError, TimeoutError) as exc:
             projects = cached_projects(record["id"])
             reachable = False
-        return [{**item, "home": home(record, reachable=reachable)} for item in projects]
+            needs_sign_in = isinstance(exc, ThereIsNoSuchHomeError) and exc.status == 401
+        location = home(record, reachable=reachable, needs_sign_in=needs_sign_in)
+        return [{**item, "home": location} for item in projects]
 
     results = await asyncio.gather(*(one(record) for record in all_servers()))
     return [project for group in results for project in group]

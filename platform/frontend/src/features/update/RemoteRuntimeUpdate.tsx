@@ -3,10 +3,10 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { skipToken, useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleCheck, Loader2 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import {
-  runtimeUpdateOffer, runtimeUpdateStep, runtimeVersionSummary, shouldPromptRuntimeUpdate,
+  runtimeUpdateMode, runtimeUpdateOffer, runtimeUpdateStep, runtimeVersionSummary, shouldPromptRuntimeUpdate,
   type RuntimeOperation, type RuntimeUpdateSurface, type RuntimeVersion,
 } from "@/lib/remote-runtime";
 import { useT } from "@/shared/i18n";
@@ -31,6 +31,8 @@ export function useRemoteRuntime(home: string) {
     queryKey: qk.remoteVersion(id),
     queryFn: ({ signal }) => api.remoteRuntimeVersion(id, signal),
     enabled: !!id && !updating,
+    refetchInterval: query => query.state.data?.update_available
+      && query.state.data.update_idle === false ? 30_000 : false,
     staleTime: 0,
     retry: false,
   });
@@ -61,6 +63,17 @@ export function RemoteRuntimeUpdate({ runtime, surface }: {
   </div>;
   if (!data) return null;
   const offer = runtimeUpdateOffer(id, data);
+  if (runtimeUpdateMode(id, data, deferred) === "wait") {
+    return <div className="runtime-version-note" role="status">
+      {t(runtimeVersionSummary(data))} · {t(offer && deferred.has(offer.key) ? {
+        zh: "服务器正在使用中，空闲后可重试。",
+        en: "Server busy. Retry when idle.",
+      } : {
+        zh: "服务器正在使用中，空闲后自动更新。",
+        en: "The server is busy. It will update when idle.",
+      })}
+    </div>;
+  }
   if (offer) return <UpdatePrompt key={offer.key} id={id} version={data} offer={offer}
     error={update?.error} surface={surface} />;
   if (data.remote_version && update?.status === "success" && data.remote_version === update.target) {
@@ -94,7 +107,8 @@ function UpdateProgress({ id, version, startedAt, surface }: {
     <div className="update-progress-label">
       <Loader2 size={16} className="is-spinning" aria-hidden="true" />
       <strong>{version?.desktop_version
-        ? t({ zh: "正在更新 {name} 的后端至 {target}", en: "Updating {name} to {target}" }, { name: version.name, target: version.desktop_version })
+        ? t({ zh: "正在更新 {name} 的后端 {current} → {target}", en: "Updating {name} {current} → {target}" },
+          { name: version.name, current: version.remote_version ?? "", target: version.desktop_version })
         : t({ zh: "正在更新远程后端", en: "Updating the server" })}</strong>
       <span className="runtime-update-time">{t({ zh: "已用 {seconds} 秒", en: "{seconds}s elapsed" }, { seconds })}</span>
     </div>
@@ -122,9 +136,10 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
   const update = useMutation({
     mutationKey: qk.remoteUpdate(id),
     retry: false,
-    mutationFn: async () => {
+    mutationFn: async (automatic: boolean) => {
       cache.setQueryData(qk.remoteUpdateProgress(id), null);
-      const { operation_id } = await api.updateRemoteRuntime(id, offer.versions);
+      const { operation_id } = await api.updateRemoteRuntime(id,
+        automatic ? { ...offer.versions, automatic: true } : offer.versions);
       // Installation continues on the desktop even if this form closes. Only poll reads.
       for (;;) {
         const result = await cache.fetchQuery({
@@ -133,6 +148,7 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
         });
         if (result.done) {
           if (result.phase === "ready") return desktop;
+          if (result.busy) throw new ApiError(result.error ?? "", 423);
           throw new Error(result.error || t({ zh: "更新失败，请检查服务器连接。", en: "Update failed. Check the server connection." }));
         }
         cache.setQueryData(qk.remoteUpdateProgress(id), result);
@@ -144,16 +160,31 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
       void cache.invalidateQueries({ queryKey: qk.projectFoldersPrefix(id) });
       if (!showingServer()) pushSuccess(t({ zh: "{name} 已更新至 {desktop}", en: "{name} updated to {desktop}" }, { name, desktop }));
     },
-    onError: error => {
+    onError: (error, wasAutomatic) => {
+      // Re-read the live busy state after work arrived during an upload.
+      // Authentication and installation errors require an explicit retry.
+      if (wasAutomatic && error instanceof ApiError && error.status === 423) return;
+      deferred.add(offer.key);
       if (!showingServer()) pushError(error.message, t({ zh: "未能确认 {name} 的更新结果", en: "Could not confirm the update on {name}" }, { name }));
     },
     onSettled: () => { void cache.invalidateQueries({ queryKey: qk.remoteVersion(id) }); },
   });
+  const { mutate } = update;
+  const automatic = runtimeUpdateMode(id, version, deferred) === "automatic";
   useEffect(() => {
+    if (automatic) {
+      // Strict Mode and multiple surfaces may observe the same fresh result.
+      if (!cache.isMutating({ mutationKey: qk.remoteUpdate(id) })) mutate(true);
+      return;
+    }
     const panel = dialog.current!;
     if (shouldPromptRuntimeUpdate(surface, offer.key, deferred)) panel.showModal();
     return () => panel.close();
-  }, [offer.key, surface]);
+  }, [automatic, cache, id, mutate, offer.key, surface]);
+
+  if (automatic) return <div className="runtime-version-note" role="status">
+    {t(runtimeVersionSummary(version))} · {t({ zh: "准备自动更新…", en: "Preparing automatic update…" })}
+  </div>;
 
   const dismiss = () => {
     deferred.add(offer.key);
@@ -175,6 +206,10 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
       <h2 id={titleId}>{t({ zh: "要更新 {name} 的后端吗？", en: "Update the server on {name}?" }, { name })}</h2>
       <div id={descriptionId}>
         <p>{t({ zh: "远程后端为 {remote}，低于桌面端的 {desktop}。", en: "The server runs {remote}. Your desktop runs {desktop}." }, { remote, desktop })}</p>
+        {version.update_idle == null && <p>{t({
+          zh: "此版本无法确认服务器空闲。首次更新请先确认所有研究均已结束，再手动更新。",
+          en: "This version cannot confirm idle status. Finish all research before this first manual update.",
+        })}</p>}
         {version.supports_unattended === false && <p>{t({ zh: "要使用「无人值守」，请先更新远程后端。", en: "Update the server to use Unattended mode." })}</p>}
         <p>{surface !== "project"
           ? t({ zh: "更新会重启远程服务，连接将短暂中断。建议等正在运行的任务结束后再更新。", en: "The service will restart and briefly disconnect. Wait for active tasks to finish before updating." })
@@ -184,7 +219,7 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
       <div className="project-create-actions">
         <Button type="button" size="sm" onClick={dismiss}>{t({ zh: "稍后再说", en: "Later" })}</Button>
         <Button type="button" size="sm" variant="primary" loading={update.isPending}
-          onClick={() => { dismiss(); update.mutate(); }}>{t({ zh: "立即更新", en: "Update now" })}</Button>
+          onClick={() => { dismiss(); mutate(false); }}>{t({ zh: "立即更新", en: "Update now" })}</Button>
       </div>
     </dialog>
   </>;

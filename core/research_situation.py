@@ -46,12 +46,13 @@ class ResearchSituation:
     research_state_verdict: str | None
     #: 用户交来的文件有几份、放在哪个绝对目录里。
     #:
-    #: 为什么这条也进"局面"：`user_files` hook 只在**新增时**注入，而局面段是
+    #: 为什么这条也进"局面"：`user_files` hook 只在**首次或变化时**注入，而局面段是
     #: 每条用户消息前覆盖式重算的 —— 压缩掉一次注入之后，只有这里还记得盘上
     #: 有用户给的文件。一个模型忘掉用户传过文件，跟没传过没有区别。
-    user_file_count: int = 0
+    user_file_count: int | None = 0
     user_files_dir: str | None = None
     deliverable_target: dict[str, Any] | None = None
+    user_file_unavailable: int = 0
 
 
 def _evidence_inventory(state: Any) -> EvidenceInventory:
@@ -142,14 +143,14 @@ def compute_situation(
         goal = None
 
     worktree = getattr(state, "project_worktree", None)
-    user_files: list = []
+    user_files: list | None = []
     if worktree is not None:
         try:
             from core import materials
 
-            user_files = materials.inventory(worktree)
+            user_files = materials.inventory(worktree, require_complete=True)
         except Exception:
-            user_files = []
+            user_files = None
 
     raw_dt = getattr(state, "hook_state", {}).get("deliverable_target")
     deliverable_target = dict(raw_dt) if isinstance(raw_dt, dict) and raw_dt else None
@@ -160,9 +161,10 @@ def compute_situation(
         evidence=_evidence_inventory(state),
         research_state_path=research_state_path,
         research_state_verdict=research_state_verdict,
-        user_file_count=len(user_files),
+        user_file_count=len(user_files) if user_files is not None else None,
+        user_file_unavailable=sum(not item.present for item in user_files or []),
         user_files_dir=(
-            str(user_files[0].absolute_path.parent) if user_files else None
+            str(materials.materials_dir(worktree).resolve()) if user_files else None
         ),
         deliverable_target=deliverable_target,
     )
@@ -234,18 +236,31 @@ def render_situation_facts(situation: ResearchSituation) -> list[str]:
     closure = situation.closure
     if closure is not None:
         detail = f"- 📊 承诺账：{closure.fulfilled}/{closure.total} 条已兑现"
+        if closure.degraded:
+            detail += f"，其中 {closure.degraded} 条为定性降级，不能当作实测"
         if closure.open_total:
             detail += (
                 f"；还欠 {closure.open_total} 条"
                 f"（数值条 {closure.open_numeric} / 陈述条 {closure.open_statement}）"
             )
-        else:
+        elif not closure.degraded:
             detail += "（全部兑现）"
         lines.append(detail)
-    if situation.user_file_count and situation.user_files_dir:
+        for label, items in (
+            ("仍待核对", closure.open_items),
+            ("降级条目", closure.degraded_items),
+        ):
+            for item in items[:2]:
+                description = item if len(item) <= 180 else "条目较长，请查冻结预注册和对应记录"
+                lines.append(f"  - {label}：{description}")
+    if situation.user_file_count is None:
+        lines.append("- 材料清单读取失败，本次登记情况未知。")
+    elif situation.user_file_count and situation.user_files_dir:
+        unavailable = (f"，其中 {situation.user_file_unavailable} 份原件在本工作区不可见"
+                       if situation.user_file_unavailable else "")
         lines.append(
-            f"- 📎 用户交来 {situation.user_file_count} 份文件，"
-            f"在 `{situation.user_files_dir}`。"
+            f"- 📎 用户交来 {situation.user_file_count} 份文件，登记目录"
+            f" `{situation.user_files_dir}`{unavailable}。登记不代表已复核。"
         )
 
     evidence = situation.evidence
@@ -318,7 +333,7 @@ def research_under_way(state: Any) -> bool:
                 return True
         from core.loop_hooks_builtin import _latest_research_state
 
-        research_state_path, _verdict = _latest_research_state(state)
+        research_state_path, _record = _latest_research_state(state)
         return research_state_path is not None
     except Exception:
         return True

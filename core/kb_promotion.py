@@ -29,7 +29,10 @@ org 条目的读者是**一个还不存在的、做别的课题的项目**。同
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from shared.lib.external_content import WITNESS_FIELD, merge_witnesses
@@ -214,16 +217,36 @@ def check_evidence_frozen(state: Any, claim_id: str,
     挂在 `chunk.origin_artifact_id` 上，不在 claim 那一层。
     """
     unfrozen = []
+    unavailable = []
     for cid in closure:
+        if cid.startswith("claim_"):
+            if not _get_kb(state, "claims", cid):
+                unavailable.append(cid)
+            continue
         if not cid.startswith("chunk_"):
             continue
         chunk = _get_kb(state, "chunks", cid) or {}
+        if (not chunk or chunk.get("origin_file_pin") is not None
+                or str(chunk.get("source", "")).startswith("project-file:")):
+            unavailable.append(cid)
+            continue
         origin = str(chunk.get("origin_artifact_id") or "")
         if not origin:
-            continue          # 外部文献 chunk 无来源产物，不适用
+            if not _has_external_anchor(chunk):
+                unavailable.append(cid)
+            continue
+        # A same-named local artifact cannot authenticate another project's bytes.
+        origin_project = chunk.get("origin_project_id")
+        if origin_project and origin_project != getattr(state, "project_id", None):
+            unavailable.append(cid)
+            continue
         art = _read_artifact(state, origin)
-        if art is not None and not (art.get("metadata") or {}).get("frozen"):
+        if not art or not (art.get("metadata") or {}).get("frozen"):
             unfrozen.append(origin)
+    if unavailable:
+        return Check("evidence_frozen", False,
+                     f"证据缺失、来源不可核对或超出项目范围：{sorted(set(unavailable))}",
+                     "unavailable_evidence")
     if unfrozen:
         return Check("evidence_frozen", False,
                      f"证据来源产物未冻结：{sorted(set(unfrozen))}")
@@ -294,12 +317,7 @@ def evidence_closure(state: Any, claim_id: str, *, _seen: set | None = None) -> 
     rec = _get_kb(state, "claims", claim_id) or _get_kb(state, "chunks", claim_id)
     for src in (rec or {}).get("sources") or []:
         sid = str(src)
-        if sid.startswith("chunk_"):
-            if sid not in seen:
-                seen.add(sid)
-                out.append(sid)
-                out.extend(evidence_closure(state, sid, _seen=seen))
-        elif sid.startswith("claim_"):
+        if sid.startswith(("chunk_", "claim_")) and sid not in seen:
             out.append(sid)
             out.extend(evidence_closure(state, sid, _seen=seen))
     return tuple(dict.fromkeys(out))
@@ -419,8 +437,11 @@ def promotion_scan(state: Any, *, drafts: dict[str, dict] | None = None) -> dict
     drafts = {**card_drafts(state), **(drafts or {})}
     terminal = check_terminal_batch(state)
 
+    from core.knowledge_retrieval import effective_views, is_current
+
     candidates: list[Candidate] = []
-    for rec in _list_kb(state, "claims"):
+    claims = _list_kb(state, "claims")
+    for rec in effective_views(state, "claims", claims):
         if rec.get("scope") != "project":
             continue
         kind = KIND_BY_CLAIM_TYPE.get(str(rec.get("claim_type") or ""))
@@ -432,6 +453,8 @@ def promotion_scan(state: Any, *, drafts: dict[str, dict] | None = None) -> dict
 
         closure = evidence_closure(state, cid)
         checks = [terminal, check_evidence_frozen(state, cid, closure)]
+        if not is_current(rec):
+            checks.append(Check("source", False, "结论或证据已失效，须重新核查"))
         # 机械车道不需要去项目化改写：死路的价值在触发条件本身，
         # 书目本来就无项目性。判断类才需要重写成知识卡。
         if lane == LANE_HUMAN:
@@ -474,6 +497,55 @@ def promotion_scan(state: Any, *, drafts: dict[str, dict] | None = None) -> dict
 # ── 落地 ────────────────────────────────────────────────────────────────────
 
 
+def _source_workspace(state: Any) -> str | None:
+    root = getattr(state, "project_worktree", None)
+    if not root:
+        return None
+    marker = Path(root) / ".research/workspace.json"
+    if not marker.exists():
+        return None
+    descriptor = json.loads(marker.read_text(encoding="utf-8"))
+    if descriptor.get("project_id") != state.project_id or not descriptor.get("workspace_id"):
+        raise ValueError("Cannot bind knowledge to a different workspace")
+    return str(descriptor["workspace_id"])
+
+
+def _source_digest(state: Any, candidate: Candidate) -> str:
+    """One review concerns this revision, the exact card and its full source closure."""
+    payload = {
+        "source": _get_kb(state, candidate.source_kind, candidate.source_id),
+        "workspace": _source_workspace(state),
+        "card": candidate.draft or {},
+        "kind": candidate.kind,
+        "evidence": [
+            (rid, _get_kb(state, "chunks" if rid.startswith("chunk_") else "claims", rid))
+            for rid in candidate.evidence_closure
+        ],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _still_valid(state: Any, candidate: Candidate) -> Check:
+    """Re-run current-evidence checks before writing any project-derived org claim."""
+    from core.knowledge_retrieval import effective_views, is_current
+
+    src = _get_kb(state, candidate.source_kind, candidate.source_id)
+    if not src or src.get("scope") != "project":
+        return Check("source", False, "原项目材料已不可读")
+    if candidate.source_kind == "chunks" and not _has_external_anchor(src):
+        return Check("source", False, "仅外部书目可直接进入组织书目")
+    if candidate.source_kind == "claims":
+        if evidence_closure(state, candidate.source_id) != candidate.evidence_closure:
+            return Check("source", False, "原证据清单已变化")
+        frozen = check_evidence_frozen(state, candidate.source_id, candidate.evidence_closure)
+        if not frozen.passed:
+            return frozen
+    [current] = effective_views(state, candidate.source_kind, [src])
+    if not is_current(current):
+        return Check("source", False, "原结论或证据已失效，须重新核查")
+    return Check("source", True)
+
+
 def promote(state: Any, candidate: Candidate, *, approved_by: str,
             project_id: str, at: str, via: str = "kb.promote") -> dict:
     """把一条合格候选写进 org —— 连同它的证据闭包，原子。
@@ -492,7 +564,11 @@ def promote(state: Any, candidate: Candidate, *, approved_by: str,
         return {"status": "error", "code": "candidate_not_eligible",
                 "blocking": candidate.blocking()}
 
+    current = _still_valid(state, candidate)
+    if not current.passed:
+        return {"status": "error", "code": "source_invalid", "blocking": [current.reason]}
     prov = {"project_id": project_id, "source_id": candidate.source_id,
+            "workspace_id": _source_workspace(state), "closure_digest": _source_digest(state, candidate),
             "approved_by": approved_by, "at": at}
     written: list[str] = []
 
@@ -532,13 +608,14 @@ def promote(state: Any, candidate: Candidate, *, approved_by: str,
             continue
         src = _get_kb(state, "chunks", ev_id)
         if not src:
-            continue
+            return {"status": "error", "code": "missing_evidence", "blocking": [ev_id]}
         if _has_external_anchor(src):
             rec = _write_biblio(state, src, prov=prov, source_chunk_id=ev_id, via=via)
         else:
             rec = _write_evidence_record(state, src, prov=prov, via=via)
-        if rec:
-            written.append(rec["id"])
+        if not rec:
+            return {"status": "error", "code": "evidence_not_written", "blocking": [ev_id]}
+        written.append(rec["id"])
 
     # 2. 条目本体
     #
@@ -566,7 +643,9 @@ def promote(state: Any, candidate: Candidate, *, approved_by: str,
         body.setdefault(
             "orphan_reason",
             "晋升自尚未注册受控词条的项目结论；词条归并由 curator 的 org 维护轮处理")
-    body["sources"] = list(written) or list(src_rec.get("sources") or [])
+    from shared.lib.kb_schema import is_external_uri
+    body["sources"] = list(written) + [uri for uri in src_rec.get("sources") or []
+                                        if is_external_uri(str(uri))]
     body["replication_count"] = 1        # 首次晋升 = 一次观察；复现由 dreaming 归并累加
     if src_rec.get(WITNESS_FIELD):
         body[WITNESS_FIELD] = src_rec[WITNESS_FIELD]
@@ -756,7 +835,9 @@ def _already_in_org(state: Any, candidate: Candidate, project_id: str) -> str | 
     for rec in _list_kb(state, "claims"):
         prov = rec.get("promoted_from") or {}
         if (rec.get("scope") == "org" and prov.get("project_id") == project_id
-                and prov.get("source_id") == candidate.source_id):
+                and prov.get("source_id") == candidate.source_id
+                and prov.get("workspace_id") == _source_workspace(state)
+                and prov.get("closure_digest") == _source_digest(state, candidate)):
             return str(rec.get("id") or "")
     return None
 
@@ -787,11 +868,11 @@ def offer_to_the_organisation(state: Any, *, project_id: str, at: str,
         return out
 
     queue = review_queue()
-    pending = {(p.get("project_id"), p.get("source_id")) for p in queue
+    pending = {(p.get("project_id"), p.get("source_id"), p.get("closure_digest")) for p in queue
                if p.get("status") == REVIEW_PENDING}
     # 退回过的：同一张卡不再提 —— 否则每次宣称完成都把管理员退回的那张原样送回去。
     # 卡改过了（照退回理由补了）才是新的一次提交。
-    declined = {(p.get("project_id"), p.get("source_id"), _card_key(p.get("card")))
+    declined = {(p.get("project_id"), p.get("source_id"), p.get("closure_digest"))
                 for p in queue if p.get("status") == REVIEW_DECLINED}
     for c in res["mechanical"]:
         org_id = _already_in_org(state, c, project_id)
@@ -808,15 +889,22 @@ def offer_to_the_organisation(state: Any, *, project_id: str, at: str,
             out["failed"].append({"source_id": c.source_id,
                                   "blocking": done.get("blocking") or [done.get("code")]})
 
+    reviewed_candidates = []
     for c in res["human_batch"]:
         org_id = _already_in_org(state, c, project_id)
         if org_id:
             out["already"].append({"source_id": c.source_id, "org_id": org_id})
             continue
-        if (project_id, c.source_id) in pending:
+        current = _still_valid(state, c)
+        if not current.passed:
+            out["blocked"].append({"source_id": c.source_id, "blocking": [current.reason]})
+            continue
+        reviewed_candidates.append(c)
+        digest = _source_digest(state, c)
+        if (project_id, c.source_id, digest) in pending:
             out["already"].append({"source_id": c.source_id, "awaiting_review": True})
             continue
-        if (project_id, c.source_id, _card_key(c.draft)) in declined:
+        if (project_id, c.source_id, digest) in declined:
             out["already"].append({"source_id": c.source_id, "declined": True})
             continue
         if not send:
@@ -832,7 +920,7 @@ def offer_to_the_organisation(state: Any, *, project_id: str, at: str,
     out["corrections"] = []
     if send:
         out["corrections"] = _raise_what_the_project_contradicts(
-            state, res["human_batch"], project_id=project_id, at=at,
+            state, reviewed_candidates, project_id=project_id, at=at,
             source_home=source_home or _this_home())
     return out
 
@@ -862,12 +950,6 @@ def _raise_what_the_project_contradicts(state: Any, candidates: list, *, project
     return raised
 
 
-def _card_key(card: Any) -> str:
-    import json
-
-    return json.dumps(card or {}, ensure_ascii=False, sort_keys=True)
-
-
 def _this_home() -> str:
     from core.paths import home
 
@@ -884,6 +966,9 @@ def _enqueue(state: Any, c: Candidate, *, project_id: str, at: str,
         "status": REVIEW_PENDING,
         "project_id": project_id,
         "source_id": c.source_id,
+        "source_workspace_id": _source_workspace(state),
+        "source_session_id": getattr(state, "session_id", None),
+        "closure_digest": _source_digest(state, c),
         "kind": c.kind,
         # 管理员读的、采纳时落的，都是这一份（见本节开头）。
         "card": dict(c.draft or {}),
@@ -893,11 +978,18 @@ def _enqueue(state: Any, c: Candidate, *, project_id: str, at: str,
         "proposed_at": at,
     }
     # 锁外看过一次，锁里再看一次：两个会话同时宣称完成，只该进一条。
-    queued = enqueue(rec, unless=lambda p: (
-        p.get("status") == REVIEW_PENDING and p.get("project_id") == project_id
-        and p.get("source_id") == c.source_id))
-    if queued is None:
-        return None
+    with _holding_the_queue():
+        records = review_queue()
+        for prior in records:
+            if (prior.get("status") != REVIEW_PENDING or prior.get("project_id") != project_id
+                    or prior.get("source_id") != c.source_id
+                    or prior.get("source_workspace_id") != rec["source_workspace_id"]):
+                continue
+            if prior.get("closure_digest") == rec["closure_digest"]:
+                return None
+            prior.update(status="superseded", superseded_by=rec["id"], decided_at=at)
+        records.append(rec)
+        _rewrite_queue(records)
     return {"proposal_id": rec["id"], "source_id": c.source_id, "kind": c.kind}
 
 
@@ -958,6 +1050,17 @@ def adopt(state: Any, proposal_id: str, *, approved_by: str, at: str) -> dict:
             evidence_closure=tuple(rec.get("evidence_closure") or ()),
             draft=card if isinstance(card, dict) and card else None,
         )
+        if rec.get("source_workspace_id") != _source_workspace(state):
+            return {"status": "error", "code": "wrong_workspace",
+                    "error": "原工作区不匹配，请核对来源工作区"}
+        if rec.get("closure_digest") != _source_digest(state, candidate):
+            rec.update(status="superseded", decided_at=at, reason="source_changed")
+            _rewrite_queue(records)
+            return {"status": "error", "code": "source_changed",
+                    "error": "原卡片或证据已变化，请从原项目重新提交"}
+        current = _still_valid(state, candidate)
+        if not current.passed:
+            return {"status": "error", "code": "source_invalid", "error": current.reason}
         org_id = _already_in_org(state, candidate, str(rec["project_id"]))
         if org_id is None:
             done = promote(state, candidate, approved_by=approved_by,
@@ -1061,4 +1164,6 @@ def _get_kb(state: Any, entity: str, rid: str) -> dict | None:
 def _has_external_anchor(chunk: dict) -> bool:
     from shared.lib.kb_schema import is_external_uri
 
-    return is_external_uri(str(chunk.get("source") or ""))
+    # A local record cannot take the automatic bibliography path by adding a DOI.
+    return (chunk.get("origin_file_pin") is None and not chunk.get("origin_artifact_id")
+            and is_external_uri(str(chunk.get("source") or "")))

@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from core.pause import PausedRunContext, PauseEvent
-from core.pause_dialogue import answer_from_dialogue, exact_pause_answer
+from core.pause_dialogue import (
+    answer_from_dialogue,
+    discuss_pause,
+    exact_pause_answer,
+    permission_reply_hint,
+)
 from core.state import State
 
 
@@ -48,7 +53,8 @@ def test_legacy_card_consumes_only_its_presented_choices(tmp_path, answer, expec
     assert result["status"] == ("success" if expected else "error")
 
 
-def test_approval_numbers_follow_the_presented_order_and_discussion_stays_pending():
+@pytest.mark.asyncio
+async def test_approval_numbers_are_cli_only_and_chat_requires_explicit_permission(tmp_path):
     from core.approvals import ApprovalError, choice_for
     from core.decision_offer import Choice, Offer
 
@@ -60,10 +66,18 @@ def test_approval_numbers_follow_the_presented_order_and_discussion_stays_pendin
     pause = PauseEvent.from_payload({**payload, "metadata": {"type": "highrisk_confirm"}})
 
     assert exact_pause_answer(pause, "1")["choice_id"] == "deny"
-    selection = exact_pause_answer(pause, "[2]")
+    assert exact_pause_answer(pause, "[2]")["choice_id"] == "approve"
+    state = State.new("_orchestrator", tmp_path)
+    for text in ("1", "[1]", "[2]", "2", "选1", "（2）", "选第一个"):
+        hint = permission_reply_hint(pause, text, None, pause.offer_id)
+        assert "尚未授权" in hint
+        assert await discuss_pause(state, None, None, pause, text) == (None, hint)
+    selection = exact_pause_answer(pause, "批准执行")
     assert selection["choice_id"] == "approve" and choice_for(payload, selection) == "approve"
     assert exact_pause_answer(pause, "拒绝。请保留旧结果。") is None
     assert exact_pause_answer(pause, "2 只有能撤销才执行") is None
+    with pytest.raises(ApprovalError, match="separate confirmation"):
+        choice_for(payload, {**selection, "note": "先别执行"})
     with pytest.raises(ApprovalError, match="current offer_id"):
         choice_for(payload, {**selection, "offer_id": "obsolete"})
 

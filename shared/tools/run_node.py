@@ -2250,17 +2250,16 @@ def _record_no_redispatch_receipt(
     state.hook_state["_no_redispatch_receipts"] = receipts[-32:]
 
 
+# Only the recorded intake and artifact snapshot establish a change of
+# authority or content. A proposed revision and the scheduler's own rationale
+# are not independent evidence against a verified delivery.
 _NEW_BASIS_INPUT_KEYS = frozenset({
     "review_feedback",
-    "revision_action",
     "scientific_assessment_refs",
     "project_replan_decision",
     "project_replan_source",
-    "human_directive",
-    "orchestrator_reasoning",
     "defect_evidence",
     "new_evidence",
-    "artifact_changed",
 })
 
 
@@ -2295,8 +2294,12 @@ def _check_no_redispatch_guard(
     if task_instance_uuid and task_instance_uuid != latest.get("task_instance_uuid"):
         return None
     inputs = node_inputs if isinstance(node_inputs, dict) else {}
-    if any(inputs.get(k) not in (None, "", [], {}) for k in _NEW_BASIS_INPUT_KEYS):
-        return None
+    for key in _NEW_BASIS_INPUT_KEYS:
+        value = inputs.get(key)
+        if (isinstance(value, (dict, list)) and value) or (
+            isinstance(value, str) and value.strip()
+        ):
+            return None
     if forward_artifact_ids:
         requested_fwd = sorted(str(x) for x in forward_artifact_ids if str(x).strip())
         if requested_fwd != list(latest.get("forward_artifact_ids") or []):
@@ -3309,6 +3312,22 @@ _DELEGATED_INPUTS_SCHEMA = {
             "description": "Use review_only when this independent opinion is the assigned deliverable (including blind or final review). Use before_revision when the author needs an independent finding on this version before revising. For a requested revision followed by review, dispatch the author first."},
         "material_paths": {"type": "array", "items": {"type": "string"},
         "description": "For a _project review of uploaded material, the selected originals are the primary subject unless an explicit native subject is supplied. Forwarded artifacts are context."},
+        "revision_items": {
+            "type": "array",
+            "description": (
+                "Writing revisions. Give locations, source pointers and checks to the same author. "
+                "Include literal before/after only if established."),
+            "items": {"type": "object", "properties": {
+                "location": {"type": "string",
+                             "description": "Section, claim, table or concern ID."},
+                "check": {"type": "string",
+                          "description": "What to verify or rebut with evidence."},
+                "source": {"type": "string", "description": "Evidence pointer or line range."},
+                "path": {"type": "string",
+                         "description": "File relative to editable manuscript root."},
+                "before": {"type": "string"}, "after": {"type": "string"},
+            }, "required": ["location", "check"]},
+        },
         "revision_action": {
         "type": "object", "description": "When resuming the same Writing author to address native review issues, identify that critique and its concern IDs.",
         "properties": {"critique_id": {"type": "string"}, "version": {"type": "integer", "minimum": 1},

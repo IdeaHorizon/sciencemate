@@ -7,6 +7,8 @@ import json
 import re
 import time
 
+from .academic_admission import spelling_key
+
 
 PROMPT = '''Plan bilingual academic literature retrieval for the user's research question.
 Return ONLY JSON with this schema:
@@ -90,6 +92,15 @@ For "combine/couple/use method A with method B", A and B stay separate mandatory
 concepts. The connecting verb describes their relationship; do NOT add another
 core requiring the word "coupling/combination". A specifically named coupling
 scheme or physical relationship is still a required concept when requested.
+Respect the user's Boolean choices. For "A or B", "either A or B" or "A 或 B",
+keep both named alternatives in ONE core group even when they are different
+methods. Preserve their literal spellings. "Both A and B" needs TWO groups.
+When a method has an established English short form used next to the
+study subject in paper titles, include that form as an alternative. Preserve
+the complete technical phrase too. Do not shorten a specific technique to a
+broader or ambiguous term. Keep explicit alternatives in the same group and
+include both the user's original spelling and a standard spelling when different.
+Avoid duplicate requirements for the same concept under two different names.
 
 4. GROUPS: 1-6 distinct groups. In focused mode use one group with every required
 concept in core_concepts, and no additional_concepts. Synonyms provide recall
@@ -213,15 +224,14 @@ def recompile_chinese_queries(strategy):
 def _check_source_alternatives(concept, question, path):
     """Catch independently stated input conditions collapsed into one OR group.
 
-    Deliberately conservative: two terms may be an unexplained alias pair. Three
-    disjoint literal input terms without any equivalence notation require the
-    planner to check its grouping. No scientific/domain dictionary is used.
+    Two terms may be aliases, except when the question explicitly requires both.
+    Three disjoint terms without equivalence notation trigger the same repair.
     """
-    question = question.casefold()
+    question = spelling_key(question.casefold())
     for terms in concept.values():
         spans = []
         for term in sorted(terms, key=len, reverse=True):
-            pattern = re.escape(term.casefold())
+            pattern = re.escape(spelling_key(term.casefold()))
             if re.match(r"[a-z0-9]", term, re.I):
                 pattern = r"(?<![a-z0-9])" + pattern
             if re.search(r"[a-z0-9]$", term, re.I):
@@ -230,15 +240,86 @@ def _check_source_alternatives(concept, question, path):
                 if not any(match.start() < end and match.end() > start for start, end in spans):
                     spans.append(match.span())
                     break
+        ordered = sorted(spans)
+        for (start, end), (second, _) in zip(ordered, ordered[1:]):
+            prefix = question[max(0, start-28):start]
+            if (re.search(r"\bboth\s+$|同时(?:需要|考虑|使用|包含|满足|采用|结合|进行)?\s*$", prefix)
+                    and re.fullmatch(r"\s*(?:and|和|与|及|、)\s*", question[end:second])):
+                raise ValueError(f"independent_terms_merged_as_synonyms:{path}; both terms are required. "
+                                 "Place the two terms in distinct mandatory concepts")
         if len(spans) < 3:
             continue
         start, end = min(s[0] for s in spans), max(s[1] for s in spans)
         excerpt = question[max(0, start-8):end+8]
-        if re.search(r"\b(?:or|aka|also called|also known as|synonyms?)\b|或者|或称|又称|亦称|别名|也叫|同义|[（(=/]", excerpt):
+        if re.search(r"\b(?:or|aka|also called|also known as|synonyms?)\b|或|又称|亦称|别名|也叫|同义|[（(=/]", excerpt):
             continue
         raise ValueError(f"independent_terms_merged_as_synonyms:{path}; input contains "
                          "three distinct terms from one OR array. Separate independent "
                          "conditions into ANDed core concepts; keep only genuine aliases together")
+
+
+def _explicit_choices(question, concepts):
+    """Join only unambiguous literal neighbours of an explicit OR in the input.
+
+    Interleave canonical names before aliases. A repeated translation, a shared
+    token or a mere proximity in the planner's list is not evidence of a choice.
+    """
+    question = question.casefold()
+    # The planner may use the other spelling. Restore literal user forms
+    # before matching either side of OR; retain the original plan for audit.
+    folded = spelling_key(question)
+    expanded = []
+    for c in concepts:
+        terms = list(c["en"])
+        for term in c["en"]:
+            key = spelling_key(term.casefold())
+            if "ization" not in key:
+                continue
+            for match in re.finditer(r"(?<!\w)" + re.escape(key) + r"(?!\w)", folded):
+                original = question[match.start():match.end()]
+                if original not in {t.casefold() for t in terms}:
+                    terms.append(original)
+        expanded.append(dict(c, en=terms))
+    concepts = expanded
+    terms = [(i, term.casefold()) for i, c in enumerate(concepts) for term in c["zh"] + c["en"]]
+    def neighbour(fragment, left):
+        matches = []
+        for i, term in terms:
+            edge = re.escape(term)
+            guard = r"(?<![a-z0-9])" if re.match("[a-z0-9]", term) else ""
+            tail = r"(?![a-z0-9])" if re.search("[a-z0-9]$", term) else ""
+            if re.search(guard + edge + "$" if left else "^" + edge + tail, fragment.strip()):
+                matches.append((len(term), i))
+        if matches:
+            longest = max(matches)[0]
+            owners = {i for n, i in matches if n == longest}
+            if len(owners) == 1:
+                return owners.pop()
+
+    groups = [[i] for i in range(len(concepts))]
+    for op in re.finditer(r"\bor\b|或者|或是|或", question):
+        left = neighbour(question[:op.start()], True)
+        right = neighbour(question[op.end():], False)
+        if left is None or right is None or left == right:
+            continue
+        a, b = [next(g for g in groups if i in g) for i in (left, right)]
+        if a is not b:
+            first, second = sorted((a, b))
+            first.extend(second)
+            groups.remove(second)
+    compiled, adjustments = [], []
+    for group in groups:
+        if len(group) == 1:
+            compiled.append(concepts[group[0]])
+            continue
+        branches = [concepts[i] for i in sorted(group)]
+        combined = {lang: list(dict.fromkeys(c[lang][rank] for rank in range(max(len(c[lang]) for c in branches))
+                                              for c in branches if rank < len(c[lang])))
+                    for lang in ("zh", "en")}
+        compiled.append(combined)
+        adjustments.append({"action": "explicit_alternatives", "concept": combined["zh"][0],
+                            "branches": branches})
+    return compiled, adjustments
 
 
 def compile_plan(raw: str, question: str, *, require_roles=False) -> dict:
@@ -280,9 +361,10 @@ def compile_plan(raw: str, question: str, *, require_roles=False) -> dict:
                              {"subject", "domain", "population", "outcome", "method", "context", "objective"}
                              or not isinstance(c.get("background_optional"), bool) for c in core):
         raise ValueError("every_core_concept_requires_role_and_background_optional")
-    subject_expansions = []
+    planner_core, subject_expansions = [], []
     for i, concept in enumerate(core):
         original = _concept(concept, path=f"core_concepts[{i}]")
+        planner_core.append({**original, "role": concept.get("role", "unknown")})
         _check_source_alternatives(original, question, f"core_concepts[{i}]")
         members = concept.get("member_classes") or []
         if not isinstance(members, list) or len(members) > 3:
@@ -340,6 +422,7 @@ def compile_plan(raw: str, question: str, *, require_roles=False) -> dict:
     # Role labels have executable meaning: a deployment setting cannot silently
     # become a mandatory condition for every recall query and admitted paper.
     # Preserve explicit/numeric restrictions and population/outcome/method cores.
+    planner_groups = {"core": planner_core, "additional": [g["additional_concepts"] for g in groups]}
     moved = []
     restricted = re.search(r"仅限|只检索|必须|严格限定|\bonly\b|\bmust\b", question, re.I)
     if require_roles and mode == "exploratory" and not atomic and not restricted:
@@ -358,7 +441,7 @@ def compile_plan(raw: str, question: str, *, require_roles=False) -> dict:
             kept = [i for i in range(len(core)) if i not in moved]
             core = [core[i] for i in kept]
             background_optional = [kept.index(i) for i in background_optional if i in kept]
-    promoted = []
+    promoted, choices = [], []
     if mode == "focused":
         # A model placing a required condition in another group must not turn
         # it into an optional OR branch during retrieval or admission.
@@ -367,6 +450,7 @@ def compile_plan(raw: str, question: str, *, require_roles=False) -> dict:
                 if concept not in core:
                     core.append(concept)
                     promoted.append(concept)
+        core, choices = _explicit_choices(question, core)
         if len(core) > 6:
             raise ValueError("focused_plan_needs_at_most_six_required_concepts")
         background_optional = []
@@ -410,14 +494,16 @@ def compile_plan(raw: str, question: str, *, require_roles=False) -> dict:
             raise ValueError(";".join(issues))
     return {"research_question": question, "retrieval_mode": mode,
             "publication_years": years, "study_requirements": requirements, "english_query": expression(core, excluded),
+            "planner_groups": planner_groups,
             "concept_roles": [next((original.get("role", "unknown") for original in data["core_concepts"]
-                                    if _concept(original) == c), "unknown") for c in core],
+                                    if original["en"][0] == c["en"][0] and original["zh"][0] == c["zh"][0]),
+                                   "unknown") for c in core],
             "concept_groups": [c["en"] for c in core], "core_concepts_zh": [c["zh"] for c in core],
             "background_optional_concepts": background_optional, "exclude_concepts": excluded,
             "scope_adjustments": [{"concept": data["core_concepts"][i]["zh"][0],
                                    "action": data["core_concepts"][i]["role"] + "_to_aspect"} for i in moved]
                                   + [{"concept": c["zh"][0], "action": "required_condition_to_core"} for c in promoted]
-                                  + subject_expansions,
+                                  + subject_expansions + choices,
             "research_aspects": aspects,
             "bilingual_queries": plan,
             "search_queries": [{"query": p["en"], "label": p["label"], "weight": 1.0,

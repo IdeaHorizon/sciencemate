@@ -83,7 +83,7 @@ async def test_every_item_resolves_to_an_image_even_when_every_real_source_fails
     真实部署里这两件事经常发生（404、付费墙、超时），而那正是"所有的都得有图"
     这个要求唯一会被违反的时刻。前两级顺利时谁都是绿的，说明不了什么。
     """
-    async def no_publisher_image(url: str):
+    async def no_publisher_image(url: str, *, paper_doi: str):
         from app.services.feed.image_proxy import ImageUnavailable
         raise ImageUnavailable("publisher said no")
 
@@ -112,7 +112,7 @@ async def test_each_tier_is_actually_reached_not_just_the_last_one(
     静默失败），全站会退化成清一色的生成封面：版面看起来完好，实际上一张真图
     都没有了，而"每条都有图"的断言依然全绿。
     """
-    async def publisher_image(url: str):
+    async def publisher_image(url: str, *, paper_doi: str):
         assert url == "https://aps.test/key-image.png"
         return b"\x89PNG\r\n\x1a\nfake", "image/png"
 
@@ -131,8 +131,11 @@ async def test_each_tier_is_actually_reached_not_just_the_last_one(
     # 实测排队 394 秒占满浏览器连接把 UI 点死），真图后台补缓存，下次即真图。
     second_now = await image_client.get(f"/api/v1/feed/items/{_ARXIV}/image")
     assert b"<svg" in second_now.content, "cache-miss 首次应立即回生成封面"
+    assert second_now.headers["X-Feed-Image-Pending"] == "paper_figure"
+    assert second_now.headers["Cache-Control"] == "private, no-store"
     await _drain_background_thumbnails()
     second = await image_client.get(f"/api/v1/feed/items/{_ARXIV}/image")
+    assert "X-Feed-Image-Pending" not in second.headers
     assert second.content == b"\x89PNG\r\n\x1a\nfigure", "② PDF 插图没被后台补进缓存"
 
     third = await image_client.get(f"/api/v1/feed/items/{_NO_PDF}/image")
@@ -307,3 +310,82 @@ def test_old_encoded_journal_names_are_decoded_for_cards_and_covers():
     import xml.etree.ElementTree as ET
     assert 'ACS ES&T Water' in ''.join(ET.fromstring(svg).itertext())
     assert '&amp;amp;' not in svg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["captioned", "vector_first", "small_logo", "page_scan", "body_reference", "outside_page_limit"])
+async def test_pdf_bitmap_fallback_uses_captioned_article_figures(monkeypatch, mode):
+    import io
+    import fitz
+    import httpx
+    from PIL import Image
+
+    jpeg = io.BytesIO()
+    Image.new("RGB", (480, 240), "green").save(jpeg, format="JPEG")
+    with fitz.open() as document:
+        if mode == "outside_page_limit":
+            for _ in range(thumbnail.MAX_PAGES_SCANNED):
+                document.new_page()
+        page = document.new_page(width=612, height=792)
+        box = fitz.Rect(40, 100, 340, 250)
+        if mode == "page_scan":
+            box = page.rect
+        elif mode == "small_logo":
+            box = fitz.Rect(40, 100, 100, 130)
+        page.insert_image(box, stream=jpeg.getvalue(), keep_proportion=False)
+        caption = ("Figure 1 shows a previous measurement." if mode == "body_reference"
+                   else "Figure 1. Particle transport in the test section.")
+        page.insert_text((40, min(780, box.y1 + 16)), caption)
+        if mode == "vector_first":
+            vector_page = document.new_page()
+            for idx in range(70):
+                x, y = 55 + (idx % 10) * 22, 100 + (idx // 10) * 20
+                vector_page.draw_rect(fitz.Rect(x, y, x + 10, y + 10))
+        pdf = document.tobytes()
+
+    calls = []
+
+    def download(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, content=pdf)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(thumbnail.httpx, "AsyncClient", lambda **kw: real_client(
+        transport=httpx.MockTransport(download), **kw,
+    ))
+    if mode == "vector_first":
+        def unexpected_bitmap_fallback(_module):
+            pytest.fail("Vector figure should take precedence without loading the bitmap extractor")
+        monkeypatch.setattr(thumbnail, "harness_module", unexpected_bitmap_fallback)
+    url = "https://arxiv.org/pdf/2401.12345"
+    result = await thumbnail.figure_from_pdf(url)
+    assert calls == [url]
+    if mode in {"captioned", "vector_first"}:
+        # Even an embedded JPEG must come back as a PNG suitable for the card cache.
+        with Image.open(io.BytesIO(result)) as image:
+            assert image.format == "PNG"
+            if mode == "captioned":
+                assert image.getpixel((image.width // 2, image.height // 2))[1] > 100
+    else:
+        assert result is None
+
+
+@pytest.mark.asyncio
+async def test_vector_only_miss_is_retried_just_once(image_client, monkeypatch, tmp_path):
+    monkeypatch.setattr(thumbnail, "cache_dir", lambda: tmp_path)
+    (tmp_path / f"{_ARXIV}.miss").touch()
+    calls = []
+
+    async def unavailable(pdf_url):
+        calls.append(pdf_url)
+        return None
+
+    monkeypatch.setattr(thumbnail, "figure_from_pdf", unavailable)
+    url = f"/api/v1/feed/items/{_ARXIV}/image"
+    first = await image_client.get(url)
+    assert first.headers["X-Feed-Image-Pending"] == "paper_figure"
+    await _drain_background_thumbnails()
+    assert thumbnail.miss_path(_ARXIV).exists()
+    await image_client.get(url)
+    await _drain_background_thumbnails()
+    assert len(calls) == 1

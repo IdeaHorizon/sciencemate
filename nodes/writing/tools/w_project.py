@@ -146,7 +146,10 @@ def author_project_navigation(state: Any) -> dict:
     root = Path(spec["root"])
     main_exists = (root / spec["main_tex"]).is_file()
     if spec["mode"] == "native" or main_exists:
-        return {**spec, "main_exists": main_exists}
+        return {**spec, "main_exists": main_exists,
+                "edit_hint": "Edit main_tex and its chapters under working_root. "
+                             "manuscript__*.tex is generated. Its % === source: markers "
+                             "name the originals."}
     nav = ({"mode": "scaffold", "working_root": spec["working_root"]} if root.is_dir()
            else {"mode": "unselected"})
     nav["if_user_selected_tex_project"] = (

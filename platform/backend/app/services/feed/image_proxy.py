@@ -34,7 +34,6 @@ import logging
 from collections import OrderedDict
 
 import httpx
-from app.services.harness_imports import harness_module
 
 from app.services.feed.collectors import FETCH_TIMEOUT_SECONDS, USER_AGENT
 from app.services.harness_imports import harness_module
@@ -58,26 +57,29 @@ class ImageUnavailable(RuntimeError):
     """这张图取不回来。调用方回 404 —— 卡片按无图渲染，不是错误。"""
 
 
-_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+_cache: OrderedDict[str, tuple[bytes, str, str]] = OrderedDict()
 _lock = asyncio.Lock()
 
 
-async def fetch(url: str) -> tuple[bytes, str]:
+async def fetch(url: str, *, paper_doi: str = "") -> tuple[bytes, str]:
     """取一张图，返回 (字节, content-type)。带进程内 LRU。"""
     # The update preflight imports app.main before the launcher selects the
     # harness. Resolve shared policy only when serving a request, through the
     # same bridge as other backend consumers.
     policy = harness_module("shared.contrib.paper_image_policy")
-    if reason := policy.image_url_rejection_reason(url):
+    if reason := policy.image_url_rejection_reason(url, paper_doi=paper_doi):
         raise ImageUnavailable(reason)
     async with _lock:
         hit = _cache.get(url)
         if hit is not None:
-            if reason := policy.image_bytes_rejection_reason(hit[0]):
+            body, content_type, final_url = hit
+            if reason := policy.image_url_rejection_reason(final_url, paper_doi=paper_doi):
+                raise ImageUnavailable(reason)
+            if reason := policy.image_bytes_rejection_reason(body):
                 del _cache[url]
                 raise ImageUnavailable(reason)
             _cache.move_to_end(url)
-            return hit
+            return body, content_type
 
     try:
         async with httpx.AsyncClient(
@@ -100,13 +102,14 @@ async def fetch(url: str) -> tuple[bytes, str]:
         raise ImageUnavailable(f"unexpected content-type {content_type!r}")
 
     body = response.content
-    if reason := policy.image_url_rejection_reason(str(response.url)) or policy.image_bytes_rejection_reason(body):
+    final_url = str(response.url)
+    if reason := policy.image_url_rejection_reason(final_url, paper_doi=paper_doi) or policy.image_bytes_rejection_reason(body):
         raise ImageUnavailable(reason)
     if len(body) > MAX_IMAGE_BYTES:
         raise ImageUnavailable(f"image is {len(body)} bytes, over the cap")
 
     async with _lock:
-        _cache[url] = (body, content_type)
+        _cache[url] = (body, content_type, final_url)
         _cache.move_to_end(url)
         while len(_cache) > CACHE_CAPACITY:
             _cache.popitem(last=False)

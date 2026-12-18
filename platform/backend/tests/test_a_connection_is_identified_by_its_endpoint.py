@@ -478,3 +478,65 @@ def test_a_nullable_column_in_a_unique_key_is_a_decision_not_an_accident():
         + "\n  ".join(f"{t}.{n}: {cols}" for (t, n), cols in sorted(
             offenders.items(), key=lambda item: str(item[0])))
     )
+
+
+@pytest.mark.asyncio
+async def test_desktop_endpoint_limit_is_shared_across_models_and_read_by_workers(
+    client, monkeypatch, tmp_path,
+):
+    from app.config import settings
+    from app.services.harness_imports import harness_module
+    from app.services.harness_runtime import harness_subprocess_env
+
+    monkeypatch.setattr(settings, "profile", "personal")
+    monkeypatch.setattr(settings, "platform_data_root", str(tmp_path))
+    monkeypatch.setattr(settings, "harness_llm_max_concurrent", "1")
+    first = await _create(client, display_name="First", model="first", base_url=SELF_HOSTED)
+    second = await _create(client, display_name="Second", model="second", base_url=SELF_HOSTED)
+    assert first.status_code == second.status_code == 201
+    assert first.json()["concurrency"]["source"] == "runtime"
+    uri = f"/api/v1/settings/model-backends/{first.json()['id']}/concurrency"
+    saved = await client.put(uri, json={"capacity": 5})
+    assert saved.status_code == 200
+    assert saved.json() == {
+        "capacity": 5, "source": "endpoint",
+        "endpoint": SELF_HOSTED.removesuffix("/v1"), "fallback": 1,
+    }
+
+    items = (await client.get("/api/v1/settings/model-backends")).json()
+    second_item = next(item for item in items if item["id"] == second.json()["id"])
+    assert second_item["concurrency"] == saved.json()
+
+    admission = harness_module("core.llm_admission")
+    env = harness_subprocess_env(tmp_path)
+    monkeypatch.setenv(admission.LIMITS_DIR_ENV, env[admission.LIMITS_DIR_ENV])
+    monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", env["HARNESS_LLM_MAX_CONCURRENT"])
+    assert admission.admission_policy(SELF_HOSTED + "/").capacity == 5
+    assert (await client.put(uri, json={"capacity": 0})).status_code == 422
+    restored = await client.put(uri, json={"capacity": None})
+    assert restored.json()["source"] == "runtime"
+    assert admission.admission_policy(SELF_HOSTED).capacity == 1
+
+
+@pytest.mark.asyncio
+async def test_endpoint_limit_validates_and_only_applies_to_personal_runtime(client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "profile", "personal")
+    monkeypatch.setattr(settings, "harness_llm_max_concurrent", None)
+    monkeypatch.delenv("HARNESS_LLM_MAX_CONCURRENT", raising=False)
+    first = (await _create(client, display_name="Local", base_url=SELF_HOSTED)).json()
+    other = (await _create(client, display_name="Other")).json()
+    assert first["concurrency"]["capacity"] == 8
+    uri = f"/api/v1/settings/model-backends/{first['id']}/concurrency"
+    for bad in (-1, 0, 129, 1.5, True, "4"):
+        assert (await client.put(uri, json={"capacity": bad})).status_code == 422
+    assert (await client.put(uri, json={})).status_code == 422
+    assert (await client.put(uri, json={"capacity": 128})).json()["capacity"] == 128
+    models = (await client.get("/api/v1/settings/model-backends")).json()
+    assert next(m for m in models if m["id"] == other["id"])["concurrency"]["capacity"] == 8
+    assert (await client.put(uri, json={"capacity": None})).json()["capacity"] == 8
+
+    monkeypatch.setattr(settings, "profile", "org")
+    assert (await client.put(uri, json={"capacity": 4})).status_code == 403
+    assert all("concurrency" not in m for m in (await client.get("/api/v1/settings/model-backends")).json())

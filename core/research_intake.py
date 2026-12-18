@@ -38,6 +38,30 @@ log = logging.getLogger("research_intake")
 _FILENAME = "research_intake.json"
 # 注入上限：原始输入通常 1-2KB；超长时截断并提示（原文仍完整存盘）
 _INJECT_CHAR_CAP = 6000
+# A source ledger may grow without bound. Only the latest request is an
+# instruction. Prior turns live in a separately budgeted background excerpt.
+HISTORY_CHAR_CAP = 1800
+HISTORY_TURNS = 4
+
+
+def _excerpt(text: str) -> str:
+    if len(text) <= _INJECT_CHAR_CAP:
+        return text
+    # Preserve closing qualifications as well as the start of a long brief.
+    return text[:4000] + "\n…（中段略，完整原话见 research_intake.json）…\n" + text[-1900:]
+
+
+def _history(entries: list[str]) -> list[str]:
+    remaining = HISTORY_CHAR_CAP
+    kept = []
+    for item in reversed(entries[-HISTORY_TURNS:]):
+        if len(item) + 2 > remaining:
+            break  # a fragment can omit the very condition that limited it
+        kept.append(item)
+        remaining -= len(item) + 2
+    if len(kept) < len(entries):
+        kept.append(f"更早的 {len(entries) - len(kept)} 条背景已省略，完整原话保留在 research_intake.json。")
+    return list(reversed(kept))
 
 
 def _path(project_root: Path | None) -> Path | None:
@@ -91,6 +115,9 @@ def record_human_input(state, text, *, source="user"):
     """Bind the actual input before building the root prompt or dispatching any child."""
     session_id = getattr(state, "session_id", None) or getattr(state, "run_id", "")
     intake = record_intake(state.project_root, text, source=source, session_id=session_id)
+    if source == "user" and getattr(state, "node_type", None) == "_orchestrator":
+        from core.coordinator_tools import mount_for_request
+        mount_for_request(state, text)
     if session_id:
         rows = _session_entries(intake, session_id)
         digest = hashlib.sha256(text.strip().encode()).hexdigest()
@@ -234,14 +261,17 @@ def render_intake_section(project_root: Path | None,
         if not rows:
             return None
         lines = ["## 用户研究输入（本次委派的原始来源）",
-                 "按发生顺序列出本会话的用户原话。历史请求提供背景，当前工作服从最后一条请求及其沿用的约束。"]
-        for row in rows:
-            label = "本次用户请求" if row is rows[-1] else "本会话历史输入"
-            if row["source"] == "decision_note":
-                label += "（用户决策附言）"
-            lines += [f"### {label}", row["text"][:_INJECT_CHAR_CAP]]
-        for source in _questions_for(rows[-1], request, role):
-            lines += [f"### 用户在本次工作中补充 [{source['id']}]", source["text"][:_INJECT_CHAR_CAP]]
+                 "历史仅供追溯，不能授权本轮操作。当前明确的临时例外仅覆盖相应的长期默认值，下一轮恢复。"]
+        history = []
+        for row in rows[:-1]:
+            note = "（用户决策附言）" if row["source"] == "decision_note" else ""
+            history.append(f"### 本会话历史输入{note}\n{row['text']}")
+        lines.extend(_history(history))
+        latest = rows[-1]
+        note = "（用户决策附言）" if latest["source"] == "decision_note" else ""
+        lines.extend(["### 本次用户请求" + note, _excerpt(latest["text"])])
+        for question in _questions_for(latest, request, role):
+            lines += [f"### 用户在本次工作中补充 [{question['id']}]", _excerpt(question["text"])]
         return "\n\n".join(lines)
     original = rec.get("original_text") or ""
     if not original.strip():
@@ -266,6 +296,7 @@ def render_intake_section(project_root: Path | None,
         original + truncated,
         "```",
     ]
+    history = []
     for i, a in enumerate(rec.get("amendments") or [], 1):
         # 来源如实标注：决策附言（HITL 打回时写的那段话）与聊天里的后续指令
         # 同为用户的话、同级权威，但 reviewer 核验出处时要分得清是哪一条通道。
@@ -274,13 +305,16 @@ def render_intake_section(project_root: Path | None,
         a_origin = _origin_label(str(a.get("session_id") or ""), cur)
         if a_origin != "本会话":
             cross_session = True
-        lines += [
+        history.append("\n".join([
             "",
             f"### {kind} #{i}（{a.get('at', '')[:19]}，{a_origin}）",
             "```",
             (a.get("text") or "")[:_INJECT_CHAR_CAP],
             "```",
-        ]
+        ]))
+    if history:
+        lines.extend(_history(history[:-1]))
+        lines.append(history[-1])
     if cross_session and cur:
         lines += ["", _CROSS_SESSION_CAUTION]
     lines += [

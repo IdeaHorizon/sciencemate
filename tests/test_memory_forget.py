@@ -169,6 +169,9 @@ def _seed_run(project_root, run_id, node_type, status):
     d.mkdir(parents=True, exist_ok=True)
     (d / "summary.json").write_text(json.dumps({
         "run_id": run_id, "node_type": node_type, "status": status,
+        "mode": "dreaming",
+        "review_receipt": {"schema": 1, "inventory": {"claims/c": 1},
+                           "reviewed": ["claims/c"], "unchanged": True},
     }), encoding="utf-8")
 
 

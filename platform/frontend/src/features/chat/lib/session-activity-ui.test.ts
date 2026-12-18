@@ -60,23 +60,25 @@ test("terminal parent status reconciles unfinished activity instead of rendering
   assert.match(component, /这次执行已取消，未完成的操作已停止。/);
 });
 
-test("HITL requires an explicit confirmation and supports durable canonical pauses", () => {
+test("Ordinary questions are single-action. Permissions and research decisions still require confirmation", () => {
   // 运行记录里那张是**只读**的；能点的那张由会话级 answer 唯一决定，
   // 渲染在 SessionWorkspace（见 one-vocabulary.test.ts 的"只构造一次"）。
   assert.match(component, /canonicalRunPause\(detail\)/);
   assert.match(component, /<PausedRecord/);
   assert.doesNotMatch(component, /<HumanInputPrompt/);
-  assert.match(humanInput, /该操作会等你授权/);
-  assert.match(humanInput, /直接在对话里讨论或说明决定/);
-  assert.doesNotMatch(humanInput, /Nothing continues until you confirm/);
-  assert.match(humanInput, /回答并继续/);
+  assert.match(humanInput, /const requiresConfirmation = pause.kind !== "human_input"/);
+  assert.match(humanInput, /if \(requiresConfirmation\) setSelectedId/);
+  assert.match(humanInput, /else if \(shortcut\) onAnswer\(shortcut\)/);
+  assert.match(humanInput, /requiresConfirmation && !hasDraft && selected/);
+  assert.doesNotMatch(humanInput, /<textarea|\.sort\(/);
+  assert.match(humanInput, /pause\.options\.map\(\(option, index\)/);
   // 谁在问仍然要显示 —— 位置从「Asked by X」独占一行改成标题右侧的一行 meta，
   // 但这条信息不能消失。
   assert.match(humanInput, /human-input-from/);
   assert.match(humanInput, /nodeLabel\(pause\.askingNodeType, t, lang\)/);
   assert.match(humanInput, /zh: "背景"/);
-  assert.match(humanInput, /role="radiogroup"/);
-  assert.match(humanInput, /disabled=\{!interactive\}/);
+  assert.match(humanInput, /role="group"/);
+  assert.match(humanInput, /disabled=\{!interactive \|\| shortcut === null\}/);
   // 「只有驾驶者能回答」不再由这张卡自己解释：它只在后端说"入口就是你"时
   // 才被构造出来，所以它没有"其实点不了"这个状态要交代。拒绝的理由随
   // `answer.via === "none"` 一起下发，落在输入框上。
@@ -87,12 +89,11 @@ test("HITL requires an explicit confirmation and supports durable canonical paus
 test("能操作的东西排在次要材料前面 —— 否则要划过一整屏 payload 才够得着", () => {
   // 实测（1440×900，面板宽 680）：重排前面板高 578px，context 原始 dump 独占
   // 224px，选项排在顶部往下 368px 处。
-  const optionsAt = humanInput.indexOf('role="radiogroup"');
+  const optionsAt = humanInput.indexOf('role="group"');
   const contextAt = humanInput.indexOf('<summary>{pause.kind === "permission"');
-  const freeformAt = humanInput.indexOf("补充说明，或写下你自己的回答");
-  assert.ok(optionsAt > -1 && contextAt > -1 && freeformAt > -1, "三块都要在");
+  assert.ok(optionsAt > -1 && contextAt > -1);
   assert.ok(optionsAt < contextAt, "选项必须排在 context 之前");
-  assert.ok(optionsAt < freeformAt, "选项必须排在自由文本框之前");
+  assert.match(humanInput, /const interactive = !submitting && !hasDraft/);
   // 次要材料折起来，别常驻。permission 类是例外 —— 被批的命令默认可见
   // （见 permission-context-visible.test.ts），所以这里只锁"是折面"，
   // 不锁 open 属性的有无。

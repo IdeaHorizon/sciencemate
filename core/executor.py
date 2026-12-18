@@ -200,6 +200,7 @@ async def execute_node(
     parent_dispatch_id: str | None = None,
     human_intake_ref: dict | None = None,
     on_state_ready=None,
+    checked_study=None,
 ) -> dict[str, Any]:
     """端到端跑完一个节点。
 
@@ -324,6 +325,8 @@ async def execute_node(
                                or state.hook_state.get("_research_deadline"))
     if state.research_deadline:
         state.hook_state["_research_deadline"] = dict(state.research_deadline)
+    if getattr(parent_state, "actor_id", None):
+        state.actor_id = parent_state.actor_id
     if on_state_ready is not None:
         on_state_ready(state)
     state.hook_state["_resume_outcome"] = resume_outcome
@@ -625,10 +628,20 @@ async def execute_node(
                 state.hook_state.pop("_deliverable_receipt", None)
 
             from core.reader_edition import for_assignment
+            if node_type == "_curator":
+                from .review_receipts import prepare
+                prepare(state)
             harness = for_assignment(harness, node_inputs)
             if node_type in {"experiment", "data", "analysis"}:
                 from core.offline_resources import prepare_weights
                 await prepare_weights(state)
+            # Only the authenticated host supplies this in-process adapter. Never
+            # deserialize callbacks from node_inputs, prompts or project files.
+            if checked_study is not None:
+                from .study_runtime import bind
+                if "research_learning" not in harness.tools:
+                    raise ValueError("study requires research_learning on this node")
+                bind(state, **checked_study)
             messages = build_messages(harness, state, node_inputs)
             if resumed_messages:
                 from core.session_inbox import restore_forwarded_messages
@@ -1565,6 +1578,9 @@ def _finalize_cancelled_run(
         "sub_run_id": sub_run_id,
     }
     state.write_summary(summary)
+    from .continuity_memory import finish_run
+
+    finish_run(state, summary["status"])
     state.append_transcript(
         "run_end",
         **{k: v for k, v in summary.items() if k != "artifacts"},
@@ -1686,19 +1702,16 @@ async def finalize_run(
         # the same driver, then rebuild the whole summary from admitted facts.
 
     state.write_summary(summary)
+    from .continuity_memory import finish_run
+
+    finish_run(state, summary["status"])
     state.append_transcript(
         "run_end",
         **{k: v for k, v in summary.items() if k != "artifacts"},
     )
 
-    # run-end episode 层已整体删除（2026-08-21 记忆重建）。
-    # 它每个 producing run 烧 1–2 次 LLM call 写一份叙事摘要，而读取方接近零：
-    # 无任何自动注入路径、只有 5 个节点有读工具、索引里连文件名都不出现 ——
-    # 审计认定是整个记忆系统里投入产出比最差的一段。
-    # 日志已经有三份权威载体（transcript / Git history / 决策账本），
-    # 第四份不产生信息。要叙事摘要就从 transcript 现生成 —— 那是投影，
-    # 不是新的真相源。
-
+    from .learning_review import kick
+    kick(state, llm, summary)
     # Git is a Platform-owned workspace concern, not a node concern.  Every
     # node reaches this point, including pause-resumed runs, so one shared hook
     # can request a node-level checkpoint without editing six node packages.
@@ -1963,6 +1976,12 @@ async def _prepare_final_summary(
         "memory_candidates": list(state.hook_state.get("memory_candidates") or []),
         "project_workspace": project_workspace_result,
     }
+    if state.node_type == "_curator":
+        from .review_receipts import finish
+        try:
+            summary.update(finish(state, loop_result.tool_calls))
+        except Exception as exc:
+            state.append_transcript("review_receipt_error", error=type(exc).__name__)
     # #221：协调者独有的字段（其它节点的 summary 形状一个字节都不变）。
     # 即使 closed=True 也照写 —— "查过了，闭环了"和"根本没查"是两回事，
     # 只在异常时才出现的字段没法被下游当成契约用。

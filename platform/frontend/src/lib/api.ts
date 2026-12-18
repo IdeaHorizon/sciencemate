@@ -6,6 +6,7 @@
  */
 
 import type { ChatRequest } from "./generated/chat-request";
+import { disableMetrics, httpResult, measure, requestStage } from "../features/feedback/metrics.ts";
 import type { OperationMode } from "./operation-mode";
 import type { RemoteServer, RemoteServerInput, RuntimeOperation, RemoteAvailability, RuntimeVersion } from "./remote-runtime";
 import { say, type Phrase } from "../shared/i18n/language.ts";
@@ -143,6 +144,7 @@ export class ApiClient {
   }
 
   clearToken() {
+    disableMetrics();
     this.token = null;
   }
 
@@ -215,8 +217,18 @@ export class ApiClient {
     for (const [key, value] of Object.entries(about)) {
       if (!headers.has(key)) headers.set(key, value);
     }
-    const response = await this.fetchImpl(input, { ...options, headers });
-    if (response.status === 401) this.unauthorizedHandler?.();
+    const finish = measure(requestStage(input, options.method));
+    const response = await this.fetchImpl(input, { ...options, headers }).catch(error => {
+      if (!options.signal?.aborted) finish("network");
+      throw error;
+    });
+    finish(httpResult(response.status));
+    // Older relays can pass through a challenge for the selected server.
+    // Never discard a replacement login on a late response to a previous token.
+    if (response.status === 401 && !headers.has("X-Remote-Server") &&
+        headers.get("Authorization") === (this.token ? `Bearer ${this.token}` : null)) {
+      this.unauthorizedHandler?.();
+    }
     return response;
   }
 
@@ -267,13 +279,13 @@ export class ApiClient {
   }
 
   async getCurrentUser() {
-    return this.request<CurrentUser>("/auth/me");
+    return this.onThisMachine<CurrentUser>("/auth/me");
   }
 
   // ── 自更新：查 / 装（下载+验证+暂存）/ 重启（后端退出码 3，壳重新拉起） ──
   /** 装着的是哪一版（不联网）。侧栏底部用；查更新走 getUpdateStatus。 */
   async getInstalledVersion() {
-    return this.request<{ version: string | null; installed_from: UpdateStatus["installed_from"] }>("/version");
+    return this.onThisMachine<{ version: string | null; installed_from: UpdateStatus["installed_from"] }>("/version");
   }
 
   async getUpdateStatus() {
@@ -287,6 +299,18 @@ export class ApiClient {
   }
 
   async installUpdate(onProgress?: (progress: UpdateDownloadProgress) => void) {
+    const finish = measure("update");
+    try {
+      const status = await this.receiveUpdate(onProgress);
+      finish(status.apply_error ? "stream_error" : "ok");
+      return status;
+    } catch (error) {
+      finish(error instanceof ApiError ? httpResult(error.status) : "stream_error");
+      throw error;
+    }
+  }
+
+  private async receiveUpdate(onProgress?: (progress: UpdateDownloadProgress) => void) {
     const response = await this.fetchWithAuth(`${API_BASE}/update/install`, {
       method: "POST", headers: { Accept: "text/event-stream" },
     }, {});
@@ -323,7 +347,7 @@ export class ApiClient {
   }
 
   async updateCurrentUser(data: { display_name: string }) {
-    return this.request<CurrentUser>("/auth/me", {
+    return this.onThisMachine<CurrentUser>("/auth/me", {
       method: "PATCH",
       body: JSON.stringify(data),
     });
@@ -361,6 +385,7 @@ export class ApiClient {
       remove: (id: string) => this.remoteRequest(serverId, `/settings/model-backends/${encodeURIComponent(id)}`, { method: "DELETE" }),
       probe: (id: string) => this.remoteRequest(serverId, `/settings/model-backends/${encodeURIComponent(id)}/probe`, { method: "POST" }),
       setEnabled: (id: string, is_enabled: boolean) => this.remoteRequest(serverId, `/settings/model-backends/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ is_enabled }) }),
+      setConcurrency: (id: string, capacity: number | null) => this.setModelConcurrency(id, capacity, serverId),
       roles: async () => (await this.remoteRequest<{ roles: ModelRole[] }>(serverId, "/settings/model-roles")).roles,
       setRoleDefault: (id: string, role: string) => this.remoteRequest(serverId, `/settings/model-backends/${encodeURIComponent(id)}/roles/${encodeURIComponent(role)}/default`, { method: "POST" }),
     };
@@ -389,7 +414,7 @@ export class ApiClient {
       `/remote-servers/${encodeURIComponent(id)}/version`, { signal, cache: "no-store" });
   }
 
-  updateRemoteRuntime(id: string, versions: { remote_version: string; desktop_version: string }) {
+  updateRemoteRuntime(id: string, versions: { remote_version: string; desktop_version: string; automatic?: boolean }) {
     return this.onThisMachine<{ operation_id: string }>(
       `/remote-servers/${encodeURIComponent(id)}/update`,
       { method: "POST", body: JSON.stringify(versions) });
@@ -632,24 +657,27 @@ export class ApiClient {
    * 和按项目问的那几个是**两个问题**：项目层 shadow 组织层，按项目问看到的是
    * "这个项目眼下算数的知识"，这里看到的是"这个组织攒下来的知识"。
    */
-  async searchKB(query: string, projectId?: string) {
+  async searchKB(query: string, projectId: string, sessionId?: string) {
     return this.request<KBSearchResult[]>("/knowledge/search", {
       method: "POST",
-      body: JSON.stringify({ query, project_id: projectId }),
+      body: JSON.stringify({ query, project_id: projectId, session_id: sessionId }),
     });
   }
 
   // ── KB Concepts ──────────────────────────────────────────────
-  async listConcepts(query?: string, conceptType?: string, limit = 50) {
-    const params = new URLSearchParams();
+  async listConcepts(projectId: string, sessionId?: string, query?: string, conceptType?: string, limit = 50) {
+    const params = new URLSearchParams({ project_id: projectId });
+    if (sessionId) params.set("session_id", sessionId);
     if (query) params.set("query", query);
     if (conceptType) params.set("concept_type", conceptType);
     params.set("limit", String(limit));
     return this.request<KBConcept[]>(`/kb/concepts?${params}`);
   }
 
-  async getConcept(conceptId: string) {
-    return this.request<KBConcept>(`/kb/concepts/${conceptId}`);
+  async getConcept(conceptId: string, projectId: string, sessionId?: string) {
+    const params = new URLSearchParams({ project_id: projectId });
+    if (sessionId) params.set("session_id", sessionId);
+    return this.request<KBConcept>(`/kb/concepts/${encodeURIComponent(conceptId)}?${params}`);
   }
 
   async createConcept(data: { canonical_name: string; concept_type: string; short_definition?: string; aliases?: string[] }) {
@@ -659,13 +687,16 @@ export class ApiClient {
     });
   }
 
-  async getConceptClaims(conceptId: string, limit = 20) {
-    return this.request<KBClaimResponse[]>(`/kb/concepts/${conceptId}/claims?limit=${limit}`);
+  async getConceptClaims(conceptId: string, projectId: string, sessionId?: string, limit = 20) {
+    const params = new URLSearchParams({ project_id: projectId, limit: String(limit) });
+    if (sessionId) params.set("session_id", sessionId);
+    return this.request<KBClaimResponse[]>(`/kb/concepts/${encodeURIComponent(conceptId)}/claims?${params}`);
   }
 
   // ── KB Claims ────────────────────────────────────────────────
-  async listClaims(opts?: { artifact_id?: string; status?: string; verified?: boolean; limit?: number }) {
-    const params = new URLSearchParams();
+  async listClaims(opts: { project_id: string; session_id?: string; artifact_id?: string; status?: string; verified?: boolean; limit?: number }) {
+    const params = new URLSearchParams({ project_id: opts.project_id });
+    if (opts.session_id) params.set("session_id", opts.session_id);
     if (opts?.artifact_id) params.set("artifact_id", opts.artifact_id);
     if (opts?.status) params.set("status", opts.status);
     if (opts?.verified !== undefined) params.set("verified", String(opts.verified));
@@ -674,36 +705,38 @@ export class ApiClient {
   }
 
   // ── KB Syntheses ─────────────────────────────────────────────
-  async listSyntheses(opts?: { status?: string; synthesis_type?: string; limit?: number; project_id?: string }) {
-    const params = new URLSearchParams();
+  async listSyntheses(opts: { project_id: string; session_id?: string; status?: string; synthesis_type?: string; limit?: number }) {
+    const params = new URLSearchParams({ project_id: opts.project_id });
+    if (opts.session_id) params.set("session_id", opts.session_id);
     if (opts?.status) params.set("status", opts.status);
     if (opts?.synthesis_type) params.set("synthesis_type", opts.synthesis_type);
-    if (opts?.project_id) params.set("project_id", opts.project_id);
     params.set("limit", String(opts?.limit ?? 20));
     return this.request<KBSynthesis[]>(`/kb/syntheses?${params}`);
   }
 
   // ── Memory Proposals ─────────────────────────────────────────
-  async listProposals(opts?: { status?: string; project_id?: string; limit?: number }) {
-    const params = new URLSearchParams();
+  async listProposals(opts: { project_id: string; session_id?: string; status?: string; limit?: number }) {
+    const params = new URLSearchParams({ project_id: opts.project_id });
+    if (opts.session_id) params.set("session_id", opts.session_id);
     params.set("status", opts?.status ?? "pending");
-    if (opts?.project_id) params.set("project_id", opts.project_id);
     params.set("limit", String(opts?.limit ?? 50));
     return this.request<MemoryProposal[]>(`/kb/proposals?${params}`);
   }
 
   // 处理建议走 harness 的 resolve_proposal（经桥）——不是翻个状态字段：
   // 接受可能有副作用（skill candidate 会落 SKILL.md），reasoning 是队列可审计的凭据。
-  async approveProposal(proposalId: string, projectId: string, reasoning: string) {
+  async approveProposal(proposalId: string, projectId: string, reasoning: string, sessionId?: string) {
     const params = new URLSearchParams({ project_id: projectId, reasoning });
+    if (sessionId) params.set("session_id", sessionId);
     return this.request<{ proposal_id: string; decision: string }>(
       `/kb/proposals/${proposalId}/approve?${params}`,
       { method: "POST" },
     );
   }
 
-  async rejectProposal(proposalId: string, projectId: string, reasoning: string) {
+  async rejectProposal(proposalId: string, projectId: string, reasoning: string, sessionId?: string) {
     const params = new URLSearchParams({ project_id: projectId, reasoning });
+    if (sessionId) params.set("session_id", sessionId);
     return this.request<{ proposal_id: string; decision: string }>(
       `/kb/proposals/${proposalId}/reject?${params}`,
       { method: "POST" },
@@ -711,9 +744,10 @@ export class ApiClient {
   }
 
   // ── Memory ───────────────────────────────────────────────────
-  async listMemoryEntries(projectId?: string) {
-    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
-    return this.request<MemoryEntry[]>(`/memory/entries${qs}`);
+  async listMemoryEntries(projectId: string, sessionId?: string) {
+    const params = new URLSearchParams({ project_id: projectId });
+    if (sessionId) params.set("session_id", sessionId);
+    return this.request<MemoryEntry[]>(`/memory/entries?${params}`);
   }
 
   // ── Chat ─────────────────────────────────────────────────────
@@ -769,6 +803,7 @@ export class ApiClient {
     onProgress?: (evt: Record<string, unknown>) => void,
   ): () => void {
     const controller = new AbortController();
+    const finish = measure("chat");
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
 
@@ -781,7 +816,7 @@ export class ApiClient {
           signal: controller.signal,
         });
         if (!res.ok || !res.body) {
-          if (res.status === 401) this.unauthorizedHandler?.();
+          if (!controller.signal.aborted) finish(res.ok ? "stream_closed" : httpResult(res.status));
           // 非 2xx 的响应体是后端**特意**送来的结构化拒绝（入口 409：这张卡已经
           // 没有停着的 pause / 呈递换了）。从前这里把它整个丢掉、只留状态码，
           // 用户读到的是 "Stream failed: 409" —— 三个字符没有一个能让人多做对
@@ -807,6 +842,7 @@ export class ApiClient {
         while (true) {
           const { done, value } = await reader.read();
           if (done) {
+            if (!controller.signal.aborted) finish("stream_closed");
             if (!controller.signal.aborted) onError?.(this.said({ zh: "连接在收到最终回执前断开。", en: "Connection closed before the final receipt." }));
             return;
           }
@@ -821,19 +857,20 @@ export class ApiClient {
                 const evt = JSON.parse(raw);
                 if (evt.type === "token") onToken(evt.text);
                 else if (evt.type === "progress") onProgress?.(evt);
-                else if (evt.type === "done") { onDone(evt); return; }
+                else if (evt.type === "done") { if (!controller.signal.aborted) finish("ok"); onDone(evt); return; }
                 // 整份 evt 一起交出去 —— 后端特意"整份摊开、不逐个手抄"送来的
                 // 结构化失败（title/body/recovery/retryable），在这里压成一个
                 // message 字符串就全没了（2026-08-20 实测：模型服务读超时的
                 // 真实说法被压扁，用户读到的是笼统的"这一轮没跑完"）。
                 // 没带 message 就给空串：调用方按字符串认失败（presentChatFailure），
                 // 认不出就不显示 —— 从前填的 "Unknown error" 从没被认出过，只是个占位。
-                else if (evt.type === "error") { onError?.(evt.message || "", evt); return; }
+                else if (evt.type === "error") { if (!controller.signal.aborted) finish("stream_error"); onError?.(evt.message || "", evt); return; }
               } catch { /* skip malformed */ }
             }
           }
         }
       } catch (err) {
+        if (!controller.signal.aborted) finish("network");
         if (!controller.signal.aborted) onError?.(String(err));
       }
     })();
@@ -1246,6 +1283,14 @@ export class ApiClient {
     return this._listModelBackendsWithScope({}, undefined);
   }
 
+  setModelConcurrency(id: string, capacity: number | null, serverId?: string) {
+    const path = `/settings/model-backends/${encodeURIComponent(id)}/concurrency`;
+    const options = { method: "PUT", body: JSON.stringify({ capacity }) };
+    return serverId
+      ? this.remoteRequest<ModelConcurrency>(serverId, path, options)
+      : this.onThisMachine<ModelConcurrency>(path, options);
+  }
+
   async listModelBackends(projectId?: string) {
     return this._listModelBackendsWithScope(
       projectId ? { "X-Project": projectId } : undefined,
@@ -1296,10 +1341,17 @@ export class ApiClient {
     return this.request<import("@/features/instructions/types").InstructionFile>(path);
   }
 
-  async writeInstructionFile(path: string, content: string) {
+  async reviewPersonalDraft(proposal_id: string, digest: string, accept: boolean) {
+    return this.request<import("@/features/instructions/types").InstructionFile>("/me/instructions/review", {
+      method: "POST",
+      body: JSON.stringify({ proposal_id, digest, accept }),
+    });
+  }
+
+  async writeInstructionFile(path: string, content: string, expected?: string) {
     return this.request<import("@/features/instructions/types").InstructionFile>(path, {
       method: "PUT",
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, expected }),
     });
   }
 
@@ -2378,6 +2430,9 @@ export interface KBClaimResponse {
   confidence: string;
   artifact_id: string;
   is_verified: boolean;
+  restriction?: string | null;
+  restricted_by?: string[] | null;
+  research_judgment?: Record<string, unknown> | null;
   concept_ids: string[] | null;
   conditions: Record<string, unknown> | null;
   status: string;
@@ -2413,8 +2468,8 @@ export interface MemoryEntry {
   tags: string[] | null;
   topic: string | null;
   source: Record<string, unknown>;
-  created_at: string;
-  updated_at: string;
+  created_at: string | null;
+  updated_at: string | null;
   last_accessed_at: string | null;
   last_verified_at: string | null;
   superseded_by_id: string | null;
@@ -2792,6 +2847,13 @@ export interface PlatformSettings {
   default_project_llm_token_budget: number;
 }
 
+export interface ModelConcurrency {
+  endpoint: string;
+  capacity: number;
+  source: "default" | "runtime" | "endpoint";
+  fallback: number;
+}
+
 export interface ModelBackend {
   id: string;
   provider: string;
@@ -2806,6 +2868,7 @@ export interface ModelBackend {
    * 「没配，用平台默认」，不去猜一个数。
    */
   context_window_tokens?: number | null;
+  concurrency?: ModelConcurrency;
   status: "ready" | "not_configured" | "unreachable" | "unknown" | string;
   is_default: boolean;
   scope:

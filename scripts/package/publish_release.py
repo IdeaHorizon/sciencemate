@@ -5,7 +5,9 @@
 
 ## 做什么
 
-0. **这一版要发 Windows 安装器的话，先核验收收据**（`windows-acceptance.json`）：有人
+0. 写入发布仓库前，核对清单里 source_commit 对应的五项主线 CI。
+   构建机需要从干净源码打包，发布凭据需要源仓库的提交状态读取权限。
+   **这一版要发 Windows 安装器的话，先核验收收据**（`windows-acceptance.json`）：有人
    在 Windows 上拿**这些字节**装出来的应用真发过一条消息、真收到过回复。没有就不发。
    收据由 `scripts/acceptance/personal_smoke.py --url … --receipt … --for-installer …`
    在跑通之后写。这一步不可跳过的理由见 `refuse_a_windows_build_nobody_ran`：
@@ -32,6 +34,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -532,6 +535,41 @@ def refuse_if_the_wire_broke(api: Forgejo, release_dir: Path, manifest: dict, ta
         print(f"  线和 {before_tag} 兼容（{len(wire.what_was_added(before, now))} 处只加不减）")
 
 
+SOURCE_REPO = "wangd/harness-framework"
+# 两个工作流的 push 事件只监听 main。PR 检查和发布仓库的检查都不能替代它。
+RELEASE_CHECKS = frozenset({
+    "pytest / test (push)",
+    "platform / backend (push)",
+    "platform / frontend (push)",
+    "platform / server-compat (push)",
+    "platform / public-tree (push)",
+})
+
+
+def require_release_ci(api: Forgejo, manifest: dict) -> None:
+    """在创建版本、替换任何资产之前核验打包时记录的源码提交。"""
+    sha = manifest.get("source_commit")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise SystemExit("发布清单缺少有效的 source_commit，请从干净的 main 提交重新打包")
+    url = f"{api.host}/api/v1/repos/{SOURCE_REPO}/commits/{sha}/status"
+    status, raw = api._request("GET", url, None, None)
+    data = _maybe_json(raw)
+    if status != 200 or not isinstance(data, dict) or data.get("sha") != sha:
+        raise SystemExit(f"无法确认源码 {sha} 的 CI 结果（HTTP {status}），停止发布")
+    checks = data.get("statuses")
+    if not isinstance(checks, list) or not all(
+        isinstance(c, dict) and isinstance(c.get("context"), str) for c in checks
+    ):
+        raise SystemExit(f"源码 {sha} 的 CI 记录无效，停止发布")
+    passed = {c.get("context") for c in checks if c.get("status") == "success"}
+    missing = sorted(RELEASE_CHECKS - passed)
+    if (missing or data.get("state") != "success"
+            or any(c.get("status") != "success" for c in checks)):
+        detail = ", ".join(missing) or str(data.get("state"))
+        raise SystemExit(f"源码 {sha} 的 main CI 尚未全部通过（{detail}），停止发布")
+    print(f"  ✓ 源码 {sha} 的 main CI 已通过")
+
+
 def publish(release_dir: Path, api: Forgejo, host: str, repo: str) -> dict:
     manifest = json.loads((release_dir / "manifest.json").read_text(encoding="utf-8"))
     version = manifest["version"]; tag = f"v{version}"
@@ -539,6 +577,7 @@ def publish(release_dir: Path, api: Forgejo, host: str, repo: str) -> dict:
     refuse_a_windows_build_nobody_ran(release_dir)
     refuse_a_windows_build_that_never_rehearsed_an_upgrade(release_dir)
     refuse_if_the_wire_broke(api, release_dir, manifest, tag)
+    require_release_ci(api, manifest)
     base = download_base(host, repo, tag)
     print(f"  版本 {version} → tag {tag}\n  下载地址 {base}/")
     release = ensure_release(api, tag, f"ScienceMate {version}", manifest.get("notes") or "")

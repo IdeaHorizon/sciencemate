@@ -330,6 +330,13 @@ def the_data_root() -> Path:
     return root
 
 
+def model_endpoint_limits_dir() -> Path | None:
+    """Per-endpoint settings for a local installation, shared with its workers."""
+    if settings.profile == "personal" and settings.platform_data_root:
+        return the_data_root() / "model-endpoint-limits"
+    return None
+
+
 def publish_the_data_root() -> Path:
     """把同一个答案交给 harness，并且不许两边分叉。
 

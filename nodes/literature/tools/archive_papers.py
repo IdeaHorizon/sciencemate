@@ -11,16 +11,17 @@ from types import SimpleNamespace
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from core.state import State
+from core.naming import canonical_artifact_name
+from core.state import State, _slug
 from core.tool_registry import ToolDefinition, register_tool
 
 from .scihub_fetcher import get_full_text, paper_cache_dir, fulltext_capabilities
 from .paper_images import extract_paper_image, fetch_paper_image_url, generate_title_card, materialize_image_url
-from shared.contrib.paper_image_policy import image_record_rejection_reason
+from shared.contrib.paper_image_policy import image_record_needs_replacement, image_record_rejection_reason
 from .literature_catalog import retry_asset_records, upsert_paper, upsert_papers
 from shared.contrib.literature_provenance import selected_metadata_provenance
 from shared.contrib.literature_status import abstract_processing_status
-from shared.contrib.literature_identity import normalize_doi
+from shared.contrib.literature_identity import PublicationIdentityIndex, normalize_doi, normalize_title
 
 # 全文获取涉及多个来源和浏览器回退；90 秒通常只够处理少量论文。
 # 默认放宽到 10 分钟，仍可用 HARNESS_FULLTEXT_BUDGET_SECONDS 覆盖。
@@ -234,12 +235,15 @@ def _archive_one(
     deadline: float | None = None,
     *,
     restore_original_metadata: bool = True,
+    previous: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .reading import reading_state
     record = dict(paper)
     # Computed fields never come from the caller's summary or a previous review.
-    for key in ("reading_state", "claim_checks", "fulltext_url", "pdf_sha256", "public_copy_attempts"):
+    for key in ("reading_state", "claim_checks", "fulltext_url", "doi_source", "pdf_sha256",
+                "public_copy_attempts", "fulltext_reason", "fetch_failure_reasons"):
         record.pop(key, None)
+    public_sources = record.pop("public_sources", None)
     layout = _article_layout(output_dir, record)
     article_dir, index_dir, paper_dir, figure_dir = (layout["article"], layout["index"], layout["paper"], layout["figure"])
     if restore_original_metadata:
@@ -275,7 +279,8 @@ def _archive_one(
         return record
 
     # archive_papers and get_full_text now share one legal-first strategy chain.
-    result = get_full_text(SimpleNamespace(**record), output_dir=str(paper_dir))
+    result = get_full_text(SimpleNamespace(**record, public_sources=public_sources), output_dir=str(paper_dir),
+                           deadline=deadline, previous=previous)
     pdf_path = str(result.get("pdf_path", "") or "")
     text = str(result.get("text", "") or "")
     # 将 OA 判定写回最终 index，即使没有成功下载 PDF。
@@ -285,10 +290,15 @@ def _archive_one(
         record["oa_status"] = result.get("oa_status")
     if result.get("oa_url"):
         record["oa_url"] = result.get("oa_url")
-    if "public_copy_attempts" in result:
-        record["public_copy_attempts"] = result["public_copy_attempts"]
+    attempts = ((previous or {}).get("public_copy_attempts") or []) + result.get("public_copy_attempts", [])
+    if attempts:
+        record["public_copy_attempts"] = attempts
     if result.get("fulltext_url"):
         record["fulltext_url"] = result["fulltext_url"]
+    if result.get("doi_source"):
+        record["doi_source"] = result["doi_source"]
+    if result.get("pdf_sha256"):
+        record["pdf_sha256"] = result["pdf_sha256"]
     record["fetch_attempted"] = list(result.get("attempted_strategies", []))
     record["fetch_failure_reasons"] = dict(result.get("failure_reasons", {}))
     # A PDF may exist even when text extraction is incomplete; image enrichment
@@ -335,7 +345,7 @@ def _archive_one(
                 "text_path": str(Path(text_path).resolve()),
                 "fulltext_chars": len(text),
             })
-    elif paper.get("url") or paper.get("pdf_url") or paper.get("doi"):
+    elif paper.get("url") or paper.get("pdf_url") or paper.get("doi") or attempts:
         record["fulltext_status"] = "fetch_failed"
     # Set the path before writing so the SQLite catalog receives the complete
     # index location in the same operation (rather than an empty placeholder).
@@ -398,7 +408,7 @@ def complete_missing_figures(
     scanned = retry_asset_records(
         output_dir,
         limit=max(10000, len(catalog_keys or [])) if journal_names or project_only or catalog_keys is not None else max(20, int(limit) * 5),
-        profile_user_id=profile_user_id, catalog_keys=catalog_keys,
+        profile_user_id=profile_user_id, catalog_keys=catalog_keys, skip_replaced_figures=True,
     )
     from .journal_scope import journal_key as venue_key
 
@@ -421,9 +431,12 @@ def complete_missing_figures(
             continue
         image = record.get("image") if isinstance(record.get("image"), dict) else {}
         status = str(record.get("figure_status") or image.get("status") or "not_requested")
-        if image_record_rejection_reason(image) or record.get("literature_preparation") != "ready" or status in {"", "not_requested", "failed", "unavailable"} or image.get(
-            "fallback"
-        ) == "title_card":
+        if (
+            image_record_rejection_reason(image, paper_doi=record.get("doi"))
+            or record.get("literature_preparation") != "ready"
+            or status in {"", "not_requested", "failed", "unavailable"}
+            or image.get("fallback") == "title_card"
+        ):
             candidates.append(record)
         if len(candidates) >= max(1, int(limit)):
             break
@@ -439,7 +452,11 @@ def complete_missing_figures(
             image = record.get("image") if isinstance(record.get("image"), dict) else {}
             # Existing assets already satisfy the attempted-enrichment contract.
             # Repair their gate without fetching the same image again.
-            if (record.get("abstract") or record.get("abstract_lookup_completed")) and image.get("status") in {"available", "generated"} and not image_record_rejection_reason(image):
+            if (
+                (record.get("abstract") or record.get("abstract_lookup_completed"))
+                and image.get("status") in {"available", "generated"}
+                and not image_record_rejection_reason(image, paper_doi=record.get("doi"))
+            ):
                 record["literature_preparation"] = "ready"
                 archive_indexes_only([record], output_dir)
             else:
@@ -472,6 +489,12 @@ def _merge_index_metadata(existing: dict, incoming: dict) -> dict:
     return record
 
 
+def _retain_archived_figure(record: dict, existing: dict) -> None:
+    for field in ("image", "figure_status", "figure_attempted", "figure_failure_reason"):
+        if field in existing:
+            record[field] = existing[field]
+
+
 def archive_indexes_only(
     papers: list[dict[str, Any]], output_dir: str
 ) -> list[dict[str, Any]]:
@@ -496,6 +519,22 @@ def archive_indexes_only(
                 pass
 
         record = _merge_index_metadata(existing, incoming)
+        # An older index may contain a website decoration or another paper's
+        # thumbnail. Queue it on refresh, unless another worker already fixed it.
+        doi = record.get("doi")
+        if image_record_needs_replacement(record.get("image"), paper_doi=doi):
+            prior = existing.get("image")
+            if (
+                isinstance(prior, dict) and prior.get("status") in {"available", "generated", "extracted"}
+                and not image_record_rejection_reason(prior, paper_doi=doi)
+            ):
+                _retain_archived_figure(record, existing)
+                if existing.get("literature_preparation") == "ready" and record["abstract_status"] in {"available", "not_found"}:
+                    record["literature_preparation"] = "ready"
+            else:
+                record["literature_preparation"] = "pending"
+                record["figure_status"] = "failed"
+                record["figure_failure_reason"] = image_record_rejection_reason(record["image"], paper_doi=doi)
         # The same DOI can be discovered by multiple users and source routes.
         # Index-first acquisition must retain them just like figure archival does.
         for field in ("feed_acquisition_routes", "profile_user_ids", "second_level_domains"):
@@ -586,11 +625,12 @@ def archive_index_and_figure(paper: dict[str, Any], output_dir: str) -> dict[str
     # 已完成的真实插图下轮直接跳过；标题卡只是明确标注的临时兜底，下一轮
     # 仍要重试远程插图。否则一次网络抖动会把兜底永久固化。
     existing_image = existing.get("image") if isinstance(existing.get("image"), dict) else {}
+    doi = incoming.get("doi") or existing.get("doi")
     existing_real_figure = (
         existing_image.get("status") == "available"
         and existing_image.get("fallback") != "title_card"
         and "_title_card" not in Path(str(existing_image.get("path") or "")).name
-        and not image_record_rejection_reason(existing_image)
+        and not image_record_rejection_reason(existing_image, paper_doi=doi)
     )
     record = {**existing, **incoming}
     retained = _merge_index_metadata(existing, incoming)
@@ -621,11 +661,17 @@ def archive_index_and_figure(paper: dict[str, Any], output_dir: str) -> dict[str
         *list(incoming.get("second_level_domains") or []),
     ]))
     record["author_identities"] = list({str(row.get("author_id")): row for row in [*(existing.get("author_identities") or []), *(incoming.get("author_identities") or [])] if isinstance(row, dict) and row.get("author_id")}.values())
-    if existing.get("index_status") == "acquired" and existing_real_figure:
+    stale_repair = (
+        existing.get("literature_preparation") == "ready"
+        and existing_image.get("replaced_figure_reason")
+        and image_record_needs_replacement(incoming.get("image"), paper_doi=doi)
+    )
+    if existing.get("index_status") == "acquired" and (existing_real_figure or stale_repair):
         # 资产可以跳过，但新发现路线、用户归属和学科映射仍必须持久化。
         # 否则一篇先被期刊路线发现的论文，之后命中Project画像时会被提前
         # return 掉，永远进不了该用户的小红书候选池。
-        record["harvest_skip_reason"] = "index_and_figure_already_acquired"
+        record["harvest_skip_reason"] = "rejected_figure_already_replaced" if stale_repair else "index_and_figure_already_acquired"
+        _retain_archived_figure(record, existing)
         if abstract_processing_status(record) in {"available", "not_found"}:
             record["literature_preparation"] = "ready"
         record["index_path"] = str((index_dir / "index.json").resolve())
@@ -652,9 +698,21 @@ def archive_index_and_figure(paper: dict[str, Any], output_dir: str) -> dict[str
         image = materialize_image_url(remote, str(article_dir), record, image_subdir="figure") if remote.get("status") == "available" else remote
         if image.get("status") != "available":
             failure = str(image.get("reason") or "image_not_found")
+            failures = {failure, *(image.get("failure_reasons") or [])}
             image = generate_title_card(record, str(article_dir), image_subdir="figure")
             image["fallback"] = "title_card"
             image["failure_reason"] = failure
+            # Do not finish a repair on a timeout, access challenge or an
+            # unclassified error, even when another source had no article figure.
+            if failures <= {"no_image_metadata", "foreign_article_image", "website_brand_asset",
+                            "website_ui_asset", "website_advertisement"}:
+                replaced_reason = existing_image.get("replaced_figure_reason")
+                for previous in (existing_image, incoming.get("image")):
+                    if image_record_needs_replacement(previous, paper_doi=doi):
+                        replaced_reason = image_record_rejection_reason(previous, paper_doi=doi)
+                        break
+                if replaced_reason and image.get("status") in {"available", "generated"}:
+                    image["replaced_figure_reason"] = replaced_reason
     record["figure_attempted"] = figure_attempted
     record["figure_status"] = "acquired" if image.get("status") == "available" else "failed"
     if abstract_processing_status(record) in {"available", "not_found"}:
@@ -696,11 +754,73 @@ async def _archive_papers(
     budget_env = os.environ.get("HARNESS_FULLTEXT_BUDGET_SECONDS")
     budget = float(budget_env) if budget_env is not None else DEFAULT_FULLTEXT_BUDGET_SECONDS
     deadline = time.monotonic() + budget if budget > 0 else None
-    indexed = [_archive_one(dict(p), output_dir, deadline) for p in papers if isinstance(p, dict)]
+    # One run may archive batches for the same survey. Cited paper_index values
+    # are positions in that survey, so follow-up batches must not reorder it.
+    from .reading import _check, _manifest, public_attempts, reading_state, standard_attempts, synchronize_review
+    from .candidate_review import CandidatePool
+
+    index_id = "literature_index__" + _slug(canonical_artifact_name("literature_index", name))
+    previous = state.read_artifact(index_id)
+    manifest = {}
+    review_meta = {}
+    if previous and (previous.get("provenance") or {}).get("by_run_id") == state.run_id:
+        review_meta = {k: v for k, v in previous["metadata"].items()
+                       if k in ("managed_review", "source_index", "survey_draft", "alternate_drafts")}
+        try:
+            manifest = _manifest(state, index_id)
+        except (TypeError, ValueError):
+            return {"status": "error", "error": "同名索引格式不同，已保留原件。请使用新的索引名称。"}
+    indexed = manifest.get("papers", [])
+    identities = PublicationIdentityIndex()
+    for record in indexed:
+        record.setdefault("fulltext_status", "unavailable")
+        record["reading_state"] = reading_state(record)
+        identities.remember(record)
+    pool = None
+    for paper in papers:
+        if not isinstance(paper, dict):
+            continue
+        paper.pop("identifier_receipt", None)
+        if not paper.get("doi") and paper.get("authors") and paper.get("year"):
+            pool = pool or CandidatePool(state)
+            pool.restore_identifier(paper)
+        existing = identities.find(paper)
+        if (existing is None and paper.get("public_sources") and paper.get("title")
+                and not paper.get("year") and not normalize_doi(paper.get("doi"))):
+            # A follow-up may supply only a title and URL. Retain the original
+            # identifier only when the title is unambiguous in this survey.
+            title = normalize_title(paper["title"])
+            matches = [row for row in indexed if normalize_title(row.get("title")) == title]
+            if len(matches) == 1:
+                existing = matches[0]
+        if (existing and existing.get("fulltext_status") == "downloaded"
+                and existing.get("pdf_path") and Path(existing["pdf_path"]).is_file()):
+            continue
+        if existing is None:
+            fresh = _archive_one(dict(paper), output_dir, deadline)
+            indexed.append(fresh)
+            identities.remember(fresh)
+        else:
+            # A follow-up can supply just a new URL. A missing field must not
+            # discard the known DOI and silently turn off the identity check.
+            retry = dict(paper)
+            for key in ("title", "doi", "year", "authors", "venue", "url", "source", "is_oa", "oa_url", "pdf_url"):
+                if not retry.get(key) and existing.get(key):
+                    retry[key] = existing[key]
+            fresh = _archive_one(retry, output_dir, deadline, previous=existing)
+            notes = existing.get("claim_checks") or []
+            for key in ("fulltext_reason", "fulltext_url", "doi_source", "pdf_sha256", "public_sources"):
+                existing.pop(key, None)
+            existing.update(fresh)
+            existing["claim_checks"] = [_check(existing, note) for note in notes]
+            existing["reading_state"] = reading_state(existing)
+            identities.remember(existing)
     downloaded_count = sum(p["fulltext_status"] == "downloaded" for p in indexed)
     deferred_count = sum(p["fulltext_status"] == "deferred" for p in indexed)
-    classification = _reconcile_classification(classification, indexed)
+    classification = _reconcile_classification(
+        classification if classification is not None else manifest.get("classification"), indexed)
     manifest = {
+        **manifest,
         "schema_version": 1,
         "paper_count": len(indexed),
         "classification": classification,
@@ -719,16 +839,22 @@ async def _archive_papers(
         name=name,
         content=json.dumps(manifest, ensure_ascii=False, indent=2),
         metadata={
+            **review_meta,
             "paper_count": len(indexed),
             "downloaded_count": downloaded_count,
             "deferred_count": deferred_count,
             "classified": classification is not None,
         },
     )
+    if review_meta.get("managed_review"):
+        if not synchronize_review(state, artifact["id"], manifest):
+            from .finalize_evidence_package import refresh_bound_packages
+            refresh_bound_packages(state, artifact["id"], manifest)
     return {
         "status": "success", "artifact_id": artifact["id"], "reading": [
             {"paper_index": i, "title": p.get("title"), "state": p["reading_state"],
-             "text_path": p.get("text_path"), "attempts": p.get("public_copy_attempts", [])}
+             "standard_attempts": standard_attempts(p),
+             "text_path": p.get("text_path"), "attempts": public_attempts(p)}
             for i, p in enumerate(indexed)
         ],
         "paper_count": len(indexed),
@@ -747,8 +873,9 @@ register_tool(
         name="archive_papers",
         description=(
             "把纳入调研的论文保存为 literature_index artifact，并将可获得的全文"
-            "保存到本地 literature/papers/<doi>/{index,paper,figure}/。每篇论文一个跨项目共享目录；保留每篇论文的 source 来源字段；优先按 arXiv ID 下载；非 arXiv DOI "
-            "通过 Sci-Hub 尝试。PDF 成功后同时保存抽取文本 .txt，并从本地 PDF 提取代表性图片到"
+            "保存到本地 literature/papers/<doi>/{index,paper,figure}/。保留每篇论文的 source 来源字段。"
+            "先查缓存和已配置的常规全文渠道，失败后才访问提供的公开链接。仅为影响结论或关键实验判断且仍缺全文的论文补找作者主页。"
+            "PDF 成功后同时保存抽取文本 .txt，并从本地 PDF 提取代表性图片到"
             "literature/papers/<doi>/figure/；每篇的 index/index.json 记录全部元数据和文件路径。图片失败只记录在 image 元数据中，不阻断索引或全文状态。每篇都会记录"
             "元数据、全文状态、来源和本地路径。分类过的论文必须把 classify_papers "
             "完整返回作为 classification_json 传入。"
@@ -757,7 +884,7 @@ register_tool(
             "type": "object",
             "properties": {
                 "papers_json": {"type": "string", "description": "最终纳入调研的完整论文 JSON 数组；保留 source。补查关键论文时提供题名、DOI 和 public_sources（已检索到的作者主页、机构库或直接 PDF 的 HTTPS URL 数组），支持仅传一篇。"},
-                "name": {"type": "string", "description": "索引名称；建议与 survey_report 名称一致。"},
+                "name": {"type": "string", "description": "同一次运行内，同名索引保留原篇目和序号并追加新论文。另建独立清单时使用新名称。"},
                 "classification_json": {
                     "type": "string",
                     "description": "classify_papers 的完整 JSON 返回；未分类时留空。",

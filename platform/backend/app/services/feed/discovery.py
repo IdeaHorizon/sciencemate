@@ -1114,6 +1114,7 @@ async def _subscription_asset_keys(db: AsyncSession, user: User) -> list[str]:
     from app.services.feed import profile as profiles, ranking
     from app.services.feed.literature_projection import literature_papers_root, project_literature_catalog
     from nodes.literature.tools.archive_papers import archive_indexes_only
+    from shared.contrib.paper_image_policy import image_record_needs_replacement
 
     profile = await profiles.build_profile(db, user=user)
     if not (profile.domains or profile.journals or profile.scholars or profile.projects):
@@ -1165,9 +1166,11 @@ async def _subscription_asset_keys(db: AsyncSession, user: User) -> list[str]:
                 if not row:
                     continue
                 record = json.loads(row[0])
-                if key in pending and record.get("literature_preparation") == "ready":
+                wrong_figure = image_record_needs_replacement(record.get("image"), paper_doi=key)
+                was_ready = record.get("literature_preparation") == "ready"
+                needs_assets = not was_ready or wrong_figure
+                if key in pending and not needs_assets:
                     completed.append(key)
-                needs_assets = record.get("literature_preparation") != "ready"
                 needs_abstract = not str(record.get("abstract") or "").strip() and record.get("abstract_lookup_completed") is not True
                 retry_at = record.get("abstract_lookup_retry_after")
                 if needs_abstract and retry_at:
@@ -1181,6 +1184,7 @@ async def _subscription_asset_keys(db: AsyncSession, user: User) -> list[str]:
                 owners = list(record.get("profile_user_ids") or [])
                 if str(user.id) not in owners:
                     record["profile_user_ids"] = [*owners, str(user.id)]
+                if str(user.id) not in owners or (wrong_figure and was_ready):
                     records.append(record)
         if records:
             archive_indexes_only(records, root)

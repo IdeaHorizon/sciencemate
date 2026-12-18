@@ -36,12 +36,11 @@ def test_capacity_from_env(monkeypatch):
     assert llm_admission.capacity() == 3
     monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "0")
     assert llm_admission.capacity() == 0
-    monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "garbage")
-    assert llm_admission.capacity() == 1
-    monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "-1")
-    assert llm_admission.capacity() == 1
+    for invalid in ("", "garbage", "-1"):
+        monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", invalid)
+        assert llm_admission.capacity() == 8
     monkeypatch.delenv("HARNESS_LLM_MAX_CONCURRENT")
-    assert llm_admission.capacity() == 1
+    assert llm_admission.capacity() == 8
 
 
 def test_cap_zero_disables_admission(monkeypatch):
@@ -325,3 +324,68 @@ def test_no_direct_posix_only_os_calls_in_module():
            if isinstance(n, ast.Attribute) and n.attr in posix_only
            and isinstance(n.value, ast.Name) and n.value.id == "os"]
     assert not bad, f"直接用了 POSIX-only 的 os 调用（Windows AttributeError），改走 getattr 常量：{bad}"
+
+
+@pytest.mark.asyncio
+async def test_lowering_endpoint_limit_applies_to_waiters_and_counts_existing_slots(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(llm_admission.random, "shuffle", lambda slots: slots.reverse())
+    limits = tmp_path / "limits"
+    endpoint = "http://serial.example"
+    monkeypatch.setenv(llm_admission.LIMITS_DIR_ENV, str(limits))
+    monkeypatch.setenv("HARNESS_LLM_MAX_CONCURRENT", "3")
+    assert llm_admission.admission_policy(endpoint).source == "runtime"
+    llm_admission.set_endpoint_capacity(limits, endpoint + "/v1/", 2)
+    assert llm_admission.admission_policy(endpoint) == llm_admission.AdmissionPolicy(2, "endpoint")
+    assert llm_admission.admission_policy("http://other.example").capacity == 3
+
+    async with llm_admission.llm_slot(endpoint):  # slot 1
+        async with llm_admission.llm_slot(endpoint):  # slot 0
+            pending = asyncio.create_task(_enter(endpoint))
+            await asyncio.sleep(0)
+            llm_admission.set_endpoint_capacity(limits, endpoint, 1)
+        assert llm_admission.waiters_snapshot(endpoint) == {"capacity": 1, "held": 1}
+        done, _ = await asyncio.wait({pending}, timeout=0.18)
+        assert not done
+    assert await asyncio.wait_for(pending, timeout=2)
+    llm_admission.set_endpoint_capacity(limits, endpoint, None)
+    assert llm_admission.admission_policy(endpoint).capacity == 3
+
+
+@pytest.mark.asyncio
+async def test_queued_call_observes_a_live_increase_and_reset(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm_admission.random, "uniform", lambda *_: 0)
+    limits = tmp_path / "limits"
+    endpoint = "https://example.test"
+    monkeypatch.setenv(llm_admission.LIMITS_DIR_ENV, str(limits))
+    monkeypatch.delenv("HARNESS_LLM_MAX_CONCURRENT", raising=False)
+    llm_admission.set_endpoint_capacity(limits, endpoint, 1)
+    async with llm_admission.llm_slot(endpoint):
+        queued = asyncio.create_task(_enter(endpoint))
+        await asyncio.sleep(0)
+        assert not queued.done()
+        llm_admission.set_endpoint_capacity(limits, endpoint, 2)
+        assert await asyncio.wait_for(queued, timeout=2)
+        assert llm_admission.waiters_snapshot(endpoint) == {"capacity": 2, "held": 1}
+    llm_admission.set_endpoint_capacity(limits, endpoint, None)
+    assert llm_admission.admission_policy(endpoint).capacity == 8
+
+
+@pytest.mark.asyncio
+async def test_serial_foreground_overtakes_an_already_waiting_feed_batch(monkeypatch):
+    monkeypatch.setattr(llm_admission.random, "uniform", lambda *_: 0)
+    order = []
+
+    async def enter(name, priority):
+        async with llm_admission.llm_slot("http://x", priority=priority, configured="1"):
+            order.append(name)
+
+    async with llm_admission.llm_slot("http://x", priority="low", configured="1"):
+        feed = asyncio.create_task(enter("feed", "low"))
+        await asyncio.sleep(0)
+        data = asyncio.create_task(enter("data", "normal"))
+        await asyncio.sleep(0)
+        assert not order
+    await asyncio.wait_for(asyncio.gather(feed, data), timeout=2)
+    assert order == ["data", "feed"]

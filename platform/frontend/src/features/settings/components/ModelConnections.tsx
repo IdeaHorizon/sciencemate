@@ -15,6 +15,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, LockKeyhole, Plus, X } from "lucide-react";
 import {
   type ModelBackend,
+  type ModelConcurrency,
   type ModelRole,
   type SaveModelBackendRequest,
 } from "@/lib/api";
@@ -24,7 +25,8 @@ import { deduplicateModelBackends, modelBackendDisplayName, modelBackendModelLab
 import { credentialIsOptional, providerNeedsBaseUrl, providerOptions } from "@/features/settings/lib/model-providers";
 import { backendsForRole, hasEditableBackend, roleAssignmentHint } from "@/features/settings/lib/model-roles";
 import { Button, Skeleton, cn } from "@/shared/ui";
-import { pushError, pushSuccess } from "@/stores/notification";
+import { ModelConcurrencySettings } from "./ModelConcurrencySettings";
+import { pushError } from "@/stores/notification";
 import { useT, useLanguage, say, type Language } from "@/shared/i18n";
 
 // 表单里这一项是**字符串**（输入框的原生形态，空串 = 没填）；提交时才转成
@@ -219,6 +221,7 @@ export type ModelsClient = {
   remove: (id: string) => Promise<unknown>;
   probe: (id: string) => Promise<unknown>;
   setEnabled: (id: string, isEnabled: boolean) => Promise<unknown>;
+  setConcurrency?: (id: string, capacity: number | null) => Promise<ModelConcurrency>;
   roles: () => Promise<ModelRole[]>;
   setRoleDefault: (id: string, role: string) => Promise<unknown>;
 };
@@ -500,6 +503,14 @@ export function ModelConnections({ client, keys, canSelect, canAdd, newConnectio
           })}
         </div>
       </section>
+
+      {client.setConcurrency && (
+        <ModelConcurrencySettings
+          backends={visibleBackends}
+          save={client.setConcurrency}
+          queryKey={keys.backends}
+        />
+      )}
 
       {editing && (
         <ConnectionDialog

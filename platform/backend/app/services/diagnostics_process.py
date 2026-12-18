@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import errno
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,19 @@ class DiagnosticsUnavailable(RuntimeError):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+# Share only fixed exit statuses across the redaction boundary. Never copy
+# exception strings, paths, or the worker's stderr into an error response.
+_STORAGE_ERRORS = {20: "diagnostics_storage_full", 21: "diagnostics_storage_denied"}
+
+
+def _storage_status(exc: OSError) -> int:
+    if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+        return 20
+    if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        return 21
+    return 2
 
 
 def _process_control():
@@ -160,7 +174,11 @@ async def build_isolated(arguments: dict, *, is_disconnected=None):
             raise DiagnosticsUnavailable("diagnostics_interrupted_for_restart")
         from app.services.session_diagnostics import DiagnosticsBundle
         from app.services.harness_imports import harness_root
-        directory = Path(tempfile.mkdtemp(prefix="session-diagnostics-owner-"))
+        try:
+            directory = Path(tempfile.mkdtemp(prefix="session-diagnostics-owner-"))
+        except OSError as exc:
+            code = _STORAGE_ERRORS.get(_storage_status(exc), "diagnostics_temp_unavailable")
+            raise DiagnosticsUnavailable(code) from None
         active.directory = directory
         arguments = {**arguments, "destination_dir": str(directory)}
         payload = json.dumps(arguments, ensure_ascii=False, default=str).encode()
@@ -197,7 +215,8 @@ async def build_isolated(arguments: dict, *, is_disconnected=None):
         if _RESTARTING:
             raise DiagnosticsUnavailable("diagnostics_interrupted_for_restart")
         if process.returncode != 0:
-            raise DiagnosticsUnavailable("diagnostics_worker_failed")
+            code = _STORAGE_ERRORS.get(process.returncode, "diagnostics_worker_failed")
+            raise DiagnosticsUnavailable(code)
         receipt = directory / "complete.json"
         if not receipt.is_file() or receipt.stat().st_size > 16384:
             raise DiagnosticsUnavailable("diagnostics_completion_missing")
@@ -270,6 +289,8 @@ def _worker() -> int:
         temporary.write_text(json.dumps(done))
         temporary.replace(destination)
         return 0
+    except OSError as exc:
+        return _storage_status(exc)
     except BaseException:
         return 2  # Never serialize exception text, source data, credentials or a partial ZIP.
 

@@ -8,6 +8,7 @@ import { Skeleton } from "@/shared/ui";
 import { skillsClient, skillsKeys } from "../api";
 import { bindingFor, bindingKey, missingTools, sameBindings } from "../lib/bindings";
 import type { LibrarySkill, SkillBinding } from "../types";
+import { ProjectMethods } from "./ProjectMethods";
 import { SkillImport } from "./SkillImport";
 import { SkillPreview } from "./SkillPreview";
 
@@ -66,6 +67,7 @@ export function ProjectSkillsPanel({ projectId, editable }: { projectId: string;
   return (
     <section className="settings-compact-section project-skills" id="project-skills">
       <div className="settings-compact-heading"><div><h2>{t({ zh: "Skills · 项目技能", en: "Project skills" })}</h2><p>{t({ zh: "选择本项目使用的技能与节点。保存后从下一次节点运行开始生效。", en: "Choose skills and nodes for this project. Saved changes apply when a node next starts a run." })}</p></div><button type="button" className="settings-primary-action" disabled={busy || !dirty || incomplete} onClick={() => save.mutate()}>{save.isPending ? t({ zh: "保存中…", en: "Saving…" }) : t({ zh: "保存", en: "Save" })}</button></div>
+      <ProjectMethods projectId={projectId} editable={editable} />
       {editable && <SkillImport projectId={projectId} onImported={imported} disabled={save.isPending} />}
       {!editable && <p>{t({ zh: "你可以查看技能配置；修改需要项目设置权限。", en: "You can view skill assignments. Editing requires project settings access." })}</p>}
       {config.isLoading && <Skeleton height={150} />}
@@ -76,17 +78,19 @@ export function ProjectSkillsPanel({ projectId, editable }: { projectId: string;
         <div className="skill-list">{visible.map((skill) => {
           const binding = draft?.find((b) => bindingKey(b) === bindingKey(skill));
           const viewed = binding ? { ...skill, ...skill.revision_details?.[binding.revision], revision: binding.revision } : skill;
+          const withdrawn = skill.revoked?.includes(viewed.revision);
           return <article key={bindingKey(skill)} className={`skill-card${binding ? " is-assigned" : ""}`}>
             <div className="skill-card-heading"><label className="skill-choice"><input type="checkbox" checked={Boolean(binding)} disabled={busy || (!binding && (!skill.enabled || (draft ?? []).some((b) => b.name === skill.name)))} onChange={(event) => event.target.checked ? add(skill) : change((draft ?? []).filter((b) => bindingKey(b) !== bindingKey(skill)))} /><strong>{skill.name}</strong></label><button type="button" className="settings-secondary-action" onClick={() => setPreview(preview === bindingKey(skill) ? null : bindingKey(skill))}>{t({ zh: "预览", en: "Preview" })}</button></div>
             <p>{viewed.description}</p>
+            {withdrawn && <p className="skill-warning">{t({ zh: "所选版本已撤回。请切换版本或移除分配。", en: "Revision withdrawn. Choose a different revision or remove the binding." })}</p>}
             {!skill.enabled && <p className="skill-warning">{t({ zh: "技能库中已停用，之后启动的节点不会加载。", en: "Disabled in the library. Nodes starting later will not load it." })}</p>}
             {binding && <div className="skill-assignment">
-              <div className="skill-assignment-options"><label className="skill-enabled"><input type="checkbox" checked={binding.enabled} disabled={busy || !skill.enabled} onChange={(event) => patch(binding, { enabled: event.target.checked })} />{t({ zh: "在本项目启用", en: "Enable in this project" })}</label><label className="skill-file-select"><span>{t({ zh: "使用版本", en: "Revision" })}</span><select value={binding.revision} disabled={busy || !skill.enabled} onChange={(event) => patch(binding, { revision: event.target.value })}>{Array.from(new Set([binding.revision, ...skill.revisions])).map((rev) => <option key={rev} value={rev}>{rev.slice(0, 12)}{rev === skill.revision ? t({ zh: "（当前）", en: " (current)" }) : ""}</option>)}</select></label></div>
+              <div className="skill-assignment-options"><label className="skill-enabled"><input type="checkbox" checked={binding.enabled} disabled={busy || !skill.enabled} onChange={(event) => patch(binding, { enabled: event.target.checked })} />{t({ zh: "在本项目启用", en: "Enable in this project" })}</label><label className="skill-file-select"><span>{t({ zh: "使用版本", en: "Revision" })}</span><select value={binding.revision} disabled={busy || !skill.enabled} onChange={(event) => patch(binding, { revision: event.target.value })}>{Array.from(new Set([binding.revision, ...skill.revisions])).map((rev) => <option key={rev} value={rev} disabled={skill.revoked?.includes(rev)}>{rev.slice(0, 12)}{rev === skill.revision ? t({ zh: "（当前）", en: " (current)" }) : ""}</option>)}</select></label></div>
               <fieldset disabled={busy}><legend>{t({ zh: "使用节点", en: "Assigned nodes" })}</legend><div className="skill-node-choices">{config.data.nodes.map((node) => <label key={node.id}><input type="checkbox" checked={binding.nodes.includes(node.id)} onChange={(event) => patch(binding, { nodes: event.target.checked ? [...binding.nodes, node.id] : binding.nodes.filter((id) => id !== node.id) })} />{nodeDisplayName(node.id, lang)}</label>)}</div></fieldset>
               {binding.nodes.length === 0 && <p className="skill-warning">{t({ zh: "请选择至少一个节点后保存。", en: "Select at least one node before saving." })}</p>}
               {config.data.nodes.filter((node) => binding.nodes.includes(node.id) && missingTools(viewed, node).length > 0).map((node) => <p className="skill-warning" key={node.id}>{t({ zh: "{node} 尚未提供声明的工具：{tools}。", en: "{node} does not provide these declared tools: {tools}." }, { node: nodeDisplayName(node.id, lang), tools: missingTools(viewed, node).join(", ") })}</p>)}
             </div>}
-            {preview === bindingKey(skill) && <SkillPreview key={`${bindingKey(skill)}/${viewed.revision}`} skill={viewed} projectId={projectId} />}
+            {!withdrawn && preview === bindingKey(skill) && <SkillPreview key={`${bindingKey(skill)}/${viewed.revision}`} skill={viewed} projectId={projectId} />}
           </article>;
         })}</div>
       </>}

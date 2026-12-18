@@ -27,6 +27,7 @@ import shutil
 import subprocess
 from collections import Counter
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import text
 
@@ -76,6 +77,56 @@ def _repository_dir_under(target_root: Path, project_id: str) -> Path | None:
 
 def _run(*command: str) -> subprocess.CompletedProcess:
     return subprocess.run(command, capture_output=True, text=True)
+
+
+def _link_file(path: Path, text: str) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(text + "\n", encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _relink_copy(
+    repository: Path, old_repository: Path, moved: Path, old: Path, target_root: Path,
+) -> None:
+    """Rebase only matching Git pointers inside an explicitly copied data root.
+
+    When both originals still exist, some versions of worktree repair accept
+    the original .git pointer and report success. Do not let Git repair the
+    source installation, or adopt a link from another project.
+    """
+    root = target_root.resolve()
+    if (moved.resolve() != root / moved.relative_to(target_root)
+            or repository.resolve() != root / repository.relative_to(target_root)
+            or ".." in moved.relative_to(target_root).parts):
+        raise SystemExit(f"工作树或仓库路径不属于目标目录：{moved}")
+    marker = moved / ".git"
+    git_dir = repository.resolve() / ".git"
+    if marker.is_symlink() or git_dir.is_symlink():
+        raise SystemExit(f"不能通过符号链接修复工作树：{marker}")
+    prefix, separator, target = marker.read_text(encoding="utf-8").strip().partition(": ")
+    pointer = (moved / target).resolve()
+    metadata = git_dir / "worktrees" / pointer.name
+    back = metadata / "gitdir"
+    previous = old_repository / ".git" / "worktrees" / pointer.name
+    if (prefix != "gitdir" or not separator or not target
+            or pointer not in (previous.resolve(), metadata)
+            or metadata.resolve() != metadata or back.is_symlink()
+            or not back.is_file()):
+        raise SystemExit(f"无法核实工作树元数据：{marker}")
+    common = metadata / (metadata / "commondir").read_text(encoding="utf-8").strip()
+    owner = metadata / back.read_text(encoding="utf-8").strip()
+    if common.resolve() != git_dir or owner.resolve() not in (
+        (old / ".git").resolve(), marker.resolve(),
+    ):
+        raise SystemExit(f"无法核实工作树反向引用：{back}")
+    # The two writes are individually atomic and can be resumed after either.
+    if pointer != metadata:
+        _link_file(marker, f"gitdir: {metadata.as_posix()}")
+    if owner.resolve() != marker.resolve():
+        _link_file(back, marker.resolve().as_posix())
 
 
 async def _recorded_paths() -> list[tuple[str, str, str]]:
@@ -208,13 +259,23 @@ async def main() -> None:
                 moved_worktrees = target_root / "project-worktrees" / old_worktrees.name
                 relocations[project_id] = workspace_relocation(data, repository, moved_worktrees)
                 result = _run("git", "-C", str(repository), "worktree", "list", "--porcelain")
+                if result.returncode:
+                    raise SystemExit(result.stderr)
                 for row in result.stdout.splitlines():
                     if not row.startswith("worktree "):
                         continue
                     old = Path(row.removeprefix("worktree "))
-                    if old.is_relative_to(old_worktrees):
+                    if args.copied and old.is_relative_to(moved_worktrees):
+                        # A previous repair may have moved only the backlink.
+                        original = old_worktrees / old.relative_to(moved_worktrees)
+                        if old.is_dir():
+                            _relink_copy(repository, old_repository, old, original, target_root)
+                    elif old.is_relative_to(old_worktrees):
                         moved = moved_worktrees / old.relative_to(old_worktrees)
                         if moved.is_dir():
+                            if args.copied:
+                                _relink_copy(repository, old_repository, moved, old, target_root)
+                                continue
                             repaired = _run("git", "-C", str(repository), "worktree", "repair", str(moved))
                             if repaired.returncode:
                                 raise SystemExit(repaired.stderr)

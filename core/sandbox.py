@@ -611,12 +611,20 @@ def model_tool_roots(state: Any) -> tuple[list[Path], list[Path]]:
     project = getattr(state, "project_worktree", None)
     if project and getattr(state, "node_type", None) == "writing":
         from core.ledger import workspace_store
+        from core.project_workspace import _manuscript_sources, manuscript_working_root
         root = Path(project).resolve()
+        working = manuscript_working_root(root)
         for head in workspace_store(root).heads().values():
             if head.artifact_type != "manuscript" or head.produced_by_run_id == state.run_id:
                 continue
-            from core.project_workspace import _manuscript_sources
-            managed.extend(_manuscript_sources(root, head))
+            for source in _manuscript_sources(root, head):
+                # 冻结的目的是"别人论文的来源不得被本节点改写";本项目正在改的工程
+                # (descriptor 声明的 working_root)恰恰必须可写 —— 交付版本在
+                # paper/deliveries/<digest>/inputs/ 已有自己的不可变副本,快照注释也
+                # 写明 "subsequent working edits do not update this snapshot"。
+                if working is not None and source.is_relative_to(working):
+                    continue
+                managed.append(source)
     writable = [path for path in writable if not any(path.is_relative_to(root) for root in managed)]
     readonly.extend(path for path in managed if path.exists() and not path.is_symlink())
     return writable, _minimal_roots(readonly, carve_outs=writable)

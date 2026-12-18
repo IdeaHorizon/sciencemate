@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import sys
 import tempfile
@@ -351,7 +350,7 @@ def test_list_skills_filter_by_status():
 
 def test_propose_skill_via_unified_tool():
     """v2.1 瘦身：propose_skill → propose(proposal_type='skill_candidate', extra={skill:{...}})"""
-    with isolated_home() as home:
+    with isolated_home():
         clear_registry()
         with tempfile.TemporaryDirectory() as base:
             state = make_state(Path(base))
@@ -382,7 +381,7 @@ def test_propose_skill_via_unified_tool():
 
 
 def test_propose_skill_rejects_existing_name():
-    with isolated_home() as home:
+    with isolated_home():
         clear_registry()
         register_skill(Skill(name="taken", description="...", body_markdown="",
                                 origin="framework", source_dir="/fake/path"))
@@ -406,7 +405,7 @@ def test_propose_skill_rejects_existing_name():
 
 def test_accept_skill_proposal_writes_md():
     """v2.1 瘦身：accept_skill_proposal → resolve_proposal(decision='accepted')"""
-    with isolated_home() as home:
+    with isolated_home():
         clear_registry()
         with tempfile.TemporaryDirectory() as base:
             state = make_state(Path(base))
@@ -435,9 +434,11 @@ def test_accept_skill_proposal_writes_md():
             content = md_path.read_text()
             assert "name: accepted_skill" in content
             assert "step one" in content
-            # registry 立刻可用
-            s = get_skill("accepted_skill")
-            assert s is not None and s.origin == "imported"
+            # Project approval alone must never authorize a shared or verified skill.
+            assert get_skill("accepted_skill") is None
+            assert r2["side_effect"]["enabled"] is False
+            assert "status: proposed" in content
+            assert md_path.is_relative_to(state.root)
             # proposal 状态变 accepted
             ls = asyncio.run(ex("list_proposals", state, status="accepted"))
             assert ls["count"] == 1
@@ -590,7 +591,8 @@ if __name__ == "__main__":
         test_parse_skill_md_no_frontmatter,
         test_load_skill_from_folder,
         test_load_all_three_framework_skills,
-        test_render_skill_in_system_prompt,
+        test_render_skill_full_mode_keeps_body,
+        test_render_skill_index_mode_is_routing_signal_only,
         test_node_local_skill_invisible_to_other_nodes,
         test_visible_skills_for_helper,
         test_list_skills_filters_by_caller_node,

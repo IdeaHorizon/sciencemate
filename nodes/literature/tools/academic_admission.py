@@ -10,9 +10,14 @@ _TITLE_STOPWORDS = {"the", "and", "for", "with", "from", "into"}
 _NEGATING_PREFIXES = {"anti", "dis", "im", "in", "ir", "non", "pseudo", "un"}
 
 
+def spelling_key(text):
+    """Fold the scientific -isation/-ization spelling pair on lowercase text."""
+    return re.sub(r"(?<=[a-z]{2})isation(?=s?\b)", "ization", text)
+
+
 def _text(value):
     value = re.sub(r"<[^>]+>", " ", html.unescape(str(value or ""))).lower()
-    return re.sub(r"[\-\u2010-\u2015]", " ", value)
+    return spelling_key(re.sub(r"[\-\u2010-\u2015]", " ", value))
 
 
 def _terms(value):
@@ -160,6 +165,8 @@ def assess_concepts(paper, strategy, minimum_relevance=.4):
         "title_coverage": round(title_count / len(groups), 4),
         "matched_concepts": [label for i, label in enumerate(labels) if i not in missing],
         "missing_concepts": [label for i, label in enumerate(labels) if i in missing],
+        "matched_group_ids": [f"g{i+1}" for i in range(len(groups)) if i not in missing],
+        "missing_group_ids": [f"g{i+1}" for i in sorted(missing)],
         "matched_aspects": matched_aspects,
         "exclusion_reason": None if background else reason,
         "detail": ("背景参考：标题词形与摘要中的检索别称相互印证" if corroborated and reason is None else

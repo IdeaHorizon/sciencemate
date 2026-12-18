@@ -197,7 +197,7 @@ def introspect_tools_and_nodes() -> dict:
     bootstrap()
     import inspect
     from core.tool_registry import _REGISTRY
-    from core.skill_registry import _SKILLS
+    from core.skill_registry import all_skills, visible_skills_for
     from core.loader import load_harness
 
     tools_by_module: dict[str, list[dict]] = {}
@@ -304,9 +304,15 @@ def introspect_tools_and_nodes() -> dict:
         })
 
     skills = []
-    for name, s in sorted(_SKILLS.items()):
-        # which nodes reference this skill
-        used_by = [n["name"] for n in nodes if name in n["skills"]]
+    # Publish only shipped skills. Registry keys are scoped IDs but harness
+    # declarations may use an unqualified name.
+    shipped = [s for s in all_skills() if s.origin == "framework" or s.origin.startswith("node:")]
+    visible = {n["name"]: {s.skill_id for s in visible_skills_for(n["name"])} for n in nodes}
+    for s in sorted(shipped, key=lambda item: item.name):
+        used_by = [
+            n["name"] for n in nodes if s.skill_id in visible[n["name"]]
+            and (s.name in n["skills"] or s.skill_id in n["skills"])
+        ]
         skills.append({
             "name": s.name,
             "description": s.description,
@@ -838,6 +844,9 @@ def _md_only_page(filename: str) -> str:
     """通用：纯 markdown → html，不带 diagram。"""
     md_text = (DOCS / filename).read_text(encoding="utf-8")
     body, _ = md_to_html(md_text)
+    if filename in {"research-learning.md", "autonomous-learning.md"}:
+        for target in ("autonomous-learning", "scientific-questions"):
+            body = body.replace(f'href="{target}.md"', f'href="{target}.html"')
     return body
 
 
@@ -928,6 +937,11 @@ def page_tool_detail(tool: dict, data: dict) -> str:
     else:
         requires_row = ""
 
+    if tool["name"] in {"asset_reuse", "research_learning"}:
+        requires_row += (
+            '<dt>授权与复核</dt><dd><a href="../research-learning.html">'
+            '项目记忆、证据与可复用方法</a></dd>'
+        )
     from core.naming import TOOL_ALIASES
 
     aliases = [old for old, new in TOOL_ALIASES.items() if new == tool["name"]]
@@ -1358,6 +1372,9 @@ def main():
         "artifact-model.html": ("Artifact 模型", _md_only_page("artifact-model.md")),
 
         "kb-system.html": ("KB System", page_kb_system(data)),
+        "research-learning.html": ("研究复用与验证", _md_only_page("research-learning.md")),
+        "autonomous-learning.html": ("独立检查与自动迁移", _md_only_page("autonomous-learning.md")),
+        "scientific-questions.html": ("科学问题与证据范围", _md_only_page("scientific-questions.md")),
         "memory-system.html": ("Memory System", page_memory_system(data)),
 
         "human-in-the-loop.html": ("Human-in-the-Loop", _md_only_page("human-in-the-loop.md")),

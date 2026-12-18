@@ -1,5 +1,8 @@
 "use client";
 
+import { FeedbackButton } from "@/features/feedback/FeedbackButton";
+import { artifactTarget } from "@/features/feedback/report";
+
 import { useState } from "react";
 import Link from "next/link";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -10,7 +13,7 @@ import { formatRelativeTime } from "@/shared/format/dates";
 import { fmtFieldName } from "@/shared/format/text";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
-import { pushSuccess, pushError } from "@/stores/notification";
+import { pushError } from "@/stores/notification";
 import type { Artifact } from "@/lib/api";
 import { useProject } from "@/features/projects/hooks/useProjects";
 import { publishedRevisionId, visibleArtifactMetadata } from "../lib/artifact-presentation";
@@ -50,6 +53,7 @@ export function ArtifactDetail({ projectId, artifactId }: { projectId: string; a
             <p>{artifactsQuery.error instanceof Error
               ? artifactsQuery.error.message
               : t({ zh: "当前项目中找不到这个成果。", en: "This artifact can't be found in the current Project." })}</p>
+            <FeedbackButton target={artifactTarget(projectId, artifactId)} />
             <Link href={`/projects/${encodeURIComponent(projectId)}/outputs`}>{t({ zh: "返回研究成果", en: "Back to research outputs" })}</Link>
           </div>
         )}
@@ -84,6 +88,7 @@ export function ArtifactDetail({ projectId, artifactId }: { projectId: string; a
               {revisionId && <span>{t({ zh: "已发布版本", en: "published revision" })}<code title={revisionId}>{revisionId}</code></span>}
               <span>{t({ zh: "{time}更新", en: "updated {time}" }, { time: formatRelativeTime(artifact.updated_at, lang) })}</span>
               <FrozenLockBadge extraData={artifact.extra_data} />
+              <FeedbackButton target={artifactTarget(projectId, artifact.id, artifact.current_version, revisionId)} />
             </p>
           </div>
         </div>

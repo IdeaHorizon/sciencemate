@@ -167,3 +167,42 @@ def test_project_without_sediment_is_empty_not_an_error(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_pending_and_memory_follow_selected_workspace(harness_home, tmp_path):
+    workspace = tmp_path / "second"
+    descriptor = workspace / ".research/workspace.json"
+    descriptor.parent.mkdir(parents=True)
+    descriptor.write_text(json.dumps({"project_id": "demo", "workspace_id": "second"}))
+    _write_jsonl(workspace / ".research/knowledge/kb_proposals.jsonl",
+                 [{"id": "only-second", "status": "pending"}])
+    (workspace / "MEMORY.md").write_text(
+        "<!-- section:goal -->\nGoal B\n<!-- /section:goal -->\n"
+        "<!-- section:law -->\n- Rule B\n  <!-- @ derived=1 | src=Ask B -->\n<!-- /section:law -->")
+    binding = dict(workspace_id="second", workspace_dir=str(workspace), session_id="b")
+    [goal, law] = _ask(harness_home, entity="memory", **binding)["records"]
+    assert goal["content"] == "Goal B"
+    assert law["text"] == "Rule B" and law["derived_from"] == ["Ask B"]
+    [proposal] = _ask(harness_home, entity="proposals", **binding)["records"]
+    assert proposal == {"id": "only-second", "status": "pending", "_project_id": "demo"}
+    wrong = _ask(harness_home, entity="memory", **{**binding, "workspace_id": "other"})
+    assert wrong["type"] == "error" and wrong["code"] == "invalid_workspace"
+
+
+def test_bridge_search_respects_shadowing_and_current_findings(harness_home):
+    _write_jsonl(harness_home / "projects/demo/kb_claims.jsonl", [
+        {"id": "claim_1", "claim_text": "sensitive", "status": "refuted"},
+        {"id": "claim_2", "claim_text": "sensitive",
+         "research_judgment": {"status": "refuted"}},
+        {"id": "claim_3", "claim_text": "sensitive", "status": "supported"},
+    ])
+    _write_jsonl(harness_home / "org/kb_claims.jsonl", [
+        {"id": "claim_1", "claim_text": "sensitive", "status": "supported"},
+    ])
+    active = _ask(harness_home, entity="claims", query="sensitive", limit=1)
+    assert [row["id"] for row in active["records"]] == ["claim_3"]
+    archive = _ask(harness_home, entity="claims")
+    assert len(archive["records"]) == 3
+    assert archive["records"][1]["restriction"] == "not_current"
+    org = _ask(harness_home, entity="claims", query="sensitive", scope="org")
+    assert [row["id"] for row in org["records"]] == ["claim_1"]

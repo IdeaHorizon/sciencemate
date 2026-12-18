@@ -191,6 +191,22 @@ def test_http_school_search_and_guarded_fulltext(school_db: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_school_paper_detail_keeps_the_complete_abstract(school_db: Path, db_session) -> None:
+    from sqlalchemy import select
+
+    from app.models.feed import FeedItem
+    from app.services.feed.school_projection import sync_school_feed
+
+    abstract = "Discussion of the numerical method. " * 50 + "Final result."
+    with sqlite3.connect(school_db) as conn:
+        conn.execute("UPDATE school_papers SET abstract=? WHERE id='LIB-002'", (abstract,))
+    await sync_school_feed(db_session)
+    items = (await db_session.scalars(select(FeedItem))).all()
+    item = next(item for item in items if item.extra.get("school_record_id") == "LIB-002")
+    assert item.summary == abstract
+
+
+@pytest.mark.asyncio
 async def test_scheduled_school_feed_is_idempotent_and_institution_scoped(
     school_db: Path,
     db_session,

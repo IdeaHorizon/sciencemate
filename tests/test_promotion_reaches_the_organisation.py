@@ -278,3 +278,43 @@ def test_the_orchestrator_carries_it():
     assert "offer_to_the_organisation" in (spec.get("loop_hooks") or [])
     from core import loop_hooks_builtin  # noqa: F401
     assert get_loop_hook("offer_to_the_organisation") is not None
+
+
+def test_changed_evidence_invalidates_approval_and_blocks_stale_source():
+    st, finding, _ = _offered()
+    [waiting] = [p for p in kp.review_queue() if p["source_id"] == finding]
+    path = st._kb_path("chunks", "project")
+    rows = st._read_kb_records(path)
+    rows[0]["text"] += " corrected"
+    st._write_kb_records(path, rows)
+    rejected = kp.adopt(st, waiting["id"], approved_by="admin@lab", at=_AT)
+    assert rejected["code"] == "source_changed"
+    assert not [r for r in _org(st, "claims")
+                if (r.get("promoted_from") or {}).get("source_id") == finding]
+    assert _offer(st, finding)["queued"] == []
+    assert not [p for p in kp.review_queue() if p["source_id"] == finding and p["status"] == "pending"]
+
+
+def test_changed_card_replaces_the_pending_revision_without_adopting_it():
+    st, finding, _ = _offered()
+    [waiting] = [p for p in kp.review_queue() if p["source_id"] == finding]
+    _offer(st, finding, {**_good_card(), "why": "A corrected and better supported explanation."})
+    queue = [p for p in kp.review_queue() if p["source_id"] == finding]
+    [next_card] = [p for p in queue if p["status"] == "pending"]
+    assert next_card["closure_digest"] != waiting["closure_digest"]
+    assert any(p.get("superseded_by") == next_card["id"] for p in queue)
+
+
+def test_missing_chunk_and_pinned_local_file_never_cross_into_org():
+    st, chunk, finding, _ = _a_finished_project()
+    path = st._kb_path("chunks", "project")
+    rows = st._read_kb_records(path)
+    rows[0]["origin_file_pin"] = {"project_path": "private.txt"}
+    rows[0]["source"] = "project-file:123"
+    st._write_kb_records(path, rows)
+    assert not kp.check_evidence_frozen(st, finding, (chunk,)).passed
+    assert _offer(st, finding)["queued"] == []
+    st._write_kb_records(path, [])
+    assert not kp.check_evidence_frozen(st, finding, (chunk,)).passed
+    assert _offer(st, finding)["queued"] == []
+    assert _org(st, "claims") == []

@@ -807,3 +807,23 @@ async def test_native_project_binding_allows_real_executor_to_publish(tmp_path):
     assert summary["status"] == "completed", summary
     assert any(item.get("type") == "analysis_report" for item in summary["artifacts"])
     assert "analysis_report" in summary["produced_artifact_types"]
+
+
+def test_historical_and_current_memory_receipts_and_unverified_skills():
+    from benchmarks.memory_research.run import event_counts
+
+    counts = event_counts([
+        {"event": "memory_note_written"},
+        {"event": "memory_note", "created": False},
+        {"event": "tool_call", "name": "load_skill"},
+        {"event": "tool_call", "name": "skill_admin", "args": {"action": "record_use"}},
+        {"event": "tool_call", "name": "skill_admin", "args": {"action": "stats"}},
+        {"event": "tool_call", "name": "record_skill_usage"},
+        {"event": "tool_call", "name": "propose", "args": {"proposal_type": "skill_candidate"}},
+        {"event": "tool_call", "name": "propose", "args": None},
+    ])
+    assert counts["memory_note"] == counts["legacy_memory_note_written"] == 1
+    assert counts["memory_note_written"] == 2
+    assert counts["tool_call"] == 6 and counts["call.load_skill"] == 1
+    assert counts["call.skill_self_report"] == 2 and counts["call.skill_candidate"] == 1
+    assert counts["skill_loaded"] == 0

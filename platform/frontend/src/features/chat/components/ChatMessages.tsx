@@ -49,6 +49,7 @@ export function ChatMessages({
   artifacts,
   onArtifactClick,
   onConceptClick,
+  renderMessageAction,
   renderMessageAccessory,
   bodyOwnedByAccessory,
   children,
@@ -56,6 +57,7 @@ export function ChatMessages({
   sessionKey: string;
   messages: ChatMessage[];
   onConceptClick?: (conceptId: string) => void;
+  renderMessageAction?: (message: ChatMessage) => React.ReactNode;
   renderMessageAccessory?: (message: ChatMessage) => React.ReactNode;
   /**
    * 这条消息的正文由它的 accessory 负责画。
@@ -83,6 +85,16 @@ export function ChatMessages({
 
     let saved: ReadingPosition = readingPositions.get(sessionKey) ?? { kind: "latest" };
     let restoring = true;
+    // A scroll event for our own write can arrive after the next render has
+    // added more activity. Such an event isn't a reader scrolling
+    // up. Keep following until the actual scroll position changes.
+    let followedTop: number | undefined;
+    const setAnchoring = () => {
+      // The browser otherwise shifts scrollTop when earlier activity rows
+      // hydrate, before ResizeObserver can anchor the new bottom.
+      viewport.style.overflowAnchor = saved.kind === "latest" && followActiveRun ? "none" : "";
+    };
+    setAnchoring();
     const update = () => {
       if (restoring && saved.kind === "history") {
         const { messageId, offset, top: savedTop } = saved;
@@ -99,13 +111,17 @@ export function ChatMessages({
         viewport.scrollTop = Math.max(0, top);
       } else if (saved.kind === "latest" && (restoring || followActiveRun)) {
         viewport.scrollTop = viewport.scrollHeight;
+        followedTop = viewport.scrollTop;
       }
       restoring = false;
       setShowJump(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop > NEAR_BOTTOM);
     };
     const onScroll = () => {
+      if (saved.kind === "latest" && followedTop !== undefined && viewport.scrollTop >= followedTop) return;
+      followedTop = undefined;
       restoring = false;
       saved = readPosition(viewport, content);
+      setAnchoring();
       rememberPosition(sessionKey, saved);
       setShowJump(saved.kind === "history");
     };
@@ -116,6 +132,7 @@ export function ChatMessages({
     viewport.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       observer.disconnect();
+      viewport.style.overflowAnchor = "";
       viewport.removeEventListener("scroll", onScroll);
       rememberPosition(sessionKey, saved);
     };
@@ -167,6 +184,7 @@ export function ChatMessages({
                   </>
                 ) : null}
                 {accessory && <div className="message-run-accessory">{accessory}</div>}
+                {renderMessageAction?.(m)}
               </div>
             );
           })}

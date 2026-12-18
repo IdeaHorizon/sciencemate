@@ -6,7 +6,7 @@ Install it, open it, and say what you want to research — it writes the code, r
 
 Data and computation stay **on your own machine or a personal Linux server you choose**: every project is a git repository on its selected machine, and model keys are stored encrypted there. Python, git, LaTeX (tectonic), and a bash shell for running experiments ship with the app — **nothing to set up first**.
 
-- Current version: [v0.5.26](../../releases/tag/v0.5.26) · [Download for macOS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/ScienceMate-0.5.26-arm64.dmg) · [Download for Windows](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/ScienceMate-Setup.exe) · changelog in [Releases](../../releases)
+- Current version: [v0.5.27](../../releases/tag/v0.5.27) · [Download for macOS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-0.5.27-arm64.dmg) · [Download for Windows](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-Setup.exe) · changelog in [Releases](../../releases)
 - This repository holds the **source code** of the Personal edition and its **releases** (installers and updates). The installers are built from this tree; see [DEVELOPMENT.md](DEVELOPMENT.md) to run it from source.
 - This is the **Personal edition**: projects run on this computer by default, with optional personal Linux servers over SSH. The Professional edition adds a shared organization server for teams and is not distributed here.
 
@@ -34,10 +34,10 @@ Open a research session inside a project and say what you need in the input box 
 
 | Platform | Download | Size |
 |---|---|---|
-| macOS (Apple Silicon) | [ScienceMate-0.5.26-arm64.dmg](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/ScienceMate-0.5.26-arm64.dmg) | See release assets |
-| Windows 10 / 11 (64-bit) | [ScienceMate-Setup.exe](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/ScienceMate-Setup.exe) | See release assets |
+| macOS (Apple Silicon) | [ScienceMate-0.5.27-arm64.dmg](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-0.5.27-arm64.dmg) | See release assets |
+| Windows 10 / 11 (64-bit) | [ScienceMate-Setup.exe](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-Setup.exe) | See release assets |
 
-Checksums: [SHA256SUMS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/SHA256SUMS) · all files: [Releases](../../releases/latest)
+Checksums: [SHA256SUMS](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/SHA256SUMS) · all files: [Releases](../../releases/latest)
 
 - **macOS**: open the dmg and drag ScienceMate into Applications. The first launch is blocked once because the app is not yet signed: **System Settings → Privacy & Security → scroll down → "Open Anyway"**, then confirm. One time per machine.
 - **Windows**: run `ScienceMate-Setup.exe`. If SmartScreen shows "Windows protected your PC", click **More info → Run anyway**. One time per machine.
@@ -49,7 +49,7 @@ Checksums: [SHA256SUMS](https://github.com/IdeaHorizon/sciencemate/releases/down
 One command:
 
 ```sh
-curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/install.sh | sh
+curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/install.sh | sh
 ```
 
 The app opens itself when the install finishes. **No "unidentified developer" prompt** — Gatekeeper only inspects files carrying the quarantine mark, and that mark is added by browsers when saving files. `curl` doesn't add it.
@@ -62,7 +62,7 @@ The script does five things: download the dmg → verify against `SHA256SUMS` �
 Read before you run:
 
 ```sh
-curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/install.sh -o install.sh
+curl -fsSL https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/install.sh -o install.sh
 less install.sh
 sh install.sh
 ```
@@ -78,7 +78,7 @@ You can also download the `.dmg` from [Releases](../../releases) and drag it int
 One command (PowerShell):
 
 ```powershell
-irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/install.ps1 | iex
+irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/install.ps1 | iex
 ```
 
 The app opens itself when the install finishes. **No "Windows protected your PC" prompt** — SmartScreen only blocks files carrying the mark-of-the-web, and that mark is added by browsers when saving files. `irm` doesn't add it.
@@ -93,7 +93,7 @@ The script does four things: download `Setup.exe` → verify against `SHA256SUMS
 Read before you run:
 
 ```powershell
-irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.26/install.ps1 -OutFile install.ps1
+irm https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/install.ps1 -OutFile install.ps1
 notepad install.ps1
 .\install.ps1
 ```
@@ -190,6 +190,12 @@ The Windows Personal installer has no Authenticode publisher signature. The upda
 
 ## Troubleshooting
 
+- In the session menu, choose **Diagnostics summary** for version, identifiers and recent event headers without chat text or raw logs. If the export fails, select **Download quick diagnostics** before refreshing the window.
+- If the app cannot start, download the [offline diagnostics tool](https://github.com/IdeaHorizon/sciencemate/releases/download/v0.5.27/ScienceMate-Offline.zip), unzip it and open ScienceMate-Diagnostics.html in a browser. Choose any relevant startup records and logs, then review and save the report locally. The tool does not upload files.
+- **Diagnostics with chat** may include research content, tool results and file paths. Review the archive before sharing it privately.
+
+### Local checks
+
 1. Read the last few dozen lines of the log:
    - macOS: `~/.harness-framework/logs/backend.log`
    - Windows: `%LOCALAPPDATA%\afs\logs\backend.log`
@@ -209,7 +215,7 @@ The Windows Personal installer has no Authenticode publisher signature. The upda
    ```
 
    It prints where the data root, UI, harness, git, model shell, PDF engine, and sandbox live — whichever line says `not found` is your culprit.
-3. Still stuck? Paste both into a [new issue](../../issues/new) and send it over.
+3. When filing a [public issue](../../issues/new), share only the version, steps and redacted error codes. Keep diagnostic reports, raw logs and credentials private.
 
 ---
 

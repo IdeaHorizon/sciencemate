@@ -9,9 +9,9 @@ from __future__ import annotations
 from typing import Any
 
 try:
-    from . import obligations
+    from . import content_verification, obligations
 except ImportError:  # pragma: no cover
-    from tools import obligations  # type: ignore
+    from tools import content_verification, obligations  # type: ignore
 
 
 SEMANTIC_COVERAGE = "model_interpretation"
@@ -28,7 +28,7 @@ class VerificationError(ValueError):
 
 _COMMON = {"kind", "note"}
 _FIELDS = {
-    "file": _COMMON | {"path", "non_empty"},
+    "file": _COMMON | {"path", "non_empty", "json_equals", "json_value"},
     "glob": _COMMON | {"pattern", "min_count"},
     "check": _COMMON | {"command", "expect_exit", "expect_stdout_contains", "timeout_s", "cwd"},
 }
@@ -55,8 +55,8 @@ def prepare(state: Any, verification: Any) -> dict[str, Any]:
     entries, checks = [], []
     names = {row["id"] for row in obligations.frozen(state)}
     for index, entry in enumerate(verification):
-        if not isinstance(entry, dict) or set(entry) - {"requirement", "checks", "explanation"}:
-            raise VerificationError(f"verification[{index}] accepts requirement, checks and optional explanation, not claimed results")
+        if not isinstance(entry, dict) or set(entry) - {"requirement", "checks", "explanation", "commitment", "when", "agree"}:
+            raise VerificationError(f"verification[{index}] accepts requirement, checks and optional explanation, commitment, when and agree")
         requirement = entry.get("requirement")
         if not isinstance(requirement, str) or not requirement.strip():
             raise VerificationError(f"verification[{index}].requirement must explain the task requirement")
@@ -66,8 +66,32 @@ def prepare(state: Any, verification: Any) -> dict[str, Any]:
         methods = entry.get("checks")
         if not isinstance(methods, list) or not methods or len(methods) > 100:
             raise VerificationError(f"verification[{index}].checks needs concrete file/glob/check methods, not a passed assertion")
-        ids = []
-        for method_index, method in enumerate(methods):
+        prepared_entry = {"requirement": requirement, "explanation": explanation, "check_names": []}
+        commitment = entry.get("commitment")
+        if isinstance(commitment, str) and 0 < len(commitment.strip()) <= 512:
+            prepared_entry["commitment"] = commitment.strip()
+        agree = entry.get("agree", False)
+        if type(agree) is not bool:
+            raise VerificationError(f"verification[{index}].agree must be true or false")
+        if agree:
+            if len(methods) < 2 or not all(isinstance(m, dict) and m.get("kind") == "file"
+                    and isinstance(m.get("path"), str) and isinstance(m.get("json_value"), str) for m in methods):
+                raise VerificationError(f"verification[{index}].agree needs at least two file observations with json_value")
+            selectors = {(m["path"].strip(), m["json_value"]) for m in methods}
+            if len(selectors) != len(methods):
+                raise VerificationError(f"verification[{index}].agree needs distinct file and pointer pairs")
+            prepared_entry["agree"] = True
+        methods_to_observe = methods
+        if "when" in entry:
+            condition = entry["when"]
+            if (not isinstance(condition, dict) or set(condition) != {"path", "json_value", "below"}
+                    or not content_verification.is_finite_number(condition["below"])):
+                raise VerificationError(f"verification[{index}].when needs path, json_value and a finite below threshold")
+            if not all(isinstance(m, dict) and m.get("kind") == "file"
+                       and ("json_equals" in m or "json_value" in m) for m in methods):
+                raise VerificationError(f"verification[{index}].when only applies to read-only JSON result observations")
+            methods_to_observe = [*methods, {"kind": "file", "path": condition["path"], "json_value": condition["json_value"]}]
+        for method_index, method in enumerate(methods_to_observe):
             if len(checks) >= 100:
                 raise VerificationError("verification supports at most 100 checks per finish call")
             if not isinstance(method, dict) or method.get("kind") not in _FIELDS:
@@ -109,6 +133,13 @@ def prepare(state: Any, verification: Any) -> dict[str, Any]:
                 # A method does not silently add a task-level size condition.
                 # Keep the frozen formal-obligation default in _normalize intact.
                 row["non_empty"] = method.get("non_empty", False)
+                try:
+                    content_verification.validate(method)
+                except ValueError as exc:
+                    raise VerificationError(f"{location}: {exc}") from exc
+                for field in ("json_equals", "json_value"):
+                    if field in method:
+                        row[field] = method[field]
             # Names only join the derived result rows; they are not task or job identities.
             name = f"task_verification_{len(checks)}"
             while name in names:
@@ -117,8 +148,11 @@ def prepare(state: Any, verification: Any) -> dict[str, Any]:
             row["id"] = name
             row["requirement"] = requirement
             checks.append(row)
-            ids.append(row["id"])
-        entries.append({"requirement": requirement, "explanation": explanation, "check_names": ids})
+            if method_index < len(methods):
+                prepared_entry["check_names"].append(name)
+            else:
+                prepared_entry["condition"] = {"check_name": name, "below": entry["when"]["below"]}
+        entries.append(prepared_entry)
     return {"source_task": source, "semantic_coverage": SEMANTIC_COVERAGE,
             "requirements": entries, "checks": checks}
 
@@ -129,6 +163,10 @@ CHECK_SCHEMA = {
         "kind": {"type": "string",
                  "description": "file 用 path；glob 用 pattern/min_count；check 用 command/cwd，只读核验。其他方法不执行，仅记录观察。"},
         "path": {"type": "string", "description": "仅 kind=file：单个文件路径，按 Core 工具工作区坐标解释；glob 不使用 path。"},
+        "json_equals": {"type": "object", "additionalProperties": {},
+                        "description": "仅 kind=file：核对最多 1 MiB 的 UTF-8 JSON。键为 JSON Pointer，值为预期值，例如 {/counts/organized:321}；最多 32 项。"},
+        "json_value": {"type": "string",
+                       "description": "仅 kind=file：给出 JSON Pointer（如 /sample_count），从文件直接读取有限数值；不填预期值。"},
         "pattern": {"type": "string", "description": "仅 kind=glob：用 pattern（不是 path）给工作区 glob，例如 results/*.json。"},
         "non_empty": {"type": "boolean", "default": False,
                       "description": "仅 kind=file：默认 false，只核对存在、身份与来源，不要求内容非空；false 不证明零字节。任务要求确实为空时，用只读 check 检查实际大小；要求非空时显式 true。"},
@@ -156,6 +194,12 @@ SCHEMA = {
     ),
     "items": {"type": "object", "properties": {
         "requirement": {"type": "string", "description": "可选方法针对的实际问题，无需逐字重述原任务；方法不产生新任务条件"},
+        "commitment": {"type": "string", "description": "可选，关联本轮正式绑定的预注册条目原键。普通任务不需要。"},
+        "agree": {"type": "boolean", "description": "可选，逐项核对至少两个不同字段的实读数值完全相等，适用于计数或应精确一致的值。每一项都用 file 的 path 和 json_value。"},
+        "when": {"type": "object", "properties": {
+            "path": {"type": "string"}, "json_value": {"type": "string"}, "below": {"type": "number"},
+        }, "required": ["path", "json_value", "below"], "additionalProperties": False,
+            "description": "可选。任务已有低于阈值才执行的分支时，给条件文件、数值的 JSON Pointer 及原阈值。checks 单独核对该分支自己的结果文件内容。"},
         "checks": {"type": "array", "items": CHECK_SCHEMA},
         "explanation": {"type": "string"},
     }, "required": ["requirement", "checks"], "additionalProperties": False},

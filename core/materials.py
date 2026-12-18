@@ -404,21 +404,38 @@ def _ref_from_document(worktree: Path, name: str, document: dict) -> MaterialRef
     )
 
 
-def inventory(worktree: Path | str) -> list[MaterialRef]:
-    """这个 worktree 里用户交来的全部文件，按上传时间倒序（最新在前）。"""
+def inventory(worktree: Path | str, *, require_complete: bool = False) -> list[MaterialRef]:
+    """按上传时间倒序。比较两次观察时不能把损坏的指针当作材料移除。"""
     root = Path(worktree)
     directory = materials_dir(root)
+    if require_complete and (
+        directory.is_symlink() or (directory.exists() and not directory.is_dir())
+    ):
+        raise ValueError("Invalid material directory")
     if directory.is_symlink() or not directory.is_dir():
         return []
     found: list[MaterialRef] = []
     from core.secrets import is_sensitive_path
-    for ref_path in sorted(directory.glob(f"*{REF_SUFFIX}")):
-        if ref_path.is_symlink() or is_sensitive_path(ref_path.with_suffix("")):
+    before = directory.stat().st_mtime_ns if require_complete else None
+    receipts = ((p for p in directory.iterdir() if p.name.endswith(REF_SUFFIX))
+                if require_complete else directory.glob(f"*{REF_SUFFIX}"))
+    for ref_path in sorted(receipts):
+        if is_sensitive_path(ref_path.with_suffix("")):
+            continue
+        if require_complete and (ref_path.is_symlink() or ref_path.with_suffix("").is_symlink()):
+            raise ValueError("Invalid material receipt path")
+        if ref_path.is_symlink():
             continue
         document = _read_ref(ref_path)
+        if require_complete:
+            digest = str((document or {}).get("sha256") or "")
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise ValueError("Incomplete material receipt")
         if document is None:
             continue
         found.append(_ref_from_document(root, ref_path.name[: -len(REF_SUFFIX)], document))
+    if require_complete and directory.stat().st_mtime_ns != before:
+        raise ValueError("Material directory changed during observation")
     found.sort(key=lambda item: (item.uploaded_at, item.name), reverse=True)
     return found
 
@@ -500,8 +517,9 @@ def describe(references: Iterable[MaterialRef]) -> list[str]:
             detail += f"，sha256 {reference.sha256[:12]}"
         detail += "）"
         if reference.note:
-            detail += f" —— 用户备注：{reference.note}"
+            note = " ".join(reference.note.split())
+            detail += f" —— 用户备注：{note}" if len(note) <= 240 else " —— 较长备注请查原始登记"
         if not reference.present:
-            detail += " ⚠️ 字节不在本工作区（池里找不到这个 sha）"
+            detail += " ⚠️ 字节不在本工作区"
         lines.append(detail)
     return lines

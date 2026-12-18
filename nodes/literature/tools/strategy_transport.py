@@ -1,9 +1,35 @@
-"""Bounded streaming transport for the two-message academic planning request."""
+"""Bounded transport for the short planning and screening requests."""
 import asyncio
 import json
+import re
 import time
 
 import httpx
+
+
+def structured_options(model, diagnostics=None):
+    """Keep the output allowance for short structured results, scoped to this request."""
+    name = str(model or "").lower()
+    if "deepseek-v4" in name:
+        # Gateways forwarding just one of the two controls must get the same intent.
+        options = {"thinking": {"type": "disabled"}, "reasoning_effort": "none"}
+    elif re.search(r"(?:^|/)qwen3(?:[.:-]|$)", name) and "thinking" not in name:
+        options = {"chat_template_kwargs": {"enable_thinking": False}}
+    else:
+        return {}
+    if diagnostics is not None:
+        diagnostics["thinking_mode_requested"] = "disabled"
+        if "reasoning_effort" in options:
+            diagnostics["reasoning_effort_requested"] = options["reasoning_effort"]
+    return options
+
+
+def unsupported_template(response, payload):
+    if response.status_code not in {400, 422} or "chat_template_kwargs" not in payload:
+        return False
+    message = response.text.lower()
+    return ("chat_template_kwargs" in message or "enable_thinking" in message) and any(
+        s in message for s in ("unsupported", "not support", "unknown", "extra", "not permitted", "unrecognized"))
 
 
 async def request_completion(url, headers, body, diagnostics, *, read_timeout, total_timeout):
@@ -15,21 +41,28 @@ async def request_completion(url, headers, body, diagnostics, *, read_timeout, t
             async with httpx.AsyncClient(timeout=timeout) as client:
                 # A compatibility fallback shares this request's deadline. Never
                 # retry authentication/rate-limit errors here.
-                for transport_attempt in range(2):
+                stream_fallback = False
+                for _ in range(3):
                     async with client.stream("POST", url, json=payload, headers=headers) as response:
                         diagnostics.update(http_status=response.status_code,
                                            response_headers_elapsed=round(time.perf_counter()-started, 3))
                         if response.status_code >= 400:
                             await response.aread()
                             error = response.text.lower()
-                            if (transport_attempt == 0 and response.status_code in {400, 422}
+                            if unsupported_template(response, payload):
+                                payload.pop("chat_template_kwargs")
+                                diagnostics["template_fallback"] = "unsupported"
+                                continue
+                            if (not stream_fallback and response.status_code in {400, 422}
                                     and "stream" in error and any(term in error for term in
                                         ("unsupported", "not support", "unknown", "extra", "not permitted"))):
+                                stream_fallback = True
                                 if "stream_options" in error:
                                     payload.pop("stream_options", None)
                                     diagnostics["stream_fallback"] = "without_stream_options"
                                 else:
-                                    payload = dict(body)
+                                    payload.pop("stream")
+                                    payload.pop("stream_options")
                                     diagnostics["stream_fallback"] = "nonstream"
                                 continue
                             response.raise_for_status()

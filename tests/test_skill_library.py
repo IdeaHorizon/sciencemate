@@ -159,7 +159,7 @@ def test_a_restored_run_uses_its_own_assets_after_the_data_directory_moves(setup
     assign("project-a", first)
     original = state(root)
     library.snapshot_skills(original, "experiment")
-    shutil.copytree(original.root, root / "restored")
+    library.export_snapshot(original, root / "restored")
     library.set_library_enabled("alice", first["name"], False)
     restored = state(root, run="restored")
     skill = library.snapshot_skills(restored, "experiment")[0]
@@ -183,3 +183,66 @@ def test_skill_text_from_windows_and_bom_editors_loads_correctly(setup, text):
     skill = library.snapshot_skills(state(root), "experiment")[0]
     assert skill.description == "A reusable method"
     assert skill.body_markdown == "Use the first method."
+
+
+def test_one_hundred_runs_share_one_verified_bundle_and_grant(setup):
+    root, first = setup
+    assign("project-a", first)
+    for i in range(100):
+        st = state(root, run=f"empty-{i}")
+        assert library.snapshot_skills(st, "experiment")[0].revision == first["revision"]
+    assert not list(root.glob("empty-*/skill_assets"))
+    assert len(list(root.rglob("scripts/check.py"))) == 1
+    assert len(list(library.library_root().glob(".grants/project-a/*.json"))) == 1
+
+
+def test_copied_run_cannot_mount_a_foreign_projects_grant(setup):
+    root, first = setup
+    assign("project-a", first)
+    original = state(root)
+    library.snapshot_skills(original, "experiment")
+    shutil.copytree(original.root, root / "other")
+    with pytest.raises(library.SkillLibraryError, match="missing_skill_grant"):
+        library.snapshot_skills(state(root, project="project-b", run="other"), "experiment")
+
+
+def test_revocation_blocks_frozen_run_and_portable_snapshot(setup):
+    root, first = setup
+    assign("project-a", first)
+    st = state(root)
+    assert library.snapshot_skills(st, "experiment")
+    library.export_snapshot(st, root / "offline")
+    library.revoke_revision("alice", first["name"], first["revision"])
+    for run in [st, state(root, run="offline"), state(root, run="new")]:
+        assert library.snapshot_skills(run, "experiment") == []
+
+
+def test_export_survives_library_removal_but_detects_tamper(setup):
+    root, first = setup
+    assign("project-a", first)
+    st = state(root)
+    library.snapshot_skills(st, "experiment")
+    library.export_snapshot(st, root / "portable")
+    shutil.rmtree(library.library_root())
+    portable = state(root, run="portable")
+    assert (
+        library.snapshot_skills(portable, "experiment")[0].body_markdown == "Use the first method."
+    )
+    (portable.root / "skill_assets/imported-method/scripts/check.py").write_text("tampered")
+    with pytest.raises(library.SkillLibraryError, match="revision_mismatch"):
+        library.snapshot_skills(portable, "experiment")
+
+
+def test_library_cannot_request_always_loaded_verified_or_broader_nodes(setup):
+    root, first = setup
+    files = bundle()
+    files["SKILL.md"] = files["SKILL.md"].replace(
+        b"name:", b"always_load: true\nstatus: validated\napplies_to_nodes: [analysis]\nname:"
+    )
+    second = library.import_bundle("alice", files)
+    assign("project-a", second, nodes=["experiment", "analysis"])
+    assert library.snapshot_skills(state(root), "experiment") == []
+    analysis = state(root, node="analysis", run="analysis")
+    skill = library.snapshot_skills(analysis, "analysis")[0]
+    assert skill.status == "proposed" and not skill.always_load
+    assert "first method" not in render_skills([], node_type="analysis", state=analysis)

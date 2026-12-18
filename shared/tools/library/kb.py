@@ -55,6 +55,7 @@ async def _create_concept(
     attributes: dict | None = None,
     scope: str | None = None,
     created_by_role: str = "agent_auto",
+    source_claim_ids: list[str] | None = None,
     **_: Any,
 ) -> dict:
     try:
@@ -68,6 +69,10 @@ async def _create_concept(
             "created_by_run_id": state.run_id,
             "created_by_node_type": state.node_type,
         }
+        if source_claim_ids:
+            if any(not state.get_kb_record("claims", sid) for sid in source_claim_ids):
+                return {"status": "error", "error": "A source claim is unavailable in this workspace"}
+            rec["source_claim_ids"] = list(dict.fromkeys(source_claim_ids))
         if scope is not None:
             rec["scope"] = scope
         record, created = state.write_kb("concepts", rec)
@@ -166,6 +171,8 @@ register_tool(
         parameters_schema={
             "type": "object",
             "properties": {
+                "source_claim_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32,
+                    "description": "若定义或属性依赖某条结论，请引用其 ID，结论失效时相应概念会暂停使用。单纯主题关联无需填写。"},
                 "canonical_name": {"type": "string",
                     "description": "主名。例 'QM9' / 'MACE-MP-0' / 'Andrej Karpathy'。"},
                 "concept_type": {"type": "string", "enum": list(CONCEPT_TYPES),
@@ -645,6 +652,29 @@ async def _update_claim_status(
         new_status = "provisional"
         status_change["to_status"] = "provisional"
 
+    if new_status in ("validated", "refuted") and research_judgment:
+        observations = research_judgment.get("observations") or []
+        if observations:
+            from core.scientific_questions import problems
+            directions = {item.get("relation") for item in observations if isinstance(item, dict)}
+            if problems(research_judgment) or (
+                new_status == "validated" and directions != {"supports"}
+            ) or (new_status == "refuted" and "challenges" not in directions):
+                _land_provisional("Mixed, invalid or untestable measurements require review.")
+        if new_status in ("validated", "refuted") and (observations or not research_judgment.get("protocol_version")):
+            # Preserve protocol-closure history in the legacy ledger. Closing a
+            # pre-registration does not grant permission to reuse a measurement.
+            from core.scientific_questions import unknown, verify_measurements
+
+            check = verify_measurements(state, research_judgment)
+            reasons = list(check["reasons"])
+            if unknown(research_judgment.get("scope_dimensions")):
+                reasons.append("scope_unknown")
+            if not research_judgment.get("limitations"):
+                reasons.append("limits_not_recorded")
+            if reasons:
+                _land_provisional("Measurement requires review: " + ", ".join(reasons))
+
     # v3.3（架构修复 D，防循环验证）：本 run 产出里已声明任务不可执行
     # （metadata.infeasible=true 或 ## Feasibility 段判 infeasible）。实测事故：
     # experiment 收到没资源执行的任务，静默换成"按假设设计好 ground truth 的
@@ -907,30 +937,46 @@ async def _search_kb(
     concept_ids: list[str] | None = None,
     source_contains: str | None = None,
     include_invalid: bool = False,
+    purpose: str = "effective",
     projection: str = "summary",
     conditions: dict | None = None,
+    alternate_queries: list[str] | None = None,
     **_: Any,
 ) -> dict:
+    from core.knowledge_retrieval import read_scope
+    state = read_scope(state)
+    if alternate_queries is not None:
+        if (not isinstance(alternate_queries, list) or len(alternate_queries) > 3
+                or not all(isinstance(q, str) and q.strip() and len(q) <= 120 for q in alternate_queries)):
+            return {"status": "error", "error": "Provide up to three short translated query phrases."}
+        query = " ".join([query, *alternate_queries]).strip()
+    if purpose == "counterevidence":
+        if entity_type and entity_type != "claims":
+            return {"status": "error", "error": "Counterevidence applies to claims only"}
+        entity_type = "claims"
+    include_invalid = include_invalid or purpose in {"history", "counterevidence"}
     # entity_type 不传 = 全景仪表盘（原 kb_overview）。「看大势」和「按条件找」
     # 是同一个动作的两档，不是两个工具 —— 后者只是前者加了 where 子句。
     if not (entity_type or "").strip():
         return frame_payload(await _kb_overview(state, recent_n=recent_n), via="kb")
     # entity_type / projection 的枚举由 parameters_schema 声明，派发口核一次。
-    records = state.list_kb(entity_type, scope_filter=scope)
-    if entity_type == "claims":
-        from core.research_state_reader import current_claim_views
-        records = current_claim_views(state, records)
+    records = state.views(entity_type, scope)
     # A request for the review queue is an explicit historical/governance read,
     # not an invitation to put these claims back into normal task context.
     review_queue = status_filter == "needs_review"
     out: list[dict] = []
     for r in records:
-        # 默认隐藏 invalid status
-        if not (include_invalid or review_queue):
-            from core.knowledge_retrieval import is_current
-            if not is_current(r):
+        if purpose == "counterevidence":
+            # Withdrawn and unverified are not equivalent to a negative finding.
+            verdict = (r.get("research_judgment") or {}).get("status")
+            observations = (r.get("research_judgment") or {}).get("observations") or []
+            disputed = verdict in {"supported", "inconclusive"} and any(
+                isinstance(o, dict) and o.get("relation") == "challenges" for o in observations
+            )
+            if (verdict or r.get("status")) != "refuted" and not disputed:
                 continue
-
+        # Let retrieve separate corrections from effective results *after*
+        # filters. Dropping them here loses evidence of a withdrawn premise.
         # type filter
         if entity_type == "concepts" and concept_type:
             if r.get("concept_type") != concept_type:
@@ -974,10 +1020,30 @@ async def _search_kb(
     # 有界投影 + token 预算：保证单次结果与 KB 总量无关（根因修复 2026-07 —— curator
     # dreaming 一次 limit=200 拉回 159 条全量 claim = 83k tokens 顶爆 context）。
     # summary（默认）只返回摘要行；full 超预算自动降级。想看全文用 get_kb_record。
-    from shared.lib.kb_result_budget import budget_kb_search
-    result = budget_kb_search(out, entity_type, projection=projection)
+    import json
+
+    from core.knowledge_retrieval import judgment_label
+    from shared.lib.external_content import WITNESS_FIELD
+    from shared.lib.kb_result_budget import (
+        DEFAULT_RESULT_TOKEN_BUDGET,
+        budget_kb_search,
+        budget_rows,
+    )
+
+    notices, _ = budget_rows([
+        {"id": r["id"], "judgment": judgment_label(r),
+         **({WITNESS_FIELD: r[WITNESS_FIELD]} if WITNESS_FIELD in r else {})}
+        for r in found["corrections"]
+    ], max_tokens=DEFAULT_RESULT_TOKEN_BUDGET // 3)
+    cost = len(json.dumps(notices, ensure_ascii=False).encode()) if notices else 0
+    remaining = DEFAULT_RESULT_TOKEN_BUDGET - cost
+    result = budget_kb_search(out, entity_type, projection=projection, max_tokens=remaining)
+    if notices:
+        result["corrections_only"] = notices
     result["total_matched"] = found["total_matched"]
     result["retrieval_health"] = found["health"]
+    if purpose == "counterevidence":
+        result["use"] = "仅用于核对反驳及其适用条件，不能作为正向依据。"
     result["truncated"] = result["truncated"] or found["total_matched"] > len(out)
     # 兼容旧 caller：保留 count 字段（= returned）。
     result["count"] = result["returned"]
@@ -1015,7 +1081,7 @@ register_tool(
             "若载荷超单次结果预算会自动降级为 summary，绝不让一次结果爆上下文。\n\n"
             "**返回**：`{total_matched, returned, projection, truncated, records, hint?}`。"
             "total_matched=命中总数（不因预算丢失计数）；truncated=True 表示还有更多，"
-            "加 filter 收窄或逐条 get_kb_record。空 records 表示该范围 KB 没有 → 该 create。"
+            "加 filter 收窄或逐条 get_kb_record。空结果不能证明不存在，先尝试同义词、另一种语言及反证检索。"
         ),
         parameters_schema={
             "type": "object",
@@ -1028,7 +1094,10 @@ register_tool(
                     "maximum": 50,
                     "description": "全景档：每个 entity 列几条最近记录"},
                 "query": {"type": "string",
-                    "description": "子串匹配（不是语义检索）。用 KB 实际字面词"},
+                    "description": "检索词。中英文可能不一致时，同时给出另一种语言的术语。"},
+                "alternate_queries": {"type": "array", "maxItems": 3,
+                    "items": {"type": "string", "maxLength": 120},
+                    "description": "检索用译词或同义短语，原始实验条件保持不变。"},
                 "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 200},
                 "projection": {"type": "string", "enum": ["summary", "full"],
                     "default": "summary",
@@ -1047,6 +1116,10 @@ register_tool(
                 "source_contains": {"type": "string",
                     "description": "(claims only) sources 子串过滤如 'arxiv:2401'"},
                 "conditions": {"type": "object", "description": "请求的实验条件；精确匹配优先，缺失和冲突明确标注"},
+                "purpose": {"type": "string", "enum": ["effective", "history", "counterevidence"],
+                    "default": "effective",
+                    "description": ("默认返回当前可用的条目，撤回与反驳另列在 corrections_only。"
+                                    "history 含历史状态。counterevidence 查询反驳与部分质疑。")},
                 "include_invalid": {"type": "boolean", "default": False,
                     "description": "包括 refuted/superseded/deprecated"},
             },
@@ -1373,6 +1446,7 @@ async def _get_kb_record(
     revision: int | None = None,
     offset: int = 0,
     limit: int = 12000,
+    conditions: dict | None = None,
     **_: Any,
 ) -> dict:
     # entity 枚举由 parameters_schema 声明（enum=ENTITIES），派发口核一次。
@@ -1382,9 +1456,24 @@ async def _get_kb_record(
     if rec is None:
         return {"status": "error",
                 "error": f"找不到 {entity}/{kb_id}（已被 supersede 或不存在）"}
+    # Keep the requested historical bytes intact for pagination, but make
+    # today's reading restrictions visible on every page.
+    from core.knowledge_retrieval import effective_views, is_current, judgment_label
+    current = state.get_kb_record(entity, kb_id) if revision is not None else rec
+    view_now = effective_views(state, entity, [current])[0] if current else {}
+    current_use = {"revision": view_now.get("revision"), "status": view_now.get("status"),
+                   "allowed": bool(current and is_current(view_now) and
+                                   rec.get("revision") == view_now.get("revision")),
+                   "judgment": judgment_label(view_now),
+                   "restriction": view_now.get("restriction")}
     evidence_status = None
     if entity == "claims":
         from core.knowledge_retrieval import evidence_view
+        from core.scientific_questions import assess_effective
+
+        question = assess_effective(state, view_now, conditions=conditions, requested=rec)
+        current_use.update(question=question, allowed=question["allowed"],
+                           judgment=judgment_label({**view_now, "question": question}))
         view = evidence_view(state, rec)
         evidence_status = {"needs_review": view["needs_review"], "n_sources": len(view["links"]),
             "outdated_sources": [str(s)[:160] for s in view["outdated_sources"][:5]],
@@ -1406,11 +1495,13 @@ async def _get_kb_record(
         return frame_payload({"status": "success", "entity": entity, "kb_id": kb_id,
             "revision": rec.get("revision", 0), "record_json_page": page, "offset": offset,
             "total_bytes": len(raw), "truncated": next_offset < len(raw),
-            "evidence_status": evidence_status,
+            "evidence_status": evidence_status, "current_use": current_use,
             "read_ref": {"entity": entity, "kb_id": kb_id, "revision": rec.get("revision", 0),
+                         **({"conditions": conditions} if conditions else {}),
                          "offset": next_offset, "limit": limit} if next_offset < len(raw) else None,
             "next_offset": next_offset if next_offset < len(raw) else None}, via="kb")
-    return frame_payload({"status": "success", "entity": entity, "record": rec, "evidence_status": evidence_status},
+    return frame_payload({"status": "success", "entity": entity, "record": rec, "evidence_status": evidence_status,
+                          "current_use": current_use},
                          via="kb", source=str(rec.get("source") or "") or None)
 
 
@@ -1424,7 +1515,8 @@ register_tool(
             "  - search_kb 拿到 id 后想看完整字段（review_history / sources / aliases / sibling_id 等）\n"
             "  - revert 前确认要撤的 entity\n"
             "  - debug curator 是否给 derived 字段填对\n\n"
-            "返回：`{status, entity, record}`。record 是 raw KB JSON（含所有字段）。"
+            "record 保留历史声明。复用科研结论须传完整 conditions 并核对 current_use.allowed。"
+            "复算仅覆盖声明的数值、方向和样本量。"
         ),
         parameters_schema={
             "type": "object",
@@ -1435,6 +1527,7 @@ register_tool(
                 "kb_id": {"type": "string",
                     "description": "KB record id（如 'claim_abc123'）"},
                 "revision": {"type": "integer", "minimum": 0, "description": "历史修订；省略读取当前版本"},
+                "conditions": {"type": "object", "description": "当前任务的完整适用条件。省略时只供审阅。"},
                 "offset": {"type": "integer", "minimum": 0, "description": "大型记录分页的 next_offset"},
                 "limit": {"type": "integer", "minimum": 256, "maximum": 16000},
             },
@@ -1463,8 +1556,14 @@ async def _kb_overview(
                               "claims": {"by_type": {}, "by_status": {}},
                               "recent": {}}
 
+    from core.knowledge_retrieval import effective_views, is_current, judgment_label
+
+    claims = []
     for ent in _ENT:
-        records = state.list_kb(ent)
+        rows = state.list_kb(ent)
+        records = [r for r in effective_views(state, ent, rows) if is_current(r)]
+        if ent == "claims":
+            claims = records
         out["by_entity"][ent] = len(records)
         # 按 created_at 倒序取最近 recent_n
         try:
@@ -1479,6 +1578,7 @@ async def _kb_overview(
                 "id": r.get("id"),
                 "scope": r.get("scope"),
                 "created_at": r.get("created_at"),
+                "judgment": judgment_label(r),
                 "summary": (r.get("canonical_name")
                               or r.get("claim_text")
                               or r.get("title")
@@ -1487,7 +1587,6 @@ async def _kb_overview(
         out["recent"][ent] = recent
 
     # claims 详细分布
-    claims = state.list_kb("claims")
     type_counter = Counter(r.get("claim_type", "?") for r in claims)
     status_counter = Counter(r.get("status", "?") for r in claims)
     out["claims"]["by_type"] = {t: type_counter.get(t, 0) for t in CLAIM_TYPES
@@ -2520,7 +2619,9 @@ def _prereg_chunk_id(state: State, aid: str, version: int) -> str | None:
     return None
 
 
-async def _evidence_chunk_ids(state: State, evidence: Any) -> list[str]:
+async def _evidence_chunk_ids(
+    state: State, evidence: Any, *, file_pins=None, artifact_pins=None
+) -> list[str]:
     """research_state 行里的证据 → chunk id。artifact id 现场登记（与 write_claim
     的 sources 转换同一函数）；本来就是 chunk_/experiment_ 的原样保留；认不出的丢。"""
     from shared.lib.kb_schema import is_chunk_id, is_experiment_id
@@ -2533,10 +2634,25 @@ async def _evidence_chunk_ids(state: State, evidence: Any) -> list[str]:
         # 用 schema 自己的判据，不用前缀长相：artifact id `experiment_log__q1`
         # 也以 "experiment_" 开头，按前缀判会把它当成 KB experiment id 原样放行，
         # 然后在证据校验处被拒（实测第一版就栽在这）。
-        if is_chunk_id(sid) or is_experiment_id(sid):
+        if sid in (artifact_pins or {}):
+            from core.kb_file_evidence import pinned_artifact_record
+            pin = artifact_pins[sid]
+            if record := pinned_artifact_record(state, pin):
+                registered = register_artifact_record(state, pin["artifact_id"], record)
+                if registered.get("status") == "success":
+                    out.append(registered["chunk_id"])
+            continue
+        if sid in (file_pins or {}):
+            from core.kb_file_evidence import register_file_pin
+            if chunk_id := register_file_pin(state, file_pins[sid]):
+                out.append(chunk_id)
+            continue
+        if "__" not in sid and (is_chunk_id(sid) or is_experiment_id(sid)):
             out.append(sid)
             continue
-        if state.read_artifact(sid) is not None:
+        # Only legacy research states lacked an artifact pin inventory. Do
+        # not bind an unresolved reference to an artifact created later.
+        if artifact_pins is None and state.read_artifact(sid) is not None:
             reg = await _kb_register_artifact_as_chunk(state, artifact_id=sid)
             if reg.get("status") == "success" and reg.get("chunk_id"):
                 out.append(str(reg["chunk_id"]))
@@ -2561,7 +2677,8 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
     rows = (meta or {}).get("hypotheses") if isinstance(meta, dict) else None
     if not isinstance(rows, list) or not rows:
         return []
-    from core.research_state_reader import judgment_from_row, version_of
+    from core.research_state_reader import judgment_from_row, question_pins, version_of
+    from core.scientific_questions import NO_PREDICTION, prediction, substance
 
     version = version_of(research_state)
     if version < 1:
@@ -2602,21 +2719,42 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
             outcomes.append(outcome)
             state.append_transcript("kb_claim_projected", **outcome)
             continue
-        judgment = judgment_from_row(version, selector, row)
+        pins = question_pins(meta, row)
+        judgment = judgment_from_row(
+            version, selector, row, file_pins=pins.get("file_evidence_pins"),
+            artifact_pins=pins.get("artifact_evidence_pins"))
         previous = (existing or {}).get("research_judgment") or {}
         if previous.get("version", 0) > (version or 0):
             outcomes.append({**outcome, "action": "skipped", "reason": "newer_judgment"})
             continue
+        if existing and (
+            previous.get("version") == version or substance(previous) == substance(judgment)
+        ):
+            # The ledger-backed view enriches older versions on read. Replay
+            # must never register new chunks against a historical decision.
+            outcome.update(action="existing", claim_id=existing["id"], changed=False,
+                           landed_status=existing.get("status"))
+            if any(judgment.get(k) != v for k, v in substance(previous).items()):
+                outcome.update(action="skipped", reason="same_version_conflict")
+            outcomes.append(outcome)
+            state.append_transcript("kb_claim_projected", **outcome)
+            continue
         criteria = ("\n".join(item.describe() for item in q.closure) if bound else "") or str(row.get("falsification_criteria") or "")
+        evidence_ids = await _evidence_chunk_ids(
+            state, row.get("evidence"), file_pins=pins.get("file_evidence_pins"),
+            artifact_pins=pins.get("artifact_evidence_pins"))
         created = {"status": "success", "id": existing["id"], "created": False} if existing else await write_claim(
             state,
             claim_text=proposition,
             claim_type="hypothesis",
             hypothesis_id=qid,
             prereg_chunk_id=prereg_chunk if bound else None,
-            predicted_outcome=proposition,
+            # The legacy hypothesis schema requires a nonempty string.
+            # Never manufacture an independent forecast from the proposition.
+            predicted_outcome=prediction(row, proposition) or NO_PREDICTION,
+            scope_dimensions=judgment["scope_dimensions"],
             falsification_criteria_text=criteria,
-            sources=await _evidence_chunk_ids(state, row.get("evidence")),
+            sources=[sid for sid in evidence_ids if sid.startswith("chunk_")],
             orphan_reason=(
                 f"框架自 research_state v{version} 机械投影；概念锚由 curator 整合时补"
             ),
@@ -2637,20 +2775,15 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
         current = (state.get_kb_record("claims", claim_id) or {}).get("status")
         if verdict == "inconclusive" and current in {"validated", "provisional", "needs_review"}:
             target = "needs_review"
-        if previous == judgment:
-            outcome["landed_status"] = current
-            outcomes.append(outcome)
-            state.append_transcript("kb_claim_projected", **outcome)
-            continue
         if target is None:
             # The initial open opinion has no scientific status transition.
             state.update_lifecycle("claims", claim_id, research_judgment=judgment)
+            outcome["changed"] = substance(previous) != substance(judgment)
             outcome["landed_status"] = current
             outcomes.append(outcome)
             state.append_transcript("kb_claim_projected", **outcome)
             continue
 
-        evidence_ids = await _evidence_chunk_ids(state, row.get("evidence"))
         note = str(row.get("note") or "").strip()
         flipped = await _update_claim_status(
             state, claim_id=claim_id, new_status=target, hypothesis_id=qid,
@@ -2661,6 +2794,8 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
         if flipped.get("status") == "success":
             outcome["action"] = "flipped"
             outcome["landed_status"] = flipped.get("new_status")
+            outcome["changed"] = (substance(previous) != substance(judgment)
+                                  or current != outcome["landed_status"])
             changed_scope = previous and previous.get("scope_dimensions") != judgment["scope_dimensions"]
             if verdict in {"withdrawn", "inconclusive"} or changed_scope:
                 from core.kb_edges import propagate_refutation
@@ -2672,4 +2807,7 @@ async def project_research_state_to_kb(state: State, research_state: dict) -> li
                            landed_status=current)
         outcomes.append(outcome)
         state.append_transcript("kb_claim_projected", **outcome)
+    from core.daily_learning import capture_projection
+
+    capture_projection(state, outcomes)
     return outcomes

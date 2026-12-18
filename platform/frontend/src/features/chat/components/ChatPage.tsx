@@ -28,7 +28,9 @@ export function ChatPage({
   draft,
   setDraft,
   onSend,
-  onSteer,
+  onQueue,
+  stopIntent,
+  draftBlocked,
   running,
   queueing,
   composerQueue,
@@ -46,6 +48,7 @@ export function ChatPage({
   uploadingFiles,
   composerDisabled,
   composerDisabledReason,
+  renderMessageAction,
   renderMessageAccessory,
   bodyOwnedByAccessory,
   onStop,
@@ -59,7 +62,9 @@ export function ChatPage({
   draft: string;
   setDraft: (v: string) => void;
   onSend: () => void;
-  onSteer?: () => void;
+  onQueue?: () => void;
+  stopIntent?: boolean;
+  draftBlocked?: boolean;
   running: boolean;
   queueing: boolean;
   composerQueue?: ReactNode;
@@ -75,6 +80,7 @@ export function ChatPage({
   uploadingFiles?: boolean;
   composerDisabled?: boolean;
   composerDisabledReason?: string;
+  renderMessageAction?: (message: ChatMessage) => React.ReactNode;
   renderMessageAccessory?: (message: ChatMessage) => React.ReactNode;
   /** 这条消息的正文由它的 accessory 负责画 —— 别再画第二遍。 */
   bodyOwnedByAccessory?: (message: ChatMessage) => boolean;
@@ -130,6 +136,7 @@ export function ChatPage({
         artifacts={artifacts}
         onArtifactClick={onArtifactClick}
         onConceptClick={onConceptClick}
+        renderMessageAction={renderMessageAction}
         renderMessageAccessory={renderMessageAccessory}
         bodyOwnedByAccessory={bodyOwnedByAccessory}
       >
@@ -148,7 +155,9 @@ export function ChatPage({
           draft={draft}
           setDraft={setDraft}
           onSend={onSend}
-          onSteer={onSteer}
+          onQueue={onQueue}
+          stopIntent={stopIntent}
+          draftBlocked={draftBlocked}
           running={running}
           queueing={queueing}
           sending={sending}

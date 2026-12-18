@@ -16,6 +16,17 @@ REPO = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location("afs_package_publish_release", REPO / "scripts" / "package" / "publish_release.py")
 pr = importlib.util.module_from_spec(spec); spec.loader.exec_module(pr)
 
+SOURCE = "a" * 40
+CI_URL = f"https://h/api/v1/repos/wangd/harness-framework/commits/{SOURCE}/status"
+
+
+def green_ci():
+    return {
+        "sha": SOURCE,
+        "state": "success",
+        "statuses": [{"context": c, "status": "success"} for c in sorted(pr.RELEASE_CHECKS)],
+    }
+
 
 class _FakeForgejo:
     """记录每个请求；模拟 release 不存在 → 建 → 有一个同名旧资产。"""
@@ -25,6 +36,8 @@ class _FakeForgejo:
 
     def __call__(self, method, url, body, ctype):
         self.calls.append((method, url))
+        if method == "GET" and url.endswith(CI_URL.removeprefix("https://h")):
+            return 200, json.dumps(green_ci()).encode()
         if method == "GET" and url.endswith("/releases/tags/v1.2.3"):
             return 404, b"{}"
         if method == "POST" and url.endswith("/releases"):
@@ -42,11 +55,47 @@ class _FakeForgejo:
 @pytest.fixture
 def release_dir(tmp_path):
     d = tmp_path / "release"; d.mkdir()
-    (d / "manifest.json").write_text(json.dumps({"version": "1.2.3", "notes": "n"}))
+    (d / "manifest.json").write_text(json.dumps({
+        "version": "1.2.3", "notes": "n", "source_commit": SOURCE,
+    }))
     (d / "SHA256SUMS").write_bytes(b"abc  x.dmg\n")
     (d / "x.dmg").write_bytes(b"dmg")
     (d / "install.sh").write_text('#!/bin/sh\nDEFAULT_URL="__RELEASE_URL__"\nDEFAULT_DMG="x.dmg"\n')
     return d
+
+
+@pytest.mark.parametrize("case", [
+    "api_error", "missing_source", "wrong_sha", "empty", "partial", "pr_only",
+    "failure", "pending", "mixed", "cancelled",
+])
+def test_incomplete_ci_stops_before_any_release_write(release_dir, case):
+    fake = _FakeForgejo(b"abc  x.dmg\n")
+    ci = green_ci()
+    if case == "missing_source":
+        (release_dir / "manifest.json").write_text('{"version":"1.2.3"}')
+    elif case == "wrong_sha":
+        ci["sha"] = "b" * 40
+    elif case == "empty":
+        ci["statuses"] = []
+    elif case == "partial":
+        ci["statuses"].pop()
+    elif case == "pr_only":
+        for job in ci["statuses"]:
+            job["context"] = job["context"].replace("(push)", "(pull_request)")
+    elif case == "mixed":
+        ci["statuses"][0]["status"] = "failure"
+    elif case in {"failure", "pending", "cancelled"}:
+        ci["state"] = case
+
+    def request(method, url, body, ctype):
+        assert method == "GET", f"CI 没通过却尝试了 {method} {url}"
+        if url == CI_URL:
+            return (503, b"offline") if case == "api_error" else (200, json.dumps(ci).encode())
+        return fake(method, url, body, ctype)
+
+    with pytest.raises(SystemExit, match="source_commit|CI"):
+        pr.publish(release_dir, pr.Forgejo("https://h", "o/r", "t", request=request),
+                   "https://h", "o/r")
 
 
 def test_publish_builds_the_tag_from_the_manifest_and_points_install_sh_at_itself(release_dir) -> None:
@@ -54,6 +103,7 @@ def test_publish_builds_the_tag_from_the_manifest_and_points_install_sh_at_itsel
     api = pr.Forgejo("https://h", "o/r", "u:t", request=fake)
 
     result = pr.publish(release_dir, api, "https://h", "o/r")
+    assert ("GET", CI_URL) in fake.calls
 
     assert result["tag"] == "v1.2.3" and result["base"] == "https://h/o/r/releases/download/v1.2.3"
     baked = dict(fake.uploaded)["install.sh"].decode()

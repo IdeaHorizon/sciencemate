@@ -36,12 +36,23 @@ export default function UsageSettingsPage() {
           </section>
 
           <section className="settings-compact-section">
-            <div className="settings-compact-heading"><div><h2>{t({ zh: "近 365 天", en: "365-day activity" })}</h2><p>{t({ zh: "每格是一天，颜色越深 token 用得越多。", en: "Each square is one day; darker means more tokens." })}</p></div><small>{t({ zh: "最长连续 {count} 天", en: "{count} day longest streak" }, { count: usage.data.longest_streak })}</small></div>
+            <div className="settings-compact-heading">
+              <div>
+                <h2>{t({ zh: "近 365 天", en: "365-day activity" })}</h2>
+                <p>{t({ zh: "每格代表一天。蓝色越深，当天的 token 用量越多。", en: "Each square represents one day. Darker blue means more tokens." })}</p>
+              </div>
+              <small>{t({ zh: "最长连续 {count} 天", en: "{count} day longest streak" }, { count: usage.data.longest_streak })}</small>
+            </div>
             <div className="usage-heatmap-wrap">
               <div className="usage-heatmap" aria-label={t({ zh: "近 365 天 token 活动", en: "365-day token activity" })}>
                 {heatmap.map((day) => <span key={day.date} className={`level-${usageIntensity(day.total_tokens, heatmapMax)}`} title={t({ zh: "{date} · {tokens} token · {runs} 次执行", en: "{date} · {tokens} tokens · {runs} Runs" }, { date: day.date, tokens: day.total_tokens.toLocaleString(), runs: day.run_count })} />)}
               </div>
-              <div className="usage-legend"><span>{t({ zh: "少", en: "Less" })}</span>{[0, 1, 2, 3, 4].map((level) => <i key={level} className={`level-${level}`} />)}<span>{t({ zh: "多", en: "More" })}</span></div>
+              <div className="usage-legend">
+                <span className="usage-legend-zero"><i className="level-0" />{t({ zh: "0 token", en: "0 tokens" })}</span>
+                <span>{t({ zh: "少", en: "Less" })}</span>
+                {[1, 2, 3, 4].map((level) => <i key={level} className={`level-${level}`} />)}
+                <span>{t({ zh: "多", en: "More" })}</span>
+              </div>
             </div>
           </section>
 

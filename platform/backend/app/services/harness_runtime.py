@@ -6,7 +6,7 @@ import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 
-from app.config import settings
+from app.config import model_endpoint_limits_dir, settings
 from app.models.model_backend import ModelBackendConfig
 from app.services.model_backends import HARNESS_COMPATIBLE_PROVIDERS
 
@@ -76,6 +76,8 @@ def harness_subprocess_env(
     env = {key: value for key, value in os.environ.items() if key in names}
     if settings.harness_llm_max_concurrent is not None:
         env["HARNESS_LLM_MAX_CONCURRENT"] = settings.harness_llm_max_concurrent
+    if (limits_dir := model_endpoint_limits_dir()) is not None:
+        env["HARNESS_LLM_ENDPOINT_LIMITS_DIR"] = str(limits_dir)
     env.update(platform_env.system_env_passthrough())
     env.update(platform_env.utf8_mode_env())
     env["PYTHONPATH"] = str(root)

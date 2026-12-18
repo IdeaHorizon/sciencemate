@@ -37,11 +37,18 @@ test("the persistent header carries identity without a routine state badge", () 
   assert.doesNotMatch(persistent, /SessionAboutDrawer/);
 });
 
-test("研究进程 stays a persistent toggle", () => {
+test("执行过程 stays a persistent toggle", () => {
   // 右栏开关是常驻的例外：它是会话里最常用的一个动作，藏进菜单等于每次
   // 多两步。
   assert.match(persistent, /session-inspector-toggle/);
-  assert.match(persistent, /研究进程/);
+  assert.match(persistent, /执行过程/);
+});
+
+test("the top toolbar is the single entry to outputs in chat", () => {
+  const toolbar = source("../../projects/components/ProjectToolbar.tsx");
+  const composer = source("../components/SessionComposerBar.tsx");
+  assert.match(toolbar, /id: "outputs", label: \{ zh: "成果"/);
+  assert.doesNotMatch(composer, /onOpenOutputs|composer-chip--outputs/);
 });
 
 test("Take control is gone from the whole header", () => {
@@ -71,7 +78,7 @@ test("no action is rendered twice in the header", () => {
   // 曾经的 `session-mobile-action`：同一个功能在顶栏和菜单里各渲染一遍，
   // 靠 CSS 决定显示哪个。两份副本会各自演化。
   assert.doesNotMatch(header, /session-mobile-action/);
-  for (const label of ["归档会话", "研究进程"]) {
+  for (const label of ["归档会话", "执行过程"]) {
     const occurrences = header.split(label).length - 1;
     assert.equal(occurrences, 1, `${label} 在顶栏里应该只出现一次`);
   }
@@ -103,7 +110,7 @@ test("「停止执行」只在真停得掉的时候出现", () => {
 /**
  * 下面两条原来读 SessionWorkspace.tsx —— 那时候拖拽机械就长在会话页里。
  *
- * 右栏改成"研究进程只是其中一个 Tab"之后，这一百来行搬进了
+ * 右栏改成"执行过程只是其中一个 Tab"之后，这一百来行搬进了
  * `WorkspacePanelHost`（文件页也要同一栏，见该文件头注释）。要守的**不变量
  * 没变**：可拖、键盘可调、宽度记得住、存下来的值在挂载后才读。所以断言跟着
  * 实现走，钉住新的位置，而不是删掉。

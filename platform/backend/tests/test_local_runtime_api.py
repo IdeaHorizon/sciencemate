@@ -76,7 +76,11 @@ GROUP = "computational-science"
 
 def test_pause_status_distinguishes_human_input_from_permission() -> None:
     assert _pause_status({"question": "Choose scope"}) == "waiting_human"
-    assert _pause_status({"metadata": {"type": "highrisk_confirm"}}) == "waiting_permission"
+    from core.approvals import PERMISSION_TYPES
+
+    for kind in PERMISSION_TYPES:
+        assert _pause_status({"metadata": {"type": kind}}) == "waiting_permission"
+        assert _pause_status({"offer": {"kind": kind}}) == "waiting_permission"
 
 
 async def _initialize_manager_worktree(*, user: User, project_id: str, session_id: str) -> Path:
@@ -3503,7 +3507,10 @@ async def test_discussing_a_pause_keeps_the_reply_visible_and_the_original_card(
     monkeypatch.setattr(harness_session_manager, "paused_binding", lambda *_: binding)
     monkeypatch.setattr(harness_session_manager, "is_occupied", lambda *_: False)
 
+    monkeypatch.setattr(harness_session_manager, "paused_offer_id", lambda *_: "offer-live")
+
     async def answer(**kwargs):
+        assert kwargs["text_offer_id"] == "offer-live"
         assert kwargs["answer"] == "为什么建议修改？" and not kwargs.get("choice")
         return {
             "status": "paused", "dialogue_only": True, "_session_resumable": True,
@@ -3519,7 +3526,8 @@ async def test_discussing_a_pause_keeps_the_reply_visible_and_the_original_card(
     response = await client.post(
         f"/api/v1/chat/projects/{project_id}/stream", headers=_headers(token),
         json={
-            "answer": {"kind": "text", "text": "为什么建议修改？"}, "conversation_id": session_id,
+            "answer": {"kind": "text", "text": "为什么建议修改？", "offer_id": "offer-live"},
+            "conversation_id": session_id,
         },
     )
     assert response.status_code == 200 and "因为计量单位不一致" in response.text

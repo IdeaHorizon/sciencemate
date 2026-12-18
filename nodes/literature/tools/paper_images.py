@@ -10,12 +10,17 @@ import io
 import json
 import re
 import time
+from collections.abc import Callable
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import httpx
+from shared.contrib.literature_identity import normalize_doi
 from shared.contrib.paper_image_policy import (
-    challenge_page, image_bytes_rejection_reason, image_url_rejection_reason,
+    challenge_page, image_bytes_rejection_reason, image_record_rejection_reason,
+    image_url_rejection_reason, may_have_known_ui_image_size, springer_figure_doi,
 )
 
 IMAGE_SCHEMA_VERSION = 1
@@ -152,49 +157,213 @@ def _arxiv_id(paper: dict[str, Any]) -> str:
     return ""
 
 
-def _image_urls_from_html(html: str, base_url: str) -> list[str]:
-    """Prefer article metadata/figures; never choose an arbitrary site image."""
-    from html.parser import HTMLParser
-    from urllib.parse import urljoin
-    if challenge_page(html):
-        return []
+_VOID_TAGS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
+_RELATED_SECTION = re.compile(
+    r"(?:^|[\s_-])(?:recommend(?:ed|ations?)?|related[-_\s]*(?:articles?|papers?|content|items?|stories|"
+    r"reading|research|publications?|links?)|related(?=$|\s)|similar[-_\s]*(?:articles?|papers?|content)|"
+    r"further[-_\s]*reading|articles?[-_\s]*citing|cited[-_\s]*by|you[-_\s]*may[-_\s]*also[-_\s]*like)"
+    r"(?:$|[\s_-])", re.I,
+)
 
-    class Images(HTMLParser):
-        def __init__(self):
-            super().__init__(convert_charrefs=True)
-            self.figure_depth = 0
-            self.figures, self.metadata = [], []
+# Container identifiers describe site furniture. Do not inspect the paper's prose or captions.
+_SITE_PROMOTION = re.compile(
+    r"(?:^|[\s_-])(?:ads|ad[-_ ]*(?:slot|unit|container|block)|advertisements?|advertising|adverts?|sponsor[-_ ]*(?:logos?|strip|block)|"
+    r"(?:download[-_ ]*(?:the[-_ ]*)?app|app[-_ ]*download)|(?:site|page|masthead|promo|detail)[-_ ]*banner|"
+    r"(?:site|global)[-_ ]*(?:header|branding|masthead)|publisher[-_ ]*branding|"
+    r"(?:site|header|masthead)[-_ ]*logo|xsdlogotop|socialnet|social[-_ ]*(?:links|icons|wrapp?er)|"
+    r"customblock[-_ ]*issn|issn[-_ ]*(?:block|badge|barcode)|(?:article|citation)[-_ ]*metrics?[-_ ]*(?:badge|widget))"
+    r"(?:$|[\s_-])", re.I,
+)
+_SPONSOR_SECTION = re.compile(r"(?:^|[\s_-])(?:sponsors?|funders?|sponsorship)(?:$|[\s_-])", re.I)
 
-        def handle_starttag(self, tag, attrs):
-            attrs = dict(attrs)
-            if tag == "figure":
-                self.figure_depth += 1
-            if tag == "meta" and (attrs.get("property") or attrs.get("name")) in {
-                "og:image", "twitter:image", "citation_image",
-            }:
-                self.metadata.append(attrs.get("content") or "")
+_ARTICLE_FIGURE_CONTAINER = re.compile(
+    r"(?:^|[\s_-])(?:graphical[-_ ]*abstract|toc[-_ ]*(?:graphic|image)|abst[-_ ]toc)(?:$|[\s_-])", re.I,
+)
+
+
+def _site_furniture(stack: list[tuple[str, dict]]) -> bool:
+    inside_article = False
+    for tag, attrs in stack:
+        roles = (attrs.get("role") or "").lower().split()
+        if tag in {"nav", "footer", "template"} or set(roles).intersection({"navigation", "contentinfo", "banner"}):
+            return True
+        labels = " ".join(str(attrs.get(k) or "") for k in (
+            "class", "id", "aria-label", "data-test", "data-track-context",
+        ))
+        if _RELATED_SECTION.search(labels) or _SITE_PROMOTION.search(labels):
+            return True
+        inside_article = inside_article or tag == "article"
+        if (not inside_article or tag == "aside") and _SPONSOR_SECTION.search(labels):
+            return True
+    return False
+
+
+def _paper_doi(paper: dict[str, Any]) -> str:
+    value = paper.get("doi")
+    if not value and re.match(r"https?://(?:dx\.)?doi\.org/", str(paper.get("url") or ""), re.I):
+        value = paper["url"]
+    return normalize_doi(value)
+
+
+def _springer_full_figure(url: str) -> str:
+    if not springer_figure_doi(url):
+        return ""
+    parts = urlsplit(url)
+    path = re.sub(r"^/(?:lw\d+|m\d+|w\d+(?:h\d+)?)/", "/full/", parts.path)
+    return parts._replace(path=path).geturl() if path != parts.path else ""
+
+
+def _largest_srcset(value: str) -> str:
+    # A lone unqualified source is often just a WebP copy of the same preview.
+    if not value or "data:" in value.lower():
+        return ""
+    best_size, best_url = 0.0, ""
+    for entry in value.split(","):
+        fields = entry.split()
+        if len(fields) != 2 or not re.fullmatch(r"\d+(?:\.\d+)?[wx]", fields[1]):
+            continue
+        size = float(fields[1][:-1])
+        if size > best_size:
+            best_size, best_url = size, fields[0]
+    return best_url
+
+
+class _ArticleImages(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack: list[tuple[str, dict]] = []
+        self.figures, self.labelled, self.metadata, self.unscoped = [], [], [], []
+        self.doi = ""
+        self.is_ojs = False
+        self.site_images: set[str] = set()
+        self.last_metadata_image: dict[str, str] = {}
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        if tag == "picture":
+            attrs.pop("picture_variant", None)
+        if tag not in _VOID_TAGS:
+            self.stack.append((tag, attrs))
+        if tag == "source" and self.stack and self.stack[-1][0] == "picture":
+            candidate = _largest_srcset(attrs.get("srcset") or "")
+            if candidate:
+                self.stack[-1][1].setdefault("picture_variant", candidate)
+        if tag not in {"meta", "img"}:
+            return
+        if _site_furniture([*self.stack, (tag, attrs)]):
             if tag == "img":
-                url = attrs.get("data-src") or attrs.get("src") or ""
-                context = " ".join(str(attrs.get(k) or "") for k in ("alt", "id", "class", "title"))
-                if self.figure_depth or re.search(
-                    r"\bfig(?:ure)?[ ._-]*\d|graphical[ _-]*abstract|article[ _-]*image",
-                    context, re.I,
-                ) or re.search(r"(?:[/_.-])(?:fig(?:ure)?|gr|g)\d+", url, re.I):
-                    self.figures.append(url)
+                self.site_images.update(str(attrs[k]) for k in ("data-src", "src") if attrs.get(k))
+            return
+        tags = {ancestor for ancestor, _ in self.stack}
+        if tag == "meta":
+            key = (attrs.get("property") or attrs.get("name") or "").lower()
+            if key == "citation_doi" and "head" in tags and not self.doi:
+                self.doi = normalize_doi(attrs.get("content"))
+            content = attrs.get("content") or ""
+            if key == "generator" and "head" in tags and content.casefold().startswith("open journal systems"):
+                self.is_ojs = True
+            family = key.partition(":")[0]
+            if key in {"og:image", "og:image:url", "twitter:image", "citation_image"}:
+                self.last_metadata_image[family] = content
+                self.metadata.append((content, ""))
+            if key in {"og:image:alt", "twitter:image:alt"} and re.fullmatch(
+                r"(?:[\w.-]+\s+){0,4}(?:logo|favicon|icon)", content.strip(), re.I,
+            ):
+                self.site_images.add(self.last_metadata_image.get(family, ""))
+            return
+        src = attrs.get("data-src") or attrs.get("src") or ""
+        label = " ".join(str(attrs.get(k) or "") for k in ("alt", "id", "class", "title"))
+        labelled = re.search(r"\bfig(?:ure)?[ ._-]*\d|graphical[ _-]*abstract|article[ _-]*image", label, re.I)
+        if "figure" in tags or any(
+            _ARTICLE_FIGURE_CONTAINER.search(f"{a.get('id') or ''} {a.get('class') or ''}")
+            for _, a in self.stack
+        ):
+            group = self.figures
+        elif labelled or "/graphical-abstract/" in src.partition("?")[0].lower():
+            group = self.labelled
+        elif (attrs.get("data-uploadpic") or attrs.get("vsbhref")) and any(
+            {"trs_editor_view", "v_news_content"}.intersection((a.get("class") or "").lower().split())
+            for _, a in self.stack
+        ):
+            # Editor-uploaded attachments inside the news article, distinct from its site template.
+            group = self.labelled
+        elif re.search(r"[/_.-](?:fig(?:ure)?|gr|g)\d+", src, re.I):
+            group = self.unscoped
+        else:
+            return
+        variant = attrs.get("data-full-src") or attrs.get("data-large_image") or _largest_srcset(
+            attrs.get("data-srcset") or attrs.get("srcset") or ""
+        )
+        for ancestor, a in reversed(self.stack):
+            if variant:
+                break
+            if ancestor == "picture":
+                variant = a.get("picture_variant")
+            elif ancestor == "a" and re.search(r"\.(?:png|jpe?g|webp|gif)(?:[?#]|$)", a.get("href") or "", re.I):
+                variant = a["href"]
+        group.append((src, variant or ""))
 
-        def handle_endtag(self, tag):
-            if tag == "figure":
-                self.figure_depth = max(0, self.figure_depth - 1)
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
 
-    parser = Images()
+
+def _article_image_candidates(html: str, base_url: str, paper_doi: str = "") -> tuple[list[list[str]], str]:
+    """Each figure gets a high-resolution candidate and its own published fallback."""
+    if challenge_page(html):
+        return [], paper_doi
+    parser = _ArticleImages()
     parser.feed(html)
-    urls = []
-    for value in [*parser.figures, *parser.metadata]:
-        url = urljoin(base_url, value.strip())
-        if value and url.startswith(("http://", "https://")) \
-                and not image_url_rejection_reason(url) and "cover" not in url.lower():
-            urls.append(url)
-    return list(dict.fromkeys(urls))
+    paper_doi = paper_doi or parser.doi
+    if parser.is_ojs and (not parser.doi or parser.doi != paper_doi):
+        # A DOI may redirect to the journal index. Even an explicitly marked figure there
+        # can belong to a different article in the table of contents.
+        try:
+            route = urlsplit(base_url).path.rstrip("/").rsplit("/", 1)[-1].lower()
+        except ValueError:
+            return [], paper_doi
+        if route in {"", "index", "index.php"}:
+            return [], paper_doi
+
+    def resolve(value: str) -> str:
+        if not value:
+            return ""
+        try:
+            url = urljoin(base_url, value.strip())
+            parts = urlsplit(url)
+            if parts.scheme not in {"http", "https"} or not parts.hostname or "cover" in url.lower():
+                return ""
+            return "" if image_url_rejection_reason(url, paper_doi=paper_doi) else url
+        except ValueError:
+            return ""
+
+    groups = []
+    seen = set()
+    # Metadata often advertises the same site logo shown in the masthead or footer.
+    # A figure explicitly embedded in the paper can still use the same asset.
+    site_images = {resolve(src) for src in parser.site_images}
+    metadata = [entry for entry in parser.metadata if resolve(entry[0]) not in site_images]
+    for src, variant in [*parser.figures, *parser.labelled, *metadata, *parser.unscoped]:
+        url = resolve(src)
+        if not url:
+            continue
+        alt = resolve(variant)
+        # New variants must come from the article origin or the original figure's origin.
+        if alt and urlsplit(alt)[:2] not in {urlsplit(base_url)[:2], urlsplit(url)[:2]}:
+            alt = ""
+        variants = (_springer_full_figure(url), alt, url)
+        candidates = [v for v in dict.fromkeys(variants) if v and v not in seen]
+        if candidates:
+            groups.append(candidates)
+            seen.update(candidates)
+    return groups, paper_doi
+
+
+def _image_urls_from_html(html: str, base_url: str) -> list[str]:
+    groups, _ = _article_image_candidates(html, base_url)
+    return [url for group in groups for url in group]
 
 
 def _image_url_from_html(html: str, base_url: str) -> str:
@@ -228,17 +397,50 @@ def _response_failure_reason(response: httpx.Response) -> str:
     return ""
 
 
-def _verify_image_url_detailed(client: httpx.Client, url: str) -> tuple[bool, str]:
-    if reason := image_url_rejection_reason(url):
+def _probe_hash_rejection(response: httpx.Response, client: httpx.Client, reject_url: Callable[[str], str]) -> str:
+    if response.status_code != 206:
+        return image_bytes_rejection_reason(response.content)
+    content_range = re.fullmatch(r"bytes 0-\d+/(\d{1,15})", response.headers.get("content-range", ""), re.I)
+    if not content_range:
+        return ""
+    size = int(content_range[1])
+    if len(response.content) == size:
+        return image_bytes_rejection_reason(response.content)
+    # Size only determines whether to fetch the remainder. Legitimate figures
+    # of the same size are accepted unless their full bytes also match.
+    if len(response.content) > size or not may_have_known_ui_image_size(size):
+        return ""
+    with client.stream("GET", str(response.url), headers={"Range": f"bytes=0-{size - 1}"}) as full:
+        if reason := reject_url(str(full.url)):
+            return reason
+        if full.status_code not in {200, 206}:
+            return "image_verification_incomplete"
+        body = bytearray()
+        for chunk in full.iter_bytes(chunk_size=8192):
+            if len(body) + len(chunk) > size:
+                return ""  # The file cannot match the candidate size.
+            body.extend(chunk)
+        if len(body) != size:
+            return "image_verification_incomplete"
+        return image_bytes_rejection_reason(bytes(body))
+
+
+def _verify_image_url_detailed(client: httpx.Client, url: str, paper_doi: str = "", *,
+                               rejected_urls: dict[str, str] | None = None) -> tuple[bool, str]:
+    def reject_url(target: str) -> str:
+        return (rejected_urls or {}).get(target) or image_url_rejection_reason(target, paper_doi=paper_doi)
+
+    if reason := reject_url(url):
         return False, reason
     try:
         response = client.get(url, headers={"Range": "bytes=0-4095"})
+        reason = (reject_url(str(response.url)) or _response_failure_reason(response)
+                  or _probe_hash_rejection(response, client, reject_url))
+        return not bool(reason), reason
     except httpx.TimeoutException:
         return False, "network_timeout"
     except httpx.HTTPError:
         return False, "network_error"
-    reason = image_url_rejection_reason(str(response.url)) or _response_failure_reason(response)
-    return not bool(reason), reason
 
 
 def _verify_image_url(client: httpx.Client, url: str) -> bool:
@@ -253,6 +455,25 @@ def _cached_image_urls(output_dir: str) -> tuple[Path, dict[str, Any]]:
         return path, data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return path, {}
+
+
+def _rejected_archive_images(output_dir: str, paper: dict, cached: dict | None, doi: str) -> dict[str, str]:
+    records = [paper.get("image"), cached]
+    # The full-text path initializes a fresh image record before entering image lookup.
+    # Its on-disk article index still holds the provenance for the previous selection.
+    try:
+        prior = json.loads((Path(output_dir) / "index.json").read_text(encoding="utf-8"))
+        if isinstance(prior, dict):
+            records.append(prior.get("image"))
+    except (OSError, ValueError):
+        pass
+    rejected = {}
+    for record in records:
+        if isinstance(record, dict) and record.get("url"):
+            reason = image_record_rejection_reason(record, paper_doi=doi)
+            if reason:
+                rejected[str(record["url"])] = reason
+    return rejected
 
 
 def _publisher_page_candidates(paper: dict[str, Any], doi: str) -> list[tuple[str, str]]:
@@ -296,7 +517,9 @@ def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: fl
     cache_path, cache = _cached_image_urls(output_dir)
     cached = cache.get(identity)
     cached_url = str(cached.get("url", "")) if isinstance(cached, dict) else ""
-    cached_blocked = ("cover" in cached_url.lower() or image_url_rejection_reason(cached_url))
+    doi = _paper_doi(paper)
+    rejected = _rejected_archive_images(output_dir, paper, cached, doi)
+    cached_blocked = cached_url in rejected or "cover" in cached_url.lower()
     if cached_blocked:
         cache.pop(identity, None)
         cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -314,7 +537,6 @@ def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: fl
         for suffix in ("x1.png", "x2.png", "x3.png"):
             candidates.append((f"{html_url}/{suffix}", "arxiv_html"))
     # 已知出版商 CDN：只构造候选 URL，仍必须通过图片魔数/content-type 校验。
-    doi = str(paper.get("doi") or "").strip().lower()
     crossref_message: dict[str, Any] = {}
     if doi.startswith(("10.1016/", "10.3389/", "10.1007/", "10.1186/", "10.3390/")):
         try:
@@ -388,13 +610,13 @@ def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: fl
                         if challenge_page(html):
                             failure_reasons.append("captcha_or_anti_bot")
                             continue
-                        image_urls = _image_urls_from_html(html, str(response.url))
-                        if not image_urls:
+                        groups, owner = _article_image_candidates(html, str(response.url), doi)
+                        if not groups:
                             failure_reasons.append("no_image_metadata")
                             continue
                         image_url = ""
-                        for candidate in image_urls[:8]:
-                            verified, reason = _verify_image_url_detailed(client, candidate)
+                        for candidate in (variant for group in groups[:8] for variant in group):
+                            verified, reason = _verify_image_url_detailed(client, candidate, owner, rejected_urls=rejected)
                             if verified:
                                 image_url = candidate
                                 break
@@ -406,9 +628,13 @@ def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: fl
                         cache_path.parent.mkdir(parents=True, exist_ok=True)
                         cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
                         return result
-                    verified, reason = _verify_image_url_detailed(client, url)
-                    if not verified:
+                    for candidate in filter(None, (_springer_full_figure(url), url)):
+                        verified, reason = _verify_image_url_detailed(client, candidate, doi, rejected_urls=rejected)
+                        if verified:
+                            url = candidate
+                            break
                         failure_reasons.append(reason)
+                    else:
                         continue
                     result = {"status": "available", "url": url, "source": method, "method": "direct_url", "reason": ""}
                     cache[identity] = {"url": url, "source": method, "ts": time.time()}
@@ -441,14 +667,15 @@ def materialize_image_url(remote: dict[str, Any], output_dir: str, paper: dict[s
     url = str(remote.get("url") or "").strip()
     if not url:
         return {"status": "unavailable", "reason": "remote_url_missing", "url": url}
-    if reason := image_url_rejection_reason(url):
+    doi = _paper_doi(paper)
+    if reason := image_url_rejection_reason(url, paper_doi=doi):
         return {"status": "unavailable", "reason": reason, "url": url}
     identity = "|".join(str(paper.get(key) or "").strip().lower() for key in ("doi", "url", "title"))
     image_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
     try:
         with httpx.Client(follow_redirects=True, timeout=timeout, headers={"User-Agent": "harness-literature-image/1.0"}) as client:
             response = client.get(url)
-        reason = image_url_rejection_reason(str(response.url)) or image_bytes_rejection_reason(response.content)
+        reason = image_url_rejection_reason(str(response.url), paper_doi=doi) or image_bytes_rejection_reason(response.content)
         if reason:
             return {"status": "unavailable", "reason": reason, "url": url}
         if response.status_code >= 400 or not _is_image_response(response) or len(response.content) < 256:
@@ -463,6 +690,59 @@ def materialize_image_url(remote: dict[str, Any], output_dir: str, paper: dict[s
         return {"status": "available", "path": str(target.resolve()), "url": url, "source": remote.get("source", "remote"), "method": remote.get("method", ""), "sha256": digest, "bytes": len(response.content), "reason": ""}
     except Exception as exc:
         return {"status": "unavailable", "reason": f"download_failed:{type(exc).__name__}", "url": url}
+
+
+def captioned_pdf_bitmap(document, *, max_pages: int, min_width: int, min_height: int,
+                         max_page_fraction: float) -> bytes | None:
+    """Crop a displayed bitmap with its own nearby caption, preserving PDF masks and orientation."""
+    import fitz
+
+    best_score = None
+    best_region = None
+    for page_number in range(min(len(document), max_pages)):
+        page = document[page_number]
+        # Coordinates from text blocks and image info are unrotated PDF page coordinates.
+        bounds = page.rect * page.derotation_matrix
+        blocks = page.get_text("blocks", flags=0)
+        text_length = sum(len(block[4].strip()) for block in blocks)
+        captions = []
+        for block in blocks:
+            text = " ".join(block[4].split())
+            toc_graphic = text_length < 160 and text.lower() in {"table of contents", "toc graphic"}
+            label = re.match(r"^(?:fig(?:ure)?\.?\s*\d+[a-z]?|图\s*\d+|scheme\s+\d+)\b", text, re.I)
+            if label and re.match(
+                r"\s+(?:shows?|illustrates?|depicts?|demonstrates?|presents?|is|was)\b", text[label.end():], re.I,
+            ):
+                continue  # A body paragraph referring to a figure can also sit next to a bitmap.
+            if label or toc_graphic or text.lower().startswith("graphical abstract"):
+                captions.append((fitz.Rect(block[:4]), text))
+        if not captions:
+            continue
+        for info in page.get_image_info():
+            box = fitz.Rect(info["bbox"]) & bounds
+            width, height = info["width"], info["height"]
+            if (min(width, box.width) < min_width or min(height, box.height) < min_height
+                    or box.get_area() > bounds.get_area() * max_page_fraction):
+                continue
+            for caption_box, caption in captions:
+                x_overlap = min(box.x1, caption_box.x1) - max(box.x0, caption_box.x0)
+                gap = max(caption_box.y0 - box.y1, box.y0 - caption_box.y1)
+                if x_overlap < min(24, caption_box.width / 2) or gap < -4 or gap > 42:
+                    continue
+                caption_score, _ = _caption_score(caption, 0)
+                # Break ties by proximity and on-page size, retaining the first figure in a tie.
+                score = (caption_score, -max(gap, 0), box.get_area())
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_region = page_number, box, width, height
+
+    if best_region is None:
+        return None
+    page_number, box, width, height = best_region
+    page = document[page_number]
+    scale = min(width / box.width, height / box.height, 1600 / max(box.width, box.height))
+    pixmap = page.get_pixmap(clip=box * page.rotation_matrix, matrix=fitz.Matrix(scale, scale), alpha=False)
+    return pixmap.tobytes("png")
 
 
 def extract_representative_image(pdf_path: str, output_dir: str, paper: dict[str, Any], *, max_pages: int | None = None, min_score: int = 20, deadline: float | None = None, image_subdir: str = "images") -> dict[str, Any]:

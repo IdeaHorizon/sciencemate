@@ -35,13 +35,13 @@ from app.database import get_db
 from app.models.execution import SessionProjection
 from app.models.project import Project
 from app.models.user import User
+from app.services import refusals
 from app.services.instructions import (
     MAX_INSTRUCTION_LAYER_BYTES,
     PROJECT_FILENAME,
     personal_instruction_path,
     read_instruction_file,
     research_settings_instruction_path,
-    write_instruction_file,
 )
 from app.services.project_repository import (
     ProjectRepositoryError,
@@ -49,7 +49,6 @@ from app.services.project_repository import (
     run_in_repository_thread,
 )
 from app.services.sessions import require_capability
-from app.services import refusals
 from app.services.user_interface import Language, language_for, language_on_screen, said_of, say
 
 router = APIRouter()
@@ -67,19 +66,82 @@ def _payload(path, content: str) -> dict:
     return {"content": content, "path": str(path), "sha256": _digest(content)}
 
 
+class PersonalEdit(InstructionText):
+    expected: str | None = None
+
+
+class PersonalReview(BaseModel):
+    proposal_id: str
+    digest: str
+    accept: bool
+
+
+def _personal_inbox(user: User):
+    from app.services.harness_imports import harness_module
+    return harness_module("core.memory_preferences").Inbox(
+        personal_instruction_path(user.id), str(user.id)
+    )
+
+
+def _personal_view(inbox) -> dict:
+    content = read_instruction_file(inbox.profile)
+    pending = [{
+        "id": row["id"], "digest": row["digest"], "stale": row["stale"],
+        "section": row["extra"]["section"], "operation": row["extra"]["operation"],
+        "content": row["extra"]["new_content"], "reasoning": row["reasoning"],
+    } for row in inbox.pending()]
+    return {**_payload(inbox.profile, content), "pending": pending,
+            "revision": hashlib.sha256(content.encode()).hexdigest()}
+
+
 @router.get("/me/instructions")
 async def read_personal_instructions(user: User = Depends(get_current_user)) -> dict:
-    path = personal_instruction_path(user.id)
-    return _payload(path, read_instruction_file(path))
+    return _personal_view(_personal_inbox(user))
+
+
+def _personal_conflict(exc: ValueError, lang: Language) -> str:
+    if exc.args == ("instruction_too_long",):
+        return say({
+            "zh": "个人指令过长，请缩短后再保存。",
+            "en": "Personal instructions are too long. Shorten them and save again.",
+        }, lang)
+    if exc.args == ("stale_profile",):
+        return say({
+            "zh": "个人指令已更新，请刷新后核对最新内容。",
+            "en": "Personal instructions have changed. Refresh to check the latest version.",
+        }, lang)
+    return say({
+        "zh": "这条建议已不可用，请刷新后查看待确认的建议。",
+        "en": "This suggestion is no longer available. Refresh to see pending suggestions.",
+    }, lang)
 
 
 @router.put("/me/instructions")
 async def write_personal_instructions(
-    data: InstructionText, user: User = Depends(get_current_user)
+    data: PersonalEdit,
+    user: User = Depends(get_current_user),
+    lang: Language = Depends(language_on_screen),
 ) -> dict:
-    path = personal_instruction_path(user.id)
-    write_instruction_file(path, data.content, lang=language_for(user))
-    return _payload(path, data.content)
+    inbox = _personal_inbox(user)
+    try:
+        inbox.update(data.content, expected=data.expected)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=_personal_conflict(exc, lang)) from exc
+    return _personal_view(inbox)
+
+
+@router.post("/me/instructions/review")
+async def review_personal_instructions(
+    data: PersonalReview,
+    user: User = Depends(get_current_user),
+    lang: Language = Depends(language_on_screen),
+) -> dict:
+    inbox = _personal_inbox(user)
+    try:
+        inbox.resolve(data.proposal_id, data.digest, accept=data.accept)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=_personal_conflict(exc, lang)) from exc
+    return _personal_view(inbox)
 
 
 async def _ensure_repository(project: Project) -> str:
@@ -208,10 +270,15 @@ async def read_session_instructions(
         # 不是错误 —— 报空，别把整个端点变成 404。
         project_text = ""
 
-    owner = session.created_by_user_id or session.initiating_user_id or user.id
-    profile = read_instruction_file(personal_instruction_path(owner))
-    settings_text = read_instruction_file(research_settings_instruction_path(owner))
-    personal = "\n\n".join(part.strip() for part in (profile, settings_text) if part.strip())
+    # Project visibility grants no access to a worker owner's personal
+    # instructions. Preserve the client shape but reveal neither bytes nor
+    # their digest to another member, including for legacy, ownerless sessions.
+    owner = session.initiating_user_id or session.created_by_user_id
+    personal = ""
+    if owner and owner == user.id:
+        profile = read_instruction_file(personal_instruction_path(owner))
+        settings_text = read_instruction_file(research_settings_instruction_path(owner))
+        personal = "\n\n".join(part.strip() for part in (profile, settings_text) if part.strip())
     return {
         "sessionId": session_id,
         "layers": {

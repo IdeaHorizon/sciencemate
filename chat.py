@@ -1610,6 +1610,7 @@ async def _run_one_turn_raw(state: State, harness,
     # 这个 orchestrator state 就永久废了。平台入口也直接调用本函数，因此取消
     # 清理必须位于 REPL 与平台共用的原始轮次边界，而不能只放在 REPL 包装层。
 
+    state._research_dispatched = False
     state.hook_state.pop("coordinator_turn", None)
     state.hook_state.pop("scheduled_observation", None)
     state.hook_state.pop("continuous_check_in_s", None)
@@ -1654,7 +1655,40 @@ async def _run_one_turn_raw(state: State, harness,
         return await run_loop(harness, state, messages, llm)
     user_text = _preprocess_user_input(state, messages, user_text)
     messages.append(LLMMessage(role="user", content=user_text))
-    return await run_loop(harness, state, messages, llm)
+    result = await run_loop(harness, state, messages, llm)
+    if state.project_root is not None and _research_dispatch(result):
+        # Shared by interactive CLI, task-file CLI and the App Server. A real
+        # research turn can resume a backlog even when it deposited nothing.
+        from core.learning_review import kick
+        state._research_dispatched = True
+        kick(state, llm)
+    return result
+
+
+def _research_dispatch(result):
+    """Only successful, non-maintenance research dispatches in this turn count."""
+    if getattr(result, "status", None) != "completed" or getattr(result, "terminal_kind", "") == "cancelled":
+        return False
+    for call in getattr(result, "tool_calls", ()) or ():
+        if not isinstance(call, dict):
+            continue
+        args, value = call.get("args"), call.get("result")
+        if not isinstance(args, dict) or not isinstance(value, dict):
+            continue
+        if call.get("name") == "run_node":
+            pairs = [(args, value)]
+        elif call.get("name") == "run_nodes_parallel":
+            if not isinstance(args.get("jobs"), list) or not isinstance(value.get("results"), list):
+                continue
+            pairs = zip(args["jobs"], value["results"])
+        else:
+            continue
+        for job, response in pairs:
+            if (isinstance(job, dict) and isinstance(response, dict) and not job.get("read_only")
+                    and job.get("node_type") and not str(job["node_type"]).startswith("_")
+                    and response.get("status") in ("success", "completed", "queued")):
+                return True
+    return False
 
 
 async def _post_loop_reply(result, harness, state: State, messages, llm,
@@ -1821,7 +1855,8 @@ async def _run_dreaming_background(state: State, llm: LLMClient,
     execute_node，与"子节点用各自新建的 LLMClient"的设计说明矛盾 —— curator 的
     token 会串到用户屏幕上，跟用户正在进行的对话交织。现在真的拿一个干净实例。
     """
-    from core.dreaming_scheduler import clear_pending
+    from core.dreaming_scheduler import clear_pending, pending_snapshot, should_run_dreaming
+    from core.review_receipts import complete, scope_key
     from core.executor import execute_node
 
     def _notify_model(fact: str) -> None:
@@ -1839,6 +1874,15 @@ async def _run_dreaming_background(state: State, llm: LLMClient,
         })
 
     try:
+        if (os.getenv("HARNESS_AUTO_DREAMING") != "1" or not getattr(state, "_research_dispatched", False)
+                or getattr(state, "_dreaming_skipped", False)):
+            return
+        state._dreaming_snapshot = await asyncio.to_thread(pending_snapshot, project_id)
+        due, _ = await asyncio.to_thread(should_run_dreaming, project_id, state=state)
+        if not due or getattr(state, "_dreaming_skipped", False):
+            return
+        state._dreaming_attempted = True
+        started_in = scope_key(state)
         summary = await execute_node(
             node_type="_curator",
             state_dir=state.root.parent,
@@ -1851,26 +1895,22 @@ async def _run_dreaming_background(state: State, llm: LLMClient,
         )
         status = summary.get("status", "?")
         turns = summary.get("turns", 0)
-        if status == "completed":
+        if getattr(state, "_dreaming_skipped", False):
+            return
+        if complete(summary) and started_in == summary.get("review_scope") == scope_key(state):
+            await asyncio.to_thread(clear_pending, project_id, expected=state._dreaming_snapshot)
             _notify_model(f"后台 dreaming（KB 整理）已完成，跑了 {turns} turns。")
             _print_speaker("后台 dreaming",
                             f"💤 记忆整理完毕（{turns} turns）。新 proposal 在对话里说"
                             f"「看看待审 proposals」即可查看。" + _dim("（后台任务，不影响当前对话）"))
         else:
-            _notify_model(f"后台 dreaming 结束，status={status}（{turns} turns）。")
+            _notify_model(f"后台任务结束，未确认完整复审，status={status}（{turns} turns）。")
             _print_speaker("后台 dreaming",
                             f"💤 跑完 status={status}（{turns} turns），"
                             f"详情 {summary.get('state_dir')}")
     except Exception as e:
         _notify_model(f"后台 dreaming 失败（{type(e).__name__}），本次未整理 KB。")
         _print_speaker("后台 dreaming", f"失败 {type(e).__name__}: {e}")
-    finally:
-        # 无论成败都清 pending（避免每次启动都重跑同一次失败）
-        try:
-            clear_pending(project_id)
-        except Exception:
-            pass
-        # 提示符由 _print_speaker → _emit_above_prompt 已重画，无需再补打。
 
 
 #: 带进待命轮的对话尾巴长度（条）。给足语境，又不至于顶爆窗口。

@@ -43,6 +43,7 @@ async def test_worker_translates_beyond_first_page_and_cooldown_does_not_block_o
     monkeypatch.setattr(translation.settings, "feed_translation_concurrency", 1)
     worker = translation.FeedTranslationWorker()
     assert await worker.run_once() == 3
+    assert translate.call_args.kwargs["background"] is True
     assert [p.key for p in translate.call_args.args[0].papers] == ["21", "22", "23"]
     assert view.call_args.kwargs["limit"] > 30
     assert await worker.run_once() == 3

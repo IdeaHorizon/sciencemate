@@ -19,6 +19,41 @@ import time
 REPO = Path(os.environ.get("HARNESS_EVALUATION_REPO", Path(__file__).resolve().parents[2]))
 
 
+def event_counts(events):
+    """Count observations. A request, a delivery and a verification differ."""
+    from collections import Counter
+
+    metrics = dict.fromkeys((
+        "context_compaction", "context_compacted", "run_resumed_after_interruption",
+        "memory_note", "memory_delta_injected", "tool_call", "human_input_requested",
+        "skill_exposed", "skill_loaded", "skill_proposed", "decision_frozen",
+        "learning_retrieved", "review_returned",
+    ), 0)
+    counts = Counter(metrics)
+    for row in events:
+        kind = row.get("event")
+        if kind in metrics or kind == "memory_note_written":
+            counts[kind] += 1
+        if kind != "tool_call":
+            continue
+        name = row.get("name")
+        args = row.get("args")
+        args = args if isinstance(args, dict) else {}
+        if name in ("list_skills", "load_skill", "propose_skill_from_memory"):
+            counts["call." + name] += 1
+        if name == "record_skill_usage" or (
+            name == "skill_admin" and args.get("action") == "record_use"
+        ):
+            counts["call.skill_self_report"] += 1
+        if name == "propose" and args.get("proposal_type") == "skill_candidate":
+            counts["call.skill_candidate"] += 1
+    # Keep the existing public metric across event name changes. Both old and
+    # current names describe receipts, not the number of distinct new entries.
+    counts["legacy_memory_note_written"] = counts["memory_note_written"]
+    counts["memory_note_written"] += counts["memory_note"]
+    return dict(counts)
+
+
 def confine_public_file_tool(original, workspace, evidence_access, name):
     """Add a public-data fence without changing native path anchoring or arguments."""
     from core.project_workspace import resolve_tool_path
@@ -818,18 +853,7 @@ async def worker(args):
             "total_tokens": sum(c["usage"].get("total_tokens", 0) for c in usage),
             "wall_seconds": time.monotonic() - started,
             "evidence_access": evidence_access,
-            "events": {
-                name: sum(e.get("event") == name for e in events)
-                for name in (
-                    "context_compaction",
-                    "context_compacted",
-                    "run_resumed_after_interruption",
-                    "memory_note_written",
-                    "memory_delta_injected",
-                    "tool_call",
-                    "human_input_requested",
-                )
-            },
+            "events": event_counts(events),
             "observed_human_pause_requests": sum(s["status"] == "paused" for s in stage_outputs),
             "human_restatement_burden": "prose review pending; zero tool pauses is not proof of zero burden",
             "memory_file_exists": (workspace / "MEMORY.md").exists(),

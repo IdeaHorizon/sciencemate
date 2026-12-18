@@ -153,3 +153,15 @@ async def test_a_refused_dispatch_hands_the_pause_back() -> None:
         )
     assert session.paused is True
     assert session.pause_id == "chatcmpl-tool-1" and session.offer_id == "run1:p1:o1"
+
+
+@pytest.mark.asyncio
+async def test_bound_text_is_checked_after_waiting_and_sent_as_text_to_the_worker() -> None:
+    session, sent = _session(rpc_result={"status": "completed"})
+    kwargs = dict(binding=_binding(), answer="同意", on_progress=_noop, on_protocol_event=_noop)
+    with pytest.raises(HarnessAnswerSupersededError):
+        await session.answer(text_offer_id="changed-during-dispatch", **kwargs)
+    assert sent == [] and session.paused
+    await session.answer(text_offer_id=session.offer_id, **kwargs)
+    assert sent[0]["text_offer_id"] == "run1:p1:o1"
+    assert sent[0]["answer"] == "同意" and "choice" not in sent[0]

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, SecretStr, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,6 +49,7 @@ class ConnectionInput(BaseModel):
     passphrase: SecretStr | None = None
     fingerprint: str | None = Field(default=None, max_length=200)
     remember_secret: bool = False
+    use_saved_secret: bool = False
     server_id: str | None = None
 
     @field_validator("name", "host", "username", "identity_file")
@@ -83,17 +84,39 @@ class ConnectionInput(BaseModel):
 
 
 @runtime_router.get("/remote-runtime")
-async def describe_runtime() -> dict:
+async def describe_runtime(request: Request, db: AsyncSession = Depends(get_db)) -> dict:
     from app.models.project import OperationMode
     from app.version import installed_version
 
     return {
         "protocol": store.PROTOCOL,
         "personal": bool(settings.remote_runtime_token),
+        "update_idle": await request.state.runtime_updates.idle(db)
+        if settings.remote_runtime_token else None,
         "version": installed_version(),
         "operation_modes": [mode.value for mode in OperationMode],
         "capabilities": ["desktop_model_defaults", "desktop_model_catalog"],
     }
+
+
+class PrepareUpdate(BaseModel):
+    expected_version: str
+
+
+@runtime_router.post("/remote-runtime/prepare-update")
+async def prepare_update(
+    request: Request, data: PrepareUpdate, db: AsyncSession = Depends(get_db)
+) -> dict:
+    """The installer requests the switch only after the new release is staged."""
+    from app.version import installed_version
+
+    if not settings.remote_runtime_token:
+        raise HTTPException(403, "Only available on a personal SSH runtime.")
+    if not data.expected_version or installed_version() != data.expected_version:
+        raise HTTPException(409, "The server version has changed.")
+    if not await request.state.runtime_updates.idle(db, reserve=True):
+        raise HTTPException(423, "The server is busy.")
+    return {"ready": True}
 
 
 @runtime_router.post("/remote-runtime/models")
@@ -113,7 +136,9 @@ async def inherit_desktop_models(data: DesktopModels, user: User = Depends(get_c
 async def list_connections() -> dict:
     return {
         "items": [
-            {**item, "connected": tunnels.connected(item["id"])} for item in store.all_servers()
+            {**item, "connected": tunnels.connected(item["id"]),
+             "remember_secret": bool(await asyncio.to_thread(store.saved_login, item))}
+            for item in store.all_servers()
         ]
     }
 
@@ -152,24 +177,38 @@ async def connect_server(
         )
     # Existing connections keep their pinned identity; editing a fingerprint cannot replace it.
     record = {
-        **data.model_dump(exclude={"password", "passphrase", "remember_secret", "server_id"}),
+        **data.model_dump(exclude={
+            "password", "passphrase", "remember_secret", "use_saved_secret", "server_id",
+        }),
         "id": existing["id"] if existing else store.PREFIX + str(uuid4()),
     }
     if existing:
         if any(record[key] != existing[key] for key in ("host", "username", "port")):
             raise HTTPException(409, "Create a separate connection for a different server.")
         record["fingerprint"] = existing["fingerprint"]
-    credentials = {
-        key: value.get_secret_value()
-        for key in ("password", "passphrase")
-        if (value := getattr(data, key)) is not None
-    }
+    if data.auth_method != "key":
+        record["identity_file"] = ""
+    key = {"password": "password", "key": "passphrase"}.get(data.auth_method)
+    credentials = {}
+    if key and (value := getattr(data, key)) and value.get_secret_value():
+        credentials[key] = value.get_secret_value()
+    elif data.use_saved_secret:
+        # Never reuse a secret based on an alias match or a changed identity.
+        if (data.server_id and existing and existing["auth_method"] == data.auth_method
+                and (data.auth_method != "key"
+                     or existing.get("identity_file") == data.identity_file)):
+            credentials = await asyncio.to_thread(store.saved_login, existing)
+        if not credentials:
+            raise HTTPException(409, say({
+                "zh": "保存的凭据已不可用，请重新输入密码或密钥口令。",
+                "en": "Saved credentials are unavailable. Enter the password or passphrase again.",
+            }, lang))
     return _start_install(record, credentials, lang, remember_secret=data.remember_secret)
 
 
 def _connection_error(exc: ThereIsNoSuchHomeError, lang: Language) -> HTTPException:
     # A remote login can expire independently. A desktop 401 clears the user's whole session.
-    return HTTPException(409 if exc.status == 401 else exc.status, exc.said_in(lang))
+    return HTTPException(exc.desktop_status, exc.said_in(lang))
 
 
 @router.get("/{server_id}/version")
@@ -199,6 +238,7 @@ async def runtime_version(server_id: str, lang: Language = Depends(language_on_s
 class RuntimeUpdate(BaseModel):
     remote_version: str
     desktop_version: str
+    automatic: bool = False
 
 
 @router.post("/{server_id}/update", status_code=202)
@@ -218,9 +258,18 @@ async def update_runtime(
     record = store.get(server_id)
     if not record or record.get("enabled") is False:
         raise HTTPException(409, say({"zh": "服务器已断开。", "en": "Server disconnected."}, lang))
+    # An older runtime cannot close admission at the switch. Its original
+    # manual update remains available, but it must never be auto-restarted.
+    guard = data.automatic or versions["update_idle"] is not None
+    if guard and versions["update_idle"] is not True:
+        raise HTTPException(423 if versions["update_idle"] is False else 409, say({
+            "zh": "服务器忙碌或无法确认空闲，请稍后再试。",
+            "en": "The server is busy or idle status is unavailable. Try again later.",
+        }, lang))
     return _start_install(
         record, store.credentials_for(server_id), lang,
         remember_secret=None, target_version=data.desktop_version,
+        expected_version=data.remote_version if guard else None,
     )
 
 
@@ -235,6 +284,7 @@ def _require_idle(server_id: str, lang: Language) -> None:
 def _start_install(
     record: dict, credentials: dict, lang: Language, *,
     remember_secret: bool | None, target_version: str | None = None,
+    expected_version: str | None = None,
 ) -> dict:
     _require_idle(record["id"], lang)
     operation_id = str(uuid4())
@@ -254,7 +304,8 @@ def _start_install(
     async def install():
         try:
             installed, secrets = await provision(
-                record, credentials, target_version=target_version, on_progress=progress
+                record, credentials, target_version=target_version, on_progress=progress,
+                expected_version=expected_version,
             )
             await tunnels.disconnect(installed["id"])
             operation["phase"] = "checking"
@@ -280,11 +331,16 @@ def _start_install(
                 operation["model_inheritance"] = await ensure_desktop_defaults(
                     installed["id"], force=True
                 )
-            operation.update(phase="ready", server={**installed, "connected": True})
+            operation.update(phase="ready", server={
+                **installed, "connected": True,
+                "remember_secret": bool(await asyncio.to_thread(store.saved_login, installed)),
+            })
         except HostKeyRequiredError as exc:
             operation.update(phase="host_key", fingerprint=exc.fingerprint, error=exc.said_in(lang))
         except ThereIsNoSuchHomeError as exc:
             operation.update(phase="failed", error=exc.said_in(lang))
+            if expected_version and exc.status == 423:
+                operation["busy"] = True
         except Exception:
             # Do not expose connection-library errors or remote output containing secrets.
             operation.update(
@@ -368,7 +424,7 @@ async def disconnect_server(server_id: str, lang: Language = Depends(language_on
         store.set_enabled(server_id, False)
         await tunnels.disconnect(server_id)
     except ThereIsNoSuchHomeError as exc:
-        raise HTTPException(exc.status, exc.said_in(lang)) from exc
+        raise _connection_error(exc, lang) from exc
 
 
 @router.delete("/{server_id}", status_code=204)
@@ -377,4 +433,4 @@ async def remove_server(server_id: str, lang: Language = Depends(language_on_scr
     try:
         await store.forget(server_id)
     except ThereIsNoSuchHomeError as exc:
-        raise HTTPException(exc.status, exc.said_in(lang)) from exc
+        raise _connection_error(exc, lang) from exc

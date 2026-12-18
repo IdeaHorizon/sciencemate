@@ -64,6 +64,7 @@ export function useSessionMessages(projectId: string, sessionId: string, mode: S
   return useQuery({
     queryKey: qk.sessionMessages(projectId, sessionId, mode),
     queryFn: () => listSessionMessages(projectId, sessionId, lang, mode),
+    refetchOnWindowFocus: mode === "api" ? "always" : false,
     refetchInterval: (q) => mode === "api" && q.state.data?.some(message =>
       ["queued", "recorded", "delivered", "awaiting_read", "processing"].includes(message.inputStatus ?? "")
     ) ? 2_000 : false,

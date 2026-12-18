@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import os
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from functools import lru_cache
@@ -43,32 +44,69 @@ SUPPORTED_ENTITIES = ("claims", "concepts")
 
 # ── 路径 helper ────────────────────────────────────────────────────────────
 
-def _scope_embeddings_dir(scope: str, project_id: str | None = None) -> Path:
+@dataclass(frozen=True)
+class ProjectIndex:
+    """Explicit source identity for managed workspaces. Never use a global active branch."""
+
+    project_id: str
+    knowledge_root: Path
+
+    @property
+    def cache_key(self) -> str:
+        return hashlib.sha256(os.fsencode(self.knowledge_root.resolve())).hexdigest()
+
+
+def project_index(state) -> ProjectIndex | str | None:
+    project_id = getattr(state, "project_id", None)
+    if not project_id:
+        return None
+    worktree = getattr(state, "project_worktree", None)
+    if worktree and (Path(worktree) / ".research/workspace.json").is_file():
+        return ProjectIndex(project_id, Path(worktree) / ".research/knowledge")
+    return project_id
+
+
+def _source_root(scope: str, project_id: ProjectIndex | str | None) -> Path:
+    if scope == "org":
+        return _paths_org_root()
+    if isinstance(project_id, ProjectIndex):
+        return project_id.knowledge_root
+    base = _paths_project_dir(project_id)
+    if base is None:
+        raise ValueError(f"project_id={project_id!r} invalid")
+    return base
+
+
+def _scope_embeddings_dir(scope: str, project_id: ProjectIndex | str | None = None) -> Path:
     """`<scope_root>/kb_embeddings/` —— org 或某 project。"""
     if scope == "org":
         base = _paths_org_root()
     elif scope == "project":
         if not project_id:
             raise ValueError("project scope 要 project_id")
-        base = _paths_project_dir(project_id)
+        project = project_id.project_id if isinstance(project_id, ProjectIndex) else project_id
+        base = _paths_project_dir(project)
         if base is None:
             raise ValueError(f"project_id={project_id!r} 路径无效")
     else:
         raise ValueError(f"scope must be 'org' or 'project', got {scope!r}")
     d = base / "kb_embeddings"
+    if scope == "project" and isinstance(project_id, ProjectIndex):
+        # Keep replaceable caches out of checkpointed .research/knowledge.
+        d = d / "workspaces" / project_id.cache_key
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def _manifest_path(scope: str, project_id: str | None = None) -> Path:
+def _manifest_path(scope: str, project_id: ProjectIndex | str | None = None) -> Path:
     return _scope_embeddings_dir(scope, project_id) / "manifest.json"
 
 
-def _vectors_path(entity: str, scope: str, project_id: str | None = None) -> Path:
+def _vectors_path(entity: str, scope: str, project_id: ProjectIndex | str | None = None) -> Path:
     return _scope_embeddings_dir(scope, project_id) / f"{entity}.vectors.npy"
 
 
-def _ids_path(entity: str, scope: str, project_id: str | None = None) -> Path:
+def _ids_path(entity: str, scope: str, project_id: ProjectIndex | str | None = None) -> Path:
     return _scope_embeddings_dir(scope, project_id) / f"{entity}.ids.json"
 
 
@@ -83,7 +121,7 @@ def _file_lock(path: Path):
 
 # ── Manifest read / write ──────────────────────────────────────────────────
 
-def read_manifest(scope: str, project_id: str | None = None) -> dict | None:
+def read_manifest(scope: str, project_id: ProjectIndex | str | None = None) -> dict | None:
     p = _manifest_path(scope, project_id)
     if not p.exists():
         return None
@@ -96,7 +134,7 @@ def read_manifest(scope: str, project_id: str | None = None) -> dict | None:
 
 
 def write_manifest(manifest: dict, scope: str,
-                    project_id: str | None = None) -> None:
+                    project_id: ProjectIndex | str | None = None) -> None:
     p = _manifest_path(scope, project_id)
     tmp = p.with_suffix(p.suffix + ".tmp")
     tmp.write_text(
@@ -115,7 +153,7 @@ def expected_signature(client: EmbeddingClient | None = None) -> str:
     return f"{c.model_id}+{template_signature()}"
 
 
-def should_rebuild(scope: str, project_id: str | None = None,
+def should_rebuild(scope: str, project_id: ProjectIndex | str | None = None,
                     client: EmbeddingClient | None = None, *, check_source: bool = True) -> bool:
     with _file_lock(_vectors_path("claims", scope, project_id)):
         return _should_rebuild_unlocked(scope, project_id, client, check_source=check_source)
@@ -142,6 +180,8 @@ def _should_rebuild_unlocked(scope, project_id=None, client=None, *, check_sourc
             vectors, ids = _load_index_unlocked(entity, scope, project_id)
             if len(ids) != m.get("entities", {}).get(entity, {}).get("count"):
                 return True
+            if check_source and set(ids) != set((m.get("record_fingerprints") or {}).get(entity, {})):
+                return True
             if vectors.ndim != 2 or vectors.shape[1] != m.get("dim"):
                 return True
         except (OSError, ValueError, TypeError, KeyError):
@@ -150,14 +190,16 @@ def _should_rebuild_unlocked(scope, project_id=None, client=None, *, check_sourc
 
 
 def _source_fingerprints(scope, project_id=None):
-    base = _paths_org_root() if scope == "org" else _paths_project_dir(project_id)
+    base = _source_root(scope, project_id)
     result = {}
     for entity in SUPPORTED_ENTITIES:
         path = base / f"kb_{entity}.jsonl"
         result[entity] = _embedding_source_digest(str(path), entity, _file_digest(path)) if path.exists() else None
     if scope == "project":
-        dependency = _paths_org_root() / "kb_concepts.jsonl"
-        result["org_concepts"] = _embedding_source_digest(str(dependency), "concepts", _file_digest(dependency)) if dependency.exists() else None
+        for entity in SUPPORTED_ENTITIES:
+            dependency = _paths_org_root() / f"kb_{entity}.jsonl"
+            result[f"org_{entity}"] = (_embedding_source_digest(str(dependency), entity, _file_digest(dependency))
+                                       if dependency.exists() else None)
     return result
 
 
@@ -192,13 +234,13 @@ def _index_fingerprint(entity, scope, project_id=None):
 # ── Vectors + ids 读写 ────────────────────────────────────────────────────
 
 def load_index(entity: str, scope: str,
-                project_id: str | None = None) -> tuple[np.ndarray, list[str]]:
+                project_id: ProjectIndex | str | None = None) -> tuple[np.ndarray, list[str]]:
     with _file_lock(_vectors_path(entity, scope, project_id)):
         return _load_index_unlocked(entity, scope, project_id)
 
 
 def _load_index_unlocked(entity: str, scope: str,
-                         project_id: str | None = None) -> tuple[np.ndarray, list[str]]:
+                         project_id: ProjectIndex | str | None = None) -> tuple[np.ndarray, list[str]]:
     """读 (vectors, ids)。空索引返 ((0, dim) ndarray, [])。
 
     dim 来自 manifest（若 vectors.npy 也存在则 prefer 它）。
@@ -241,7 +283,7 @@ def _load_index_unlocked(entity: str, scope: str,
 
 
 def _save_index_unlocked(entity: str, vectors: np.ndarray, ids: list[str],
-                           scope: str, project_id: str | None = None) -> None:
+                           scope: str, project_id: ProjectIndex | str | None = None) -> None:
     """内部：原子写 vectors + ids，**不加锁**（caller 必须已持锁）。"""
     if entity not in SUPPORTED_ENTITIES:
         raise ValueError(f"entity={entity!r} 不支持")
@@ -265,14 +307,14 @@ def _save_index_unlocked(entity: str, vectors: np.ndarray, ids: list[str],
 
 
 def save_index(entity: str, vectors: np.ndarray, ids: list[str],
-                scope: str, project_id: str | None = None) -> None:
+                scope: str, project_id: ProjectIndex | str | None = None) -> None:
     """原子写 vectors + ids（含锁）。无并发 caller 调这个。"""
     with _file_lock(_vectors_path(entity, scope, project_id)):
         _save_index_unlocked(entity, vectors, ids, scope, project_id)
 
 
 def append_one(entity: str, kb_id: str, vector: np.ndarray,
-                scope: str, project_id: str | None = None, *,
+                scope: str, project_id: ProjectIndex | str | None = None, *,
                 embedding_text: str | None = None, expected_record: dict | None = None,
                 expected_source: dict | None = None) -> None:
     """追加一个 entity 到索引。已存在 id → 替换那行。
@@ -285,7 +327,7 @@ def append_one(entity: str, kb_id: str, vector: np.ndarray,
         if expected_source is not None and expected_source != _source_fingerprints(scope, project_id):
             return  # A newer source committed while this embedding was computed.
         if expected_record is not None:
-            base = _paths_org_root() if scope == "org" else _paths_project_dir(project_id)
+            base = _source_root(scope, project_id)
             records = _read_source(base / f"kb_{entity}.jsonl")
             current = next((r for r in records if r.get("id") == kb_id), None)
             if current != expected_record:
@@ -305,7 +347,7 @@ def append_one(entity: str, kb_id: str, vector: np.ndarray,
 
 
 def append_many(entity: str, items: list[tuple[str, np.ndarray]],
-                 scope: str, project_id: str | None = None) -> None:
+                 scope: str, project_id: ProjectIndex | str | None = None) -> None:
     """批量 append。比循环 append_one 高效（一次 load + 一次 save）。"""
     if not items:
         return
@@ -342,7 +384,7 @@ def _read_source(path):
 
 def _expected_record_fingerprints(scope, project_id=None):
     from core.kb_embedding_text import claim_to_embed_text, concept_to_embed_text
-    base = _paths_org_root() if scope == "org" else _paths_project_dir(project_id)
+    base = _source_root(scope, project_id)
     concepts = _read_source(base / "kb_concepts.jsonl")
     claims = _read_source(base / "kb_claims.jsonl")
     all_concepts = {r["id"]: r for r in _read_source(_paths_org_root() / "kb_concepts.jsonl") + concepts}
@@ -364,7 +406,7 @@ def _refresh_manifest(entity, scope, project_id, count, *, kb_id=None, embedding
         manifest.setdefault("record_fingerprints", {}).setdefault(entity, {}).pop(kb_id, None)
     else:
         manifest.setdefault("record_fingerprints", {})[entity] = {}
-    base = _paths_org_root() if scope == "org" else _paths_project_dir(project_id)
+    base = _source_root(scope, project_id)
     before = _source_fingerprints(scope, project_id)
     complete = True
     for ent in SUPPORTED_ENTITIES:
@@ -390,7 +432,7 @@ def query(
     top_k: int,
     *,
     scope: str = "org",
-    project_id: str | None = None,
+    project_id: ProjectIndex | str | None = None,
     exclude_ids: Iterable[str] = (),
     min_cosine: float = 0.0,
 ) -> list[tuple[str, float]]:
@@ -435,7 +477,7 @@ def query_across_scopes(
     query_vector: np.ndarray,
     top_k: int,
     *,
-    project_id: str | None = None,
+    project_id: ProjectIndex | str | None = None,
     exclude_ids: Iterable[str] = (),
     min_cosine: float = 0.0,
     scopes: tuple[str, ...] = ("project", "org"),
@@ -467,7 +509,7 @@ def query_across_scopes(
 
 def rebuild_scope(
     scope: str,
-    project_id: str | None = None,
+    project_id: ProjectIndex | str | None = None,
     *,
     client: EmbeddingClient | None = None,
 ) -> dict:
@@ -483,19 +525,13 @@ def _rebuild_scope_unlocked(scope, project_id=None, *, client=None):
     from core.kb_embedding_text import (
         claim_to_embed_text, concept_to_embed_text,
     )
-    from core.paths import org_root, project_dir
 
     emb_client = client or get_default_embedding_client()
     sig = expected_signature(emb_client)
     log.info("Rebuilding KB embeddings for scope=%s project_id=%s signature=%s",
               scope, project_id, sig)
 
-    if scope == "org":
-        base = org_root()
-    else:
-        base = project_dir(project_id)
-        if base is None:
-            raise ValueError(f"project_id={project_id!r} invalid")
+    base = _source_root(scope, project_id)
 
     def _read_jsonl_file(path: Path) -> list[dict]:
         if not path.exists():
@@ -583,6 +619,13 @@ def _rebuild_scope_unlocked(scope, project_id=None, *, client=None):
             for ent in SUPPORTED_ENTITIES
         },
     }
+    if source_fingerprints != _source_fingerprints(scope, project_id):
+        raise ValueError("KB source changed during rebuild")
+    for entity in SUPPORTED_ENTITIES:
+        vectors, loaded = _load_index_unlocked(entity, scope, project_id)
+        if (len(loaded) != stats[entity] or set(loaded) != set(record_fingerprints[entity])
+                or vectors.shape != (stats[entity], emb_client.dim)):
+            raise ValueError(f"KB index coverage mismatch: {entity}")
     manifest["source_fingerprints"] = source_fingerprints
     manifest["record_fingerprints"] = record_fingerprints
     manifest["index_integrity"] = {ent: _index_fingerprint(ent, scope, project_id) for ent in SUPPORTED_ENTITIES}
@@ -591,7 +634,7 @@ def _rebuild_scope_unlocked(scope, project_id=None, *, client=None):
     return stats
 
 
-def rebuild_if_needed(scope: str, project_id: str | None = None,
+def rebuild_if_needed(scope: str, project_id: ProjectIndex | str | None = None,
                        client: EmbeddingClient | None = None) -> bool:
     """主流程入口：检查 signature，不匹配则 rebuild。
 

@@ -86,7 +86,10 @@ system_prompt: |
           它是待修缺陷 —— 在产出里单列，交给 orchestrator 推动修复。
        E. **skill 沉淀**（新增）：有 pitfall/workflow_hint 已**复发 ≥2 次**且做法
           明确吗？→ `propose_skill_from_memory(name, description, body_markdown,
-          source_entries=[<手册条目正文前缀>, ...])` 升级成 skill（进 inbox 等人审）。
+          source_entries=[<唯一手册条目正文前缀>, ...], applies_to_nodes=[<适用节点>],
+          contract={intent: <目标>, inputs: [<输入>], outputs: [<输出>], checks: [<核验>]})`。
+          先用 list_skills 查已有流程。修订附 expected_head。审批仅存私有草稿，
+          启用前由独立检查器验证。无法说明适用节点或核验条件就保留原经验。
           分工：**skill 管「怎么做才不踩坑」（可复用流程），KB 承重层管「该选什么
           方向」（决策依据）**；两者都不要塞进对方。一次性经验留在 memory，
           不要固化成每个 run 都要读的 skill。
@@ -97,6 +100,7 @@ system_prompt: |
 
      三个 skill 主导 A–C 的具体做法：
      - `research_direction_exploration`：用 5 个机械切片器找研究方向候选（项目内）
+     - 完整复审时对本项目每条 claim 和 concept 先 get_kb_record 读当前修订。遇到 record_json_page 按 read_ref 给出的同一 revision 和字节 offset 连续读至 truncated=false。每条读完后再 curator_scan(scan_type="mode3", target_entity=..., target_id=...) 核对冲突。部分覆盖如实记录，不能自报全库完成。
      - `kb_integrity_audit`：扫全 KB 找 integrity 问题（孤儿 / 循环 / 错配 scope / stale ...）
      - `cross_project_pattern_detection`：跨项目复利扫 org scope（失败/成功/synthesis pattern）
 
@@ -161,7 +165,7 @@ system_prompt: |
 
      这 3 个 skill 已被 declare 在本节点 skills 字段；你应该按场景调起。还有 **skill 维护**：
        - 扫 skill_usage 找重复出现的 tool-call 序列 → propose(proposal_type='skill_candidate') 候选
-       - skill_admin 找半年没用过的 → 提议 deprecate_skill
+       - list_skills 查找可合并的方法，核实独有用途与反例后才提出修订。使用少不能单独证明应停用。
        - 找 success_rate < 0.3 的 skill → propose(proposal_type='skill_review') 评估为什么
      还有 **项目记忆维护**（注意：**维护不是准入**）：
        - 手册条目由各节点用 `memory_note` **直接入册**，不需要你批准 ——
@@ -311,6 +315,7 @@ tools:
   - memory_write                    # 宪法（须 derived_from 出处核验）
   - memory_note                     # 一条可复用教训 → 直接入册（无候选队列）
   - memory_maintain                 # 手册维护：扫遗忘提议 / 合并 / 退休
+  - research_learning
   - memory_recall                   # 主动深查记忆（开工已按适用面送过一批）
   - propose_skill_from_memory           # v3.5：复发执行经验 → skill 提议（走 inbox）
   - task                                # v2.0 task list

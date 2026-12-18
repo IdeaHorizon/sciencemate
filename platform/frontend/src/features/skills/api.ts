@@ -1,5 +1,5 @@
 import { api, ApiError, API_BASE_URL } from "@/lib/api";
-import type { LibrarySkill, ProjectSkills, SkillBinding, SkillPreview, SkillsLibrary } from "./types";
+import type { Method, MethodAction, MethodPage, LibrarySkill, ProjectSkills, SkillBinding, SkillPreview, SkillsLibrary } from "./types";
 
 const projectPath = (id: string) => `/projects/${encodeURIComponent(id)}/skills`;
 
@@ -10,6 +10,22 @@ export const skillsClient = {
     `/settings/skills/${encodeURIComponent(name)}`, {
       method: "PATCH", body: JSON.stringify({ enabled }),
     }, {}),
+  withdrawRevision: (name: string, revision: string) => api.request(
+    `/settings/skills/${encodeURIComponent(name)}/revisions/${encodeURIComponent(revision)}/withdraw`,
+    { method: "POST" }, {},
+  ),
+  methods: (id: string, offset: number) => api.request<MethodPage>(
+    `${projectPath(id)}/methods?offset=${offset}`,
+  ),
+  changeMethod: (id: string, workspace: string | null, method: Method, action: MethodAction, reason: string) => {
+    const binding = workspace ? `?workspace_id=${encodeURIComponent(workspace)}` : "";
+    return api.request(`${projectPath(id)}/methods${binding}`, {
+      method: "POST",
+      body: JSON.stringify({
+        action, reason, revision: method.revision, proposal_id: method.id, expected_head: method.head,
+      }),
+    });
+  },
   project: (id: string) => api.request<ProjectSkills>(projectPath(id)),
   saveProject: (id: string, revision: string, bindings: SkillBinding[]) =>
     api.request<ProjectSkills>(projectPath(id), {

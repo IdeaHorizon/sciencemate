@@ -58,6 +58,20 @@ def _sample_gpu(control_dir: Path, record: dict, done: threading.Event) -> None:
         done.wait(30)
 
 
+def _cleanup(argv: list[str]) -> dict:
+    """Keep helper diagnostics separate from the payload exit code and private argv."""
+    try:
+        result = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30, check=False, **process_control.background_spawn_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout"}
+    except OSError as exc:
+        return {"status": "start_failed", "error_code": getattr(exc, "winerror", None) or exc.errno}
+    return {"status": "exited", "exit_code": result.returncode}
+
+
 def _run(control_dir: Path) -> int:
     """作业监护进程：起真正的命令、等它退出、把退出码记进 record.json。"""
     launch = json.loads((control_dir / "launch.json").read_text(encoding="utf-8"))
@@ -116,10 +130,11 @@ def _run(control_dir: Path) -> int:
     # 作业没人等，不收的话每个作业在用户 manager 里留一个空 slice（#1179）。
     cleanup = launch.get("cleanup_argv") or []
     if cleanup:
+        result = _cleanup(cleanup)
         try:
-            subprocess.run(cleanup, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=30, check=False)
-        except (OSError, subprocess.TimeoutExpired):
+            write_object(record_path, {"cleanup": result}, merge=True)
+        except OSError:
+            # Losing the optional diagnostic must never prevent group termination.
             pass
     # 命令结束后整棵进程树死：后台残留不能活过作业本身。请整组退出（含本进程 ——
     # 它本来就要返回了），不等待。

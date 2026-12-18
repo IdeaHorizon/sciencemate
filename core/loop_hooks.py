@@ -45,6 +45,7 @@ class HookContext:
     messages: list[LLMMessage]
     turn: int
     tool_call_records: list[dict] = field(default_factory=list)  # 当前 turn 的工具调用记录
+    delivered_reads: tuple[LLMMessage, ...] = ()  # accepted view before new tool responses
 
 
 @dataclass

@@ -331,8 +331,34 @@
   .project-workspace-nav { flex-wrap: wrap; }
   .project-workspace-tool { padding: 0 7px; }
 }
+@media (max-width: 620px) {
+  .project-workspace-toolbar .session-header-actions { order: 2; padding: 0; border: 0; }
+  .project-workspace-toolbar .session-header-actions > button.session-inspector-toggle {
+    display: inline-flex;
+    padding-inline: 3px;
+  }
+  .project-workspace-toolbar .session-inspector-toggle svg { display: none; }
+  .project-workspace-toolbar .session-header-actions details.session-workspace-branch-menu { position: static; }
+  .project-workspace-toolbar .session-header-actions details.session-workspace-branch-menu > div.session-workspace-branch-popover {
+    top: 40px;
+    right: 14px;
+    max-height: calc(100dvh - 60px);
+    overflow: auto;
+  }
+  .project-workspace-toolbar nav { order: 3; width: 100%; }
+  .project-workspace-tool { flex: 1; justify-content: center; }
+}
 @media (max-width: 480px) {
-  .project-workspace-toolbar nav { width: 100%; }
+  .project-workspace-toolbar .session-header-primary {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 1px;
+  }
+  .project-workspace-toolbar .session-crumb-sep { display: none; }
+  .project-workspace-toolbar .session-crumb-project { max-width: 100%; font-size: 11px; }
+  .project-workspace-toolbar .session-title-edit input { min-width: 0; }
+  .project-workspace-toolbar .session-title-display h1 { font-size: 14px; }
+  .project-workspace-toolbar .session-header-actions details.session-workspace-branch-menu > div.session-workspace-branch-popover { top: 46px; }
   .project-workspace-tool { flex: 1; justify-content: center; padding-inline: 4px; }
   .project-workspace-tool svg { display: none; }
 }

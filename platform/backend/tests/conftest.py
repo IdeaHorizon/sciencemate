@@ -12,6 +12,14 @@ from app.database import Base, get_db
 from app.main import app
 
 
+@pytest.fixture(scope="session", autouse=True)
+def isolate_host_keychain():
+    """在模块级夹具启动独立后端前隔离钥匙串，让子进程也只用临时密钥文件。"""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("SCIENCEMATE_TEST_DISABLE_KEYCHAIN", "1")
+        yield
+
+
 @pytest.fixture(autouse=True)
 def independent_backend_diagnostics_ingress(monkeypatch):
     """Independent tests represent fresh backends despite a cached ASGI app.

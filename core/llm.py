@@ -501,6 +501,9 @@ class LLMResponse:
     model_binding: dict | None = None
     # Timings observed by this client for the successful attempt.
     transport_timing: dict[str, str | float | None] | None = None
+    # Counts before inline tag handling, tool-call repair and display filtering.
+    # None when there is no provider response to inspect, e.g. a cache hit.
+    provider_output_counts: dict[str, int] | None = None
 
 
 def _split_inline_think(content: str | None,
@@ -1022,6 +1025,12 @@ def _parse_chat_response(data: dict) -> LLMResponse:
         provider_recovery=recovery if isinstance(recovery, dict) else None,
         response_model=data.get("model") if isinstance(data.get("model"), str) else None,
         refusal=refusal,
+        provider_output_counts={
+            "content_chars": len(message.get("content") or ""),
+            "tool_calls": len(message.get("tool_calls") or []),
+            "reasoning_chars": len(
+                message.get("reasoning_content") or message.get("reasoning") or ""),
+        } if choice.get("finish_reason") == "length" else None,
     )
 
 
@@ -1468,6 +1477,7 @@ class LLMClient:
                     **data.get("_transport_timing", {}),
                     "transport": "sse",
                     "admission_wait_ms": round((sent_at - queued_at) * 1000, 1),
+                    "priority": getattr(self, "priority", "normal"),
                     "request_ms": round((time.monotonic() - sent_at) * 1000, 1),
                 }
                 # An explicitly non-retrying observation must not repeat a
@@ -1785,6 +1795,7 @@ class LLMClient:
                     data["_transport_timing"] = {
                         "transport": "json",
                         "admission_wait_ms": round((sent_at - queued_at) * 1000, 1),
+                        "priority": getattr(self, "priority", "normal"),
                         "request_ms": round((time.monotonic() - sent_at) * 1000, 1),
                     }
                     return data

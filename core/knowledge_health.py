@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 
-def inspect_scope(directory: Path) -> dict:
+def inspect_scope(directory: Path, *, cache: Path | None = None) -> dict:
     from core.knowledge_retrieval import is_current
     rows, errors, entities = {}, [], {}
     for entity in ("claims", "concepts", "experiments", "chunks"):
@@ -33,7 +33,7 @@ def inspect_scope(directory: Path) -> dict:
             "duplicate_ids": len(data) - len({r["id"] for r in data}),
             "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None}
     legacy = [r for r in rows["claims"] if r.get("scope") == "org" and not r.get("org_kind") and is_current(r)]
-    index_dir = directory / "kb_embeddings"
+    index_dir = cache or directory / "kb_embeddings"
     index_health = {}
     for entity in ("claims", "concepts"):
         try:
@@ -57,19 +57,35 @@ def inspect_scope(directory: Path) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-id")
+    parser.add_argument("--workspace", type=Path,
+                        help="Explicit managed workspace for --project-id. No active-branch fallback.")
     parser.add_argument("--rebuild-indexes", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     from core.paths import org_root, project_dir
     from core.embeddings import get_default_embedding_client
     scopes = [("org", None, org_root())]
-    if args.project_id:
+    if args.workspace:
+        from core.kb_vector_index import ProjectIndex
+        descriptor = args.workspace / ".research/workspace.json"
+        if not args.project_id or not descriptor.is_file():
+            parser.error("--workspace requires --project-id and a managed workspace descriptor")
+        if json.loads(descriptor.read_text()).get("project_id") != args.project_id:
+            parser.error("Workspace does not match project")
+        root = args.workspace / ".research/knowledge"
+        scopes.append(("project", ProjectIndex(args.project_id, root), root))
+    elif args.project_id:
         scopes.append(("project", args.project_id, project_dir(args.project_id)))
     if args.rebuild_indexes:
         from core.kb_vector_index import rebuild_scope
         for scope, project, _ in scopes:
             rebuild_scope(scope, project, client=get_default_embedding_client())
-    result = {scope: inspect_scope(directory) for scope, _, directory in scopes}
+    result = {}
+    for scope, project, directory in scopes:
+        cache = None
+        if scope == "project" and args.workspace:
+            cache = project_dir(args.project_id) / "kb_embeddings/workspaces" / project.cache_key
+        result[scope] = inspect_scope(directory, cache=cache)
     text = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

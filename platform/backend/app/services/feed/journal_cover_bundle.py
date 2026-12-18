@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from PIL import Image
 
@@ -20,9 +20,13 @@ def bundle_dir() -> Path:
 
 @lru_cache(maxsize=2)
 def _manifest(root: Path, identity: tuple[int, ...]) -> dict:
+    from app.services.feed.journal_covers import invalid_cached_cover
     try:
         value = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-        return value.get("journals", {}) if value.get("version") == 1 else {}
+        if value.get("version") != 1:
+            return {}
+        return {k: v for k, v in value.get("journals", {}).items()
+                if isinstance(v, dict) and not invalid_cached_cover(v)}
     except (OSError, ValueError, AttributeError):
         return {}
 
@@ -66,7 +70,14 @@ def public_url(value: str) -> str:
     parsed = urlsplit(str(value or ""))
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return ""
-    return urlunsplit((parsed.scheme, parsed.hostname, parsed.path, "", ""))
+    if (parsed.hostname in {"www.tandfonline.com", "tandfonline.com"}
+            and parsed.path in {"/action/journalInformation", "/action/aboutThisJournal"}):
+        codes = parse_qs(parsed.query).get("journalCode", [])
+        if len(codes) == 1 and re.fullmatch(r"[a-zA-Z0-9]{4,12}", codes[0]):
+            return f"https://www.tandfonline.com/journals/{codes[0].lower()}"
+    # A page number identifies a cover in a public publisher catalogue.
+    fragment = parsed.fragment if parsed.path.lower().endswith(".pdf") and re.fullmatch(r"page=[1-9]\d{0,5}", parsed.fragment) else ""
+    return urlunsplit((parsed.scheme, parsed.hostname, parsed.path, "", fragment))
 
 
 def export(cache: Path, output: Path) -> dict:
@@ -75,7 +86,7 @@ def export(cache: Path, output: Path) -> dict:
     (output / "images").mkdir(exist_ok=True)
     manifest_path = output / "manifest.json"
     previous = covers._read(manifest_path).get("journals", {})
-    records = dict(previous)
+    records = {k: v for k, v in previous.items() if not covers.invalid_cached_cover(v)}
     skipped = 0
     for path in sorted(cache.glob("*.json")):
         if not re.fullmatch(r"[a-f0-9]{24}\.json", path.name):
@@ -83,13 +94,24 @@ def export(cache: Path, output: Path) -> dict:
         entry = covers._read(path)
         if entry.get("status") != "available":
             continue
+        if covers.invalid_cached_cover(entry):
+            skipped += 1
+            continue
         try:
             body = path.with_suffix(".image").read_bytes()
             digest = hashlib.sha256(body).hexdigest()
             if digest != entry.get("sha256"):
                 raise ValueError("cache_hash_mismatch")
+            verified = list(covers.verified_cover_issns(entry, covers._read(path.with_suffix(".source.json"))))
+            identifiers = verified or list(covers._issns(entry.get("issns")))
+            public_links = {field: public_url(entry.get(field, ""))
+                            for field in ("homepage", "source", "image_url")}
             old = records.get(path.stem, {})
             if old.get("source_sha256") == digest and (output / old.get("file", "missing")).is_file():
+                old["issns"] = identifiers
+                old.update({field: url for field, url in public_links.items() if url})
+                if verified:
+                    old["source_issns"] = verified
                 continue
             validated = covers.validate_image(body, entry.get("content_type", ""), entry.get("image_url", ""))
             if validated is None:
@@ -109,13 +131,12 @@ def export(cache: Path, output: Path) -> dict:
                     handle.write(asset)
                 Path(handle.name).replace(target)
             records[path.stem] = {
-                "journal": entry["journal"], "issns": covers._issns(entry.get("issns", [])),
+                "journal": entry["journal"], "issns": identifiers,
+                **({"source_issns": verified} if verified else {}),
                 "publisher": entry.get("publisher", ""), "file": filename,
                 "sha256": asset_hash, "source_sha256": digest, "width": width, "height": height,
                 "checked_at": entry.get("checked_at", 0),
-                "homepage": public_url(entry.get("homepage", "")),
-                "source": public_url(entry.get("source", "")),
-                "image_url": public_url(entry.get("image_url", "")),
+                **public_links,
             }
         except (OSError, ValueError, KeyError):
             skipped += 1

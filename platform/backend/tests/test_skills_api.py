@@ -273,3 +273,127 @@ async def test_unavailable_nodes_and_archived_projects_cannot_receive_assignment
         path, headers=headers, json={"revision": config["revision"], "bindings": [binding]}
     )
     assert result.status_code == 403
+
+
+async def test_method_approval_activation_and_withdrawal_use_real_bridge(
+    runtime_client,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+):
+    import sys
+    from pathlib import Path
+
+    from core.bootstrap import bootstrap
+    from core.skill_governance import verify_candidate
+    from core.state import State
+    from shared.tools.library.proposals import _propose
+    from shared.tools.library.skill_tools import _load_skill
+
+    from app.services.knowledge_context import locate_workspace
+
+    monkeypatch.setattr(settings, "harness_root", str(Path(__file__).resolve().parents[3]))
+    monkeypatch.setattr(settings, "harness_python", sys.executable)
+    monkeypatch.setenv("HARNESS_FRAMEWORK_PROJECTS_HOME", str(the_projects_home()))
+    client, _ = runtime_client
+    alice = _headers(await _token(client, "researcher@atrium.local"))
+    bob = _headers(await _token(client, "colleague@atrium.local"))
+    pid = await _project(client, alice)
+    api = f"/api/v1/projects/{pid}/skills/methods"
+    bootstrap()
+    workspace_id, workspace = locate_workspace(pid)
+    st = State.new(
+        node_type="experiment",
+        base_dir=tmp_path / "runs",
+        project_id=pid,
+        tenant_id=settings.runtime_tenant_id,
+        project_worktree=workspace,
+    )
+    proposal = await _propose(
+        st,
+        "skill_candidate",
+        "skill",
+        "unused",
+        "test",
+        "learned",
+        extra={
+            "skill": {
+                "name": "trial-coverage",
+                "description": "Check coverage",
+                "body_markdown": "Test integer membership before using a sample.",
+                "applies_to_nodes": ["experiment"],
+                "contract": {
+                    "intent": "Check membership",
+                    "inputs": ["value"],
+                    "outputs": ["decision"],
+                    "checks": ["fixture"],
+                },
+            }
+        },
+    )
+    assert proposal["status"] == "success"
+    revision = proposal["revision"]
+    command = {
+        "action": "accept",
+        "revision": revision,
+        "proposal_id": proposal["proposal_id"],
+        "reason": "Save as draft",
+    }
+    assert (await client.post(api, json=command, headers=bob)).status_code == 403
+    outsider = _headers(await _token(client, "outsider@other.local"))
+    assert (await client.get(api, headers=outsider)).status_code == 403
+    response = await client.get(api, headers=alice)
+    assert response.status_code == 200, response.text
+    assert response.json()["workspace_id"] == workspace_id
+    assert response.json()["items"][0]["status"] == "pending"
+    result = await client.post(api, json=command, headers=alice)
+    assert result.status_code == 200, result.text
+    assert (await client.post(api, json=command, headers=alice)).status_code == 409
+    activation = {"action": "activate", "revision": revision}
+    refused = await client.post(api, json={**activation, "passed": True}, headers=alice)
+    assert refused.status_code == 400, refused.text
+    report = verify_candidate(
+        st,
+        revision,
+        checker_id="grid-fixture",
+        cases=[
+            {
+                "kind": kind,
+                "input": i,
+                "expected": i in {0, 3},
+                "project_family": f"group-{i}",
+                "batch": f"test-{i}",
+            }
+            for i, kind in enumerate(["positive", "negative", "boundary", "transfer", "transfer"])
+        ],
+        check=lambda case, skill: case["input"] % 3 == 0,
+    )
+    assert report["passed"]
+    activated = await client.post(api, json=activation, headers=alice)
+    assert activated.status_code == 200, activated.text
+    assert (await _load_skill(st, "trial-coverage"))["revision"] == revision
+    summary = (await client.get(api, headers=alice)).json()["items"][0]
+    assert summary["proof"]["cases"] == 5 and summary["status"] == "active"
+    withdrawn = await client.post(
+        api,
+        headers=alice,
+        json={
+            **activation,
+            "action": "withdraw",
+            "reason": "Confirmed failure",
+        },
+    )
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert (await _load_skill(st, "trial-coverage"))["status"] == "error"
+
+
+async def test_withdraw_only_owner_and_rejects_preview(runtime_client):  # noqa: F811
+    client, _ = runtime_client
+    alice = _headers(await _token(client, "researcher@atrium.local"))
+    bob = _headers(await _token(client, "colleague@atrium.local"))
+    record = await _upload(client, alice)
+    url = f"/api/v1/settings/skills/{record['name']}"
+    withdraw = f"{url}/revisions/{record['revision']}/withdraw"
+    assert (await client.post(withdraw, headers=bob)).status_code == 404
+    assert (await client.get(url, headers=alice)).status_code == 200
+    assert (await client.post(withdraw, headers=alice)).status_code == 200
+    assert (await client.get(url, headers=alice)).status_code == 400

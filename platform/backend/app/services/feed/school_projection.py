@@ -13,6 +13,7 @@ from app.models.feed import FeedItem, FeedItemKind, FeedVisibility
 from app.services import school_library
 from app.services.feed import windows
 from app.services.feed.literature_projection import publication_datetime
+from app.services.feed.paper_abstract import MAX_ABSTRACT_CHARS
 
 
 def _key(institution_id: str, record_id: str) -> str:
@@ -27,7 +28,7 @@ def _values(row: dict, institution_id: str) -> dict:
         "kind": FeedItemKind.PAPER,
         "title": str(row["title"])[:2000],
         "url": str(row.get("url") or (f"https://doi.org/{doi}" if doi else "")) or None,
-        "summary": str(row.get("abstract") or "")[:1200] or None,
+        "summary": str(row.get("abstract") or "")[:MAX_ABSTRACT_CHARS] or None,
         "authors": list(row.get("authors") or [])[:50],
         "venue": str(row.get("venue") or "")[:200] or None,
         "published_at": publication_datetime(row.get("published_at"), row.get("year")),

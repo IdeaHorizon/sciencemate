@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.feed import FeedItem, FeedItemKind, FeedVisibility
 from app.services.feed import windows
+from app.services.feed.paper_abstract import paper_abstract
 
 
 def abstract_processing_status(metadata: dict) -> str:
@@ -345,7 +346,10 @@ async def project_literature_catalog(
             "kind": kind,
             "title": _plain_text(title)[:2000],
             "url": url or None,
-            "summary": _plain_text(metadata.get("abstract"))[:1200] or None,
+            "summary": (
+                paper_abstract(metadata.get("abstract"))
+                if kind == FeedItemKind.PAPER else _plain_text(metadata.get("abstract"))[:1200]
+            ) or None,
             "authors": _authors(metadata.get("zenodo_creators") or metadata.get("authors"))[:50],
             "venue": str(metadata.get("venue") or "")[:200] or None,
             "published_at": published,

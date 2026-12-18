@@ -8,7 +8,7 @@ import pytest
 from app.main import app
 from app.services import diagnostics_process as owner
 from .test_diagnostics_isolated_owner import cpu_worker  # noqa: F401
-from .test_local_runtime_api import _headers, _token, runtime_client  # noqa: F401
+from .test_local_runtime_api import _headers, _token, runtime_client as runtime_client
 from .test_session_diagnostics_bundle import _open_session
 
 
@@ -195,4 +195,28 @@ async def test_response_construction_failure_cannot_orphan_a_finished_zip(runtim
     assert list(scratch.iterdir()) == []
     assert owner._ACTIVE is None
     assert owner.SLOT.acquire(blocking=False)
+    owner.SLOT.release()
+
+
+@pytest.mark.asyncio
+async def test_temp_storage_errors_are_actionable_and_disclose_no_exception(
+    runtime_client, monkeypatch
+):
+    import errno
+
+    client, _ = runtime_client
+    token = await _token(client, 'researcher@atrium.local')
+    project, session = await _open_session(client, token)
+    url = f'/api/v1/projects/{project}/sessions/{session}/diagnostics'
+
+    def no_space(**kwargs):
+        raise OSError(errno.ENOSPC, 'private-exception', '/private-path')
+
+    monkeypatch.setattr(owner.tempfile, 'mkdtemp', no_space)
+    result = await client.get(url, headers=_headers(token))
+    assert result.status_code == 503 and 'private-' not in result.text
+    detail = result.json()['detail']
+    assert detail['code'] == 'diagnostics_storage_full'
+    assert detail['request_id'] == result.headers['X-Request-ID']
+    assert owner.acquire_slot()
     owner.SLOT.release()

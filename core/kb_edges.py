@@ -91,7 +91,11 @@ def reverse_of(edge_type: str) -> str | None:
 # ── 存储路径 ────────────────────────────────────────────────────────────────
 
 def _edges_path(state: State) -> Path:
-    base = state.project_root if state.project_root else state.root
+    worktree = getattr(state, "project_worktree", None)
+    if worktree and (Path(worktree) / ".research/workspace.json").is_file():
+        base = Path(worktree) / ".research/knowledge"
+    else:
+        base = state.project_root if state.project_root else state.root
     base.mkdir(parents=True, exist_ok=True)
     return base / "kb_edges.jsonl"
 

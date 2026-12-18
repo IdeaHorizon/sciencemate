@@ -20,7 +20,19 @@ export type SessionInstructions = {
   layers: Record<"project" | "personal", InstructionLayer>;
 };
 
+export type PersonalDraft = {
+  id: string;
+  digest: string;
+  stale: boolean;
+  section: string;
+  operation: "append" | "replace_section" | "replace_all";
+  content: string;
+  reasoning: string;
+};
+
 export type InstructionFile = {
+  pending?: PersonalDraft[];
+  revision?: string;
   content: string;
   /** 这段文本在磁盘上的位置 —— 用别的编辑器改它也算数，所以要说出来。 */
   path: string;

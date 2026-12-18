@@ -138,7 +138,7 @@ def _says(text: str) -> LLMResponse:
 class _LiveStream:
     """按需生成下一条请求的输入流。
 
-    `answer` 必须带**真实的** `pause_id` —— 上一条请求跑完才知道它是什么。
+    文字授权要同时绑定真实的 pause_id 和本次呈递的 offer_id。
     第一版我在请求里写了个占位符：`answer` 于是被 `pause_conflict` 挡在门外，
     "后面没有再暂停"就成了必然，测试稳稳地绿，却什么也没测到。
 
@@ -150,13 +150,10 @@ class _LiveStream:
         self._events = events
         self._index = 0
 
-    def _latest_pause_id(self) -> str:
+    def _latest_pause(self) -> dict:
         for event in reversed(self._events):
-            pause = (event.get("data") or {}).get("pause_event") or {}
-            if pause.get("pause_id"):
-                return str(pause["pause_id"])
             if event.get("type") == "pause_required" and event.get("pause_id"):
-                return str(event["pause_id"])
+                return event
         raise AssertionError(
             "要答复一个暂停，但事件流里根本没有暂停 —— 前置条件没成立，"
             "后面断言『没再暂停』就毫无意义"
@@ -168,7 +165,9 @@ class _LiveStream:
         request = dict(self._requests[self._index])
         self._index += 1
         if request.get("op") == "answer":
-            request["pause_id"] = self._latest_pause_id()
+            pause = self._latest_pause()
+            request["pause_id"] = pause["pause_id"]
+            request["text_offer_id"] = pause["pause_event"]["offer"]["offer_id"]
         return json.dumps(request, ensure_ascii=False) + "\n"
 
 
@@ -240,7 +239,6 @@ async def test_authorization_granted_while_answering_takes_effect(tmp_path: Path
             },
             {
                 "op": "answer", "request_id": "ans-1",
-                # pause_id 由 `_LiveStream` 在读到这一行时按真实事件填入
                 "answer": "批准",
                 "authorized_risk_classes": ["*"],   # ← 人在这一刻给了授权
             },

@@ -35,6 +35,7 @@ import json
 import re
 from typing import Any
 
+from core.scientific_questions import QUESTION_SCHEMA, problems as observation_problems
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
 
@@ -160,6 +161,7 @@ def validate_update(
         if hid in seen:
             problems.append(f"{hid} 重复出现")
         seen.add(hid)
+        problems.extend(f"{hid}: {issue}" for issue in observation_problems(row))
         status = str(row.get("status") or "").strip()
         if status not in STATUSES:
             problems.append(f"{hid}.status 必须是 {sorted(STATUSES)} 之一，收到 {status!r}")
@@ -358,6 +360,42 @@ async def _update_research_state(
         # 降格项的如实记录（判决拆除批 3w）：未过项随版本落盘，reviewer 可见。
         "advisories": advisories,
     }
+    from core.kb_file_evidence import pin_artifacts, pin_project_files
+    if parent_meta and rows == parent_meta.get("hypotheses"):
+        # A plan-only update must not rebind a judgment to newer evidence.
+        for field in ("artifact_evidence_pins", "file_evidence_pins", "question_pins"):
+            if field in parent_meta:
+                metadata[field] = parent_meta[field]
+    else:
+        artifacts = pin_artifacts(state, rows)
+        # An empty map records that no native artifacts were available at save.
+        metadata["artifact_evidence_pins"] = artifacts
+        file_pins = pin_project_files(state, rows)
+        if file_pins:
+            metadata["file_evidence_pins"] = {
+                ref: pin for ref, pin in file_pins.items() if ref not in artifacts}
+        if parent_meta:
+            # An unchanged question keeps its own pin even when a sibling
+            # remeasures the same file. A single flat map cannot express both.
+            from core.research_state_reader import question_pins
+            from core.scientific_questions import substance
+            carried = {}
+            previous = _hypothesis_map(parent_meta)
+            for row in rows:
+                key = str(row["id"]).strip()
+                # Adding translations cannot silently re-pin a changed file.
+                if key not in previous or substance(row) != substance(previous[key]):
+                    continue
+                refs = {s.strip() for s in row.get("evidence") or [] if isinstance(s, str)}
+                scoped = {}
+                for field, values in question_pins(parent_meta, row).items():
+                    scoped[field] = {s: pin for s, pin in values.items() if s in refs}
+                if any(scoped.get(field, {}) != {
+                    s: pin for s, pin in metadata.get(field, {}).items() if s in refs
+                } for field in ("artifact_evidence_pins", "file_evidence_pins")):
+                    carried[key] = scoped
+            if carried:
+                metadata["question_pins"] = carried
     # Pin opinions actually cited by the hypotheses, including their version at this save.
     from shared.lib.scientific_assessments import pinned_assessment
     pins = []
@@ -405,6 +443,7 @@ async def _read_research_state(state: State, version: int | None = None, **_: An
 _HYPOTHESIS_ITEM_SCHEMA = {
     "type": "object",
     "properties": {
+        **QUESTION_SCHEMA,
         "falsification_criteria": {"type": "string", "description": "已明确的检验或反证条件"},
         "proposition": {"type": "string", "description": "需要检验的陈述；描述性问题可以留空"},
         "id": {
@@ -422,9 +461,10 @@ _HYPOTHESIS_ITEM_SCHEMA = {
         "evidence": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "支撑本次裁决的 experiment 产物 id 或 run id",
+            "description": "裁决引用的产物 id、run id 或项目文件路径。普通文件按本次保存时的内容核对。",
         },
         "note": {"type": "string"},
+        "scope_dimensions": {"type": "object", "description": "适用条件及单位，未知条件请明确标注。"},
         "withdrawn_reason": {"type": "string"},
     },
     "required": ["id", "status"],
@@ -435,6 +475,9 @@ register_tool(
     ToolDefinition(
         name="update_research_state",
         description=(
+            "For measured comparisons, record scope_dimensions, atomic observations "
+            "with source and n_used, limitations including exceptions, and the next_test. "
+            "Keep estimates separate from forecasts. Never invent missing values.\n"
             "写入新一版 research_state（研究状态）。**版本号由工具计算，不要自己报。**\n"
             "机械门禁（拒绝写入）：上一版的假说不得凭空消失（要放弃就显式 "
             "withdrawn；冻结条目还必须写 withdrawn_reason）；假说判为 "

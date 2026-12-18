@@ -16,7 +16,7 @@ worker 在飞时人点的选项会被翻成一句插话文案投进收件箱，c
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
@@ -118,7 +118,7 @@ async def _seed_waiting_session(db, tmp_path, status=RunStatus.WAITING_HUMAN.val
     db.add(Run(
         id="run_waiting", tenant_id="t", workspace_id="w",
         project_id=str(project.id), session_id="s-waiting", parent_run_id=None,
-        status=status, summary={}, started_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        status=status, summary={}, started_at=datetime.now(UTC) - timedelta(minutes=1),
     ))
     await db.flush()
     await db.commit()
@@ -146,6 +146,8 @@ async def test_a_choice_reaches_the_answer_path_even_when_the_session_is_occupie
     monkeypatch.setattr(
         harness_sessions.harness_session_manager, "paused_binding",
         lambda *_a, **_k: _fake_binding())
+    monkeypatch.setattr(
+        harness_sessions.harness_session_manager, "paused_offer_id", lambda *_: OFFER_ID)
 
     async def _no_stale(*_a, **_k):
         return None
@@ -189,8 +191,12 @@ async def test_a_choice_reaches_the_answer_path_even_when_the_session_is_occupie
 
 
 @pytest.mark.asyncio
-async def test_a_choice_with_nothing_to_answer_is_refused_loudly(
-    paused_client, tmp_path, monkeypatch,
+@pytest.mark.parametrize("answer", [
+    {"kind": "choice", "offer_id": OFFER_ID, "choice_id": "revise", "note": "理由"},
+    {"kind": "text", "offer_id": OFFER_ID, "text": "同意"},
+])
+async def test_a_reply_with_nothing_to_answer_is_refused_loudly(
+    paused_client, tmp_path, monkeypatch, answer,
 ) -> None:
     """卡片过期（没有停着的 pause）→ 409 带 code，不落消息、不投递、不开新轮。"""
     client, db = paused_client
@@ -212,7 +218,7 @@ async def test_a_choice_with_nothing_to_answer_is_refused_loudly(
     response = await client.post(
         f"/api/v1/chat/projects/{project.id}/stream",
         json={
-            "answer": {"kind": "choice", "offer_id": OFFER_ID, "choice_id": "revise", "note": "理由"},
+            "answer": answer,
             "conversation_id": "s-waiting",
         },
         headers=await _headers(client, user.email),
@@ -257,8 +263,9 @@ async def test_a_blank_text_is_refused_at_the_door(paused_client, tmp_path) -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("matching_offer", [True, False])
-async def test_an_adopted_pause_keeps_its_original_choice_identity(
-    paused_client, tmp_path, monkeypatch, matching_offer,
+@pytest.mark.parametrize("kind", ["choice", "text"])
+async def test_an_adopted_pause_keeps_the_question_identity(
+    paused_client, tmp_path, monkeypatch, matching_offer, kind,
 ):
     from types import SimpleNamespace
 
@@ -291,14 +298,24 @@ async def test_an_adopted_pause_keeps_its_original_choice_identity(
     supplied = OFFER_ID if matching_offer else "superseded-original-offer"
     response = await client.post(f"/api/v1/chat/projects/{project.id}/stream", json={
         "conversation_id": "s-waiting",
-        "answer": {"kind": "choice", "offer_id": supplied, "choice_id": "approve", "note": ""},
+        "answer": {"kind": kind, "offer_id": supplied, **(
+            {"choice_id": "approve", "note": ""} if kind == "choice" else {"text": "同意"}
+        )},
     }, headers=await _headers(client, user.email))
     assert manager._sessions[manager._key(str(project.id), "s-waiting")] is adopted
     if matching_offer:
         assert response.status_code == 200, response.text[:500]
         assert len(executed) == 1
-        assert executed[0]["choice"] == {"offer_id": OFFER_ID, "choice_id": "approve"}
-        assert executed[0]["message"] == "", "A choice must never become model text authorization"
+        assert executed[0]["answer_run_id"] == "run_waiting"
+        if kind == "choice":
+            assert executed[0]["choice"] == {"offer_id": OFFER_ID, "choice_id": "approve"}
+            assert executed[0]["message"] == "", (
+                "A choice must never become model text authorization"
+            )
+        else:
+            assert executed[0]["text_offer_id"] == OFFER_ID
+            assert executed[0]["message"] == "同意"
+            assert executed[0]["choice"] is None
     else:
         assert response.status_code == 409
         assert response.json()["detail"]["code"] == "offer_superseded"
@@ -317,7 +334,7 @@ async def test_a_newer_failed_submission_cannot_hide_the_live_workers_question(
 
     _, db = paused_client
     user, project = await _seed_waiting_session(db, tmp_path, RunStatus.FAILED.value)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     scope = dict(tenant_id="t", workspace_id="w", project_id=str(project.id), session_id="s-waiting")
     db.add(Run(id="run_newer", **scope, parent_run_id=None, status=RunStatus.FAILED.value,
                summary={}, started_at=now))
@@ -367,7 +384,7 @@ async def test_recovering_a_lost_old_question_preserves_the_session_and_closes_o
     original = await db.get(Run, "run_waiting")
     original.summary = {"executionKernel": "formal_harness", "failure": {"code": "harness_transcript_ingest_failed"}}
     scope = dict(tenant_id="t", workspace_id="w", project_id=str(project.id), session_id="s-waiting")
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     db.add(Run(id="run_newer", **scope, parent_run_id=None, status=RunStatus.FAILED.value,
                summary={}, started_at=now))
     original_offer = {"offer_id": OFFER_ID, "decision_id": "review-original"}
@@ -427,3 +444,67 @@ async def test_recovering_a_lost_old_question_preserves_the_session_and_closes_o
     assert current["answer"]["via"] == "composer" and "pauseRecovery" not in current
     response = await client.post(recover, headers=headers, json={"recoveryId": recovery_id})
     assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_text_reply_cannot_start_a_session_target_a_turn_or_answer_a_renewed_approval(
+    paused_client, tmp_path, monkeypatch,
+):
+    from app.services.harness_sessions import harness_session_manager as manager
+
+    client, db = paused_client
+    user, project = await _seed_waiting_session(db, tmp_path)
+    monkeypatch.setattr(manager, "paused_binding", lambda *_: _fake_binding())
+    monkeypatch.setattr(manager, "paused_offer_id", lambda *_: "renewed")
+    monkeypatch.setattr(manager, "paused_expired_offer_ids", lambda *_: (OFFER_ID,))
+    headers = await _headers(client, user.email)
+
+    async def send(offer_id=OFFER_ID, **context):
+        return await client.post(
+            f"/api/v1/chat/projects/{project.id}/stream",
+            headers=headers,
+            json={
+                "answer": {"kind": "text", "text": "同意", "offer_id": offer_id},
+                **context,
+            },
+        )
+
+    session = {"conversation_id": "s-waiting"}
+    orphan = await send()
+    assert orphan.status_code == 409 and orphan.json()["detail"]["code"] == "no_pause_to_answer"
+    expired = await send(**session)
+    assert expired.status_code == 409 and expired.json()["detail"]["code"] == "approval_expired"
+    target = await send(**session, target={"run_id": "run_waiting", "mode": "next"})
+    assert target.status_code == 422
+    assert (await send("  ", **session)).status_code == 422
+    assert (await db.scalars(select(SessionProjection.session_id))).all() == ["s-waiting"]
+    assert (await db.scalars(select(SessionMessage))).all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("summary_only", [False, True])
+async def test_restored_capability_grants_never_become_numeric_research_shortcuts(
+    paused_client, tmp_path, summary_only,
+):
+    from app.services.sessions import _pending_approval
+
+    _, db = paused_client
+    _, project = await _seed_waiting_session(db, tmp_path)
+    run = await db.get(Run, "run_waiting")
+    # A worker from an earlier release labelled these as waiting_human.
+    payload = {
+        "reason": "waiting_human", "prompt": "允许访问资料吗？",
+        "offer": {"offer_id": OFFER_ID, "kind": "capability_grant"},
+    }
+    if summary_only:
+        run.summary = {"pause": payload}
+    else:
+        db.add(ExecutionEvent(
+            id="ask", run_id=run.id, tenant_id="t", workspace_id="w",
+            session_id=run.session_id, project_id=str(project.id), sequence=1,
+            occurred_at=datetime.now(UTC), origin="harness", kind="run.paused",
+            visibility="user", adapter_version="test", payload=payload,
+        ))
+    await db.flush()
+    pending = await _pending_approval(db, run=run, consult_history=True, live_offer_id=OFFER_ID)
+    assert pending["kind"] == "permission"

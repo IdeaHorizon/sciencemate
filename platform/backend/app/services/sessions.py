@@ -887,6 +887,21 @@ async def active_owning_run(db: AsyncSession, *, session: SessionProjection) -> 
     )
 
 
+def pause_presentation_kind(reason: str | None, pause_kind: str | None, offer: object) -> str:
+    """Live and restored permission prompts must never get research shortcuts."""
+    # Older workers can report waiting_human or omit pauseKind in transcript
+    # events. The canonical offer still identifies the operation.
+    offer_kind = offer.get("kind") if isinstance(offer, dict) else None
+    kinds = (pause_kind, offer_kind)
+    if reason == RunStatus.WAITING_PERMISSION.value or any(
+        kind in ("highrisk_confirm", "permission", "capability_grant") for kind in kinds
+    ):
+        return "permission"
+    if any(kind in ("decision_package", "decision") for kind in kinds):
+        return "decision"
+    return "human_input"
+
+
 async def _pending_approval(
     db: AsyncSession, *, run: Run | None, consult_history: bool = False, live_offer_id: str | None = None,
 ) -> dict | None:
@@ -1025,14 +1040,7 @@ async def _pending_approval(
                 "offerId": live_offer_id,
                 "decisionId": decision_id,
                 "reason": reason,
-                "kind": (
-                    "permission"
-                    if reason == RunStatus.WAITING_PERMISSION.value
-                    or pause_kind in {"highrisk_confirm", "permission"}
-                    else "decision"
-                    if pause_kind in {"decision_package", "decision"}
-                    else "human_input"
-                ),
+                "kind": pause_presentation_kind(reason, pause_kind, offer),
                 "prompt": summary_pause.get("question") or summary_pause.get("prompt"),
                 "context": summary_pause.get("context"),
                 "options": summary_pause.get("options") or [],
@@ -1136,14 +1144,7 @@ async def _pending_approval(
         # 状态词表的一个取值，于是"前端不该有 run 状态词表"这条纪律在这里
         # 破了个口子；而破口处的判据漏了一支（decision_package），审批卡就会
         # 按普通提问渲染，把逐字命令折叠起来没人看见。
-        "kind": (
-            "permission"
-            if reason == RunStatus.WAITING_PERMISSION.value
-            or payload.get("pauseKind") in {"highrisk_confirm", "permission"}
-            else "decision"
-            if payload.get("pauseKind") in {"decision_package", "decision"}
-            else "human_input"
-        ),
+        "kind": pause_presentation_kind(reason, payload.get("pauseKind"), offer),
         "prompt": payload.get("prompt"),
         # `context` 里是逐字的待执行内容（命令、workdir、命中类别）。审批一个
         # 看不见内容的高危操作没有意义 —— 这一段必须原样送到人面前。

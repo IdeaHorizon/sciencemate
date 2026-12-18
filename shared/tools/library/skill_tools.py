@@ -1,36 +1,12 @@
-"""Skill 系统工具（v2.1 重构：skill 独立于 KB）。
-
-工具清单：
-  list_skills                  浏览所有已注册 skill
-  load_skill                    取某个 skill 的完整正文 / asset（两级加载的 L2）
-  search_skill                  按 query / tools_used / concept 搜
-  record_skill_usage           记录一次 skill 使用 → skill_usage.jsonl
-  skill_usage_stats             查某 skill 的成功率 / 用量
-  propose_skill                 写一份 skill 提议到 inbox（runtime / dreaming）
-  list_skill_proposals          浏览待审 skill proposals
-  accept_skill_proposal         审批通过 → 落 SKILL.md 文件夹（人审之后 curator 调）
-  deprecate_skill               把已存在 skill 标 deprecated（改 SKILL.md frontmatter）
-  export_skill_to_folder        把 in-memory skill 落成 SKILL.md folder（用于
-                                 runtime 临时创建后想 promote）
-
-设计原则：
-  - agent **永远不直接** mkdir + 写 SKILL.md；走 propose_skill → 人审 →
-    accept_skill_proposal
-  - skill 不进 KB
-  - usage 记录用 core/skill_usage.py 独立日志
-"""
+"""Discover and load scoped methods, submit private drafts and record self-reports."""
 from __future__ import annotations
 
-import json
-import os
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from core.skill_registry import (
-    Skill, all_skills, clear_registry, get_skill, register_skill,
-    visible_skills_for,
+    Skill, get_skill, matching, record_delivery, visible_skills_for,
 )
 from core.skill_usage import (
     record_usage as _record_usage,
@@ -49,52 +25,10 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _org_root() -> Path:
-    from core.paths import home as _root  # 「根在哪」一处回答（含 Windows 分支）
-
-    org = Path(os.getenv("HARNESS_FRAMEWORK_ORG_HOME", str(_root() / "org")))
-    org.mkdir(parents=True, exist_ok=True)
-    return org
-
-
-def _proposals_path() -> Path:
-    return _org_root() / "skill_proposals.jsonl"
-
-
-def _read_proposals() -> list[dict]:
-    p = _proposals_path()
-    if not p.exists():
-        return []
-    out = []
-    for line in p.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
-
-
-def _append_proposal(rec: dict) -> None:
-    p = _proposals_path()
-    with p.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-
-def _rewrite_proposals(records: list[dict]) -> None:
-    p = _proposals_path()
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    tmp.replace(p)
-
-
 def _skill_brief(s: Skill) -> dict:
     return {
         "name": s.name,
+        "family_id": s.skill_id,
         "description": s.description,
         "status": s.status,
         "origin": s.origin,
@@ -102,7 +36,7 @@ def _skill_brief(s: Skill) -> dict:
         "applies_when": s.applies_when,
         "tools_used": s.tools_used,
         "relevant_concepts": s.relevant_concepts,
-        "source_dir": s.source_dir,
+        "source_dir": None if s.origin in {"library", "method"} else s.source_dir,
         "n_assets": len(s.assets),
     }
 
@@ -128,11 +62,7 @@ async def _list_skills(
     - include_other_nodes=True：禁用过滤，看所有 node-local skill（调试用）
     """
     if include_other_nodes:
-        skills = all_skills()
-        skills.extend(s for s in visible_skills_for(state.node_type, state=state)
-                      if s.origin == "library")
-        if status_filter is None:
-            skills = [s for s in skills if s.status != "deprecated"]
+        skills = visible_skills_for(None, state=state, include_deprecated=status_filter is not None)
     else:
         node_type = for_node or state.node_type
         skills = visible_skills_for(node_type, state=state)
@@ -148,6 +78,8 @@ async def _list_skills(
     if concept_id:
         skills = [s for s in skills if concept_id in s.relevant_concepts]
 
+    for skill in skills:
+        record_delivery(state, skill, "exposed")
     return {"status": "success",
             "count": len(skills),
             "skills": [_skill_brief(s) for s in skills],
@@ -225,11 +157,14 @@ def _visible_or_error(node_type: str, name: str, state: State | None = None) -> 
     就是猜名字（契约必须送到调用方）。
     """
     visible = visible_skills_for(node_type, state=state)
-    for s in visible:
-        if s.name == name:
-            return s, None
+    choices = matching(visible, name)
+    if len(choices) == 1:
+        return choices[0], None
+    if choices:
+        return None, {"status": "error", "error": "同名技能，请把 family_id 作为 name",
+                      "choices": [s.skill_id for s in choices]}
     hidden = get_skill(name)
-    if hidden is not None:
+    if hidden is not None and hidden.origin.startswith("node:"):
         return None, {
             "status": "error",
             "error": (
@@ -263,9 +198,11 @@ async def _load_skill(
     assert skill is not None
 
     if not asset:
+        record_delivery(state, skill, "loaded")
         return {
             "status": "success",
             "name": skill.name,
+            "family_id": skill.skill_id,
             "description": skill.description,
             "origin": skill.origin,
             "revision": skill.revision,
@@ -303,7 +240,9 @@ async def _load_skill(
     if not (target == root or target.is_relative_to(root)):
         return {"status": "error", "error": f"asset 路径越出 skill 目录：{asset!r}"}
     try:
-        text = target.read_text(encoding="utf-8", errors="replace")
+        text = (skill.verified_assets[asset].decode("utf-8", errors="replace")
+                if skill.verified_assets is not None
+                else target.read_text(encoding="utf-8", errors="replace"))
     except OSError as exc:
         return {"status": "error", "error": f"读不了 asset {asset!r}：{exc}"}
 
@@ -316,6 +255,8 @@ async def _load_skill(
         "status": "success",
         "name": skill.name,
         "asset": asset,
+        "family_id": skill.skill_id,
+        "revision": skill.revision,
         "content": "\n".join(window),
         "offset": start,
         "lines_returned": len(window),
@@ -380,12 +321,16 @@ async def _record_skill_usage_tool(
     applied_during: str | None = None,
     **_: Any,
 ) -> dict:
-    if get_skill(skill_name) is None:
-        return {"status": "error", "error": f"skill {skill_name!r} 不存在"}
+    skill, error = _visible_or_error(state.node_type, skill_name, state)
+    if error:
+        return error
     # outcome 枚举由 skill_admin 的 parameters_schema 声明、派发口核一次；
     # core.skill_usage.record_usage 对同一枚举再抛的 ValueError 因此不可达。
-    rec = _record_usage(
-        skill_name,
+    _record_usage(
+        skill.name,
+        family_id=skill.skill_id,
+        revision=skill.revision,
+        state=state,
         used_by_run_id=state.run_id,
         used_by_node=state.node_type,
         outcome=outcome,
@@ -393,7 +338,7 @@ async def _record_skill_usage_tool(
         reasoning=reasoning,
     )
 
-    stats = _usage_stats(skill_name)
+    stats = _usage_stats(skill.name, state=state, revision=skill.revision)
     return {"status": "success",
             "skill_name": skill_name,
             "outcome": outcome,
@@ -410,49 +355,11 @@ async def _skill_usage_stats_tool(
     **_: Any,
 ) -> dict:
     if skill_name:
-        return {"status": "success", "stats": _usage_stats(skill_name)}
-    return {"status": "success", "all_stats": _all_stats()}
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Skill propose / list-proposals / accept / reject 工具已合并进统一的
-# proposals.py（v2.1 瘦身）。本文件保留 _write_skill_md helper 供 proposals.py
-# resolve_proposal accepting skill_candidate 时调用。
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def _write_skill_md(target_dir: Path, skill_data: dict, origin_note: str) -> None:
-    """落 SKILL.md 文件到 target_dir/<name>/SKILL.md。"""
-    skill_dir = target_dir / skill_data["name"]
-    skill_dir.mkdir(parents=True, exist_ok=True)
-    skill_md = skill_dir / "SKILL.md"
-
-    fm_lines = ["---",
-                 f"name: {skill_data['name']}",
-                 f"description: {skill_data.get('description', '')}"]
-    if skill_data.get("applies_when"):
-        fm_lines.append("applies_when:")
-        for a in skill_data["applies_when"]:
-            fm_lines.append(f"  - {a}")
-    if skill_data.get("tools_used"):
-        fm_lines.append("tools_used:")
-        for t in skill_data["tools_used"]:
-            fm_lines.append(f"  - {t}")
-    if skill_data.get("expected_outcome"):
-        fm_lines.append(f"expected_outcome: {skill_data['expected_outcome']}")
-    if skill_data.get("relevant_concepts"):
-        fm_lines.append("relevant_concepts:")
-        for c in skill_data["relevant_concepts"]:
-            fm_lines.append(f"  - {c}")
-    fm_lines.append(f"status: {skill_data.get('status', 'validated')}")
-    fm_lines.append("---")
-    fm_lines.append("")
-    fm_lines.append(skill_data.get("body_markdown", ""))
-    if origin_note:
-        fm_lines.append("")
-        fm_lines.append(f"<!-- {origin_note} -->")
-
-    skill_md.write_text("\n".join(fm_lines), encoding="utf-8")
-
+        skill, error = _visible_or_error(state.node_type, skill_name, state)
+        if error:
+            return error
+        return {"status": "success", "stats": _usage_stats(skill.name, state=state, revision=skill.revision)}
+    return {"status": "success", "all_stats": _all_stats(state=state)}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # deprecate_skill —— 把已存在 skill 标 deprecated
@@ -471,6 +378,8 @@ async def _deprecate_skill(
     s = get_skill(skill_name)
     if s is None:
         return {"status": "error", "error": f"skill {skill_name!r} 不存在"}
+    if s.origin != "imported" or state.project_id or getattr(state, "actor_id", None):
+        return {"status": "error", "error": "owner_review_required"}
     if not s.source_dir:
         return {"status": "error",
                 "error": f"skill {skill_name!r} 没有 source_dir（runtime-only），无法落 deprecated"}
@@ -536,7 +445,7 @@ async def _skill_admin(
             return {"status": "error",
                     "error": "action='record_use' 需要 skill_name + outcome"}
         return await _record_skill_usage_tool(
-            state, skill_name=skill_name, outcome=outcome, notes=notes,
+            state, skill_name=skill_name, outcome=outcome, reasoning=notes,
         )
 
     if action == "stats":
@@ -648,6 +557,8 @@ async def _propose_skill_from_memory(
     body_markdown: str,
     source_entries: list[str] | None = None,
     applies_to_nodes: list[str] | None = None,
+    contract: dict | None = None,
+    expected_head: str | None = None,
     **_: Any,
 ) -> dict:
     """把执行经验升级成 skill 提议（走 inbox，人审后落 SKILL.md）。
@@ -664,8 +575,6 @@ async def _propose_skill_from_memory(
     """
     from core import memory as _M
 
-    if get_skill(name) is not None:
-        return {"status": "error", "error": f"skill {name!r} 已存在；要改直接编辑 SKILL.md"}
 
     ids = [i for i in (source_entries or []) if i]
     evidence_verified = bool(getattr(state, "project_worktree", None))
@@ -686,14 +595,16 @@ async def _propose_skill_from_memory(
     out = await _propose(
         state,
         proposal_type="skill_candidate",
-        target_entity="claims",       # skill 层不挂 KB entity，占位
+        target_entity="skill",
         target_id=f"skill_{name}",
         proposed_action=f"新增 skill {name}",
         reasoning=(f"从 {len(ids)} 条 memory candidate 升级"
                     f"（evidence_strength={strength}, max recurrence={max_rec}）："
                     f"{description[:120]}"),
         extra={
+            "expected_head": expected_head,
             "skill": {
+                **({"contract": contract} if contract is not None else {}),
                 "name": name,
                 "description": description.strip(),
                 "body_markdown": body_markdown.strip(),
@@ -727,10 +638,11 @@ register_tool(
     ToolDefinition(
         name="propose_skill_from_memory",
         description=(
-            "把**反复出现的执行经验**升级成 skill 提议（进 inbox，人审后落 SKILL.md）。\n\n"
+            "从反复出现的执行经验提出私有方法草稿。审批仅保存草稿。"
+            "须给 applies_to_nodes 和含 intent、inputs、outputs、checks 的 contract 才能独立验证。\n"
             "skill 承担的是「怎么做才不踩坑」的可复用流程知识（与 KB 承重层的"
             "「该选什么方向」互补）。\n\n"
-            "**契约**：name 未被占用、小写下划线格式；description / body_markdown "
+            "**契约**：name 小写下划线格式，更新已有技能须提交 expected_head；description / body_markdown "
             "非空（写清触发条件 / 步骤 / 失败信号）。\n"
             "**钉在提案上给人审的事实（不拒）**：source_entries 指向的手册条目"
             "构成多强的复发证据（evidence_strength: none / single / recurrent，"
@@ -753,6 +665,8 @@ register_tool(
                     "description": "支撑它的手册条目正文前缀（唯一匹配即可，不看长度）；"
                                    "有几条、复发几次会算成 evidence_strength 钉在提案上"},
                 "applies_to_nodes": {"type": "array", "items": {"type": "string"}},
+                "contract": {"type": "object", "description": "可复用的 intent、inputs、outputs、checks"},
+                "expected_head": {"type": "string", "description": "修订所基于的版本"},
             },
             "required": ["name", "description", "body_markdown"],
         },

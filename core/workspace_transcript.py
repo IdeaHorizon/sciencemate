@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Any
 
 MAX_TRANSCRIPT_RECORD_BYTES = 5_000_000
+# Workspace indexes are paged at the normal writer limit. Native tool records
+# and older workers can still have a larger, single JSONL source record.
+MAX_TRANSCRIPT_REASSEMBLY_BYTES = 64 * 1024 * 1024
 MAX_WORKSPACE_PAGE_BYTES = 64_000
 _CHUNK_BYTES = 45_000
 _FIELDS = ("paths", "file_stats", "patch")

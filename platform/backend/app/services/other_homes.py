@@ -30,6 +30,15 @@ class ThereIsNoSuchHomeError(SaidToAPerson):
         self.message = message
         self.status = status
 
+    @property
+    def desktop_status(self) -> int:
+        """An external login challenge is a connection conflict on the desktop.
+
+        Keep the original 401 for per-server availability and credential checks.
+        Only a challenge from the desktop itself may invalidate its session.
+        """
+        return 409 if self.status == 401 else self.status
+
 
 @dataclass(frozen=True)
 class HomeProvider:

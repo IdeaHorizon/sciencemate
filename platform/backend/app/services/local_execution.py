@@ -85,6 +85,7 @@ from app.services.session_naming import schedule_session_autoname
 from app.services.sessions import (
     append_session_message,
     build_platform_context_snapshot,
+    pause_presentation_kind,
     set_session_title_from_first_message,
 )
 from app.services.user_interface import language_for, say
@@ -504,11 +505,8 @@ def _offer_id(pause: dict) -> str | None:
 
 def _pause_status(pause: dict) -> str:
     metadata = pause.get("metadata") if isinstance(pause.get("metadata"), dict) else {}
-    return (
-        "waiting_permission"
-        if metadata.get("type") in {"highrisk_confirm", "permission"}
-        else "waiting_human"
-    )
+    kind = pause_presentation_kind(None, metadata.get("type"), pause.get(PAUSE_OFFER_KEY))
+    return "waiting_permission" if kind == "permission" else "waiting_human"
 
 
 async def _validate_resume_binding(
@@ -897,7 +895,12 @@ async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
             # Later output is already queued by the registered live reader.
             recovered = terminal_event_on_disk(run, request_id=request_id) if disk_result is None else None
             async with factory() as replay_db:
-                await _replay_worker_events(replay_db, run=run, owner_user_id=binding.user_id)
+                terminal = disk_result
+                if recovered and recovered.get("type") == "result":
+                    terminal = recovered.get("data")
+                await _replay_worker_events(
+                    replay_db, run=run, owner_user_id=binding.user_id, terminal_result=terminal,
+                )
                 await replay_db.commit()
             return recovered
 
@@ -1086,6 +1089,7 @@ async def _model_reply(
     autonomy: "AutonomyPolicy | None" = None,
     science_goal: dict | None = None,
     choice: dict | None = None,
+    text_offer_id: str | None = None,
     review_pending: PendingReview | None = None,
     rejoin: "RejoinTarget | None" = None,
     language: str = "zh",
@@ -1120,7 +1124,9 @@ async def _model_reply(
             run_id=run_id,
             session_id=session_id,
             answer=message,
+            interface_language=language,
             choice=choice,
+            **({"text_offer_id": text_offer_id} if text_offer_id else {}),
             **({"science_goal": science_goal} if science_goal else {}),
             **({"review_pending": review_pending} if review_pending is not None else {}),
             on_progress=on_progress,
@@ -1224,6 +1230,7 @@ async def execute_local_turn(
     project: Project | None,
     on_progress: ProgressCallback,
     choice: dict | None = None,
+    text_offer_id: str | None = None,
     review_pending: PendingReview | None = None,
     system_continuation: bool = False,
     rejoin: "RejoinTarget | None" = None,
@@ -1327,7 +1334,9 @@ async def execute_local_turn(
         raise HarnessSessionStaleError(
             "The original pause is no longer active", code="review_superseded",
         )
-    if answer_run_id and (paused_binding is None or paused_binding.run_id != answer_run_id):
+    if (answer_run_id or text_offer_id) and (
+        paused_binding is None or paused_binding.run_id != answer_run_id
+    ):
         raise HarnessSessionStaleError("The original pause is no longer active", code="no_pause_to_answer")
     if paused_binding:
         await _validate_resume_binding(
@@ -1942,6 +1951,7 @@ async def execute_local_turn(
             sandbox_attempt=sandbox_attempt,
             autonomy=autonomy,
             choice=choice,
+            **({"text_offer_id": text_offer_id} if text_offer_id else {}),
             **({"science_goal": goal_control} if goal_control else {}),
             **({"review_pending": review_pending} if review_pending is not None else {}),
             rejoin=rejoin,
@@ -2191,6 +2201,8 @@ async def execute_local_turn(
             run.summary = {
                 **(run.summary or {}),
                 **execution_provenance,
+                **({"transcriptIncomplete": True}
+                   if harness_result and harness_result.get("_transcript_incomplete") else {}),
                 "title": (
                     "Permission required"
                     if harness_paused and pause_reason == "waiting_permission"
@@ -2429,7 +2441,13 @@ async def execute_local_turn(
             return {"reply": reply, "run_id": run_id, "command_id": command_id,
                     "status": "incomplete", "session_id": session_id, "conversation_id": session_id,
                     "model_backend_id": backend_id, "research_deadline": research_deadline, "view": view}
-        if getattr(exc, "details", {}).get("worker_alive") or owns_rejoined_request:
+        # An existing worker does not own a new message that never reached
+        # the transport. Settle that command via the normal failure projection.
+        details = getattr(exc, "details", {})
+        unsent_turn = (rejoin is None and not is_answer and not system_continuation
+                       and details.get("request_dispatched") is False
+                       and getattr(exc, "code", "") == "harness_message_not_sent")
+        if (details.get("worker_alive") and not unsent_turn) or owns_rejoined_request:
             # A live owner or its durable terminal result is stronger evidence
             # than an observer exception. Restore observation of this request;
             # never replace the scientific execution with another command.

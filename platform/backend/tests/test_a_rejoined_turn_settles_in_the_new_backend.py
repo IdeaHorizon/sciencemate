@@ -629,3 +629,40 @@ async def test_a_broken_control_connection_rejoins_the_same_worker_and_request(a
         replies = (await db.scalars(select(SessionMessage).where(
             SessionMessage.run_id == item.run_id, SessionMessage.role == "assistant"))).all()
         assert [message.content for message in replies] == ["same worker finished"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_confirmed_cancellation_survives_replay_of_large_or_damaged_history(
+    adoption_wired, seeded, damaged,
+):
+    item, factory = seeded
+    request_id = "turn-cancelled-with-history"
+    declare_activity(item.state_root, pid=item.proc.pid, spawn_token=TOKEN, state="working",
+                     turn_id=request_id, app_binding=item.binding())
+    transcript = item.state_root / "transcript.jsonl"
+    raw = {"event": "llm_response", "at": "2026-11-12T00:00:00+00:00",
+           "text": "x" * 7_036_134,
+           "usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14}}
+    transcript.write_bytes(json.dumps(raw).encode() + b"\n")
+    cue(item.cue_dir, type="transcript", transcript_path=str(transcript), byte_start=0,
+        byte_end=transcript.stat().st_size + int(damaged), event={"event": "llm_response"})
+    await _wait_until(lambda: any(e.get("type") == "transcript" for e in _events(item.state_root)),
+                      timeout=10, what="record on disk")
+    actual = {**_completed_result(item, request_id, ""), "status": "cancelled"}
+    cue(item.cue_dir, type="result", request_id=request_id, data=actual)
+    await _wait_until(lambda: any(e.get("type") == "result" for e in _events(item.state_root)),
+                      timeout=10, what="cancellation on disk")
+    declare_activity(item.state_root, pid=item.proc.pid, spawn_token=TOKEN, state="idle")
+    assert await _adopt_through_the_real_entry(factory) == 0
+    await _wait_until(lambda: detached_execution_count(REJOIN_KIND) == 0, timeout=20,
+                      what="confirmation of the stopped turn")
+    async with factory() as db:
+        run = await db.get(Run, item.run_id)
+        assert run.status == "cancelled"
+        assert bool(run.summary.get("transcriptIncomplete")) is damaged
+        command = await db.get(Command, item.command_id)
+        assert command.result is not None or command.error is not None
+        assert await db.scalar(select(func.count()).select_from(Command).where(
+            Command.run_id == item.run_id)) == 1
+        assert transcript.stat().st_size > 7_000_000

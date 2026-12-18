@@ -4,7 +4,7 @@
 
 - 会话派出去的**每一个** run 都在里面，不只是调度器那一个 —— 节点里出的错
   在子 run 的目录里（本机实测一个会话 12 个子 run，与调度器目录平级）。
-- 同一时段的后端日志在里面，更早的不在；traceback 跟着它那条记录走。
+- 同一时段与本会话关联的后端日志在里面，更早的不在；traceback 跟着它那条记录走。
 - 模型的 key 一个字节都不出门，哪个文件里都没有。
 - 组织服务器上，别人的日志不进包。
 - 打完的临时文件不留在服务器上。
@@ -21,7 +21,7 @@ import os
 import sys
 import tempfile
 import zipfile
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -30,7 +30,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 
 from app.config import the_data_root
-from app.models.execution import SessionProjection
+from app.models.execution import ExecutionEvent, Run, SessionMessage, SessionProjection
 from app.models.model_backend import ModelBackendConfig
 from app.services import session_diagnostics as diagnostics
 from app.services.model_backends import encrypt_api_key
@@ -119,20 +119,37 @@ async def test_the_bundle_carries_every_run_the_logs_of_that_time_and_no_key(
     # 用命名管道造它（套接字路径在这层嵌套目录下会超 104 字节的上限）。
     special = hasattr(os, "mkfifo")
     if special:
-        os.mkfifo(runs["orchestrator"] / "w.sock")
+        os.mkfifo(runs["orchestrator"] / "execution.json")
 
     logs = the_data_root() / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     (logs / "backend.log").write_text(
         _log_line(created_local - timedelta(days=2), "两天前的事，不该进包")
-        + _log_line(created_local + timedelta(seconds=5), "会话开始后出的错")
-        + "Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: 跟着上一条走\n"
+        + _log_line(created_local, f"GET /sessions/sibling/events?ref={session_id} private-sibling")
+        + _log_line(created_local, "private-unrelated")
+        + f"Traceback mentions {session_id} but belongs to another session.\n"
+        + _log_line(created_local + timedelta(seconds=5), f"{session_id} 会话开始后出的错")
+        + 'Traceback (most recent call last):\n  File "x.py", line 1\nValueError: 跟着上一条走\n'
         + _log_line(
-            created_local + timedelta(seconds=6), f"GET /x Authorization=Bearer {'a' * 32}"
+            created_local + timedelta(seconds=6),
+            f"GET /sessions/{session_id}/x Authorization=Bearer {'a' * 32}",
         ),
         encoding="utf-8",
     )
-    (logs / "shell.log").write_text("READY http://127.0.0.1:1234/\n", encoding="utf-8")
+    for name in ("shell.log", "permissions.jsonl", "permissions-snapshot.json", "unrelated.log"):
+        (logs / name).write_text("private-machine-log", encoding="utf-8")
+    for name in (
+        "scratch/events.jsonl",
+        "conversation.json",
+        ".chat.lock",
+        "skill_snapshot.json",
+        "first_turn_node_inputs.json",
+        ".platform-runtime-identity.json",
+        "private-data.txt",
+    ):
+        output = runs["orchestrator"] / name
+        output.parent.mkdir(exist_ok=True)
+        output.write_text("private-duplicate", encoding="utf-8")
 
     scratch = tmp_path / "tmp"
     scratch.mkdir()
@@ -150,10 +167,8 @@ async def test_the_bundle_carries_every_run_the_logs_of_that_time_and_no_key(
     for name in (
         f"{orchestrator}/events.jsonl",
         f"{orchestrator}/transcript.jsonl",
-        f"{orchestrator}/event_blobs/a43c.bin",
         f"runs/{runs['child'].name}/events.jsonl",
         "logs/backend.log",
-        "logs/shell.log",
         "manifest.json",
         "README.txt",
     ):
@@ -172,12 +187,22 @@ async def test_the_bundle_carries_every_run_the_logs_of_that_time_and_no_key(
 
     manifest = json.loads(members["manifest.json"])
     assert manifest["session"]["id"] == session_id
-    assert manifest["sources"]["runs_root"] == str(runs_root)
+    assert manifest["scope"] == "detailed"
+    assert manifest["timeline"]["runs"]["items"] == []
+    assert manifest["timeline"]["events"]["items"] == []
+    assert f"{orchestrator}/event_blobs/a43c.bin" not in members
+    assert "logs/shell.log" not in members
+    assert all("private-" not in name for name in members)
+    for data in members.values():
+        assert b"private-" not in data and str(tmp_path).encode() not in data
+    assert "title" not in manifest["session"] and "git_worktree_path" not in manifest["session"]
     assert manifest["app"]["profile"] == "personal"
     assert manifest["redactions"] >= 2
     if special:
-        assert f"{orchestrator}/w.sock" not in members
-        assert {"path": f"{orchestrator}/w.sock", "reason": "不是普通文件"} in manifest["skipped"]
+        assert f"{orchestrator}/execution.json" not in members
+        assert {"path": f"{orchestrator}/execution.json", "reason": "不是普通文件"} in manifest[
+            "skipped"
+        ]
 
     assert list(scratch.iterdir()) == [], "打完的 zip 不许留在服务器的临时目录里"
 
@@ -203,6 +228,8 @@ def test_on_an_org_server_only_records_naming_this_session_leave(tmp_path) -> No
     logs.mkdir()
     (logs / "backend.log").write_text(
         _log_line(now, "GET /api/v1/projects/proj-mine/sessions/sess-mine/events")
+        + _log_line(now, "GET /api/v1/projects/proj-mine/sessions/sess-mine-sibling/events")
+        + _log_line(now, "GET /api/v1/projects/proj-mine/sessions/sess-other/events")
         + _log_line(now, "别人的会话 sess-theirs 出错了")
         + "Traceback: 别人的 traceback\n"
         + _log_line(now, "Harness worker for proj-mine/sess-mine exited mid-session")
@@ -224,6 +251,7 @@ def test_on_an_org_server_only_records_naming_this_session_leave(tmp_path) -> No
     assert "sess-mine/events" in text
     assert "worker stderr 的续行" in text
     assert "sess-theirs" not in text and "别人的 traceback" not in text
+    assert "sess-mine-sibling" not in text and "sess-other" not in text
     assert "logs/shell.log" not in members
     assert bundle.manifest["app"]["profile"] == "org"
 
@@ -254,7 +282,7 @@ def test_the_org_server_is_wired_to_filter_through_the_assembly(monkeypatch) -> 
     assert bundle.manifest["app"]["profile"] == "org"
 
 
-def test_an_oversized_log_keeps_its_tail_and_an_oversized_blob_is_named_not_packed(
+def test_an_oversized_log_keeps_its_tail_and_an_oversized_snapshot_is_named_not_packed(
     tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setattr(diagnostics, "FILE_CAP_BYTES", 64)
@@ -262,7 +290,7 @@ def test_an_oversized_log_keeps_its_tail_and_an_oversized_blob_is_named_not_pack
     runs.mkdir(parents=True)
     lines = [json.dumps({"n": index}) for index in range(40)]
     (runs / "events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (runs / "big.bin").write_bytes(b"\x00" * 1000)
+    (runs / "activity.json").write_bytes(b"\x00" * 1000)
 
     bundle = write_diagnostics_bundle(
         project_id="p", session_id="s", session_facts={}, session_created_at=None,
@@ -276,9 +304,9 @@ def test_an_oversized_log_keeps_its_tail_and_an_oversized_blob_is_named_not_pack
     kept = members["runs/orchestrator__p__session__s/events.jsonl"].decode().splitlines()
     assert kept[-1] == lines[-1], "出事的地方通常在最后 —— 留的必须是尾巴"
     assert all(json.loads(line) for line in kept), "从一个完整行开始，每一行都读得懂"
-    assert "runs/orchestrator__p__session__s/big.bin" not in members
+    assert "runs/orchestrator__p__session__s/activity.json" not in members
     skipped = {entry["path"]: entry for entry in bundle.manifest["skipped"]}
-    assert skipped["runs/orchestrator__p__session__s/big.bin"]["bytes"] == 1000
+    assert skipped["runs/orchestrator__p__session__s/activity.json"]["bytes"] == 1000
 
 
 def test_the_log_slice_drops_the_oldest_records_when_it_is_too_big(tmp_path) -> None:
@@ -352,7 +380,7 @@ def test_what_the_ui_would_hide_does_not_leave_in_the_bundle(tmp_path) -> None:
     )
     (runs / "activity.json").write_text(
         json.dumps({"pid": 4242, "spawn_token": spawn_token}, indent=2), encoding="utf-8")
-    (runs / "notes.txt").write_text(f"模型写下的笔记\n{pem}\n", encoding="utf-8")
+    (runs / "transcript.jsonl").write_text(f"模型写下的笔记\n{pem}\n", encoding="utf-8")
     (runs / "event_blobs" / "b1.bin").write_bytes(
         b"\x00\xff\xfe" + f"Authorization: Bearer {github}".encode() + b"\x80\x81")
 
@@ -369,7 +397,9 @@ def test_what_the_ui_would_hide_does_not_leave_in_the_bundle(tmp_path) -> None:
     for secret in (connection, "hunter2pass", aws, github, "MIIEow", spawn_token,
                    "p@ssw0rd-plain", "session=abcdef0123456789"):
         assert secret.encode() not in everything, f"{secret!r} 出了门"
-    blob = members["runs/orchestrator__p__session__s/event_blobs/b1.bin"]
+    assert "runs/orchestrator__p__session__s/event_blobs/b1.bin" not in members
+    blob, hits = diagnostics.Redactor([])((runs / "event_blobs" / "b1.bin").read_bytes())
+    assert hits and github.encode() not in blob
     assert blob.startswith(b"\x00\xff\xfe") and blob.endswith(b"\x80\x81"), "二进制原样往返"
     # 只抹密钥，不做界面那套截断和路径缩写：诊断要的是原样的证据。
     events = members["runs/orchestrator__p__session__s/events.jsonl"].decode()
@@ -407,7 +437,7 @@ def test_logs_count_toward_the_whole_bundle_cap(tmp_path, monkeypatch) -> None:
     (runs / "events.jsonl").write_text("x" * 150 + "\n", encoding="utf-8")
     logs = tmp_path / "logs"
     logs.mkdir()
-    (logs / "backend.log").write_text(_log_line(now, "y" * 120), encoding="utf-8")
+    (logs / "backend.log").write_text(_log_line(now, "s " + "y" * 120), encoding="utf-8")
 
     bundle = write_diagnostics_bundle(
         project_id="p", session_id="s", session_facts={}, session_created_at=None,
@@ -487,3 +517,176 @@ def test_a_bundle_without_an_environment_report_says_so(tmp_path) -> None:
         assert "logs/environment.json" in _members(bundle.path.read_bytes())
     finally:
         bundle.path.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+async def test_summary_without_run_files_shows_scoped_recent_failure_even_after_archive(
+    runtime_client, monkeypatch,
+):
+    from app.api.v1 import sessions as api
+
+    client, factory = runtime_client
+    token = await _token(client, "researcher@atrium.local")
+    project, session_id = await _open_session(client, token)
+    _, sibling = await _open_session(client, token)
+    now = datetime.now(UTC)
+    async with factory() as db:
+        session = await db.get(SessionProjection, session_id)
+        session.title = "private-title"
+        session.lifecycle_status = "archived"
+        scope = dict(tenant_id=session.tenant_id, workspace_id=session.workspace_id,
+                     project_id=project, session_id=session_id)
+        for i in range(21):
+            db.add(
+                Run(
+                    **scope,
+                    id=f"run-{i}",
+                    node_type="experiment",
+                    status="failed",
+                    created_at=now + timedelta(seconds=i),
+                    retry_count=2,
+                    summary={
+                        "failure": {
+                            "code": "worker_failed" if i != 10 else "/private-code/user path",
+                            "message": "private-detail",
+                        }
+                    },
+                )
+            )
+        db.add(Run(**{**scope, "session_id": sibling}, id="sibling-run",
+                   status="running", created_at=now + timedelta(minutes=1)))
+        db.add(SessionMessage(
+            session_id=session_id, sequence=102, role="user", content="private-conversation",
+            actor_user_id="private-user", run_id="run-20",
+        ))
+        await db.flush()
+        for i in range(1, 102):
+            db.add(ExecutionEvent(
+                **scope, id=f"event-{i}", sequence=i, run_id="run-20", attempt_no=3,
+                kind="tool.failed", occurred_at=now, origin="raw_transcript",
+                payload={"text": "private-payload"}, visibility="standard", adapter_version="1",
+            ))
+        await db.commit()
+
+    async def report(*args, **kwargs):
+        return {"source": "live", "warnings": [{"code": "environment_warning",
+                "severity": "degraded", "path": "/private-path", "details": "x" * 3_000_000}]}
+
+    def unavailable(*args):
+        pytest.fail("Summary must not browse the session runtime")
+
+    monkeypatch.setattr(api, "current_environment", report)
+    monkeypatch.setattr(diagnostics, "session_runs_root", unavailable)
+    url = f"/api/v1/projects/{project}/sessions/{session_id}/diagnostics/summary"
+    response = await client.get(url, headers=_headers(token))
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert "diagnostics-summary-" in response.headers["content-disposition"]
+    files = _members(response.content)
+    assert set(files) == {"README.txt", "manifest.json"}
+    assert (
+        b"private-" not in b"".join(files.values()) and b"sibling-run" not in files["manifest.json"]
+    )
+    manifest = json.loads(files["manifest.json"])
+    assert manifest["scope"] == "summary" and not manifest["sources"]
+    for value in (
+        "worker_failed",
+        "tool.failed",
+        "run-20",
+        manifest["request_id"],
+        "environment_warning",
+    ):
+        assert value.encode() in files["README.txt"]
+    assert manifest["timeline"]["runs"]["items"][9]["failure_code"] is None
+    assert manifest["session"]["lifecycle_status"] == "archived"
+    assert manifest["environment"]["warnings"] == [
+        {"code": "environment_warning", "severity": "degraded"}
+    ]
+    assert manifest["request_id"] == response.headers["x-request-id"]
+    runs = manifest["timeline"]["runs"]
+    assert runs["has_older"] and len(runs["items"]) == 20
+    last = runs["items"][-1]
+    assert (
+        last["id"] == "run-20"
+        and last["failure_code"] == "worker_failed"
+        and last["retry_count"] == 2
+    )
+    events = manifest["timeline"]["events"]
+    assert events["has_older"] and [e["sequence"] for e in events["items"]] == list(range(2, 102))
+    assert events["items"][-1]["kind"] == "tool.failed"
+    messages = manifest["timeline"]["messages"]["items"]
+    assert messages[-1]["role"] == "user" and messages[-1]["sequence"] == 102
+    async with factory() as db:
+        assert (await db.get(SessionProjection, session_id)).lifecycle_status == "archived"
+
+
+def test_unreadable_log_directory_and_secret_filename_do_not_spoil_export(tmp_path, monkeypatch):
+    logs, runs = tmp_path / "logs", tmp_path / "runs"
+    logs.mkdir()
+    runs.mkdir()
+    (runs / (SECRET + ".txt")).write_bytes(b"private-content")
+    (runs / "events.jsonl").write_text("evidence")
+    original = Path.lstat
+
+    def denied(path):
+        if path == logs / "backend.log":
+            raise PermissionError("denied")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    bundle = write_diagnostics_bundle(
+        project_id="p", session_id="s", session_facts={}, session_created_at=None,
+        runs_root=runs, logs_dir=logs, secrets=[SECRET], shared_log=False,
+        profile_label="personal", app_version=None, destination_dir=tmp_path,
+    )
+    files = _members(bundle.path.read_bytes())
+    assert not any(SECRET in name for name in files)
+    assert SECRET.encode() not in b"".join(files.values())
+    assert files["runs/events.jsonl"] == b"evidence"
+    assert any(row["path"] == "logs/backend.log" and "PermissionError" in row["reason"]
+               for row in json.loads(files["manifest.json"])["skipped"])
+
+
+def test_detailed_archive_keeps_failure_and_current_turn_without_replaying_context(tmp_path):
+    runs = tmp_path / "runs"
+    folder = runs / "orchestrator__project__session__target"
+    folder.mkdir(parents=True)
+    seed = {"event": "loop_seed", "seed_bytes": 812, "messages": [
+        {"role": "system", "content": "private-system"},
+        {"role": "user", "content": "private-previous"},
+        {"role": "user", "content": "current question"},
+    ]}
+    records = [
+        seed, {"event": "hook_injection", "contents": ["private-document"], "count": 1},
+        {"event": "llm_response", "reasoning_content": "private-reasoning", "content": "reply",
+         "model_binding": {"base_url": "https://private-host", "provider": "model_provider"}},
+        {"event": "error", "session_id": "target", "code": "worker_failed"},
+        {"event": "error", "session_id": "another", "message": "private-other"},
+    ]
+    (folder / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    (folder / "events.jsonl").write_text(
+        json.dumps({"type": "transcript", "event": seed, "transcript_path": "/private-user"}) + "\n"
+        + '{"event":"loop_seed","messages":["private-truncated"\n'
+        + '{"event":"tool_result","result":"' + ("x" * (2 * 1024 * 1024)) + 'private-huge"}\n'
+    )
+    (folder / "activity.json").write_text('{"command":"private-process","state":"interrupted"}')
+    archive = write_diagnostics_bundle(
+        project_id="project", session_id="target", session_facts={"title": "private-title"},
+        session_created_at=None, runs_root=runs, logs_dir=tmp_path / "logs", secrets=[],
+        shared_log=False, profile_label="personal", app_version=None, destination_dir=tmp_path,
+        environment={"source": "live", "data_root": "/private-location",
+                     "doctor": {"secret": "private-note"}, "capabilities": {"readable": True}},
+    )
+    try:
+        files = _members(archive.path.read_bytes())
+    finally:
+        archive.path.unlink()
+    data = b"\n".join(files.values())
+    assert b"private-" not in data
+    assert data.count(b"current question") == 1
+    for expected in (b"worker_failed", b"model_provider", b"reply", b"interrupted", b"readable",
+                     b"record_too_large", b"invalid_json", b"different_session"):
+        assert expected in data
+    for name, value in files.items():
+        if name.endswith(".jsonl"):
+            assert all(json.loads(row) for row in value.splitlines())

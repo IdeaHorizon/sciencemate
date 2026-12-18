@@ -47,8 +47,14 @@ def build() -> Path:
                 source = REPO / name
                 # Refuse symlinks: source archives must not dereference private host files.
                 if source.is_symlink() or not source.is_file():
+                    if name == required:
+                        raise RuntimeError("The personal runtime installer must be a regular file")
                     continue
                 data = source.read_bytes()
+                if name.endswith(".sh"):
+                    # Windows checkouts can contain CRLF. Hash the exact bytes
+                    # Bash will receive, without rewriting the source checkout.
+                    data = data.replace(b"\r\n", b"\n")
                 digest.update(name.encode() + b"\0" + data)
                 destination = "install-runtime.sh" if name == required else "harness/" + name
                 entry = tarfile.TarInfo(destination)

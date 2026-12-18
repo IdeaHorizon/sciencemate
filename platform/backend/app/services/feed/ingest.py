@@ -195,6 +195,13 @@ async def ingest_items(
                 existing.extra = extra_with_witness(existing.extra, witnesses.get(key))
                 if not existing.image_url and item.image_url:
                     existing.image_url = item.image_url
+            elif existing.kind == item.kind == FeedItemKind.PAPER and item.summary:
+                # Older collectors saved a word-boundary preview followed by an ellipsis.
+                # Extend the same abstract in place without replacing a different version.
+                previous = existing.summary or ""
+                if len(item.summary) > len(previous) and item.summary.startswith(previous.removesuffix("…")):
+                    existing.summary = item.summary
+                    existing.extra = extra_with_witness(existing.extra, witnesses.get(key))
             report.duplicates += 1
             continue
         # 条目自带的分类优先于源的默认域：arXiv 的条目知道自己是哪个分类，

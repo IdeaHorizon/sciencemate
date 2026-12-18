@@ -56,6 +56,42 @@ def test_study_relationship_unknown_is_not_direct_and_cache_separates_questions(
 
 
 @pytest.mark.asyncio
+async def test_node_evidence_checks_tail_and_does_not_reuse_a_preview_verdict(monkeypatch, tmp_path):
+    from nodes.literature.tools import academic_evidence as module
+
+    sent = []
+    cue = "diagnosed crop nitrogen deficiency"
+    papers = [dict(row(), doi=f"10.example/{i}", abstract="Measurements. " * 530 + PAPER["abstract"])
+              for i in range(4)]
+
+    async def complete(url, headers, body, diagnostics, **kwargs):
+        batch = json.loads(body["messages"][1]["content"])["papers"]
+        sent.append([p["abstract"] for p in batch])
+        rows = []
+        for p in batch:
+            found = cue in p["abstract"]
+            rows.append(dict(id=p["id"], concepts=[dict(index=0, verdict="supported" if found else "unknown",
+                                                        quote=cue if found else "")], requirements=[]))
+        return {"choices": [{"message": {"content": json.dumps({"papers": rows})}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(module, "request_completion", complete)
+    config = {"api_base": "https://invalid", "api_key": "test", "model": "test"}
+    web = EvidenceReview(STRATEGY, cache_dir=tmp_path, config=config)
+    web.submit(papers)
+    await web.finish(1)
+    assert sent == [[p["abstract"][:6000] for p in papers]]
+    sent.clear()
+    node = EvidenceReview(STRATEGY, cache_dir=tmp_path, config=config, full_abstracts=True)
+    node.submit(papers)
+    await node.finish(1)
+    assert node.diag["cache_hits"] == 0 and node.diag["reviewed"] == 4
+    assert len(sent) == 2 and [text for batch in sent for text in batch] == [p["abstract"] for p in papers]
+    node.apply(papers[0])
+    assert papers[0]["relevance_assessment"]["tier"] == "direct"
+    assert node.key(row()) == web.key(row())
+
+
+@pytest.mark.asyncio
 async def test_cache_reused_without_model_and_metadata_change_invalidates(monkeypatch,tmp_path):
     from nodes.literature.tools import academic_evidence as module
     calls=[]

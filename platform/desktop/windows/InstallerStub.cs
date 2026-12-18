@@ -641,6 +641,18 @@ internal static class Installer
             }
             catch (Exception ex) { outcome.Warnings.Add(Speech.T("开始菜单快捷方式没建成：", "The Start menu shortcut was not created: ") + ex.Message); }
 
+            string helper = Path.Combine(installDir, "ScienceMate-Diagnostics.html");
+            if (File.Exists(IoPath(helper)))
+            {
+                string diagnosticLink = Path.Combine(dir, "ScienceMate Diagnostics.lnk");
+                try
+                {
+                    Footprint.CreateShortcut(diagnosticLink, helper, installDir, "ScienceMate Diagnostics", null);
+                    record.shortcuts.Add(diagnosticLink);
+                }
+                catch (Exception ex) { outcome.Warnings.Add(Speech.T("未创建离线诊断快捷方式：", "Could not add the diagnostics shortcut: ") + ex.Message); }
+            }
+
             // 卸载入口也放在开始菜单那个文件夹里：从「应用和功能」找得到，从开始菜单
             // 也找得到 —— 装的时候在哪儿看见它，卸的时候就该在哪儿找得到它。
             string uninstaller = Path.Combine(installDir, Footprint.UninstallerExeName);

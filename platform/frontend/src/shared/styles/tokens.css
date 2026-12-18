@@ -51,6 +51,12 @@
   --dark-danger-bg: rgba(242, 99, 93, 0.14);
   --dark-info: #85b2ff;
   --dark-info-bg: rgba(133, 178, 255, 0.14);
+  /* 用量热力图：0 为中性灰，两种主题下 1–4 均从浅蓝到深蓝。 */
+  --dark-usage-0: #2c2f36;
+  --dark-usage-1: #b9dafa;
+  --dark-usage-2: #71b0fa;
+  --dark-usage-3: #3286ff;
+  --dark-usage-4: #205ce4;
   --dark-score-excellent: #45c468;
   --dark-score-good: #5dd87a;
   --dark-score-fair: #e0a83b;
@@ -89,6 +95,11 @@
   --light-danger-bg: rgba(200, 30, 43, 0.09);
   --light-info: #2563eb;
   --light-info-bg: rgba(37, 99, 235, 0.09);
+  --light-usage-0: #e7e9ee;
+  --light-usage-1: #8fc0ff;
+  --light-usage-2: #488ae6;
+  --light-usage-3: #2256b9;
+  --light-usage-4: #102f70;
   --light-score-excellent: #15803d;
   --light-score-good: #2da44e;
   --light-score-fair: #9a6200;
@@ -188,6 +199,11 @@
   --color-danger-bg: var(--dark-danger-bg);
   --color-info: var(--dark-info);
   --color-info-bg: var(--dark-info-bg);
+  --color-usage-0: var(--dark-usage-0);
+  --color-usage-1: var(--dark-usage-1);
+  --color-usage-2: var(--dark-usage-2);
+  --color-usage-3: var(--dark-usage-3);
+  --color-usage-4: var(--dark-usage-4);
   --color-score-excellent: var(--dark-score-excellent);
   --color-score-good: var(--dark-score-good);
   --color-score-fair: var(--dark-score-fair);
@@ -227,6 +243,11 @@
   --color-danger-bg: var(--light-danger-bg);
   --color-info: var(--light-info);
   --color-info-bg: var(--light-info-bg);
+  --color-usage-0: var(--light-usage-0);
+  --color-usage-1: var(--light-usage-1);
+  --color-usage-2: var(--light-usage-2);
+  --color-usage-3: var(--light-usage-3);
+  --color-usage-4: var(--light-usage-4);
   --color-score-excellent: var(--light-score-excellent);
   --color-score-good: var(--light-score-good);
   --color-score-fair: var(--light-score-fair);
@@ -268,6 +289,11 @@
     --color-danger-bg: var(--light-danger-bg);
     --color-info: var(--light-info);
     --color-info-bg: var(--light-info-bg);
+    --color-usage-0: var(--light-usage-0);
+    --color-usage-1: var(--light-usage-1);
+    --color-usage-2: var(--light-usage-2);
+    --color-usage-3: var(--light-usage-3);
+    --color-usage-4: var(--light-usage-4);
     --color-score-excellent: var(--light-score-excellent);
     --color-score-good: var(--light-score-good);
     --color-score-fair: var(--light-score-fair);

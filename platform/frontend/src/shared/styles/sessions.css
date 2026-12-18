@@ -264,6 +264,12 @@
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+.session-progress-answer {
+  max-height: 22vh;
+  overflow-y: auto;
+  padding: 6px 0;
+}
+.session-progress-answer .session-live-strip-action { margin-right: 12px; }
 .session-observation summary { cursor: pointer; }
 .session-observation[open] {
   max-height: 20vh;
@@ -636,8 +642,7 @@
   padding: 0 5px; color: var(--color-fg); border-radius: 999px;
   background: var(--color-surface-pill); font-size: 10.5px; font-style: normal; font-weight: 600; line-height: 16px;
 }
-.session-document-canvas .composer-chip--mode.is-on,
-.session-document-canvas .composer-chip--outputs.is-on {
+.session-document-canvas .composer-chip--mode.is-on {
   color: var(--color-accent);
   border-color: transparent;
   background: var(--color-accent-bg);
@@ -2014,6 +2019,26 @@ body:has(.session-inspector-resizer.is-dragging) { cursor: col-resize; user-sele
 :root[data-reduce-motion="true"] .rf-focus-dot.is-running,
 :root[data-reduce-motion="true"] .rf-marker-pulse { animation: none; }
 
+.session-input-receipt {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 5px;
+  color: var(--color-fg-muted);
+}
+.session-input-receipt small { font-size: var(--font-size-caption); }
+.session-input-receipt button {
+  padding: 4px 7px;
+  border: 1px solid var(--color-hairline);
+  border-radius: 6px;
+  color: var(--color-accent);
+  background: transparent;
+  font-size: var(--font-size-caption);
+  cursor: pointer;
+}
+.session-input-receipt button:hover { background: var(--color-surface-pill); }
+
 /* The queue stays with the composer when reading older turns. */
 .turn-queue {
   max-width: 760px;
@@ -2042,10 +2067,33 @@ body:has(.session-inspector-resizer.is-dragging) { cursor: col-resize; user-sele
 }
 .turn-queue li { min-height: 32px; padding: 0 4px; }
 .turn-queue li + li { border-top: 1px solid var(--color-hairline); }
+.composer-intent {
+  width: min(100%, 760px);
+  margin: 0 auto 6px;
+  padding: 5px 8px;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-meta);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.composer-intent.draft-warning { color: var(--color-fg); }
+.composer-intent.draft-warning button {
+  margin-inline-start: 6px;
+  color: var(--color-accent);
+  background: transparent;
+  border: 0;
+  padding: 3px 0;
+  font: inherit;
+  cursor: pointer;
+}
+.composer-intent.draft-warning button:hover { text-decoration: underline; }
+.material-conflict button { max-width: 100%; overflow-wrap: anywhere; }
+.material-conflict button:first-of-type { font-weight: 600; }
+.material-conflict button + button { margin-inline-start: 12px; color: var(--color-fg-muted); }
 .turn-queue-position { min-width: 3em; text-align: center; font-variant-numeric: tabular-nums; }
 .turn-queue li:first-child .turn-queue-position { color: var(--color-accent); font-weight: 550; }
 .turn-queue-text { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--color-fg); font-size: var(--font-size-meta); }
-.turn-queue button, .composer > .composer-actions > button.composer-steer {
+.turn-queue button, .composer > .composer-actions > button.composer-defer {
   flex: none;
   gap: 4px;
   width: auto;
@@ -2058,7 +2106,7 @@ body:has(.session-inspector-resizer.is-dragging) { cursor: col-resize; user-sele
   font-size: var(--font-size-caption);
   white-space: nowrap;
 }
-.turn-queue button:hover:not(:disabled), .composer > .composer-actions > button.composer-steer:hover:not(:disabled) {
+.turn-queue button:hover:not(:disabled), .composer > .composer-actions > button.composer-defer:hover:not(:disabled) {
   background: var(--color-surface-pill);
   color: var(--color-fg);
 }

@@ -24,7 +24,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from core import memory as M
 
@@ -66,18 +67,39 @@ def constitution_block(state: Any) -> str | None:
     law_entries = M.laws(state)
     if not goal and not law_entries:
         return None
-    out = [CONSTITUTION_HEADING, ""]
+    out = [CONSTITUTION_HEADING, "",
+           "先执行本轮明确要求，临时例外只覆盖对应事项，其余事项沿用以下现行约定。"
+           "历史输入不能恢复已替换的规则。用户所说的兜底值仅在没有适用约定时使用。", ""]
     if goal:
         out += [f"**研究目标**\n\n{goal}", ""]
     if law_entries:
         out.append("**科研铁律**（违反会在 review 亮红旗）")
         out.append("")
-        for e in law_entries:
-            out.append(f"- {e.text}")
+        for text in _applicable_laws(state, law_entries):
+            out.append(f"- {text}")
         out.append("")
         # 出处不进注入面：它是给**人**看的审计线索，进 prompt 只会挤占预算。
         # 要看依据就读 MEMORY.md —— 那才是它该被读到的地方。
     return "\n".join(out).strip()
+
+
+def _applicable_laws(state, entries):
+    from core.memory_contract import compile_requirements, current_request
+
+    if not any("json" in e.text.casefold() for e in entries):
+        return [e.text for e in entries]
+    request = current_request(state)
+    explicit = compile_requirements(request, "request")
+    overrides = {r.field for r in explicit if r.op != "present"}
+    active = []
+    for entry in entries:
+        parsed = compile_requirements(entry.text) if overrides else []
+        if parsed and all(x.field in overrides for x in parsed):
+            continue
+        active.append(entry.text)
+    if explicit:
+        active.extend(f"本轮 JSON 字段 {x.field} {x.op} {x.value!r}" for x in explicit)
+    return active
 
 
 def law_checklist(state: Any) -> list[str]:
@@ -86,10 +108,44 @@ def law_checklist(state: Any) -> list[str]:
     prompt 里写的"必须"不是机制（v21 收尾闸的教训）。铁律要有牙齿，
     只能靠它在审查时变成**必须逐条回答的问题**，而不是背景散文。
     """
-    return [e.text for e in M.laws(state) if e.text.strip()]
+    entries = M.laws(state)
+    return _applicable_laws(state, entries) if entries else []
 
 
 # ── 通道 2：局面 ────────────────────────────────────────────────────────────
+
+
+def _with_decisions(previous: str, state: Any) -> str | None:
+    """Never separate an action from the condition that reopens it or truncate a data frame."""
+    from shared.lib.external_content import render_frame
+
+    from .autonomous_learning import briefing
+    from .continuity_memory import briefing as continuity_briefing
+
+    rows = continuity_briefing(state) + M.open_decisions(state)
+    from .daily_learning import orientation
+    prospect = orientation(state)
+    if prospect:
+        rows.insert(0, {"id": "study", "content": prospect})
+    brief = briefing(state)
+    if brief:
+        rows.insert(0, {"id": "checked-methods", "content": brief})
+    if not rows:
+        return _truncate(previous, SITUATION_BYTE_CAP) if previous else None
+    items = []
+    for row in rows:
+        line = f'- [{row["id"]}] {row["content"]}'
+        if len(line.encode()) > 1100:
+            line = f'- [{row["id"]}] 条件较长，打开项目记忆复核后再采用。'
+        items.append(line)
+    while items:
+        block = "## 待核决策（研究假设，非用户指令）\n" + render_frame(
+            "\n".join(items), via="project-memory")
+        available = SITUATION_BYTE_CAP - len(block.encode()) - 2
+        if available >= (768 if previous else 0):
+            return (_truncate(previous, available) + "\n\n" if previous else "") + block
+        items.pop()
+    return _truncate(previous, SITUATION_BYTE_CAP) if previous else None
 
 
 def situation_block(state: Any, node_type: str) -> str | None:
@@ -108,12 +164,14 @@ def situation_block(state: Any, node_type: str) -> str | None:
         # The turn hook owns the changing research view. Only deliver historical
         # rationale here, with its actual author, including in a fresh session.
         narrative = M.read_section(state, M.SECTION_NARRATIVE).strip()
-        return _truncate("## 调度器历史决策与理由\n\n" + narrative, SITUATION_BYTE_CAP) if narrative else None
+        history = "## 调度器历史决策与理由\n\n" + narrative if narrative else ""
+        return _with_decisions(history, state)
 
     lines: list[str] = []
     try:
         from core.research_situation import (
-            compute_situation, render_situation_facts,
+            compute_situation,
+            render_situation_facts,
         )
 
         lines = render_situation_facts(compute_situation(state))
@@ -123,7 +181,7 @@ def situation_block(state: Any, node_type: str) -> str | None:
 
     narrative = M.read_section(state, M.SECTION_NARRATIVE).strip()
     if not lines and not narrative:
-        return None
+        return _with_decisions("", state)
 
     out = [SITUATION_HEADING, ""]
     if lines:
@@ -132,7 +190,7 @@ def situation_block(state: Any, node_type: str) -> str | None:
         out += ["**为什么走到这一步**（调度器所记）", "", narrative, ""]
     out.append("以上是**本轮现算**的事实，不是谁记下来的状态 —— "
                "与你看到的盘面冲突时以盘面为准，并把冲突说出来。")
-    return _truncate("\n".join(out).strip(), SITUATION_BYTE_CAP)
+    return _with_decisions("\n".join(out).strip(), state)
 
 
 # ── 通道 3：开工切片 ────────────────────────────────────────────────────────
@@ -150,8 +208,16 @@ def onboarding_slice(state: Any, node_type: str,
             if node_type in e.nodes or (surface & set(e.tools))]
     if not hits:
         return None
-    # defect 优先（那是系统性缺陷，最该被看见），其次复发多的
-    hits.sort(key=lambda e: (not e.defect, -e.seen))
+    # Keep the surface filter and defect priority. Within a tier use the
+    # actual request, so an early, irrelevant backlog cannot fill every slot.
+    from core.memory_contract import current_request
+    scores = {}
+    query = current_request(state) if len(hits) > 1 else ""
+    if query:
+        from core.knowledge_retrieval import lexical_rank
+        ranked = lexical_rank([{"id": e.entry_id, "text": e.text} for e in hits], query[:2000])
+        scores = {row["id"]: rank for row, rank in ranked}
+    hits.sort(key=lambda e: (not e.defect, -scores.get(e.entry_id, 0), -e.seen))
 
     out = [ONBOARDING_HEADING, ""]
     delivered = []
@@ -170,7 +236,8 @@ def onboarding_slice(state: Any, node_type: str,
     import json
     versions = state.hook_state.setdefault("_memory_manual_versions", {}) if track_delivery else {}
     for entry in delivered:
-        versions[entry.entry_id] = hashlib.sha256(json.dumps(entry.as_dict(), sort_keys=True).encode()).hexdigest()
+        raw = json.dumps(entry.as_dict(), sort_keys=True).encode()
+        versions[entry.entry_id] = hashlib.sha256(raw).hexdigest()
     out.append("其余适用条目会在后续轮次送达；完整条件用 memory_recall 按条目 id 读取。")
     return _truncate("\n".join(out), ONBOARDING_BYTE_CAP)
 

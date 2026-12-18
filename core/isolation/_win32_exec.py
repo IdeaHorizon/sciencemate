@@ -34,7 +34,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 
 V = ctypes.c_void_p
@@ -135,6 +135,10 @@ def _win32():
     k.WaitForSingleObject.restype = wintypes.DWORD
     k.GetExitCodeProcess.argtypes = [V, ctypes.POINTER(wintypes.DWORD)]
     k.CloseHandle.argtypes = [V]
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, V,
+                              wintypes.DWORD, wintypes.DWORD, V]
+    k.CreateFileW.restype = V
+    k.TerminateProcess.argtypes = [V, wintypes.UINT]
     a.OpenProcessToken.argtypes = [V, wintypes.DWORD, ctypes.POINTER(V)]
     a.DuplicateTokenEx.argtypes = [V, wintypes.DWORD, V, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(V)]
     a.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(V)]
@@ -307,7 +311,10 @@ def _spawn_low_and_wait(k, a, argv: list[str], job: V, *, timeout_ms: int = INFI
     )
     if not ok:
         raise OSError(ctypes.get_last_error(), f"CreateProcessAsUser({argv[0]})")
-    k.AssignProcessToJobObject(job, pi.hProcess)  # 起时挂起 → 先进 job 再放行，无逃逸窗口
+    if not k.AssignProcessToJobObject(job, pi.hProcess):
+        error = ctypes.get_last_error()
+        k.TerminateProcess(pi.hProcess, 1)
+        raise OSError(error, "AssignProcessToJobObject")
     k.ResumeThread(pi.hThread)
     k.WaitForSingleObject(pi.hProcess, timeout_ms)
     code = wintypes.DWORD()
@@ -350,19 +357,40 @@ def _permission_labels(k, a):
         k.CloseHandle(mutex)
 
 
+def _hold_input(k, lifetime: ExitStack, path: str) -> None:
+    """Deny write and delete sharing until the job is closed, including via aliases.
+
+    A directory's inheritable MIC label cannot pin a pre-existing single file.
+    OPEN_EXISTING never creates missing input. An already-open writer must
+    block this launch. NULL security attributes keep the handle out of children.
+    """
+    generic_read, share_read, open_existing = 0x80000000, 1, 3
+    handle = k.CreateFileW(path, generic_read, share_read, None, open_existing, 0, None)
+    if handle in (None, V(-1).value):
+        code = ctypes.get_last_error()
+        raise OSError(code, f"Cannot protect read-only input {path!r} (Win32 error {code})")
+    lifetime.callback(k.CloseHandle, handle)
+
+
 def run(spec: dict, argv: list[str]) -> int:
     global _JOURNAL
     _JOURNAL = str(spec.get("journal") or "") or None
     k, a = _win32()
-    with _permission_labels(k, a):
+    with _permission_labels(k, a), ExitStack() as inputs:
         ordered = spec.get("layers")
         if ordered is None:  # already-created legacy launch specifications
             ordered = ([(root, "rw") for root in spec.get("writable", [])]
                        + [(root, "ro") for root in spec.get("readonly", [])])
-        for root, mode in ordered:
-            _icacls(str(root), "L" if mode == "rw" else "M", strict=True)
-        for marker in spec.get("git", []):
-            _icacls(str(marker), "M", strict=True)
+        rules = list(ordered) + [(marker, "ro") for marker in spec.get("git", [])]
+        # Keep the prepare-time classification if a file disappeared or was
+        # replaced by a directory while waiting. Cover older saved specs too.
+        files = set(spec.get("readonly_files", ()))
+        files.update(str(p) for p, mode in rules if mode == "ro" and not os.path.isdir(p))
+        for path in sorted(files):
+            _hold_input(k, inputs, path)
+        for root, mode in rules:
+            if str(root) not in files:
+                _icacls(str(root), "L" if mode == "rw" else "M", strict=True)
         job = _make_job(k, memory_bytes=int(spec.get("memory_bytes") or 0),
                         pids=int(spec.get("pids") or 0))
         try:
@@ -376,13 +404,49 @@ def run(spec: dict, argv: list[str]) -> int:
             k.CloseHandle(job)
 
 
+_FILE_PROBE = """
+import sys
+from pathlib import Path
+source, output = map(Path, sys.argv[1:])
+if source.read_bytes() != b'original':
+    sys.exit(2)
+replacement = output.with_suffix('.new')
+replacement.write_bytes(b'changed')
+for operation in (lambda: source.write_bytes(b'changed'), source.unlink,
+                  lambda: replacement.replace(source)):
+    try:
+        operation()
+    except PermissionError:
+        continue
+    sys.exit(3)
+output.write_bytes(source.read_bytes())
+"""
+
+
+def _probe_file(k, a, allowed: str, source: str) -> bool:
+    output = os.path.join(allowed, "prediction")
+    try:
+        with ExitStack() as lifetime:
+            _hold_input(k, lifetime, source)
+            job = _make_job(k, memory_bytes=0, pids=0)
+            lifetime.callback(k.CloseHandle, job)
+            rc = _spawn_low_and_wait(
+                k, a, [sys.executable, "-I", "-B", "-c", _FILE_PROBE, source, output],
+                job, timeout_ms=10000, inherit=False,
+            )
+            with open(source, "rb") as original, open(output, "rb") as result:
+                return rc == 0 and original.read() == result.read() == b"original"
+    except OSError:
+        return False
+
+
 def probe() -> dict:
     """自检：在临时目录上真跑一遍，报告哪些不变量在这台机器上确实成立。"""
     import os
     import shutil
 
     caps = {"write_boundary": False, "git_unwritable": False,
-            "readonly_carveout": False,
+            "readonly_carveout": False, "readonly_file": False,
             "pids_cap": False, "mem_cap": False, "group_kill": False,
             "payload_home": False}
     base = tempfile.mkdtemp(prefix="hf-win32-probe-")
@@ -398,6 +462,9 @@ def probe() -> dict:
         os.makedirs(denied)
         os.makedirs(gitdir)
         os.makedirs(carve)
+        source = os.path.join(allowed, "existing input.json")
+        with open(source, "wb") as original:
+            original.write(b"original")
         _icacls(allowed, "L")
         _icacls(carve, "M")
         _icacls(gitdir, "M")
@@ -413,7 +480,10 @@ def probe() -> dict:
         _spawn_low_and_wait(k, a, cmd, job, timeout_ms=20000, inherit=False)
         caps["write_boundary"] = os.path.exists(af) and not os.path.exists(df)
         caps["git_unwritable"] = os.path.exists(af) and not os.path.exists(gf)
-        caps["readonly_carveout"] = os.path.exists(af) and not os.path.exists(cf)
+        caps["readonly_file"] = _probe_file(k, a, allowed, source)
+        caps["readonly_carveout"] = (
+            os.path.exists(af) and not os.path.exists(cf) and caps["readonly_file"]
+        )
 
         # pids_cap：装满一个 ActiveProcessLimit=1 的 job，第二个进程应被 1816 拒
         pjob = _make_job(k, memory_bytes=0, pids=1)

@@ -213,6 +213,29 @@ async def test_recovery_notice_participates_in_rebuild(tmp_path):
     assert _rebuild_and_check(state) == 2     # 第二轮请求含 notice，digest 对上
 
 
+@pytest.mark.asyncio
+async def test_repeated_empty_truncations_keep_one_notice_and_replay_the_reduced_requests(tmp_path):
+    sizes = []
+
+    class EmptyTwice:
+        async def chat(self, messages, **kwargs):
+            assert sum(m.context_slot == "truncation_recovery" for m in messages) == int(
+                bool(sizes))
+            sizes.append(len(messages))
+            if len(sizes) <= 2:
+                return LLMResponse("", [], "length", {"completion_tokens": kwargs["max_tokens"]})
+            return LLMResponse("Recovered.", [], "stop", {})
+
+    harness = NodeHarness(node_type="literature", tools=["list_artifacts"], max_turns=5)
+    state = State.new("literature", tmp_path / "retry", project_id="p")
+    history = [LLMMessage(role="user", content="Original task", origin="caller")]
+    history.extend(LLMMessage(role="assistant", content="old response " * 700, origin="model")
+                   for _ in range(12))
+    result = await run_loop(harness, state, history, EmptyTwice())
+    assert result.terminal_cause == "model_finished"
+    assert sizes[1] < sizes[0] and _rebuild_and_check(state) == 3
+
+
 def test_request_digest_tracks_provider_fields_not_local_rendering_identity():
     from dataclasses import replace
     from core.llm import _msg_to_dict

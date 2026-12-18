@@ -603,3 +603,104 @@ def test_imported_frozen_source_becomes_editable_in_its_own_working_copy(tmp_pat
     assert editable.stat().st_mode & stat.S_IWUSR
     editable.write_text("Actual edited bytes")
     assert not original.stat().st_mode & stat.S_IWUSR and _sha(original) == before
+
+
+@pytest.mark.parametrize(
+    "edit_flat,edit_source", [(True, False), (True, True), (False, True), (False, False)]
+)
+def test_native_export_preserves_edits_and_reports_body_identity(tmp_path, edit_flat, edit_source):
+    from nodes.writing.tools.w_deliver import _submit_manuscript
+
+    state = _state(tmp_path)
+    state.workspace_records_dir = paper_dir(state)
+    working = _configured(state)
+    chapter = working / "parts/results.tex"
+    chapter.write_text("ORIGINAL")
+    first = asyncio.run(_submit_manuscript(state, source_only=True))
+    assert first["status"] == "success"
+    aid = first["artifact"]["id"]
+    flat = state.find_artifact_path(aid)
+    assert flat.parent == paper_dir(state)
+    original = flat.read_text()
+    assert "ORIGINAL" in original
+    archive = Path(first["source_bundle_path"])
+    old_sha = _sha(archive)
+    saved = state.artifact_head(aid)
+    old_receipt = state.hook_state.pop("writing_delivery_receipt")
+    if edit_flat:
+        # Exercise a Windows editor even when this test runs on POSIX.
+        flat.write_text(original.replace("ORIGINAL", "FLAT_EDIT"), newline="\r\n")
+        edited = flat.read_bytes()
+    if edit_source:
+        chapter.write_text("SOURCE_EDIT")
+    result = asyncio.run(
+        _submit_manuscript(
+            state,
+            reason="Revision",
+            source_only=True,
+            quality_status="needs_research",
+            finish_author_segment=True,
+        )
+    )
+    assert _sha(archive) == old_sha
+    with zipfile.ZipFile(archive) as old:
+        assert old.read("parts/results.tex") == b"ORIGINAL"
+    if edit_flat:
+        assert result["status"] == "error", result
+        assert result["registration_status"] == "not_registered" and not result.get(
+            "writing_segment_complete"
+        )
+        assert result["conflict"] == "reading_copy_modified"
+        assert result["working_root"] == str(working) and result["reading_copy"] == str(flat)
+        assert (
+            "parts/results.tex" in result["source_files"]
+            and result["main_tex"] == "tex/article.tex"
+        )
+        assert flat.read_bytes() == edited and b"FLAT_EDIT" in edited
+        assert chapter.read_text() == ("SOURCE_EDIT" if edit_source else "ORIGINAL")
+        assert state.artifact_head(aid).version == saved.version == old_receipt["artifact_version"]
+        assert (
+            state.artifact_head(aid).sha256 == saved.sha256 == old_receipt["artifact_content_hash"]
+        )
+        assert "writing_delivery_receipt" not in state.hook_state
+        # The author reconciles the copy into the real chapter, without deleting either file.
+        chapter.write_text("FLAT_EDIT")
+        result = asyncio.run(_submit_manuscript(state, source_only=True))
+    assert result["status"] == "success", result
+    updated = state.read_artifact(aid)
+    expected = chapter.read_text()
+    assert expected in updated["content"] and expected in flat.read_text()
+    assert result["reading_copy_changed"] is (edit_flat or edit_source)
+    assert (updated["content_hash"] != saved.sha256) is (edit_flat or edit_source)
+    assert (result["content_revision"] != first["content_revision"]) is (edit_flat or edit_source)
+    assert (
+        state.hook_state["writing_delivery_receipt"]["artifact_content_hash"]
+        == updated["content_hash"]
+    )
+    with zipfile.ZipFile(result["source_bundle_path"]) as new:
+        assert new.read("parts/results.tex").decode() == expected
+    assert _sha(archive) == old_sha
+    if not edit_flat and not edit_source:
+        assert result["quality_status"] == "needs_research"
+
+
+def test_export_rechecks_reading_copy_after_packaging(tmp_path, monkeypatch):
+    from nodes.writing.tools import w_deliver, w_delivery_snapshot
+
+    state = _state(tmp_path)
+    _configured(state)
+    first = asyncio.run(w_deliver._submit_manuscript(state, source_only=True))
+    aid = first["artifact"]["id"]
+    flat = state.find_artifact_path(aid)
+    preserve = w_delivery_snapshot.preserve_delivery
+
+    def edit_during_export(*args):
+        pair = preserve(*args)
+        flat.write_text("late edit")
+        return pair
+
+    monkeypatch.setattr(w_delivery_snapshot, "preserve_delivery", edit_during_export)
+    result = asyncio.run(w_deliver._submit_manuscript(state, source_only=True, force=True))
+    assert result["conflict"] == "reading_copy_modified"
+    assert flat.read_text() == "late edit"
+    assert state.artifact_head(aid).version == first["artifact"]["version"]

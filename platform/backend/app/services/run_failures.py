@@ -152,6 +152,30 @@ _FALLS_TO_GENERIC: dict[str, str] = {
 #: `execution_failed` 一模一样，那就别加 —— 多一个条目只是多一句同义的话，
 #: 不会让任何人多做对一件事。
 _COPY: dict[str, _Copy] = {
+    "invalid_scope": _Copy(
+        title={"zh": "无法确认审核身份或项目", "en": "Could not verify the reviewer or project"},
+        body={"zh": "这次审核缺少有效的账号或项目，操作未执行。",
+              "en": "The review requires a valid account and project. No action was taken."},
+        recovery={"zh": "请确认当前登录的账号，再从对应项目打开审核页。",
+                  "en": "Check which account is signed in, then open the review from its project."},
+        retryable=False,
+    ),
+    "invalid_workspace": _Copy(
+        title={"zh": "无法确认研究工作区", "en": "Could not verify the research workspace"},
+        body={"zh": "当前工作区无法访问，或与所选项目和会话不匹配。",
+              "en": "The workspace is unavailable or does not match the selected project and session."},
+        recovery={"zh": "请刷新项目，核对工作区后重新打开会话。",
+                  "en": "Refresh the project, check the workspace and reopen the session."},
+        retryable=False,
+    ),
+    "stale_review": _Copy(
+        title={"zh": "整理建议已失效", "en": "This suggestion is no longer current"},
+        body={"zh": "建议已处理、已过期，或来源发生了变化。本次审核未保存。",
+              "en": "The suggestion expired, was already reviewed or has a changed source. This decision was not saved."},
+        recovery={"zh": "请刷新项目记忆，核对最新的待审建议和来源后再决定。",
+                  "en": "Refresh project memory and check the latest pending suggestion and its sources before deciding."},
+        retryable=False,
+    ),
     "completion_not_suspended": _Copy(
         title={"zh": "该运行暂时无法继续", "en": "This run cannot continue yet"},
         body={"zh": "该运行已恢复，或原运行时尚未准备好接续。没有重派任务。",
@@ -498,6 +522,18 @@ _COPY: dict[str, _Copy] = {
         },
         # 同一份内存压力、同一份工作量，重发不会有别的结果。
         retryable=False,
+    ),
+    "harness_message_not_sent": _Copy(
+        title={"zh": "这条消息未送达", "en": "Message not sent"},
+        body={
+            "zh": "发送前控制连接已断开。后台原有的研究可能仍在运行。",
+            "en": "The control connection closed before sending. Earlier research may still be running.",
+        },
+        recovery={
+            "zh": "请先查看任务进度，待连接恢复后再发送这条消息。",
+            "en": "Check the running task and resend this message once the connection is restored.",
+        },
+        retryable=True,
     ),
     "harness_worker_unreachable": _Copy(
         # 与 `harness_process_exited` 分开的理由：那条是"进程中途死了"，这条是

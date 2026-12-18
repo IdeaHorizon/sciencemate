@@ -496,6 +496,44 @@ async def _write_author_notes(state: Any, markdown: str, **_: Any) -> dict:
             "note": "备注随包交付、不进 PDF；按实际需要组织，可用任意语言。小节名是组织建议，不是科学通过条件。"}
 
 
+def _reading_copy_check(state, title, content=None):
+    """Compare to the ledger digest, never to read_artifact's mutable body."""
+    from .w_project import project_spec, project_tex_sources
+
+    name = title or "manuscript"
+    # The manuscript extension is fixed even before a first save.
+    aid, target = state.artifact_write_target("manuscript", name, "")
+    head = state.artifact_head(aid)
+    previous = head.sha256 if head else None
+    try:
+        current = target.read_bytes()
+    except FileNotFoundError:
+        return previous, None
+    except OSError as exc:
+        return previous, {"status": "error", "registration_status": "not_registered",
+                          "error": f"无法核对阅读副本 {target}，保留现状。{exc}"}
+    if hashlib.sha256(current).hexdigest() == previous:
+        return previous, None
+    # Compare an already reconciled edit to the new preview, allowing Windows
+    # text-mode line endings. Ledger and archive identities remain byte-exact.
+    preview = content if content is not None else manuscript_content(state)
+    if current.replace(b"\r\n", b"\n") == preview.encode().replace(b"\r\n", b"\n"):
+        return previous, None
+    spec = project_spec(state)
+    root = Path(spec["root"])
+    paths = [p.relative_to(root).as_posix() for p in project_tex_sources(state)]
+    return previous, {
+        "status": "error", "registration_status": "not_registered",
+        "conflict": "reading_copy_modified",
+        "reading_copy": str(target), "working_root": str(root), "main_tex": spec["main_tex"],
+        "source_files": paths[:24], "artifact_id": aid, "version": head.version if head else None,
+        "error": f"阅读副本 {target} 有未同步修改，已保留，未登记新版本。"
+                 f"请按副本中的 % === source: 标记核对 {root} 下的源文件"
+                 f"（入口 {spec['main_tex']}）。"
+                 "将需要的修改合入对应章节，确认副本与源稿一致，或先另存副本并移出交付路径，再提交。",
+    }
+
+
 async def _submit_manuscript_files(state: Any, quality_status: str | None = None, reason: str = "",
                              force: bool = False, source_only: bool = False, verified_pdf: bool = False,
                              *, compiled_report: dict | None = None, scientific_responses=None) -> dict:
@@ -508,6 +546,9 @@ async def _submit_manuscript_files(state: Any, quality_status: str | None = None
             raise ValueError("Brief metadata is not a mapping")
     except Exception as exc:
         brief = {"observation_error": f"Brief metadata unavailable: {type(exc).__name__}: {exc}"}
+    _, conflict = _reading_copy_check(state, brief.get("title"))
+    if conflict:
+        return conflict
     render = compiled_report if compiled_report is not None else read_report_observation(paper_dir(state) / "render_report.json")
     if verified_pdf:
         if source_only:
@@ -1097,6 +1138,11 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bund
                                        "visual_pages_seen", "author_inspect_visual_source_pages"]
     if metadata.get("rebuild_verified"):
         metadata["handoff_fields"] += ["rebuild_verified", "verified_bundle_sha256"]
+    from core.ledger import sha256_text
+    previous_digest, conflict = _reading_copy_check(state, metadata.get("title"), content)
+    if conflict:
+        return conflict
+    copy_changed = previous_digest != sha256_text(content) if previous_digest else None
     from core.artifact_capabilities import save_submitted_artifact
     rec = save_submitted_artifact(state, artifact_type="manuscript",
         name=metadata.get("title") or "manuscript", content=content, metadata=metadata,
@@ -1105,6 +1151,7 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bund
     receipt = _publish_delivery_receipt(state, rec["id"], saved)
     declaration = receipt["author_stage_reference"]
     state.append_transcript("writing_submitted", artifact_id=rec["id"], artifact_version=rec["version"],
+                            reading_copy_changed=copy_changed,
                             reused=bool(rec.get("reused")), reason=reason, quality_status=quality_status,
                             quality_status_basis=metadata["quality_status_basis"], author_stage_reference=declaration,
                             content_revision=metadata["content_revision"], revision_observation=revision_observation,
@@ -1121,6 +1168,7 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bund
             "quality_status": quality_status, "quality_status_basis": metadata["quality_status_basis"],
             "rebuild_verified": receipt["rebuild_verified"],
             "content_revision": metadata["content_revision"], "build_id": metadata["build_id"],
+            "reading_copy_changed": copy_changed,
             "content_changed_since_last_export": metadata["content_changed_since_last_export"],
             "revision_observation": revision_observation,
             "author_stage_reference": declaration, "author_stage_applies_to_export": bool(explicit or same),
@@ -1139,7 +1187,12 @@ register_tool(ToolDefinition(
     allowed_node_types=["writing"]), _write_author_notes)
 
 register_tool(ToolDefinition(
-    name="submit_manuscript", description="导出实际稿件与可编辑源码包。无需先补简报、备注或评分；缺少PDF时交源稿，source_only=true可明确选择源码。质量阶段仅为作者标记，真实审读/视觉/结构观察分开保存，不认证科研通过或任务成功。已有PDF须与实际源码同版。",
+    name="submit_manuscript",
+    description=("导出实际稿件与可编辑源码包。请编辑 working_root 下的真实章节，"
+                 "manuscript__*.tex 是生成的阅读副本。无需先补简报、备注或评分。"
+                 "缺少PDF时交源稿，source_only=true可明确选择源码。质量阶段仅为作者标记，"
+                 "真实审读/视觉/结构观察分开保存，不认证科研通过或任务成功。"
+                 "已有PDF须与实际源码同版。"),
     parameters_schema={"type": "object", "properties": {
         "quality_status": {"type": "string", "description": "Optional author stage label, commonly draft/needs_research/ready; not scientific approval."},
         "scientific_responses": RESPONSE_SCHEMA,

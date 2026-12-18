@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from typing import Literal
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -10,14 +12,22 @@ from starlette.concurrency import run_in_threadpool
 from app.auth import get_current_user
 from app.config import the_projects_home
 from app.database import get_db
+from app.models.project import Project
 from app.models.user import User
+from app.policies import has_project_capability
 from app.services import skills
+from app.services.harness_kb import HarnessKBError
+from app.services.knowledge_context import KnowledgeContext, read_context, resolve_context
 from app.services.sessions import require_capability
 from app.services.user_interface import Language, language_on_screen, say
 
 router = APIRouter()
 
 _ERRORS = {
+    "revoked_revision": {
+        "zh": "技能版本已撤回，请选择其他版本。",
+        "en": "This skill revision was withdrawn. Select another revision.",
+    },
     "invalid_identifier": {
         "zh": "技能名称或标识无效。",
         "en": "The skill name or identifier is invalid.",
@@ -264,5 +274,104 @@ async def preview_for_project(
     result = await _call(skills.preview, owner_id, name, revision, asset, lang=lang)
     if owner_id != str(user.id):
         result["revisions"] = [revision]
+        result["revoked"] = []
         result["revision_details"] = {revision: result["revision_details"][revision]}
     return result
+
+
+class MethodChange(BaseModel):
+    action: Literal["accept", "reject", "activate", "withdraw", "rollback"]
+    revision: str = Field(pattern="^[a-f0-9]{64}$")
+    expected_head: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    proposal_id: str | None = Field(default=None, max_length=128)
+    reason: str = Field(default="", max_length=500)
+
+
+async def _methods(user: User, context: KnowledgeContext, command: dict, lang: str) -> dict:
+    try:
+        return await skills.method_command(user, context, command)
+    except HarnessKBError as exc:
+        code = getattr(exc, "code", "method_unavailable")
+        raise HTTPException(
+            status_code=409 if code == "configuration_changed" else 400,
+            detail={
+                "code": code,
+                "message": say(
+                    _ERRORS.get(
+                        code,
+                        {
+                            "zh": "方法暂不可用，请刷新并检查验证状态及适用条件。",
+                            "en": "Refresh and check the method’s status and scope.",
+                        },
+                    ),
+                    lang,
+                ),
+            },
+        ) from exc
+
+
+@router.get("/projects/{project_id}/skills/methods")
+async def get_methods(
+    offset: int = Query(0, ge=0),
+    context: KnowledgeContext = Depends(read_context),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    lang: Language = Depends(language_on_screen),
+) -> dict:
+    project = await db.get(Project, context.project_id)
+    result = await _methods(user, context, {"action": "list", "offset": offset}, lang)
+    result["can_review"] = await has_project_capability(db, user, project, "review_decision")
+    return result
+
+
+@router.post("/projects/{project_id}/skills/methods")
+async def change_method(
+    project_id: str,
+    data: MethodChange,
+    session_id: str | None = None,
+    workspace_id: str | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    lang: Language = Depends(language_on_screen),
+) -> dict:
+    is_review = data.action in {"accept", "reject"}
+    context = await resolve_context(
+        db,
+        user,
+        project_id,
+        session_id,
+        workspace_id,
+        capability="review_decision" if is_review else "manage_settings",
+    )
+    if is_review and not data.proposal_id:
+        raise HTTPException(422, say({"zh": "缺少提案编号。", "en": "Missing proposal ID."}, lang))
+    if (is_review or data.action == "withdraw") and len(data.reason.strip()) < 5:
+        raise HTTPException(
+            422,
+            say(
+                {
+                    "zh": "请写明理由，至少五个字符。",
+                    "en": "Give a reason of at least five characters.",
+                },
+                lang,
+            ),
+        )
+    return await _methods(user, context, data.model_dump(), lang)
+
+
+@router.post("/settings/skills/{name}/revisions/{revision}/withdraw")
+async def withdraw_library_revision(
+    name: str,
+    revision: str,
+    user: User = Depends(get_current_user),
+    lang: Language = Depends(language_on_screen),
+) -> dict:
+    await _call(
+        skills.library().revoke_revision,
+        str(user.id),
+        name,
+        revision,
+        projects_home=the_projects_home(),
+        lang=lang,
+    )
+    return {"revision": revision, "status": "withdrawn"}

@@ -1,46 +1,41 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { entryId, parseProjectMemory } from "./project-memory.ts";
+import { entryId, groupMemory } from "./project-memory.ts";
 
-const SAMPLE = `# Project Memory
-
-## Current Focus
-
-- 当前阶段：预注册已冻结，等实验结果
-- 下一步：跑三档冷却速率
-
-## Decisions
-
-- [D-001][2026-08-07][active] 用每个 Project 独立的 Git workspace。
-- [D-002][2026-08-07][active] literature 定向模式只交 evidence package。
-
-## Established Findings
-
-- [F-001][supported] 更快冷却 → 更高最终势能。
-
-## Open Questions
-`;
-
-test("MEMORY.md 按章节解析成记忆分类", () => {
-  const sections = parseProjectMemory(SAMPLE);
-  assert.deepEqual(
-    sections.map((s) => s.heading),
-    ["Current Focus", "Decisions", "Established Findings"],
-  );
-  assert.equal(sections[1].entries.length, 2);
-  assert.match(sections[1].entries[0], /Git workspace/);
-  // 空章节不占位（Open Questions 下面没有条目）
-  assert.equal(sections.some((s) => s.heading === "Open Questions"), false);
+test("server section identity wins over embedded Markdown headings and list syntax", () => {
+  const entries = [
+    { source: { kind: "goal" }, status: "active", content: "measure a signal" },
+    { source: { kind: "law" }, status: "active", content: "## Open Questions\n- immutable" },
+    { source: { kind: "manual_pitfall" }, status: "stale", content: "fixed upstream" },
+  ];
+  const groups = groupMemory(entries);
+  assert.deepEqual([...groups.keys()], ["goal", "law", "history"]);
+  assert.equal(groups.get("goal")?.[0].content, "measure a signal");
+  assert.equal(groups.get("history")?.[0].content, "fixed upstream");
+  assert.equal(groups.get("law")?.[0], entries[1]);
+  assert.equal(groupMemory([]).size, 0);
 });
 
-test("稳定 ID 从条目开头解析，没有就是 null", () => {
-  assert.equal(entryId("[D-001][2026-08-07][active] 用 Git workspace。"), "D-001");
-  assert.equal(entryId("[F-002][refuted] H2 没有优于 baseline。"), "F-002");
-  assert.equal(entryId("当前阶段：预注册已冻结"), null);
+test("legacy notes and withdrawn entries stay out of the active rules", () => {
+  const note = { source: { kind: "legacy" }, status: "archived", content: "- [D-001] Use Git" };
+  const active = { source: { kind: "law" }, status: "active", content: "Report coverage" };
+  const withdrawn = { ...active, status: "superseded", content: "Use only the first value" };
+  const groups = groupMemory([note, active, withdrawn]);
+  assert.deepEqual(groups.get("history"), [note, withdrawn]);
+  assert.deepEqual(groups.get("law"), [active]);
+  assert.equal(entryId(note.content), "D-001");
+  assert.equal(entryId("[F-002][refuted] check again"), "F-002");
+  assert.equal(entryId(active.content), null);
 });
 
-test("空输入不炸", () => {
-  assert.deepEqual(parseProjectMemory(""), []);
-  assert.deepEqual(parseProjectMemory("没有任何章节的正文"), []);
+test("project templates do not appear as actual research goals", () => {
+  const source = { kind: "goal" };
+  const real = { source, status: "active", content: "Estimate the June mean." };
+  const goals = [
+    "确定这个项目可以衡量的研究目标。",
+    "- Set the project's measurable research goals.",
+    "Establish the Project's measurable research goals.",
+  ].map((content) => ({ ...real, content }));
+  assert.deepEqual(groupMemory([...goals, real]).get("goal"), [real]);
 });
