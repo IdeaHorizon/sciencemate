@@ -207,7 +207,7 @@ async def run_turn(
     if get_deepest_paused() is not None and frontend.ask_pause is None:
         raise PausePendingError("answer the pending pause before starting another turn")
     from core.research_deadline import ResearchTimeExpired, closing, finish_session
-    from core.side_effect_contract import append_statement, end_read_only
+    from core.side_effect_contract import end_read_only
     if not framework_continuation and not chat._is_continuous_turn(user_text):
         state.hook_state.pop("_unattended_blockers", None)
         state.hook_state.pop("_unattended_stop", None)
@@ -260,11 +260,23 @@ async def run_turn(
         if owns_execution:
             await fail_execution(state, messages, exc)
         raise
-    reply = append_statement(state, reply)
-    from core.closing_manifest import append_to_reply
-    if status != "incomplete" or not closing(state):
-        reply = append_to_reply(state, reply)
+    # CLI and the one-shot bridge own their execution here. A persistent
+    # worker owns it outside run_turn and may still resume a pending pause.
+    if owns_execution:
+        reply = present_reply(state, status, reply)
     return TurnOutcome(status=status, reply=reply)
+
+
+def present_reply(state, status: str, reply: str) -> str:
+    """Append observations once, at the same boundary that owns settlement."""
+    from core.closing_manifest import append_to_reply
+    from core.research_deadline import closing
+    from core.side_effect_contract import append_statement
+
+    reply = append_statement(state, reply)
+    if status == "incomplete" and closing(state):
+        return reply  # The deadline closeout already includes its own observations.
+    return append_to_reply(state, reply)
 
 
 async def fail_execution(state, messages, error: BaseException) -> None:

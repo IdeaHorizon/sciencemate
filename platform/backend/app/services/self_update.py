@@ -53,6 +53,7 @@ import os
 import re
 import shutil
 import tarfile
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -61,6 +62,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from app.data_root_default import HARNESS_HOME_VARIABLE
 from app.release_pubkey import RELEASE_PUBLIC_KEY_B64
 from app.services.say import SaidToAPerson, say
 
@@ -920,32 +922,39 @@ def why_the_payload_cannot_start(payload_dir: Path) -> str | None:
         ["app.launcher"] + (["app.main"] if (app_dir / "main.py").is_file() else [])
         if has_app else []
     )
-    probe_code = (
-        "import importlib, json, sys\n"
-        "app_parent, harness_root = sys.argv[1], sys.argv[2]\n"
-        "modules = sys.argv[3:]\n"
-        "if app_parent and modules:\n"
-        "    sys.path.insert(0, app_parent)\n"
-        "    for name in modules: importlib.import_module(name)\n"
-        "if harness_root:\n"
-        "    sys.path.insert(0, harness_root)\n"
-        "    import core.bootstrap as b\n"
-        "    b.bootstrap(force=True)\n"
-        "    failures = b.node_import_failures()\n"
-        "    if failures:\n"
-        "        sys.stderr.write(json.dumps(failures, ensure_ascii=False) + '\\n')\n"
-        "        sys.exit(2)\n"
-    )
+    probe_code = """
+import importlib
+import sys
+from pathlib import Path
+
+app_parent, harness_root, *modules = sys.argv[1:]
+if app_parent:
+    sys.path.insert(0, app_parent)
+if harness_root and app_parent:
+    from app.runtime_check import check
+    check(Path(harness_root))
+elif harness_root:
+    sys.path.insert(0, harness_root)
+    import core.bootstrap as bootstrap
+    bootstrap.bootstrap(force=True)
+    if failures := bootstrap.node_import_failures():
+        raise RuntimeError(failures)
+for name in modules:
+    importlib.import_module(name)
+"""
     try:
-        done = subprocess.run(
-            [
-                sys.executable, "-I", "-c", probe_code,
-                str(app_dir.parent) if has_app else "",
-                str(harness_dir) if has_harness else "",
-                *modules,
-            ],
-            capture_output=True, text=True, timeout=_START_PROBE_TIMEOUT_S,
-        )
+        # A local catalog or installed skills must not mask a broken update.
+        with tempfile.TemporaryDirectory(prefix="sciencemate-probe-") as home:
+            done = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", "-c", probe_code,
+                    str(app_dir.parent) if has_app else "",
+                    str(harness_dir) if has_harness else "",
+                    *modules,
+                ],
+                capture_output=True, text=True, timeout=_START_PROBE_TIMEOUT_S,
+                env={**os.environ, "PLATFORM_DATA_ROOT": home, HARNESS_HOME_VARIABLE: home},
+            )
     except (OSError, subprocess.SubprocessError):
         return None      # 探针自己不行 —— 不替载荷背这口锅
     if done.returncode != 0:

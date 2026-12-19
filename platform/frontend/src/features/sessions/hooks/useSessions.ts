@@ -53,9 +53,7 @@ export function useSession(projectId: string, sessionId: string, mode: SessionDa
     queryKey: qk.session(projectId, sessionId, mode),
     queryFn: () => getProjectSession(projectId, sessionId, lang, user, mode),
     refetchOnWindowFocus: mode === "api" ? "always" : false,
-    refetchInterval: (q) => mode === "api" && (
-      q.state.data?.execution.phase === "alive" || q.state.data?.scienceGoal?.status === "running"
-    ) ? 3_000 : false,
+    refetchInterval: (q) => mode === "api" && q.state.data?.execution.phase === "alive" ? 3_000 : false,
   });
 }
 

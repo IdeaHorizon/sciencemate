@@ -84,6 +84,15 @@ VERSION_MARKER = "PAYLOAD_VERSION"
 HARNESS_VENDORED = ("defusedxml",)
 
 
+def verify_installed_runtime(python: Path, home: Path) -> None:
+    """Use the installed backend, interpreter, node registry and offline catalog."""
+    subprocess.run(
+        [str(python), "-I", "-B", "-X", "utf8", "-m", "app.runtime_check"],
+        cwd=home, check=True, timeout=120,
+        env={**os.environ, "PLATFORM_DATA_ROOT": str(home), "HARNESS_FRAMEWORK_HOME": str(home)},
+    )
+
+
 def vendor_pure_python_deps(staged_harness: Path) -> list[str]:
     """Copy pure-Python runtime deps into ``staged_harness/_vendor`` deterministically."""
     import importlib.util

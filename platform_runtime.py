@@ -4283,16 +4283,9 @@ class PlatformSession:
                         status = "incomplete"
             except ResearchTimeExpired:
                 status, final_text = "incomplete", await finish_session(self.state, self.messages)
-        # 只读约束在场时回复末尾附三类改动（#973）。答复暂停后续跑出来的回复
-        # 不经过 run_turn，只经过这里；append_statement 幂等（两处都调），
-        # 空回复（停在问题上）原样返回。
-        from core.side_effect_contract import append_statement
-
-        final_text = append_statement(self.state, final_text)
-        from core.closing_manifest import append_to_reply
-        from core.research_deadline import closing
-        if status != "incomplete" or not closing(self.state):
-            final_text = append_to_reply(self.state, final_text)
+        # turn and answer share this exit, including automatic pause recovery.
+        from core.session_driver import present_reply
+        final_text = present_reply(self.state, status, final_text)
         chat._save_conversation(self.state, self.messages)
         # ── 无界等待之前必须先落盘（RFC D12 硬不变量）───────────────────────
         #
@@ -4900,6 +4893,7 @@ class PlatformSession:
                         break
                     if status in {"incomplete", "cancelled"}:
                         break
+                    science_turn = bool(goal and goal.engaged)
                     action = await next_action(
                         self.state, str(result.get("final_text") or ""),
                         reason=status or "completed",
@@ -5007,7 +5001,8 @@ class PlatformSession:
                                 if action.reason == "research_deadline":
                                     raise ResearchTimeExpired()
                                 break
-                    if goal and goal.halted:
+                    # A switch change while waiting invalidates a pending science action.
+                    if goal and (goal.halted or (science_turn and not goal.engaged)):
                         break
                     turns += 1
                     if goal and goal.running:
@@ -5032,8 +5027,10 @@ class PlatformSession:
             # A stale answer must leave the live decision card and its goal intact.
             raise
         except BaseException as exc:
-            if goal and goal.running:
-                goal.block("运行异常中断。请核对已提交作业和已有结果后恢复。")
+            # A retryable model outage belongs to the chat run. Keep the science
+            # checkpoint eligible for the same bounded unattended recovery.
+            if goal and goal.running and _error_code_for(exc) != "upstream_unavailable":
+                goal.block("本轮执行中断，已保存研究进度。可在对话中继续上次任务。")
             await self._operation_error("run_unattended", exc)
             raise
         finally:
@@ -5062,7 +5059,7 @@ class PlatformSession:
             self.state.execution.finish(str(result.get("status") or "completed"))
         if goal and goal.engaged:
             if self.state.execution.signal:
-                goal.block("运行已停止，恢复前需核对在途作业。")
+                goal.stop_turn()
             artifacts.update(result.get("artifact_paths") or [])
             result.update(science_goal=goal.status(), tokens_used=self.state.tokens_used,
                           tokens_used_delta=self.state.tokens_used - started_tokens,
@@ -6055,8 +6052,9 @@ def _apply_request_scope(session: "PlatformSession", raw: dict) -> None:
                     session.state, session.client, session.base_dir,
                 )
             previous = goal.data["revision"]
+            engaged = goal.engaged
             goal.declare(raw["science_goal"])
-            if goal.engaged and previous != goal.data["revision"]:
+            if engaged and previous != goal.data["revision"]:
                 session._wake_signal().set()
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise RequestError("invalid_request", "Invalid science goal or checkpoint") from exc

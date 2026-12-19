@@ -90,6 +90,7 @@ async def test_real_turns_update_proposal_and_plan_separately(tmp_path, monkeypa
     ], turn(policy(), autonomy_mode=mode))
     assert result["unattended_turns"] == 3 and result["tokens_used_delta"] == 21
     assert result["status"] == "completed" and "未对外投稿" in result["final_text"]
+    assert result["final_text"].count("**科学增强**") == 1
     assert record["goal"] == BRIEF and record["status"] == "completed"
     assert [(h["proposal_version"], h["plan_version"]) for h in record["history"]] == [
         (1, 1), (1, 2), (2, 3), (2, 3),
@@ -181,6 +182,24 @@ async def test_approval_answer_rejoins_goal_and_never_creates_an_extra_human_rep
     assert record["plan_version"] == 2 and record["goal"] == BRIEF
 
 
+async def test_switch_off_does_not_strand_a_live_chat_question(tmp_path):
+    call = {"id": "a1", "type": "function", "function": {
+        "name": "request_human_input",
+        "arguments": json.dumps({"question": "使用哪个数据集？", "options": ["已有数据", "新数据"],
+                                 "recommended_option_index": 0}),
+    }}
+    ask = LLMResponse(content=None, tool_calls=[call], finish_reason="tool_calls", usage={})
+    _, [first, last], saved = await session(
+        tmp_path, [START, ask, "按用户选择使用已有数据。"], turn(policy(), autonomy_mode="assisted"),
+        dict(op="answer", request_id="answered", pause_id="a1", answer="已有数据",
+             science_goal=policy(2, enabled=False, switch_off=True),
+             autonomy_mode="assisted", authorized_risk_classes=[]),
+    )
+    assert first["status"] == "paused"
+    assert last["status"] == "completed" and "已有数据" in last["final_text"]
+    assert saved["goal"] == BRIEF and saved["status"] == "paused"
+
+
 @pytest.mark.parametrize("case", ["fresh", "missing_review", "changed", "no_checks", "error"])
 async def test_model_cannot_certify_itself(tmp_path, monkeypatch, case):
     old = evidence("b", True)
@@ -229,6 +248,7 @@ async def test_pause_during_review_never_commits_stale_work_and_restarts_from_di
     reopened.declare(resume)
     reopened.begin(resume, "run_unattended", system=True)
     assert reopened.running and "只用项目数据" in reopened.guidance()
+    assert "按原委托完整介绍现稿" in reopened.guidance()
     reopened.declare(policy(5, enabled=False, ended=True))
     assert reopened.halted and not reopened.declare(resume)
     reopened.declare(policy(6, goal_id="new"))
@@ -305,3 +325,74 @@ async def test_limit_does_not_claim_publication_or_replenish_the_budget(tmp_path
         tmp_path, [START, "第一轮结束"], turn(policy(), max_turns=1))
     assert saved["status"] == "blocked" and result["status"] == "incomplete"
     assert len(llm.seen) == 2 and "上限" in result["final_text"]
+
+
+@pytest.mark.parametrize("status", ["blocked", "paused"])
+async def test_main_chat_continues_without_new_intake_or_switch_revision(tmp_path, status):
+    _, _, before = await session(tmp_path, [START, "已有结果", END], turn(policy()))
+    path = tmp_path / "home/projects/proj/sessions/sid/runs/science_goal.json"
+    path.write_text(json.dumps({**before, "status": status}))
+    ctl = policy(continue_previous=True, allow_intake=False)
+    _, [result], saved = await session(tmp_path, ["核对完成", END], turn(
+        ctl, request_id="manual", message="继续上次任务，先核对已有成果和已提交作业。",
+    ))
+    assert result["status"] == "incomplete"
+    assert saved["round"] == 2 and saved["history"][:2] == before["history"]
+    assert saved["revision"] == before["revision"]
+    assert saved["goal"] == BRIEF and saved["intake_ref"] == before["intake_ref"]
+    assert saved.get("followups", []) == before.get("followups", [])
+
+
+async def test_main_stop_keeps_the_switch_and_never_grants_a_background_resume(tmp_path):
+    state = State.new("_orchestrator", tmp_path / "runs", session_id="s")
+    goal = ScienceGoal(state, _FakeLLM([reply(START)]), tmp_path)
+    goal.declare(policy())
+    goal.begin(policy(), "run_unattended")
+    await goal.prepare(BRIEF)
+    goal.stop_turn()
+    assert goal.enabled and goal.halted and goal.status()["status"] == "paused"
+    goal.begin(policy(allow_intake=False), "run_unattended", system=True)
+    assert not goal.running
+    ctl = policy(continue_previous=True, allow_intake=False)
+    with pytest.raises(ValueError):
+        goal.begin(ctl, "run_unattended", system=True)
+    for _ in range(2):
+        goal.begin(ctl, "run_unattended")
+        assert goal.running
+        goal.stop_turn()
+    goal.declare(policy(2, enabled=False))
+    with pytest.raises(ValueError):
+        goal.begin(ctl, "run_unattended")
+
+
+@pytest.mark.parametrize("http_status,expected", [(503, "running"), (401, "blocked")])
+async def test_model_outage_uses_chat_retry_policy_without_blocking_the_goal(
+    tmp_path, http_status, expected,
+):
+    home = tmp_path / "home"
+    _write_instruction_files(home, "proj")
+    requests = [
+        dict(op="init", request_id="init", tenant_id="test", project_id="proj",
+             session_id="sid", home_dir=str(home)),
+        turn(policy(), autonomy_mode="unattended"),
+        dict(op="terminate", request_id="end"),
+    ]
+
+    class ProviderError(Exception):
+        status = http_status
+
+    llm = _FakeLLM([])
+    llm.chat = AsyncMock(side_effect=[reply(START), ProviderError("Model unavailable")])
+    events = []
+    await serve_jsonl(io.StringIO("".join(json.dumps(r) + "\n" for r in requests)),
+                      lambda kind, **p: events.append(dict(p, type=kind)), llm=llm)
+    error, = [event for event in events if event["type"] == "error"]
+    assert (error["code"] == "upstream_unavailable") == (http_status == 503)
+    saved = json.loads((home / "projects/proj/sessions/sid/runs/science_goal.json").read_text())
+    assert saved["status"] == expected and saved["goal"] == BRIEF
+    if http_status == 503:
+        continuation = turn(policy(allow_intake=False), message="核对已提交作业后接续",
+                            request_id="retry", system_continuation=True)
+        _, [result], after = await session(tmp_path, ["已有结果", END], continuation)
+        assert result["status"] == "incomplete"
+        assert after["goal"] == BRIEF and after["round"] == 1

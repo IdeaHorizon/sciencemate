@@ -10,6 +10,8 @@ import { audienceOf } from "./event-audience.ts";
 import { belongsToRun } from "./run-scope.ts";
 import { parseRunLineage } from "./research-map.ts";
 import { canonicalNodeType } from "../../../shared/node-type.ts";
+import { cleanAssistantDisplayText } from "../../chat/lib/chat-message-hygiene.ts";
+import { replyPresentation } from "../../chat/lib/reply-presentation.ts";
 
 /**
  * 把一次 run 的叙述和动作**按发生顺序**排回一条时间线。
@@ -281,7 +283,7 @@ function childNodeTypeOf(step: RunActivityStep): string {
 }
 
 /**
- * 去掉「回复回声」：与这一轮的回复正文一字不差的顶层叙述不再上时间线。
+ * 去掉与本轮回复正文相同的顶层叙述。框架可能在正式消息末尾附加文件和核对结果。
  *
  * ## 为什么（2026-08-17，会话 c9deb4f2）
  *
@@ -289,7 +291,7 @@ function childNodeTypeOf(step: RunActivityStep): string {
  * assistant 消息正文；transcript 摄取 → `agent.message` 叙述事件。单轮 turn
  * 里这俩就是同一句话 —— 用户看到回复正文下面紧跟一条一模一样的「第 1 轮」。
  *
- * 判等就是判身份：两条都源自同一条 llm_response，逐字相同不是巧合。中间轮次
+ * 比较时双方使用历史消息相同的显示规则，只剥离已识别的框架尾注。中间轮次
  * 的叙述与回复不同，不受影响 —— 它们只存在于事件流里（刷新后 assistant 消息
  * 只有终稿），必须继续上时间线。
  *
@@ -300,11 +302,14 @@ export function withoutReplyEcho(
   items: RunTimelineItem[],
   replyText: string | undefined | null,
 ): RunTimelineItem[] {
-  const reply = replyText?.trim();
+  const reply = cleanAssistantDisplayText(replyText ?? "");
   if (!reply) return items;
-  return items.filter((item) =>
-    item.kind !== "narration" || item.narration.text.trim() !== reply,
-  );
+  const { body } = replyPresentation(reply);
+  return items.filter((item) => {
+    if (item.kind !== "narration") return true;
+    const text = cleanAssistantDisplayText(item.narration.text);
+    return text !== reply && text !== body;
+  });
 }
 
 /** 子节点组内部的时间线：它自己的叙述、工具与文件改动，同样按发生顺序交错。 */

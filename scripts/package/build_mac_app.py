@@ -101,7 +101,7 @@ PYTHON_VERSION = "3.14"
 
 #: harness 里要随包走的**包**。`platform_runtime` 是 worker 的入口，
 #: `core/ shared/ nodes/` 是它用到的全部包。测试、脚本和说明文档不随包走；
-#: docs/ 中的运行数据由 git_tracked.carry_the_runtime_files 单独带上。
+#: 运行所需的额外文件由 git_tracked.HARNESS_RUNTIME_FILES 统一声明。
 HARNESS_PACKAGES = ("core", "shared", "nodes")
 
 #: worker 的入口模块。仓库根上还有别的顶层模块（`chat.py` 等），它们**不写在
@@ -160,14 +160,14 @@ def stage_into_the_package(interface: Path) -> None:
     staged_harness.mkdir(parents=True)
     # 只拷 git 跟踪着的（见 `git_tracked`）：整棵 copytree 会把开发机上 `nodes/`、`shared/`
     # 里的 `.DS_Store` 之类一起装进包。
-    shipped = git_tracked.copy_the_tracked_files(REPO, [*HARNESS_PACKAGES, HARNESS_ENTRY],
-                                                 staged_harness)
+    shipped = git_tracked.copy_the_tracked_files(
+        REPO, [*HARNESS_PACKAGES, HARNESS_ENTRY], staged_harness, runtime=True,
+    )
     for package in HARNESS_PACKAGES:
         if not any(name.startswith(f"{package}/") for name in shipped):
             raise SystemExit(f"harness 少了 {package}/ —— 装出来的包跑不了 worker")
     if HARNESS_ENTRY not in shipped:
         raise SystemExit(f"harness 少了 {HARNESS_ENTRY}（git 没跟踪它）—— 装出来的包跑不了 worker")
-    git_tracked.carry_the_runtime_files(REPO, staged_harness)
     modules = git_tracked.carry_the_top_level_modules(REPO, staged_harness)
     if modules:
         print(f"  顺带需要的顶层模块：{', '.join(sorted(modules))}")
@@ -847,6 +847,7 @@ def prove_the_package_works(app: Path, edition: str = "personal") -> None:
     """
     python = app / "Contents" / "Resources" / "python" / "bin" / "python3"
     home = Path(tempfile.mkdtemp(prefix="package-check-"))
+    payload_release.verify_installed_runtime(python, home)
     port = _a_free_port()
     step(f"装完之后验一次（端口 {port}）")
     # 后端日志接**文件**而不是 PIPE：没人读的 PIPE 在日志写满缓冲区那一刻把后端卡住，

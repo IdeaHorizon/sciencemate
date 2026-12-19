@@ -234,14 +234,14 @@ def stage_into_the_package(interface: Path | None) -> None:
         shutil.copytree(interface, staged_ui)
     staged_harness.mkdir(parents=True)
     # 只拷 git 跟踪着的（见 `git_tracked`，与 Mac、服务器包同一条规则）。
-    shipped = git_tracked.copy_the_tracked_files(REPO, [*HARNESS_PACKAGES, HARNESS_ENTRY],
-                                                 staged_harness)
+    shipped = git_tracked.copy_the_tracked_files(
+        REPO, [*HARNESS_PACKAGES, HARNESS_ENTRY], staged_harness, runtime=True,
+    )
     for package in HARNESS_PACKAGES:
         if not any(name.startswith(f"{package}/") for name in shipped):
             raise SystemExit(f"harness 少了 {package}/ —— 装出来的包跑不了 worker")
     if HARNESS_ENTRY not in shipped:
         raise SystemExit(f"harness 少了 {HARNESS_ENTRY}（git 没跟踪它）—— 装出来的包跑不了 worker")
-    git_tracked.carry_the_runtime_files(REPO, staged_harness)
     modules = git_tracked.carry_the_top_level_modules(REPO, staged_harness)
     if modules:
         print(f"  顺带需要的顶层模块：{', '.join(sorted(modules))}")
@@ -673,6 +673,7 @@ def prove_the_package_works(app: Path, python: Path, with_ui: bool = False, edit
     ②起后端，`/health/ready` 答 200。两条都在**产物**上跑，不碰源码 uv 环境。"""
     step("装完自检")
     home = Path(tempfile.mkdtemp(prefix="win-package-check-"))
+    payload_release.verify_installed_runtime(python, home)
     # PYTHONUTF8=1：同 backend.json，起 server 别 re-exec（否则 Popen 追踪的原 pid
     # 一 re-exec 就退出，误判「后端提前退出」）——也顺带让 doctor 输出干净 UTF-8。
     env = {**os.environ, "PLATFORM_DATA_ROOT": str(home),

@@ -244,4 +244,28 @@ def test_cold_start_and_compaction_restore_evidence_and_exact_review_version(tmp
     record_opinion("compose_review_critique", "submitted")
     assert "已有同版独审意见" in current_situation_notice(reopen())[1]
     writer.save_artifact("manuscript", "main", "Another version", {})
-    assert "未查到同版" in current_situation_notice(reopen())[1]
+    latest = research_state_snapshot(load_harness("_orchestrator"), reopen()).content
+    assert "未查到同版" in latest and "旧稿：v1" in latest
+    assert "已有同版独审意见" not in latest
+
+
+def test_continuation_keeps_original_brief_separate_from_current_request(tmp_path, monkeypatch):
+    from core.context_lifecycle import research_state_snapshot
+    from core.loader import load_harness
+    from core.research_intake import record_human_input, record_intake
+
+    monkeypatch.setenv("HARNESS_FRAMEWORK_HOME", str(tmp_path))
+    state = State.new("_orchestrator", tmp_path / "runs", project_id="study", session_id="mine")
+    record_intake(state.project_root, "另一会话的委托", session_id="other")
+    brief = "先调查已发表的比较，在本地实验，写一篇英文论文。"
+    record_human_input(state, brief)
+    record_human_input(state, "继续吧")
+    record_intake(state.project_root, "尚未收到的修订", session_id="mine")
+    snapshot = research_state_snapshot(load_harness("_orchestrator"), state).content
+    assert brief in snapshot and "不新增授权" in snapshot
+    assert "本轮用户委托：继续吧" in snapshot
+    assert "另一会话的委托" not in snapshot and "尚未收到的修订" not in snapshot
+    record_human_input(state, "先暂停，只说进度")
+    latest = research_state_snapshot(load_harness("_orchestrator"), state).content
+    assert "本轮用户委托：先暂停，只说进度" in latest
+    assert "本轮用户委托：继续吧" not in latest

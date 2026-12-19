@@ -53,6 +53,7 @@ class ResearchSituation:
     user_files_dir: str | None = None
     deliverable_target: dict[str, Any] | None = None
     user_file_unavailable: int = 0
+    initial_request: str | None = None
 
 
 def _evidence_inventory(state: Any) -> EvidenceInventory:
@@ -115,12 +116,17 @@ def compute_situation(
     """
     from core.research_intake import load_intake, session_human_requests
 
-    goal = None
+    goal = initial_request = None
     try:
         intake = None
         if getattr(state, "session_id", None):
             requests = session_human_requests(state)
             goal = " ".join(requests[-1]["text"].split()) if requests else None
+            # A continuation may say only "continue". Keep the first human
+            # brief in this session as background, never as a new instruction.
+            first = next((r for r in requests[:-1] if r.get("source") == "user"), None)
+            if first and first["text"] != requests[-1]["text"]:
+                initial_request = first["text"].strip()
         else:
             intake = load_intake(getattr(state, "project_root", None))
         if isinstance(intake, dict):
@@ -157,6 +163,7 @@ def compute_situation(
 
     return ResearchSituation(
         goal=goal,
+        initial_request=initial_request,
         closure=closure_tally(state),
         evidence=_evidence_inventory(state),
         research_state_path=research_state_path,
@@ -175,6 +182,7 @@ def manuscript_facts(state: Any) -> list[str]:
     worktree = getattr(state, "project_worktree", None)
     if not worktree:
         return []
+    from core.artifact_delivery import submission_receipt_errors
     from core.ledger import workspace_store
     from core.paths import project_run_path
     from core.review_observations import manuscript_review_history, manuscript_review_status, review_status_text
@@ -192,6 +200,28 @@ def manuscript_facts(state: Any) -> list[str]:
         observations = history.get((head.artifact_id, head.version, head.sha256), [])
         status = manuscript_review_status(head.metadata, observations)
         lines.append(f"- 稿件 {head.artifact_id} v{head.version}（{head.produced_by_run_id}）：{review_status_text(status)}。")
+        # Restore the versioned reading entry even after all author tool
+        # results have left the context. No working-file or quality claims.
+        meta = head.metadata
+        if not submission_receipt_errors(meta, head.sha256, head.produced_by_node_type):
+            fields = ["pdf_path", "source_bundle_path", "author_notes_path", "known_gaps"]
+            keys = [key for key in fields if meta.get(key)]
+            pages = meta.get("pages")
+            size = f"登记时 PDF 共 {pages} 页。" if meta.get("pdf_path") and type(pages) is int and pages > 0 else ""
+            lines.append(f"- {size}同版正文用 read_artifact(artifact_id={json.dumps(head.artifact_id, ensure_ascii=False)}, "
+                         f"version={head.version}) 核对。" + ("可另查 metadata_key：" + "、".join(keys) if keys else ""))
+        previous = []
+        for row in reversed(head.saves):
+            if row["version"] >= head.version or row.get("produced_by_node_type") != "writing":
+                continue
+            pin = (head.artifact_id, row["version"], row.get("sha256"))
+            opinion = manuscript_review_status(row.get("metadata") or {}, history.get(pin, []))
+            if opinion in {"submitted", "partial_opinion"}:
+                previous.append(f"v{row['version']}" + ("（部分核查）" if opinion == "partial_opinion" else ""))
+                if len(previous) == 3:
+                    break
+        if previous:
+            lines.append("- 最近有独审意见的旧稿：" + "、".join(previous) + "。旧稿意见仅覆盖对应版本。")
         author = project_run_path(state, head.produced_by_run_id)
         if not author:
             continue
@@ -212,6 +242,13 @@ def manuscript_facts(state: Any) -> list[str]:
 def render_situation_facts(situation: ResearchSituation) -> list[str]:
     """渲染成注入行。只有计数和单行摘要 —— 见模块文档的上下文约束。"""
     lines: list[str] = []
+
+    if situation.initial_request:
+        original = situation.initial_request
+        # Do not quote a truncated instruction that may omit a qualification.
+        background = (json.dumps(original, ensure_ascii=False) if len(original) <= 480
+                      else "较长，请回看本会话首条用户原话")
+        lines.append(f"- 本会话最初委托（背景，以后续修订为准，不新增授权）：{background}")
 
     if situation.goal:
         goal = situation.goal

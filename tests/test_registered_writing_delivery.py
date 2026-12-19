@@ -68,8 +68,14 @@ def test_native_review_submit_reaches_catalog_api_and_closing_without_freeze(tmp
 
 @pytest.mark.parametrize("stage,source_only", [("draft", False), ("needs_research", False), ("draft", True)])
 def test_explicit_partial_deliveries_are_presented_with_their_stage(tmp_path, monkeypatch, stage, source_only):
+    from core.research_situation import manuscript_facts
+
     author, result = submitted_author(tmp_path, monkeypatch, stage, source_only=source_only)
     entry = assert_views(author, result["artifact"]["id"], stage)
+    facts = "\n".join(manuscript_facts(author))
+    assert f'read_artifact(artifact_id="{entry.artifact_id}", version={entry.version})' in facts
+    assert "source_bundle_path" in facts and "known_gaps" in facts
+    assert ("登记时 PDF 共" in facts) == (not source_only)
     from core.task_outcome import task_outcome
     assert "task_outcome" not in result and task_outcome(author) is None
     assert _completion(author)["quality_status"] == stage

@@ -253,6 +253,65 @@ def test_actual_files_are_appended_idempotently_without_review_claim(tmp_path):
     assert cm.append_to_reply(state, out) == out
 
 
+def test_large_catalog_only_fills_the_main_entry_points_once(tmp_path):
+    ws = _workspace(_workspace(tmp_path, node="experiment"))
+    for i in range(cm.MAX_LISTED + 2):
+        _freeze(ws, node="experiment", artifact_id=f"clean_results__trial_{i}")
+    for name in ("a.tex", "notes.md", "paper.pdf", "source.zip", "plot.png"):
+        (ws / "paper" / name).write_bytes(b"test")
+    _freeze(ws, node="writing", artifact_id="manuscript__paper",
+            metadata={"parts": ["notes.md", "a.tex", "paper.pdf", "plot.png", "source.zip"]})
+    state = _ctx(ws, "").state
+    out = cm.append_to_reply(state, "结论和限制。")
+    assert cm._markdown_targets(out) == {"paper/paper.pdf", "paper/source.zip"}
+    assert "clean_results" not in out and out.count("未查到同版独审意见") == 1
+    assert cm.append_to_reply(state, out) == out
+    assert len(cm.frozen_deliverables(ws)) == cm.MAX_LISTED + 3
+
+
+@pytest.mark.parametrize("unattended", [True, False])
+def test_current_submission_does_not_advertise_an_inherited_paper_or_frozen_logs(tmp_path, unattended):
+    from core.state import State
+    from tests.test_project_workspace import _worktree
+    ws = _worktree(tmp_path)
+    (ws / "paper/old.pdf").write_bytes(b"previous")
+    _freeze(ws, node="writing", artifact_id="manuscript__old", metadata={"pdf_path": "old.pdf"})
+    state = State.new("_orchestrator", tmp_path / "runs", project_worktree=ws)
+    state.submission_id = "current"
+    if unattended:
+        state.unattended_submission_id = "current"
+        state.submission_id = "steering"
+    state.append_transcript("subagent_call_end", child_run_id="another")
+    settle(state)
+    assert cm.append_to_reply(state, "本轮只补做了实验。") == "本轮只补做了实验。"
+    _freeze(ws, node="experiment", artifact_id="experiment_log__trial")
+    assert not cm.frozen_deliverables(ws, for_reply=True, producers={"another"})
+    assert len(cm.frozen_deliverables(ws, for_reply=True)) == 1
+    state.append_transcript("subagent_call_end", child_run_id="fixture")
+    out = cm.append_to_reply(state, "本轮取得了相应的稿件。")
+    assert "[old.pdf]" in out and "experiment_log" not in out
+
+
+def test_verified_working_links_do_not_repeat_as_snapshot_links(tmp_path, monkeypatch):
+    from tests.test_registered_writing_delivery import submitted_author
+
+    author, result = submitted_author(tmp_path, monkeypatch, "draft")
+    ws = author.project_worktree
+    meta = author.read_artifact(result["artifact"]["id"])["metadata"]
+    state = _ctx(ws, "").state
+    pdf = "[论文](paper/manuscript.pdf)"
+    pair = pdf + " · [源码](paper/manuscript-source.zip)"
+    out = cm.append_to_reply(state, pair)
+    assert "未查到同版独审意见" in out and "deliveries/" not in out
+    assert cm.append_to_reply(state, out) == out
+    single = cm.append_to_reply(state, pdf)
+    assert meta["source_bundle_path"] in single and meta["pdf_path"] not in single
+    assert single.count("未查到同版独审意见") == 1
+    (ws / "paper/manuscript.pdf").write_bytes(b"changed")
+    updated = cm.append_to_reply(state, pair)
+    assert meta["pdf_path"] in updated and "未查到与这份 PDF 同版" in updated
+
+
 def test_an_observation_failure_never_swallows_the_original_reply(tmp_path, monkeypatch):
     state = _ctx(_workspace(tmp_path), "").state
     def fail(_):

@@ -1376,6 +1376,8 @@ async def execute_local_turn(
             research_deadline = await _recorded_research_deadline(
                 db, tenant_id=settings.runtime_tenant_id, session_id=session_id, run_id=predecessor,
             )
+    elif admitted_command and admitted_command.payload.get("originRunId"):
+        research_deadline = admitted_command.payload.get("researchDeadline")
     elif research_deadline:
         research_deadline = {**research_deadline, "origin_run_id": run_id, "language": language}
     if research_deadline:
@@ -1869,12 +1871,12 @@ async def execute_local_turn(
         async def cancel_superseded():
             await ingest({"event": "run_end", "status": "cancelled"})
             await service.complete_command(
-                db, tenant_id=settings.runtime_tenant_id, command_id=continuation.id,
+                db, tenant_id=settings.runtime_tenant_id, command_id=command.id,
                 error={"code": "cancelled", "message": "Continuation superseded before dispatch"},
             )
             await db.commit()
             return {"reply": "Continuation superseded before dispatch.", "status": "cancelled",
-                    "run_id": run_id, "command_id": continuation.id, "session_id": session_id}
+                    "run_id": run_id, "command_id": command.id, "session_id": session_id}
 
         if continuation is not None:
             from app.models.execution import ASSERTS_ACTIVE_WORK
@@ -1926,14 +1928,19 @@ async def execute_local_turn(
                 # A late pause, end or amendment must cancel the old dispatch.
                 # Dropping only its resume bit would send it as a normal task.
                 return await cancel_superseded()
+            payload = admitted_command.payload if admitted_command else {}
+            continuing = (payload.get("target") or {}).get("mode") == "continue"
+            saved_goal = continuing and bool(payload.get("originRunId"))
+            bound = matches_revision(conversation.science_goal, payload)
+            if saved_goal and (not bound or not autonomy.unattended):
+                return await cancel_superseded()
             goal_control = wire_control(
                 conversation.science_goal, can_continue=autonomy.unattended,
                 resume=bool(continuation and continuation.payload.get("scienceGoalResume")),
-                intake=bool(
-                    not is_answer and not system_continuation and admitted_command
-                    and matches_revision(conversation.science_goal, admitted_command.payload)
-                ),
+                intake=bool(not is_answer and not system_continuation and bound and not continuing),
             )
+            if saved_goal:
+                goal_control["continue_previous"] = True
             await db.commit()
         reply, usage, harness_result = await _model_reply(
             role_bindings,

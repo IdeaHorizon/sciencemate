@@ -6,6 +6,7 @@ import { cn } from "@/shared/ui";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
 import { RichText } from "./RichText";
 import { isBlankUserMessage, redundantOfferBodyIds } from "../lib/chat-message-hygiene";
+import { replyPresentation } from "../lib/reply-presentation";
 import type { ChatMessage, ArtifactLinkContext } from "../types";
 import { useT } from "@/shared/i18n";
 
@@ -41,6 +42,29 @@ function rememberPosition(key: string, position: ReadingPosition) {
   readingPositions.delete(key);
   readingPositions.set(key, position);
   if (readingPositions.size > 60) readingPositions.delete(readingPositions.keys().next().value!);
+}
+
+function AssistantReply({ text, ...props }: React.ComponentProps<typeof RichText>) {
+  const t = useT();
+  const reply = useMemo(() => replyPresentation(text), [text]);
+  return (
+    <>
+      <RichText text={reply.body} {...props} />
+      {(reply.links || reply.notes) && (
+        <div className="chat-reply-files">
+          {reply.links && <RichText text={reply.links} />}
+          {reply.notes && <RichText text={reply.notes} />}
+          {reply.more.length > 0 && (
+            <details>
+              <summary>{t({ zh: "其他文件（{count}）", en: "Other files ({count})" },
+                { count: reply.more.length })}</summary>
+              <RichText text={reply.more.join("\n")} />
+            </details>
+          )}
+        </div>
+      )}
+    </>
+  );
 }
 
 export function ChatMessages({
@@ -148,6 +172,7 @@ export function ChatMessages({
             const bodyOwned = suppressBody || (Boolean(accessory) && Boolean(bodyOwnedByAccessory?.(m)));
             const systemRunOwnedByCanonicalActivity = m.role === "system" && Boolean(accessory);
             if (suppressBody && !accessory) return null;
+            const richText = { artifacts, onArtifactClick, conceptAnnotations: m.conceptAnnotations, onConceptClick };
             return (
               <div
                 key={m.id}
@@ -173,18 +198,15 @@ export function ChatMessages({
                           同一件事而且说得更具体 —— 两个都在动，读者要先分辨它们是
                           不是同一件事（wangd 2026-08-19：「有两个表示他正在思考的
                           内容…这两个可以删去一个」）。留信息多的那个。 */}
-                      <RichText
-                        text={m.text}
-                        artifacts={artifacts}
-                        onArtifactClick={onArtifactClick}
-                        conceptAnnotations={m.conceptAnnotations}
-                        onConceptClick={onConceptClick}
-                      />
+                      {m.role === "assistant"
+                        ? <AssistantReply text={m.text} {...richText} />
+                        : <RichText text={m.text} {...richText} />}
                     </div>
                   </>
                 ) : null}
+                {m.role === "user" && renderMessageAction?.(m)}
                 {accessory && <div className="message-run-accessory">{accessory}</div>}
-                {renderMessageAction?.(m)}
+                {m.role !== "user" && renderMessageAction?.(m)}
               </div>
             );
           })}

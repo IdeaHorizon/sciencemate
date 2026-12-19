@@ -171,3 +171,35 @@ async def test_retryable_provider_does_not_take_busy_or_human_paused_worker(
     monkeypatch.setattr(harness_session_manager, "is_occupied", lambda *_: False)
     monkeypatch.setattr(harness_session_manager, "paused_binding", lambda *_: object())
     assert await restart_resume.find_resumable_continuous_runs(db_session) == []
+
+
+@pytest.mark.parametrize("manual_first", [True, False])
+async def test_chat_continuation_and_unattended_retry_share_a_single_successor(
+    db_session, manual_first,
+):
+    from app.models.user import User
+    from app.services import turn_inputs
+
+    rid = await _seed(db_session, status="failed")
+    run = await db_session.get(Run, rid)
+    failure = classified(503)
+    run.summary = {"failure": failure}
+    source = await db_session.scalar(select(Command).where(Command.run_id == rid))
+    source.error = failure
+    await db_session.commit()
+    target, = await restart_resume.find_resumable_continuous_runs(db_session)
+    session = await db_session.get(SessionProjection, run.session_id)
+    user = await db_session.get(User, session.created_by_user_id)
+
+    async def manual():
+        return await turn_inputs.admit(
+            db_session, session, user, "Continue previous task",
+            target=turn_inputs.InputTarget(mode="continue", run_id=rid),
+        )
+
+    if manual_first:
+        assert (await manual()).route == "start"
+        assert await restart_resume._claim_continuation(db_session, target, session, user) is None
+    else:
+        assert await restart_resume._claim_continuation(db_session, target, session, user)
+        assert (await manual()).route == "unused"

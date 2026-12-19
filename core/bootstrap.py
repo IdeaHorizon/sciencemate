@@ -134,10 +134,7 @@ def bootstrap(force: bool = False) -> None:
                 mod = f"nodes.{node}.agent_loop"
                 try:
                     importlib.import_module(mod)
-                    log.warning(
-                        "node %s uses CUSTOM agent_loop (减弱 framework 保证；"
-                        "见 templates/agent_loop.py.template)", node,
-                    )
+                    log.debug("Imported %s; dispatch is resolved at execution time", mod)
                 except Exception as e:
                     _record_node_import_failure(node, mod, e)
 

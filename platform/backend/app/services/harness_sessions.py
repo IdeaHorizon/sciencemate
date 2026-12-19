@@ -1406,6 +1406,7 @@ class _ProjectHarnessSession:
         if self.science_goal and self.science_goal["revision"] > goal["revision"]:
             return
         self.science_goal = {**goal, "resume": False, "allow_intake": False}
+        self.science_goal.pop("continue_previous", None)
 
     def _authorize(self, autonomy: object | None) -> None:
         """把这次派发读到的授权范围记在会话上。
@@ -2067,7 +2068,7 @@ class _ProjectHarnessSession:
         if science_goal and self.science_goal:
             if self.science_goal["revision"] == science_goal["revision"]:
                 op_payload["science_goal"] = science_goal
-            elif science_goal.get("resume"):
+            elif science_goal.get("resume") or science_goal.get("continue_previous"):
                 raise HarnessSessionStaleError(
                     "This goal revision is no longer active", code="review_superseded",
                 )

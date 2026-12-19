@@ -28,16 +28,18 @@ def bitmap(size=(150, 200)):
     return output.getvalue()
 
 
-def test_inventory_covers_all_pools_and_merges_repeat_mapping(monkeypatch):
-    rows = {
-        "cas_q1_q2_journals.tsv": [{"journal_name": "Journal One", "issn": "1234-5678"}],
-        "xiaohongshu_journal_map.tsv": [
-            {"journal_name": "Journal Two", "issn": "2345-6789"},
-            {"journal_name": "Journal Two", "issn": "3456-7890"},
-        ],
-        "xiaohongshu_generic_journal_pool.tsv": [{"journal_name": "Journal Three"}],
-    }
-    monkeypatch.setattr(inventory, "_rows", lambda fn, env="": rows.get(fn, []))
+def test_inventory_covers_all_pools_and_merges_repeat_mapping(tmp_path, monkeypatch):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    monkeypatch.setattr(inventory.settings, "harness_root", str(tmp_path))
+    monkeypatch.delenv("HARNESS_JOURNAL_DOMAIN_MAP", raising=False)
+    monkeypatch.delenv("HARNESS_CAS_Q1_Q2_JOURNALS", raising=False)
+    (docs / "cas_q1_q2_journals.tsv").write_text(
+        "journal_name\tissn\nJournal One\t1234-5678\n", encoding="utf-8")
+    (docs / "xiaohongshu_journal_map.tsv").write_text(
+        "journal_name\tissn\nJournal Two\t2345-6789\nJournal Two\t3456-7890\n", encoding="utf-8")
+    (docs / "xiaohongshu_generic_journal_pool.tsv").write_text(
+        "journal_name\nJournal Three\n", encoding="utf-8")
     journals = list(inventory.candidate_index().values())
     assert {j.name for j in journals} == {"Journal One", "Journal Two", "Journal Three"}
     assert next(j for j in journals if j.name == "Journal Two").issns == ("2345-6789", "3456-7890")

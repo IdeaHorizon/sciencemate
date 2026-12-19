@@ -36,6 +36,7 @@ TRACKED = {
     "platform_runtime.py": "def go():\n    import chat\n    return chat\n",
     "chat.py": "x = 1\n",
     "unimported.py": "x = 1\n",
+    "framework_exemptions.yaml": "custom_agent_loops: []\n",
     "docs/readme.md": "x\n",
     "docs/xiaohongshu_journal_map.tsv": "journal_name\t二级学科代码\nApplied Linguistics\t050201\n",
     "platform/backend/app/launcher.py": "x = 1\n",
@@ -129,17 +130,19 @@ def test_the_harness_in_the_desktop_package_is_what_git_tracks(
     expected = {name for name in set(TRACKED) - DELETED
                 if name.split("/")[0] in packager.HARNESS_PACKAGES
                 and "tests" not in PurePosixPath(name).parts} | {
-                    "platform_runtime.py", "chat.py", "docs/xiaohongshu_journal_map.tsv"}
+                    "platform_runtime.py", "chat.py", "docs/xiaohongshu_journal_map.tsv",
+                    "framework_exemptions.yaml"}
     assert shipped == expected, (
         f"多出来的：{sorted(shipped - expected)}；少了的：{sorted(expected - shipped)}")
 
 
 @pytest.mark.parametrize("name", ["build_mac_app", "build_windows_app"])
 @pytest.mark.parametrize("required", [
+    "framework_exemptions.yaml",
     "docs/xiaohongshu_journal_map.tsv",
     "nodes/literature/data/reference/journal_metrics.sqlite3",
 ])
-def test_a_desktop_package_cannot_omit_journal_data(checkout, tmp_path, name, required):
+def test_a_desktop_package_cannot_omit_runtime_inputs(checkout, tmp_path, name, required):
     packager = _load(name)
     _point_at(packager, checkout, tmp_path)
     (checkout / required).unlink()

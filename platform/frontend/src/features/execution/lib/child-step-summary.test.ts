@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cleanNarrationSnippet, summarizeChildStep } from "./child-step-summary.ts";
+import { childQuickFiles, cleanNarrationSnippet, summarizeChildStep } from "./child-step-summary.ts";
 import type {
   RunActivityNarration,
   RunActivityStep,
@@ -134,4 +134,29 @@ test("completed child without narration falls back to meaningful deliverable fil
   );
   assert.equal(summary.headline, "新建 analysis_report__adjudication.pdf");
   assert.equal(summary.changedFileCount, 1);
+});
+
+test("collapsed card prefers working exports without losing versioned paths from the file count", () => {
+  const step: RunActivityStep = { id: "writing", kind: "child", sequence: 1, runId: CHILD, status: "completed", tools: [] };
+  const paths = [
+    "paper/notes.md", "paper/deliveries/version/notes.md",
+    "paper/deliveries/version/inputs/figures/source-123.pdf",
+    "paper/deliveries/version/draft.pdf", "paper/latex_build/project/main.pdf",
+    "paper/deliveries/version/draft-source.zip", "paper/draft.pdf", "paper/draft-source.zip",
+  ];
+  const summary = summarizeChildStep(step, [], [change(2, paths)], "zh");
+  const quick = childQuickFiles(summary.meaningfulFiles, () => true);
+  assert.deepEqual(quick.map(file => file.path), ["paper/draft.pdf", "paper/draft-source.zip"]);
+  assert.equal(summary.changedFileCount, paths.length);
+});
+
+test("skip unavailable names before deduplication and never pad quick links with build inputs", () => {
+  const files = [
+    { path: "removed/report.md", basename: "report.md", status: "deleted" },
+    { path: "plan/report.md", basename: "report.md" },
+    { path: "archive/report.md", basename: "report.md" },
+    { path: "draft/latex_build/project/main.pdf", basename: "main.pdf" },
+    { path: "draft/deliveries/version/inputs/figures/plot.pdf", basename: "plot.pdf" },
+  ];
+  assert.deepEqual(childQuickFiles(files, status => status !== "deleted"), [files[1]]);
 });

@@ -72,18 +72,6 @@ custom_agent_loops:
       opinions and missing checks never grant approval or suppress draft export.
     approved_by: project-owner
     approved_at: "2026-11-29"
-  - node_type: postprocess
-    owner: scientific-visualization
-    rationale: >-
-      Wrapper 模式：只依据可信的 node_inputs 为 routine 请求选择 3-tool fast、
-      4-tool design/capability allowlist，然后完整委托 core.agent_loop.run_loop；
-      复杂、多面板和显式 full 请求仍使用 harness 的完整工具面。默认 loop 的 transcript、hooks、压缩、
-      pause/resume、取消和 token 计数均保留。单节点可靠性 pilot 显示完整 20+
-      tool schema 使首轮 prompt 达 12.7k，并在完成后于 17.5k prompt 触发近空响应，
-      将约 38 秒的真实工作拖到约 8.5 分钟；该 wrapper 的影响仅限 postprocess
-      每次 run 的工具 allowlist。
-    approved_by: project-owner
-    approved_at: "2026-08-04"
 
 
 # ── 阻断检查 require 顶层聚合结果 ─────────────────────────────────────────

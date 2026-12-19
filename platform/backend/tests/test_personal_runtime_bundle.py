@@ -8,6 +8,8 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[3]
 
 
@@ -24,6 +26,9 @@ def test_runtime_archive_contains_its_installer_and_core_but_no_local_state(tmp_
         "pyproject.toml": '[project]\nname="runtime"\nversion="1.2.3"\n',
         "platform/backend/app/main.py": "# API\n",
         "platform/backend/app/pro/internal.py": "# private edition\n",
+        "framework_exemptions.yaml": "custom_agent_loops: []\n",
+        "docs/xiaohongshu_journal_map.tsv": "journal_name\t二级学科代码\nJournal\t010101\n",
+        "nodes/literature/data/reference/journal_metrics.sqlite3": "catalogue fixture\n",
         "core/agent_loop.py": "# agent\n",
         "platform_runtime.py": "# entry point\n",
         "deploy/personal/install-runtime.sh": "#!/bin/bash\nset -Eeuo pipefail\n[[ 1 == 1 ]]\n",
@@ -38,6 +43,9 @@ def test_runtime_archive_contains_its_installer_and_core_but_no_local_state(tmp_
     output = builder.build()
     with tarfile.open(output) as archive:
         names = archive.getnames()
+        for required in ("framework_exemptions.yaml", "docs/xiaohongshu_journal_map.tsv",
+                         "nodes/literature/data/reference/journal_metrics.sqlite3"):
+            assert archive.extractfile("harness/" + required).read() == sources[required].encode()
         assert "install-runtime.sh" in names
         assert "harness/core/agent_loop.py" in names
         assert "harness/platform_runtime.py" in names
@@ -64,3 +72,12 @@ def test_runtime_archive_contains_its_installer_and_core_but_no_local_state(tmp_
     (tree / "core/agent_loop.py").write_text("# updated agent\n")
     with tarfile.open(builder.build()) as archive:
         assert archive.extractfile("BUILD_ID").read() != first_build
+
+    # A missing or invalid mandatory input must block publication, even if Git tracks it.
+    mapping = tree / "docs/xiaohongshu_journal_map.tsv"
+    mapping.write_bytes(b"")
+    with pytest.raises(SystemExit, match=mapping.name):
+        builder.build()
+    mapping.unlink()
+    with pytest.raises(SystemExit, match=mapping.name):
+        builder.build()

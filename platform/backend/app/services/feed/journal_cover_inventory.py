@@ -11,7 +11,6 @@ from itertools import islice
 import io
 import json
 import logging
-import os
 from pathlib import Path
 import sqlite3
 import time
@@ -22,9 +21,9 @@ import httpx
 
 from app.config import settings
 from app.services.feed import journal_covers as covers
+from app.services.feed.journal_sources import domain_map, journal_file
 
 logger = logging.getLogger(__name__)
-ROOT = Path(__file__).resolve().parents[5]
 SOURCE_TTL = 90 * 86400
 _BATCH = 64
 _recent: OrderedDict = OrderedDict()
@@ -34,8 +33,9 @@ _resolving: dict[str, asyncio.Future] = {}
 _source_retry_at = 0.0
 
 
-def _rows(filename: str, env: str = "") -> list[dict]:
-    path = Path(os.environ.get(env) or ROOT / "docs" / filename)
+def _rows(path: Path | None) -> list[dict]:
+    if path is None:
+        return []
     try:
         with path.open(encoding="utf-8", newline="") as stream:
             return list(csv.DictReader(stream, delimiter="\t"))
@@ -47,12 +47,12 @@ def _rows(filename: str, env: str = "") -> list[dict]:
 def candidate_index() -> dict[str, covers.Journal]:
     """Union of CAS Q1/Q2, mapped and generic pools; covers do not change admission."""
     result: dict[str, covers.Journal] = {}
-    publishers = {covers.journal_key(r["journal_name"]): r for r in _rows("xiaohongshu_journal_issn.tsv")}
+    publishers = {covers.journal_key(r["journal_name"]): r for r in _rows(journal_file("xiaohongshu_journal_issn.tsv"))}
     from nodes.literature.tools.journal_metrics import lookup_journal_metrics
     for row in (
-        _rows("cas_q1_q2_journals.tsv", "HARNESS_CAS_Q1_Q2_JOURNALS")
-        + _rows("xiaohongshu_journal_map.tsv", "HARNESS_JOURNAL_DOMAIN_MAP")
-        + _rows("xiaohongshu_generic_journal_pool.tsv")
+        _rows(journal_file("cas_q1_q2_journals.tsv", "HARNESS_CAS_Q1_Q2_JOURNALS"))
+        + _rows(domain_map())
+        + _rows(journal_file("xiaohongshu_generic_journal_pool.tsv"))
     ):
         name = row.get("journal_name", "").strip()
         if not name:

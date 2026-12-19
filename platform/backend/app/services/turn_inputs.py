@@ -185,7 +185,13 @@ async def admit(
     elif mode == "continue":
         # Continue claims the next turn once, even when two tabs use different input IDs.
         pending = (await db.execute(pending_inputs(session.session_id).limit(1))).first()
-        if pending or not await turn_settled(db, current):
+        # An unattended retry can own the successor before its Run row exists.
+        recovering = await db.scalar(select(Command.id).where(
+            Command.session_id == session.session_id, Command.kind == "run.continue",
+            Command.idempotency_key == f"continuation:{current.id}",
+            Command.result.is_(None), Command.error.is_(None),
+        ).limit(1))
+        if pending or recovering or not await turn_settled(db, current):
             route = "unused"
         else:
             route = "queued" if occupied else "start"
@@ -210,6 +216,13 @@ async def admit(
         run_id = predecessor or (current.id if current else None)
     # Bind intake at submission, so enabling later cannot reinterpret queued text.
     goal = getattr(session, "science_goal", None) or {}
+    continuation = {}
+    if mode == "continue" and route in {"start", "queued"} and goal.get("enabled"):
+        from app.services.science_goals import continuation_context
+
+        continuation = await continuation_context(db, session, predecessor, user)
+        if continuation:
+            deadline = None  # Only the original command may set a research budget.
     command = Command(
         tenant_id=session.tenant_id,
         workspace_id=session.workspace_id,
@@ -225,6 +238,7 @@ async def admit(
             **({"scienceGoalId": goal["goal_id"], "scienceGoalRevision": goal["revision"]}
                if goal.get("enabled") else {}),
             **({"researchDeadline": deadline} if deadline else {}),
+            **continuation,
         },
     )
     if route == "unused":

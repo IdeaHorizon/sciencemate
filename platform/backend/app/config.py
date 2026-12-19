@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings
 
+from app.data_root_default import HARNESS_HOME_VARIABLE
 from app.services.say import in_both_languages
 
 
@@ -280,7 +281,7 @@ class Settings(BaseSettings):
             import os
 
             self.platform_data_root = os.environ.get(
-                "HARNESS_FRAMEWORK_HOME", str(_default_data_root())
+                HARNESS_HOME_VARIABLE, str(_default_data_root())
             )
         if self.database_url == _SERVER_DATABASE_URL_DEFAULT:
             root = Path(self.platform_data_root).expanduser()
@@ -289,11 +290,6 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-
-#: harness 认这个环境变量当它的状态根（`core/paths.py`）。平台与 harness 的
-#: 数据根是**同一个目录** —— 这个身份在这里声明一次，由 `publish_the_data_root`
-#: 交出去，别的地方一律不再自己算一遍。
-HARNESS_HOME_VARIABLE = "HARNESS_FRAMEWORK_HOME"
 
 #: harness 用它单独覆盖 org 层的位置（`core/paths.org_root()`）。
 HARNESS_ORG_HOME_VARIABLE = "HARNESS_FRAMEWORK_ORG_HOME"

@@ -31,8 +31,9 @@ from pathlib import Path, PurePosixPath
 #: 打包器中途失败留下的 `app/static_ui`、`edition.json`…… —— 它们有一个共同点：都不在 git 里。
 NOT_SHIPPED = frozenset({"tests"})
 
-# These are runtime inputs even though their canonical copy lives under docs/.
+# Required in every desktop, update, headless and server layout.
 HARNESS_RUNTIME_FILES = (
+    "framework_exemptions.yaml",
     "docs/xiaohongshu_journal_map.tsv",
     "nodes/literature/data/reference/journal_metrics.sqlite3",
 )
@@ -55,7 +56,7 @@ def _git(repo: Path, *args: str) -> str:
     return out.stdout.decode("utf-8")
 
 
-def the_tracked_files(repo: Path, paths: Iterable[str]) -> list[str]:
+def the_tracked_files(repo: Path, paths: Iterable[str], *, runtime: bool = False) -> list[str]:
     """`paths`（相对仓库根的目录或文件）底下 **git 跟踪着**、要随包走的文件，相对仓库根、排好序。
 
     去掉的只有两种：路径里有 `NOT_SHIPPED` 的目录名；跟踪着、但工作树里已经删掉的（删它的人的
@@ -63,6 +64,8 @@ def the_tracked_files(repo: Path, paths: Iterable[str]) -> list[str]:
     一份拷贝都拒绝，而不是退回整棵拷（那等于把「工作树里有什么就发什么」原样留着）。
     """
     paths = list(paths)
+    if runtime:
+        paths.extend(HARNESS_RUNTIME_FILES)
     if not paths:
         return []   # `git ls-files --` 不带路径 = 整个仓库，不是"什么都没有"
     top = Path(_git(repo, "rev-parse", "--show-toplevel").strip())
@@ -71,32 +74,30 @@ def the_tracked_files(repo: Path, paths: Iterable[str]) -> list[str]:
                          "安装包只从 harness-framework 的 git 检出里打")
     tracked = set(_git(repo, "ls-files", "--cached", "-z", "--", *paths).split("\0"))
     deleted = set(_git(repo, "ls-files", "--deleted", "-z", "--", *paths).split("\0"))
+    if runtime:
+        for name in HARNESS_RUNTIME_FILES:
+            path = repo / name
+            if (name not in tracked or name in deleted or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size == 0
+                    or not path.resolve().is_relative_to(repo.resolve())):
+                raise SystemExit(f"harness 缺少运行文件或文件无效：{name}")
     return sorted(name for name in tracked - deleted
                   if name and NOT_SHIPPED.isdisjoint(PurePosixPath(name).parts))
 
 
 def copy_the_tracked_files(repo: Path, paths: Iterable[str], into: Path,
-                           *, under: str = "") -> list[str]:
+                           *, under: str = "", runtime: bool = False) -> list[str]:
     """把 `the_tracked_files(repo, paths)` 拷进 `into`，返回拷了哪些（相对仓库根）。
 
     落点是文件相对 `under` 的路径（默认相对仓库根）：`paths=["core"]` 落在 `into/core/…`；
     `paths=["platform/backend/app"], under="platform/backend/app"` 落在 `into/…`。
     """
-    names = the_tracked_files(repo, paths)
+    names = the_tracked_files(repo, paths, runtime=runtime)
     for name in names:
         target = into / (PurePosixPath(name).relative_to(under) if under else name)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(repo / name, target)
     return names
-
-
-def carry_the_runtime_files(repo: Path, staged: Path) -> list[str]:
-    """Ship required data with the harness, including desktop update payloads."""
-    copied = copy_the_tracked_files(repo, HARNESS_RUNTIME_FILES, staged)
-    missing = set(HARNESS_RUNTIME_FILES) - set(copied)
-    if missing:
-        raise SystemExit(f"harness 缺少运行数据 {sorted(missing)} —— 不能发布不完整的安装包")
-    return copied
 
 
 def top_level_modules_reachable_from(staged: Path, repo: Path) -> set[str]:

@@ -245,6 +245,45 @@ def test_report_index_reaches_original_version_after_an_update(tmp_path):
     assert tail["artifact"]["content"] == text[offset:] and not tail["file_path"]
 
 
+def test_versioned_manuscript_index_locates_the_abstract_after_results(tmp_path):
+    from core.tool_result_view import MAX_PAGE_BYTES, page_result
+    from nodes.writing.tools.w_project import manuscript_reading_text
+    from shared.tools.builtin import _compact_artifact_read
+
+    bootstrap(force=True)
+    state = State.new("writing", tmp_path / "runs")
+    main = Path("main.tex")
+    text = manuscript_reading_text(main, [
+        (main, r"\input{sections/abstract.tex}"),
+        (Path("sections/01_methods.tex"), "实验方法\n" * 5000),
+        (Path("sections/02_results.tex"), "Outcomes at the matched point."),
+        (Path("sections/abstract.tex"), "The preliminary conclusion."),
+        (Path("refs.bib"), "References"),
+    ])
+    saved = state.save_artifact("manuscript", "study", text)
+    address = {"artifact_id": saved["id"], "version": saved["version"]}
+    first = asyncio.run(execute("read_artifact", state, **address))
+    page = page_result(first, json.dumps(first), "study", MAX_PAGE_BYTES, compactor=_compact_artifact_read)
+    locators = {row["title"]: row["offset"] for row in json.loads(page)["report_index"]["sections"]}
+    assert set(locators) == {"main.tex", "01_methods.tex", "02_results.tex", "abstract.tex"}
+    assert "preliminary conclusion" not in page
+    state.save_artifact("manuscript", "study", "New edition")
+    tail = asyncio.run(execute("read_artifact", state, offset=locators["abstract.tex"], **address))
+    assert tail["artifact"]["content"].startswith("% === source: sections/abstract.tex ===\nThe preliminary")
+
+
+def test_single_source_manuscript_indexes_tex_or_markdown_headings():
+    from shared.lib.report_navigation import report_index
+
+    text = "% === source: main.tex ===\n" + r"\begin{abstract}" + "\n" + "文" * 21000
+    text += "\n" + r"\section*{结果与局限}" + "\n" + r"% \section{Old}"
+    abstract, results = report_index(text, "manuscript", 20_000)["sections"]
+    assert abstract["title"] == "abstract" and results["title"] == "结果与局限"
+    assert text[results["offset"]:].startswith(r"\section*{结果与局限}")
+    index = report_index("# Draft\n" + "文" * 21000 + "\n## Discussion", "manuscript", 20_000)
+    assert index["sections"][-1]["title"] == "Discussion"
+
+
 def test_report_index_caps_headings_and_markers_and_excludes_large_json(tmp_path):
     from shared.lib.report_navigation import report_index
 
