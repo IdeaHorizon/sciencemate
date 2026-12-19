@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { composeReply, composeAnswer, toWireAnswer } from "../../chat/lib/answer.ts";
 import { extractPauseBrief } from "../../chat/lib/pause-facts.ts";
 import { toChatPause } from "./session-presentation.ts";
-import { requestsNextTurn, stopRequest, taskMinutes } from "./answer-affordance.ts";
+import { continueTarget, requestsNextTurn, stopRequest, taskMinutes } from "./answer-affordance.ts";
 
 const input = {
   runId: "run", pauseKind: null, askedAt: null, reason: "waiting_human", kind: "human_input" as const,
@@ -69,4 +69,25 @@ test("only unambiguous task time limits become a deadline", () => {
   for (const example of ["上次最多用20分钟。", "分析20分钟的记录", "限时20分钟？", "请解释“限时20分钟”", "最多用 0 分钟", "限时20分钟，最多用30分钟"]) {
     assert.equal(taskMinutes(example), undefined, example);
   }
+});
+
+test("continue targets the interrupted turn and leaves live decisions and verification alone", () => {
+  const view = {
+    runId: "previous", phase: "interrupted", outcome: null, waitingOn: null, answer: { via: "composer" },
+  } as const;
+  const target = { mode: "continue", run_id: "previous" };
+  assert.deepEqual(continueTarget(view), target);
+  for (const outcome of ["failed", "cancelled", "incomplete"] as const) {
+    assert.deepEqual(continueTarget({ ...view, phase: "ended", outcome }), target);
+  }
+  assert.equal(continueTarget({ ...view, runId: null }), undefined);
+  assert.equal(continueTarget({ ...view, phase: "alive" }), undefined);
+  assert.equal(continueTarget({ ...view, phase: "ended", outcome: "ok" }), undefined);
+  assert.equal(continueTarget({ ...view, stopping: true }), undefined);
+  assert.equal(continueTarget({ ...view, waitingOn: { kind: "permission" } }), undefined);
+  assert.equal(continueTarget({ ...view, answer: { via: "none", reason: "read-only" } }), undefined);
+  assert.equal(continueTarget({ ...view, pauseRecovery: { id: "a", message: "Review" } }), undefined);
+  assert.equal(continueTarget({ ...view, completions: [
+    { runId: "previous", canResume: true, recoverable: true, notice: null },
+  ] }), undefined);
 });

@@ -61,7 +61,26 @@ function isBookkeepingFile(path: string): boolean {
   return false;
 }
 
-const DELIVERABLE_EXTENSIONS = /\.(pdf|tex|md|png|svg|jpg|jpeg|ipynb|py|r|csv|tsv|xlsx|docx)$/i;
+function filePriority(file: ChildStepFileSummary): number {
+  if (/\.(pdf|docx)$/i.test(file.basename)) return 0;
+  if (/\.zip$/i.test(file.basename)) return 1;
+  return /\.(tex|md|png|svg|jpg|jpeg|ipynb|py|r|csv|tsv|xlsx)$/i.test(file.basename) ? 2 : 3;
+}
+
+/** The collapsed card only labels files by basename. Keep every path in the drawer. */
+export function childQuickFiles(
+  files: readonly ChildStepFileSummary[],
+  isOpenable: (status?: string) => boolean,
+): ChildStepFileSummary[] {
+  const links: ChildStepFileSummary[] = [];
+  for (const file of files) {
+    if (!isOpenable(file.status) || links.some((link) => link.basename === file.basename)) continue;
+    if (/(?:^|\/)(?:latex_build|review_snapshots|deliveries\/[^/]+\/inputs)\//.test(file.path)) continue;
+    links.push(file);
+    if (links.length === 2) break;
+  }
+  return links;
+}
 
 /**
  * Pure artifact-metadata / byte-count opening lines emitted by nodes before their
@@ -151,14 +170,10 @@ function collectChildFiles(
   }
   const all = [...byPath.values()];
   const nonBookkeeping = all.filter((f) => !isBookkeepingFile(f.path));
-  const pool = nonBookkeeping.length > 0 ? nonBookkeeping : [];
-  // Prefer primary research deliverables (PDF, reports, figures, scripts) over generic files.
-  const sorted = [...pool].sort((a, b) => {
-    const aDeliv = DELIVERABLE_EXTENSIONS.test(a.basename) ? 1 : 0;
-    const bDeliv = DELIVERABLE_EXTENSIONS.test(b.basename) ? 1 : 0;
-    return bDeliv - aDeliv;
-  });
-  return { total: nonBookkeeping.length, meaningful: sorted };
+  // Prefer working exports over their deeper, versioned copies.
+  nonBookkeeping.sort((a, b) => filePriority(a) - filePriority(b)
+    || a.path.split("/").length - b.path.split("/").length);
+  return { total: nonBookkeeping.length, meaningful: nonBookkeeping };
 }
 
 function formatFileSummary(

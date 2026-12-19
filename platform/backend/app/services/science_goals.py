@@ -15,7 +15,6 @@ from sqlalchemy import select
 
 from app.models.execution import (
     CANCELLABLE_RUN_STATUSES,
-    TERMINAL_RUN_STATUSES,
     Command,
     Run,
     SessionProjection,
@@ -110,7 +109,8 @@ def _view(control: dict | None, progress: dict) -> ScienceGoalOut:
         "goal_id": control["goal_id"],
         "revision": control["revision"],
         "amendments": control["amendments"],
-        "enabled": status in {"ready", "running"},
+        # A stopped or interrupted turn does not change the user's preference.
+        "enabled": control["enabled"] and status not in {"completed", "ended"},
         "status": status,
         "reason": control.get("failure") or (
             progress.get("reason", "") if current else control.get("note", "")
@@ -131,6 +131,7 @@ def wire_control(
         return None
     return {
         **{k: control[k] for k in ("goal_id", "revision", "enabled", "ended", "amendments")},
+        **({"switch_off": True} if control.get("switch_off") else {}),
         "resume": resume,
         "allow_intake": intake,
         "allow_continuation": can_continue,
@@ -147,7 +148,7 @@ def _conflict(lang, zh, en):
     return HTTPException(409, say({"zh": zh, "en": en}, lang))
 
 
-def _change(current: ScienceGoalOut, data: ScienceGoalUpdate, lang) -> tuple[dict, bool]:
+def _change(current: ScienceGoalOut, data: ScienceGoalUpdate, lang) -> dict:
     """Produce a new control revision. Reopening a finished goal always creates a fresh ID."""
     if data.expected_revision != current.revision:
         raise _conflict(lang, "目标已更新，请刷新后重试。", "The goal changed. Refresh and retry.")
@@ -155,15 +156,15 @@ def _change(current: ScienceGoalOut, data: ScienceGoalUpdate, lang) -> tuple[dic
     amendments = [entry.model_dump() for entry in current.amendments]
     goal_id = current.goal_id
     enabled = current.enabled
-    resume = False
+    reuse = False
     if data.action == "enable":
         if enabled:
             raise _conflict(lang, "科学增强已开启。", "Scientific enhancement is already enabled.")
-        resume = bool(current.goal and current.status in _RESUMABLE)
-        if not resume:
+        reuse = bool(current.goal and current.status in _RESUMABLE)
+        if not reuse:
             goal_id, amendments = str(uuid4()), []
         enabled = True
-    elif data.action == "pause":
+    elif data.action in {"disable", "pause"}:
         enabled = False
     elif data.action in {"revise", "end"}:
         if not current.goal or current.status not in {"running", "paused", "blocked"}:
@@ -176,82 +177,70 @@ def _change(current: ScienceGoalOut, data: ScienceGoalUpdate, lang) -> tuple[dic
             amendments.append({"text": data.goal, "at": at})
         else:
             enabled = False
-    if not goal_id or (data.action == "pause" and not current.enabled):
+    if not goal_id or (data.action in {"disable", "pause"} and not current.enabled):
         raise _conflict(lang, "科学增强尚未开启。", "Scientific enhancement is off.")
     note = ""
-    if current.goal and (data.action != "enable" or resume):
+    if current.goal and (data.action != "enable" or reuse):
         note = say({
+            "disable": {"zh": "已关闭科学增强，保留研究记录。",
+                        "en": "Science boost off. Progress saved."},
             "pause": {"zh": "科学增强已暂停，已有作业可能继续运行。",
                       "en": "Research paused. Submitted jobs may still be running."},
             "revise": {"zh": "修订已保存，需重新核对受影响的设计和证据。",
                        "en": "Revision saved. Affected methods and evidence need another check."},
             "end": {"zh": "目标已结束，保留研究记录。",
                     "en": "Goal ended. The research record is retained."},
-            "enable": {"zh": "正在核对已有进度和剩余预算。",
-                       "en": "Checking progress and remaining budget."},
+            "enable": {"zh": "已开启科学增强。可在对话中继续上次任务。",
+                       "en": "Science boost enabled. Continue the previous task in chat."},
         }[data.action], lang)
     return {
         "goal_id": goal_id, "revision": current.revision + 1,
         "enabled": enabled, "ended": data.action == "end",
+        **({"switch_off": True} if data.action == "disable" else {}),
         "updated_at": at, "amendments": amendments, "note": note,
-    }, resume
+    }
 
 
-async def _resume_command(db, session, user, control, progress, lang) -> Command | None:
-    """Only a matching, durable, explicitly initiated goal can resume its original budget."""
-    from app.services.harness_sessions import assert_conversation_runtime_available
+async def continuation_context(db, session, predecessor, user) -> dict:
+    """Bind a chat continuation to the original objective and budget under the input lock.
+
+    The chat queue owns turn eligibility, approval recovery and duplicate suppression.
+    A checkpoint alone cannot authorize work or extend the original time limit.
+    """
     from app.services.local_execution import _recorded_research_deadline
+    from app.services.user_interface import language_for
 
-    key = session.project_id, session.session_id
-    if runtime.paused_binding(*key) or runtime.is_occupied(*key):
-        # Sync updates this owner immediately. Never turn a pending approval into a new run.
-        return None
-    try:
-        await assert_conversation_runtime_available(
-            db, project_id=key[0], conversation_id=key[1], user_id=user.id,
-        )
-    except HarnessSessionError as exc:
-        raise _conflict(
-            lang, "请先恢复会话中待处理的审批。", "Recover the pending decision first.",
-        ) from exc
-    prior = await latest_root_run(db, *key)
-    if not prior or prior.status not in TERMINAL_RUN_STATUSES:
-        raise _conflict(
-            lang, "请先确认上一轮执行和待处理的审批。", "Resolve the current turn first.",
-        )
-    if (await db.execute(turn_inputs.pending_inputs(session.session_id).limit(1))).first():
-        raise _conflict(lang, "请先处理排队中的输入。", "Resolve queued inputs first.")
+    progress = await _read(session)
+    control = session.science_goal
+    if not progress.get("goal") or progress.get("status") in {"completed", "ended"}:
+        return {}
     origin = progress.get("origin_run_id")
-    start = await db.scalar(select(Command).where(
-        Command.project_id == key[0], Command.session_id == key[1], Command.run_id == origin,
-        Command.kind == "run.start",
-    ))
-    if not start or start.payload.get("scienceGoalId") != control["goal_id"]:
+    bindings = (await db.scalars(select(Command).where(
+        Command.project_id == session.project_id, Command.session_id == session.session_id,
+        Command.run_id.in_([origin, predecessor]), Command.kind.in_(("run.start", "run.continue")),
+    ))).all()
+    if not any(c.run_id == predecessor and c.payload.get("scienceGoalId") == control["goal_id"]
+               for c in bindings):
+        return {}  # The preceding chat turn was unrelated to this goal.
+    if not origin or not any(
+        c.run_id == origin and c.kind == "run.start"
+        and c.payload.get("scienceGoalId") == control["goal_id"] for c in bindings
+    ):
         raise _conflict(
-            lang, "无法确认原始研究委托，未重新派工。",
-            "The original research instruction could not be verified. No work was dispatched.",
+            language_for(user), "无法核对原始研究委托，未重新派工。",
+            "Could not verify the original research request. No work was dispatched.",
         )
     deadline = await _recorded_research_deadline(
         db, tenant_id=session.tenant_id, session_id=session.session_id, run_id=origin,
     )
     if deadline and datetime.fromisoformat(deadline["closeout_at"]) <= datetime.now(UTC):
-        raise _conflict(
-            lang, "原研究时限已到，未追加预算。", "The original research budget expired.",
-        )
-    return Command(
-        tenant_id=session.tenant_id, workspace_id=session.workspace_id,
-        project_id=key[0], session_id=key[1], actor_user_id=user.id,
-        run_id=f"run_{uuid4().hex}", kind="run.continue",
-        idempotency_key=f"science-resume:{control['goal_id']}:{control['revision']}",
-        payload={
-            "predecessorRunId": prior.id,
-            "scienceGoalId": control["goal_id"], "scienceGoalRevision": control["revision"],
-            "scienceGoalResume": True, "originRunId": origin, "language": lang,
-            **({"researchDeadline": deadline} if deadline else {}),
-        },
-    )
+        raise _conflict(language_for(user), "原研究时限已到，未追加预算。",
+                        "The original research budget expired.")
+    return {"originRunId": origin, **({"researchDeadline": deadline} if deadline else {})}
 
 
+# Drain only commands that an older server committed before upgrade. Switching
+# the preference never creates a command. New turns all enter via turn_inputs.
 async def _dispatch_resume(factory, command_id) -> None:
     try:
         await _execute_resume(factory, command_id)
@@ -363,7 +352,6 @@ async def recover_pending_resumes(factory) -> None:
 
 
 async def update_goal(db, *, session, user, project, data: ScienceGoalUpdate, lang):
-    from app.database import get_session_factory
     from app.services.local_execution import project_autonomy_policy
     from app.services.restart_resume import worker_presence
     from app.services.turn_stop import request_stop
@@ -377,7 +365,7 @@ async def update_goal(db, *, session, user, project, data: ScienceGoalUpdate, la
         raise _conflict(lang, "只读会话不能切换目标。", "The session is read-only.")
     progress = await _read(session)
     current = _view(session.science_goal, progress)
-    control, resume = _change(current, data, lang)
+    control = _change(current, data, lang)
     policy = await project_autonomy_policy(db, project, lang=lang)
     worker = runtime.science_goal_worker(*key)
     if control["enabled"]:
@@ -390,17 +378,8 @@ async def update_goal(db, *, session, user, project, data: ScienceGoalUpdate, la
                 lang, "当前进程无法持久保存科学增强进度。请检查会话目录并重启执行进程。",
                 "Check the session directory and restart the worker to enable scientific goals.",
             )
-    resume_command = (
-        await _resume_command(db, session, user, control, progress, lang) if resume else None
-    )
-    if resume_command is not None:
-        db.add(resume_command)
     session.science_goal = control
     await db.commit()
-    if resume_command is not None:
-        # This idle worker receives the control and its one-shot resume together.
-        _schedule(get_session_factory(), resume_command.id, key[0])
-        return _view(control, progress)
     sync_error = None
     try:
         await runtime.sync_science_goal(

@@ -1,6 +1,6 @@
 import type { ChatPause } from "@/features/chat";
 import type { InputTarget } from "@/lib/generated/chat-request";
-import type { ResearchSession, RunExecutionView } from "../types";
+import type { ResearchSession, RunExecutionView, SessionExecutionView } from "../types";
 import type { Language } from "../../../shared/i18n/language.ts";
 import { toChatPause } from "./session-presentation.ts";
 
@@ -51,6 +51,20 @@ export function composerTargets(
   if (stopping) return { send: { run_id, mode: "after_stop" } };
   if (waitingForInput) return {};
   return { send: { run_id, mode: "steer" }, queue: { run_id, mode: "next" } };
+}
+
+/** A single continuation action for every mode. Never replace a live decision
+ * or a delivery recovery with a new turn. */
+export function continueTarget(view: Pick<SessionExecutionView,
+  "runId" | "phase" | "outcome" | "answer" | "waitingOn" | "stopping" | "pauseRecovery" | "completions"
+>): InputTarget | undefined {
+  if (!view.runId || view.phase === "alive" || view.waitingOn || view.stopping ||
+      view.answer.via !== "composer" || view.pauseRecovery ||
+      view.completions?.some(item => item.runId === view.runId)) return;
+  if (view.phase === "interrupted" || view.outcome === "cancelled" ||
+      view.outcome === "failed" || view.outcome === "incomplete") {
+    return { mode: "continue", run_id: view.runId };
+  }
 }
 
 /** A just-started run can be visible before its worker can be interrupted.

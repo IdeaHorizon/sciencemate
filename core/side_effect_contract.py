@@ -398,9 +398,7 @@ def reconcile_run(run_root: Path | str) -> Reconciliation:
 def append_statement(state: Any, reply: str) -> str:
     """只读约束在场时，在回复末尾机械附上三类改动 —— 模型写什么都改不掉这几行。
 
-    幂等：同一刻同一份事实只附一次。回复有两个出口会经过这里（共享脊柱
-    `session_driver.run_turn`，和平台每种操作共用的 `_operation_end` —— 答复
-    暂停后续跑出来的回复只走后者），两处都调，谁先到谁附。
+    会话由执行方在 present_reply 中统一附上，同一份事实只附一次。
     """
     if promised_read_only(state) is None or not (reply or "").strip():
         return reply

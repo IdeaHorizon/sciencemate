@@ -9,15 +9,14 @@ from __future__ import annotations
 import asyncio
 import csv
 import logging
-import os
 import re
-import sys
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 from app.config import settings
+from app.services.harness_imports import ensure_harness_importable
 from app.services.feed.literature_projection import publication_datetime
 from app.services.feed import windows
+from app.services.feed.journal_sources import domain_map
 
 logger = logging.getLogger(__name__)
 
@@ -101,14 +100,7 @@ def _journal_targets(
     if domain_codes is not None:
         from app.services.feed.domains import expand_cas_domains
         domain_codes = set(expand_cas_domains(domain_codes))
-    configured = os.environ.get("HARNESS_JOURNAL_DOMAIN_MAP", "").strip()
-    if configured:
-        path = Path(configured).expanduser()
-    else:
-        from app.launcher import find_the_harness
-
-        root = Path(settings.harness_root).expanduser() if settings.harness_root else find_the_harness()
-        path = root / "docs" / "xiaohongshu_journal_map.tsv" if root else None
+    path = domain_map()
     candidates: list[dict[str, object]] = []
     try:
         if path is None:
@@ -545,9 +537,7 @@ class LiteratureIndexHarvester:
         online: bool = False,
         explicit_journals: list[dict[str, object]] | None = None,
     ) -> dict[str, int]:
-        harness_root = settings.harness_root or str(Path(__file__).resolve().parents[4])
-        if harness_root not in sys.path:
-            sys.path.insert(0, harness_root)
+        ensure_harness_importable()
         from nodes.literature.tools.search_engines import SearchManager
         from nodes.literature.tools.archive_papers import archive_indexes_only
         from nodes.literature.tools.scihub_fetcher import paper_cache_dir

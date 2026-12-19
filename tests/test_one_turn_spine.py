@@ -98,6 +98,34 @@ def test_completed_turn_flows_through_reply_shaping(spine):
     assert spine["raw_calls"] == ["你好"]
 
 
+def test_only_the_execution_owner_presents_file_links(spine, tmp_path, monkeypatch):
+    import platform_runtime as pr
+    from core import closing_manifest
+
+    replies = []
+
+    def present(state, text):
+        replies.append(text)
+        return text + " [PDF](paper/report.pdf)"
+
+    monkeypatch.setattr(closing_manifest, "append_to_reply", present)
+    session = pr.PlatformSession(
+        {"request_id": "init", "tenant_id": "t", "project_id": "p",
+         "session_id": "s", "home_dir": tmp_path}, lambda *a, **kw: None,
+    )
+    session.state = _FakeState()
+    session.base_dir = session.state.root.parent
+    session.messages = []
+    session.harness = session.client = None
+    monkeypatch.setattr(session, "_brief_environment", lambda: None)
+    result = _run(session.turn("req", "请交付"))
+    assert result["final_text"].count("[PDF]") == 1
+    for frontend in (_Frontend(), pr._one_shot_frontend(lambda *a, **kw: None, "req")):
+        outcome = _run(run_turn(_FakeState(), None, [], None, "请交付", frontend=frontend))
+        assert outcome.reply.count("[PDF]") == 1
+    assert replies == ["整形后的回复"] * 3
+
+
 def test_pause_escapes_when_nobody_drives_in_process(spine):
     """平台形前端（ask_pause=None）：paused 结果不许走回复整形 ——
     走了就会撞 _post_loop_reply 的接线检查，或更糟：把 pause 吞成一句空话。"""

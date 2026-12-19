@@ -229,6 +229,11 @@ async def _recovery_depth(db, run_id: str) -> int:
 
 
 async def _claim_continuation(db, target, session, user):
+    from app.services.turn_inputs import PENDING, lock_inputs
+
+    # A manual Continue and an unattended retry must not both claim a turn,
+    # including the interval between recording intent and creating the Run.
+    await lock_inputs(db, session)
     key = f"continuation:{target.run_id}"
     command = await db.scalar(
         select(Command).where(
@@ -244,6 +249,17 @@ async def _claim_continuation(db, target, session, user):
         # Compare-and-swap the existing command's dispatch claim. Concurrent
         # consumers cannot both acquire it, including when no Run was created yet.
         return command if await _claim_open_command(db, command, now=now) else None
+    latest_id = await db.scalar(select(Run.id).where(
+        Run.session_id == target.session_id, Run.project_id == target.project_id,
+        Run.parent_run_id.is_(None),
+    ).order_by(Run.created_at.desc(), Run.id.desc()).limit(1))
+    manual = await db.scalar(select(Command.id).where(
+        Command.session_id == target.session_id, Command.kind == PENDING,
+        Command.payload["target"]["mode"].as_string() == "continue",
+        Command.payload["predecessor"].as_string() == target.run_id,
+    ).limit(1))
+    if latest_id != target.run_id or manual:
+        return None
     depth = await _recovery_depth(db, target.run_id)
     if depth >= MAX_RECOVERY_ATTEMPTS:
         from app.services.app_events import record_app_event

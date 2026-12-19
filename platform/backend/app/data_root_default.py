@@ -15,6 +15,9 @@ import sys
 from pathlib import Path
 
 
+HARNESS_HOME_VARIABLE = "HARNESS_FRAMEWORK_HOME"
+
+
 def default_data_root() -> Path:
     """POSIX `~/.harness-framework`；Windows `%LOCALAPPDATA%\\afs`。"""
     if sys.platform == "win32":
@@ -42,7 +45,7 @@ def data_root_before_config() -> Path:
     explicit = os.environ.get("PLATFORM_DATA_ROOT", "").strip()
     if explicit:
         return Path(explicit).expanduser()
-    harness_home = os.environ.get("HARNESS_FRAMEWORK_HOME", "").strip()
+    harness_home = os.environ.get(HARNESS_HOME_VARIABLE, "").strip()
     if harness_home:
         return Path(harness_home).expanduser()
     return default_data_root()

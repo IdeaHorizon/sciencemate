@@ -89,6 +89,38 @@
 .message.user .message-inline-code,
 .message.user .message-inline-math { color: inherit; }
 .session-document-canvas .message.assistant .message-body .message-rich-text { padding: 0; border: 0; border-radius: 0; background: transparent; font-size: var(--font-size-body); line-height: 1.72; }
+.chat-reply-files {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin-top: 14px;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-meta);
+  overflow-wrap: anywhere;
+}
+.chat-reply-files summary { cursor: pointer; width: fit-content; }
+.chat-reply-files summary:hover { color: var(--color-fg); }
+.chat-reply-files details > .message-rich-text {
+  max-height: min(38vh, 320px);
+  overflow-y: auto;
+}
+.session-document-canvas .message.assistant .message-body .chat-reply-files .message-rich-text,
+.session-document-canvas .message.assistant .message-body .chat-reply-files p {
+  font-size: inherit;
+  line-height: 1.55;
+  color: inherit;
+}
+.chat-reply-files .chat-run-file-open {
+  color: var(--color-accent);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.chat-reply-files > .message-rich-text .chat-run-file-open {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--color-accent-bg);
+  margin-block: 2px;
+}
 .session-document-canvas .message.user .message-body .message-rich-text > p.rich-text-paragraph { margin: 0; padding: 0; color: inherit; border: 0; border-radius: 0; background: transparent; font-size: inherit; line-height: inherit; }
 
 .chat-jump-to-latest {

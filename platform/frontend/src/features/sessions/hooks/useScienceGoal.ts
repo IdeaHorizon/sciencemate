@@ -29,7 +29,6 @@ export function useScienceGoal(projectId: string, sessionId: string, session?: R
     goal: session.scienceGoal,
     canManage: canManageScienceGoal(session),
     busy: mutation.isPending,
-    error: mutation.error?.message,
     update: mutation.mutate,
   };
 }

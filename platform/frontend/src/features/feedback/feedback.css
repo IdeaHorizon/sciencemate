@@ -5,7 +5,7 @@ button.feedback-action {
   cursor: pointer; border-radius: 5px; white-space: nowrap;
 }
 button.feedback-action:is(:hover,:focus-visible) { background: var(--muted-surface); color: var(--blue); }
-.message > .feedback-action { grid-column: 1 / -1; align-self: flex-start; }
+.message > .feedback-action { grid-column: 1 / -1; align-self: flex-start; user-select: none; }
 .feedback-dialog {
   margin: auto; width: min(525px, 96vw); padding: 22px; max-height: 92vh; overflow: auto;
   color: var(--text); background: var(--surface); font-size: 14px; border: 1px solid var(--line);

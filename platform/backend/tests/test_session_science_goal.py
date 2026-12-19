@@ -20,6 +20,7 @@ from app.services.harness_sessions import (
     _ProjectHarnessSession,
 )
 from app.services.project_repository import get_project_repository
+from app.services.run_status import project_run_status
 from tests.test_local_runtime_api import _headers, _token, runtime_client  # noqa: F401
 
 
@@ -153,7 +154,7 @@ async def test_access_environment_and_live_sync(context, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", list(OperationMode))
-async def test_explicit_resume_is_one_system_turn_with_the_original_budget(
+async def test_chat_continues_the_saved_goal_once_with_its_original_budget(
     context, monkeypatch, mode,
 ):
     c = context
@@ -199,46 +200,97 @@ async def test_explicit_resume_is_one_system_turn_with_the_original_budget(
     assert len(calls) == 1, response.text
     assert calls[0]["science_goal"]["allow_intake"]
     assert not calls[0]["science_goal"]["resume"]
-    c.report(goal, origin_run_id=calls[0]["run_id"])
-    await c.action("pause", 1)
-    await c.action("revise", 2, goal="Recalculate only")
-    tasks = []
-    retain = local_execution.retain_detached_execution
-
-    def capture(task, **kwargs):
-        tasks.append(task)
-        retain(task, **kwargs)
-
-    monkeypatch.setattr(local_execution, "retain_detached_execution", capture)
-    resumed = await c.action("enable", 3)
-    assert resumed["status"] == "running"
-    assert tasks
-    await asyncio.gather(*tasks)
-    assert len(calls) == 2
-    last = calls[-1]
-    assert last["system_continuation"] and last["science_goal"]["resume"]
-    assert last["science_goal"]["revision"] == 4
-    assert last["autonomy"].mode == mode.value
-    assert last["science_goal"]["amendments"][0]["text"] == "Recalculate only"
-    assert last["research_deadline"] == calls[0]["research_deadline"]
-    await c.action("enable", 3, 409)
+    prior = calls[0]["run_id"]
+    c.report(goal, status="blocked", origin_run_id=prior)
+    # Regression: the worker saved a blocked checkpoint and the app could not
+    # confirm the final result. There was no human decision to resolve.
     async with c.factory() as db:
+        run = await db.get(Run, prior)
+        project_run_status(run, "stale_unknown", source="transport_failure")
+        await db.commit()
+    detail = (await c.client.get(f"{c.base}/{c.sid}", headers=c.headers)).json()
+    assert detail["scienceGoal"]["enabled"]
+    view = detail["executionView"]
+    assert view["phase"] == "interrupted" and view["runId"] == prior
+    assert not view.get("pauseRecovery") and view["answer"]["via"] == "composer"
+    if mode == OperationMode.AUTONOMOUS:
+        # Changing a setting, even on an existing goal, cannot submit work.
+        disabled = await c.action("disable", 1)
+        assert not disabled["enabled"] and disabled["goalId"] == goal["goalId"]
+        await c.action("revise", 2, goal="Recalculate only")
+        goal = await c.action("enable", 3)
+        assert goal["enabled"] and goal["amendments"][0]["text"] == "Recalculate only"
+        await c.action("enable", 3, 409)
+    assert len(calls) == 1
+
+    async def continue_chat(run_id):
+        return await c.client.post(
+            f"/api/v1/chat/projects/{c.pid}/stream", headers=c.headers,
+            json={
+                "answer": {"kind": "text", "text": "Continue the previous task"},
+                "conversation_id": c.sid, "target": {"mode": "continue", "run_id": run_id},
+            },
+        )
+
+    response = await continue_chat(prior)
+    assert response.status_code == 200, response.text
+    assert len(calls) == 2, response.text
+    last = calls[-1]
+    assert not last["system_continuation"]
+    assert last["science_goal"]["continue_previous"]
+    assert not last["science_goal"]["allow_intake"]
+    assert last["science_goal"]["revision"] == goal["revision"]
+    assert last["autonomy"].mode == mode.value
+    assert last["research_deadline"] == calls[0]["research_deadline"]
+    assert last["research_deadline"]["origin_run_id"] == prior
+    async with c.factory() as db:
+        assert not await db.scalar(select(Command).where(Command.kind == "run.continue"))
         messages = (await db.scalars(select(SessionMessage))).all()
-        assert len([m for m in messages if m.role == "user"]) == 1
-        assert len([m for m in messages if m.role == "system"]) == 1
-        cmd = await db.scalar(select(Command).where(Command.kind == "run.continue"))
-        duplicate = cmd.id
-        start = await db.scalar(select(Command).where(Command.kind == "run.start"))
+        assert len([m for m in messages if m.role == "user"]) == 2
+        assert not [m for m in messages if m.role == "system"]
+        start = await db.scalar(select(Command).where(Command.run_id == prior))
         expired = (datetime.now(UTC) - timedelta(seconds=10)).isoformat()
         start.payload = {**start.payload, "researchDeadline": {"closeout_at": expired}}
+        project_run_status(await db.get(Run, last["run_id"]), "cancelled", source="projector")
         await db.commit()
-    await science_goals._dispatch_resume(c.factory, duplicate)
+    # A second tab cannot continue an already superseded turn. A new attempt
+    # after the original deadline must not silently receive fresh time.
+    assert "unused" in (await continue_chat(prior)).text
+    c.report(goal, status="paused", origin_run_id=prior)
+    assert (await continue_chat(last["run_id"])).status_code == 409
     assert len(calls) == 2
-    c.report(resumed, status="blocked", origin_run_id=calls[0]["run_id"])
-    changed = await c.action("revise", 4, goal="Retain the same budget")
-    assert not changed["enabled"] and changed["status"] == "paused"
-    await c.action("enable", 5, 409)
-    assert len(calls) == 2
+
+
+async def test_unattended_model_retry_respects_the_science_switch_and_chat_stop(context):
+    from app.services.restart_resume import find_resumable_continuous_runs
+
+    c = context
+    goal = await c.action("enable", 0)
+    c.report(goal, origin_run_id="outage")
+    async with c.factory() as db:
+        session = await db.get(SessionProjection, c.sid)
+        config = await db.scalar(select(ProjectConfig).where(ProjectConfig.project_id == c.pid))
+        config.operation_mode = OperationMode.UNATTENDED
+        scope = dict(tenant_id=session.tenant_id, workspace_id=session.workspace_id,
+                     session_id=c.sid, project_id=c.pid)
+        failure = local_execution._sanitized_platform_failure(
+            HarnessSessionError("LLM API HTTP 503", code="upstream_unavailable"),
+        )
+        db.add(Run(id="outage", **scope, status="failed", summary={"failure": failure}))
+        db.add(Command(
+            **scope, run_id="outage", actor_user_id=session.initiating_user_id,
+            kind="run.start", idempotency_key="input:outage", error=failure,
+            payload={"scienceGoalId": goal["goalId"], "scienceGoalRevision": 1},
+        ))
+        await db.commit()
+        targets = await find_resumable_continuous_runs(db)
+        assert [t.run_id for t in targets] == ["outage"]
+        c.report(goal, status="paused", origin_run_id="outage")
+        assert not await find_resumable_continuous_runs(db)
+    c.report(goal, origin_run_id="outage")
+    await c.action("disable", 1)
+    async with c.factory() as db:
+        assert not await find_resumable_continuous_runs(db)
 
 
 async def test_end_interrupts_only_the_targeted_execution(context, monkeypatch):
@@ -284,7 +336,8 @@ async def test_worker_flags_are_one_shot_and_stale_controls_cannot_revive_a_goal
     with pytest.raises(HarnessSessionError, match="Restart"):
         session.apply_science_goal(active)
     session.supports_science_goal = True
-    session.apply_science_goal(active)
+    session.apply_science_goal({**active, "continue_previous": True})
+    assert not session.science_goal.get("continue_previous")
     assert not session.science_goal["resume"]
     session.apply_science_goal({**active, "revision": 3, "enabled": False})
     session.apply_science_goal(active)
@@ -353,11 +406,12 @@ async def test_real_worker_applies_sync_without_waiting_for_the_conversation(con
             state.science_goal.owner = armed["goalId"]
             state.science_goal.data.update(goal="Original objective", status="running")
             state.science_goal._save("science_goal_iteration")
-            paused = await asyncio.wait_for(c.action("pause", 1), timeout=5)
-            assert not paused["enabled"] and paused["status"] == "paused"
-            assert state.science_goal.halted and wake.is_set()
-            await c.action("revise", 2, goal="Respect the earlier budget")
-            assert state.science_goal.halted
+            disabled = await asyncio.wait_for(c.action("disable", 1), timeout=5)
+            assert not disabled["enabled"] and disabled["goal"] == "Original objective"
+            assert not state.science_goal.engaged and not state.science_goal.halted
+            assert wake.is_set()
+            enabled = await c.action("enable", 2)
+            assert enabled["enabled"] and not state.science_goal.engaged
             ended = await c.action("end", 3)
             assert ended["goal"] == "Original objective"
             assert state.science_goal.data["status"] == "ended"

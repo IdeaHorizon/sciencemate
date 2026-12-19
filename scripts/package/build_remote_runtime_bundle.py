@@ -28,10 +28,9 @@ def build() -> Path:
         "deploy/personal",
         "pyproject.toml",
         "uv.lock",
-        "framework_exemptions.yaml",
     ]
     paths.extend(path.name for path in REPO.glob("*.py"))
-    files = tracked.the_tracked_files(REPO, paths)
+    files = tracked.the_tracked_files(REPO, paths, runtime=True)
     # Personal runtime is core-only, even when assembled from the internal edition.
     files = [name for name in files if not name.startswith("platform/backend/app/pro/")]
     required = "deploy/personal/install-runtime.sh"

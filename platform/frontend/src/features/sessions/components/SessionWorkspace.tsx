@@ -80,7 +80,7 @@ import {
   sessionAboutFacts,
 } from "../lib/session-presentation";
 import type { ResearchSession, SessionMessage } from "../types";
-import { canInterruptRun, canUseComposer, composerTargets, requestsNextTurn, sessionInputPlan, stopRequest, taskMinutes } from "../lib/answer-affordance";
+import { canInterruptRun, canUseComposer, composerTargets, continueTarget, requestsNextTurn, sessionInputPlan, stopRequest, taskMinutes } from "../lib/answer-affordance";
 import { projectSessionLiveBanner } from "../lib/session-live-banner";
 import { isProgressQuestion, progressAnswer } from "../lib/progress-question";
 import { pendingReview, reviewPresentation } from "../lib/pending-review";
@@ -937,6 +937,7 @@ export function SessionWorkspace({
   const stopping = Boolean(view.stopping || (view.phase === "alive" && view.runId &&
     stopMutation.variables === view.runId && (stopMutation.isPending || stopMutation.isSuccess)));
   const pauseRecovery = view.pauseRecovery;
+  const continuation = continueTarget(view);
   const waitingForInput = view.waitingOn?.kind === "human"
     || view.waitingOn?.kind === "permission";
   const targets = composerTargets(view, waitingForInput, stopping);
@@ -1593,10 +1594,10 @@ export function SessionWorkspace({
             />
           )}
         >
-          {canCompose && view.outcome === "cancelled" && view.runId && !chat.sending && queue.length === 0 && (
+          {canCompose && continuation && !chat.sending && !science?.busy && queue.length === 0 && (
             <button type="button" className="btn-secondary" onClick={() => {
               const answer = composeText(t({ zh: "继续上次任务，先核对已有成果和已提交作业。", en: "Continue the previous task. Check existing results and submitted jobs first." }));
-              if (answer && view.runId) void dispatch(answer, { mode: "continue", run_id: view.runId });
+              if (answer) void dispatch(answer, continuation);
             }}>{t({ zh: "继续上次任务", en: "Continue previous task" })}</button>
           )}
           {pauseRecovery && (

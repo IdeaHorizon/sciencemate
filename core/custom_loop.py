@@ -85,6 +85,7 @@ def resolve_custom_loop(node_type: str,
     if fn is None:
         log.warning("nodes/%s/agent_loop.py 存在但没暴露 run_loop 函数", node_type)
         return None
+    log.info("Selected custom agent_loop for %s", node_type)
     return fn
 
 

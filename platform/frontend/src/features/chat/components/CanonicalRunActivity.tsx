@@ -39,7 +39,7 @@ import {
 } from "@/features/execution/lib/run-activity-timeline";
 import { parseRunLineage } from "@/features/execution/lib/research-map";
 import { shouldShowFailureDrawer, unrecoveredFailedTools } from "@/features/execution/lib/failure-surface";
-import { summarizeChildStep } from "@/features/execution/lib/child-step-summary";
+import { childQuickFiles, summarizeChildStep } from "@/features/execution/lib/child-step-summary";
 import { GitDiffViewer, type GitDiffStat } from "@/shared/ui";
 import { RichText } from "./RichText";
 import { canonicalRunAttention, canonicalRunPause } from "../lib/canonical-run-activity";
@@ -625,7 +625,7 @@ function NodeStatusCard({
     ? summary.recentMilestones.slice(-3, -1)
     : [];
   const quickFiles = !expanded && status !== "running"
-    ? summary.meaningfulFiles.filter((f) => isOpenableChange(f.status)).slice(0, 2)
+    ? childQuickFiles(summary.meaningfulFiles, isOpenableChange)
     : [];
 
   return (
@@ -770,7 +770,7 @@ export function CanonicalRunActivity({
   /**
    * 这一轮的回复正文（挂载消息的 text）。调度器收尾那段话走两个通道送达：
    * 回复契约 → 消息正文；transcript 摄取 → agent.message 叙述事件。单轮 turn
-   * 里两者一字不差 —— 传进来让时间线滤掉那条回声（见 withoutReplyEcho）。
+   * 的正文相同，正式消息可能另附文件和审读状态（见 withoutReplyEcho）。
    */
   turnReplyText?: string;
   /** 点子节点状态卡时打开右栏检查器并定位到该节点。不传则卡片纯展示。 */

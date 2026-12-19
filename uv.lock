@@ -676,7 +676,7 @@ wheels = [
 
 [[package]]
 name = "harness-framework"
-version = "0.5.27"
+version = "0.5.28"
 source = { editable = "." }
 dependencies = [
     { name = "ase" },

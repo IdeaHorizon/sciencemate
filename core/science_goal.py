@@ -112,7 +112,13 @@ class ScienceGoal:
         if control.get("ended"):
             d.update(status="ended", reason="目标已结束，保留研究记录。", next_step="")
         elif d["status"] not in {"completed", "ended"}:
-            if not enabled:
+            if not enabled and control.get("switch_off"):
+                # Return ownership to the ordinary conversation. Disabling the
+                # enhancement must not cancel a turn or strand its decision card.
+                self.engaged = False
+                self.pending_card = None
+                d.update(status="paused", reason="已关闭科学增强，保留研究记录。")
+            elif not enabled:
                 d.update(status="paused", reason="科学增强已暂停，保留当前进度。")
             elif not d["goal"]:
                 d.update(status="ready", reason="请发送明确的研究目标。")
@@ -135,28 +141,35 @@ class ScienceGoal:
         if not control:
             return
         resume = control.get("resume") is True
+        # Chat already serialized and deduplicated this user action by predecessor.
+        # It can recur after another stop without changing the switch revision.
+        continuing = control.get("continue_previous") is True
         if not self.enabled or d["status"] in {"completed", "ended"}:
-            if resume:
+            if resume or continuing:
                 raise ValueError("Science goal is no longer active")
             return
         if (control.get("goal_id"), control.get("revision")) != (d["goal_id"], d["revision"]):
-            if system:
+            if system or continuing:
                 raise ValueError("Superseded science continuation")
             return
         can_run = control.get("allow_continuation") is True
         if resume and (not system or not d["goal"] or not can_run or op != "run_unattended"
                        or d.get("last_resume_revision") == d["revision"]):
             raise ValueError("Cannot resume without an authorized existing science goal")
+        if continuing and (system or not d["goal"] or not can_run or op != "run_unattended"):
+            raise ValueError("Cannot continue without an authorized existing science goal")
         if not can_run or op not in {"run_unattended", "answer"}:
             return
         self.allow_intake = (op == "run_unattended" and not system
                              and control.get("allow_intake") is True)
-        if resume:
-            d.update(status="running", stalls=0, last_resume_revision=d["revision"],
+        if resume or continuing:
+            if resume:
+                d["last_resume_revision"] = d["revision"]
+            d.update(status="running", stalls=0,
                      reason="恢复研究，先核对已有工作及剩余预算。")
             self._save("science_goal_resumed")
         self.engaged = (self.allow_intake and d["status"] == "ready") or (
-            d["status"] == "running" and (system or op == "answer" or self.allow_intake)
+            d["status"] == "running" and (system or continuing or op == "answer" or self.allow_intake)
         )
         self.owner = d["goal_id"]
         # A resume cannot extend an earlier research deadline.
@@ -223,6 +236,8 @@ class ScienceGoal:
             "收尾前委托 Writing 交付整稿并发起同版全稿独审，"
             "使用 writing_work.scope=complete_manuscript、"
             "final_review_scope=full、requested_outputs=[source,pdf]。核对登记回执、核验材料与前轮异议。"
+            "整稿交付或独审返回时，本轮答复可能直接交给用户。按原委托完整介绍现稿、"
+            "研究贡献、关键证据、审读与剩余缺口，不能只汇报最后一步或预判本轮复核结果。"
             "结果可以为阴性，不得追求显著性，不能声称保证发表。"
         )
 
@@ -293,6 +308,11 @@ class ScienceGoal:
         previous = self.data.get("unrelated_binding")
         return bool(previous and previous == evidence.get("binding"))
 
+    def stop_turn(self):
+        if self.running:
+            self.data.update(status="paused", reason="本轮已停止，研究进度已保留。")
+            self._save("science_goal_paused")
+
     def block(self, reason):
         if self.running:
             self.data.update(status="blocked", reason=reason)
@@ -324,14 +344,14 @@ class ScienceGoal:
         if status == "ready":
             return
         if status == "completed":
-            note = "科学增强已完成本版投稿前核验。未对外投稿。"
+            note = "已完成本版投稿前核验。未对外投稿。"
         else:
             note = self.data["reason"]
             if result.get("status") == "completed":
                 result["status"] = "incomplete"
         text = result.get("final_text") or ""
         if note and note not in text:
-            result["final_text"] = f"{text}\n\n{note}".strip()
+            result["final_text"] = f"{text}\n\n**科学增强**　{note}".strip()
 
     async def next_action(self, reply):
         if not self.running:

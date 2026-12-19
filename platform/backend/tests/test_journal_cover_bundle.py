@@ -220,3 +220,26 @@ def test_offlist_name_only_card_cannot_use_a_real_bundled_cover(shipped, monkeyp
     item.venue = "Another off-list name"
     assert covers.get_or_schedule(item) == (None, False)
     assert not list(covers.cache_dir().iterdir())
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cover_inventory_and_harvester_share_the_selected_map(tmp_path, monkeypatch, explicit):
+    from app.config import settings
+    from app.services.literature_harvester import _journal_targets
+
+    root = tmp_path / "payload" / "harness"
+    (root / "docs").mkdir(parents=True)
+    monkeypatch.setattr(settings, "harness_root", str(root))
+    monkeypatch.delenv("HARNESS_JOURNAL_DOMAIN_MAP", raising=False)
+    mapping = root / "docs/xiaohongshu_journal_map.tsv"
+    if explicit:
+        mapping = tmp_path / "override.tsv"
+        monkeypatch.setenv("HARNESS_JOURNAL_DOMAIN_MAP", str(mapping))
+    name = "Example Journal for Packaged Runtime Checks"
+    mapping.write_text(f"journal_name\t二级学科代码\n{name}\t010101\n", encoding="utf-8")
+    inventory.candidate_index.cache_clear()
+    try:
+        assert any(t["journal"] == name for t in _journal_targets(required=True).values())
+        assert inventory.candidate_index()[covers.journal_key(name)].name == name
+    finally:
+        inventory.candidate_index.cache_clear()

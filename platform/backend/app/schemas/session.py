@@ -222,7 +222,7 @@ class ResearchProjectDefaults(ApiModel):
 class ScienceGoalUpdate(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["enable", "pause", "revise", "end"]
+    action: Literal["enable", "disable", "pause", "revise", "end"]
     expected_revision: int = Field(ge=0, strict=True)
     goal: str | None = Field(None, min_length=1, max_length=12000)
 

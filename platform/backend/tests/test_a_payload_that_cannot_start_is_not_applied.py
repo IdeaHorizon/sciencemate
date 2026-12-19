@@ -66,6 +66,22 @@ def _a_staged_payload(root: Path, version: str, *, app_body: str | None) -> None
         encoding="utf-8")
 
 
+def test_start_probe_uses_one_disposable_data_root(tmp_path, monkeypatch):
+    from app.data_root_default import HARNESS_HOME_VARIABLE
+
+    monkeypatch.setenv(HARNESS_HOME_VARIABLE, str(tmp_path))
+    monkeypatch.setenv("PLATFORM_DATA_ROOT", str(tmp_path))
+    _a_staged_payload(tmp_path, "9.9.9", app_body=f"""
+import os
+from pathlib import Path
+
+root = Path(os.environ['PLATFORM_DATA_ROOT'])
+assert root == Path(os.environ[{HARNESS_HOME_VARIABLE!r}])
+assert root.is_dir() and root != Path({str(tmp_path)!r})
+""")
+    assert su.apply_staged_at_launch(tmp_path) == "9.9.9"
+
+
 def test_a_payload_whose_backend_imports_is_applied(tmp_path: Path) -> None:
     _a_staged_payload(tmp_path, "9.9.9", app_body="VALUE = 1\n")
     assert su.apply_staged_at_launch(tmp_path) == "9.9.9"

@@ -28,7 +28,7 @@ import Link from "next/link";
 import { Bot, Check, GitBranch, Loader2, Paperclip, Server, Zap } from "lucide-react";
 
 import type { ScienceGoalControls } from "../hooks/useScienceGoal";
-import { ScienceGoalProgress, ScienceGoalSwitch } from "./ScienceGoal";
+import { ScienceGoalSwitch } from "./ScienceGoal";
 import { formatBytes } from "@/shared/format/numbers";
 import { useSettingsModal } from "@/stores/settings-modal";
 import { useT } from "@/shared/i18n";
@@ -196,9 +196,6 @@ export function SessionComposerBar({
 
   return (
     <div className="composer-bar">
-      {science && science.goal.status !== "off" && (
-        <ScienceGoalProgress science={science} />
-      )}
       {/* 模式 —— 真能改，改的是项目级配置，所以标注出来，别让人以为只影响本会话 */}
       <div className="composer-chip-wrap">
         <button
