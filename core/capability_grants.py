@@ -39,7 +39,8 @@ run；长期配置仍由人显式修改。网络授权存于已有 hook_state，
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import weakref
+from dataclasses import dataclass, field
 from typing import Any
 
 #: pause 载荷里标记这是一次能力授权请求。UI 可据此画确认卡而不是普通问答框。
@@ -461,6 +462,7 @@ class GpuGrant:
     busy: bool = False
     error: str = ""                # 批了但账本读写不了：分不了卡的原因
     target: str = ""
+    cleanup: weakref.finalize | None = field(default=None, compare=False, repr=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {"capability": GPU_CAPABILITY, "requested": self.requested,
@@ -618,27 +620,29 @@ def grant_gpu_from_answer(state: Any, gpus: int, answer: str | None, *,
     ceiling = max(gpus, previous_grant.requested
                   if previous_grant and previous_grant.target == active else 0)
     if previous is not None:
-        _gpu.release_run(previous)
+        release_gpu(state)
     error = ""
     try:
         lease = _gpu.acquire(run_id, gpus, ceiling=ceiling)
     except OSError as exc:
         lease, error = None, f"{exc.__class__.__name__}: {exc}"
-    grant = GpuGrant(requested=ceiling, lease=lease, reason=reason, answer=str(answer or ""), target=active,
+    cleanup = None
+    if lease is not None:
+        try:
+            cleanup = _gpu.finalize_run_lease(state, lease)
+        except (TypeError, OSError):
+            pass  # some callers supply a state that does not support weakrefs
+    grant = GpuGrant(requested=ceiling, lease=lease, cleanup=cleanup, reason=reason,
+                     answer=str(answer or ""), target=active,
                      busy=lease is None and not error, error=error)
     try:
         setattr(state, _GPU_ATTR, grant)
     except Exception:
         if lease is not None:
             _gpu.release_run(lease)
+        if cleanup is not None:
+            cleanup.detach()
         return False
-    if lease is not None:
-        import weakref
-
-        try:                         # 兜底：run 没走到 finalize_run 时，state 被回收就放卡
-            weakref.finalize(state, _gpu.release_run, lease)
-        except TypeError:
-            pass
     return True
 
 
@@ -650,6 +654,8 @@ def release_gpu(state: Any) -> list[int]:
     if grant is None:
         return []
     freed = _gpu.release_run(grant.lease) if grant.lease is not None else []
+    if grant.cleanup is not None:
+        grant.cleanup.detach()
     try:
         setattr(state, _GPU_ATTR, None)
     except Exception:

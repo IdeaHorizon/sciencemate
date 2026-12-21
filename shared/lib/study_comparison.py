@@ -1,5 +1,12 @@
-"""Carry an Analysis author's stated comparison through one native child dispatch."""
+"""Pin the question and design limits of one diagnostic or formal comparison."""
 from core.review_revision import _record
+
+
+def is_comparison(state, node_type, inputs):
+    return (node_type in {"experiment", "observation", "derivation"}
+            and (state.node_type in {"analysis", "_orchestrator"}
+                 or (node_type == "experiment" and inputs.get("formal_test")))
+            and "study_comparison" in inputs)
 
 
 def bind_comparison(state, comparison):
@@ -24,16 +31,43 @@ def bind_comparison(state, comparison):
         raise ValueError("Select the original plan, research state or scientific opinion.")
     if version is not None and record["content_hash"] != source["content_hash"]:
         raise ValueError("The selected comparison source does not match its supplied content_hash.")
-    return {"source": {"artifact_id": record["id"], "version": record["version"], "content_hash": record["content_hash"]},
-            "decision_rule": rule.strip(), "scope_limit": limit.strip()}
+    bound = {"source": {"artifact_id": record["id"], "version": record["version"],
+                        "content_hash": record["content_hash"]},
+             "decision_rule": rule.strip(), "scope_limit": limit.strip()}
+    if "question_ids" in comparison:
+        from core.planned_task_proposal import _strings
+        from core.prereg_commitments import parse_questions
+
+        ids = _strings(comparison["question_ids"], "question_ids")
+        if record["type"] == "pre_registration":
+            known = set(parse_questions(record["content"]))
+        else:
+            known = {row.get("id") for row in (record.get("metadata") or {}).get("hypotheses") or []
+                     if isinstance(row, dict) and isinstance(row.get("id"), str)}
+        if known and set(ids) - known:
+            raise ValueError("Select question_ids from the exact comparison source.")
+        bound["question_ids"] = list(ids)
+    return bound
 
 
-def record_return(state, node_type, node_inputs, summary, dispatch_id, output_types):
+def record_return(state, node_type, node_inputs, summary, dispatch_id, output_types, *,
+                  dispatch_scope=None):
     """Summary references are frozen in the child, before its return to Analysis."""
-    comparison = (node_inputs or {}).get("study_comparison")
-    formal = node_type == "experiment" and bool((node_inputs or {}).get("formal_test"))
-    if ((state.node_type != "analysis" and not formal) or node_type not in {"experiment", "observation", "derivation"}
-            or not comparison or not dispatch_id):
+    if not dispatch_id:
+        return None
+    inputs = node_inputs or {}
+    comparison = inputs.get("study_comparison")
+    formal = node_type == "experiment" and bool(inputs.get("formal_test"))
+    if (not comparison and not formal and node_type == "experiment"
+            and state.node_type == "_orchestrator" and state.project_root):
+        from core.result_review import infer_diagnostic
+
+        inferred = infer_diagnostic(summary)
+        if not inferred:
+            return None
+        # Never assign a retrospective output to a prospective decision rule.
+        comparison = {**inferred, "inferred_after_return": True}
+    elif not comparison or not is_comparison(state, node_type, inputs):
         return None
     outputs = []
     unversioned = []
@@ -50,9 +84,10 @@ def record_return(state, node_type, node_inputs, summary, dispatch_id, output_ty
                "child_status": summary.get("status") or "unknown", "comparison": comparison,
                "returned_artifacts": outputs, "unversioned_artifact_ids": unversioned,
                "note": "These are registered scientific outputs in the child catalog; other files remain in the child delivery. Inspect the evidence before interpreting this rule."}
-    if formal:
-        from core.study_feedback import record_return as persist
-        receipt = persist(state, receipt)
+    from core.study_feedback import record_return as persist
+    receipt = persist(state, receipt, diagnostic=not formal, dispatch_scope=dispatch_scope)
     if state.node_type == "analysis":
         state.hook_state.setdefault("returned_study_comparisons", {})[dispatch_id] = receipt
+    elif state.node_type == "_orchestrator":
+        state.hook_state["_study_returned"] = True
     return receipt

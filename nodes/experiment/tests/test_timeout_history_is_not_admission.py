@@ -23,13 +23,15 @@ def _require_wall():
         pytest.skip(reason)
 
 
-def test_actual_settled_timeout_can_be_followed_by_successful_same_sync_command(tmp_path):
+@pytest.mark.parametrize("requested", [None, 1])
+def test_actual_settled_timeout_can_be_followed_by_successful_same_sync_command(tmp_path, monkeypatch, requested):
+    monkeypatch.setattr(sandbox, "FOREGROUND_COMMAND_SECONDS", 1)
     _require_wall()
     state, work = _state(tmp_path)
     code = "import time; from pathlib import Path; print('ACTUAL_PROGRESS', flush=True); time.sleep(1.5); Path('result.txt').write_text('completed')"
     command = shlex.quote(sys.executable) + ' -c ' + shlex.quote(code)
     try:
-        first = asyncio.run(safe_bash._safe_run_bash(state, command, cwd=str(work), timeout=1))
+        first = asyncio.run(safe_bash._safe_run_bash(state, command, cwd=str(work), timeout=requested))
         assert first['status'] == 'timeout', first
         assert 'ACTUAL_PROGRESS' in first['partial_stdout']
         assert not (work / 'result.txt').exists()

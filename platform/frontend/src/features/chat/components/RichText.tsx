@@ -1,6 +1,6 @@
 "use client";
 
-import { createElement, useId, useMemo, type ReactNode } from "react";
+import { createElement, memo, useId, useMemo, type ReactNode } from "react";
 import type { Definition, RootContent } from "mdast";
 import type { Artifact, ConceptAnnotation } from "@/lib/api";
 import { InlineWorkspaceImage } from "@/features/file-preview/components/InlineWorkspaceImage";
@@ -174,7 +174,7 @@ function plainText(nodes: RootContent[]): string {
  * 文本节点带着在原文里的偏移（mdast position），概念标注按偏移对回去，所以
  * 这里不做任何会改变偏移的预处理。
  */
-export function RichText(props: RichTextProps) {
+export const RichText = memo(function RichText(props: RichTextProps) {
   const lang = useLanguage();
   const tree = useMemo(() => parseMarkdown(props.text), [props.text]);
   const prefix = useId();
@@ -269,4 +269,4 @@ export function RichText(props: RichTextProps) {
   };
 
   return <div className="message-rich-text">{tree.children.map(render)}</div>;
-}
+});

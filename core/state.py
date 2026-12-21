@@ -731,9 +731,14 @@ class State:
                     "name": head.name or head.artifact_id,
                     "owner_node": head.produced_by_node_type,
                 }
-                if (own_only and self.node_type in {"experiment", "observation", "derivation"}
-                        and (self.hook_state.get("node_inputs") or {}).get("study_comparison")
-                        and head.saves[-1].get("by_run") == self.run_id):
+                # Freeze both ends of a scientific comparison. A late Writing
+                # return must never pick up a newer manuscript at the same id.
+                pin = (self.node_type == "experiment"
+                       or (self.node_type == "writing" and head.artifact_type == "manuscript"
+                           and not head.metadata.get("snapshot_for_run_id"))
+                       or (self.node_type in {"observation", "derivation"}
+                           and (self.hook_state.get("node_inputs") or {}).get("study_comparison")))
+                if own_only and pin and head.saves[-1].get("by_run") == self.run_id:
                     from core.ledger import sha256_text
                     content = store._read_content(head)
                     if content is not None and sha256_text(content) == head.sha256:

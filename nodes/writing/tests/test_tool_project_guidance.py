@@ -46,7 +46,8 @@ def test_author_can_reuse_or_request_figures_but_has_no_script_runner(tmp_path, 
     result = asyncio.run(execute(
         "consult_scientific_evidence", state, question=question, evidence_path="sources/results.csv",
     ))
-    assert result["status"] == "success" and result["child_run_id"] == "analysis-run"
+    assert result["status"] == "unavailable" and result["child_run_id"] == "analysis-run"
+    assert result["child_execution_status"] == "success" and result["assessment_status"] == "no_recorded_assessment"
     assert calls == [("analysis", {
         "task": question,
         "return_artifact": "scientific_assessment",

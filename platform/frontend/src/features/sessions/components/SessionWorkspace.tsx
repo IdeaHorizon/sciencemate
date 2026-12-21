@@ -8,7 +8,8 @@ import { stopConfirmationDelay } from "../lib/stop-confirmation";
 import { TurnQueue } from "./TurnQueue";
 import { recordQueueReceipt, restoreDraft, splitSessionInputs } from "../lib/turn-queue";
 import { InputReceipt } from "./InputReceipt";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useStore } from "zustand";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -18,6 +19,7 @@ import {
 } from "@/features/auth";
 import {
   CanonicalRunActivity,
+  ChatComposer,
   ChatPage,
   ChatRunActivity,
   HumanInputPrompt,
@@ -92,7 +94,7 @@ import { SessionOutputsPanel } from "@/features/catalog/components/SessionOutput
 import { WorkspaceFileOpenerProvider } from "@/features/file-preview/components/WorkspaceFileOpener";
 import { sessionDraftKey } from "../lib/session-draft";
 import { nextMaterialName } from "../lib/material-name";
-import { useSeededDraft } from "../hooks/useSeededDraft";
+import { useSeededDraft, useDraftEditor } from "../hooks/useSeededDraft";
 import { RESEARCH_TAB_ID, useWorkspacePanel } from "@/stores/workspace-panel";
 import { SessionChangesPanel } from "./SessionChangesPanel";
 import { SessionFilesPanel } from "./SessionFilesPanel";
@@ -316,6 +318,24 @@ function ResourceHint({ sessionId, runId, notice, onStop }: {
   );
 }
 
+type DraftEditor = ReturnType<typeof useDraftEditor>;
+
+function DraftComposer({ source, children }: {
+  source: ReturnType<typeof useSeededDraft>;
+  children: (editor: DraftEditor) => ReactNode;
+}) {
+  return children(useDraftEditor(source));
+}
+
+// A pending decision only needs to know whether a draft blocks its choices.
+function DraftAwarePrompt({ source, ...props }: {
+  source: ReturnType<typeof useSeededDraft>;
+} & Omit<ComponentProps<typeof HumanInputPrompt>, "hasDraft">) {
+  const hasDraft = useStore(source.editor, current =>
+    current.scope === source.scope && composeText(current.text) !== null);
+  return <HumanInputPrompt {...props} hasDraft={hasDraft} />;
+}
+
 export function SessionWorkspace({
   projectId,
   sessionId,
@@ -489,7 +509,7 @@ export function SessionWorkspace({
     onSuccess: (_, item) => {
       queryClient.setQueryData<SessionMessage[]>(messageKey, rows => rows?.map(row =>
         row.id === item.id ? { ...row, inputStatus: "withdrawn" } : row));
-      setDraft(current => restoreDraft(current, item.content));
+      restoreInput(item.content);
     },
     onSettled: refreshTurn,
     onError: error => pushError(error instanceof ApiError && error.status === 409
@@ -596,7 +616,7 @@ export function SessionWorkspace({
   const currentReview = session && pendingReview(session);
   const reviewId = currentReview && reviewPresentation(currentReview);
   const draftSeed = useSearchParams().get("draft");
-  const { draft, setDraft, pasteAsFile, preparingDraft, withPreparedDraft, draftPasteAttachments, draftWarning } = useSeededDraft({
+  const draftSource = useSeededDraft({
     reviewId,
     scope: mode === "api" ? sessionDraftKey(user?.id, projectId, sessionId) : null,
     seed: draftSeed?.slice(0, MAX_SEEDED_DRAFT) ?? null,
@@ -608,7 +628,8 @@ export function SessionWorkspace({
       return result;
     },
   });
-  const uploadingFiles = useIsMutating({ mutationKey: uploadKey }) > 0 || preparingDraft;
+  const restoreInput = (text: string) => draftSource.setDraft(current => restoreDraft(current, text));
+  const addingFiles = useIsMutating({ mutationKey: uploadKey }) > 0;
   // 右栏的开合与「显示哪个 Tab」归 store —— 打开一个文件这件事发起自另一条
   // 路由（Project files），会话页的 useState 那边够不着。见 stores/workspace-panel。
   // 宽度/拖拽/持久化随之搬进 WorkspacePanelHost。
@@ -622,14 +643,14 @@ export function SessionWorkspace({
   // （漏传的那一处就是死卡片）。
   // 定位到**这一次**派发，不是最后一张同类卡（见 SessionInspectorPanel
   // 的 `scrollToRun`）。stepId 缺席时退回按节点类型 —— 地图上点车站就是这种。
-  const openNodeDetail = (target: { nodeType: string; stepId?: string }) => {
+  const openNodeDetail = useCallback((target: { nodeType: string; stepId?: string }) => {
     openResearchTab();
     setInspectorFocus({ ...target, nonce: Date.now() });
-  };
+  }, [openResearchTab]);
   // 会话里点一个产出文件（"Edited fig1.png"）→ 右栏打开它。会话自己的
   // worktree 就是这些路径的来源，所以 sessionId 直接给当前这个。
-  const openWorkspaceFile = (path: string) =>
-    openPanelFile({ projectId, sessionId, path });
+  const openWorkspaceFile = useCallback((path: string) =>
+    openPanelFile({ projectId, sessionId, path }), [openPanelFile, projectId, sessionId]);
   // 「N files changed」汇总面板不常驻对话流（2026-08-17 用户：每次改了啥
   // 已经有内联卡原位记录，改完接着输出就行，别搞一块全量统计占地方）。
   // 只在点 composer 的 changes chip 时展开；有待解决冲突时强制显示。
@@ -684,7 +705,7 @@ export function SessionWorkspace({
       queryClient.setQueryData<SessionMessage[]>(messageKey, rows =>
         recordQueueReceipt(rows, receipt, text, sessionId, user?.id ?? null));
     },
-    onSendError: text => setDraft(current => restoreDraft(current, text)),
+    onSendError: text => restoreInput(text),
   });
   // A run-start event can reach the browser before the session projection
   // commits. Keep looking for its owner until normal live polling takes over.
@@ -942,8 +963,6 @@ export function SessionWorkspace({
     || view.waitingOn?.kind === "permission";
   const targets = composerTargets(view, waitingForInput, stopping);
   const activeQuestion = inputPlan?.kind === "prompt" && !stopping ? inputPlan.pause : undefined;
-  const requestStop = view.phase === "alive" && !draftPasteAttachments && !draftWarning ? stopRequest(draft) : null;
-  const sendTarget = targets.queue && requestsNextTurn(draft) ? targets.queue : targets.send;
   const backgroundRunActive = Boolean(
     !chat.sending && (stopping || !waitingForInput) && view.phase === "alive",
   );
@@ -955,15 +974,12 @@ export function SessionWorkspace({
    * 「就绪」—— 旁边的按钮正在转圈。同一块屏幕上两个互相矛盾的答案。
    */
   const turnRunning = chat.sending || backgroundRunActive;
-  const minutes = !draftWarning && !turnRunning && !waitingForInput && !activeQuestion && !sendTarget
-    ? taskMinutes(draft) : undefined;
   // 换模型那句话读它（见 turnInFlightRef）。三个来源合成一个问题的答案：
   // 正在发 / 正在跑 / 停在等人处，都算"这一轮在飞"。
   turnInFlightRef.current = waitingForInput || backgroundRunActive || chat.sending;
   // 只有"确实还能停"的 run 才给按钮。判据不是"看起来像在跑"，而是后端用
   // **`/stop` 自己那个谓词**算出来的 `canStop` —— 亮着就一定停得掉。
   const stoppableRunId = view.phase === "alive" && view.canStop ? view.runId : null;
-  const typedStopId = requestStop && canCompose && !stopping && mode === "api" ? view.runId : null;
   const stopCurrentRun = canCompose && stoppableRunId
     ? () => stopMutation.mutate(stoppableRunId)
     : undefined;
@@ -1044,42 +1060,211 @@ export function SessionWorkspace({
       ? { ...receipt, reading: false, failed: fresh.isError } : current);
   };
 
-  const send = async (target?: InputTarget) => {
-    if (!canCompose || draftWarning) return;
-    if (requestStop) {
-      if (stopping || !typedStopId) {
-        pushInfo(stopping
-          ? t({ zh: "已在停止本轮，没有新建任务。", en: "Already stopping. No new task was created." })
-          : t({ zh: "本轮暂时无法停止，消息未排队。", en: "This run cannot be stopped yet. Nothing was queued." }));
+  const renderComposer = ({
+    draft, setDraft, pasteAsFile, preparingDraft, withPreparedDraft, draftPasteAttachments, draftWarning,
+  }: DraftEditor) => {
+    const uploadingFiles = addingFiles || preparingDraft;
+    const requestStop = view.phase === "alive" && !draftPasteAttachments && !draftWarning ? stopRequest(draft) : null;
+    const sendTarget = targets.queue && requestsNextTurn(draft) ? targets.queue : targets.send;
+    const minutes = !draftWarning && !turnRunning && !waitingForInput && !activeQuestion && !sendTarget
+      ? taskMinutes(draft) : undefined;
+    const typedStopId = requestStop && canCompose && !stopping && mode === "api" ? view.runId : null;
+
+    const send = async (target?: InputTarget) => {
+      if (!canCompose || draftWarning) return;
+      if (requestStop) {
+        if (stopping || !typedStopId) {
+          pushInfo(stopping
+            ? t({ zh: "已在停止本轮，没有新建任务。", en: "Already stopping. No new task was created." })
+            : t({ zh: "本轮暂时无法停止，消息未排队。", en: "This run cannot be stopped yet. Nothing was queued." }));
+          return;
+        }
+        stopMutation.mutate(typedStopId, {
+          onSuccess: () => {
+            setDraft(current => current === draft ? requestStop.remainder : current);
+            pushInfo(requestStop.remainder
+              ? t({ zh: "已请求停止本轮。后续说明保留在输入框中，未自动执行。", en: "Stop requested. The rest is saved as a draft and will not run automatically." })
+              : t({ zh: "已请求停止本轮。", en: "Stop requested for this turn." }));
+          },
+        });
         return;
       }
-      stopMutation.mutate(typedStopId, {
-        onSuccess: () => {
-          setDraft(current => current === draft ? requestStop.remainder : current);
-          pushInfo(requestStop.remainder
-            ? t({ zh: "已请求停止本轮。后续说明保留在输入框中，未自动执行。", en: "Stop requested. The rest is saved as a draft and will not run automatically." })
-            : t({ zh: "已请求停止本轮。", en: "Stop requested for this turn." }));
-        },
-      });
-      return;
-    }
-    if (target?.mode === "steer" && target.run_id === liveRunId && !activeQuestion
-        && !stopping && !waitingForInput && !draftPasteAttachments && !pendingFile
-        && !uploadingFiles && !preparingDraft && isProgressQuestion(draft)) {
-      setDraft(current => current === draft ? "" : current);
-      await checkProgress(draft);
-      return;
-    }
-    await withPreparedDraft(async text => {
-      const composed = composeReply(text, activeQuestion);
-      if (composed === null) {
-        pushError(t({ zh: "没有可发送的内容。", en: "There is nothing to send." }), t({ zh: "未发送", en: "Not sent" }));
-        return false;
+      if (target?.mode === "steer" && target.run_id === liveRunId && !activeQuestion
+          && !stopping && !waitingForInput && !draftPasteAttachments && !pendingFile
+          && !uploadingFiles && isProgressQuestion(draft)) {
+        setDraft(current => current === draft ? "" : current);
+        await checkProgress(draft);
+        return;
       }
-      const outcome = await dispatch(composed, target, minutes);
-      if (outcome.kind === "locked") pushError(t({ zh: "当前无法向这个会话发送消息。", en: "This session can't receive messages right now." }), t({ zh: "未发送", en: "Not sent" }));
-      return outcome.kind === "sent";
-    });
+      await withPreparedDraft(async text => {
+        const composed = composeReply(text, activeQuestion);
+        if (composed === null) {
+          pushError(t({ zh: "没有可发送的内容。", en: "There is nothing to send." }), t({ zh: "未发送", en: "Not sent" }));
+          return false;
+        }
+        const outcome = await dispatch(composed, target, minutes);
+        if (outcome.kind === "locked") pushError(t({ zh: "当前无法向这个会话发送消息。", en: "This session can't receive messages right now." }), t({ zh: "未发送", en: "Not sent" }));
+        return outcome.kind === "sent";
+      });
+    };
+
+    return (
+      <>
+        {draftWarning}
+        {pendingFile && canCompose && (
+          <div className="composer-intent draft-warning material-conflict" role="status">
+            {t({ zh: "「{name}」同名但内容不同。原文件已保留，新文件尚未上传。",
+              en: "“{name}” has different contents. The original is intact. The new file has not been uploaded.",
+            }, { name: pendingFile.name })}
+            <button type="button" disabled={uploadingFiles} onClick={() => {
+              const copy = new File([pendingFile], suggestedName,
+                { type: pendingFile.type, lastModified: pendingFile.lastModified });
+              dismissConflict();
+              addFiles([copy]);
+            }}>{t({ zh: "另存为 {name}", en: "Save as {name}" }, { name: suggestedName })}</button>
+            <button type="button" onClick={dismissConflict}>{t({ zh: "放弃这次上传", en: "Discard upload" })}</button>
+            {conflicts.length > 1 && t({ zh: "（另有 {n} 份同名文件）", en: " ({n} more conflicts)" }, { n: conflicts.length - 1 })}
+          </div>
+        )}
+        {minutes && (
+          <div className="composer-intent" role="status">{t({
+            zh: "本次任务限时 {minutes} 分钟，从提交起算。已提交的远端作业可能继续运行。",
+            en: "Time limit for this task: {minutes} min from submission. Remote jobs may keep running.",
+          }, { minutes })}</div>
+        )}
+        {typedStopId && (
+          <div className="composer-intent" role="status">{t({
+            zh: "回车将请求停止本轮。后续说明会留在输入框里。",
+            en: "Enter requests a stop. Additional instructions stay in the editor.",
+          })}</div>
+        )}
+        <TurnQueue items={queue} actorId={canCompose ? user?.id : undefined}
+          running={turnRunning} stopping={stopping} waitingForInput={waitingForInput}
+          withdrawing={withdrawMutation.isPending ? withdrawMutation.variables.id : null}
+          inserting={insertMutation.isPending ? insertMutation.variables.item.id : null}
+          onInsert={targets.queue ? item => insertMutation.mutate({ item, runId: targets.queue!.run_id }) : undefined}
+          onWithdraw={item => withdrawMutation.mutate(item)} />
+        <ChatComposer
+          draft={draft}
+          setDraft={setDraft}
+          onSend={() => void send(sendTarget)}
+          stopIntent={Boolean(typedStopId)}
+          sending={chat.sending}
+          running={turnRunning}
+          queueing={sendTarget?.mode === "next" || sendTarget?.mode === "after_stop"}
+          draftBlocked={Boolean(draftWarning)}
+          placeholder={stopping
+            ? t({ zh: "正在停止。现在发送的消息将开启下一轮", en: "Stopping. Send a message for the next turn" })
+            : activeQuestion?.kind === "permission"
+            ? t({ zh: "可以先询问风险或说明限制。授权请明确说明操作或点选后确认", en: "Ask about risks or limits. To authorize, give explicit permission or select and confirm" })
+            : activeQuestion
+            ? t({ zh: "直接回答、补充条件，或追问原因", en: "Reply, add conditions, or ask a question" })
+            : targets.queue
+            ? t({ zh: "输入“进度如何？”即时查看。要排队，可以说“跑完再…”", en: "Ask “Status?” for progress. Start with “Next turn, …” to queue" })
+            : turnRunning
+            ? t({ zh: "正在启动，可以先写下一条消息", en: "Starting. You can draft your next message" })
+            : t({ zh: "描述下一步研究任务，或提一个问题", en: "Describe the next research task or ask a question" })}
+          onStop={typedStopId ? () => void send() : stopCurrentRun}
+          stopping={stopping && (!view.canStop || stopMutation.isPending || stopMutation.isSuccess)}
+          // 后端一直支持中途插话（同一入口机械分流成 routed=interject）。
+          // 这条路以前只有换个标签页/刷新之后才走得通 —— 发起那一轮的页面
+          // 自己被 sending 锁着。接上。
+          canInterject={mode === "api" && canCompose}
+          onQueue={canCompose && targets.queue && sendTarget?.mode === "steer" ? () => void send(targets.queue) : undefined}
+          onLongPaste={mode === "api" && canCompose ? pasteAsFile : undefined}
+          uploadingFiles={uploadingFiles}
+          attachments={(draftPasteAttachments || materials.length > 0) && <>
+            {draftPasteAttachments}
+            {materials.length > 0 && (
+              <ul aria-label={t({ zh: "会话附件", en: "Session attachments" })}>
+                {materials.map((file) => (
+                  <li key={file.path}>
+                    <button type="button" title={file.path} onClick={() => openWorkspaceFile(file.path)}>
+                      <Paperclip size={13} aria-hidden="true" />
+                      <span>{file.name}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>}
+          // 输入框开不开、为什么不开：同一个 plan，一个答案。
+          disabled={preparingDraft || (!(stopping && canCompose) && !canUseComposer(inputPlan))}
+          disabledReason={
+            inputPlan?.kind === "locked"
+              ? inputPlan.reason
+              : undefined
+          }
+          context={(
+            <SessionComposerBar
+              science={science}
+              contextWindow={contextWindow && contextWindowTone(contextWindow) !== "ok" ? contextWindow : null}
+              mode={approval.mode}
+              wildcard={approval.wildcard}
+              onModeChange={(next) => modeMutation.mutate(next)}
+              modeBusy={modeMutation.isPending || projectQuery.isLoading}
+              canChangeMode={mode === "api" && (session.capabilities ?? []).includes("manage_settings")}
+              modelLabel={session.modelBackendName ?? null}
+              modelId={session.modelBackendId ?? null}
+              models={(modelBackendsQuery.data ?? [])
+                .filter((backend) => (
+                  backend.id === session.modelBackendId
+                  || !backend.roles
+                  || backend.roles.length === 0
+                  || backend.roles.includes("reasoning")
+                ))
+                .map((backend) => ({
+                  id: backend.id,
+                  label: modelBackendDisplayName(backend, lang),
+                  detail: [modelBackendModelLabel(backend, lang), backend.base_url ?? t({ zh: "托管", en: "Managed" })]
+                    .filter(Boolean)
+                    .join(" · "),
+                  ready: backend.status === "ready",
+                }))}
+              modelSyncState={api.lastModelSyncState(projectId)}
+              modelListError={modelBackendsQuery.isError}
+              onRefreshModels={() => void modelBackendsQuery.refetch()}
+              onModelChange={(backendId) => modelMutation.mutate(backendId)}
+              modelBusy={modelMutation.isPending || modelBackendsQuery.isLoading}
+              onUseModelAsProjectDefault={mode === "api" && session.modelBackendId && session.capabilities.includes("manage_settings")
+                ? () => modelDefaultMutation.mutate(session.modelBackendId!) : undefined}
+              branch={session.gitBranch ?? null}
+              // 与面板同一个答案（见 sessionUnpublishedCount）：session 字段只数
+              // ChangeItem，而研究产出是直接提交进 session 分支的，那个数常年为
+              // 0 —— chip 会说"无未发布改动"，而分支上躺着几十个文件。
+              unpublishedCount={sessionUnpublishedCount(changeSet, session.unpublishedChangeCount)}
+              onOpenChanges={() => {
+                setChangesOpen((open) => {
+                  const next = !open;
+                  if (next) {
+                    // 面板刚挂载，等一帧再滚到它。
+                    requestAnimationFrame(() => {
+                      document
+                        .querySelector(".session-changes-panel")
+                        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                    });
+                  }
+                  return next;
+                });
+              }}
+              onAddFiles={addFiles}
+              addingFile={uploadingFiles}
+              canAddFile={mode === "api" && canCompose}
+              maxFileBytes={session.materialMaxBytes}
+              state={
+                stopping ? { kind: "stopping" } : waitingForInput
+                  ? { kind: "answering" }
+                  : turnRunning
+                    ? { kind: "running" }
+                    : canCompose
+                      ? { kind: "idle" }
+                      : { kind: "readonly", reason: disabledReason ?? t({ zh: "你对这个会话只有查看权限", en: "You only have view access to this session" }) }
+              }
+            />
+          )}
+        />
+      </>
+    );
   };
 
   const answerHuman = async (answer: Answer) => {
@@ -1109,11 +1294,11 @@ export function SessionWorkspace({
    */
   const answerPrompt = !stopping && inputPlan?.kind === "prompt" ? (
     <div ref={reviewRef} tabIndex={-1}>
-      <HumanInputPrompt
+      <DraftAwarePrompt
         key={`pause-${inputPlan.pause.offerId ?? inputPlan.anchorMessageId ?? "tail"}`}
+        source={draftSource}
         pause={inputPlan.pause}
-        submitting={chat.sending || uploadingFiles}
-        hasDraft={composeText(draft) !== null}
+        submitting={chat.sending || addingFiles || draftSource.preparingDraft}
         onAnswer={answerHuman}
       />
     </div>
@@ -1390,100 +1575,15 @@ export function SessionWorkspace({
         <ChatPage
           sessionKey={`${projectId}:${sessionId}`}
           messages={chat.messages}
-          draft={draft}
-          setDraft={setDraft}
-          onSend={() => void send(sendTarget)}
-          stopIntent={Boolean(typedStopId)}
-          sending={chat.sending}
-          running={turnRunning}
-          queueing={sendTarget?.mode === "next" || sendTarget?.mode === "after_stop"}
-          draftBlocked={Boolean(draftWarning)}
-          composerQueue={<>
-            {draftWarning}
-            {pendingFile && canCompose && (
-              <div className="composer-intent draft-warning material-conflict" role="status">
-                {t({ zh: "「{name}」同名但内容不同。原文件已保留，新文件尚未上传。",
-                  en: "“{name}” has different contents. The original is intact. The new file has not been uploaded.",
-                }, { name: pendingFile.name })}
-                <button type="button" disabled={uploadingFiles} onClick={() => {
-                  const copy = new File([pendingFile], suggestedName,
-                    { type: pendingFile.type, lastModified: pendingFile.lastModified });
-                  dismissConflict();
-                  addFiles([copy]);
-                }}>{t({ zh: "另存为 {name}", en: "Save as {name}" }, { name: suggestedName })}</button>
-                <button type="button" onClick={dismissConflict}>{t({ zh: "放弃这次上传", en: "Discard upload" })}</button>
-                {conflicts.length > 1 && t({ zh: "（另有 {n} 份同名文件）", en: " ({n} more conflicts)" }, { n: conflicts.length - 1 })}
-              </div>
-            )}
-            {minutes && (
-              <div className="composer-intent" role="status">{t({
-                zh: "本次任务限时 {minutes} 分钟，从提交起算。已提交的远端作业可能继续运行。",
-                en: "Time limit for this task: {minutes} min from submission. Remote jobs may keep running.",
-              }, { minutes })}</div>
-            )}
-            {typedStopId && (
-              <div className="composer-intent" role="status">{t({
-                zh: "回车将请求停止本轮。后续说明会留在输入框里。",
-                en: "Enter requests a stop. Additional instructions stay in the editor.",
-              })}</div>
-            )}
-            <TurnQueue items={queue} actorId={canCompose ? user?.id : undefined}
-            running={turnRunning} stopping={stopping} waitingForInput={waitingForInput}
-            withdrawing={withdrawMutation.isPending ? withdrawMutation.variables.id : null}
-            inserting={insertMutation.isPending ? insertMutation.variables.item.id : null}
-            onInsert={targets.queue ? item => insertMutation.mutate({ item, runId: targets.queue!.run_id }) : undefined}
-            onWithdraw={item => withdrawMutation.mutate(item)} />
-          </>}
           greeting={t({ zh: "这个会话要研究什么？", en: "What should this research session accomplish?" })}
           emptyDescription={turnRunning
             ? t({ zh: "这个会话正在后台运行，进展会自动显示在这里。", en: "This session is running in the background. Progress will appear here automatically." })
             : materials.length
             ? t({ zh: "可以直接提问，已有材料无需重新上传。", en: "Ask a question without uploading the available materials again." })
             : t({ zh: "直接提问，或拖入表格、论文和代码，告诉我你想核对什么。", en: "Ask a question or drop in data, a paper or code and tell me what to check." })}
-          placeholder={stopping
-            ? t({ zh: "正在停止。现在发送的消息将开启下一轮", en: "Stopping. Send a message for the next turn" })
-            : activeQuestion?.kind === "permission"
-            ? t({ zh: "可以先询问风险或说明限制。授权请明确说明操作或点选后确认", en: "Ask about risks or limits. To authorize, give explicit permission or select and confirm" })
-            : activeQuestion
-            ? t({ zh: "直接回答、补充条件，或追问原因", en: "Reply, add conditions, or ask a question" })
-            : targets.queue
-            ? t({ zh: "输入“进度如何？”即时查看。要排队，可以说“跑完再…”", en: "Ask “Status?” for progress. Start with “Next turn, …” to queue" })
-            : turnRunning
-            ? t({ zh: "正在启动，可以先写下一条消息", en: "Starting. You can draft your next message" })
-            : t({ zh: "描述下一步研究任务，或提一个问题", en: "Describe the next research task or ask a question" })}
           error={chat.error}
-          onStop={typedStopId ? () => void send() : stopCurrentRun}
-          stopping={stopping && (!view.canStop || stopMutation.isPending || stopMutation.isSuccess)}
-          // 后端一直支持中途插话（同一入口机械分流成 routed=interject）。
-          // 这条路以前只有换个标签页/刷新之后才走得通 —— 发起那一轮的页面
-          // 自己被 sending 锁着。接上。
-          canInterject={mode === "api" && canCompose}
-          onQueue={canCompose && targets.queue && sendTarget?.mode === "steer" ? () => void send(targets.queue) : undefined}
-          onLongPaste={mode === "api" && canCompose ? pasteAsFile : undefined}
           onDropFiles={canCompose ? addFiles : undefined}
-          uploadingFiles={uploadingFiles}
-          composerAttachments={(draftPasteAttachments || materials.length > 0) && <>
-            {draftPasteAttachments}
-            {materials.length > 0 && (
-              <ul aria-label={t({ zh: "会话附件", en: "Session attachments" })}>
-                {materials.map((file) => (
-                  <li key={file.path}>
-                    <button type="button" title={file.path} onClick={() => openWorkspaceFile(file.path)}>
-                      <Paperclip size={13} aria-hidden="true" />
-                      <span>{file.name}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </>}
-          // 输入框开不开、为什么不开：同一个 plan，一个答案。
-          composerDisabled={preparingDraft || (!(stopping && canCompose) && !canUseComposer(inputPlan))}
-          composerDisabledReason={
-            inputPlan?.kind === "locked"
-              ? inputPlan.reason
-              : undefined
-          }
+          composer={<DraftComposer source={draftSource}>{renderComposer}</DraftComposer>}
           bodyOwnedByAccessory={(message) => message.id === pauseAnchorMessageId}
           renderMessageAction={mode === "api" ? message => (
             <FeedbackButton target={messageTarget(projectId, sessionId, message, savedMessages.get(message.id))} />
@@ -1498,7 +1598,7 @@ export function SessionWorkspace({
             const saved = savedMessages.get(message.id);
             const status = saved?.inputStatus ?? message.inputStatus;
             const receipt = <InputReceipt key={message.id} status={status}
-              onEdit={canCompose ? () => setDraft(current => restoreDraft(current, message.text)) : undefined} />;
+              onEdit={canCompose ? () => restoreInput(message.text) : undefined} />;
             if (!segments?.length || status === "unused") return <>{receipt}{pausePrompt}</>;
             // 插话消息**是** run 的挂载点（messageRunSegments 把 run 名下每条消息
             // 都当挂载点 —— 之后的活动才渲染在它下面）。这里曾经另有一条"没有
@@ -1526,73 +1626,6 @@ export function SessionWorkspace({
               );
             }), receipt, pausePrompt];
           }}
-          composerContext={(
-            <SessionComposerBar
-              science={science}
-              contextWindow={contextWindow && contextWindowTone(contextWindow) !== "ok" ? contextWindow : null}
-              mode={approval.mode}
-              wildcard={approval.wildcard}
-              onModeChange={(next) => modeMutation.mutate(next)}
-              modeBusy={modeMutation.isPending || projectQuery.isLoading}
-              canChangeMode={mode === "api" && (session.capabilities ?? []).includes("manage_settings")}
-              modelLabel={session.modelBackendName ?? null}
-              modelId={session.modelBackendId ?? null}
-              models={(modelBackendsQuery.data ?? [])
-                .filter((backend) => (
-                  backend.id === session.modelBackendId
-                  || !backend.roles
-                  || backend.roles.length === 0
-                  || backend.roles.includes("reasoning")
-                ))
-                .map((backend) => ({
-                  id: backend.id,
-                  label: modelBackendDisplayName(backend, lang),
-                  detail: [modelBackendModelLabel(backend, lang), backend.base_url ?? t({ zh: "托管", en: "Managed" })]
-                    .filter(Boolean)
-                    .join(" · "),
-                  ready: backend.status === "ready",
-                }))}
-              modelSyncState={api.lastModelSyncState(projectId)}
-              modelListError={modelBackendsQuery.isError}
-              onRefreshModels={() => void modelBackendsQuery.refetch()}
-              onModelChange={(backendId) => modelMutation.mutate(backendId)}
-              modelBusy={modelMutation.isPending || modelBackendsQuery.isLoading}
-              onUseModelAsProjectDefault={mode === "api" && session.modelBackendId && session.capabilities.includes("manage_settings")
-                ? () => modelDefaultMutation.mutate(session.modelBackendId!) : undefined}
-              branch={session.gitBranch ?? null}
-              // 与面板同一个答案（见 sessionUnpublishedCount）：session 字段只数
-              // ChangeItem，而研究产出是直接提交进 session 分支的，那个数常年为
-              // 0 —— chip 会说"无未发布改动"，而分支上躺着几十个文件。
-              unpublishedCount={sessionUnpublishedCount(changeSet, session.unpublishedChangeCount)}
-              onOpenChanges={() => {
-                setChangesOpen((open) => {
-                  const next = !open;
-                  if (next) {
-                    // 面板刚挂载，等一帧再滚到它。
-                    requestAnimationFrame(() => {
-                      document
-                        .querySelector(".session-changes-panel")
-                        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                    });
-                  }
-                  return next;
-                });
-              }}
-              onAddFiles={addFiles}
-              addingFile={uploadingFiles}
-              canAddFile={mode === "api" && canCompose}
-              maxFileBytes={session.materialMaxBytes}
-              state={
-                stopping ? { kind: "stopping" } : waitingForInput
-                  ? { kind: "answering" }
-                  : turnRunning
-                    ? { kind: "running" }
-                    : canCompose
-                      ? { kind: "idle" }
-                      : { kind: "readonly", reason: disabledReason ?? t({ zh: "你对这个会话只有查看权限", en: "You only have view access to this session" }) }
-              }
-            />
-          )}
         >
           {canCompose && continuation && !chat.sending && !science?.busy && queue.length === 0 && (
             <button type="button" className="btn-secondary" onClick={() => {

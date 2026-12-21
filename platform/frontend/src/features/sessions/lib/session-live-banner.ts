@@ -1,6 +1,6 @@
 import { say, type Language } from "../../../shared/i18n/language.ts";
 import type { ExecutionEvent } from "../../execution/lib/execution-event.ts";
-import { projectRunActivity } from "../../execution/lib/run-activity-detail.ts";
+import { activityForSnapshot } from "../../execution/lib/run-activity-detail.ts";
 import { summarizeChildStep } from "../../execution/lib/child-step-summary.ts";
 import { nodeDisplayName } from "../../execution/lib/display-names.ts";
 import { parseRunLineage } from "../../execution/lib/research-map.ts";
@@ -63,7 +63,7 @@ export function projectSessionLiveBanner(input: {
 
   if (!turnRunning) return null;
 
-  const activity = events?.length ? projectRunActivity(events, false, lang) : undefined;
+  const activity = events?.length ? activityForSnapshot(events, false, lang) : undefined;
   const activeChild = activity?.steps.findLast(
     (step) => step.kind === "child" && step.status === "running",
   );

@@ -46,6 +46,17 @@ def _write(author, monkeypatch, *, data=True, review=True, focused=False, **revi
     return result["artifact"]["id"], table
 
 
+def test_report_identifies_unchecked_claims_separately_from_reviewer_limits(project, monkeypatch):
+    state, author, _ = project
+    _write(author, monkeypatch, claims=False, unverified=["No page images available"])
+    facts = collect_science_evidence(state)
+    assert not facts["ready"] and facts["review"]["verdict"] == "approve"
+    gaps = " ".join(facts["gaps"])
+    assert "final_claim_targets" in gaps and "unverified_checks" in gaps
+    assert "送审快照 manuscript__" in gaps
+    assert "unbound_observations" not in gaps
+
+
 def test_current_native_submission_with_null_outcome_and_low_score(project, monkeypatch):
     state, author, _ = project
     aid, _ = _write(author, monkeypatch, score=1)
@@ -67,37 +78,56 @@ def test_current_native_submission_with_null_outcome_and_low_score(project, monk
     assert collect_science_evidence(state, manuscript_id=aid) == facts
 
 
-def test_goal_follows_actual_plan_revision_and_finishes_with_registered_paper(
-    project, monkeypatch, tmp_path
-):
-    from core.science_goal import ScienceGoal
-    from tests.test_platform_runtime import _FakeLLM
-    from tests.test_science_goal import BRIEF, READY, START, policy, reply
+@pytest.mark.parametrize("damage", ["none", "after", "before", "stale", "unrelated", "amendment"])
+def test_actual_author_return_carries_only_the_verified_current_paper(project, monkeypatch, damage):
+    import json
+    from core.study_feedback import available_goal_digest
+    from shared.tools.run_node import _child_delivery_view, _compact_run_node_result
+    from tests.test_science_goal import legacy_worker, policy
 
     state, author, analysis = project
+    record_human_input(state, "Revise the complete manuscript.")
     analysis.save_artifact("research_plan", "main", "Compare conditions")
-    llm = _FakeLLM([reply(START)])
-    goal = ScienceGoal(state, llm, tmp_path)
+    analysis.save_artifact("research_plan", "main", "Compare paired samples against a control",
+                           plan_change={"kind": "design", "reason": "Add a control"})
+    aid, table = _write(author, monkeypatch, score=1)
+    papers = [r for r in author.list_artifacts(own_only=True) if r["id"] == aid]
+    assert len(papers) == 1
+    summary = {"run_id": author.run_id, "state_dir": str(author.root), "artifacts": papers}
+    if damage == "before":
+        table.write_text("changed")
+    elif damage == "stale":
+        papers[0]["version"] -= 1
+    elif damage == "unrelated":
+        state.session_id = "other"
+    items, _ = _child_delivery_view(state, summary, [])
+    reports = [row["manuscript_evidence"] for row in items if row.get("manuscript_evidence")]
+    if damage in {"stale", "unrelated"}:
+        assert not reports
+        return
+    report, = reports
+    assert report["manuscript"]["artifact_id"] == aid
+    assert report["plan"]["version"] == 2
+    assert report["checks_complete"] == (damage != "before")
+    payload = {"current_delivery": {"manuscript_evidence": reports}}
+    compact = json.loads(_compact_run_node_result(json.dumps(payload)).split("\n", 1)[1])
+    assert compact["current_delivery"] == payload["current_delivery"]
+    if damage == "before":
+        assert report["gaps"]
+        return
+    assert report["review"]["scope"] == "full"
+    assert report["review"]["artifact_id"] == "review_critique__fixture_review"
+    goal = legacy_worker(state, state.root.parent)
     goal.declare(policy())
     goal.begin(policy(), "run_unattended")
-    asyncio.run(goal.prepare(BRIEF))
-    analysis.save_artifact("clean_results", "paired", "sample 1 effect 0")
-    llm.responses.append(reply(dict(
-        decision="revise_plan", plan="Compare paired samples against a control",
-        reason="The observed difference is zero", evidence="paired, sample 1",
-        next_step="Check the control and write up the null finding",
-    )))
-    assert asyncio.run(goal.next_action("No difference")).kind == "prompt"
-    analysis.save_artifact(
-        "research_plan", "main", goal.data["plan"],
-        plan_change={"kind": "design", "reason": "Add a control"},
-    )
-    aid, _ = _write(author, monkeypatch, score=1)
-    llm.responses.append(reply(dict(READY, manuscript_id=aid)))
-    assert asyncio.run(goal.next_action("Full manuscript delivered")).kind == "stop"
-    assert goal.data["status"] == "completed"
-    assert goal.data["history"][-1]["formal_plan"]["version"] == 2
-    assert goal.data["review_id"] == "review_critique__fixture_review"
+    goal.observe(reports, available_goal_digest(state))
+    if damage == "after":
+        table.write_text("changed")
+    if damage == "amendment":
+        goal.note_input("Change population.")
+    result = {"status": "completed"}
+    goal.finish(result, bounded=False)
+    assert (result["status"] == goal.data["status"] == "completed") == (damage == "none")
 
 
 def test_explicit_manuscript_never_falls_back_to_a_different_session_or_id(project, monkeypatch):

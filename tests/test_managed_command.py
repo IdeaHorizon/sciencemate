@@ -116,9 +116,10 @@ def test_recovery_preserves_facts_and_marks_replay_unsafe(failure):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("managed", [False, True])
-@pytest.mark.parametrize("requested,expected", [(None, 731), (23, 23)])
-async def test_command_uses_caller_or_operator_limit_without_an_extra_deadline(
+@pytest.mark.parametrize("managed,requested,expected", [
+    (False, None, 60), (True, None, 731), (False, 23, 23), (True, 23, 23), (False, 700, 700),
+])
+async def test_foreground_default_is_independent_of_managed_ceiling(
         owner, monkeypatch, managed, requested, expected):
     from core import managed_command
     from shared.tools import builtin

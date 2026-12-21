@@ -10,6 +10,8 @@ import json
 import logging
 from typing import Any
 
+from core.tool_call_recovery import parse_tool_arguments as decode_arguments
+
 log = logging.getLogger("hypothesis.json_tool_args")
 
 _VALID_JSON_ESCAPES = frozenset('"\\bfnrt/')
@@ -62,26 +64,17 @@ def repair_json_string_escapes(raw: str) -> str:
 
 
 def parse_tool_arguments(raw: str | dict | None) -> tuple[dict, str | None]:
-    """Parse tool arguments; repair invalid escapes when possible."""
-    if isinstance(raw, dict):
-        return raw, None
-    text = (raw or "").strip() or "{}"
+    """The only local repair is LaTeX escaping. Both forms must pass core validation."""
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as first_err:
-        repaired = repair_json_string_escapes(text)
-        if repaired == text:
-            return {}, str(first_err)
+        return decode_arguments(raw), None
+    except json.JSONDecodeError:
+        repaired = repair_json_string_escapes(raw)
         try:
-            parsed = json.loads(repaired)
-        except json.JSONDecodeError as second_err:
-            return {}, str(second_err)
-        if not isinstance(parsed, dict):
-            return {}, "tool arguments must be a JSON object"
-        return parsed, repaired
-    if not isinstance(parsed, dict):
-        return {}, "tool arguments must be a JSON object"
-    return parsed, None
+            return decode_arguments(repaired), repaired
+        except ValueError:
+            return {}, None
+    except ValueError:
+        return {}, None
 
 
 # Common singleton wrappers LLMs / schema adapters put around lists & scalars.
@@ -193,20 +186,11 @@ def sanitize_message_tool_calls(messages: list) -> int:
             raw_args = fn.get("arguments")
             if not isinstance(raw_args, str) or not raw_args.strip():
                 continue
-            try:
-                parsed = json.loads(raw_args)
-            except json.JSONDecodeError:
-                repaired = repair_json_string_escapes(raw_args)
-                if repaired != raw_args:
-                    fn["arguments"] = repaired
-                    fixed += 1
-                    log.info("repaired tool-call arguments (%d chars)", len(repaired))
-                try:
-                    parsed = json.loads(fn.get("arguments") or raw_args)
-                except json.JSONDecodeError:
-                    continue
-            if not isinstance(parsed, dict):
-                continue
+            parsed, repaired = parse_tool_arguments(raw_args)
+            if repaired is not None:
+                fn["arguments"] = repaired
+                fixed += 1
+                log.info("repaired tool-call arguments (%d chars)", len(repaired))
             name = fn.get("name") or ""
             if name == "save_artifact" and isinstance(parsed.get("metadata"), dict):
                 meta, changed = normalize_prereg_metadata(parsed["metadata"])

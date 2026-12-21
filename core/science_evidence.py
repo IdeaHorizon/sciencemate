@@ -1,4 +1,4 @@
-"""Read-only evidence for the science goal. Eligibility is not scientific approval."""
+"""Read-only manuscript and study evidence. File integrity does not imply scientific approval."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from shared.lib.artifact_policy import science_goal_role
+from shared.lib.artifact_policy import research_evidence_role
 from shared.lib.filesystem import open_regular_input
 from shared.lib.scientific_assessments import pinned_assessment
 
@@ -92,7 +92,7 @@ def _source(state, ref, excluded):
 
 @dataclass
 class _Inventory:
-    """A single read of the current workspace, shared by the intake and review checks."""
+    """A single read of the current workspace, shared by study and manuscript checks."""
 
     state: Any
     store: RecordStore
@@ -124,7 +124,7 @@ def _inventory(view, ordered, result):
     latest_plan = next((h for h in ordered if h.artifact_type == "research_plan"), None)
     for head in ordered:
         kind = head.artifact_type
-        role = science_goal_role(kind)
+        role = research_evidence_role(kind)
         if role != "result":
             view.excluded.add(view.store.abs_path(head).resolve())
             if role != "context":
@@ -185,13 +185,18 @@ def _inventory(view, ordered, result):
             f"{_short(meta.get('finding') or meta.get('disposition'))} "
             f"可核对依据 {_short('、'.join(observed)) or '未找到'}"
         )
-    from core.study_feedback import review_bindings
+    from core.study_feedback import available_goal_digest, review_bindings
     comparisons = review_bindings(view.state)
     if comparisons:
         view.progress.add(sha256_text(json.dumps(comparisons, sort_keys=True)))
         result["study_comparisons"] = comparisons
+        scope = available_goal_digest(view.state)
+        unresolved = [row["dispatch_id"] for row in comparisons
+                      if scope and row.get("goal_digest") == scope and row.get("owed_by") == "analysis"]
+        if unresolved:
+            result["gaps"].append("研究比较尚待 Analysis 处置，当前证据不足以认证整稿。" + "、".join(unresolved))
         for row in comparisons[-4:]:
-            context.insert(0, f"检验 {row['test_id']} {row['dispatch_id']} {row['conformance']} "
+            context.insert(0, f"检验 {row['test_id'] or '探索性诊断'} {row['dispatch_id']} {row['conformance']} "
                            f"Analysis {row['action'] or '待判断'} 可用范围 {row['evidence_use']} "
                            f"依据有效 {row['sources_current']} {_short(row['reason'])}")
     return context[:5] + list(sources.values())[:6]
@@ -230,6 +235,8 @@ def _current_review(view, paper, meta):
     if not reviews:
         raise ValueError("未找到同版整稿独审记录")
     latest = max(reviews, key=lambda row: row["at"])
+    if latest.get("status") in {"observations_only", "partial_opinion"}:
+        raise ValueError("最新同版独审尚未完成，请核对阶段记录 " + latest["id"])
     record, opinion = native_critique(
         state, latest["id"], latest["version"], allow_project_manuscript=True
     )
@@ -301,11 +308,21 @@ def _review(view, paper, meta, result):
         or revision.get("incomplete")
         or revision.get("unverified_previous_review")
     ):
-        gaps.append("整稿独审未完成，仍有未核验的范围、主张或返修意见")
+        details = []
+        if opinion.get("unbound_observations"):
+            details.append("有核对记录未绑定，请查本版独审的 unbound_observations")
+        if coverage.get("unchecked") or coverage.get("unverified"):
+            details.append(f"主张核验需对照送审快照 {_cite(subject)} 的 final_claim_targets 原编号")
+        if opinion.get("unverified_checks"):
+            details.append("独审披露的限制见 unverified_checks")
+        gaps.append("整稿独审未完成，仍有未核验的范围、主张或返修意见"
+                    + ("（" + "，".join(details) + "）" if details else ""))
     if errors := validate_review_references(state, opinion):
         gaps.append("独审引用或回应无法复核 " + _short(errors[0]))
     concerns = _effective_concern_rows(state, record, opinion, include_contradictions=True)
     blocking = [c for c in concerns if c["severity"] in {"major", "critical", "blocker"}]
+    result["review"] = dict(review_pin, scope=scope, verdict=opinion.get("verdict"),
+                            unresolved=[c["concern_id"] for c in blocking])
     checks = opinion.get("final_claim_checks") or []
     if checks:
         sample = next((c for c in checks if c.get("status") != "supported"), checks[0])
@@ -362,7 +379,7 @@ def _review(view, paper, meta, result):
     return lines
 
 
-def _inspect(view, ordered, manuscript_id, result):
+def _inspect(view, ordered, manuscript_id, result, expected):
     state = view.state
     gaps = result["gaps"]
     paper = None
@@ -383,6 +400,9 @@ def _inspect(view, ordered, manuscript_id, result):
             break
     if not paper:
         gaps.append("未找到指定整稿" if manuscript_id else "尚无本会话的整稿交付")
+        return []
+    if expected and _pin(paper) != expected:
+        gaps.append("稿件版本已变更，请核对本次交付原件")
         return []
     record = view.store.record(paper.artifact_id)
     status = submission_status(record, Path(state.project_worktree))
@@ -425,7 +445,7 @@ def _inspect(view, ordered, manuscript_id, result):
     return lines
 
 
-def collect_science_evidence(state: Any, *, manuscript_id: str = "") -> dict:
+def collect_science_evidence(state: Any, *, manuscript_id: str = "", expected=None) -> dict:
     """Collect auditable facts. Only an explicit id may take over another session's paper."""
     result = dict(manuscript_id="", review_id="", plan={}, gaps=[], binding="")
     progress, lines = set(), []
@@ -438,11 +458,28 @@ def collect_science_evidence(state: Any, *, manuscript_id: str = "") -> dict:
             ordered = sorted(heads.values(), key=lambda head: head.created_at, reverse=True)
             view = _Inventory(state, store, heads, progress)
             context = _inventory(view, ordered, result)
-            lines = _inspect(view, ordered, manuscript_id, result) + context
+            lines = _inspect(view, ordered, manuscript_id, result, expected) + context
     except _INVALID as exc:
         result["gaps"].append("无法核验研究材料 " + _short(exc))
     result["gaps"] = redact(result["gaps"])
     result["summary"] = redact("\n".join(["缺口 " + g for g in result["gaps"]] + lines))[:6000]
     result["fingerprint"] = sha256_text("\n".join(sorted(progress)))
-    result["ready"] = not result["gaps"]
+    result["ready"] = bool(result["binding"] and result["review_id"] and not result["gaps"])
     return result
+
+
+def manuscript_evidence(state, author, record, pin):
+    """Attach facts to the actual author return. Never select another paper by recency."""
+    submission = submission_status(record)
+    meta = delivery_metadata(record)
+    scope = meta.get("manuscript_scope") or {}
+    if (not author or not submission["registered"] or submission.get("submitted_by_run_id") != author
+            or meta.get("snapshot_for_run_id") or scope.get("project_id") != state.project_id
+            or scope.get("session_id") != state.session_id or not _whole_article(state, author, meta)):
+        return None
+    facts = collect_science_evidence(state, manuscript_id=pin["artifact_id"], expected=pin)
+    receipt = dict(manuscript=pin, review=facts.get("review"), stage=submission.get("stage"),
+                   checks_complete=facts["ready"], gaps=facts["gaps"], plan=facts["plan"])
+    if facts["binding"]:
+        receipt.update(binding=facts["binding"], fingerprint=facts["fingerprint"])
+    return receipt

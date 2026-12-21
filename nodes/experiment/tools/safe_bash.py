@@ -9323,6 +9323,7 @@ if _orig_def is not None:
     _safe_props = dict(_safe_schema.get("properties") or {})
     # 契约归 schema（判决拆除·第三波，2026-09-02）：cmd 非空在派发口核。
     _safe_props["cmd"] = {**dict(_safe_props.get("cmd") or {"type": "string"}), "minLength": 1}
+    _safe_props.pop("managed", None)  # Long Experiment work uses submit_job.
     _safe_props["expected_duration_s"] = {
         "type": "integer", "minimum": 1,
         "description": (
@@ -9353,7 +9354,7 @@ if _orig_def is not None:
         name="safe_run_bash",
         interrupted_recovery=partial(_recover_bounded_command, "safe_run_bash"),
         description=(
-            '执行一条有界、同步的 shell 命令：探查、配置、小构建、跑一次、读日志。timeout 是硬边界，到期终止整棵进程树。写只落在框架给你的可写根里（一页纸列了），baseline 只读。会活过本次调用的东西（真正的构建、simulation、并行启动器、长任务）用 submit_job 交给调度器，它们需要作业身份。你不需要为一条命令做任何登记：框架自己记它做了什么、写了什么。'
+            '执行一条有界、同步的 shell 命令：探查、配置、小构建、跑一次、读日志。默认限时一分钟。可显式指定 timeout，到期终止整棵进程树。写只落在框架给你的可写根里（一页纸列了），baseline 只读。会活过本次调用的东西（真正的构建、simulation、并行启动器、长任务）用 submit_job 交给调度器，它们需要作业身份。你不需要为一条命令做任何登记：框架自己记它做了什么、写了什么。'
         ),
         parameters_schema=_safe_schema,
     ), _safe_run_bash)
@@ -9371,7 +9372,7 @@ else:  # pragma: no cover —— 框架未先注册时的兜底（理论不该�
                 "type": "object",
                 "properties": {
                     "cmd": {"type": "string"},
-                    "timeout": {"type": "integer", "minimum": 1, "description": "不指定时沿用运行环境上限。"},
+                    "timeout": {"type": "integer", "minimum": 1, "description": "前台默认一分钟，已知耗时可显式指定秒数。"},
                     "cwd": {"type": "string"},
                     "workdir": {"type": "string", "description": "Alias for cwd; both must match if provided."},
                     "resource_profile": {

@@ -207,13 +207,17 @@ class SandboxCeiling:
         )
 
 
-def command_walltime(timeout: int | None) -> int:
-    """A shell operation has no implicit scientific deadline.
+# A synchronous tool occupies the whole parent turn. A managed job owns a
+# separate lifetime and can be observed, cancelled and reattached.
+FOREGROUND_COMMAND_SECONDS = 60
 
-    The sandbox independently enforces its operator ceiling, and the task's
-    own deadline may end a wait earlier. Never widen a caller-supplied limit.
-    """
-    return SandboxCeiling.from_environment().walltime_seconds if timeout is None else timeout
+
+def command_walltime(timeout: int | None, *, managed: bool = False) -> int:
+    if timeout is not None:
+        return timeout
+    if managed:
+        return SandboxCeiling.from_environment().walltime_seconds
+    return FOREGROUND_COMMAND_SECONDS
 
 
 def limits_for_profile(profile: str | None, *, walltime_seconds: int) -> SandboxLimits:

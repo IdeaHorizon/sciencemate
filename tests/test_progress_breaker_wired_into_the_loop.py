@@ -103,3 +103,45 @@ async def test_a_healthy_run_still_finishes_normally(tmp_path):
 
     assert result.status == "completed"
     assert result.final_text == "做完了。"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changing", [False, True])
+async def test_alternating_tool_calls_require_stable_evidence(tmp_path, monkeypatch, changing):
+    from core import tool_registry
+
+    class Alternating:
+        count = 0
+
+        async def chat(self, messages, **kwargs):
+            self.count += 1
+            if self.count > 24:
+                return LLMResponse(content="done", tool_calls=[], finish_reason="stop", usage={})
+            name, args = (("remote_exec", {"resource_id": "fixture", "command": "private"})
+                          if self.count % 2 else
+                          ("write_file", {"path": "notes/decision.md", "content": "sensitive"}))
+            return LLMResponse(
+                content=f"trying {self.count}", finish_reason="tool_calls", usage={},
+                tool_calls=[{"id": f"c{self.count}", "type": "function",
+                             "function": {"name": name, "arguments": json.dumps(args)}}],
+            )
+
+    llm = Alternating()
+
+    async def dispatch(name, state, **args):
+        if name == "remote_exec":
+            return {"status": "success", "stdout": str(llm.count) if changing else "unchanged"}
+        return {"status": "success", "bytes_written": 9}
+
+    monkeypatch.setattr(tool_registry, "execute", dispatch)
+    harness = NodeHarness(node_type="_orchestrator", system_prompt="test",
+                          tools=["remote_exec", "write_file"], max_turns=30)
+    state = State.new("_orchestrator", tmp_path / "rt", project_id="p")
+    result = await run_loop(harness, state, [LLMMessage(role="user", content="go")], llm)
+    if changing:
+        assert result.status == "completed"
+        return
+    assert result.terminal_cause == "progress_circuit_break" and llm.count <= 14
+    assert all(s in result.final_text for s in ("remote_exec", "write_file", "decision.md"))
+    assert "private" not in result.final_text and "sensitive" not in result.final_text
+    assert "progress_warning" in state.transcript_path.read_text(encoding="utf-8")

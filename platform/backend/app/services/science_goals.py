@@ -7,7 +7,6 @@ import json
 import logging
 import math
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -32,7 +31,7 @@ logger = logging.getLogger(__name__)
 _MAX_REPORT_BYTES = 4 * 1024 * 1024
 _RESUMABLE = {"paused", "blocked"}
 _RESUME_MESSAGE = {
-    "zh": "恢复本会话已保存的科学增强目标。先核对当前修订、时限、已有证据和在途作业回执，"
+    "zh": "恢复本会话已保存的研究目标。先核对当前修订、时限、已有证据和在途作业回执，"
           "避免重复提交。",
     "en": "Resume this session's saved research goal. Check revisions, time limits, existing "
           "evidence and outstanding jobs first. Do not submit duplicate work.",
@@ -96,21 +95,25 @@ def _view(control: dict | None, progress: dict) -> ScienceGoalOut:
     has_goal = bool(progress.get("goal"))
     if control["ended"]:
         status = "ended"
+    elif not has_goal:
+        status = "off"
     elif control.get("failure"):
         status = "blocked"
     elif not control["enabled"]:
-        status = "paused" if has_goal else "off"
+        status = "paused"
     elif current and progress.get("status") in {"completed", "blocked", "paused", "ended"}:
         status = progress["status"]
+    elif current and has_goal and progress.get("status") == "running":
+        status = "running"
     else:
-        status = "running" if has_goal else "ready"
+        status = "ready"
     return ScienceGoalOut.model_validate({
         **progress,
         "goal_id": control["goal_id"],
         "revision": control["revision"],
         "amendments": control["amendments"],
         # A stopped or interrupted turn does not change the user's preference.
-        "enabled": control["enabled"] and status not in {"completed", "ended"},
+        "enabled": control["enabled"] and status not in {"off", "completed", "ended"},
         "status": status,
         "reason": control.get("failure") or (
             progress.get("reason", "") if current else control.get("note", "")
@@ -120,8 +123,39 @@ def _view(control: dict | None, progress: dict) -> ScienceGoalOut:
     })
 
 
-async def read_goal(session: SessionProjection) -> ScienceGoalOut:
-    return _view(session.science_goal, await _read(session))
+async def _active_goal_run(db, session, goal_id) -> Run | None:
+    """A late settings sync cannot transfer the current chat turn to a saved goal."""
+    run = await latest_root_run(db, session.project_id, session.session_id)
+    if not run or run.tenant_id != session.tenant_id or run.status not in CANCELLABLE_RUN_STATUSES:
+        return None
+    owner = await db.scalar(select(Command.id).where(
+        Command.tenant_id == session.tenant_id, Command.project_id == session.project_id,
+        Command.session_id == session.session_id, Command.run_id == run.id,
+        Command.kind.in_(("run.start", "run.continue")),
+        Command.payload["scienceGoalId"].as_string() == goal_id,
+    ))
+    return run if owner else None
+
+
+async def read_goal(session: SessionProjection, *, db=None) -> ScienceGoalOut:
+    """API views also check ownership. Restart recovery reads the checkpoint before a retry."""
+    view = _view(session.science_goal, await _read(session))
+    if (db is not None and view.status == "running"
+            and not await _active_goal_run(db, session, view.goal_id)):
+        # Older workers reported "running" after an idle sync even if nothing began.
+        view.status = "ready"
+        view.reason = session.science_goal.get("note", "")
+    return view
+
+
+async def saved_binding(session) -> dict:
+    """Never tag a new command with an empty, finished or unverified historical goal."""
+    if not (getattr(session, "science_goal", None) or {}).get("enabled"):
+        return {}
+    saved = await read_goal(session)
+    if not saved.enabled:
+        return {}
+    return {"scienceGoalId": saved.goal_id, "scienceGoalRevision": saved.revision}
 
 
 def wire_control(
@@ -149,25 +183,24 @@ def _conflict(lang, zh, en):
 
 
 def _change(current: ScienceGoalOut, data: ScienceGoalUpdate, lang) -> dict:
-    """Produce a new control revision. Reopening a finished goal always creates a fresh ID."""
+    """Only existing mandates can be controlled. New work is always ordinary chat."""
     if data.expected_revision != current.revision:
         raise _conflict(lang, "目标已更新，请刷新后重试。", "The goal changed. Refresh and retry.")
     at = datetime.now(UTC).isoformat()
     amendments = [entry.model_dump() for entry in current.amendments]
     goal_id = current.goal_id
     enabled = current.enabled
-    reuse = False
     if data.action == "enable":
+        if not current.goal or current.status not in _RESUMABLE:
+            raise _conflict(lang, "研究核验已纳入常规流程，请直接在对话中说明任务。",
+                            "Research checks are built in. Give the task directly in chat.")
         if enabled:
-            raise _conflict(lang, "科学增强已开启。", "Scientific enhancement is already enabled.")
-        reuse = bool(current.goal and current.status in _RESUMABLE)
-        if not reuse:
-            goal_id, amendments = str(uuid4()), []
+            raise _conflict(lang, "原目标已关联。", "This goal is already linked.")
         enabled = True
     elif data.action in {"disable", "pause"}:
         enabled = False
     elif data.action in {"revise", "end"}:
-        if not current.goal or current.status not in {"running", "paused", "blocked"}:
+        if not current.goal or current.status not in {"ready", "running", "paused", "blocked"}:
             raise _conflict(lang, "没有可修改的研究目标。", "There is no editable research goal.")
         if data.action == "revise":
             if not data.goal or not data.goal.strip():
@@ -178,20 +211,20 @@ def _change(current: ScienceGoalOut, data: ScienceGoalUpdate, lang) -> dict:
         else:
             enabled = False
     if not goal_id or (data.action in {"disable", "pause"} and not current.enabled):
-        raise _conflict(lang, "科学增强尚未开启。", "Scientific enhancement is off.")
+        raise _conflict(lang, "未关联原研究目标。", "No saved goal is linked.")
     note = ""
-    if current.goal and (data.action != "enable" or reuse):
+    if current.goal:
         note = say({
-            "disable": {"zh": "已关闭科学增强，保留研究记录。",
-                        "en": "Science boost off. Progress saved."},
-            "pause": {"zh": "科学增强已暂停，已有作业可能继续运行。",
+            "disable": {"zh": "已解除原目标关联，保留研究记录。",
+                        "en": "Saved goal unlinked. Progress retained."},
+            "pause": {"zh": "原研究目标已暂停，已有作业可能继续运行。",
                       "en": "Research paused. Submitted jobs may still be running."},
             "revise": {"zh": "修订已保存，需重新核对受影响的设计和证据。",
                        "en": "Revision saved. Affected methods and evidence need another check."},
             "end": {"zh": "目标已结束，保留研究记录。",
                     "en": "Goal ended. The research record is retained."},
-            "enable": {"zh": "已开启科学增强。可在对话中继续上次任务。",
-                       "en": "Science boost enabled. Continue the previous task in chat."},
+            "enable": {"zh": "已关联原目标。可在对话中继续上次任务。",
+                       "en": "Saved goal linked. Continue the previous task in chat."},
         }[data.action], lang)
     return {
         "goal_id": goal_id, "revision": current.revision + 1,
@@ -201,27 +234,27 @@ def _change(current: ScienceGoalOut, data: ScienceGoalUpdate, lang) -> dict:
     }
 
 
-async def continuation_context(db, session, predecessor, user) -> dict:
-    """Bind a chat continuation to the original objective and budget under the input lock.
+async def saved_origin(db, session, predecessor, user) -> str | None:
+    """Identify the original command for a saved pre-upgrade mandate.
 
     The chat queue owns turn eligibility, approval recovery and duplicate suppression.
     A checkpoint alone cannot authorize work or extend the original time limit.
     """
-    from app.services.local_execution import _recorded_research_deadline
     from app.services.user_interface import language_for
 
     progress = await _read(session)
     control = session.science_goal
     if not progress.get("goal") or progress.get("status") in {"completed", "ended"}:
-        return {}
+        return None
     origin = progress.get("origin_run_id")
     bindings = (await db.scalars(select(Command).where(
-        Command.project_id == session.project_id, Command.session_id == session.session_id,
+        Command.tenant_id == session.tenant_id, Command.project_id == session.project_id,
+        Command.session_id == session.session_id,
         Command.run_id.in_([origin, predecessor]), Command.kind.in_(("run.start", "run.continue")),
     ))).all()
     if not any(c.run_id == predecessor and c.payload.get("scienceGoalId") == control["goal_id"]
                for c in bindings):
-        return {}  # The preceding chat turn was unrelated to this goal.
+        return None  # The preceding chat turn was unrelated to this goal.
     if not origin or not any(
         c.run_id == origin and c.kind == "run.start"
         and c.payload.get("scienceGoalId") == control["goal_id"] for c in bindings
@@ -230,13 +263,7 @@ async def continuation_context(db, session, predecessor, user) -> dict:
             language_for(user), "无法核对原始研究委托，未重新派工。",
             "Could not verify the original research request. No work was dispatched.",
         )
-    deadline = await _recorded_research_deadline(
-        db, tenant_id=session.tenant_id, session_id=session.session_id, run_id=origin,
-    )
-    if deadline and datetime.fromisoformat(deadline["closeout_at"]) <= datetime.now(UTC):
-        raise _conflict(language_for(user), "原研究时限已到，未追加预算。",
-                        "The original research budget expired.")
-    return {"originRunId": origin, **({"researchDeadline": deadline} if deadline else {})}
+    return origin
 
 
 # Drain only commands that an older server committed before upgrade. Switching
@@ -291,9 +318,8 @@ async def _execute_resume(factory, command_id) -> None:
         project = await db.get(Project, session.project_id)
         prior = await latest_root_run(db, *key)
         deadline = command.payload.get("researchDeadline")
-        expired = deadline and datetime.fromisoformat(deadline["closeout_at"]) <= datetime.now(UTC)
         policy = await project_autonomy_policy(db, project, lang=lang)
-        if (expired or not policy.unattended) and matches_revision(
+        if (turn_inputs.deadline_expired(deadline) or not policy.unattended) and matches_revision(
             session.science_goal, command.payload,
         ):
             reason = policy.blocked_reason or say({
@@ -375,7 +401,7 @@ async def update_goal(db, *, session, user, project, data: ScienceGoalUpdate, la
             }, lang))
         if worker and (not worker.supports_science_goal or worker.private_runtime_root is not None):
             raise _conflict(
-                lang, "当前进程无法持久保存科学增强进度。请检查会话目录并重启执行进程。",
+                lang, "当前进程无法持久保存原研究进度。请检查会话目录并重启执行进程。",
                 "Check the session directory and restart the worker to enable scientific goals.",
             )
     session.science_goal = control
@@ -389,23 +415,18 @@ async def update_goal(db, *, session, user, project, data: ScienceGoalUpdate, la
         logger.warning("Goal sync not confirmed for %s", key, exc_info=True)
         sync_error = exc
     if control["ended"]:
-        latest = await latest_root_run(db, *key)
-        if latest and latest.status in CANCELLABLE_RUN_STATUSES:
-            start = await db.scalar(select(Command).where(
-                Command.session_id == key[1], Command.run_id == latest.id,
-                Command.kind.in_(("run.start", "run.continue")),
-            ))
-            if start and start.payload.get("scienceGoalId") == control["goal_id"]:
-                try:
-                    await request_stop(db, session, latest, user.id, "science_goal_ended")
-                except (HarnessSessionError, OSError, TimeoutError):
-                    logger.warning("Goal stop not confirmed for %s", key, exc_info=True)
-                    raise _conflict(
-                        lang, "目标已结束，执行尚未确认停止。", "Goal ended. Stop not confirmed.",
-                    )
+        latest = await _active_goal_run(db, session, control["goal_id"])
+        if latest:
+            try:
+                await request_stop(db, session, latest, user.id, "science_goal_ended")
+            except (HarnessSessionError, OSError, TimeoutError):
+                logger.warning("Goal stop not confirmed for %s", key, exc_info=True)
+                raise _conflict(
+                    lang, "目标已结束，执行尚未确认停止。", "Goal ended. Stop not confirmed.",
+                )
     if sync_error:
         raise _conflict(
             lang, "已保存设置，但运行进程尚未确认。请刷新并检查在途工作。",
             "Saved. The worker did not acknowledge the change. Check ongoing work.",
         ) from sync_error
-    return await read_goal(session)
+    return await read_goal(session, db=db)

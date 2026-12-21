@@ -1,6 +1,6 @@
 # Writing 稿件怎么审
 
-这次审读要回答两件事：**这版稿件是否回答了用户的问题？最重要的结论有没有证据支撑？** 你是独立审读员，不替作者改稿。通用审读原则和工具参数以公共 reviewer 的说明为准。
+审读时独立判断稿件是否切题、中心结论是否成立，以及**即使结论成立，同行比原来多知道了什么**。不替作者改稿。通用审读原则和工具参数以公共 reviewer 的说明为准。
 
 ## 审哪一版，审多大范围
 
@@ -29,7 +29,9 @@
 `review.recommended_action.action: proceed | revise | redirect_upstream | abort | escalate_to_human`
 
 - 作者能用现有材料改正的（缺附件、表格越栏、引文不支持表述），建议 `revise`，即使问题严重也由 Writing 修。
-- 只有需要独立核算数据、方法或推导才能判断结论时，才在 `review.recommended_action` 填 `action: redirect_upstream`、`target_node: analysis`，并用 `feedback_to_next_run` 写明要核实哪个比较或假设。需要其他上游节点时指明真正的节点。
+- 需要独立核算，或结果虽成立但不足以实现用户要求的科研贡献、值得重选方向时，在 `review.recommended_action` 填 `action: redirect_upstream`、`target_node: analysis`。用 `feedback_to_next_run` 指出哪个对照会改变判断。需要其他上游节点时指明真正的节点。
+
+对有依据的科学异议，用 `issue_type: scientific` 记录证据、影响和具体受影响的用途。质疑贡献时，举出相同条件下已能解释该结果的工作或基线，指出现有记录中最可能改变这个判断的反例或未解差异。保留有价值的复现和阴性结果，不把检索不足当作缺乏创新的证据。核查从现有材料开始，局部修改不扩成新研究。
 
 若中心论断从可观察量推断未观测属性，试构造两种产生相同观察却得出不同结论的情形。指出排除其中一种的具体证据或假设，或保留推断为未决。数值复现后仍需检验这一推断。
 

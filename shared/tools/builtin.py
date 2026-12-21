@@ -768,7 +768,7 @@ async def _run_bash(state: State, cmd: str, timeout: int | None = None,
     from core import sandbox
 
     workspace = options.get("workspace")
-    timeout = sandbox.command_walltime(timeout)
+    timeout = sandbox.command_walltime(timeout, managed=bool(options.get("managed")))
     if options.get("managed"):
         from core import managed_command
         from core.project_workspace import validate_tool_cwd
@@ -1004,7 +1004,7 @@ register_tool(
             "开网、下载后核验 hash 再原子导入）。把 URL、tag/commit、hash 和验收要求"
             "作为 node_inputs 交给它，**别先自己 curl 一把再说**。"
             "\n· 本地 git（status / log / diff / 本地仓库操作）照常可用。"
-            "未指定 timeout 时沿用运行环境上限。需要中途观察或断线续接的长计算用 managed。"
+            "前台探查默认限时一分钟。需要中途观察或断线续接的长计算用 managed。"
             "同一 RunAttempt 内前台命令严格 FIFO 串行；每次 cwd 都是显式权威，"
             "上一条命令的 cd/export/后台进程不会成为下一条命令的隐藏状态。"
             "可在首次调用选择 resource_profile；运行中接近资源上限会自动扩容到"
@@ -1029,7 +1029,7 @@ register_tool(
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 14400,
-                    "description": "墙钟超时秒数。超时会 kill 子进程。",
+                    "description": "前台默认一分钟，已知耗时可显式指定秒数。受管作业默认使用部署上限。超时终止进程树。",
                 },
                 "cwd": {
                     "type": "string",

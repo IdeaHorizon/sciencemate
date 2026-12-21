@@ -464,9 +464,13 @@ def _collect_study_returns(state, runs):
     return [Obligation(
         kind="study_return", owed_by="analysis", claimed_by="framework", blocking=False,
         source_run_id=row["child_run_id"],
-        what=f"{row['dispatch_id']} · {row['task_key']} / {row['test_id']} · {row['conformance']} · {row['reason']}",
-        acceptance="核对原判据、实际结果和受影响的主张，保留失败与偏差。",
-        discharge_hint="交由 Analysis 用 report_scientific_assessment 引用该 study_dispatch_id 并给出 study_action。",
+        what=(f"{row['dispatch_id']} · {row['task_key']} / {row['test_id'] or '探索性诊断'} "
+              f"· {row['conformance']} · {row['reason']}"),
+        acceptance="对照现有判据、实际结果和受影响的主张，保留失败与偏差。",
+        discharge_hint=("交由 Analysis 用 report_scientific_assessment 引用该 study_dispatch_id"
+                        + ("。仅作探索性诊断，省略 study_action。"
+                           if row.get("comparison_kind") == "diagnostic"
+                           else " 并给出 study_action。")),
         extra={"study_return": row})
         for row in study_status(state) if row["owed_by"]]
 

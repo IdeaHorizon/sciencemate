@@ -242,6 +242,14 @@ def _to_out(
     )
 
 
+async def _prepare_feed_items(items: list[FeedItemOut]) -> list[FeedItemOut]:
+    """List, detail and saved items do not pass through the recommendation snapshot."""
+    from app.services.feed.literature_projection import prepare_paper_text
+    if items:
+        await asyncio.to_thread(prepare_paper_text, items)
+    return await _attach_cached_translations(items)
+
+
 async def _attach_cached_translations(items: list[FeedItemOut]) -> list[FeedItemOut]:
     """Read the shared index cache once for this response, without a model call."""
     def load():
@@ -738,6 +746,8 @@ async def preparing_translation_pool(user: User, db: AsyncSession) -> FeedTodayO
                 recommendation_sources=_recommendation_sources(
                     item, profile, why=why, project_id=value.project_id)))
             seen.add(str(item.id))
+        from app.services.feed.literature_projection import prepare_paper_text
+        await asyncio.to_thread(prepare_paper_text, [card.item for card in cards])
         return FeedTodayOut(feed=_mix_recommendation_sources(cards))
     result = await get_pool(db, user, build, namespace="translation-preparation")
     await _attach_cached_translations([card.item for card in result.feed])
@@ -751,7 +761,13 @@ async def recommendation_pool(user: User, db: AsyncSession, *, allow_stale=True,
     from app.services.literature_harvester import literature_index_harvester
     lang = lang or language_for(user)
     # 两种语言的池各存各的：池里存的是已经说成某种语言的卡片。
-    result = await get_pool(db, user, lambda: _build_feed_pool(user, db, lang), allow_stale=allow_stale,
+    async def build():
+        from app.services.feed.literature_projection import prepare_paper_text
+        pool = await _build_feed_pool(user, db, lang)
+        await asyncio.to_thread(prepare_paper_text, [card.item for card in pool.feed])
+        return pool
+
+    result = await get_pool(db, user, build, allow_stale=allow_stale,
                             namespace=f"recommendations:{lang}")
     await _attach_cached_translations([card.item for card in result.feed])
     result.progress.translated = sum(translation_ready(card.item) for card in result.feed)
@@ -932,7 +948,7 @@ async def list_items(
     saved_folders = await _saved_folders(db, user_id=user.id)
     saved_ids = frozenset(saved_folders)
     opened_ids = await _opened_ids(db, user_id=user.id)
-    return await _attach_cached_translations(
+    return await _prepare_feed_items(
         [
             _to_out(
                 i,
@@ -972,7 +988,7 @@ async def get_item(
         opened_ids=opened_ids,
         lang=language_for(user),
     )
-    await _attach_cached_translations([result])
+    await _prepare_feed_items([result])
     return result
 
 
@@ -1216,7 +1232,7 @@ async def save_a_paper(
         saved_folders=saved_folders,
         lang=lang,
     )
-    await _attach_cached_translations([result])
+    await _prepare_feed_items([result])
     return result
 
 
@@ -1556,7 +1572,7 @@ async def subscription_items(
         )
         for item in chosen
     ]
-    await _attach_cached_translations([card.item for card in cards])
+    await _prepare_feed_items([card.item for card in cards])
     return cards
 
 

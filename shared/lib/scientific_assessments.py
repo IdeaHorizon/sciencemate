@@ -306,6 +306,40 @@ def review_before_author(state, inputs):
     return {"author": author, "subject": {"artifact_id": subject, "version": rec["version"], "content_hash": rec["content_hash"]}}
 
 
+def review_assessment_request(state, review_ref, reviewer_run_id):
+    """Rebuild an Analysis handoff only from this coordinator's current native opinion."""
+    from core.project_review_scope import verify_review_subject
+    from core.review_revision import _record, native_critique, validate_review_references
+    from core.study_feedback import goal_digest
+    from nodes.writing.scientific_consultation import review_request
+
+    if (state.node_type != "_orchestrator" or not isinstance(review_ref, dict)
+            or not isinstance(review_ref.get("artifact_id"), str) or type(review_ref.get("version")) is not int
+            or not actual_child(state, reviewer_run_id, node_type="_reviewer")):
+        return None
+    try:
+        record, native = native_critique(state, review_ref["artifact_id"], allow_project_manuscript=True)
+        pin = {"artifact_id": record["id"], "version": record["version"], "content_hash": record["content_hash"]}
+        if (true_producer(record) != ("_reviewer", reviewer_run_id)
+                or any(review_ref.get(k) != v for k, v in pin.items())):
+            return None
+        request = review_request(record, native)
+        if not request:
+            return None
+        author = review_before_author(state, {"review_subject": native["review_subject"]})
+        if not author or validate_review_references(state, native):
+            return None
+        subject = author["subject"]
+        aid = subject["artifact_id"]
+        verify_review_subject(state, aid, _record(state, aid), subject)
+        request["node_inputs"]["task_constraints"] = {
+            "new_experiment_execution": False, "external_retrieval": False, "external_download": False}
+        return {**request, "reviewer_run_id": reviewer_run_id, "review_critique": pin,
+                "manuscript": subject, "goal_digest": goal_digest(state)}
+    except (ValueError, OSError, TypeError, KeyError):
+        return None
+
+
 def returned_review_stage(state, inputs, child, dispatch_id):
     """Give the author an explicitly released, version-bound public finding."""
     from core.review_findings import receive

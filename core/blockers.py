@@ -80,3 +80,34 @@ def record_blocker(
     except Exception:
         pass   # 记账失败不该反过来毁掉调用方（登记本身已经在 hook_state 里了）
     return blocker
+
+
+def missing_prerequisites(blockers):
+    """Operational evidence for a route decision, never a measured outcome."""
+    return [b for b in blockers or () if isinstance(b, dict) and b.get("category") in {
+        "permission", "missing_capability", "missing_input", "environment",
+    }]
+
+
+def unattended_experiment(state):
+    from core.pause_driver import unattended
+
+    return (state.node_type == "experiment" and getattr(state, "parent_run_id", None)
+            and state.hook_state.get("human_intake_ref") and unattended())
+
+
+def delegated_blocker(state):
+    """Return at a settled tool boundary when the host has exhausted a prerequisite.
+
+    An individual HTTP error or a pending approval is not a final decision.
+    Completion admission still owns open jobs and unconfirmed effects.
+    """
+    if not state.hook_state.get("blockers") or not unattended_experiment(state):
+        return None
+    for item in missing_prerequisites(state.hook_state.get("blockers")):
+        if (item.get("reported_by"), item.get("kind")) in {
+            ("framework:capability_grants", "capability_not_granted"),
+            ("framework:fetch_resource", "acquisition_timeout"),
+        }:
+            return item
+    return None

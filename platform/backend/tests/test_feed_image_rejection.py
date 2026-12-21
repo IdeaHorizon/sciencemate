@@ -15,6 +15,21 @@ def test_malformed_image_url_leaves_other_records_processable():
     assert policy.image_url_rejection_reason("https://[broken", paper_doi="10.1234/owner") == "malformed_image_url"
 
 
+@pytest.mark.parametrize(("digest", "size"), [
+    ("762075d322dd26d6b0a14130a9160f33b44499c3d4194b4c4d2257c142b44054", 9790),
+    ("41f823f275245c5b211c43e6b89056f42c87e803dd6407015d865a246aaedb61", 21182),
+    ("92a3c126da1788d1257609f8e9d5113379011bd98c65fcfcce47d5e430e60695", 21969),
+    ("63e92175e3791ef002902548312fdfbbd47d853e496ffc158481f9891e96c47a", 7634),
+    ("de5409f3b3e02016679c65c13733c969991d98b4c1a3a5bc19509b22c7915aac", 5964),
+    ("32be0ad1580c55a799072c8b1c371c354e15d4f505c178dcfb9a352dbc4522a6", 11801),
+])
+def test_publisher_logos_badges_and_qr_codes_need_an_exact_match(digest, size):
+    assert policy.may_have_known_ui_image_size(size)
+    assert policy.image_record_needs_replacement({"sha256": digest, "status": "available"})
+    assert not policy.image_bytes_rejection_reason(b"x" * size)
+    assert not policy.image_record_needs_replacement({"status": "generated", "remote_attempt": {"sha256": digest}})
+
+
 @pytest.mark.parametrize(("url", "reason"), [
     ("https://arxiv.org/static/base/2.0/images/funders/new-foundation.png", "website_brand_asset"),
     ("https://static.ws.126.net/app/include/common_nav/images/new-app-code.jpg", "website_ui_asset"),
@@ -26,6 +41,13 @@ def test_malformed_image_url_leaves_other_records_processable():
     ("https://imgqn.smm.cn/production/admin/company/different.jpg", ""),
     ("https://www.nanoge.org/static/abstracts/experiment", ""),
     ("https://www.nanoge.org/static/events/other-image", ""),
+    ("https://zenodo.org/static/images/zenodo-og.png?v=2", "website_brand_asset"),
+    ("https://zenodo.org/records/42/files/zenodo-og.png", ""),
+    ("https://journal.test/ojs/templates/images/ojs_brand.png", "website_brand_asset"),
+    ("https://journal.test/templates/images/omp_brand.png", "website_brand_asset"),
+    ("https://journal.test/templates/images/graph.png", ""),
+    ("https://journal.test/.within.website/x/cmd/anubis/static/img/pensive.webp", "captcha_or_anti_bot"),
+    ("https://journal.test/figures/anubis/pensive.webp", ""),
 ])
 def test_article_image_policy_scopes_site_decoration_to_its_published_location(url, reason):
     assert policy.image_url_rejection_reason(url) == reason

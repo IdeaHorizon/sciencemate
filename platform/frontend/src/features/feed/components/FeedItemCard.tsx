@@ -19,6 +19,7 @@ import { useFeedImageAsset } from "../hooks/useFeedImage";
 import { HandoffAction } from "./HandoffAction";
 import { FeedSaveAction } from "./FeedSaveAction";
 import { FeedAttribution } from "./FeedAttribution";
+import { FeedText, FeedTitleCover, needsTextCover } from "./FeedText";
 
 /**
  * 一张资讯卡。
@@ -56,6 +57,9 @@ export function FeedItemCard({
   onOpenDetail?: () => void;
 }) {
   const { record } = useFeedEngagement();
+  const paper = item.kind === "paper";
+  const title = <span><FeedText text={item.title} paper={paper} /></span>;
+  const summary = summaryZh || item.summary;
   const { mutate: recordImpression } = useFeedImpression();
   const cardRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -132,7 +136,9 @@ export function FeedItemCard({
           : undefined
       }
     >
-      {showImage && (
+      {showImage && (paper && imageAsset?.kind === "generated_cover" && needsTextCover(item.title) ? (
+        <FeedTitleCover title={item.title} venue={item.venue} className="feed-card-image" />
+      ) : (
         /* eslint-disable-next-line @next/next/no-img-element --
            不用 next/image：这张图**已经**是我们自己后端代理并限过尺寸的
            （image_proxy 限 3MB、只放行位图类型），再套一层 Next 优化器等于
@@ -155,7 +161,7 @@ export function FeedItemCard({
           decoding="async"
           onError={() => setImageBroken(true)}
         />
-      )}
+      ))}
       <div className="feed-card-head">
         {todayPick && <Badge kind="accent">{fc("badge.today_pick", lang)}</Badge>}
         {item.viewed && <Badge kind="muted">{fc("badge.viewed", lang)}</Badge>}
@@ -180,23 +186,23 @@ export function FeedItemCard({
           rel="noopener noreferrer"
           onClick={openExternally}
         >
-          {item.title}
+          {title}
           <ExternalLink size={13} aria-hidden />
         </a>
       ) : (
         // 域周报没有外部出处 —— 渲染一个死链接比不渲染更糟。
-        <h3 className="feed-card-title feed-card-title-plain">{item.title}</h3>
+        <h3 className="feed-card-title feed-card-title-plain">{title}</h3>
       )}
-      {titleZh && <p className="feed-card-title-zh">{titleZh}</p>}
+      {titleZh && <p className="feed-card-title-zh"><FeedText text={titleZh} paper={paper} original={item.title} /></p>}
 
       {reason && <p className="feed-card-reason">{reason}</p>}
 
-      {(summaryZh || item.summary) && (
+      {summary && (
         <p
           className={summaryZh ? "feed-card-summary feed-card-summary-zh" : "feed-card-summary"}
           style={summaryClamp ? { WebkitLineClamp: summaryClamp } : undefined}
         >
-          {summaryZh || item.summary}
+          <FeedText text={summary} paper={paper} original={item.summary} />
         </p>
       )}
 

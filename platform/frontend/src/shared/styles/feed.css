@@ -144,6 +144,25 @@ a.feed-card-title:hover {
   cursor: default;
 }
 
+.feed-card-title,
+.feed-dialog-title,
+.feed-card-title-zh,
+.feed-card-summary {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.feed-card-title > span,
+.feed-dialog-title > span {
+  min-width: 0;
+}
+
+.feed-card-title > svg,
+.feed-dialog-title > svg {
+  flex-shrink: 0;
+}
+
 /* 标题的译文，跟在原题下面一行。 */
 .feed-card-title-zh {
   margin: 0;
@@ -899,6 +918,7 @@ a.feed-card-title:hover {
 }
 
 .feed-dialog {
+  --feed-close-size: 30px;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -921,8 +941,8 @@ a.feed-card-title:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: var(--feed-close-size);
+  height: var(--feed-close-size);
   border: 1px solid var(--color-border);
   border-radius: 50%;
   /* 关闭按钮浮在图上，所以要有自己的底色 —— 否则压在浅色图上看不见。 */
@@ -933,6 +953,11 @@ a.feed-card-title:hover {
 
 .feed-dialog-close:hover {
   color: var(--color-fg);
+}
+
+/* Without a cover, the date shares the first line with the close button. */
+.feed-dialog-close + .feed-dialog-body > .feed-card-head {
+  padding-right: var(--feed-close-size);
 }
 
 .feed-dialog-image {
@@ -950,6 +975,37 @@ a.feed-card-title:hover {
   max-height: 45vh;
   object-fit: contain;
   padding: 12px;
+}
+
+.feed-typeset-cover {
+  box-sizing: border-box;
+  padding: 5% 6.25%;
+  background: linear-gradient(135deg, #edf7f9, #dceef3);
+  color: #25364a;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.feed-dialog-image.feed-typeset-cover {
+  padding-right: max(6.25%, calc(var(--space-3) + var(--feed-close-size) + var(--space-2)));
+  font-size: clamp(16px, 4vw, 24px);
+}
+
+.feed-typeset-cover > div {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+}
+
+.feed-typeset-cover small {
+  display: block;
+  margin-top: .8em;
+  font-size: .68em;
+  font-weight: 400;
+  opacity: .72;
 }
 
 .feed-dialog-body {
@@ -994,24 +1050,25 @@ a.feed-dialog-title:hover {
   overflow-wrap: anywhere;
 }
 
-.feed-dialog-summary .feed-math-inline {
+.feed-math-inline {
   display: inline-grid;
+  grid-template-columns: minmax(0, 1fr);
   max-width: 100%;
 }
 
-.feed-dialog-summary .feed-math-block {
+.feed-math-block {
   display: block;
 }
 
-.feed-dialog-summary .feed-math-inline > .katex,
-.feed-dialog-summary .feed-math-block {
+.feed-math-inline > .katex,
+.feed-math-block {
   overflow-x: auto;
   overflow-wrap: normal;
   white-space: nowrap;
   scrollbar-width: thin;
 }
 
-.feed-dialog-summary .katex-display {
+.feed-math-block .katex-display {
   width: max-content;
   min-width: 100%;
   margin: .5em 0;

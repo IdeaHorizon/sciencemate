@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from core.agent_loop import LoopResult
 from core.task_outcome import record_task_outcome
+from core.tool_call_recovery import parse_tool_arguments
 from core.llm import LLMClient, LLMMessage, is_framework_notice
 from core.research_intake import load_intake
 from core.conversation_store import jsonable_to_msg, load_conversation
@@ -667,8 +668,7 @@ def _request_clarifications(messages: list[LLMMessage], request: str, parent_id:
                     calls[call["id"]] = function.get("name")
                 if function.get("name") == "request_human_input":
                     try:
-                        arguments = function.get("arguments") or {}
-                        questions[call["id"]] = json.loads(arguments) if isinstance(arguments, str) else arguments
+                        questions[call["id"]] = parse_tool_arguments(function.get("arguments"))
                     except (ValueError, KeyError):
                         continue
         question = questions.get(message.tool_call_id)

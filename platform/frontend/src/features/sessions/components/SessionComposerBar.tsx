@@ -28,7 +28,7 @@ import Link from "next/link";
 import { Bot, Check, GitBranch, Loader2, Paperclip, Server, Zap } from "lucide-react";
 
 import type { ScienceGoalControls } from "../hooks/useScienceGoal";
-import { ScienceGoalSwitch } from "./ScienceGoal";
+import { SavedMandate } from "./SavedMandate";
 import { formatBytes } from "@/shared/format/numbers";
 import { useSettingsModal } from "@/stores/settings-modal";
 import { useT } from "@/shared/i18n";
@@ -255,7 +255,7 @@ export function SessionComposerBar({
               ? t({ zh: "审批模式适用于项目中的所有会话。", en: "Approval mode applies to every session in this project." })
               : t({ zh: "项目审批模式仅可查看。", en: "Project approval mode is read-only." })}
           </p>
-          {science && <ScienceGoalSwitch science={science} />}
+          {science && <SavedMandate science={science} />}
         </Popover>
       </div>
 

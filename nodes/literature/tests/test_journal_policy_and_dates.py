@@ -509,6 +509,28 @@ def test_publisher_landing_abstract_accepts_only_explicit_abstract_metadata() ->
         '<meta name="description" content="' + ("generic " * 30) + '">'
     ) == ""
 
+def test_publisher_description_only_completes_an_exact_abstract_cut_inside_math():
+    prefix = "The existence and controllability of solutions with a fractional delay are studied for systems of order "
+    short = prefix + "$$1"
+    full = short + "&lt;v&lt;2$$. The final example confirms the result."
+    explicit = f'<meta name="dc.description" content="{short}">'
+    alternate = f'<meta property="og:description" content="{full}">'
+    assert _publisher_landing_abstract(alternate + explicit) == full.replace("&lt;", "<")
+    assert _publisher_landing_abstract(alternate) == ""
+    assert _publisher_landing_abstract(explicit + alternate.replace("delay", "time")) == short
+    assert _publisher_landing_abstract(explicit + alternate.replace("2$$", "2")) == short
+    assert _publisher_landing_abstract(explicit + alternate.replace("&lt;v", "&lt;script&gt;")) == short
+    assert _publisher_landing_abstract(explicit + alternate.replace("result.", "result…")) == short
+    complete = f'<meta name="citation_abstract" content="{prefix}one.">'
+    assert _publisher_landing_abstract(complete + alternate.replace("$$1", "one.")) == prefix + "one."
+
+
+def test_publisher_meta_rejoins_utf16_numeric_entities_without_guessing_missing_characters():
+    prefix = "Observed spectral responses across bands. " * 3
+    page = f'<meta name="citation_abstract" content="{prefix}0.485 &#55349;&#57095;m and &#945;.">'
+    assert _publisher_landing_abstract(page) == prefix + "0.485 \U0001d707m and α."
+
+
 def test_openaire_abstract_requires_an_exact_doi_match() -> None:
     payload = {
         "response": {"results": {"result": [

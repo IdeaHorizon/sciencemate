@@ -137,6 +137,10 @@ async def deliver_data(state: Any, files: list[str] | None = None, summary: str 
         effective_outcome,
         detail=summary or f"Data delivery ({handoff_receipt['delivery_kind']})",
         reported_by="deliver_data",
+        findings={
+            "counts": {"files": len(materialized), "missing_files": len(missing), "findings": len(observations)},
+            "example": observations[0], "artifact_id": artifact["id"], "field": "/findings",
+        } if observations else None,
     )
     state.append_transcript(
         "data_files_delivered",
@@ -186,7 +190,9 @@ register_tool(ToolDefinition(
     parameters_schema={"type": "object", "properties": {
         "files": {"type": "array", "items": {"type": "string"},
                   "description": "Available files to copy into this requested persistent delivery; passing original inputs creates copies, not just source links."},
-        "summary": {"type": "string", "description": "Summary saved in the persistent delivery manifest and record; ordinary read-only answers do not need this tool."}, "findings": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string", "description": "Summary saved in the persistent delivery manifest and record; ordinary read-only answers do not need this tool."},
+        "findings": {"type": "array", "items": {"type": "string"},
+                     "description": "Lead with the most consequential observation and its source location, including on a successful delivery."},
         "outcome": {"type": "string", "enum": ["success", "partial", "failed"]},
         "delivery_kind": {
             "type": "string",

@@ -92,6 +92,44 @@ def test_scope_and_clock_without_inventing_a_legacy_assignment(tmp_path,monkeypa
 
 
 @pytest.mark.asyncio
+async def test_assigned_returns_need_explicit_decisions_and_can_be_settled_separately(tmp_path, monkeypatch):
+    from core import runtime_phase, study_feedback
+
+    state = _state(tmp_path, {"task": "Check the observations.", "return_artifact": "scientific_assessment"})
+    state.project_root = tmp_path / "project"
+    state.session_id = "same-study"
+    parent = State.new("_orchestrator", tmp_path, session_id=state.session_id)
+    state.parent_run_id = parent.run_id
+    parent.project_root = state.project_root
+    for key in ("trial-a", "trial-b", "other"):
+        study_feedback.record_return(parent, {
+            "dispatch_id": key, "child_run_id": "experiment-" + key,
+            "child_status": "completed", "child_node_type": "experiment",
+            "comparison": {"inferred_after_return": True, "source": {"artifact_id": key}},
+            "returned_artifacts": [],
+        }, diagnostic=True)
+    monkeypatch.setattr(runtime_phase, "parent_subject", lambda *_: {"study_returns": {"trial-a": "", "trial-b": ""}})
+    state.hook_state["assessed_study_dispatches"] = {"trial-a": {"version": 1}}
+    ctx = HookContext(NodeHarness(node_type="analysis"), state, [], 1)
+    args = {"assessment": "Trial trial-a and trial-b are inconclusive."}
+    for extra in ({}, {"study_dispatch_id": "other"}):
+        bad = await execute("report_scientific_assessment", state, **args, **extra)
+        assert bad["status"] == "error" and all(k in bad["error"] for k in ("study_dispatch_id", "trial-a", "trial-b"))
+    assert not state.list_artifacts("analysis_report")
+    draft = await execute("report_scientific_assessment", state, **args, provisional=True)
+    assert draft["status"] == "success" and draft["author_declared_provisional"]
+    assert set(assessment_window.pending_studies(state)) == {"trial-a", "trial-b"}
+    assert "trial-a" in _return_requested_assessment(ctx)[0].content
+    first = await execute("report_scientific_assessment", state, **args, study_dispatch_id="trial-a")
+    assert first["status"] == "success", first
+    assert assessment_window.pending_studies(state) == ["trial-b"]
+    second = await execute("report_scientific_assessment", state, **args, study_dispatch_ids=["trial-b"])
+    assert second["status"] == "success", second
+    assert _return_requested_assessment(ctx) is None
+    assert {r["dispatch_id"] for r in study_feedback.study_status(state) if r["owed_by"]} == {"other"}
+
+
+@pytest.mark.asyncio
 async def test_already_signed_answer_and_returned_scientific_study(tmp_path):
     state=_state(tmp_path,{"return_artifact":"scientific_assessment","task":"Adjudicate the measurement."})
     ctx=HookContext(NodeHarness(node_type="analysis"),state,[],5,

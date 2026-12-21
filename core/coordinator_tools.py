@@ -31,7 +31,13 @@ def _brief_inputs(fields):
         "description": "Optional specialist inputs. The original request reaches the author directly.",
         "properties": {
             "reconsider_direction": fields["reconsider_direction"],
+            "study_comparison": fields["study_comparison"],
             "complete_manuscript": {"type": "boolean", "description": "Writing owns the whole article and revisions."},
+            "writing_work": {"type": "object", "properties": {
+                key: fields["writing_work"]["properties"][key]
+                for key in ("final_review_scope", "requested_outputs")
+            }, "additionalProperties": True},
+            "review_sequence": fields["review_sequence"],
             "revision_items": fields["revision_items"],
             "material_paths": {"type": "array", "items": {"type": "string"},
                                "description": "Evidence and supporting files, including contrary results."},

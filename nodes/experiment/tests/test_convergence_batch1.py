@@ -173,7 +173,11 @@ def test_the_rules_cover_the_three_behaviours_seen_in_live_runs():
     """Execution authority, optional reports and honest facts remain distinct."""
     rules = _rules()
     assert "不因命令词语另行审批" in rules
-    assert "拒绝时按具体边界与恢复指引处理" in rules
+    assert "改上游目标需实际授权" in rules
+    assert "资源受阻时用 report_blocker" in rules
+    assert "证据、缺口和恢复条件" in rules
+    assert "交回委托方评估路线" in rules
+    assert "不可擅换对照、改变预注册或把受阻当作阴性结果" in rules
     assert "不得伪造输出" in rules
     assert "按需要调 `finish`" in rules
     assert "witness 不等于程序已实际使用" in rules

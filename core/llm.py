@@ -36,6 +36,7 @@ from typing import Any
 import httpx
 
 from core.cancellation import cancellable
+from core.tool_call_recovery import arguments_text, parse_tool_arguments
 
 log = logging.getLogger("llm")
 
@@ -261,6 +262,16 @@ def describe_provider_error(exc: BaseException) -> str:
     return f"{head}: {text[:300]}" if text else head
 
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def utf8_text(text: str) -> str:
+    """Render unencodable code units as escapes. Valid research text stays verbatim."""
+    if text.isascii() or not _SURROGATE.search(text):
+        return text
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 @dataclass
 class LLMMessage:
     """对话中的一条消息。"""
@@ -279,6 +290,10 @@ class LLMMessage:
     origin: str | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.content, str):
+            self.content = utf8_text(self.content)
+        if isinstance(self.reasoning_content, str):
+            self.reasoning_content = utf8_text(self.reasoning_content)
         if self.origin is None:
             self.origin = ("tool" if self.tool_call_id or self.role == "tool" else
                            "caller" if self.role == "user" else
@@ -316,7 +331,7 @@ def multimodal_user_message(text: str, images: list[LLMImage], *,
     if not isinstance(text, str) or not text.strip() or not images:
         raise ValueError("A multimodal message needs a question and at least one image")
     return LLMMessage(role="user", origin=origin, content=[
-        {"type": "text", "text": text}, *[item.wire_part() for item in images]])
+        {"type": "text", "text": utf8_text(text)}, *[item.wire_part() for item in images]])
 
 
 def message_text(message: LLMMessage) -> str:
@@ -935,46 +950,16 @@ _PROTOCOL_LEAK_RETRIES = 2
 
 
 def canonical_tool_call_arguments(tool_calls: list[dict] | None) -> list[dict]:
-    """tool_call 的 `arguments` 只许有**一种**"没有参数"的写法：`"{}"`。
-
-    ## 为什么（2026-09-16，yuankk，session 74576823）
-
-    模型对 `read_file` 发了一个 arguments 为 `""` 的调用。这个空串在仓里被
-    **四处各自翻译**：`agent_loop` 两处 `or "{}"` 把它当无参调用去执行；
-    `sanitize_tool_calls_for_wire` 的判据 `json.loads(raw or "{}")` 把它判成
-    合法；而 `_msg_to_dict` **原样把 `""` 发上线**。宽松网关也认，严格网关
-    （api.icompify.com）回 `Assistant tool call function.arguments must be
-    valid JSON` → 400；那条消息已落 checkpoint，续跑照旧重放 → 每轮 400。
-    还有一条测试把这个分叉钉成了"设计"（「空串按 {} 处理」——处理只发生在
-    判据里，没发生在发出去的值上）。
-
-    三个 `or "{}"` 重叠的部分永远看不出分叉，差集（空串本身）就是撞上的那
-    一点。修法不是再加第五处翻译，是让那个值**不存在**：回复被解析成
-    LLMResponse 的这一刻（流式 / 非流式两条路都经 `_parse_chat_response`）
-    就写成 `"{}"`。历史、checkpoint、wire 从此只见过一种形状。
-
-    只动"空"：缺字段 / None / 空串 / 纯空白 / provider 直接给 dict。**崩坏的
-    字符串不在这里碰** —— 那是 #184 的有界重发（MalformedArgsRepair，带断点
-    摘录回喂模型）和 #224 的 wire 占位各自在管的事，入口没有截断上下文，
-    替它们做决定只会把响的失败换成不响的。
-    """
-    if not tool_calls:
-        return list(tool_calls or [])
-    out: list[dict] = []
-    for tc in tool_calls:
+    """Normalize provider/legacy argument representations without repairing bad JSON."""
+    out = []
+    for tc in tool_calls or ():
         fn = (tc or {}).get("function")
-        if not isinstance(fn, dict):
-            out.append(tc)
-            continue
-        raw = fn.get("arguments")
-        if isinstance(raw, dict):
-            fn = {**fn, "arguments": json.dumps(raw, ensure_ascii=False)}
-        elif raw is None or (isinstance(raw, str) and not raw.strip()):
-            fn = {**fn, "arguments": "{}"}
-        else:
-            out.append(tc)
-            continue
-        out.append({**tc, "function": fn})
+        if isinstance(fn, dict):
+            raw = fn.get("arguments")
+            text = utf8_text(arguments_text(raw))
+            if raw != text:
+                tc = {**tc, "function": {**fn, "arguments": text}}
+        out.append(tc)
     return out
 
 
@@ -1936,30 +1921,20 @@ def sanitize_tool_calls_for_wire(tool_calls: list[dict] | None) -> tuple[list[di
         return [], []
     out: list[dict] = []
     repaired: list[str] = []
-    # 存量历史 / checkpoint 里可能还躺着规范化之前写进去的 `""`（2026-09-16
-    # yuankk 那条就在 messages_checkpoint.json 里）—— 出口再过一次同一份规范化，
-    # 而不是在这里另写一套对"空"的理解。
     for tc in canonical_tool_call_arguments(tool_calls):
         fn = (tc or {}).get("function") or {}
         raw = fn.get("arguments")
-        if isinstance(raw, str):
-            try:
-                # 验**将要发出去的那个值**。原来是 `json.loads(raw or "{}")`：
-                # 空串被替换成 "{}" 去验、验过了、然后把 "" 原样发上线 ——
-                # 判据说的是另一个值的事。
-                json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                name = fn.get("name") or "(unknown)"
-                repaired.append(str(name))
-                placeholder = json.dumps({
-                    _ARGS_TRUNCATED_MARKER: (
-                        "上一轮本工具调用的参数被 provider 截断成非法 JSON，"
-                        "框架已替换为占位以免污染后续请求。请重新发起该调用，"
-                        "参数写成合法 JSON（必要时拆小或分步落盘）。"
-                    ),
-                    "original_length": len(raw),
-                }, ensure_ascii=False)
-                tc = {**tc, "function": {**fn, "arguments": placeholder}}
+        try:
+            parse_tool_arguments(raw)
+        except ValueError:
+            repaired.append(str(fn.get("name") or "(unknown)"))
+            placeholder = json.dumps({
+                _ARGS_TRUNCATED_MARKER: (
+                    "上一轮工具参数无法使用，已替换为占位。请用合法 JSON 对象重新发起调用。"
+                ),
+                "original_length": len(raw),
+            }, ensure_ascii=False)
+            tc = {**tc, "function": {**fn, "arguments": placeholder}}
         out.append(tc)
     return out, repaired
 

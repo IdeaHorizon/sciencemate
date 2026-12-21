@@ -296,6 +296,7 @@ class _CitationAbstractParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.candidates: list[str] = []
+        self.previews: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() != "meta":
@@ -305,15 +306,35 @@ class _CitationAbstractParser(HTMLParser):
         content = " ".join(values.get("content", "").split())
         if name in self._NAMES and len(content) >= 100:
             self.candidates.append(content)
+        elif name == "og:description":
+            self.previews.append(content)
+
+
+def _join_numeric_pair(match: re.Match[str]) -> str:
+    # Some publishers encode one mathematical symbol as two UTF-16 references.
+    # HTMLParser would replace each half with U+FFFD before handle_starttag.
+    high, low = int(match[1]), int(match[2])
+    if 0xD800 <= high <= 0xDBFF and 0xDC00 <= low <= 0xDFFF:
+        return chr(0x10000 + (high - 0xD800) * 1024 + low - 0xDC00)
+    return match[0]
 
 
 def _publisher_landing_abstract(page_html: str) -> str:
     parser = _CitationAbstractParser()
     try:
-        parser.feed(page_html or "")
+        parser.feed(re.sub(r"&#(5\d{4});&#(5\d{4});", _join_numeric_pair, page_html or ""))
     except Exception:
         return ""
-    return max(parser.candidates, key=len, default="")
+    abstract = max(parser.candidates, key=len, default="")
+    # Never accept a social preview on its own. Some dc.description fields
+    # end exactly at the first '<' in a formula, while og:description escapes it.
+    if abstract.count("$$") % 2:
+        for preview in parser.previews:
+            if (preview.startswith(abstract + "<") and preview.count("$$") % 2 == 0
+                    and not re.search(r"</?[A-Za-z][\w:-]*(?:\s+[^<>]*)?/?>", preview[len(abstract):])
+                    and not preview.endswith(("...", "…"))):
+                return preview
+    return abstract
 
 
 def canonical_source(raw: str) -> str:

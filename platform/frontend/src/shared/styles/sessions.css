@@ -709,27 +709,8 @@
   margin: 7px 4px 2px; color: var(--color-fg-subtle);
   font-size: 11px; line-height: 1.5;
 }
-/* Approval is project-wide. The switch below it belongs only to this session. */
-.composer-popover:has(.science-goal-switch) {
-  width: min(312px, 100vw - 48px); max-height: 60dvh;
-  overflow-y: auto; overscroll-behavior: contain;
-}
 .composer-popover button:disabled { opacity: .65; cursor: default; }
 .composer-popover-item:disabled:hover { background: transparent; }
-.science-goal-switch { border-top: 1px solid var(--color-hairline); margin-top: 8px; padding-top: 6px; }
-.science-goal-switch button { gap: 12px; }
-.science-goal-switch strong { display: flex; align-items: center; gap: 6px; }
-.science-goal-switch button[aria-busy="true"] { cursor: progress; }
-.science-goal-switch .science-goal-track {
-  position: relative; width: 36px; height: 20px; flex: none; border-radius: 12px;
-  background: var(--color-fg-subtle); touch-action: pan-y; user-select: none;
-}
-.science-goal-track i {
-  position: absolute; top: 3px; left: 3px; width: 14px; height: 14px;
-  background: white; border-radius: 50%; transition: left var(--duration-hover) ease;
-}
-.science-goal-switch [aria-checked="true"] .science-goal-track { background: var(--color-accent); }
-.science-goal-switch [aria-checked="true"] i { left: 19px; }
 .composer-popover-link {
   display: block; margin: 6px 4px 2px; color: var(--color-fg-muted);
   font-size: 11px; text-decoration: none;

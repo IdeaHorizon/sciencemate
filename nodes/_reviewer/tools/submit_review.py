@@ -50,10 +50,21 @@ for key, schema in _ANNOTATIONS.items():
     _REVIEW["properties"][key]["description"] = (
         "Optional observations, preferably an array of the described records. "
         "Each item is independently bound; invalid items are retained as unverified data, not approval.")
+_REVIEW["properties"]["claim_checks"]["description"] += (
+    ' Copy each target_id from this subject via read_artifact(metadata_key="final_claim_targets") '
+    'or read_claim_context. Use the exact target ID, never an invented topic label. '
+    'Put observations without a matching target in the summary or concerns.')
 _REVIEW["properties"].update({
-    "concerns": {"type": "array", "items": _object(("severity", "issue_type", "title", "description", "suggestion", "basis", "evidence", "impact", "affected_use", "references"))},
+    "concerns": {"type": "array", "description": (
+        "For a demonstrated gap in the requested scientific contribution, even with correct results, "
+        "give title, severity, issue_type=scientific, evidence with comparator and location, impact, "
+        "affected_use and available source references."),
+        "items": _object(("severity", "issue_type", "title", "description", "suggestion", "basis", "evidence", "impact", "affected_use", "references"))},
     "strengths": {"type": "array", "items": {"type": "string"}},
-    "recommended_action": {"type": "object", "properties": {
+    "recommended_action": {"type": "object", "description": (
+        "If the research brief warrants reconsidering the question, use action=redirect_upstream, "
+        "target_node=analysis and give the competing predictions and a discriminating comparison "
+        "in feedback_to_next_run. Keep local corrections with the author."), "properties": {
         "action": copy.deepcopy(_LEGACY["recommended_action"]),
         "target_node": copy.deepcopy(_LEGACY["target_node"]),
         "feedback_to_next_run": copy.deepcopy(_LEGACY["feedback_to_next_run"])}, "additionalProperties": False},

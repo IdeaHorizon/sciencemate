@@ -357,8 +357,8 @@ async def _runtime_referee_review(state: Any, *, owner_digest: str, phase_key: s
         return await _prepare_and_review(state, scope="focused", mode="auto", runtime_phase=binding,
             focus=("Choose the consequential claim whose failure would change what this paper contributes. "
                    "Test it against the original observations or implementation and the strongest competing "
-                   "interpretation, including when the numbers are reproduced exactly. Identify a runnable "
-                   "comparison or a counterexample when it would change the research decision. Return the "
+                   "interpretation. Even if correct, what remains beyond the matched baseline? Identify a "
+                   "runnable comparison or a counterexample when it would change the research decision. Return the "
                    "evidence and what remains unchecked so the author can act. An unexpected major problem "
                    "anywhere in the paper is in scope."))
     # An owner without a completed full opinion needs a full review even during

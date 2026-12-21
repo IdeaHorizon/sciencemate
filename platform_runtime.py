@@ -5014,6 +5014,11 @@ class PlatformSession:
                 else:
                     self.state.append_transcript(
                         "unattended_loop_bounded", turns=turns, max_turns=max_turns)
+                    # The final allowed turn can itself finish the request. A
+                    # scheduled observation or an unfinished loop cannot.
+                    if (result.get("status") == "completed" and not result.get("dialogue_only")
+                            and not (goal and goal.engaged) and chat._turn_disposition(self.state) != "complete"):
+                        result.update(status="incomplete", bounded=True, stop_reason="turn_limit")
         except ResearchTimeExpired:
             result = await self._operation_end(
                 operation="run_unattended", status="incomplete",
@@ -5179,7 +5184,7 @@ class PlatformSession:
                     # suspended study. Keep the original pending offer intact.
                     return await self._operation_end(
                         operation="answer", status="paused", dialogue_only=True,
-                        final_text="科学增强已暂停。重新开启后可继续处理这项待确认的决定。",
+                        final_text="原研究目标已暂停。接续后可继续处理这项待确认的决定。",
                         before_artifacts=before, tokens_used_before=tokens_used_before,
                     )
                 if review_pending:
@@ -5507,9 +5512,10 @@ async def serve_jsonl(
                     raise RequestError(
                         "invalid_max_turns", "max_turns must be an integer in [1, 1000]"
                     )
+                continuing = goal and goal.running and raw["science_goal"].get("continue_previous") is True
                 await session.run_unattended(
                     request_id, message, max_turns=max_turns,
-                    **({"system_continuation": True} if raw.get("system_continuation") is True else {}),
+                    **({"system_continuation": True} if raw.get("system_continuation") is True or continuing else {}),
                 )
             elif op == "reset":
                 # 换届：清掉这一趟的授权。下一趟要重新声明。
@@ -6049,7 +6055,7 @@ def _apply_request_scope(session: "PlatformSession", raw: dict) -> None:
                 if expected and Path(expected).resolve() != session.base_dir.resolve():
                     raise ValueError("Science goals require persistent session storage")
                 goal = session.state.science_goal = ScienceGoal(
-                    session.state, session.client, session.base_dir,
+                    session.state, session.base_dir,
                 )
             previous = goal.data["revision"]
             engaged = goal.engaged

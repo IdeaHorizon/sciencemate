@@ -21,7 +21,8 @@ _CHOICE_FIELDS = {
         "the assumed model permits the competing explanation."
     ),
     "distinguishing_evidence": (
-        "Which feasible observation, counterexample or derivation could reverse the choice? "
+        "For investigate, identify the smallest feasible check and which outcomes would justify pursuing or "
+        "dropping the lead. A reproducible boundary or counterexample can suffice before a mechanism is known. "
         "Separate what was already observed or logically derived from new simulated or empirical results."
     ),
 }
@@ -83,6 +84,16 @@ def assessment_question(inputs):
     return inputs.get("task") or inputs.get("research_question") or inputs.get("scientific_issue")
 
 
+def assignment(state):
+    """Direction and proposal pins belong to this dispatch, not a prior merged configuration."""
+    native = state.hook_state.get("_analysis_dispatch_assignment")
+    if native is not None:
+        return native if native.get("parent_dispatch_id") == state.parent_dispatch_id else {}
+    if (state.hook_state.get("_resume_outcome") or {}).get("resumed"):
+        return {}
+    return state.hook_state.get("node_inputs") or {}
+
+
 def current_assessment_record(state):
     """Read the native assessment for this assignment, including its verified id and bytes."""
     from core.review_revision import _record
@@ -103,7 +114,7 @@ def current_assessment_record(state):
         return None
     inputs = state.hook_state.get("node_inputs") or {}
     question = assessment_question(inputs)
-    source = inputs.get("project_replan_source")
+    source = assignment(state).get("project_replan_source")
     if isinstance(source, dict):
         source = {key: source.get(key) for key in ("artifact_id", "version", "content_hash")}
     if meta.get("question") != question or meta.get("reassesses_project_replan") != source:
@@ -159,6 +170,17 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         assessment = finding
     if not isinstance(assessment, str) or not assessment.strip():
         return {"status": "error", "error": "Provide a finding or an assessment with the scientific reasoning and its limits."}
+    if study_dispatch_ids is not None and not isinstance(study_dispatch_ids, list):
+        return {"status": "error", "error": "Provide study_dispatch_ids as a list of returned dispatch IDs."}
+    dispatches = ([study_dispatch_id] if study_dispatch_id is not None else []) + (study_dispatch_ids or [])
+    if provisional is not True:
+        from core.result_review import assigned_studies
+        assigned = assigned_studies(state)
+        if assigned and not any(isinstance(d, str) and d in assigned for d in dispatches):
+            return {"status": "error", "error": (
+                "Select at least one pending assignment in study_dispatch_id or study_dispatch_ids. "
+                "A mention in prose cannot bind the decision. Separate different judgments or save a "
+                "working opinion with provisional=true. Pending IDs: " + ", ".join(assigned))}
     inputs = state.hook_state.get("node_inputs") or {}
     question = assessment_question(inputs)
     unverified = {}
@@ -175,7 +197,7 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
                 for key in ("reason", "acceptance")):
             return {"status": "error", "error": "Describe the project design defect and the evidence or decision that could resolve it."}
         escalation = {key: project_replan[key].strip() for key in ("reason", "acceptance")}
-    source = inputs.get("project_replan_source")
+    source = assignment(state).get("project_replan_source")
     if source is not None:
         from shared.lib.scientific_assessments import replan_source
         try:
@@ -219,30 +241,29 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         except ValueError as exc:
             return {"status": "error", "error": str(exc)}
         metadata["direction_choice"] = choice
-    if study_dispatch_ids is not None and not isinstance(study_dispatch_ids, list):
-        return {"status": "error", "error": "Provide study_dispatch_ids as a list of returned dispatch IDs."}
-    dispatches = ([study_dispatch_id] if study_dispatch_id is not None else []) + (study_dispatch_ids or [])
     comparisons = state.hook_state.get("returned_study_comparisons") or {}
-    from core.study_feedback import resolve_return, validate_action, commit_action
-    receipts, formal = [], []
+    from core.study_feedback import commit_action, resolve_return, validate_action
+    receipts, persisted = [], []
     for dispatch in dispatches:
         receipt = resolve_return(state, dispatch)
         if receipt:
-            if receipt not in formal:
-                formal.append(receipt)
+            if receipt not in persisted:
+                persisted.append(receipt)
         else:
             receipt = comparisons.get(dispatch) if isinstance(dispatch, str) else None
             if receipt and (receipt.get("analysis_run_id") != state.run_id or receipt.get("task_contract_digest")):
                 receipt = None
         if not receipt:
-            return {"status": "error", "error": "Select an actual comparison dispatch returned to this Analysis run."}
+            return {"status": "error",
+                    "error": "Select a comparison dispatch returned to this study session."}
         if receipt not in receipts:
             receipts.append(receipt)
-    if formal or study_action:
+    if persisted or study_action:
         try:
-            if not formal or len(formal) != len(receipts):
-                raise ValueError("Use study_action only with returned formal study dispatches.")
-            validate_action(state, formal, study_action, provisional=provisional, disposition=disposition, basis=basis)
+            if not persisted or len(persisted) != len(receipts):
+                raise ValueError("Use study_action only with recorded comparison dispatches.")
+            study_action = validate_action(state, persisted, study_action, provisional=provisional,
+                                           disposition=disposition, basis=basis)
         except ValueError as exc:
             return {"status": "error", "error": str(exc)}
         if study_action:
@@ -269,9 +290,9 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
             raise ValueError("An Analysis report already adjudicated this result. Use a new revision.")
         return state.save_artifact("analysis_report", name, assessment, metadata=metadata)
 
-    if formal and study_action:
+    if persisted and study_action:
         try:
-            saved = commit_action(state, formal, study_action, save_report)
+            saved = commit_action(state, persisted, study_action, save_report)
         except ValueError as exc:
             return {"status": "error", "error": str(exc)}
     else:
@@ -283,7 +304,7 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
             "version": saved["version"], "sha256": hashlib.sha256(assessment.encode()).hexdigest(),
             "finding": metadata.get("finding"), "sources": [r.get("project_path") or r.get("path")
                 for r in evidence if r.get("path")]}
-    if receipts:
+    if receipts and not provisional:
         adjudicated = state.hook_state.setdefault("assessed_study_dispatches", {})
         for receipt in receipts:
             adjudicated[receipt["dispatch_id"]] = {"artifact_id": saved["id"], "version": saved["version"]}
@@ -311,6 +332,7 @@ register_tool(ToolDefinition(
                 "task_completion_implied", "scientific_approval_implied", "author_declared_provisional",
                 "disposition", "declared_basis", "direction_choice", "evidence_observations"),
         priority_paths=("/direction_choice/action", "/direction_choice/selected_course",
+                        "/direction_choice/distinguishing_evidence",
                         "/direction_choice/decisive_premise"),
     ),
     description="Save a reasoned scientific answer to the actual task, including whether a claim can be retained, revised or remains unresolved. Use existing evidence when sufficient. If supplemental work was necessary, first obtain and interpret its actual results through normal tools; do not report a plan as executed. This optional analysis_report is an opinion, not a permit for Writing or task completion.",
@@ -318,16 +340,25 @@ register_tool(ToolDefinition(
         "finding": {"type": "string", "description": "Optional reader-facing finding in the user's language. Lead with the answer in one or two sentences, including the measured change and its scope. An unresolved counterexample can be the finding. Link an existing report or result with evidence_paths. Use assessment for additional reasoning when useful."},
         "responds_to_message_id": {"type": "string", "description": "Only when this analysis specifically addresses a delivered user correction, cite the message ID printed with the user's words."},
         "provisional": {"type": "boolean", "description": "Mark a current, source-based working opinion that may be updated as the assignment continues. Recording an opinion does not complete the task."},
-        "assessment": {"type": "string", "description": "The text the reader opens. Answer the research question, explain the decisive comparison and its scope. When an interpretation is disputed, explain how another reading changes the result. Keep source locators and execution records in their separate fields."},
+        "assessment": {"type": "string", "description": (
+            "Answer the research question and explain the decisive comparison and its limits. For measured "
+            "comparisons, verify which interventions actually occurred and recompute valid counts and denominators "
+            "from primary records. Distinguish an unusable comparison from evidence of a small effect. "
+            "Explain how a competing interpretation changes the result. Use separate fields for sources and IDs.")},
         "disposition": {"type": "string", "description": "retain, revise or unresolved; an unknown label remains unverified without discarding the reasoning."},
         "basis": {"type": "string", "description": "existing_evidence, supplemented_evidence or insufficient_evidence. Reading archived results or deriving their implications uses existing evidence. Disclose any newly generated synthetic observations as such, even for seeded code; separate them from new empirical measurements. A label alone does not verify execution."},
         "manuscript_implications": {"type": "array", "items": {"type": "string"}},
         "evidence_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
         "study_action": {"type": "string", "enum": ["continue", "retry", "revise", "exploratory", "stop"],
-            "description": "Decide a returned formal comparison. Continue requires a currently verified measurement, including a valid negative finding. Revise requires a new registered task. Exploratory and stop never release dependent tests."},
-        "study_dispatch_id": {"type": "string", "description": "When interpreting a returned study_comparison_result, cite its dispatch_id to attach the actual pre-dispatch rule, design limits and returned versions to this opinion."},
+            "description": (
+                "Decide a formal comparison. Continue requires a currently verified measurement, "
+                "including a valid negative finding. Omit this field for diagnostic comparisons. "
+                "These remain exploratory and cannot release or retry a test.")},
+        "study_dispatch_id": {"type": "string", "description": (
+            "When assigned returned comparisons, select the dispatch_id you are judging here, or use "
+            "study_dispatch_ids for a joint judgment. A result identified only after return is exploratory.")},
         "study_dispatch_ids": {"type": "array", "items": {"type": "string"}, "description": "Related returned comparisons interpreted together in this opinion; cite exact dispatch IDs from this study session."},
-        "direction_choice": {"type": "object", "description": "Optional for a consequential choice of research direction. Compare what can actually be learned from a different question, design or stopping now. A proposed course is not authorization or an executed plan.",
+        "direction_choice": {"type": "object", "description": "For a consequential choice of what to study next, separate from study_action on the original test. A valid negative result can motivate investigating a new lead. The caller decides whether to act.",
                              "properties": {"action": {"type": "string", "enum": list(_COURSES)},
                                             **{key: {"type": "string", "description": value} for key, value in _CHOICE_FIELDS.items()},
                                             "decisive_premise": {"type": "object",
@@ -340,7 +371,7 @@ register_tool(ToolDefinition(
                                                         "required": ["path", "start_line", "end_line"]}},
                                                 "required": ["interpretation", "if_wrong"]}},
                              "required": ["action", "selected_course", "alternative", "rationale"], "additionalProperties": False},
-        "project_replan": {"type": "object", "description": "Optional. Use only when a substantive change of research design, direction or project scope requires a coordinator decision. Local calculations and a candid unresolved limit can return directly to the author. A proposal does not authorize new work.",
+        "project_replan": {"type": "object", "description": "For coordinator decisions on substantive design or direction changes. In a manuscript consultation, include alongside direction_choice when correct but limited results support a more informative question requiring a new design. A reassessment of an assigned proposal returns evidence and limits directly.",
                            "properties": {"reason": {"type": "string"}, "acceptance": {"type": "string", "description": "What evidence or comparison would let Analysis adjudicate the question, or what scope decision would settle the deliverable?"}},
                            "required": ["reason", "acceptance"], "additionalProperties": False},
         "artifact_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 32}},

@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 from core.naming import canonical_node_fields, same_node
+from core.tool_call_recovery import parse_tool_arguments
 
 
 def checkpoint(state) -> dict | None:
@@ -96,8 +97,7 @@ async def restore_paused_child(state, call_id: str, run_id: str) -> dict | None:
         if call:
             owner = tool_registry.get_tool(call["function"]["name"])
             if owner and callable(owner.interrupted_recovery):
-                raw = call["function"].get("arguments") or "{}"
-                arguments = json.loads(raw) if isinstance(raw, str) else raw
+                arguments = parse_tool_arguments(call["function"].get("arguments"))
                 imported = await owner.interrupted_recovery(arguments, state=state, tool_call_id=call_id)
                 saved = checkpoint(state)
                 matches = [record for record in (saved or {}).get("child_dispatches", {}).values()
@@ -163,8 +163,7 @@ async def finish_paused_tool(state, call_id: str, run_id: str, child_result: dic
     if owner is None or not callable(owner.interrupted_recovery):
         return incomplete("Original outer tool has no completion recovery owner")
     try:
-        raw = call["function"].get("arguments") or "{}"
-        arguments = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        arguments = parse_tool_arguments(call["function"].get("arguments"))
         # Native recovery belongs to this original parent run too; direct
         # calls must not bypass cancellation checks in tool/model throats.
         with cancellation.bind_run(state):

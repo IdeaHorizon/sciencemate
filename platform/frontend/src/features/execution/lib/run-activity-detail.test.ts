@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { parseExecutionEvents, type ExecutionEvent, type ExecutionEventKind } from "./execution-event.ts";
-import { projectRunActivity as projectRunActivityRaw } from "./run-activity-detail.ts";
+import { activityForSnapshot, projectRunActivity as projectRunActivityRaw } from "./run-activity-detail.ts";
 import { projectExecution } from "./execution-projection.ts";
 
 // 下面的判据断言的是**英文**那一份文案，所以这里显式说英文 —— 默认语言已经
@@ -134,6 +134,68 @@ test("an unassociated group reports completed only when all recorded tools compl
   ]);
   assert.equal(detail.steps[0].title, undefined);
   assert.equal(detail.steps[0].status, "completed");
+});
+
+test("message windows share immutable event snapshots only for the same language and interruption state", () => {
+  const events = [event(1, "tool.started", { toolCallId: "t", toolName: "read_file" })];
+  const original = activityForSnapshot(events, false, "zh");
+  assert.equal(activityForSnapshot(events, false, "zh"), original);
+  assert.equal(original.steps[0].tools[0].status, "running");
+  assert.equal(activityForSnapshot(events, true, "zh").steps[0].tools[0].status, "interrupted");
+  assert.deepEqual(activityForSnapshot(events, true, "en"), projectRunActivity(events, true));
+  const next = [...events, event(2, "tool.completed", { toolCallId: "t", toolName: "read_file" })];
+  assert.equal(activityForSnapshot(next, true, "en").steps[0].tools[0].status, "completed");
+  assert.equal(original.steps[0].tools[0].status, "running");
+});
+
+test("overlapping child steps keep tool order within each dispatch and keep orphan tools separate", () => {
+  const child = (record: ExecutionEvent) => ({ ...record, runId: "run-data", parentRunId: "run-a" });
+  const events = [event(1, "run.started", {})];
+  for (let i = 0; i < 100; i++) {
+    const start = 2 + i * 5;
+    events.push(child(event(start, "run.started", { nodeType: "data" })));
+    for (const index of [1, 2, 3]) {
+      events.push(child(event(start + index, "tool.started", {
+        stepId: index === 2 ? "second" : "first",
+        toolCallId: `t-${i}-${index}`,
+        toolName: "read_file",
+      })));
+    }
+    events.push(child(event(start + 4, "run.completed", {})));
+  }
+  events.push(event(502, "tool.started", { toolCallId: "orphan", toolName: "read_file" }));
+  const detail = projectRunActivity(events.reverse());
+  assert.equal(detail.steps.length, 101);
+  for (let i = 0; i < 100; i++) {
+    const step = detail.steps[i];
+    assert.equal(step.dispatch, i + 1);
+    assert.equal(step.sequence, 3 + i * 5);
+    assert.equal(step.status, "completed");
+    assert.deepEqual(step.tools.map(tool => tool.id), [1, 2, 3].map(index => `t-${i}-${index}`));
+  }
+  assert.equal(detail.steps[100].sequence, 502);
+  assert.deepEqual(detail.steps[100].tools.map(tool => tool.id), ["orphan"]);
+});
+
+test("artifact deduplication keeps the first version by sequence", () => {
+  const detail = projectRunActivity([
+    event(3, "artifact.created", { artifactId: "a", name: "later" }),
+    event(2, "artifact.created", { name: "no id" }),
+    event(1, "artifact.created", { artifactId: "a", name: "first" }),
+  ]);
+  assert.deepEqual(detail.artifacts.map(({ id, name }) => [id, name]), [["a", "first"], ["event-2", "no id"]]);
+});
+
+test("plain summaries stay readable while JSON scalars and malformed objects stay hidden", () => {
+  const output = (resultSummary: string) => projectRunActivity([
+    event(1, "tool.completed", { toolName: "read_file", toolCallId: "file", resultSummary }),
+  ]).steps[0].tools[0].output;
+  for (const summary of ["plain text", "123 rows", "true story", "null results"]) {
+    assert.equal(output(summary), summary);
+  }
+  for (const summary of [" -1.5e2 ", " true ", "false", "null", '"quoted"', "  {broken", "[partial"]) {
+    assert.equal(output(summary), undefined);
+  }
 });
 
 test("completed internal preparation and scratchpad activity leave no transcript row", () => {

@@ -385,6 +385,26 @@ def _frozen(state: State | None, key: str, compute):
     return cache[key]
 
 
+def harness_instructions(harness: NodeHarness, *, manifest: list[str] | None = None) -> str:
+    """Static instructions shared by ordinary turns and mid-run dialogue.
+
+    Preserve the section names for the startup manifest. Reading these does
+    not build a second workspace context or change the main turn's state.
+    """
+    sections = {}
+    if harness.system_prompt.strip():
+        sections["system_prompt"] = harness.system_prompt.strip()
+    for key, title, items in (
+        ("rules", "## 硬约束（你必须遵守）", harness.rules),
+        ("guidelines", "## 建议（推荐但非强制）", harness.guidelines),
+    ):
+        if items:
+            sections[key] = "\n\n".join([title, *(f"- {item}" for item in items)])
+    if manifest is not None:
+        manifest.extend(sections)
+    return "\n\n".join(sections.values())
+
+
 def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> str:
     sections: list[str] = []
     # #737：每个真实 append 位点标记通道名，build_messages 出口收成清单。
@@ -396,19 +416,8 @@ def _build_system_prompt(harness: NodeHarness, state: State | None = None) -> st
     # 缓存在**第一个变化的字节**处断掉 —— 所以决定收益的不只是"冻结了什么"，
     # 还有"变化的东西排在哪"。把易变段落留在中间，等于让它后面的一切每轮重算。
     volatile: list[str] = []
-    if harness.system_prompt.strip():
-        sections.append(harness.system_prompt.strip())
-        _mark("system_prompt")
-
-    if harness.rules:
-        sections.append("## 硬约束（你必须遵守）")
-        sections.extend(f"- {r}" for r in harness.rules)
-        _mark("rules")
-
-    if harness.guidelines:
-        sections.append("## 建议（推荐但非强制）")
-        sections.extend(f"- {g}" for g in harness.guidelines)
-        _mark("guidelines")
+    if instructions := harness_instructions(harness, manifest=_manifest):
+        sections.append(instructions)
 
     from core.review_policy import review_policy_section
 

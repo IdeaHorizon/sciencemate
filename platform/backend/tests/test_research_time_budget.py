@@ -132,6 +132,10 @@ async def test_composer_budget_is_in_stream_command_and_durable_run(runtime_clie
         assert command.payload["researchDeadline"] == run.summary["researchDeadline"] == deadline
         assert await _recorded_research_deadline(db, tenant_id=run.tenant_id,
             session_id=run.session_id, run_id=run.id) == deadline
+    resumed = await submit(target={"mode": "continue", "run_id": done["run_id"]},
+                           time_budget={"duration_minutes": 90})
+    assert resumed[-1]["type"] == "done" and resumed[-1]["research_deadline"] == deadline
+    assert resumed[-1]["run_id"] != done["run_id"]
     unbudgeted = await submit()
     assert unbudgeted[-1]["type"] == "done" and not any(ev.get("research_deadline") for ev in unbudgeted)
 

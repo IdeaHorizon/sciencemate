@@ -424,12 +424,11 @@ async def test_interjection_has_the_normal_authorized_orchestrator_tools(tmp_pat
         run_id=child.run_id, node_type="literature", state=child,
     ))
     seen_tools: list[list[str]] = []
+    seen_systems: list[str] = []
 
     class _ToolSpyLLM:
-        call_count = 0
-        seen_systems: list[str] = []
-
         async def chat(self, messages, tools=None, **kw):
+            seen_systems.append(messages[0].content)
             seen_tools.append([t["function"]["name"] for t in (tools or [])])
             return LLMResponse(content="文献那边刚跑完第 4 轮检索。",
                                 tool_calls=[], finish_reason="stop", usage={})
@@ -438,6 +437,7 @@ async def test_interjection_has_the_normal_authorized_orchestrator_tools(tmp_pat
     await chat._handle_interrupt(parent, harness, _ToolSpyLLM(), "进展怎么样？")
 
     assert seen_tools, "待命轮没有发起 LLM 调用"
+    assert all(seen_systems[0].count(item) == 1 for item in [*harness.rules, *harness.guidelines])
     offered = set(seen_tools[0])
     assert {"runtime_control", "discover_tools", "run_node", "query_project_status"} <= offered
     assert {"remote_exec", "remote_file", "remote_job", "search_kb"}.isdisjoint(offered)

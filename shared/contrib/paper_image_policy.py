@@ -32,6 +32,23 @@ _CONFIRMED_SITE_IMAGES = (
     ("fa8963f56f9a6d8dc43d477d7388bf440ac880edd687148e57c87bd767882817", 2525, "website_ui_asset"),  # Book118 app
     ("33e466d09684b108eb6961cc7f343ee10308fe2f481b073b177523c91d9057ab", 15161, "website_ui_asset"),  # XMU social account
     ("74ae9e26f58804ce23ea61c95ac3e428497106c8f57af9f089369d699fbda807", 33509, "website_brand_asset"),  # Contrimetric
+    ("762075d322dd26d6b0a14130a9160f33b44499c3d4194b4c4d2257c142b44054", 9790, "website_brand_asset"),  # Wolters Kluwer
+    ("3b90e3099af18f3134a0139dc2da85567d21106b60e09db3cc3a3d0615a7a744", 13150, "website_brand_asset"),  # OJS / PKP
+    ("db18be81875482fd203eafc1a0e11af615be2783f21d4db0cbb1873b59d5848b", 25800, "website_brand_asset"),  # Optica
+    ("5fa363610f41c511c564e5a81646016bec20555832eb30c5080ba14a4030b451", 20000, "website_brand_asset"),  # OAE
+    ("5592a37482c0d7595a41d0bda86ec0ab5045d581459f747eb86394b8617dc79e", 11910, "website_brand_asset"),  # OMP / PKP
+    ("41f823f275245c5b211c43e6b89056f42c87e803dd6407015d865a246aaedb61", 21182, "website_brand_asset"),  # Zenodo
+    ("d7984ccb2603f12a831d3a936ad0755f33e35cad740f622d07e2d6ed0ee507d7", 1607, "website_brand_asset"),  # SciEngine
+    ("d7ec11be53a6ec6906553bcb7f98d474cc9b92d0996ee660568964fcbe79b106", 688133, "website_brand_asset"),  # IIP Series
+    ("a60c352f37e30967a21096c7263dd35ff8e861371d2afe48d3648d66e240954d", 21269, "website_ui_asset"),  # store search placeholder
+    ("7f56bffa000d510cf176dbe8fc4a64c423072cad13da1dac4b53e94710bb2ce8", 64603, "website_brand_asset"),  # MORS
+    ("92a3c126da1788d1257609f8e9d5113379011bd98c65fcfcce47d5e430e60695", 21969, "website_ui_asset"),  # CC license
+    ("63e92175e3791ef002902548312fdfbbd47d853e496ffc158481f9891e96c47a", 7634, "website_ui_asset"),  # IAHR QR code
+    ("01207cc73a3efb27a4f3090e7e94d02d7a608e4b34ed1d10cda06c9b567b8bbb", 12122, "website_brand_asset"),  # publishing platform
+    ("de5409f3b3e02016679c65c13733c969991d98b4c1a3a5bc19509b22c7915aac", 5964, "website_ui_asset"),  # open access QR banner
+    ("32be0ad1580c55a799072c8b1c371c354e15d4f505c178dcfb9a352dbc4522a6", 11801, "website_brand_asset"),  # Web of Science
+    ("4f11b78f18a8306296d8f1dedc9a80ee7c6971aee8c3ec761546ee8e555ce3c5", 28904, "captcha_or_anti_bot"),  # Anubis illustration
+    ("e0f6abd62d9385ca17a48639618818271a19e94f1db3c41e774e1fe4146445ae", 91118, "website_brand_asset"),  # Electrochemical Society
 )
 KNOWN_UI_IMAGE_HASHES.update({digest: reason for digest, _, reason in _CONFIRMED_SITE_IMAGES})
 _KNOWN_UI_IMAGE_SIZES = frozenset(size for _, size, _ in _CONFIRMED_SITE_IMAGES)
@@ -47,6 +64,12 @@ _KNOWN_SITE_URLS = {
     ("img.book118.com", "/sr1/m00/06/1a/wkh2amaxcxeifgmvaaaj3v1ih_qaacgfwbrxqqaaan1226.png"): "website_ui_asset",
     ("chem.xmu.edu.cn", "/dfiles/11257/images/chemwx.gif"): "website_ui_asset",
     ("www.sciltp.com", "/static/images/cq0f5dvr.png"): "website_brand_asset",
+    ("www.ovid.com", "//images/og_image_white.webp"): "website_brand_asset",
+    ("opg.optica.org", "/images/optica_general_thumbnail.jpg"): "website_brand_asset",
+    ("zenodo.org", "/static/images/zenodo-og.png"): "website_brand_asset",
+    ("files.sciengine.com", "/template/platform/img/sciengine-newlogo.png"): "website_brand_asset",
+    ("iipseries.org", "/img/iip_series.png"): "website_brand_asset",
+    ("events.iahr.org", "/asset/iahr_static/img/erweima.jpg"): "website_ui_asset",
 }
 
 
@@ -85,8 +108,10 @@ def image_url_rejection_reason(url: str, *, paper_doi: str = "") -> str:
         "perfdrive.com", "hcaptcha.com", "recaptcha.net",
     )) or re.search(r"(?:^|[/_.-])(?:captcha|recaptcha|hcaptcha)(?:[/_.-]|$)", path):
         return "captcha_or_anti_bot"
-    if "/cdn-cgi/challenge-platform/" in path:
+    if "/cdn-cgi/challenge-platform/" in path or "/.within.website/x/cmd/anubis/static/img/" in path:
         return "captcha_or_anti_bot"
+    if path.endswith(("/templates/images/ojs_brand.png", "/templates/images/omp_brand.png")):
+        return "website_brand_asset"
     if reason := _KNOWN_SITE_URLS.get((host, path)):
         return reason
     if (host == "arxiv.org" or host.endswith(".arxiv.org")) and (

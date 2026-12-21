@@ -11,12 +11,14 @@ from app.services.harness_imports import harness_module
 
 from app.services.feed.profile import journal_display_name
 
+import hashlib
 import html
 import json
 import os
 import re
 import sqlite3
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,8 +28,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.feed import FeedItem, FeedItemKind, FeedVisibility
+from app.schemas.feed import FeedItemOut
 from app.services.feed import windows
-from app.services.feed.paper_abstract import paper_abstract
+from app.services.feed.paper_abstract import clean_abstract_text, paper_abstract, paper_text
 
 
 def abstract_processing_status(metadata: dict) -> str:
@@ -130,6 +133,130 @@ def _plain_text(value: object) -> str:
     """Remove JATS/HTML wrappers and normalize source line wrapping."""
     without_tags = re.sub(r"<[^>]+>", " ", str(value or ""))
     return " ".join(html.unescape(without_tags).split())
+
+
+_LEGACY_PREVIEW = 1200
+_POSSIBLE_SCRIPT = re.compile(r"(?:^| )[(0-9x+−][0-9x+.−‐\-–/()]{0,12}(?= |$|[):,])")
+
+
+def prepare_paper_text(items: list[FeedItemOut]) -> None:
+    """Prepare the source text on a detached card list before caching or translating."""
+    papers = [item for item in items if item.kind == FeedItemKind.PAPER
+              and not item.extra.get("cnki_local")]
+    restore_catalog_text(papers, literature_papers_root() / "literature_catalog.sqlite3")
+    for item in papers:
+        if not item.summary:
+            continue
+        summary = clean_abstract_text(item.summary)
+        if summary != item.summary:
+            item.summary = summary or None
+            item.abstract_zh = None
+
+
+def restore_catalog_text(items: list[FeedItemOut], catalog: Path) -> None:
+    """Recover previews and flattened titles on response objects before translation.
+
+    Older cards may never be projected again. Read just their keys from the
+    original archive, not the search index (which can itself contain a preview).
+    """
+    pending: dict[str, list[FeedItemOut]] = {}
+    for item in items:
+        if item.kind != FeedItemKind.PAPER:
+            continue
+        if len(item.summary or "") != _LEGACY_PREVIEW and not _POSSIBLE_SCRIPT.search(item.title):
+            continue
+        key = item.extra.get("catalog_key")
+        if (not isinstance(key, str) or item.extra.get("literature_catalog") is not True
+                or item.extra.get("cnki_local")):
+            continue
+        if key.startswith("url:"):
+            if (item.extra.get("doi") or not item.url
+                    or key != "url:" + hashlib.sha256(item.url.encode()).hexdigest()[:32]):
+                continue
+        elif item.extra.get("doi") != key or not re.match(r"^(?:https?://(?:dx\.)?doi\.org/)?10\.\d+/.+", key):
+            continue
+        pending.setdefault(key, []).append(item)
+    if not pending or not catalog.is_file():
+        return
+    from app.services.feed.ingest import extra_with_witness, neutralise_author_written
+    from app.services.harness_imports import ensure_harness_importable
+
+    ensure_harness_importable()
+    try:
+        with closing(sqlite3.connect(catalog.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+            rows = conn.execute(
+                """SELECT doi, json_extract(metadata_json, '$.abstract'),
+                          json_extract(metadata_json, '$.url'), json_extract(metadata_json, '$.title')
+                   FROM papers
+                   WHERE doi IN (SELECT value FROM json_each(?)) AND json_valid(metadata_json)""",
+                (json.dumps(list(pending)),),
+            )
+            for key, raw, url, title in rows:
+                legacy = _plain_text(raw) if isinstance(raw, str) and len(raw) > _LEGACY_PREVIEW else ""
+                old_title = _plain_text(title)[:2000] if isinstance(title, str) else ""
+                for item in pending[key]:
+                    if key.startswith("url:") and (item.url != url or item.title != old_title):
+                        continue
+                    replacements = {}
+                    if old_title and old_title == item.title and re.search(r"<(?:jats:)?(?:sub|sup)>", title, re.I):
+                        formatted = paper_text(title)[:2000]
+                        if formatted and formatted != item.title:
+                            replacements["title"] = formatted
+                    if len(legacy) > _LEGACY_PREVIEW and item.summary == legacy[:_LEGACY_PREVIEW]:
+                        full = paper_abstract(raw)
+                        if full and full != item.summary:
+                            replacements["summary"] = full
+                    if not replacements:
+                        continue
+                    clean, witness = neutralise_author_written(
+                        replacements, via="feed.literature_projection",
+                    )
+                    if "title" in clean:
+                        item.title = clean["title"]
+                        item.title_zh = None
+                    if "summary" in clean:
+                        item.summary = clean["summary"]
+                        item.abstract_zh = None
+                    item.extra = extra_with_witness(item.extra, witness)
+    except sqlite3.Error:
+        # An old, missing or busy archive must not break the rest of the feed.
+        return
+
+
+def _only_lost_characters(previous: str, incoming: str) -> bool:
+    """Reject a damaged copy only if every other character still matches."""
+    if "\ufffd" not in incoming or "\ufffd" in previous:
+        return False
+    pos = 0
+    for char in previous:
+        # A publisher can replace each half of one UTF-16 pair (e.g. 𝜇) separately.
+        if ord(char) > 0xFFFF and incoming.startswith("\ufffd\ufffd", pos):
+            pos += 2
+        elif incoming.startswith((char, "\ufffd"), pos):
+            pos += 1
+        else:
+            return False
+    return pos == len(incoming)
+
+
+def _refresh(item: FeedItem, values: dict, *, filtered_abstract: bool) -> None:
+    from app.services.feed.ingest import extra_with_witness
+    from shared.lib.external_content import WITNESS_FIELD
+
+    previous, incoming = item.summary or "", values["summary"] or ""
+    # Accept revisions (even shorter ones), but not a known preview, a formula
+    # cut off at the comparison sign, or a notice replacing a valid abstract.
+    if previous and values["kind"] == item.kind == FeedItemKind.PAPER:
+        preview = len(previous) > _LEGACY_PREVIEW and incoming == previous[:_LEGACY_PREVIEW].rstrip()
+        unfinished = (incoming.count("$$") % 2 and previous.startswith(incoming + "<")
+                      and previous.count("$$") % 2 == 0)
+        if (preview or unfinished or _only_lost_characters(previous, incoming)
+                or (filtered_abstract and clean_abstract_text(previous))):
+            values = {**values, "summary": previous}
+    for field, value in values.items():
+        if field == "extra":
+            value = extra_with_witness(value, (item.extra or {}).get(WITNESS_FIELD))
+        setattr(item, field, value)
 
 
 def _authors(value: object) -> list[str]:
@@ -344,7 +471,7 @@ async def project_literature_catalog(
         kind = FeedItemKind.NEWS if "web" in routes else FeedItemKind.PAPER
         values = {
             "kind": kind,
-            "title": _plain_text(title)[:2000],
+            "title": (paper_text(title) if kind == FeedItemKind.PAPER else _plain_text(title))[:2000],
             "url": url or None,
             "summary": (
                 paper_abstract(metadata.get("abstract"))
@@ -360,6 +487,7 @@ async def project_literature_catalog(
         # 这是 feed_items 的第二条落库路（#730）：标题、摘要都是外部作者写的，而
         # `_plain_text` 先剥标签再 unescape —— 摘要里的 `&lt;/framework-notice&gt;`
         # 恰好在这一步变成活标签。和 `ingest_items` 过同一道闸，规则只在 ingest 那一处。
+        filtered_abstract = bool(metadata.get("abstract") and not values["summary"])
         values, witness = neutralise_author_written(values, via="feed.literature_projection")
         values["extra"] = extra_with_witness(values["extra"], witness)
         if item is None:
@@ -386,8 +514,7 @@ async def project_literature_catalog(
                     if concurrent is None:
                         raise RuntimeError("Literature feed identity conflict without canonical match")
                     if concurrent.kind == FeedItemKind.PAPER:
-                        for field, value in values.items():
-                            setattr(concurrent, field, value)
+                        _refresh(concurrent, values, filtered_abstract=filtered_abstract)
                     duplicates += 1
                     existing[canonical_key] = concurrent
             else:
@@ -396,8 +523,7 @@ async def project_literature_catalog(
                 existing[canonical_key] = item
                 stored += 1
         else:
-            for field, value in values.items():
-                setattr(item, field, value)
+            _refresh(item, values, filtered_abstract=filtered_abstract)
             duplicates += 1
 
     await db.flush()
