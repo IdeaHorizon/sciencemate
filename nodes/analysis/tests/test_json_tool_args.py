@@ -99,3 +99,12 @@ def test_sanitize_unwraps_save_artifact_capital_basis_in_history() -> None:
     assert fixed == 1
     parsed = json.loads(msg.tool_calls[0]["function"]["arguments"])
     assert parsed["metadata"]["capital_basis"] == ["claim_87ee4b423406"]
+
+
+def test_prose_repair_cannot_override_rejected_tool_arguments():
+    for raw in ('{"text":"\\udcff"}', '{"x":NaN}', '{"x":' + '9' * 5000 + '}', '[]'):
+        msg = LLMMessage(role="assistant", tool_calls=[
+            {"function": {"name": "save_artifact", "arguments": raw}}])
+        assert parse_tool_arguments(raw)[0] == {}
+        assert sanitize_message_tool_calls([msg]) == 0
+        assert msg.tool_calls[0]["function"]["arguments"] == raw

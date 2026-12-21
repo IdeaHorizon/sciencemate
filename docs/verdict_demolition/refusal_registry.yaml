@@ -28,6 +28,9 @@
 #       probe_toolchain / resource_fetch / run_contract / hooks   共 +7
 #
 entries:
+  - file: core/research_followup.py
+    class: B
+    why: 记录调度取舍须有当前委托的待处理子节点回执和非空依据，防止用别的会话或历史意见代替本次决定。
   - file: core/workspace_files.py
     class: C
     why: 文件列表必须用数组传入。
@@ -3057,6 +3060,9 @@ entries:
   - file: nodes/analysis/tools/scientific_assessment.py
     class: B
     why: 持久化 Analysis 选择时核对判定原件，防止并发调用覆盖已采纳版本。
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: B
+    why: 受派核查实验时，最终意见须明确引用待处置的原始派单。正文提及编号或引用其他派单不能代签，临时意见可以保留。
   - file: shared/tools/library/artifacts_extra.py
     class: B
     why: 通用冻结不能替代前瞻检验的完整登记，防止中断后跳过用户修订与既见结果复查。

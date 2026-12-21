@@ -24,6 +24,9 @@ v26 的 1482 轮空转从这三道中间穿过去了：协议全程正常；每�
 任何持久变化。温度不为零的采样几乎不可能连续复读；连续复读 N 轮 = 输入实际上
 没变，模型被困住了。误报率极低，所以它可以停机。
 
+短周期工具循环也属于复读。比较整轮调用的参数和观测值，不把改写的旁白或新调用
+ID 当进展。要求连续多个完整周期，持久状态一变就清空历史。
+
 `stall`（证据）—— 连续多轮没有任何持久变化，但输出在变。这可能是正常的：读
 文献、翻目录、连着想事情，都可以几十轮不落盘。所以它**只提示不停机** ——
 把事实送到模型面前（"你已经 N 轮没有产生任何持久变化"），判断留给模型。
@@ -38,6 +41,7 @@ import hashlib
 import json
 import os
 import zlib
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -209,6 +213,42 @@ def durable_signature(state: Any) -> str:
     return "|".join(parts)
 
 
+# Keep only short periods. A sequence of distinct reads or a single frequently
+# used tool among unrelated calls is not evidence of a cycle.
+_MAX_PERIOD = 4
+
+
+def _tool_step(records: list[dict]) -> tuple[str, str, str]:
+    from .secrets import redact
+
+    calls = [(row["name"], row.get("args")) for row in records]
+    observations = []
+    labels = []
+    for row in records:
+        result = row.get("result")
+        observations.append({k: result[k] for k in (
+            "status", "state", "returncode", "stdout", "stderr", "stdout_tail", "stderr_tail",
+            "content", "output", "progress", "observations", "data", "runtime_ref",
+        ) if k in result} if isinstance(result, dict) else result)
+        args = row.get("args")
+        path = args.get("path") if isinstance(args, dict) else None
+        label = row["name"]
+        if isinstance(path, str) and path:
+            basename = os.path.basename(path.replace("\\", "/"))
+            label += " " + json.dumps(redact(basename)[:80], ensure_ascii=False)
+        labels.append(label)
+
+    def digest(value: Any) -> str:
+        try:
+            data = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError, RecursionError):
+            data = repr(value)
+        return hashlib.sha256(data.encode("utf-8", "replace")).hexdigest()[:16]
+
+    signature = digest(calls)
+    return signature, digest(observations), ", ".join(labels)[:160] + f" [{signature[:8]}]"
+
+
 @dataclass
 class ProgressDecision:
     repeat_streak: int = 0
@@ -216,6 +256,7 @@ class ProgressDecision:
     should_warn: bool = False
     should_abort: bool = False
     diagnosis: str = ""
+    cycle_period: int = 0
 
 
 @dataclass
@@ -241,7 +282,43 @@ class ProgressBreaker:
     repeat_streak: int = 0
     stall_streak: int = 0
 
-    def record(self, state: Any, response: str, *, turn: int = 0) -> ProgressDecision:
+    _steps: deque[tuple[str, str, str]] = field(
+        default_factory=lambda: deque(maxlen=_MAX_PERIOD), init=False)
+    _matches: dict[int, int] = field(default_factory=dict, init=False)
+
+    def _cycle(self, records: list[dict] | None, reset: bool) -> ProgressDecision | None:
+        if reset or not records:
+            self._steps.clear()
+            self._matches.clear()
+        if not records:
+            return None
+        step = _tool_step(records)
+        for period in range(2, len(self._steps) + 1):
+            matches = self._matches.get(period, 0) + 1 if self._steps[-period] == step else 0
+            self._matches[period] = matches
+        self._steps.append(step)
+        for period, matches in self._matches.items():
+            if matches < period or matches % period:
+                continue
+            sequence = list(self._steps)[-period:]
+            if len({row[0] for row in sequence}) < 2:
+                continue  # adjacent replies and independent trials have their own rules
+            cycles = 1 + matches // period
+            abort = self.repeat_abort_at > 0 and cycles >= self.repeat_abort_at
+            warn = self.repeat_warn_at > 0 and cycles == self.repeat_warn_at
+            if abort or warn:
+                calls = " → ".join(row[2] for row in sequence)
+                action = "进展熔断，已停止。" if abort else "请换一种方法，或说明受阻原因。"
+                return ProgressDecision(
+                    cycle_period=period, repeat_streak=cycles, stall_streak=self.stall_streak,
+                    should_warn=not abort, should_abort=abort,
+                    diagnosis=f"以下工具和参数已循环 {cycles} 次，期间没有持久变化。"
+                              f"括号内为调用指纹。{calls}。{action}",
+                )
+        return None
+
+    def record(self, state: Any, response: str, *, turn: int = 0,
+               records: list[dict] | None = None) -> ProgressDecision:
         durable = durable_signature(state)
         moved = self._last_durable is not None and durable != self._last_durable
         first = self._last_durable is None
@@ -259,6 +336,9 @@ class ProgressBreaker:
         else:
             self.repeat_streak = 1 if response == self._last_response else 0
         self._last_response = response
+        cycle = self._cycle(records, moved or first)
+        if cycle is not None:
+            return cycle
 
         should_abort = (self.repeat_abort_at > 0
                         and self.repeat_streak >= self.repeat_abort_at)

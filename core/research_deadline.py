@@ -26,6 +26,33 @@ def closing(state) -> bool:
     return seconds is not None and seconds <= 0
 
 
+def research_window_notice(state):
+    """Share the existing cutoff with the decision maker and the running experiment."""
+    window = getattr(state, "research_deadline", None)
+    if (not window or not window.get("accepted_at") or not window.get("closeout_at")
+            or state.node_type not in {"_orchestrator", "experiment"}):
+        return
+    left = remaining(state)
+    span = (datetime.fromisoformat(window["closeout_at"])
+            - datetime.fromisoformat(window["accepted_at"])).total_seconds()
+    if left <= 0 or left > span / 2:
+        return
+    late = left <= span / 5
+    marker = [window["closeout_at"], late]
+    if state.hook_state.get("_research_window_notice") == marker:
+        return
+    state.hook_state["_research_window_notice"] = marker
+    if window.get("language") == "en":
+        priority = ("Verify and deliver supported results. Keep unresolved explanations provisional." if late else
+                    "Preserve reproducible findings first. Check what the next test would rule out. "
+                    "If parameter changes cannot discriminate, change the test or narrow the claim.")
+        return (f"About {int(left)} seconds of research time remain across the whole assignment. "
+                f"{priority} Respect scope, read-only limits and running jobs.")
+    priority = ("优先核对并交付已成立的结果，未区分的解释保留为假设。" if late else
+                "先保存用户需要的可复算结果。下一项测试能排除什么？仅换参数无法区分时，换检验或收窄主张。")
+    return f"本次研究全流程距预留收尾时间约 {int(left)} 秒。{priority}遵守原委托、只读限制和在途作业。"
+
+
 @asynccontextmanager
 async def wall_window(state, *, until="closeout_at", reserve_seconds=0.0):
     seconds = remaining(state, until=until)

@@ -143,3 +143,19 @@ def test_thresholds_are_configurable(monkeypatch, tmp_path):
     hits = [breaker.record(state, response_signature("x", None), turn=t).should_abort
             for t in range(1, 6)]
     assert any(hits)
+
+
+def test_short_cycle_resets_on_real_progress_or_new_arguments(tmp_path):
+    state = _state(tmp_path)
+    breaker = ProgressBreaker()
+    for i in range(60):
+        state.hook_state["_project_workspace_fingerprint"] = str(i // 7)
+        records = [{"name": f"tool{i % 3}", "args": {"page": 1}}]
+        assert not breaker.record(state, str(i), records=records).should_abort
+    for i in range(60):
+        records = [{"name": f"tool{i % 3}", "args": {"page": i}}]
+        assert not breaker.record(state, str(i), records=records).should_abort
+    for i in range(18):
+        records = [{"name": f"tool{i % 3}", "args": {"page": 1}}]
+        decision = breaker.record(state, str(i), records=records)
+    assert decision.should_abort and decision.repeat_streak == 6

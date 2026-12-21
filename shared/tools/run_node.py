@@ -621,12 +621,20 @@ def _child_delivery_view(state: State, summary: dict, imported: list[dict]) -> t
             path = child_store.abs_path(head) if head else None
         if _automatic_delivery_record(record, summary.get("run_id")):
             artifact = {key: value for key, value in artifact.items()
-                        if key not in {"submitted_observation", "review_opinion"}}
+                        if key not in {"submitted_observation", "review_opinion", "manuscript_evidence"}}
+            if (root and state.node_type == "_orchestrator" and record.get("type") == "manuscript"
+                    and artifact.get("version") == record.get("version")
+                    and artifact.get("content_hash") == record.get("content_hash")):
+                from core.science_evidence import manuscript_evidence
+                pin = {"artifact_id": aid, "version": record["version"], "content_hash": record["content_hash"]}
+                if evidence := manuscript_evidence(state, summary.get("run_id"), record, pin):
+                    artifact["manuscript_evidence"] = evidence
             if record.get("type") == "review_critique":
                 from core.artifact_provenance import true_producer
                 from core.review_revision import native_critique
                 try:
-                    checked, opinion = native_critique(state, aid, record.get("version"))
+                    checked, opinion = native_critique(state, aid, record.get("version"),
+                        allow_project_manuscript=state.node_type == "_orchestrator")
                 except ValueError:
                     pass  # An unbound or other kind of review is still an available artifact.
                 else:
@@ -1216,8 +1224,8 @@ async def _run_node_tool(
             return {"status": "error", "error_code": exc.code, "error": exc.detail,
                     "child_started": False, **exc.facts}
 
-    if state.node_type == "analysis" and node_type in {"experiment", "derivation", "observation"} and "study_comparison" in (node_inputs or {}):
-        from shared.lib.study_comparison import bind_comparison
+    from shared.lib.study_comparison import bind_comparison, is_comparison
+    if is_comparison(state, node_type, node_inputs or {}):
         try:
             node_inputs = {**node_inputs, "study_comparison": bind_comparison(state, node_inputs["study_comparison"])}
         except ValueError as exc:
@@ -1750,9 +1758,19 @@ async def _run_node_tool(
 
     from core import child_dispatch
 
+    # A late result or review belongs to the instructions at launch. Keep its
+    # identity on the native dispatch, outside all model-supplied inputs.
+    study_goal_digest = None
+    if state.node_type == "_orchestrator" and (
+            node_type in {"_reviewer", "writing", "analysis"} or
+            (node_type == "experiment" and not (node_inputs or {}).get("study_comparison"))):
+        from core.study_feedback import available_goal_digest
+        study_goal_digest = available_goal_digest(state)
+
     child_dispatch.prepare(state, {
         "dispatch_id": _dispatch_id,
         "node_type": node_type,
+        **({"study_goal_digest": study_goal_digest} if study_goal_digest else {}),
         "execution": {key: value for key, value in exec_kwargs.items()
                       if key not in {"llm", "parent_state", "state_dir"}},
         "task_id": task_id,
@@ -1837,13 +1855,18 @@ async def _run_child_dispatch(state, node_type, node_inputs, child_harness,
                               dispatch_deviations=None, *, summary=None):
     """Normal execution and recovery share execution, pause and parent bookkeeping."""
     from core.conversation_store import UnconfirmedToolOutcome
+    from shared.lib.study_comparison import is_comparison
 
-    if node_type == "experiment" and (node_inputs or {}).get("formal_test"):
+    formal = node_type == "experiment" and (node_inputs or {}).get("formal_test")
+    if formal or (is_comparison(state, node_type, node_inputs or {}) and state.project_root):
         from core.planned_task_proposal import ProposalPending
         from core.study_feedback import reserve_dispatch
         try:
-            prior = reserve_dispatch(state, exec_kwargs, dispatch_id)
+            prior = reserve_dispatch(state, exec_kwargs, dispatch_id,
+                                     diagnostic=None if formal else node_inputs["study_comparison"])
             if prior is not None and summary is None:
+                if state.node_type == "_orchestrator":
+                    state.hook_state["_study_returned"] = True
                 return {"status": "success" if prior["child_status"] == "completed" else prior["child_status"],
                         "child_status": prior["child_status"], "child_run_id": prior["child_run_id"],
                         "child_node_type": node_type, "study_comparison_result": prior,
@@ -1993,17 +2016,25 @@ def _report_background_done(parent_state: State, node_type: str, summary: dict, 
         a.get("id") for a in (out.get("imported_artifacts") or []) if isinstance(a, dict)
     ]
     _outcome_summary_tail = ""
-    if out.get("redispatch_required") is False or out.get("dispatch_feedback"):
+    outcome = out.get("node_task_outcome")
+    findings = outcome.get("findings") if isinstance(outcome, dict) else None
+    if findings or out.get("redispatch_required") is False or out.get("dispatch_feedback"):
         _bg_receipt = {
             k: out[k]
             for k in ("dispatch_action", "redispatch_required", "artifact_id", "dispatch_feedback", "resume_contract")
             if k in out and out[k] not in (None, "", [])
         }
-        if isinstance(out.get("node_task_outcome"), dict):
-            _bg_receipt.setdefault("outcome", out["node_task_outcome"].get("outcome"))
-        _outcome_summary_tail = (
-            "\n[节点结构化回执] " + json.dumps(_bg_receipt, ensure_ascii=False, default=str)[:4000]
-        )
+        if isinstance(outcome, dict):
+            _bg_receipt = {"outcome": outcome.get("outcome"),
+                           **({"findings": findings} if findings else {}), **_bg_receipt}
+        receipt_text = json.dumps(_bg_receipt, ensure_ascii=False, default=str)
+        if findings and len(receipt_text) > 4000:
+            # Keep the counts and locator intact even with long corrective feedback.
+            brief = {k: v for k, v in findings.items()
+                     if k in ("version", "counts", "detail_ref", "detail_error")}
+            receipt_text = json.dumps({"outcome": outcome.get("outcome"), "findings": brief,
+                                       "incomplete_handoff": True}, ensure_ascii=False)
+        _outcome_summary_tail = "\n[节点结构化回执] " + receipt_text[:4000]
     _inject_to_parent(
         parent_state,
         f"[后台子节点回报] {node_type}[{run_id}] 已结束，status={status}，"
@@ -2029,7 +2060,7 @@ def _report_background_done(parent_state: State, node_type: str, summary: dict, 
             # #1097 第 4 条：后台回报至少要留住 status + effect 摘要，否则
             # "后台跑的"和"前台跑的"在父侧是两种语义。
             "child_obligation_effect": summary.get("child_obligation_effect"),
-            "node_task_outcome": summary.get("node_task_outcome"),
+            "node_task_outcome": out.get("node_task_outcome", summary.get("node_task_outcome")),
             "dispatch_feedback": out.get("dispatch_feedback"),
             "redispatch_required": out.get("redispatch_required"),
             "task_proposals": summary.get("task_proposals"),
@@ -2353,6 +2384,13 @@ def _finish_child(
     saved_result = child_dispatch.finished(state, dispatch_id)
     if saved_result is not None:
         return saved_result
+    # All return paths (foreground, resumed and background) use the same
+    # launch record. A direct call with no host checkpoint cannot grant follow-up.
+    study_goal_digest = None
+    if state.node_type == "_orchestrator" and node_type in {"experiment", "_reviewer", "writing", "analysis"} and dispatch_id:
+        records = (child_dispatch.checkpoint(state) or {}).get("child_dispatches", {})
+        launch = records.get(dispatch_id) or {}
+        study_goal_digest = launch.get("study_goal_digest")
 
     imported = (
         []
@@ -2584,6 +2622,13 @@ def _finish_child(
         observations = [item["submitted_observation"] for item in current_artifacts if item.get("submitted_observation")]
         if observations:
             current_delivery["submitted_observations"] = observations
+        papers = [item["manuscript_evidence"] for item in current_artifacts if item.get("manuscript_evidence")]
+        if papers:
+            current_delivery["manuscript_evidence"] = papers
+            state.append_transcript("manuscript_evidence_checked", papers=papers, child_run_id=summary.get("run_id"))
+            control = getattr(state, "science_goal", None)
+            if control and control.running and node_type == "writing":
+                control.observe(papers, study_goal_digest)
         opinions = [item["review_opinion"] for item in current_artifacts if item.get("review_opinion")]
         if opinions:
             current_delivery["review_opinions"] = opinions
@@ -2623,6 +2668,21 @@ def _finish_child(
         "final_text_preview": summary.get("final_text_preview", "")[:500],
         "child_state_dir": summary.get("state_dir"),
     }
+    if state.node_type == "_orchestrator" and node_type == "_reviewer" and review_critique_id:
+        from shared.lib.scientific_assessments import review_assessment_request
+        # The latest critique must itself be authentic. Never fall back to an
+        # earlier opinion when the actual child returned incomplete work.
+        reviewer = summary.get("run_id")
+        opinion = next((r for r in current_delivery.get("review_opinions", [])
+                        if r["artifact_id"] == review_critique_id), None)
+        sequence = ni.get("review_sequence")
+        if opinion and sequence != "review_only" and study_goal_digest:
+            request = review_assessment_request(state, opinion, reviewer)
+            if (request and request["goal_digest"] == study_goal_digest
+                    and (not ni.get("review_subject") or ni["review_subject"] == request["manuscript"])):
+                out["manuscript_assessment_request"] = request
+                if sequence == "before_revision":
+                    state.hook_state.setdefault("_review_returns", {})[reviewer] = request
     if (node_type == "_reviewer" and task_outcome == "partial"
             and outcome_record.get("reported_by") == "reviewer_before_revision"):
         from shared.lib.scientific_assessments import returned_review_stage
@@ -2644,13 +2704,20 @@ def _finish_child(
             handoff = manuscript_revision_handoff(state, returned_assessment=assessment)
             if handoff:
                 out["manuscript_revision_handoff"] = handoff
-    if (isinstance(node_inputs, dict) and node_inputs.get("study_comparison")
-            and (state.node_type == "analysis" or node_inputs.get("formal_test"))):
+    if ((node_type == "experiment" and state.node_type == "_orchestrator")
+            or (isinstance(node_inputs, dict) and node_inputs.get("study_comparison"))):
         from shared.lib.study_comparison import record_return
         comparison = record_return(state, node_type, node_inputs, summary, dispatch_id,
-                                   set(child_harness.output_types))
+                                   set(child_harness.output_types),
+                                   dispatch_scope=study_goal_digest)
         if comparison:
             out["study_comparison_result"] = comparison
+        elif (state.node_type == "_orchestrator" and node_type == "experiment"
+              and study_goal_digest and summary.get("status") == "blocked"):
+            from core.result_review import resource_review
+            request = resource_review(state, summary.get("run_id"))
+            if request and request["goal_digest"] == study_goal_digest:
+                state.hook_state.setdefault("_review_returns", {})[summary["run_id"]] = request
     if node_type == "analysis" and state.node_type == "writing" and summary.get("scientific_replan_proposal"):
         from shared.lib.scientific_assessments import for_caller
         reference = summary["scientific_replan_proposal"]
@@ -2676,7 +2743,7 @@ def _finish_child(
         if stopped:
             out["stopped_author"] = stopped
     if isinstance(summary.get("node_task_outcome"), dict):
-        out["node_task_outcome"] = summary["node_task_outcome"]
+        out["node_task_outcome"] = _parent_outcome(state, summary, imported)
         for key in (
             "dispatch_action",
             "redispatch_required",
@@ -2726,6 +2793,15 @@ def _finish_child(
         out["task_id"] = task_id
     if autoresolved_note:
         out["framework_autoresolved_inputs"] = autoresolved_note
+    if state.node_type == "_orchestrator" and dispatch_id:
+        from core.research_followup import consider, note_comparison
+        note_comparison(state, out)
+        if (study_goal_digest and node_type in {"analysis", "writing"}
+                and launch.get("execution", {}).get("human_intake_ref") == state.hook_state.get("human_intake_ref")):
+            from core.study_feedback import available_goal_digest
+            if study_goal_digest == available_goal_digest(state):
+                if advice := consider(state, out, node_inputs or {}):
+                    out["research_followup"] = advice
     child_dispatch.finished(state, dispatch_id, out)
     return out
 
@@ -2967,9 +3043,39 @@ def _import_required_outputs(parent_state: State, child_summary: dict, child_har
             )
         existing_ids.add(saved["id"])
         imported.append({"id": saved["id"], "type": rec["type"], "name": name,
+                         **({"child_artifact_id": head.artifact_id}
+                            if saved["id"] != head.artifact_id else {}),
                          "child_status": meta["handoff_child_status"],
                          "task_outcome": meta["handoff_task_outcome"]})
     return imported
+
+
+def _parent_outcome(state: State, summary: dict, imported: list[dict]) -> dict:
+    """A local copy may have a different id. Never point at a sibling's version."""
+    from core.artifact_provenance import true_producer
+    from core.ledger import sha256_text
+
+    outcome = summary["node_task_outcome"]
+    findings = outcome.get("findings")
+    ref = findings.get("detail_ref") if isinstance(findings, dict) else None
+    if not isinstance(ref, dict) or findings.get("version") != 1:
+        return outcome
+    aid = ref.get("artifact_id")
+    if getattr(state, "project_worktree", None) is None:
+        aid = next((a["id"] for a in imported
+                    if a.get("child_artifact_id", a["id"]) == aid), None)
+    report = dict(findings)
+    report.pop("detail_ref")
+    try:
+        record = state.read_artifact(aid) if aid else None
+        if (not record or ref.get("run_id") != summary.get("run_id")
+                or true_producer(record)[1] != ref["run_id"]
+                or sha256_text(record["content"]) != ref.get("content_hash")):
+            raise ValueError
+        report["detail_ref"] = {**ref, "artifact_id": aid, "version": record["version"]}
+    except (OSError, ValueError, TypeError, KeyError):
+        report["detail_error"] = "unavailable_to_parent"
+    return {**outcome, "findings": report}
 
 
 _HANDOFF_FIELDS = (
@@ -2978,12 +3084,13 @@ _HANDOFF_FIELDS = (
     "child_node_type",
     "child_status",
     "can_start_standard_review",
-    "manuscript_revision_handoff",
+    "manuscript_revision_handoff", "manuscript_assessment_request",
     "literature_follow_up",
     "review_started",
     "next_action",
     "stopped_author",
     "study_comparison_result",
+    "research_followup",
     "returned_assessment", "reader_document", "deliverable_receipt",
     "review_stage_handoff",
     "project_replan_handoff",
@@ -3035,7 +3142,7 @@ def _compact_run_node_result(content: str) -> str:
             keep[k] = d[k]
     delivery = d.get("current_delivery")
     if isinstance(delivery, dict):
-        observations = {key: delivery[key] for key in ("submitted_observations", "review_opinions") if delivery.get(key)}
+        observations = {key: delivery[key] for key in ("submitted_observations", "review_opinions", "manuscript_evidence") if delivery.get(key)}
         if observations:
             keep["current_delivery"] = observations
     post_review = d.get("post_node_review")
@@ -3277,7 +3384,8 @@ def _resume_background_dispatch(state, record):
 _DISPATCH_CONSTRAINTS_SCHEMA = {
     "type": "object",
     "description": (
-        "Limits for this assignment and its descendants only. Parent restrictions still apply. "
+        "Limits for the entire assignment and its descendants. Parent restrictions still apply. "
+        "Put phase-specific ordering in the task, including when the next action becomes eligible. "
         "{external_retrieval: bool, external_download: bool, new_experiment_execution: bool, "
         "disallowed_callees: [node_type], allowed_callees: [node_type], reason: str}."
     ),
@@ -3296,9 +3404,15 @@ _DELEGATED_INPUTS_SCHEMA = {
         "review_subject": {"type": "object", "description": "Optionally pin the primary review object to a saved version, including a revised manuscript.",
             "properties": {"artifact_id": {"type": "string"}, "version": {"type": "integer", "minimum": 1},
                            "content_hash": {"type": "string"}}, "required": ["artifact_id", "version", "content_hash"]},
-        "study_comparison": {"type": "object", "description": "Optional for Analysis commissioning a discriminating experiment, observation or derivation. Declare the interpretation-changing observation and limits before dispatch.",
+        "study_comparison": {"type": "object", "description": (
+            "For Analysis or the coordinator commissioning a diagnostic experiment, observation "
+            "or derivation that can change a scientific conclusion. Pin the question, decision "
+            "rule and limits before dispatch. Return to Analysis for interpretation. "
+            "Formal tests use their adopted contract instead."),
             "properties": {"source": {"type": "object", "properties": {"artifact_id": {"type": "string"},
                           "version": {"type": "integer"}, "content_hash": {"type": "string"}}, "required": ["artifact_id"]},
+                          "question_ids": {"type": "array", "items": {"type": "string"},
+                                           "minItems": 1, "maxItems": 128},
                           "decision_rule": {"type": "string"}, "scope_limit": {"type": "string"}},
             "required": ["source", "decision_rule", "scope_limit"]},
         "scientific_assessment_refs": {"type": "array",
@@ -3343,6 +3457,8 @@ _DELEGATED_INPUTS_SCHEMA = {
                              "description": "Select session_request to bind the actual human brief. An optional task is attributed separately to the coordinator. Use material_paths and native assessment references for scientific evidence. Set scope to the document or edit to be delivered."},
             "material_paths": {"type": "array", "items": {"type": "string"},
                                "description": "Optional existing project paths to locate material already available to the author."},
+            "final_review_scope": {"type": "string", "enum": ["full"],
+                                   "description": "Require a whole-paper final read when the assignment calls for it."},
             "requested_outputs": {"type": "array", "items": {"type": "string"},
                                   "description": "The outputs the user actually wants, e.g. source and pdf."},
         },
@@ -3385,6 +3501,10 @@ register_tool(
             fields=(*_HANDOFF_FIELDS, "current_delivery", "post_node_review", "outcome",
                     "do_not_resubmit", "error_code", "error", "final_text_preview"),
             priority_paths=(
+                "/node_task_outcome/outcome",
+                "/node_task_outcome/findings/counts", "/node_task_outcome/findings/detail_ref",
+                "/node_task_outcome/findings/detail_error", "/node_task_outcome/findings/example",
+                "/node_task_outcome/findings/pending",
                 "/literature_follow_up/count", "/literature_follow_up/items/0/source",
                 "/literature_follow_up/items/0/paper", "/literature_follow_up/items/0/page",
                 "/literature_follow_up/items/0/question", "/literature_follow_up/items/0/affected_claim",
@@ -3392,6 +3512,8 @@ register_tool(
                 "/literature_follow_up/items/0/location", "/literature_follow_up/items/0/pointer",
                 "/literature_follow_up/items/0/reason",
                 "/returned_assessment/disposition", "/returned_assessment/direction_choice/action",
+                "/project_replan_handoff", "/returned_assessment/reassesses_project_replan",
+                "/research_followup", "/returned_assessment/direction_choice/distinguishing_evidence",
                 "/returned_assessment/direction_choice/selected_course",
                 "/returned_assessment/direction_choice/decisive_premise",
                 "/returned_assessment/finding", "/returned_assessment/manuscript_implications",

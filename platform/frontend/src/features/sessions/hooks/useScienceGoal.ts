@@ -4,7 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { qk } from "@/lib/query/keys";
 import { pushError } from "@/stores/notification";
 import { updateScienceGoal } from "../api/session-repository";
-import { canManageScienceGoal, type ScienceGoalPatch } from "../lib/science-goal";
+import { canManageScienceGoal, hasSavedMandate, type ScienceGoalPatch } from "../lib/science-goal";
 import type { ResearchSession } from "../types";
 
 export function useScienceGoal(projectId: string, sessionId: string, session?: ResearchSession) {
@@ -13,7 +13,7 @@ export function useScienceGoal(projectId: string, sessionId: string, session?: R
   const mutation = useMutation({
     mutationFn: (patch: ScienceGoalPatch) => updateScienceGoal(projectId, sessionId, patch),
     onSuccess: async (goal) => {
-      // A poll begun before the PATCH may still carry the previous switch position.
+      // A poll begun before the PATCH may still carry the previous control revision.
       await client.cancelQueries({ queryKey, exact: true });
       client.setQueryData<ResearchSession>(queryKey, (current) => {
         if (!current || (current.scienceGoal?.revision ?? 0) > goal.revision) return current;
@@ -24,7 +24,7 @@ export function useScienceGoal(projectId: string, sessionId: string, session?: R
     // A concurrent edit, lease change or lost response also needs a fresh server read.
     onSettled: () => { void client.invalidateQueries({ queryKey, exact: true }); },
   });
-  if (!session?.scienceGoal || session.source !== "canonical") return null;
+  if (session?.source !== "canonical" || !hasSavedMandate(session.scienceGoal)) return null;
   return {
     goal: session.scienceGoal,
     canManage: canManageScienceGoal(session),

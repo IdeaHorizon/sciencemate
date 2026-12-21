@@ -3,7 +3,6 @@
 import { useEffect, useState } from "react";
 import type { DragEvent, ReactNode } from "react";
 import { ChatMessages } from "./ChatMessages";
-import { ChatComposer } from "./ChatComposer";
 import type { ChatMessage, ArtifactLinkContext } from "../types";
 import type { ChatFailurePresentation } from "../lib/chat-error-presentation";
 import { useT } from "@/shared/i18n";
@@ -25,69 +24,31 @@ function ChatFailure({ failure }: { failure: ChatFailurePresentation }) {
 export function ChatPage({
   sessionKey,
   messages,
-  draft,
-  setDraft,
-  onSend,
-  onQueue,
-  stopIntent,
-  draftBlocked,
-  running,
-  queueing,
-  composerQueue,
-  sending,
+  composer,
   artifacts,
   onArtifactClick,
   onConceptClick,
   greeting,
   emptyDescription,
-  placeholder,
   children,
   error,
-  composerContext,
-  composerAttachments,
-  uploadingFiles,
-  composerDisabled,
-  composerDisabledReason,
   renderMessageAction,
   renderMessageAccessory,
   bodyOwnedByAccessory,
-  onStop,
-  stopping,
-  canInterject,
-  onLongPaste,
   onDropFiles,
 }: {
   sessionKey: string;
   messages: ChatMessage[];
-  draft: string;
-  setDraft: (v: string) => void;
-  onSend: () => void;
-  onQueue?: () => void;
-  stopIntent?: boolean;
-  draftBlocked?: boolean;
-  running: boolean;
-  queueing: boolean;
-  composerQueue?: ReactNode;
-  sending?: boolean;
+  composer: ReactNode;
   onConceptClick?: (conceptId: string) => void;
   greeting: string;
   emptyDescription?: string;
-  placeholder: string;
   children?: React.ReactNode;
   error?: ChatFailurePresentation | null;
-  composerContext?: React.ReactNode;
-  composerAttachments?: ReactNode;
-  uploadingFiles?: boolean;
-  composerDisabled?: boolean;
-  composerDisabledReason?: string;
   renderMessageAction?: (message: ChatMessage) => React.ReactNode;
   renderMessageAccessory?: (message: ChatMessage) => React.ReactNode;
   /** 这条消息的正文由它的 accessory 负责画 —— 别再画第二遍。 */
   bodyOwnedByAccessory?: (message: ChatMessage) => boolean;
-  onStop?: () => void;
-  stopping?: boolean;
-  canInterject?: boolean;
-  onLongPaste?: (text: string, selection: { start: number; end: number }) => void;
   onDropFiles?: (files: File[]) => void;
 } & ArtifactLinkContext) {
   const t = useT();
@@ -150,28 +111,7 @@ export function ChatPage({
       </ChatMessages>
       <div className="composer-wrapper">
         {error && <ChatFailure failure={error} />}
-        {composerQueue}
-        <ChatComposer
-          draft={draft}
-          setDraft={setDraft}
-          onSend={onSend}
-          onQueue={onQueue}
-          stopIntent={stopIntent}
-          draftBlocked={draftBlocked}
-          running={running}
-          queueing={queueing}
-          sending={sending}
-          placeholder={placeholder}
-          disabled={composerDisabled}
-          context={composerContext}
-          attachments={composerAttachments}
-          uploadingFiles={uploadingFiles}
-          disabledReason={composerDisabledReason}
-          onStop={onStop}
-          stopping={stopping}
-          canInterject={canInterject}
-          onLongPaste={onLongPaste}
-        />
+        {composer}
       </div>
     </div>
   );

@@ -259,7 +259,7 @@ test("Session composer can actually switch the model, and still links to the sin
   // 「为什么不能发」由后端随局面一起下发（`answer.reason`），前端只渲染。
   // 此前这句是前端自己拼的文案，而它与后端的 `canSend` 各算各的 ——
   // 2026-09-01 两者分叉，用户被锁在"请回答"和一个灰输入框之间 6 小时。
-  assert.match(workspace, /composerDisabledReason=\{[\s\S]{0,200}?inputPlan\.reason/);
+  assert.match(workspace, /disabledReason=\{[\s\S]{0,200}?inputPlan\.reason/);
 });
 
 test("Settings navigation is one-line and keeps one global entry outside Project settings", () => {

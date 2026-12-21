@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
 
@@ -30,6 +31,10 @@ CLOSED = "turn.closed"
 PENDING = "turn.pending"
 STEER = "turn.steer"
 TERMINAL = {s.value for s in STREAM_TERMINAL_RUN_STATUSES}
+
+
+def deadline_expired(deadline: dict | None) -> bool:
+    return bool(deadline and datetime.fromisoformat(deadline["closeout_at"]) <= datetime.now(UTC))
 
 
 class InputTarget(BaseModel):
@@ -214,15 +219,26 @@ async def admit(
         run_id = f"run_{uuid4().hex}"
     else:
         run_id = predecessor or (current.id if current else None)
-    # Bind intake at submission, so enabling later cannot reinterpret queued text.
-    goal = getattr(session, "science_goal", None) or {}
-    continuation = {}
-    if mode == "continue" and route in {"start", "queued"} and goal.get("enabled"):
-        from app.services.science_goals import continuation_context
+    from app.services.science_goals import saved_binding, saved_origin
 
-        continuation = await continuation_context(db, session, predecessor, user)
-        if continuation:
-            deadline = None  # Only the original command may set a research budget.
+    binding = await saved_binding(session)
+    if mode == "continue" and route in {"start", "queued"}:
+        from app.services.local_execution import _recorded_research_deadline
+        from app.services.user_interface import language_for, say
+
+        # The existing command owns the budget even without a legacy goal.
+        origin = await saved_origin(db, session, predecessor, user) if binding else None
+        if origin:
+            binding["originRunId"] = origin
+        else:
+            binding = {}  # An unrelated predecessor cannot resume a saved mandate.
+        deadline = await _recorded_research_deadline(
+            db, tenant_id=session.tenant_id, session_id=session.session_id, run_id=origin or predecessor,
+        )
+        if deadline_expired(deadline):
+            raise HTTPException(409, say({
+                "zh": "原研究时限已到，未追加预算。", "en": "The original research budget expired.",
+            }, language_for(user)))
     command = Command(
         tenant_id=session.tenant_id,
         workspace_id=session.workspace_id,
@@ -235,10 +251,8 @@ async def admit(
         payload={
             "target": wanted,
             "predecessor": predecessor,
-            **({"scienceGoalId": goal["goal_id"], "scienceGoalRevision": goal["revision"]}
-               if goal.get("enabled") else {}),
+            **binding,
             **({"researchDeadline": deadline} if deadline else {}),
-            **continuation,
         },
     )
     if route == "unused":

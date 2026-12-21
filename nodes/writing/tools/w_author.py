@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
 from typing import Any
 
 from core.tool_registry import ToolDefinition, register_tool
-from .w_common import craft, load_genre, paper_dir, worktree_root
-from .w_claims import build_final_claim_targets, read_claim_context, _resolve_source, _source_label
+from .w_common import craft, load_genre, paper_dir
+from .w_claims import build_final_claim_targets as build_final_claim_targets
+from .w_claims import read_claim_context, _resolve_source, _source_label
 
 _GUIDES = {
     "author": "author_workflow", "evidence": "claim_verification",
@@ -115,18 +115,15 @@ async def _read_claim_context(state: Any, **kwargs: Any) -> dict:
 
 async def _consult_scientific_evidence(state, question, evidence_path="", artifact_id="", **_):
     """Analysis can assess a cited result; this is not a general-purpose worker."""
-    from shared.tools.run_node import _run_node_tool
+    from nodes.writing.scientific_consultation import consult, consultation_request
 
     if not isinstance(question, str) or not question.strip() or not (evidence_path or artifact_id):
         return {"status": "error", "error": "Provide a scientific question and its source file or artifact ID. Build/environment work belongs to the manuscript tools."}
-    inputs = {"task": question, "return_artifact": "scientific_assessment"}
-    if evidence_path:
-        try:
-            inputs["evidence_path"] = str(_resolve_source(state, evidence_path))
-        except (OSError, ValueError, TypeError) as exc:
-            return {"status": "error", "error": str(exc)}
-    return await _run_node_tool(state, node_type="analysis", node_inputs=inputs,
-                                forward_artifact_ids=[artifact_id] if artifact_id else [])
+    try:
+        source = _resolve_source(state, evidence_path) if evidence_path else None
+    except (OSError, ValueError, TypeError) as exc:
+        return {"status": "error", "error": str(exc)}
+    return await consult(state, consultation_request(question, evidence_path=source, artifact_id=artifact_id))
 
 
 async def _recover_scientific_evidence(arguments, *, state, tool_call_id):
@@ -136,7 +133,7 @@ async def _recover_scientific_evidence(arguments, *, state, tool_call_id):
 
 register_tool(ToolDefinition(
     name="consult_scientific_evidence",
-    description="Ask Analysis a specific scientific question about an existing result, using its actual evidence_path or artifact_id. Not for installing software, probing TeX, moving files, or drawing figures.",
+    description="Ask Analysis about a specific unresolved scientific question using the actual evidence_path or artifact_id. Use an existing check on the same evidence. For a follow-up, name the missing comparison or discrepancy and why it matters. Not for installing software, probing TeX, moving files, or drawing figures.",
     parameters_schema={"type": "object", "properties": {
         "question": {"type": "string"}, "evidence_path": {"type": "string"}, "artifact_id": {"type": "string"}},
         "required": ["question"]}, allowed_node_types=["writing"], risk_level="medium",

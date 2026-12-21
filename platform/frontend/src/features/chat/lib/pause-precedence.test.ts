@@ -28,8 +28,8 @@ test("pending decision renders before the activity step list", () => {
   // 这里剩下的是**只读记录**卡。排序的理由没变：它说的是"这一轮当时被什么
   // 挡住了"，排在 105 条活动记录之后等于没有。
   const pauseAt = SOURCE.indexOf("<PausedRecord");
-  // 锚定**渲染**那一处 —— 2026-08-17 起时间线先窗口化再渲染（windowedTimeline）
-  const stepsAt = SOURCE.indexOf("windowedTimeline.flatMap");
+  // Check the position of the records in the return tree, not the component definition.
+  const stepsAt = SOURCE.indexOf("<ActivityRecords");
   assert.ok(pauseAt > -1, "HumanInputPrompt 没有被渲染");
   assert.ok(stepsAt > -1, "找不到活动列表的渲染处");
   assert.ok(

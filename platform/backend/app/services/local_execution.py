@@ -1376,7 +1376,7 @@ async def execute_local_turn(
             research_deadline = await _recorded_research_deadline(
                 db, tenant_id=settings.runtime_tenant_id, session_id=session_id, run_id=predecessor,
             )
-    elif admitted_command and admitted_command.payload.get("originRunId"):
+    elif admitted_command and (admitted_command.payload.get("target") or {}).get("mode") == "continue":
         research_deadline = admitted_command.payload.get("researchDeadline")
     elif research_deadline:
         research_deadline = {**research_deadline, "origin_run_id": run_id, "language": language}
@@ -1809,16 +1809,15 @@ async def execute_local_turn(
         if continuation is not None and research_deadline:
             continuation.payload = {**continuation.payload, "researchDeadline": research_deadline}
         if rejoin is None:
+            from app.services.science_goals import saved_binding
+
             command = admitted_command or continuation or await service.create_command(
                 db,
                 context=context,
                 kind="run.answer" if is_answer else "run.start",
                 idempotency_key=f"chat:{conversation.session_id}:{operation_id}",
                 payload={
-                    **({"scienceGoalId": conversation.science_goal["goal_id"],
-                        "scienceGoalRevision": conversation.science_goal["revision"]}
-                       if conversation.science_goal and conversation.science_goal["enabled"]
-                       else {}),
+                    **(await saved_binding(conversation)),
                     **({"reviewPending": review_pending.pause_id}
                        if review_pending else {"message": message}),
                     **({"researchDeadline": research_deadline} if research_deadline else {}),
@@ -1917,27 +1916,28 @@ async def execute_local_turn(
         if research_deadline:
             await on_progress({"event": "research.deadline", "research_deadline": research_deadline})
         from app.services.science_goals import matches_revision, wire_control
+        from app.services.turn_inputs import deadline_expired
 
         goal_control = None
-        science_continuation = bool(continuation and continuation.payload.get("scienceGoalId"))
-        if rejoin is None and (conversation.science_goal or science_continuation):
+        payload = command.payload if command is not None else {}
+        continuing = (payload.get("target") or {}).get("mode") == "continue"
+        saved_goal = continuing and bool(payload.get("originRunId"))
+        science_continuation = bool(continuation and payload.get("scienceGoalId"))
+        if rejoin is None and (continuing or science_continuation) and deadline_expired(research_deadline):
+            return await cancel_superseded()
+        if rejoin is None and (payload.get("scienceGoalId") or saved_goal):
             await db.refresh(conversation, ["science_goal"])
-            if science_continuation and not matches_revision(
-                conversation.science_goal, continuation.payload,
-            ):
-                # A late pause, end or amendment must cancel the old dispatch.
-                # Dropping only its resume bit would send it as a normal task.
-                return await cancel_superseded()
-            payload = admitted_command.payload if admitted_command else {}
-            continuing = (payload.get("target") or {}).get("mode") == "continue"
-            saved_goal = continuing and bool(payload.get("originRunId"))
             bound = matches_revision(conversation.science_goal, payload)
-            if saved_goal and (not bound or not autonomy.unattended):
+            # The queued turn can outlive both its control revision and its budget.
+            # Never downgrade a superseded science continuation to ordinary chat.
+            if (science_continuation or saved_goal) and (
+                not bound or not autonomy.unattended
+            ):
                 return await cancel_superseded()
             goal_control = wire_control(
-                conversation.science_goal, can_continue=autonomy.unattended,
+                conversation.science_goal, can_continue=autonomy.unattended and bound,
                 resume=bool(continuation and continuation.payload.get("scienceGoalResume")),
-                intake=bool(not is_answer and not system_continuation and bound and not continuing),
+                intake=bool(admitted_command and bound and not continuing),
             )
             if saved_goal:
                 goal_control["continue_previous"] = True

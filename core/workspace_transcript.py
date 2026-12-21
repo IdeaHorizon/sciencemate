@@ -25,15 +25,21 @@ _EVENTS = {"workspace_changed", "workspace_checkpoint_requested"}
 _REFERENCE = "workspace_details"
 
 
+def _json_bytes(value: Any) -> bytes:
+    # Filesystem surrogate escapes must round-trip as JSON escapes. Keep real
+    # Unicode unchanged, including the distinction from a literal backslash.
+    return json.dumps(value, ensure_ascii=False, default=str).encode("utf-8", "backslashreplace")
+
+
 def _json_line(record: dict) -> bytes:
-    return (json.dumps(record, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+    return _json_bytes(record) + b"\n"
 
 
 def _list_preview(values: list) -> list:
     preview = []
     size = 0
     for value in values[:50]:
-        size += len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")) + 2
+        size += len(_json_bytes(value)) + 2
         if size > MAX_WORKSPACE_PAGE_BYTES:
             break
         preview.append(value)
@@ -52,7 +58,7 @@ def encode_workspace_record(record: dict[str, Any], transcript_path: Path) -> by
             or len(line) + newline_expansion <= MAX_TRANSCRIPT_RECORD_BYTES):
         return line
     detail = {key: record[key] for key in _FIELDS if key in record}
-    raw = json.dumps(detail, ensure_ascii=False, default=str).encode("utf-8")
+    raw = _json_bytes(detail)
     digest = hashlib.sha256(raw).hexdigest()
     directory = transcript_path.parent / "workspace-records"
     directory.mkdir(parents=True, exist_ok=True)
@@ -85,7 +91,7 @@ def encode_workspace_record(record: dict[str, Any], transcript_path: Path) -> by
     for key, value in detail.items():
         compact[key] = (
             _list_preview(value) if isinstance(value, list)
-            else str(value).encode("utf-8")[:MAX_WORKSPACE_PAGE_BYTES].decode("utf-8", "ignore")
+            else str(value).encode("utf-8", "backslashreplace")[:MAX_WORKSPACE_PAGE_BYTES].decode("utf-8", "ignore")
         )
     compact[_REFERENCE] = {
         "schema_version": 1,

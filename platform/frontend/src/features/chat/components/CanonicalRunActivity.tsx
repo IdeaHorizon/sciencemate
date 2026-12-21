@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -20,7 +20,8 @@ import {
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
 import { useRunEvents } from "@/features/execution/hooks/useRuns";
 import {
-  projectRunActivity,
+  activityForSnapshot,
+  type RunActivityDetail,
   type RunActivityNarration,
   type RunActivityStep,
   type RunActivityTool,
@@ -28,6 +29,7 @@ import {
   type RunActivityWorkspaceChange,
 } from "@/features/execution/lib/run-activity-detail";
 import {
+  type RunTimelineItem,
   buildChildTimeline,
   buildRunTimeline,
   collapseFinishedToolRuns,
@@ -735,191 +737,39 @@ function NodeStatusCard({
   );
 }
 
-export function CanonicalRunActivity({
-  detail,
-  fixtureEvents,
-  loading,
-  error,
-  submitting = false,
-  showStreamingDraft = false,
-  sequenceWindow,
-  interjectionMessageId,
-  turnReplyText,
-  onOpenNodeDetail,
-}: {
-  detail?: RunDetailResponse;
-  /** 演示态（?mode=demo）直接注入的事件流；传入后不发起网络拉取。 */
-  fixtureEvents?: readonly ExecutionEvent[];
-  loading: boolean;
-  error?: unknown;
-  submitting?: boolean;
-  showStreamingDraft?: boolean;
-  /**
-   * 只渲染 (start, end) sequence 窗口内的活动段。同一个 run 会以多个窗口实例
-   * 出现在它经过的每条消息下面（时间穿插），end=null 的尾窗实例负责渲染
-   * run 级的"外壳"（pause/产物/失败横幅/状态行）。不传 = 整个 run 一个实例
-   * （旧行为，standalone 恢复场景仍用它）。
-   */
-  sequenceWindow?: { start: number; end: number | null };
-  /**
-   * 插话锚定模式：只渲染回答这条消息的回执 + 待命轮答复，别的什么都不画
-   * （活动照旧锚在开启这一轮的那条消息下面）。没有它，答复挂进 run 的活动
-   * 窗口，渲染在提问**上面**（2026-08-18 实测）。
-   */
-  interjectionMessageId?: string;
-  /**
-   * 这一轮的回复正文（挂载消息的 text）。调度器收尾那段话走两个通道送达：
-   * 回复契约 → 消息正文；transcript 摄取 → agent.message 叙述事件。单轮 turn
-   * 的正文相同，正式消息可能另附文件和审读状态（见 withoutReplyEcho）。
-   */
-  turnReplyText?: string;
-  /** 点子节点状态卡时打开右栏检查器并定位到该节点。不传则卡片纯展示。 */
-  onOpenNodeDetail?: (target: { nodeType: string; stepId?: string }) => void;
-}) {
-  const t = useT();
-  const lang = useLanguage();
-  const { settings } = useInterfaceSettings();
-  const eventsQuery = useRunEvents(
-    detail?.run.sessionId ?? "",
-    detail?.run.projectId ?? "",
-    detail?.run.id ?? "",
-    Boolean(detail && detail.run.view.phase === "alive" && fixtureEvents === undefined),
-    Boolean(detail && fixtureEvents === undefined),
-  );
-  const activity = useMemo(() => {
-    const interrupted = detail
-      ? (detail.run.view.phase === "interrupted" || detail.run.view.outcome === "failed" || detail.run.view.outcome === "cancelled" || detail.run.view.outcome === "incomplete")
-      : undefined;
-    if (eventsQuery.data) {
-      return projectRunActivity(
-        eventsQuery.data,
-        detail ? (detail.run.view.phase === "interrupted" || detail.run.view.outcome === "failed" || detail.run.view.outcome === "cancelled" || detail.run.view.outcome === "incomplete") : undefined,
-        lang,
-      );
-    }
-    return fixtureEvents ? projectRunActivity(fixtureEvents, interrupted, lang) : undefined;
-  }, [eventsQuery.data, fixtureEvents, detail, lang]);
-
-  // 锚到这条消息的回执/答复（插话槽位）。判据在 saidsAnchoredTo（纯函数，
-  // 拿真实事件页做变异测试）。加载/出错都保持沉默 —— 这个槽位是增强，不该在
-  // 每条插话下面各转一个 spinner。
-  //
-  // #766：插话消息**同时**是 run 的挂载点（它切走自己那段窗口，之后的活动才
-  // 渲染在它下面），所以这个块不能再是早返回 —— 它和窗口活动一起画：先答复，
-  // 后活动。以前它只在"没有 segment 的用户消息"下面出现，而那种消息不存在。
-  const anchored = interjectionMessageId && activity
-    ? saidsAnchoredTo(activity.said, interjectionMessageId)
-    : undefined;
-  const runActive = Boolean(detail && detail.run.view.phase === "alive");
-  const anchoredBlock = anchored && (anchored.replies.length || anchored.receipt)
-    ? (
-      <>
-        {anchored.replies.map((item) => <OrchestratorSaid key={item.id} said={item} />)}
-        {(anchored.receipt?.receipt?.deferred || anchored.receipt?.receipt?.stage === "queued") && <InterjectDeferred />}
-        {anchored.receipt && !anchored.receipt.receipt?.deferred && anchored.receipt.receipt?.stage !== "queued" && runActive && <InterjectThinking />}
-      </>
-    )
-    : null;
-  if (interjectionMessageId && !sequenceWindow) {
-    // 独立槽位（没有窗口实例）：只画锚到这条消息的内容。
-    return anchoredBlock ? <div className="chat-transcript-run">{anchoredBlock}</div> : null;
-  }
-
-  if (loading && !detail) {
-    return (
-      <div className="chat-run-canonical-state" aria-live="polite">
-        <Loader2 className="spin" size={13} aria-hidden />
-        {submitting ? t({ zh: "正在启动这次任务…", en: "Starting your request…" })
-          : t({ zh: "正在加载执行记录…", en: "Loading execution record…" })}
-      </div>
-    );
-  }
-  if (!detail) {
-    return (
-      <div className="chat-run-canonical-state failed" role="alert">
-        <AlertCircle size={13} />{t({ zh: "无法加载执行记录", en: "Could not load the execution record" })}</div>
-    );
-  }
-
-  // 「要人管吗」「干净收尾了吗」：读后端那一次现算，不再按状态词猜。
-  const view = detail.run.view;
-  const attention = view.phase === "interrupted"
-    || Boolean(view.waitingOn && view.waitingOn.kind !== "compute")
-    || (view.outcome !== null && view.outcome !== "ok");
-  const completed = view.outcome === "ok";
-  const hasTools = Boolean(activity?.toolCount);
-  const retryCount = Math.max(detail.run.retryCount, activity?.retryCount ?? 0);
-  // 只收**真正未恢复的失败**。Agent Loop 在正常执行循环中遇到错误并在下一轮
-  // 自行修正的（已完成的节点、或同节点后续已有成功工具调用的），都不属于事故，
-  // 不汇总进主对话的「技术细节」抽屉。所有原始记录仍完整保留在 `?view=execution`。
-  const failedTools = activity ? unrecoveredFailedTools(activity.steps) : [];
-  const failedSteps = activity?.steps.filter((step) => step.status === "failed" && step.tools.length === 0) ?? [];
-  const runAttention = canonicalRunAttention(detail, activity?.primaryFailure, lang);
-  const showFailureDrawer = shouldShowFailureDrawer({
-    view: detail.run.view,
-    hasRunFailureDetail: Boolean(runAttention?.detail),
-  }) && (Boolean(runAttention?.detail) || failedTools.length > 0 || failedSteps.length > 0);
-  const persistedPause = canonicalRunPause(detail);
-  const hasResults = Boolean(activity?.artifacts.length);
-
-  // 窗口化：本实例只渲染 (start, end) 内的活动段。run 级"外壳"（pause/产物/
-  // 失败横幅/状态行）只由尾窗实例（end=null）渲染 —— 它们说的是 run 的现状，
-  // 不属于任何一个历史窗口。
-  const isTailWindow = !sequenceWindow || sequenceWindow.end === null;
-  const inWindow = (sequence: number) =>
-    !sequenceWindow
-    || (sequence > sequenceWindow.start
-      && (sequenceWindow.end === null || sequence < sequenceWindow.end));
-  const windowedSteps = (activity?.steps ?? []).filter((step) => inWindow(step.sequence));
-  // 锚到某条插话的回执/答复在那条消息的槽位里渲染，不占 run 窗口 —— 判据与
-  // 理由在 withoutMessageAnchoredSaids 上（抽成纯函数，才能拿真实事件页做变异测试）。
-  const timeline = activity
-    ? withoutMessageAnchoredSaids(conversationOnly(
-        withoutReplyEcho(buildRunTimeline(activity, detail.run.id), turnReplyText),
-      ))
-    : [];
-  const windowedTimeline = collapseFinishedToolRuns(timeline.filter((item) => inWindow(item.sequence)));
+// The same run can span many interjections. Sort and pair dispatches once
+// per immutable projection, then let each message read its own interval.
+function buildConversation(activity: RunActivityDetail, runId?: string) {
+  const timeline = withoutMessageAnchoredSaids(conversationOnly(buildRunTimeline(activity, runId)));
   const activeNodes = timeline.flatMap((item) => {
     const step = item.kind === "said" ? item.child : item.kind === "child" ? item.step : undefined;
     return step?.status === "running" ? [{ step, sequence: item.sequence }] : [];
   });
+  return { runId, timeline, activeNodes };
+}
 
-  if (sequenceWindow && !isTailWindow && windowedTimeline.length === 0 && windowedSteps.length === 0
-      && !anchoredBlock) {
-    return null;
-  }
-  // eventMismatch / retryCount 不再有对应的可见内容，就别再靠它们把一个
-  // 空壳留在页面上。
-  // 无人值守被降级的那句话：降级（不会自动开始下一次）一直挂在这次执行下面 —— 人会
-  // 奇怪它为什么停了。联网等环境提示只在运行期间显示。
-  const autonomyNotice = activity?.autonomyNotice
-    && (activity.autonomyNotice.kind === "downgraded" || runActive) ? activity.autonomyNotice : undefined;
-  if (completed && activity && !hasTools && !hasResults && !anchoredBlock && !autonomyNotice
-      && windowedTimeline.length === 0) return null;
+const conversations = new WeakMap<RunActivityDetail, ReturnType<typeof buildConversation>>();
 
+function conversationForRun(activity: RunActivityDetail, runId?: string) {
+  const cached = conversations.get(activity);
+  if (cached && cached.runId === runId) return cached;
+  const result = buildConversation(activity, runId);
+  conversations.set(activity, result);
+  return result;
+}
+
+// A transient assistant token only changes the paragraph below these rows.
+const ActivityRecords = memo(function ActivityRecords({
+  activity, windowedSteps, windowedTimeline, onOpenNodeDetail,
+}: {
+  activity?: RunActivityDetail;
+  windowedSteps: RunActivityStep[];
+  windowedTimeline: RunTimelineItem[];
+  onOpenNodeDetail?: (target: { nodeType: string; stepId?: string }) => void;
+}) {
+  const { settings } = useInterfaceSettings();
   return (
-    <div className="chat-transcript-run">
-      {anchoredBlock}
-      {Boolean(error) && <div className="chat-run-detail-state" role="status">
-        {t({ zh: "暂时无法刷新，显示最后一次已知进度。", en: "Cannot refresh right now; showing the last known progress." })}
-      </div>}
-      {isTailWindow && eventsQuery.isLoading && (
-        <div className="chat-run-detail-state"><Loader2 className="spin" size={11} /> {t({ zh: "正在加载执行活动…", en: "Loading activity…" })}</div>
-      )}
-      {isTailWindow && eventsQuery.isError && (
-        <div className="chat-run-detail-state failed" role="alert"><AlertCircle size={11} />{t({ zh: "无法加载执行详情", en: "Could not load execution details" })}</div>
-      )}
-      {/* 等人做决定时，被等的那个东西必须排在最前面。
-          原来它跟在全部活动记录之后 —— E2E 实测一次 run 有 75~105 条记录，
-          决策面板被顶到视野之外好几屏，正常窗口下用户根本看不到还有得选，
-          只看到顶部一个 "Needs input" 就没有下文了。
-          活动日志是**上下文**，决策是**动作**；按时间顺序排会让阻塞性动作
-          永远排在历史后面，正好是反的。 */}
-      {/* 只读记录。**能点的**那张卡不在这里 —— 它由会话级 `answer.via==="pause"`
-          唯一决定（见 sessions/lib/answer-affordance.ts）。这里曾经也画一张
-          可点的，于是"该不该能点"有两个判据，还得靠一个 `hidePausePrompt`
-          把其中一个静音；两个判据分叉时全都不报错。 */}
-      {isTailWindow && persistedPause && <PausedRecord pause={persistedPause.pause} />}
+    <>
       {/* 按发生顺序渲染：一段话，紧跟它引出的那次调用/那个子节点。
           之前叙述全部提到顶上、动作全部折进底下的「Research activity」——
           "它说了要干什么"和"它干了什么"隔了一整屏（wangd 2026-08-13）。 */}
@@ -989,6 +839,187 @@ export function CanonicalRunActivity({
         }
         return [];
       })}
+    </>
+  );
+});
+
+export function CanonicalRunActivity({
+  detail,
+  fixtureEvents,
+  loading,
+  error,
+  submitting = false,
+  showStreamingDraft = false,
+  sequenceWindow,
+  interjectionMessageId,
+  turnReplyText,
+  onOpenNodeDetail,
+}: {
+  detail?: RunDetailResponse;
+  /** 演示态（?mode=demo）直接注入的事件流；传入后不发起网络拉取。 */
+  fixtureEvents?: readonly ExecutionEvent[];
+  loading: boolean;
+  error?: unknown;
+  submitting?: boolean;
+  showStreamingDraft?: boolean;
+  /**
+   * 只渲染 (start, end) sequence 窗口内的活动段。同一个 run 会以多个窗口实例
+   * 出现在它经过的每条消息下面（时间穿插），end=null 的尾窗实例负责渲染
+   * run 级的"外壳"（pause/产物/失败横幅/状态行）。不传 = 整个 run 一个实例
+   * （旧行为，standalone 恢复场景仍用它）。
+   */
+  sequenceWindow?: { start: number; end: number | null };
+  /**
+   * 插话锚定模式：只渲染回答这条消息的回执 + 待命轮答复，别的什么都不画
+   * （活动照旧锚在开启这一轮的那条消息下面）。没有它，答复挂进 run 的活动
+   * 窗口，渲染在提问**上面**（2026-08-18 实测）。
+   */
+  interjectionMessageId?: string;
+  /**
+   * 这一轮的回复正文（挂载消息的 text）。调度器收尾那段话走两个通道送达：
+   * 回复契约 → 消息正文；transcript 摄取 → agent.message 叙述事件。单轮 turn
+   * 的正文相同，正式消息可能另附文件和审读状态（见 withoutReplyEcho）。
+   */
+  turnReplyText?: string;
+  /** 点子节点状态卡时打开右栏检查器并定位到该节点。不传则卡片纯展示。 */
+  onOpenNodeDetail?: (target: { nodeType: string; stepId?: string }) => void;
+}) {
+  const t = useT();
+  const lang = useLanguage();
+  const { settings } = useInterfaceSettings();
+  const eventsQuery = useRunEvents(
+    detail?.run.sessionId ?? "",
+    detail?.run.projectId ?? "",
+    detail?.run.id ?? "",
+    Boolean(detail && detail.run.view.phase === "alive" && fixtureEvents === undefined),
+    Boolean(detail && fixtureEvents === undefined),
+  );
+  const interrupted = detail
+    ? detail.run.view.phase === "interrupted" || detail.run.view.outcome === "failed"
+      || detail.run.view.outcome === "cancelled" || detail.run.view.outcome === "incomplete"
+    : undefined;
+  const events = eventsQuery.data ?? fixtureEvents;
+  const activity = events ? activityForSnapshot(events, interrupted, lang) : undefined;
+  const runId = detail?.run.id;
+  const start = sequenceWindow?.start;
+  const end = sequenceWindow?.end;
+  const { windowedSteps, windowedTimeline, activeNodes, inWindow } = useMemo(() => {
+    const inWindow = (sequence: number) =>
+      start === undefined || (sequence > start && (end == null || sequence < end));
+    const windowedSteps = (activity?.steps ?? []).filter((step) => inWindow(step.sequence));
+    const { timeline, activeNodes } = activity ? conversationForRun(activity, runId) : { timeline: [], activeNodes: [] };
+    // Echo removal only filters narration. Apply it to this message's rows,
+    // before grouping adjacent tools, so other windows never rescan the prose.
+    const windowedTimeline = collapseFinishedToolRuns(
+      withoutReplyEcho(timeline.filter(item => inWindow(item.sequence)), turnReplyText),
+    );
+    return { windowedSteps, windowedTimeline, activeNodes, inWindow };
+  }, [activity, runId, turnReplyText, start, end]);
+
+  // 锚到这条消息的回执/答复（插话槽位）。判据在 saidsAnchoredTo（纯函数，
+  // 拿真实事件页做变异测试）。加载/出错都保持沉默 —— 这个槽位是增强，不该在
+  // 每条插话下面各转一个 spinner。
+  //
+  // #766：插话消息**同时**是 run 的挂载点（它切走自己那段窗口，之后的活动才
+  // 渲染在它下面），所以这个块不能再是早返回 —— 它和窗口活动一起画：先答复，
+  // 后活动。以前它只在"没有 segment 的用户消息"下面出现，而那种消息不存在。
+  const anchored = interjectionMessageId && activity
+    ? saidsAnchoredTo(activity.said, interjectionMessageId)
+    : undefined;
+  const runActive = Boolean(detail && detail.run.view.phase === "alive");
+  const anchoredBlock = anchored && (anchored.replies.length || anchored.receipt)
+    ? (
+      <>
+        {anchored.replies.map((item) => <OrchestratorSaid key={item.id} said={item} />)}
+        {(anchored.receipt?.receipt?.deferred || anchored.receipt?.receipt?.stage === "queued") && <InterjectDeferred />}
+        {anchored.receipt && !anchored.receipt.receipt?.deferred && anchored.receipt.receipt?.stage !== "queued" && runActive && <InterjectThinking />}
+      </>
+    )
+    : null;
+  if (interjectionMessageId && !sequenceWindow) {
+    // 独立槽位（没有窗口实例）：只画锚到这条消息的内容。
+    return anchoredBlock ? <div className="chat-transcript-run">{anchoredBlock}</div> : null;
+  }
+
+  if (loading && !detail) {
+    return (
+      <div className="chat-run-canonical-state" aria-live="polite">
+        <Loader2 className="spin" size={13} aria-hidden />
+        {submitting ? t({ zh: "正在启动这次任务…", en: "Starting your request…" })
+          : t({ zh: "正在加载执行记录…", en: "Loading execution record…" })}
+      </div>
+    );
+  }
+  if (!detail) {
+    return (
+      <div className="chat-run-canonical-state failed" role="alert">
+        <AlertCircle size={13} />{t({ zh: "无法加载执行记录", en: "Could not load the execution record" })}</div>
+    );
+  }
+
+  // 「要人管吗」「干净收尾了吗」：读后端那一次现算，不再按状态词猜。
+  const view = detail.run.view;
+  const attention = view.phase === "interrupted"
+    || Boolean(view.waitingOn && view.waitingOn.kind !== "compute")
+    || (view.outcome !== null && view.outcome !== "ok");
+  const completed = view.outcome === "ok";
+  const hasTools = Boolean(activity?.toolCount);
+  const retryCount = Math.max(detail.run.retryCount, activity?.retryCount ?? 0);
+  // 只收**真正未恢复的失败**。Agent Loop 在正常执行循环中遇到错误并在下一轮
+  // 自行修正的（已完成的节点、或同节点后续已有成功工具调用的），都不属于事故，
+  // 不汇总进主对话的「技术细节」抽屉。所有原始记录仍完整保留在 `?view=execution`。
+  const failedTools = activity ? unrecoveredFailedTools(activity.steps) : [];
+  const failedSteps = activity?.steps.filter((step) => step.status === "failed" && step.tools.length === 0) ?? [];
+  const runAttention = canonicalRunAttention(detail, activity?.primaryFailure, lang);
+  const showFailureDrawer = shouldShowFailureDrawer({
+    view: detail.run.view,
+    hasRunFailureDetail: Boolean(runAttention?.detail),
+  }) && (Boolean(runAttention?.detail) || failedTools.length > 0 || failedSteps.length > 0);
+  const persistedPause = canonicalRunPause(detail);
+  const hasResults = Boolean(activity?.artifacts.length);
+
+  // 窗口化：本实例只渲染 (start, end) 内的活动段。run 级"外壳"（pause/产物/
+  // 失败横幅/状态行）只由尾窗实例（end=null）渲染 —— 它们说的是 run 的现状，
+  // 不属于任何一个历史窗口。
+  const isTailWindow = !sequenceWindow || sequenceWindow.end === null;
+  if (sequenceWindow && !isTailWindow && windowedTimeline.length === 0 && windowedSteps.length === 0
+      && !anchoredBlock) {
+    return null;
+  }
+  // eventMismatch / retryCount 不再有对应的可见内容，就别再靠它们把一个
+  // 空壳留在页面上。
+  // 无人值守被降级的那句话：降级（不会自动开始下一次）一直挂在这次执行下面 —— 人会
+  // 奇怪它为什么停了。联网等环境提示只在运行期间显示。
+  const autonomyNotice = activity?.autonomyNotice
+    && (activity.autonomyNotice.kind === "downgraded" || runActive) ? activity.autonomyNotice : undefined;
+  if (completed && activity && !hasTools && !hasResults && !anchoredBlock && !autonomyNotice
+      && windowedTimeline.length === 0) return null;
+
+  return (
+    <div className="chat-transcript-run">
+      {anchoredBlock}
+      {Boolean(error) && <div className="chat-run-detail-state" role="status">
+        {t({ zh: "暂时无法刷新，显示最后一次已知进度。", en: "Cannot refresh right now; showing the last known progress." })}
+      </div>}
+      {isTailWindow && eventsQuery.isLoading && (
+        <div className="chat-run-detail-state"><Loader2 className="spin" size={11} /> {t({ zh: "正在加载执行活动…", en: "Loading activity…" })}</div>
+      )}
+      {isTailWindow && eventsQuery.isError && (
+        <div className="chat-run-detail-state failed" role="alert"><AlertCircle size={11} />{t({ zh: "无法加载执行详情", en: "Could not load execution details" })}</div>
+      )}
+      {/* 等人做决定时，被等的那个东西必须排在最前面。
+          原来它跟在全部活动记录之后 —— E2E 实测一次 run 有 75~105 条记录，
+          决策面板被顶到视野之外好几屏，正常窗口下用户根本看不到还有得选，
+          只看到顶部一个 "Needs input" 就没有下文了。
+          活动日志是**上下文**，决策是**动作**；按时间顺序排会让阻塞性动作
+          永远排在历史后面，正好是反的。 */}
+      {/* 只读记录。**能点的**那张卡不在这里 —— 它由会话级 `answer.via==="pause"`
+          唯一决定（见 sessions/lib/answer-affordance.ts）。这里曾经也画一张
+          可点的，于是"该不该能点"有两个判据，还得靠一个 `hidePausePrompt`
+          把其中一个静音；两个判据分叉时全都不报错。 */}
+      {isTailWindow && persistedPause && <PausedRecord pause={persistedPause.pause} />}
+      <ActivityRecords activity={activity} windowedSteps={windowedSteps} windowedTimeline={windowedTimeline}
+        onOpenNodeDetail={onOpenNodeDetail} />
       {/* 流式草稿是**最新**的一段话，按时间它排在已经发生的动作之后 ——
           原来它固定在最顶上，越新的内容离视线越远，顺序正好是反的。 */}
       {isTailWindow && showStreamingDraft && eventsQuery.assistantDraft && (

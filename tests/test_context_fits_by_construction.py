@@ -114,7 +114,7 @@ def test_tool_budget_translates_tokens_with_the_ruler_on_duty(monkeypatch):
     from core.harness import NodeHarness, SummarizerConfig
 
     class _Enc:
-        def encode(self, text):
+        def encode_ordinary(self, text):
             return [0] * (2 * len(text))    # 2 token/字：cl100k 对中文的量级
 
     harness = NodeHarness(node_type="literature", max_turns=40, tools=[],

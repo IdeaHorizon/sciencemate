@@ -13,6 +13,7 @@ from typing import Any
 
 from core.context_view import get as context_view
 from core.llm import framework_notice, framework_notice_body
+from core.tool_call_recovery import parse_tool_arguments
 from shared.lib.external_content import frame_payload
 
 _INDEX = "writing_source_read_observations"
@@ -509,8 +510,10 @@ def project_live_source_duplicates(ctx, slot):
             function = call.get("function") or {}
             if canonical_tool_name(function.get("name") or "") != message.name:
                 continue
-            arguments = function.get("arguments") or "{}"
-            arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+            try:
+                arguments = parse_tool_arguments(function.get("arguments"))
+            except ValueError:
+                continue
             receipt = view.entries.get(message.tool_call_id) or {}
             if (receipt.get("key") != canonical_key(message.name, arguments)
                     or receipt.get("content_sha256") != hashlib.sha256(message.content.encode()).hexdigest()):

@@ -1442,10 +1442,13 @@ def _turn_budget_on_turn_start(ctx: HookContext) -> list[LLMMessage] | None:
     读 —— 后者是 yaml 声明值，可能是 0（"由框架决定"），和**实际生效的**上限
     是两个数。同一个问题两个来源，取错那个这条提示就永远算不对。
     """
+    from core.research_deadline import research_window_notice
     from core.turn_budget import budget_notice
 
     note = budget_notice(turn=ctx.turn,
                          max_turns=ctx.state.hook_state.get("_max_turns"))
+    if window := research_window_notice(ctx.state):
+        note = "\n".join(filter(None, (note, window)))
     return [LLMMessage(role="system", content=note)] if note else None
 
 
@@ -1552,6 +1555,11 @@ def _detect_situation(state) -> tuple[str, list[str]]:
                     json.dumps(value[0], ensure_ascii=False) + f"（共 {len(value)} 项，详见原记录）"
                 )
             lines.append(f"- {name}：" + (rendered if len(rendered) <= 400 else "详见该版研究记录"))
+    from core.result_review import later_measurements
+    if new_results := later_measurements(state):
+        lines.append("- 以下测量晚于已登记判断，不能由旧结论代为解释。研究接续时由 Analysis 对照原预测和原始读数，"
+                     "查清支持、冲突与未测项后再使用。仅查进度不派工。"
+                     + "、".join(new_results))
     hypotheses = meta.get("hypotheses")
     for row in hypotheses[:6] if isinstance(hypotheses, list) else []:
         if isinstance(row, dict):
@@ -1639,6 +1647,9 @@ def _situation_overlays(state) -> list[str]:
 def current_situation_notice(state) -> tuple[str, str]:
     situation, lines = _detect_situation(state)
     lines += _situation_overlays(state)
+    from core.study_feedback import pending_study_context
+    if pending := pending_study_context(state):
+        lines.append(pending)
     from shared.lib.scientific_assessments import manuscript_revision_handoff
     if handoff := manuscript_revision_handoff(state):
         lines.append("- 当前委托绑定的稿件与 Analysis 意见：" + json.dumps(

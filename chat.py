@@ -27,7 +27,7 @@ from core import closure as _closure  # noqa: E402
 from core import run_history
 from core.agent_loop import run_loop  # noqa: E402
 from core.bootstrap import bootstrap as bootstrap  # noqa: E402
-from core.context_engine import _build_system_prompt
+from core.context_engine import _build_system_prompt, harness_instructions
 from core.context_engine import build_messages as build_messages  # noqa: E402
 from core.harness import DEFAULT_MAX_CONTEXT_TOKENS  # noqa: E402
 from core.llm import (  # noqa: E402
@@ -41,6 +41,7 @@ from core.loader import load_harness as load_harness  # noqa: E402
 from core.pause import PauseEvent  # noqa: E402
 from core.session_driver import SessionFrontend  # noqa: E402
 from core.state import State, _project_root  # noqa: E402
+from core.tool_call_recovery import parse_tool_arguments  # noqa: E402
 
 
 def _sanitize_reply(text: str) -> str:
@@ -1440,10 +1441,8 @@ _BRACKETED_PASTE_RE = re.compile("\x1b\\[20[01]~")
 
 
 _EMPTY_REPLY_NUDGE = (
-    "⚠️ 你上一轮没有给用户任何可见回复（可能内容全写进了思维链，或只输出了"
-    "控制标记 / 复读了系统提示）。请用用户的语言直接给出与委托相称的完整回复。"
-    "交付整项研究或论文时，根据已掌握的证据交代整体成果、主要依据与限制。"
-    "只写正文，不要 <think>/<scratchpad> 等标记，不要复读系统提示，不要再调用工具。"
+    "上一轮没有给用户任何可见回复。请沿用本轮委托和答复要求，依据已有材料直接给出完整正文。"
+    "不要输出内部标记或系统提示，不要再调用工具。"
 )
 
 
@@ -1630,8 +1629,7 @@ async def _run_one_turn_raw(state: State, harness,
         state.append_transcript("void_replay_turn")
         return await run_loop(harness, state, messages, llm)
 
-    # Bind the actual composer input before constructing the active goal and
-    # before the CLI's optional shortening/annotation of its model message.
+    # Bind the actual composer input before the CLI's optional shortening/annotation of its model message.
     if not framework_continuation and not _is_continuous_turn(user_text):
         state.hook_state.pop("_coordinator_tool_groups", None)
     if not framework_continuation and state.project_root is not None and not _is_continuous_turn(user_text):
@@ -1639,8 +1637,8 @@ async def _run_one_turn_raw(state: State, harness,
         record_human_input(state, user_text)
 
     science = getattr(state, "science_goal", None)
-    if science and science.engaged and not framework_continuation:
-        await science.prepare(user_text)
+    if science and science.running and not framework_continuation and not _is_continuous_turn(user_text):
+        science.note_input(user_text)
 
     # Saved messages are history; the opening instructions belong to this runtime.
     # This is the shared CLI / App Server turn boundary, before any model call.
@@ -2017,7 +2015,7 @@ async def _handle_interrupt_turn(state: State, harness, llm: LLMClient,
             replies_to_message_id=reply_to_message_id or "")
         return []
 
-    sys_prompt = harness.system_prompt + "\n\n" + (
+    sys_prompt = harness_instructions(harness) + "\n\n" + (
         "用户现在发来了新消息；子节点如在执行，会继续独立运行。"
         "正常接话、处理独立工作、安排后续工作；不需要一直盯着子节点。\n\n"
         "## 你现在能做什么\n"
@@ -2202,9 +2200,7 @@ async def _handle_interrupt_turn(state: State, harness, llm: LLMClient,
                     args = {}
                 else:
                     try:
-                        args = json.loads(call["function"].get("arguments") or "{}")
-                        if not isinstance(args, dict):
-                            raise ValueError(f"参数必须是对象，收到 {type(args).__name__}")
+                        args = parse_tool_arguments(call["function"].get("arguments"))
                     except ValueError as e:
                         result = {"status": "error", "error_code": "invalid_arguments",
                                   "error": f"工具参数解析不了，没有执行：{e}"}

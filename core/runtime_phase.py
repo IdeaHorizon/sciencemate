@@ -37,12 +37,37 @@ def _path(state) -> Path:
 
 
 def load(state) -> dict:
+    return _load(_path(state), _owner(state))
+
+
+def parent_subject(child, parent_type: str) -> dict:
+    """Read only the phase bound to this physical child, including on resume."""
+    parent = getattr(child, "parent_run_id", None)
+    dispatch = getattr(child, "parent_dispatch_id", None)
+    if not parent or not dispatch or Path(parent).name != parent or parent in {".", ".."}:
+        return {}
+    root = Path(child.root).parent / parent
+    if root.is_symlink():
+        return {}
+    owner = {**_owner(child), "run_id": parent, "node_type": parent_type}
+    saved = _load(root / "runtime_phases.json", owner, match_parent=True)
+    for phase in saved["phases"].values():
+        record = phase.get("dispatch") or {}
+        if (record.get("dispatch_id") == dispatch and record.get("child_run_id") == child.run_id
+                and phase["intent"].get("node_type") == child.node_type):
+            return phase["intent"]["subject_identity"]
+    return {}
+
+
+def _load(path, owner, *, match_parent=False) -> dict:
     try:
-        saved = json.loads(_path(state).read_text(encoding="utf-8"))
+        saved = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {"schema_version": 1, "owner": _owner(state), "phases": {}}
+        return {"schema_version": 1, "owner": owner, "phases": {}}
+    if match_parent and isinstance(saved, dict) and saved.get("owner") != owner:
+        return {"phases": {}}
     if (not isinstance(saved, dict) or saved.get("schema_version") != 1
-            or saved.get("owner") != _owner(state) or not isinstance(saved.get("phases"), dict)):
+            or saved.get("owner") != owner or not isinstance(saved.get("phases"), dict)):
         raise ValueError("Runtime phase store does not belong to this exact owner")
     for key, phase in saved["phases"].items():
         if (not isinstance(phase, dict) or phase.get("phase_key") != key
@@ -184,9 +209,13 @@ def finish_dispatch(state, dispatch_id, result=None) -> tuple[bool, dict | None]
     return True, record.get("finished")
 
 
-def _validate_subject(state, identity: dict) -> None:
+def _validate_subject(state, identity: dict, *, node_type=None) -> None:
     if not isinstance(identity, dict):
         raise ValueError("Runtime phase requires an exact native subject identity")
+    if identity.keys() & {"study_returns", "review_return", "blocked_run_id"}:
+        from core.result_review import validate_assignment
+        validate_assignment(state, node_type, identity)
+        return
     records = state.artifact_versions(identity.get("artifact_id") or "")
     subject = next((r for r in records if r.get("version") == identity.get("version")), None)
     if (not subject or subject.get("content_hash") != identity.get("content_hash")
@@ -256,7 +285,7 @@ async def dispatch_child(state, *, phase_key: str, request_identity: str, subjec
         check_cancelled(state)
         if _pending_provider(state):
             raise ValueError("Runtime work cannot borrow an outstanding provider exchange")
-        _validate_subject(state, subject_identity)
+        _validate_subject(state, subject_identity, node_type=node_type)
         intent = redact({"request_identity": request_identity, "subject_identity": subject_identity,
             "node_type": node_type, "node_inputs": node_inputs,
             "forward_artifact_ids": forward_artifact_ids or [], "read_only": bool(read_only)})

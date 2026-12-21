@@ -3,6 +3,8 @@
 The accepted task, Experiment events and versioned reports remain authoritative.
 A dispatch checkpoint survives parent message compaction. It pins the return and
 the exact report version, never a user permission or an editable 'passed' flag.
+An exploratory comparison uses this same path, without a formal declaration or
+any ability to release a dependent test.
 """
 from __future__ import annotations
 
@@ -41,29 +43,39 @@ def user_scope(state):
     if session and root and intake_path(root).exists() and not isinstance(intake, dict):
         raise ProposalPending("goal_unavailable", "Restore the original instruction history before formal execution.")
     entries = _session_entries(intake, session)
+    ref = getattr(state, "hook_state", {}).get("human_intake_ref")
+    if ref and not any(all(row[key] == ref.get(key) for key in ("session_id", "index", "text_sha256"))
+                       for row in entries):
+        raise ProposalPending("goal_unavailable", "The current user message cannot be verified.")
     refs = [{key: row[key] for key in ("index", "source", "text_sha256")}
             for row in entries if not _progress_only(row["text"])]
     source = {"project_id": state.project_id, "session_id": session, "requests": refs}
-    path = state.root.parent / "science_goal.json"
-    if path.exists():
-        if path.is_symlink():
-            raise ProposalPending("goal_unavailable", "Unsafe goal checkpoint")
-        try:
-            goal = json.loads(path.read_text(encoding="utf-8"))
-            if goal.get("session_id") != session:
-                raise ValueError("different session")
-            source.update(goal_id=goal["goal_id"], goal=goal.get("goal"),
-                          amendments=goal.get("amendments", []),
-                          followups=[r for r in goal.get("followups", []) if not _progress_only(r["text"])])
-            if goal.get("status") in ("ended", "paused", "blocked", "completed"):
-                source["halted"] = goal["status"]
-        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
-            raise ProposalPending("goal_unavailable", "Cannot verify current user instructions") from exc
+    # Legacy amendments are relevant only while this execution actually owns
+    # the saved mandate. An idle checkpoint cannot grant or withhold authority.
+    from core.science_goal import active_mandate
+    if control := active_mandate(state):
+        if control.halted:
+            raise ProposalPending("study_scope_changed", "The original mandate was suspended.")
+        goal = control.data
+        source.update(goal_id=goal["goal_id"], goal=goal["goal"],
+                      amendments=goal.get("amendments", []),
+                      followups=[r for r in goal.get("followups", []) if not _progress_only(r["text"])])
     return source
 
 
 def goal_digest(state):
     return _digest(user_scope(state))
+
+
+def available_goal_digest(state) -> str | None:
+    """Missing instructions disable automatic follow-up, not ordinary work."""
+    try:
+        scope = user_scope(state)
+        if not (scope["requests"] or scope.get("goal")):
+            return None
+        return _digest(scope)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def goal_sources(state):
@@ -114,6 +126,8 @@ def _all(state):
 
 def _pins_current(state, receipt):
     from core.review_revision import _record
+    if receipt.get("unversioned_artifact_ids"):
+        return False
     for observation in receipt.get("observations", []):
         child = receipt["child_run_id"]
         if not child or Path(child).name != child or child in (".", ".."):
@@ -157,14 +171,46 @@ def study_status(state):
             continue
         valid = _pins_current(state, receipt)
         action = _decision(state, fact)
-        invalidated = action == "continue" and not valid
-        yield {**receipt, "action": action, "assessment": fact.get("assessment"),
+        invalidated = not valid and (action == "continue" or fact.get("diagnostic_was_current"))
+        yield {**receipt, "parent_run_id": fact.get("parent_run_id"),
+               "action": action, "assessment": fact.get("assessment"),
                "decision_history": fact.get("decision_history", []),
                "reason": ("Evidence changed after Analysis review. Reassess the affected claim."
                           if invalidated else receipt["reason"]),
                "evidence_use": (receipt["evidence_use"] if valid and action == "continue" else "diagnostic"),
                "sources_current": valid, "goal_digest": fact["goal_digest"],
                "owed_by": "analysis" if not action or invalidated else None}
+
+
+def pending_study_context(state, rows=None) -> str:
+    """Render one index for the coordinator and Analysis, never page by position."""
+    pending = []
+    rows = [row for row in (study_status(state) if rows is None else rows) if row["owed_by"] == "analysis"]
+    if not rows:
+        return ""
+    scope = available_goal_digest(state)
+    for row in rows:
+        item = {k: row[k] for k in ("dispatch_id", "child_run_id", "question_ids", "conformance",
+                                    "reason", "sources_current", "comparison")}
+        if not scope or row.get("goal_digest") != scope:
+            item["scope"] = "Historical or unbound. Check the current request before reuse."
+        if row.get("comparison_kind") == "diagnostic":
+            item["comparison_kind"] = "diagnostic"
+        else:
+            item.update(comparison_kind="formal", test_id=row["test_id"], task_key=row["task_key"])
+        if row["observations"]:
+            keys = ("counts", "rule", "threshold", "value", "conformance", "reason")
+            item["measurements"] = [{k: obs[k] for k in keys if k in obs}
+                                    for obs in row["observations"]]
+        item["evidence"] = [f'{r["artifact_id"]}@{r["version"]}' for r in row["returned_artifacts"]]
+        pending.append(item)
+    return (
+        "Comparisons awaiting Analysis. Address relevant questions using actual outputs, "
+        "failed predictions, counterevidence and design limits. Valid negative findings count. "
+        "Cite study_dispatch_id in report_scientific_assessment. Include study_action for "
+        "formal tests and omit it for diagnostics. Results marked inferred_after_return have "
+        "no prior commitment. Diagnostics cannot confirm a claim or release another test.\n"
+        + json.dumps(pending, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 
 def _current_prerequisite(state, fact):
@@ -182,7 +228,7 @@ def check_dispatch(state, binding, *, dispatch_id=None):
     if not binding:
         return
     scope = user_scope(state)
-    if scope.get("halted") or _digest(scope) != binding["goal_digest"]:
+    if _digest(scope) != binding["goal_digest"]:
         raise ProposalPending("study_scope_changed", "User scope changed or halted. Reconcile with Analysis before launch.")
     task = binding["task"]
     needed = set(task["depends_on"])
@@ -190,6 +236,8 @@ def check_dispatch(state, binding, *, dispatch_id=None):
     previous = None
     current = dispatch_id or getattr(state, "parent_dispatch_id", None)
     for fact in _all(state):
+        if "diagnostic" in fact:
+            continue
         if fact["declaration"] == binding["declaration"]:
             previous = fact
         if fact["proposal"] == binding["proposal"] and fact["goal_digest"] == binding["goal_digest"]:
@@ -222,14 +270,15 @@ def bind_attempt(state, binding):
     path = _path(state, dispatch)
     with exclusive(path.parent / ".lock"):
         fact = _read(path)
-        if (fact.get("receipt") or fact["task_contract_digest"] != binding["task_contract_digest"]
+        if ("diagnostic" in fact or fact.get("receipt")
+                or fact["task_contract_digest"] != binding["task_contract_digest"]
                 or fact.get("physical_child", state.run_id) != state.run_id):
             raise ProposalPending("study_child_conflict", "Reconcile the original study job before retrying.")
         if not fact.get("physical_child"):
             _save(state, {**fact, "physical_child": state.run_id})
 
 
-def reserve_dispatch(state, identity, dispatch):
+def reserve_dispatch(state, identity, dispatch, *, diagnostic=None):
     """One accepted execution per task. Recovery reuses its original handle."""
     from core.formal_study import formal_binding
     root = _directory(state)
@@ -238,11 +287,21 @@ def reserve_dispatch(state, identity, dispatch):
         path = _path(state, dispatch)
         if path.exists():
             old = _read(path)
-            if (old["task_contract_digest"] != identity.get("task_contract_digest")
-                    or old["task_instance_uuid"] != identity.get("task_instance_uuid")
+            if (old.get("diagnostic") != diagnostic
+                    or old.get("task_contract_digest") != identity.get("task_contract_digest")
+                    or old.get("task_instance_uuid") != identity.get("task_instance_uuid")
+                    or (diagnostic is not None and old["node_type"] != identity["node_type"])
                     or old["parent_run_id"] != state.run_id):
                 raise ProposalPending("study_dispatch_conflict", "The dispatch belongs to another assignment")
             return old.get("receipt")
+        fact = {"dispatch_id": dispatch, "parent_run_id": state.run_id,
+                "started_at": datetime.now(UTC).isoformat()}
+        if diagnostic is not None:
+            _save(state, {**fact, "diagnostic": diagnostic, "node_type": identity["node_type"],
+                          "task_contract_digest": identity.get("task_contract_digest"),
+                          "task_instance_uuid": identity.get("task_instance_uuid"),
+                          "goal_digest": goal_digest(state)})
+            return
         binding = formal_binding(state, identity)
         if not binding:
             raise ProposalPending("study_dispatch_missing", "The adopted study is unavailable")
@@ -250,24 +309,55 @@ def reserve_dispatch(state, identity, dispatch):
         _save(state, {key: binding[key] for key in (
             "task_instance_uuid", "task_contract_digest", "test_id", "goal_digest", "proposal", "prereg",
             "workflow", "declaration")} | {
-                "dispatch_id": dispatch, "parent_run_id": state.run_id,
-                "started_at": datetime.now(UTC).isoformat(), "task_key": binding["task"]["key"],
+                **fact, "task_key": binding["task"]["key"],
                 "question_ids": list(binding["task"]["question_ids"])})
 
 
-def record_return(state, receipt):
+def _formal_result(state, fact, receipt):
+    from core.formal_study import data_digest, formal_binding
+    from nodes.experiment.tools.study_measurement import observations
+
+    binding = None
+    result = dict(conformance="missing", reason="No verified job observation", observations=[])
+    try:
+        binding = formal_binding(state, fact, historical=True)
+        if binding and receipt["child_node_type"] == "experiment":
+            result = observations(state, binding, receipt["child_run_id"], receipt["dispatch_id"])
+    except (ProposalPending, ValueError, OSError, KeyError) as exc:
+        result["reason"] = str(exc)[:300]
+    if binding:
+        contract = binding["execution_contract"]
+        result.update(data_version=contract["data_version"], data_sha256=data_digest(contract),
+                      max_remedies=contract["max_remedies"],
+                      goal_sources=binding.get("goal_sources"))
+    return {**{k: fact[k] for k in (
+        "test_id", "task_key", "task_instance_uuid", "task_contract_digest", "proposal",
+        "workflow", "prereg", "declaration", "question_ids")}, **result}
+
+
+def record_return(state, receipt, *, diagnostic=False, dispatch_scope=None):
     """Called only on the host completion path. Unknown/unbound runs stay exploratory."""
     if not getattr(state, "project_root", None):
         return receipt
     dispatch = receipt["dispatch_id"]
     path = _path(state, dispatch)
-    if not path.exists():
+    inferred = diagnostic and receipt["comparison"].get("inferred_after_return") is True
+    if inferred:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    elif not path.exists():
         return receipt
-    from core.formal_study import formal_binding
-    from nodes.experiment.tools.study_measurement import observations
     with exclusive(path.parent / ".lock"):
-        fact = _read(path)
-        if (fact["parent_run_id"] != state.run_id
+        if inferred and not path.exists():
+            fact = {"dispatch_id": dispatch, "parent_run_id": state.run_id,
+                    "started_at": datetime.now(UTC).isoformat(),
+                    "diagnostic": receipt["comparison"], "node_type": receipt["child_node_type"],
+                    "goal_digest": dispatch_scope}
+        else:
+            fact = _read(path)
+        if (diagnostic != ("diagnostic" in fact)
+                or (diagnostic and (fact["diagnostic"] != receipt["comparison"]
+                                    or fact["node_type"] != receipt["child_node_type"]))
+                or fact["parent_run_id"] != state.run_id
                 or (fact.get("physical_child") and fact["physical_child"] != receipt["child_run_id"])):
             raise ProposalPending("study_dispatch_conflict", "Return does not belong to the selected parent and child")
         if fact.get("receipt"):
@@ -275,30 +365,26 @@ def record_return(state, receipt):
             if any(prior[k] != receipt[k] for k in ("child_run_id", "comparison", "returned_artifacts")):
                 raise ProposalPending("study_return_conflict", "A returned dispatch cannot replace its recorded evidence")
             return prior
-        binding = None
-        result = dict(conformance="missing", reason="No verified job observation", observations=[])
-        try:
-            binding = formal_binding(state, fact, historical=True)
-            if binding and receipt["child_node_type"] == "experiment":
-                result = observations(state, binding, receipt["child_run_id"], dispatch)
-        except (ProposalPending, ValueError, OSError, KeyError) as exc:
-            result["reason"] = str(exc)[:300]
-        if binding:
-            from core.formal_study import data_digest
-            contract = binding["execution_contract"]
-            result.update(data_version=contract["data_version"], data_sha256=data_digest(contract),
-                          max_remedies=contract["max_remedies"], goal_sources=binding.get("goal_sources"))
-        result["returned_at"] = datetime.now(UTC).isoformat()
-        receipt = {**receipt, **{k: fact[k] for k in (
-            "test_id", "task_key", "task_instance_uuid", "task_contract_digest", "proposal",
-            "workflow", "prereg", "declaration", "question_ids")}, **result}
+        if diagnostic:
+            comparison = fact["diagnostic"]
+            result = dict(
+                comparison_kind="diagnostic", test_id=None,
+                task_key=comparison["source"]["artifact_id"],
+                question_ids=comparison.get("question_ids", []),
+                observations=[], conformance="not_applicable",
+                reason=("Unplanned output. Interpret without assuming any prior decision rule."
+                        if inferred else "Exploratory comparison. Assess its rule and limits."),
+            )
+        else:
+            result = _formal_result(state, fact, receipt)
+        receipt = {**receipt, **result, "returned_at": datetime.now(UTC).isoformat()}
         if result.get("input_integrity"):
             receipt.update(conformance="missing")
         elif receipt["child_status"] != "completed":
             detail = result.get("reason") or ""
             receipt.update(conformance="missing",
                            reason=f"Execution did not complete. {detail}"[:350])
-        elif not _pins_current(state, receipt) or receipt["unversioned_artifact_ids"]:
+        elif not _pins_current(state, receipt):
             receipt.update(conformance="missing", reason="Versioned output unavailable or changed")
         receipt["evidence_use"] = "verified_measurement" if receipt["conformance"] == "passed" else "diagnostic"
         fact["receipt"] = receipt
@@ -326,14 +412,18 @@ def resolve_return(state, dispatch):
 
 def validate_action(state, receipts, action, *, provisional, disposition, basis):
     if state.node_type != "analysis":
-        raise ValueError("Only Analysis can interpret a returned formal study.")
+        raise ValueError("Only Analysis can interpret a returned comparison.")
     if not action and provisional:
         return
+    if not action and receipts and all(r.get("comparison_kind") == "diagnostic" for r in receipts):
+        action = "exploratory"
     if provisional or action not in ("continue", "retry", "revise", "exploratory", "stop"):
         raise ValueError("Choose study_action for each formal result, or record a provisional opinion.")
     for receipt in receipts:
         if resolve_return(state, receipt["dispatch_id"]) != receipt:
             raise ValueError("Select a verified return from this project and session.")
+        if receipt.get("comparison_kind") == "diagnostic" and action in {"continue", "retry"}:
+            raise ValueError("A diagnostic comparison cannot release or retry a formal test.")
         if action == "continue" and (receipt["conformance"] != "passed"
                 or not _pins_current(state, receipt) or disposition != "retain"
                 or basis not in ("existing_evidence", "supplemented_evidence")):
@@ -341,6 +431,7 @@ def validate_action(state, receipts, action, *, provisional, disposition, basis)
         if action == "retry" and (receipt.get("exhausted") or receipt.get("unsettled")
                                   or receipt.get("observations") or receipt["conformance"] == "passed"):
             raise ValueError("The registered branch ended. Keep the original result or propose a new test.")
+    return action
 
 
 def commit_action(state, receipts, action, save_report):
@@ -354,6 +445,12 @@ def commit_action(state, receipts, action, save_report):
             if fact.get("receipt") != receipt:
                 raise ValueError("The selected study result changed before the decision.")
             current = _pins_current(state, receipt)
+            if "diagnostic" in fact:
+                if action in {"continue", "retry"}:
+                    raise ValueError("A diagnostic cannot release or retry a formal test.")
+                fact["diagnostic_was_current"] = current
+                facts.append(fact)
+                continue
             if action == "continue" and not current:
                 raise ValueError("The measurement changed before the decision.")
             prior = fact.get("assessment")
@@ -374,11 +471,24 @@ def commit_action(state, receipts, action, save_report):
         pin = {"artifact_id": saved["id"], "version": saved["version"], "content_hash": report["content_hash"]}
         if existing and pin != existing:
             raise ValueError("The pinned Analysis report has changed.")
+        changed = []
         for fact in facts:
+            prior = fact.get("assessment")
+            if prior == pin:
+                # Replaying an old opinion neither closes a newly stale return
+                # nor publishes a duplicate decision.
+                continue
+            if prior and "diagnostic" in fact:
+                # A diagnostic opinion may be corrected. The prior assessment
+                # stays attributable and neither revision authorizes a test.
+                fact.setdefault("decision_history", []).append(
+                    {"assessment": prior, "action": fact["action"],
+                     "reason": "diagnostic_reassessment"})
             fact.update(assessment=pin, action=action)
             if not _decision(state, fact):
                 raise ValueError("The Analysis report no longer verifies against this dispatch.")
-        for fact in facts:
+            changed.append(fact)
+        for fact in changed:
             _save(state, fact)
             state.append_transcript("study_decided", dispatch_id=fact["dispatch_id"],
                                     action=action, assessment_id=saved["id"])
@@ -387,9 +497,18 @@ def commit_action(state, receipts, action, save_report):
 
 def review_bindings(state):
     """Deterministic version and evidence-use facts for the independent reviewer."""
-    return [{key: row.get(key) for key in (
+    keys = (
         "dispatch_id", "test_id", "task_contract_digest", "question_ids", "declaration", "goal_digest",
         "returned_artifacts", "assessment", "action", "decision_history", "sources_current", "evidence_use",
         "goal_sources", "data_version", "data_sha256", "comparison", "max_remedies",
-        "conformance", "reason", "observations", "exhausted", "input_integrity")}
-        for row in study_status(state)]
+        "conformance", "reason", "observations", "exhausted", "input_integrity")
+    # Preserve the exact fingerprints of settled, pre-existing formal tests.
+    result = []
+    for row in study_status(state):
+        binding = {k: row.get(k) for k in keys}
+        if row["owed_by"]:
+            binding["owed_by"] = row["owed_by"]
+        if row.get("comparison_kind"):
+            binding["comparison_kind"] = row["comparison_kind"]
+        result.append(binding)
+    return result

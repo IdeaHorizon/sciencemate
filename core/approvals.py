@@ -23,6 +23,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from core.decision_offer import PAUSE_OFFER_KEY, Answer, Choice, Offer, resolve_answer
+from core.tool_call_recovery import parse_tool_arguments
 from shared.lib import filelock
 from shared.lib.filesystem import io_path
 
@@ -1022,8 +1023,7 @@ async def resume(ctx, answer):
         if call is None:
             raise ApprovalError("Original permission call is missing")
         function = call["function"]
-        arguments = function.get("arguments") or "{}"
-        arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+        arguments = parse_tool_arguments(function.get("arguments"))
         meta = payload.setdefault("metadata", {})
         legacy = ctx.state.hook_state.pop("_highrisk_pending_ask", {})
         if not meta.get("authorization_key"):

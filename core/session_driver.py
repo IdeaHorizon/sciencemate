@@ -334,7 +334,7 @@ async def next_action(
     reason: str,
     allow_child_wait: bool = True,
 ) -> SessionAction:
-    """决定下一轮。活动科学目标在此核验账本并保存评审结论。
+    """决定下一轮。所有委托使用同一套续办规则。
 
     顺序刻意如此（每一步都是事故换来的）：
 
@@ -358,21 +358,16 @@ async def next_action(
         return SessionAction(kind="stop", reason="unconfirmed_tool_outcome")
     if detail := state.hook_state.get("_unattended_stop"):
         return SessionAction(kind="stop", reason="unattended_blocker", extra={"detail": detail})
-    science = getattr(state, "science_goal", None)
-    if science and science.engaged:
-        if not science.running:
-            return SessionAction(kind="stop", reason="science_goal_inactive")
-        if reason not in {"completed", "woken_by_inbox"}:
-            return science.block("本轮执行未正常完成，已停止新派工并保留进度。")
-    else:
-        science = None
+    goal = getattr(state, "science_goal", None)
+    if goal and goal.halted:
+        return SessionAction(kind="stop", reason="science_goal_inactive")
 
     # 0) 有没有东西可续。连续档续的是**已经开始的研究**；项目里还什么都没有时，
     #    研究什么要等用户说 —— 这时续一轮就是替用户开题（2026-10-30 node20：
     #    一句「你好」被续成了三小时的硬碳储钠课题）。不是停机：阶段不动，用户一给
     #    目标、调度器一起节点，下一轮照常续。放在最前面：不该为一个不会发生的
     #    续轮去等后台的 dreaming。判据与 `_continuous_followup` 里的是同一个函数。
-    nothing = None if science else _chat._nothing_to_continue(state)
+    nothing = _chat._nothing_to_continue(state)
     if nothing:
         return SessionAction(kind="stop", reason="no_research_yet",
                              extra={"phase": "running", "detail": nothing})
@@ -398,13 +393,11 @@ async def next_action(
         if not _chat._continuous_running(state):
             return SessionAction(kind="stop", reason="stopped_while_waiting")
 
-    if science:
-        if reason == "woken_by_inbox":
-            if not science.running:
-                return SessionAction(kind="stop", reason="science_goal_inactive")
-            return SessionAction(kind="prompt", reason="science_goal_woken",
-                                 prompt="先处理新的用户要求或范围修订，核对原任务状态后再继续。")
-        return await science.next_action(reply)
+    if goal and goal.halted:
+        return SessionAction(kind="stop", reason="science_goal_inactive")
+    if goal and goal.running and state.hook_state.get("_routed_science_revision") != goal.context_version:
+        return SessionAction(kind="prompt", reason="science_goal_amended",
+                             prompt="原委托有修订，核对用户最新限制后再行动。")
     prompt, delay = _chat._continuous_followup(state, reply, reason=reason)
     if prompt is None:
         # 原来这里只回一个 `followup_declined` —— 一个**不含任何内容**的标签。

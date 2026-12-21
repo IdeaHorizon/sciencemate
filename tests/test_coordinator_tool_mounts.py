@@ -38,6 +38,8 @@ async def test_first_remote_operation_or_single_discovery(tmp_path, monkeypatch,
             assert "task" not in dispatch["required"]
             fields = selection["properties"]
             assert fields["complete_manuscript"]["type"] == "boolean"
+            assert fields["writing_work"]["properties"]["final_review_scope"]["enum"] == ["full"]
+            assert "before_revision" in fields["review_sequence"]["enum"]
             assert fields["material_paths"]["items"]["type"] == "string"
             assert fields["revision_items"]["items"]["required"] == ["location", "check"]
             assert {"edit_target", "artifact_id", "review_target"} <= fields.keys()

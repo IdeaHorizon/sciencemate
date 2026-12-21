@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type SetStateAction } from "react";
+import { createStore, useStore } from "zustand";
 import { X } from "lucide-react";
 import { useLanguage, useT } from "@/shared/i18n";
 import { formatBytes } from "@/shared/format/numbers";
@@ -24,7 +25,9 @@ export function useSeededDraft({
 }) {
   const lang = useLanguage();
   const t = useT();
-  const [editor, setEditor] = useState<Editor>({ scope: null, text: seed ?? "", pastes: [] });
+  // Per mounted workspace, never a global store. Sending, withdrawals and
+  // receipts can edit the draft without subscribing the transcript to typing.
+  const [editor] = useState(() => createStore<Editor>(() => ({ scope: null, text: seed ?? "", pastes: [] })));
   const [preparingDraft, setPreparingDraft] = useState(false);
   const pasteSeq = useRef(0);
   const sending = useRef(false);
@@ -42,16 +45,20 @@ export function useSeededDraft({
     if (hydrated.current === scope) return;
     hydrated.current = scope;
     const saved = scope ? readSessionDraft(scope) : undefined;
-    setEditor({ scope, text: seed ?? "", pastes: [], ...saved });
-  }, [scope, seed]);
+    editor.setState({ scope, text: seed ?? "", pastes: [], ...saved }, true);
+  }, [editor, scope, seed]);
+
   useEffect(() => {
-    if (scope && editor.scope === scope) saveSessionDraft(scope, editor);
+    if (!scope) return;
+    const save = (current: Editor) => {
+      if (current.scope === scope) saveSessionDraft(scope, current);
+    };
+    save(editor.getState());
+    return editor.subscribe(save);
   }, [editor, scope]);
 
-  const draft = editor.scope === scope ? editor : empty;
-  const issue = draftIssue(draft, reviewId);
   const update = (edit: (previous: SessionDraft) => SessionDraft) => {
-    setEditor(previous => previous.scope === scope ? { ...edit(previous), scope } : previous);
+    editor.setState(previous => previous.scope === scope ? { ...edit(previous), scope } : previous, true);
   };
   const setDraft = (value: SetStateAction<string>) => {
     update(previous => {
@@ -79,9 +86,9 @@ export function useSeededDraft({
     }));
   };
 
-  const withPreparedDraft = async (submit: (text: string) => Promise<boolean>) => {
+  const prepare = async (draft: SessionDraft, submit: (text: string) => Promise<boolean>) => {
     // A second keypress can precede React committing the disabled state.
-    if (sending.current || live.current !== scope || issue) return;
+    if (sending.current || live.current !== scope || draftIssue(draft, reviewId)) return;
     sending.current = true;
     if (draft.pastes.length) setPreparingDraft(true);
     try {
@@ -102,6 +109,17 @@ export function useSeededDraft({
       setPreparingDraft(false);
     }
   };
+
+  return { editor, scope, reviewId, setDraft, update, pasteAsFile, preparingDraft, prepare };
+}
+
+// Only the input and a visible question need the text.
+export function useDraftEditor(source: ReturnType<typeof useSeededDraft>) {
+  const { editor, scope, reviewId, setDraft, update, pasteAsFile, preparingDraft, prepare } = source;
+  const t = useT();
+  const draft = useStore(editor, current => current.scope === scope ? current : empty);
+  const issue = draftIssue(draft, reviewId);
+  const withPreparedDraft = (submit: (text: string) => Promise<boolean>) => prepare(draft, submit);
 
   const draftPasteAttachments = draft.pastes.length > 0 && (
     <ul aria-label={t({ zh: "暂存的长文本", en: "Local text attachments" })}>

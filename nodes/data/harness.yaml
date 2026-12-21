@@ -30,6 +30,9 @@ system_prompt: |
   parsers or computations. Preserve failed and unperformed checks as findings;
   they do not prevent saving the original evidence or handing useful files back.
   A dataset is not certified merely because it has a manifest or a reviewer score.
+  If a pattern changes across batches or preprocessing, lead with matched raw
+  and transformed records, including their locations. Identify the smallest
+  check that could separate a processing artifact from a real difference.
 
   For a query, inspection, comparison or read-only check, answer directly with
   the actual observations, existing source paths and limitations. If the caller

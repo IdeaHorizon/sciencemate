@@ -20,6 +20,7 @@ from pathlib import Path
 
 from core.llm import LLMMessage
 from core.state import State
+from core.tool_call_recovery import parse_tool_arguments
 
 
 def write_snapshot(path: Path, payload: dict) -> None:
@@ -30,7 +31,7 @@ def write_snapshot(path: Path, payload: dict) -> None:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as stream:
+    with tmp.open("w", encoding="utf-8", errors="backslashreplace") as stream:
         json.dump(redact(payload), stream, ensure_ascii=False)
         stream.flush()
         os.fsync(stream.fileno())
@@ -289,9 +290,8 @@ async def _reconcile_reentrant_calls(state, messages, *, turn: int):
             definition = tool_registry.get_tool(function.get("name"))
             if definition is None:
                 continue
-            raw = function.get("arguments") or "{}"
-            arguments = json.loads(raw) if isinstance(raw, str) else dict(raw)
             try:
+                arguments = parse_tool_arguments(function.get("arguments"))
                 from core.approvals import recover_result
                 recovery = recover_result(state, call_id, function["name"], arguments)
                 if recovery is None:

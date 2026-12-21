@@ -40,6 +40,7 @@ llama.cpp / SGLang …）对 reasoning-model 的**工具调用 markup** 解析�
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -74,16 +75,50 @@ class ToolCallDialect(Protocol):
         ...
 
 
+def arguments_text(raw: Any) -> str:
+    """Keep malformed calls visible to repair. Only absent or blank means no arguments."""
+    if raw is None:
+        return "{}"
+    if isinstance(raw, str):
+        return raw if raw.strip() else "{}"
+    return json.dumps(raw, ensure_ascii=False)
+
+
+def _check_argument(value: Any, depth: int = 0) -> None:
+    # The JSON decoder can accept deeper trees than subsequent recursive
+    # redaction and schema checks. Bound structure, never strings or file data.
+    if depth > 128:
+        raise ValueError("Tool arguments nested too deeply")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key.encode("utf-8")
+            _check_argument(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _check_argument(item, depth + 1)
+    elif isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Non-finite number in tool arguments")
+
+
+def parse_tool_arguments(raw: Any) -> dict:
+    """One contract for dispatch, history replay and provider serialization."""
+    try:
+        args = json.loads(arguments_text(raw))
+        if not isinstance(args, dict):
+            raise ValueError("Tool arguments must be a JSON object")
+        _check_argument(args)
+        return args
+    except (RecursionError, TypeError) as exc:
+        raise ValueError("Invalid tool argument structure") from exc
+
+
 def _mk_tool_call(index: int, name: str, arguments: dict | str) -> dict:
-    """构造 OpenAI 风格 tool_call dict。id 用确定性值（不引随机，便于测试 + cache）。"""
-    if isinstance(arguments, dict):
-        args_str = json.dumps(arguments, ensure_ascii=False)
-    else:
-        args_str = arguments or "{}"
     return {
         "id": f"recovered_{index}",
         "type": "function",
-        "function": {"name": name, "arguments": args_str},
+        "function": {"name": name, "arguments": arguments_text(arguments)},
     }
 
 
@@ -288,11 +323,7 @@ class DeepSeekNativeDialect:
         for m in _DS_CALL_RE.finditer(content):
             fn_name = m.group(1).strip()
             raw = m.group(2).strip()
-            try:
-                args = json.loads(raw) if raw else {}
-            except (ValueError, TypeError):
-                args = raw          # 塞不进 json 就原样带上，至少工具能看到
-            calls.append(_mk_tool_call(len(calls), fn_name, args))
+            calls.append(_mk_tool_call(len(calls), fn_name, raw))
         if not calls:
             return [], content
         # 移除整个 <｜tool▁calls▁begin｜>…end｜> 外框（含没闭合的残尾）

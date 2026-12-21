@@ -618,6 +618,7 @@ async def execute_node(
                         "parent_dispatch_id": state.parent_dispatch_id,
                         "reconsider_direction": resumed_input_delta.get("reconsider_direction") is True,
                         "return_artifact": resumed_input_delta.get("return_artifact"),
+                        "project_replan_source": resumed_input_delta.get("project_replan_source"),
                     }
             if node_inputs:
                 state.hook_state["node_inputs"] = dict(node_inputs)
@@ -2005,7 +2006,8 @@ async def _prepare_final_summary(
                 summary["returned_assessment"] = {
                     "artifact_id": assessment_id, "version": record["version"], "content_hash": record["content_hash"],
                     "disposition": meta.get("disposition"),
-                    **{key: meta[key] for key in ("finding", "responds_to_message_id", "manuscript_implications")
+                    **{key: meta[key] for key in ("finding", "responds_to_message_id", "manuscript_implications",
+                                                 "study_action", "reassesses_project_replan")
                        if meta.get(key)},
                     **({"author_declared_provisional": True} if meta.get("author_declared_provisional") is True else {}),
                     **({"direction_choice": meta["direction_choice"]} if meta.get("direction_choice") else {}),

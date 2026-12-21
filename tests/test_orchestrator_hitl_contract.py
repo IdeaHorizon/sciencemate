@@ -43,32 +43,18 @@ def test_orchestrator_requires_structured_pause_for_blocking_questions() -> None
     assert "request_human_input 说清选择、推荐与代价" in source
 
 
-def test_orchestrator_keeps_internal_work_out_of_user_visible_content(tmp_path: Path) -> None:
-    state = State.new(node_type="_orchestrator", base_dir=tmp_path)
-    opening = build_messages(load_harness("_orchestrator"), state, {})[0]
-    assert opening.role == "system"
-    prompt = opening.content or ""
-    assert "按用户要求安排详略和格式" in prompt
-    assert "单项问答、进度查询或局部修改" in prompt
-    assert "关键依据和影响判断的限制" in prompt
-    assert "未检出差异不能证明等效" in prompt
-    assert "默认只链接主要交付物和核对依据" in prompt
-    assert "不复述登记状态" in prompt
-    assert "CONTINUOUS_STATUS" not in prompt
-
-
-def test_research_delivery_survives_a_short_continuation_and_summary(tmp_path: Path) -> None:
+def test_orchestrator_separates_evidence_requirements_from_editorial_guidance(tmp_path: Path) -> None:
     state = State.new(node_type="_orchestrator", base_dir=tmp_path)
     harness = load_harness("_orchestrator")
-    prompt = build_messages(harness, state, {})[0].content
-    assert "默认第一句直接回答本轮问题，再用几句话" not in prompt
-    assert "本会话原始委托和后续修订" in prompt
-    assert "稿件写完、研究目标达成与具备投稿条件" in prompt
-    assert "绝对表现和基线" in prompt and "原定检验和事后分析" in prompt
-    assert "同一条件下同时达到" in prompt and "实际执行了要比较的操作" in prompt
-    assert "同版稿件的摘要、方法、主要结果和结论" in prompt
-    assert "审读实际覆盖哪些版本" in prompt and "修订改变了什么" in prompt
-    assert "关键图表位置和实质修订" in harness.summarizer.instruction
+    opening = build_messages(harness, state, {})[0]
+    assert opening.role == "system"
+    assert any("未检出差异不能证明等效" in rule for rule in harness.rules)
+    assert any("标题" in tip for tip in harness.guidelines)
+    assert not any("标题" in rule for rule in harness.rules)
+    manifest = state.hook_state["_startup_injection_manifest"]["system"]
+    assert manifest[:3] == ["system_prompt", "rules", "guidelines"]
+    assert all(opening.content.count(item) == 1 for item in [*harness.rules, *harness.guidelines])
+    assert "CONTINUOUS_STATUS" not in opening.content
 
 
 @pytest.mark.asyncio

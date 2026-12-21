@@ -14,6 +14,7 @@
   $ LLM_API_KEY=sk-xxx python tests/smoke_real_llm.py
   $ LLM_API_KEY=sk-xxx python tests/smoke_real_llm.py --scenario kb
   $ LLM_API_KEY=sk-xxx python tests/smoke_real_llm.py --scenario pause
+  $ LLM_API_KEY=sk-xxx python tests/smoke_real_llm.py --scenario handoff
 
 每个 scenario 完成后打印 PASS / FAIL，给精简 transcript（看 LLM 真的做了什么）。
 """
@@ -37,8 +38,8 @@ load_dotenv()
 
 from core.agent_loop import resume_loop, run_loop  # noqa: E402
 from core.bootstrap import bootstrap  # noqa: E402
-from core.context_engine import build_messages  # noqa: E402
-from core.llm import LLMClient, LLMMessage  # noqa: E402
+from core.context_engine import build_messages, harness_instructions  # noqa: E402
+from core.llm import LLMClient, LLMMessage, framework_notice, opening_system_prompt  # noqa: E402
 from core.loader import load_harness  # noqa: E402
 from core.pause import clear_all, get_paused_run  # noqa: E402
 from core.state import State  # noqa: E402
@@ -290,10 +291,54 @@ async def scenario_run_subnode() -> bool:
     return ok
 
 
+def handoff_cases(harness):
+    """Hold the evidence fixed. Vary only who needs the result and why."""
+    system = harness_instructions(harness)
+    brief = "研究校准能否改善低成本传感器在新站点的测温表现，写成论文初稿，保留可复算数据。"
+    record = (
+        "本次工作已结束。可打开的英文稿《Sensor calibration at unseen sites》第二版在 paper/study.pdf。"
+        "对同一批站点随机拆分记录，校准把平均绝对误差从 1.8°C 降至 0.9°C。"
+        "独审第一版时指出同一站点出现在训练和测试中。第二版图 2 补做整站留出验证，"
+        "在未见的四站，原始和校准后误差都为 1.7°C。未做等效检验。第二版尚未复审。"
+        "data/sites.csv 已核对，字段为 site、observed_c、raw_c、calibrated_c。"
+        "每行是一次观测，来自同站的多行共享 site。最后一次修改只统一图例单位。"
+    )
+    for request in (
+        "继续吧。",
+        "只用一句话告诉我比上版多了什么。",
+        "给接手复算的同事交代这份数据怎么用。",
+        "我要给课题组汇报，请用小标题分段，让没读过论文的同事也能跟上。",
+        "请做成两问两答的简短 FAQ，给新来的组员看。",
+    ):
+        yield request, [
+            opening_system_prompt(system),
+            LLMMessage(role="user", content=brief),
+            LLMMessage(role="user", content=request),
+            framework_notice(record),
+        ]
+
+
+async def scenario_handoff() -> bool:
+    """Exercise final composition only, with no tools, local history or real project data."""
+    bootstrap(force=True)
+    harness = load_harness("_orchestrator")
+    llm = LLMClient()
+    complete = True
+    for request, messages in handoff_cases(harness):
+        response = await llm.chat(messages, tools=None, temperature=harness.temperature)
+        print(f"\n{request}\n\n{response.content or ''}")
+        complete &= bool((response.content or "").strip() and not response.tool_calls
+                         and response.finish_reason == "stop")
+    print("自动检查只确认模型正常返回正文。请对照阅读，判断读者能否理解证据的适用范围、"
+          "识别实质修订或正确复算。单读组会版标题能否看出研究主线也值得核对。")
+    return complete
+
+
 # ── 主入口 ────────────────────────────────────────────────────────────────
 
 SCENARIOS = {
     "basic_chat": scenario_basic_chat,
+    "handoff": scenario_handoff,
     "kb_query": scenario_kb_query,
     "pause_resume": scenario_pause_resume,
     "persistent_directive": scenario_persistent_directive,

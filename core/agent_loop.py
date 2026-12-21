@@ -54,6 +54,7 @@ from .pause import (
     register_pause,
 )
 from .state import State
+from .tool_call_recovery import parse_tool_arguments
 
 log = logging.getLogger("agent_loop")
 
@@ -306,10 +307,9 @@ async def _pre_execute_safe_prefix(
     _seen_keys: set[str] = set()
     for call in tool_calls:
         name = call["function"]["name"]
-        raw = call["function"].get("arguments") or "{}"
         try:
-            args = json.loads(raw) if isinstance(raw, str) else dict(raw)
-        except (json.JSONDecodeError, TypeError):
+            args = parse_tool_arguments(call["function"].get("arguments"))
+        except ValueError:
             break                       # 崩坏 args：主循环的修复路径处理
         if name not in harness.tools or not _replayable(name):
             break                       # 第一个不安全调用，前缀到此为止
@@ -408,6 +408,7 @@ TERMINAL_SUSPENDED = "suspended"
 #: 不改字节 —— 但 kind 说真话（cancelled）。
 _TERMINAL_CAUSES: dict[str, tuple[str, str]] = {
     "model_finished":          (TERMINAL_STOP, "completed"),
+    "research_unresolved":     (TERMINAL_STOP, "incomplete"),
     "research_deadline":       (TERMINAL_STOP, "incomplete"),
     "delegation_recalled":     (TERMINAL_STOP, "incomplete"),
     "hook_terminal_completed": (TERMINAL_STOP, "completed"),
@@ -696,8 +697,7 @@ def _acknowledged_work_yield(state, messages, names, *, start_turn, result_flag=
             return None
         try:
             value = json.loads(result_message.content)
-            args = call["function"].get("arguments") or "{}"
-            args = json.loads(args) if isinstance(args, str) else args
+            args = parse_tool_arguments(call["function"].get("arguments"))
         except (ValueError, TypeError):
             return None
         if tool_result_is_unconfirmed(value) or (isinstance(value, dict) and value.get("status") == "pause"):
@@ -918,6 +918,7 @@ async def _run_loop_body(
         messages=[msg_to_jsonable(m) for m in messages])
 
     from core.completion_driver import turn_offset
+    from core.blockers import delegated_blocker
 
     def apply_direction(turn):
         decision = supervision.pending(state)
@@ -996,6 +997,13 @@ async def _run_loop_body(
 
         await wait_for_interjection(state)
 
+        if state.node_type == "_orchestrator" and (state.hook_state.get("_study_returned")
+                                                   or state.hook_state.get("_review_returns")):
+            from core.result_review import hand_back
+            paused = await hand_back(state, harness, messages, llm, turn)
+            if paused is not None:
+                return paused
+
         # A restart must reattach the selected physical job before another
         # model turn. Submission and ordinary status queries remain nonblocking.
         from core import job_wait
@@ -1052,6 +1060,12 @@ async def _run_loop_body(
         # Recovery may have reattached an interrupted wait with an outstanding directive.
         if final_result := apply_direction(turn):
             break
+
+        if blocked := delegated_blocker(state):
+            state.append_transcript("prerequisite_unavailable", blocker_id=blocked["blocker_id"])
+            return LoopResult(final_text=blocked["summary"], turns=turn - 1, max_turns=_max_turns,
+                              tool_calls=all_tool_calls, messages=messages, status="incomplete",
+                              terminal_cause="unattended_blocker")
 
         # ── (-0.5) 外部 injected_messages 注入 ────────────────────────
         # 写法：上层 / 主 harness 用 `inject_into_node` 工具往本 run 的
@@ -1712,6 +1726,21 @@ async def _run_loop_body(
                         terminal_cause="memory_output_violation")
                     break
 
+            if coordinator and final_text.strip() and state.hook_state.get("_research_followup"):
+                from core.research_followup import before_finish
+                if notice := before_finish(state):
+                    if notice == "incomplete" or turn >= _max_turns:
+                        detail = "关键研究问题或交付核验尚未完成，本次仅交付阶段结果。"
+                        state.hook_state["_unattended_stop"] = detail
+                        final_result = LoopResult(
+                            max_turns=_max_turns, final_text=detail + "\n\n" + final_text, turns=turn,
+                            tool_calls=all_tool_calls, messages=messages, status="incomplete",
+                            terminal_cause="research_unresolved")
+                        break
+                    _inject_notice(state, messages, turn=turn, source="research_followup", text=notice)
+                    state.append_transcript("turn_transition", turn=turn, reason="research_followup")
+                    continue
+
             # ── 收尾闸（v2.1）─────────────────────────────────────────────
             # 节点声明的强制自检必须**真的跑过**才准收尾。实测（E2E 2026-08-07）：
             # hypothesis 的 prompt 里"结束前必须 validate_analysis_outputs()"
@@ -1906,11 +1935,11 @@ async def _run_loop_body(
             from core.naming import canonical_tool_name
 
             tool_name = canonical_tool_name(call["function"]["name"])
-            raw_args = call["function"].get("arguments") or "{}"
+            raw_args = call["function"].get("arguments")
             reused_read_content = None
             try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except json.JSONDecodeError as e:
+                args = parse_tool_arguments(raw_args)
+            except ValueError as e:
                 # issue #184：args JSON 崩坏是一条**独立**的 provider 协议故障路径
                 # （tool_call 结构上存在、但参数反序列化失败）。实测：glm 干完 14
                 # 轮审稿、编好 7.7KB critique，最后 save_artifact 的 args JSON 非法
@@ -1995,7 +2024,12 @@ async def _run_loop_body(
             # 合法；resume 时把这条的 content 替换成 user 的真实回答）。
             # 先算：事件和 messages 必须共用同一份序列化（#734 —— 记的就是
             # append 的那份，不是另一次近似）。
-            _tool_content = reused_read_content if reused_read_content is not None else json.dumps(result, ensure_ascii=False, default=str)
+            receipt = LLMMessage(
+                role="tool", tool_call_id=call["id"], name=tool_name,
+                content=(reused_read_content if reused_read_content is not None
+                         else json.dumps(result, ensure_ascii=False, default=str)),
+            )
+            _tool_content = receipt.content
             state.append_transcript(
                 "tool_result", turn=turn, name=tool_name, result_preview=_brief(result),
                 tool_call_id=call["id"], content=_tool_content,
@@ -2016,12 +2050,7 @@ async def _run_loop_body(
                     recovered_action |= bool(new_evidence) and not repeats
                 elif len(result) > 1:
                     recovered_action = True
-            messages.append(LLMMessage(
-                role="tool",
-                tool_call_id=call["id"],
-                name=tool_name,
-                content=_tool_content,
-            ))
+            messages.append(receipt)
             # 登记进工作集：原文落 run log（权威、永不编辑），同 key 的旧副本
             # **立刻**变墓碑。所以"读一百次"和"读一次"占一样的 context ——
             # 控体积不再需要任何"惩罚重复"的机制。
@@ -2189,13 +2218,14 @@ async def _run_loop_body(
             # Repetitions and seeded controls may deliberately have the same code.
             # Different observed results constitute different scientific observations.
             action += ":" + calculation["console_sha256"]
-        _progress = progress.record(state, action, turn=turn)
+        _progress = progress.record(state, action, turn=turn, records=ctx.tool_call_records)
         if _progress.should_abort:
             if calculation:
                 state.hook_state["interrupted_calculation_receipt"] = calculation
             state.append_transcript(
                 "progress_circuit_break", turn=turn, repeat_streak=_progress.repeat_streak,
-                stall_streak=_progress.stall_streak, **({"completed_calculation": calculation} if calculation else {}))
+                stall_streak=_progress.stall_streak, cycle_period=_progress.cycle_period,
+                **({"completed_calculation": calculation} if calculation else {}))
             diagnosis = _progress.diagnosis
             if calculation:
                 diagnosis += (f" The last successful console output belongs to run {state.run_id}, "
@@ -2213,7 +2243,7 @@ async def _run_loop_body(
         first_duplicate = (calculation and progress.repeat_warn_at > 0 and _progress.stall_streak
                            and _progress.repeat_streak == 1)
         if _progress.should_warn or first_duplicate:
-            repeated = calculation and _progress.repeat_streak > 0
+            repeated = calculation and _progress.repeat_streak > 0 and not _progress.cycle_period
             text = (calculation_reminder(calculation, reviewer=state.node_type == "_reviewer")
                     if repeated else _progress.diagnosis)
             _inject_notice(state, messages, turn=turn, source="progress_breaker_warn", text=text)
@@ -2574,8 +2604,7 @@ def _hook_terminal_result(harness, state, messages, turn, tool_calls):
 
 async def _finish_approved_tool_turn(harness, state, messages, call, result, *, turn, execution_id):
     """Finish the suspended tool turn through the same owner hooks as a new call."""
-    raw = call["function"].get("arguments") or "{}"
-    arguments = json.loads(raw) if isinstance(raw, str) else raw
+    arguments = parse_tool_arguments(call["function"].get("arguments"))
     row = {"name": call["function"]["name"], "args": arguments, "result": result,
            "execution_id": f"approval:{execution_id}"}
     context = loop_hooks.HookContext(harness=harness, state=state, messages=messages,

@@ -474,85 +474,6 @@ def test_nudge_only_injects_and_never_touches_the_blocker_result(tmp_path):
     assert json.dumps(record, ensure_ascii=False, sort_keys=True) == before
 
 
-# ══════════════════════════════════════════════════════════════════════════
-# platform_limit_ask_nudge —— 撞上平台限制时请求拆墙，而不是改设计/停车
-# ══════════════════════════════════════════════════════════════════════════
-
-
-def _rec(name: str, result) -> dict:
-    return {"name": name, "args": {}, "result": result}
-
-
-def _limit(state, records, turn: int = 5):
-    ctx = SimpleNamespace(state=state, turn=turn, tool_call_records=records)
-    return hooks._platform_limit_nudge_on_turn_end(ctx)
-
-
-# ── 零注入分支（不触发就一个字都不花）────────────────────────────────────
-
-
-def test_no_tool_calls_injects_nothing(tmp_path):
-    assert _limit(_state(tmp_path), []) is None
-
-
-def test_successful_results_never_trigger(tmp_path):
-    """成功路径零成本 —— 哪怕返回里出现了这些词。"""
-    state = _state(tmp_path)
-    for result in (
-        {"status": "success", "note": "egress allowlist 已包含该域名"},
-        {"status": "success", "returncode": 0, "stdout": "max_bytes=1048576"},
-        {"status": "ok", "policy": {"entries": ["pypi.org"]}},
-        "纯字符串返回",
-        None,
-    ):
-        assert _limit(state, [_rec("resource_fetch", result)]) is None
-
-
-def test_ordinary_scientific_failure_does_not_trigger(tmp_path):
-    """科学/代码失败不是平台限制 —— 不该拿这条去骚扰 owner。"""
-    state = _state(tmp_path)
-    for result in (
-        {"status": "error", "error": "ValueError: shape mismatch (3,) vs (4,)"},
-        {"status": "error", "returncode": 1, "stderr": "ModuleNotFoundError: xarray"},
-        {"status": "error", "error": "站点已下线：HTTP 404 Not Found"},
-    ):
-        assert _limit(state, [_rec("safe_run_bash", result)]) is None
-
-
-# ── 五类平台限制形状都能识别 ──────────────────────────────────────────────
-
-
-def test_each_platform_limit_shape_is_recognised(tmp_path):
-    cases = {
-        "egress 白名单": {
-            "status": "error",
-            "error": "fetch failed: HTTP 403 Forbidden (egress allowlist)",
-        },
-        "沙箱不可用": {
-            "status": "error",
-            "error": ("启动 shell 失败：the linux backend cannot enforce the write "
-                      "boundary (I1) on this host: bwrap: not found"),
-        },
-        "walltime / 超时上限": {
-            "status": "error", "returncode": 124,
-            "stderr": "HARNESS_SANDBOX_LIMIT walltime\n",
-        },
-        "文件大小上限": {
-            "status": "error",
-            "stderr": "HARNESS_SANDBOX_LIMIT storage\n",
-        },
-        "路径能力 / 可写根": {
-            "status": "blocked", "reason": "path_capability_required",
-        },
-    }
-    for expected, result in cases.items():
-        category, tool = hooks._platform_limit_category(_rec("safe_run_bash", result))
-        assert category == expected, f"{expected} 未被识别：{result}"
-        assert tool == "safe_run_bash"
-        assert _limit(_state(tmp_path / expected.replace(" ", "").replace("/", "")),
-                      [_rec("safe_run_bash", result)]) is not None
-
-
 def test_the_real_isolation_refusal_lands_in_the_sandbox_category(tmp_path, monkeypatch):
     """标记对着真实产出方：原生后端守不住写边界时，受管咽喉把 core/isolation 的原文
     以 spawn_failed 带回，safe_run_bash 包成「启动 shell 失败：…」。
@@ -576,73 +497,25 @@ def test_the_real_isolation_refusal_lands_in_the_sandbox_category(tmp_path, monk
         "true", state=_state(tmp_path / "run"), timeout=5, shell=True,
         writable_roots=[tmp_path]))
     assert status == "spawn_failed"
-    result = {"status": "error",
-              "error": f"启动 shell 失败：{err.decode('utf-8', errors='replace')[:500]}"}
-    category, tool = hooks._platform_limit_category(_rec("safe_run_bash", result))
-    assert (category, tool) == ("沙箱不可用", "safe_run_bash"), result
+    assert b"cannot enforce" in err
 
 
-def test_the_airsea_regression_egress_403_is_caught(tmp_path):
-    """airsea 冻结 prereg v17→v18 就是被这个形状的失败逼着改小了科学对照。"""
+def test_only_host_facts_can_end_unattended_resource_discovery(tmp_path, monkeypatch):
+    from core.blockers import delegated_blocker, record_blocker
+
     state = _state(tmp_path)
-    messages = _limit(state, [_rec("fetch_resource", {
-        "status": "error", "url": "https://downloads.psl.noaa.gov/Datasets/godas/",
-        "error": "curl: (22) The requested URL returned error: 403",
-        "egress_policy": {"source": "builtin_default", "entries": ["pypi.org"]},
-    })])
-    assert messages is not None
-    text = messages[0].content
-    assert "平台限制，不是科学事实" in text
-    assert "不要绕开去改科学设计" in text
-    assert "不要因此停掉整个 run" in text
-    assert "request_human_input" in text
-    assert len(text.strip().splitlines()) <= 8            # 篇幅硬上限
-
-
-def test_nudge_asks_for_the_five_things_owner_needs_to_approve(tmp_path):
-    text = _limit(_state(tmp_path), [_rec("safe_run_bash", {
-        "status": "error", "reason": "path_capability_required"})])[0].content
-    for needed in ("哪道墙", "需要什么", "为什么需要", "风险判断", "现成可执行的解除操作"):
-        assert needed in text
-
-
-def test_limit_nudge_fires_at_most_once_per_run(tmp_path):
-    state = _state(tmp_path)
-    walltime = [_rec("safe_run_bash", {
-        "status": "error", "returncode": 124,
-        "stderr": "HARNESS_SANDBOX_LIMIT walltime\n"})]
-    assert _limit(state, walltime) is not None
-    assert _limit(state, walltime) is None
-    assert _limit(state, [_rec("fetch_resource", {
-        "status": "error",
-        "error": "no native isolation backend for sunos5"})]) is None
-    assert '"event": "platform_limit_ask_nudge"' in (
-        state.transcript_path.read_text(encoding="utf-8"))
-
-
-# ── 装配与非阻断 ──────────────────────────────────────────────────────────
-
-
-def test_limit_hook_is_enabled_in_harness_loop_hooks():
-    """E-3 教训：只注册不进 harness.yaml 的 loop_hooks 就是死代码。"""
-    config = yaml.safe_load(
-        (Path(__file__).resolve().parents[1] / "harness.yaml").read_text(encoding="utf-8")
-    )
-    assert "platform_limit_ask_nudge" in config["loop_hooks"]
-
-
-def test_limit_hook_only_injects_and_never_mutates_a_tool_result(tmp_path):
-    hook = hooks.platform_limit_ask_nudge
-    assert hook.on_turn_end is not None
-    assert hook.on_turn_start is None
-    assert hook.on_llm_response is None          # 拿不到响应 → 改不了工具调度
-    assert hook.on_end is None
-    assert hook.on_before_finish is None
-
-    record = _rec("fetch_resource", {"status": "error", "error": "403 Forbidden egress"})
-    before = json.dumps(record, ensure_ascii=False, sort_keys=True)
-    assert _limit(_state(tmp_path), [record]) is not None
-    assert json.dumps(record, ensure_ascii=False, sort_keys=True) == before
+    monkeypatch.setattr("core.pause_driver.unattended", lambda: True)
+    state.parent_run_id = "owner"
+    state.hook_state["human_intake_ref"] = {"index": 0}
+    # No matching on prose, process output, an ordinary error or an untrusted label.
+    record_blocker(state, category="environment", summary="HTTP 403 egress walltime max_bytes",
+                   facts={"kind": "capability_not_granted"})
+    assert not delegated_blocker(state)
+    denial = record_blocker(state, category="permission", summary="Host withheld approval",
+                            facts={"kind": "capability_not_granted"}, reported_by="framework:capability_grants")
+    assert delegated_blocker(state) == denial
+    state.parent_run_id = None
+    assert not delegated_blocker(state)
 
 
 # ── 阶段 0.5 阶梯 ②：客观缺失 vs 平台限制 ─────────────────────────────────
@@ -670,7 +543,7 @@ def test_acquire_rung_splits_objective_absence_from_platform_limits():
     skill = _feasibility_skill()
     assert "**客观缺失**" in skill
     assert "**平台限制**" in skill
-    assert "请求拆墙" in skill
+    assert "交回受阻事实" in skill
     # 客观缺失那条的原文保留不动
     assert "缺上游数据先看本 run 转发的 artifact 或 `search_kb`" in skill
     assert "捏造\"实验**结果**/ground truth\"不合法" in skill
@@ -678,8 +551,8 @@ def test_acquire_rung_splits_objective_absence_from_platform_limits():
 
 def test_acquire_rung_makes_redesign_the_last_resort():
     skill = _feasibility_skill()
-    assert "找替代源与改预注册是**最后手段**" in skill
-    assert "不能是\"平台不让我拿\"" in skill
+    assert "不得自行改变科学对照或改预注册" in skill
+    assert "竞争解释" in skill
 
 
 def test_infeasible_rung_uses_the_v3_honest_finish_instead_of_a_manual_redirect_artifact():

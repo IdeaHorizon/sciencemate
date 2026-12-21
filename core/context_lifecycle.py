@@ -19,6 +19,7 @@ from .llm import (
     is_primary_input,
     normalize_request_messages,
 )
+from .tool_call_recovery import parse_tool_arguments
 
 
 @dataclass(frozen=True)
@@ -151,10 +152,10 @@ def _project_duplicate_work_receipts(messages):
             continue
         try:
             result = json.loads(receipt.content)
-            arguments = json.loads(function["arguments"])
+            arguments = parse_tool_arguments(function["arguments"])
         except (KeyError, TypeError, ValueError):
             continue
-        if not isinstance(result, dict) or result.get("status") != "success" or not isinstance(arguments, dict):
+        if not isinstance(result, dict) or result.get("status") != "success":
             continue
         result_key, argument_key = fields[receipt.name]
         original = arguments.get(argument_key)

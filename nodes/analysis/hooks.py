@@ -8,6 +8,7 @@ from typing import Any
 from core.llm import LLMMessage, LLMResponse
 from core.loop_hooks import HookContext, LoopHook, register_loop_hook
 from core import tool_registry
+from core.tool_call_recovery import parse_tool_arguments as decode_arguments
 
 from nodes.analysis import assessment_window
 from nodes.analysis.json_tool_args import (
@@ -98,10 +99,10 @@ def _runtime_trace_on_llm_response(ctx: HookContext, response: LLMResponse) -> N
     for idx, tc in enumerate(tool_calls, start=1):
         fn = tc.get("function", {}) or {}
         name = fn.get("name", "?")
-        raw_args = fn.get("arguments") or "{}"
+        raw_args = fn.get("arguments")
         try:
-            args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-        except json.JSONDecodeError:
+            args = decode_arguments(raw_args)
+        except ValueError:
             args = {"_raw": raw_args}
         log.info(
             "turn %d:   [%d/%d] 准备调用 %s args=%s",
@@ -477,7 +478,7 @@ async def _json_repair_on_turn_end(ctx: HookContext) -> None:
         if tc is None:
             continue
 
-        raw_args = (tc.get("function") or {}).get("arguments") or "{}"
+        raw_args = (tc.get("function") or {}).get("arguments")
         args, repaired = parse_tool_arguments(raw_args)
         if not args:
             continue

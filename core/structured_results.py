@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 
+from .llm import utf8_text
 from .tool_registry import HandoffView, RecordView, get_tool
 
 
 def encode(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return utf8_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
 def size(text):

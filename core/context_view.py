@@ -13,6 +13,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from .tool_call_recovery import parse_tool_arguments
+
 #: 墓碑前缀 —— 机械可辨，别用来做语义判断以外的事。
 TOMBSTONE_PREFIX = "[工具结果已从上下文移出]"
 RESULT_SLOT = "tool-result:"
@@ -618,7 +620,7 @@ class ContextView:
         无损驱逐的（issue #710）。查不到的按无备份处理，墓碑文案本来就按
         `replayable_read` 分岔：可重调的说"重调取回"，不可重调的说"别重放"。
         """
-        pending: dict[str, tuple[str, str]] = {}
+        pending: dict[str, tuple[str, Any]] = {}
         for m in messages:
             for tc in (getattr(m, "tool_calls", None) or []):
                 if not isinstance(tc, dict):
@@ -626,7 +628,7 @@ class ContextView:
                 fn = tc.get("function") or {}
                 tcid = tc.get("id")
                 if tcid:
-                    pending[tcid] = (fn.get("name") or "", fn.get("arguments") or "")
+                    pending[tcid] = (fn.get("name") or "", fn.get("arguments"))
         n = 0
         seen = set()
         for m in reversed(messages):
@@ -647,9 +649,10 @@ class ContextView:
             head = content[:200]
             ok = not ('"status": "error"' in head or "'status': 'error'" in head)
             try:
-                args = json.loads(raw_args) if raw_args else {}
-            except (json.JSONDecodeError, TypeError):
-                args = {}
+                args = parse_tool_arguments(raw_args)
+            except ValueError:
+                # A rejected call cannot be the cached result of a no-argument read.
+                name, args = "", {}
             key = canonical_key(name, args) if name else f"?|{tcid}"
             if previous and previous["key"] != key:
                 continue

@@ -201,12 +201,16 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 function structuredOutput(value: string, lang: Language) {
+  // Most summaries are plain text. Avoid throwing a JSON parse error for
+  // every one on each event update, while still hiding JSON scalars.
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('"') && !/^(?:\{|\[|-?\d|true$|false$|null$)/.test(trimmed)) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
     if (typeof parsed === "string" && /^[{[]/.test(parsed.trim())) parsed = JSON.parse(parsed);
   } catch {
-    return /^[{[]/.test(value.trim()) ? { hidden: true as const } : undefined;
+    return /^[{[]/.test(trimmed) ? { hidden: true as const } : undefined;
   }
   const root = record(parsed);
   if (!root) return { hidden: true as const };
@@ -268,11 +272,19 @@ function codePreview(argumentsValue?: Record<string, unknown>) {
 }
 
 function containsMarker(value: unknown, marker: string) {
+  if (value == null) return false;
+  if (typeof value === "string") return value.includes(marker);
   try {
     return JSON.stringify(value).includes(marker);
   } catch {
     return false;
   }
+}
+
+function appendToGroup<T>(groups: Map<string, T[]>, key: string, value: T) {
+  const existing = groups.get(key);
+  if (existing) existing.push(value);
+  else groups.set(key, [value]);
 }
 
 function warningCodes(events: readonly ExecutionEvent[]) {
@@ -405,6 +417,27 @@ function currentRunStatus(events: readonly ExecutionEvent[], terminal: boolean, 
   return say({ zh: "正在启动助手", en: "Starting the assistant" }, lang);
 }
 
+// React Query publishes immutable event arrays. The live banner and every
+// message window of one run share the same snapshot. Keep at most one result
+// per array, and allow the cache to disappear with the source data.
+const snapshots = new WeakMap<readonly ExecutionEvent[], {
+  interrupted: boolean | undefined;
+  lang: Language;
+  activity: RunActivityDetail;
+}>();
+
+export function activityForSnapshot(
+  events: readonly ExecutionEvent[],
+  interrupted: boolean | undefined,
+  lang: Language,
+): RunActivityDetail {
+  const saved = snapshots.get(events);
+  if (saved && saved.interrupted === interrupted && saved.lang === lang) return saved.activity;
+  const activity = projectRunActivity(events, interrupted, lang);
+  snapshots.set(events, { interrupted, lang, activity });
+  return activity;
+}
+
 export function projectRunActivity(
   events: readonly ExecutionEvent[],
   /**
@@ -434,16 +467,26 @@ export function projectRunActivity(
   const warnings = warningCodes(ordered);
   const stepEvents = new Map<string, ExecutionEvent[]>();
   const toolEvents = new Map<string, ExecutionEvent[]>();
+  const stepRunId = new Map<string, string | undefined>();
+  const nodeTypeByRun = new Map<string, string>();
 
   for (const event of ordered) {
     const payload = readPayload(event);
+    // Keep the first owner even when its event is hidden from the transcript.
+    if (payload.stepId && !stepRunId.has(payload.stepId)) {
+      stepRunId.set(payload.stepId, event.runId);
+    }
+    const nodeType = event.payload.nodeType;
+    if (event.runId && typeof nodeType === "string" && nodeType && !nodeTypeByRun.has(event.runId)) {
+      nodeTypeByRun.set(event.runId, nodeType);
+    }
     if (event.kind.startsWith("step.") && payload.stepId) {
-      stepEvents.set(payload.stepId, [...(stepEvents.get(payload.stepId) ?? []), event]);
+      appendToGroup(stepEvents, payload.stepId, event);
     }
     if (event.kind.startsWith("tool.")) {
       if (payload.technicalName && !isVisibleResearchTool(payload.technicalName)) continue;
       const id = payload.toolCallId ?? `unassociated:${event.id}`;
-      toolEvents.set(id, [...(toolEvents.get(id) ?? []), event]);
+      appendToGroup(toolEvents, id, event);
     }
   }
 
@@ -501,25 +544,15 @@ export function projectRunActivity(
   // 顶层 run 的第一条事件必然排在它派出去的子节点之前。
   const rootRunId = ordered.find((event) => !event.parentRunId)?.runId
     ?? ordered[0]?.runId;
-  const stepRunId = new Map<string, string | undefined>();
-  const nodeTypeByRun = new Map<string, string>();
-  for (const event of ordered) {
-    const payload = readPayload(event);
-    if (payload.stepId && !stepRunId.has(payload.stepId)) {
-      stepRunId.set(payload.stepId, event.runId);
-    }
-    // 直接读原始 payload：`readPayload` 是**类型化视图**，只透传它认识的字段，
-    // nodeType 不在其中。视图是给渲染用的，取事实要回源。
-    const nodeType = (event.payload as Record<string, unknown> | undefined)?.nodeType;
-    if (event.runId && typeof nodeType === "string" && nodeType && !nodeTypeByRun.has(event.runId)) {
-      nodeTypeByRun.set(event.runId, nodeType);
-    }
+  // Group once, in first-event order. A step can exist only in tool events.
+  const toolsByStep = new Map<string, RunActivityTool[]>();
+  const unassociated: RunActivityTool[] = [];
+  for (const tool of tools) {
+    if (tool.stepId) appendToGroup(toolsByStep, tool.stepId, tool);
+    else unassociated.push(tool);
   }
 
-  const stepIds = new Set([
-    ...stepEvents.keys(),
-    ...tools.flatMap((tool) => tool.stepId ? [tool.stepId] : []),
-  ]);
+  const stepIds = new Set([...stepEvents.keys(), ...toolsByStep.keys()]);
   // 每条 run 的终态，从它自己的生命周期事件现算。子节点的根 step **没有**
   // step.completed —— 它的结束写在 run.completed / run.failed 里；只读 step.*
   // 会让子节点组永远显示"进行中"（实测：literature 完成一小时后仍标运行）。
@@ -563,9 +596,17 @@ export function projectRunActivity(
     }
   }
   const dispatchOf = (runId: string, sequence: number): number => {
-    let no = 0;
-    for (const start of dispatchStartsByRun.get(runId) ?? []) if (start.sequence <= sequence) no += 1;
-    return Math.max(no, 1);
+    const starts = dispatchStartsByRun.get(runId);
+    if (!starts || starts.length <= 1) return 1;
+    // Upper bound: an event at the exact start belongs to the new dispatch.
+    let lo = 0;
+    let hi = starts.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (starts[mid].sequence <= sequence) lo = mid + 1;
+      else hi = mid;
+    }
+    return Math.max(lo, 1);
   };
   const latestDispatchOf = (runId: string): number =>
     Math.max((dispatchStartsByRun.get(runId) ?? []).length, 1);
@@ -616,14 +657,14 @@ export function projectRunActivity(
     return [...groups.entries()].sort((a, b) => a[0] - b[0]);
   };
   const emittedDispatches = new Set<string>();
-  const steps: RunActivityStep[] = [...stepIds].flatMap((id): RunActivityStep[] => {
+  const segments: RunActivityStep[] = [...stepIds].flatMap((id): RunActivityStep[] => {
     // 「这一步是子节点跑的」有两种说法：老 transcript 里的
     // `subagent_call_start`，和**这一步的事件属于另一条 run**。后者才是权威
     // 的那份 —— 子节点 run 有自己的 run_id 和 parent_run_id，是库里的事实，
     // 不依赖某个 raw 事件名恰好没变过。
     const ownerRunId = stepRunId.get(id);
     const allEvents = stepEvents.get(id) ?? [];
-    const allTools = tools.filter((tool) => tool.stepId === id);
+    const allTools = toolsByStep.get(id) ?? [];
     return segmentsOf(ownerRunId, allEvents, allTools).map(([dispatchNo, segment], index): RunActivityStep => {
       const ownEvents = segment.events;
       const ownTools = segment.tools;
@@ -633,9 +674,8 @@ export function projectRunActivity(
       const startPayload = start ? readPayload(start) : undefined;
       const endPayload = end ? readPayload(end) : undefined;
       const stepSequence = Math.min(
-        ...ownEvents.map((event) => event.sequence),
-        ...ownTools.map((tool) => tool.sequence),
-        Number.MAX_SAFE_INTEGER,
+        ownEvents[0]?.sequence ?? Number.MAX_SAFE_INTEGER,
+        ownTools[0]?.sequence ?? Number.MAX_SAFE_INTEGER,
       );
       // 被后一次派发顶掉、自己又没收到终态的那段：它不可能还在跑 —— 已中断。
       const superseded = Boolean(ownerRunId && dispatchNo < latestDispatchOf(ownerRunId));
@@ -689,7 +729,7 @@ export function projectRunActivity(
       const key = dispatchKey(runId, dispatchNo);
       if (emittedDispatches.has(key)) return;
       const superseded = dispatchNo < starts.length;
-      steps.push({
+      segments.push({
         id: key,
         runId,
         kind: "child",
@@ -702,7 +742,7 @@ export function projectRunActivity(
       });
     });
   }
-  steps.sort((a, b) => a.sequence - b.sequence);
+  segments.sort((a, b) => a.sequence - b.sequence);
 
   // ── 一条子 run = 一张卡，哪怕它中途被打断又续跑（2026-08-18）─────────────
   //
@@ -722,28 +762,28 @@ export function projectRunActivity(
   // 但只在**同一个派发段**内归并（2026-09-02）：重派是新的一件事，另起一张卡，
   // 各戴各的结局 —— 判据与上面的派发段同源。
   const mergedChildren = new Map<string, RunActivityStep>();
-  const merged: RunActivityStep[] = [];
-  for (const step of steps) {
+  const steps: RunActivityStep[] = [];
+  for (const step of segments) {
     if (step.kind !== "child" || !step.runId) {
-      merged.push(step);
+      steps.push(step);
       continue;
     }
     const mergeKey = dispatchKey(step.runId, step.dispatch ?? 1);
     const seen = mergedChildren.get(mergeKey);
     if (!seen) {
       mergedChildren.set(mergeKey, step);
-      merged.push(step);
+      steps.push(step);
       continue;
     }
-    seen.tools = [...seen.tools, ...step.tools].sort((a, b) => a.sequence - b.sequence);
+    for (const tool of step.tools) seen.tools.push(tool);
     seen.sequence = Math.min(seen.sequence, step.sequence);
     seen.status = step.status;          // 现状 = 最后那段的状态
     seen.resumed = seen.resumed || step.resumed;
     seen.summary = step.summary ?? seen.summary;
     seen.title = seen.title ?? step.title;
   }
-  steps.length = 0;
-  steps.push(...merged);
+  // Resumed child steps can overlap. Sort once after collecting all segments.
+  for (const step of mergedChildren.values()) step.tools.sort((a, b) => a.sequence - b.sequence);
 
   for (const step of steps) {
     if (step.kind !== "child" || !step.runId || (rootRunId && belongsToRun({ runId: step.runId }, rootRunId))) continue;
@@ -793,7 +833,6 @@ export function projectRunActivity(
     }
   }
 
-  const unassociated = tools.filter((tool) => !tool.stepId);
   if (unassociated.length) {
     const unassociatedStatus: RunActivityStep["status"] = unassociated.some(
       (tool) => tool.status === "failed" && !tool.declined)
@@ -806,31 +845,36 @@ export function projectRunActivity(
     steps.push({
       id: "unassociated-tools",
       kind: "tool_group",
-      sequence: Math.min(...unassociated.map((tool) => tool.sequence)),
+      sequence: unassociated[0].sequence,
       status: unassociatedStatus,
       tools: unassociated,
     });
   }
 
   const hasAssistantResponse = ordered.some((event) => {
+    if (event.kind !== "session.message") return false;
     const payload = readPayload(event);
-    return event.kind === "session.message" && payload.role === "assistant" && Boolean(payload.text);
+    return payload.role === "assistant" && Boolean(payload.text);
   });
   const rootEvents = ordered.filter((event) => !event.runId || (rootRunId && belongsToRun({ runId: event.runId }, rootRunId)));
   const completed = rootEvents.some((event) =>
     event.kind === "run.completed" || event.kind === "run.incomplete" || event.kind === "session.completed");
+  const artifactIds = new Set<string>();
   const artifacts = ordered.flatMap((event): RunActivityArtifact[] => {
     if (!event.kind.startsWith("artifact.")) return [];
     const artifact = readPayload(event).artifact;
     if (!artifact) return [];
+    const id = artifact.id ?? event.id;
+    if (artifactIds.has(id)) return [];
+    artifactIds.add(id);
     return [{
-      id: artifact.id ?? event.id,
+      id,
       linkable: Boolean(artifact.id),
       name: artifact.name,
       mediaType: artifact.mediaType,
       version: artifact.version,
     }];
-  }).filter((artifact, index, all) => all.findIndex((candidate) => candidate.id === artifact.id) === index);
+  });
   // run 级的失败横幅只认**真失败**。框架驳回一次、循环下一轮改对了，那不是
   // 这条 run 的结论（wangd 2026-08-21：「这些根本没必要显示成错误吧」）。
   const primaryFailure = [...tools].reverse().find((tool) => tool.error && !tool.declined)?.error;

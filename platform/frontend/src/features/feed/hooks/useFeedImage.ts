@@ -53,7 +53,7 @@ export function useFeedImageAsset(itemId: string, enabled = true): FeedImageAsse
 
     const load = async () => {
       try {
-        const response = await api.fetchWithAuth(`${api.feedImageUrl(itemId)}?presentation=article-figure-v4`);
+        const response = await api.fetchWithAuth(api.feedImageUrl(itemId));
         if (!response.ok) return;
         const blob = await response.blob();
         if (revoked) return;

@@ -55,7 +55,8 @@ test("terminal parent status reconciles unfinished activity instead of rendering
   // 「父 run 断了没有」现在是后端 view 回答的一个布尔，不再由显示层按状态词猜。
   // 这一支的真行为判据在 run-activity-detail.test.ts（"terminal parent fixture
   // interrupts unfinished children…"）；这里只守它确实被接了上去。
-  assert.match(component, /projectRunActivity\(\s*eventsQuery\.data,[\s\S]{0,200}?view\.phase === "interrupted"/);
+  assert.match(component, /const interrupted = detail[\s\S]{0,100}?view\.phase === "interrupted"/);
+  assert.match(component, /activityForSnapshot\(events, interrupted, lang\)/);
   assert.match(component, /tool\.status === "interrupted"/);
   assert.match(component, /这次执行已取消，未完成的操作已停止。/);
 });

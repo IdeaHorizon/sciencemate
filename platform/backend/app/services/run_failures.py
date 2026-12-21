@@ -634,7 +634,7 @@ _COPY: dict[str, _Copy] = {
         retryable=False,
     ),
     "science_goal_worker_required": _Copy(
-        title={"zh": "当前会话无法保存科学增强进度", "en": "This worker cannot save the research goal"},
+        title={"zh": "当前会话无法保存原研究目标的进度", "en": "This worker cannot save the research goal"},
         body={
             "zh": "当前执行进程版本过旧，或会话目录无法持久保存研究进度。",
             "en": "The worker is outdated or cannot persist progress in this session.",

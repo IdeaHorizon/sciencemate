@@ -377,7 +377,7 @@ def _workspace_activity(child_state, top: int = 8) -> list[dict]:
 
 
 
-_RC_ACTIONS = ("inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later")
+_RC_ACTIONS = ("inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later", "resolve_research")
 
 
 async def _runtime_control(
@@ -412,6 +412,9 @@ async def _runtime_control(
     这里查**一次**——内层 _inject_into_node / _cancel_node / _peek_child_progress
     不再各自重查。
     """
+    if action == "resolve_research":
+        from core.research_followup import resolve
+        return resolve(state, child_run_id, reasoning)
     if action == "observe_later":
         observation = {"external": external, "reason": reasoning}
         if check_in_seconds is not None:
@@ -469,6 +472,7 @@ register_tool(
         description=(
             "**控制正在跑 / paused 的 child run 的统一入口**。`action` 决定操作：\n\n"
             "  - `observe_later`：记录已授权作业或外部依赖的下一次检查时间。\n"
+            "  - `resolve_research`：仅对待处理的研究取舍用 child_run_id、reasoning 记录已做的替代行动或停止依据。不会批准科研结论。\n"
             "  - `inject`：注入 system message 到 child 的 message 流。child 下轮\n"
             "    LLM 看到，自调整方向。必填 child_run_id + content。\n"
             "  - `cancel`：中止 child run。child 下轮 turn_start 立刻退出 status='cancelled'。\n"

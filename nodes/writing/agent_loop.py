@@ -495,6 +495,25 @@ async def _last_visual(state, work):
 _SCIENCE_STAGES = {"final_argument", "verify_repair", "verify_layout", "final_assessment", "final_repair"}
 
 
+async def _consult_review(harness, state, messages, llm, work):
+    """Initial and final reads share routing and recovery, keeping their original phase keys."""
+    from nodes.writing.scientific_consultation import assess_reported_science
+
+    final = work["stage"] == "final_assessment"
+    key = (f"final_assessment:{work.get('followup_index', 0)}:{work['repair_index']}"
+           if final else "scientific_consultation")
+    assessment = await assess_reported_science(state, owner_digest=work["owner_digest"],
+        review=work["final_scientific_read" if final else "scientific_read"], phase_key=key)
+    if assessment.get("status") == "pause":
+        from core.node_continuation import pause_parent
+        return pause_parent(harness, state, messages, llm, assessment, turn=work["used_turns"])
+    if assessment.get("status") == "unknown" or assessment.get("do_not_resubmit"):
+        raise UnconfirmedToolOutcome("The original scientific consultation is still outstanding")
+    work["final_assessment" if final else "scientific_assessment"] = assessment
+    work["stage"] = "final_repair" if final else "author_revision"
+    _save(state, work)
+
+
 async def _final_science(harness, state, messages, llm, work):
     while work["stage"] in _SCIENCE_STAGES:
         if work["stage"] in {"final_argument", "verify_repair", "verify_layout"}:
@@ -559,17 +578,9 @@ async def _final_science(harness, state, messages, llm, work):
                                                 "findings": findings}
             _save(state, work)
         if work["stage"] == "final_assessment":
-            from nodes.writing.scientific_consultation import assess_reported_science
-            assessment = await assess_reported_science(state, review=work["final_scientific_read"],
-                owner_digest=work["owner_digest"], phase_key=f"final_assessment:{work.get('followup_index', 0)}:{work['repair_index']}")
-            if assessment.get("status") == "pause":
-                from core.node_continuation import pause_parent
-                return pause_parent(harness, state, messages, llm, assessment, turn=work["used_turns"])
-            if assessment.get("status") == "unknown" or assessment.get("do_not_resubmit"):
-                raise UnconfirmedToolOutcome("Final scientific consultation has an outstanding Analysis owner")
-            work["final_assessment"] = assessment
-            work["stage"] = "final_repair"
-            _save(state, work)
+            paused = await _consult_review(harness, state, messages, llm, work)
+            if paused is not None:
+                return paused
         if work["stage"] == "final_repair":
             assessment = work.get("final_assessment") or {}
             if _defer_project_change(state, work, assessment):
@@ -584,7 +595,7 @@ async def _final_science(harness, state, messages, llm, work):
                 _notice(state, messages, work, f"final_repair:{work['repair_index']}",
                 "Read the independent final opinion, Analysis response and any linked coordinator decision and reassessment. Correct each supported objection "
                 "through the actual manuscript, or retain a claim with its specific evidence. Disclose remaining "
-                "limitations. Save the revised pair. Actual Analysis response:\n" + json.dumps(_assessment_view(assessment, state=state), ensure_ascii=False))
+                "limitations. Reuse the calculations already verified by Analysis. Save the revised pair. Actual Analysis response:\n" + json.dumps(_assessment_view(assessment, state=state), ensure_ascii=False))
             result = await _segment(harness, state, messages, llm, work)
             if work["stage"] == "awaiting_project_decision":
                 return result
@@ -1003,17 +1014,9 @@ async def run_loop(harness, state, messages, llm):
         work["stage"] = "scientific_consultation"
         _save(state, work)
     if work["stage"] == "scientific_consultation":
-        from nodes.writing.scientific_consultation import assess_reported_science
-        assessment = await assess_reported_science(state, review=work["scientific_read"],
-            owner_digest=owner["accepted_digest"])
-        if assessment.get("status") == "pause":
-            from core.node_continuation import pause_parent
-            return pause_parent(harness, state, messages, llm, assessment, turn=work["used_turns"])
-        if assessment.get("status") == "unknown" or assessment.get("do_not_resubmit"):
-            raise UnconfirmedToolOutcome("Original scientific consultation remains owned and unresolved; no replacement was dispatched")
-        work["scientific_assessment"] = assessment
-        work["stage"] = "author_revision"
-        _save(state, work)
+        paused = await _consult_review(harness, state, messages, llm, work)
+        if paused is not None:
+            return paused
     if work["stage"] == "author_revision" and _defer_project_change(state, work, work["scientific_assessment"]):
         return project_replan.pending_result(state, work, messages)
     if work["stage"] == "author_revision":
@@ -1026,11 +1029,11 @@ async def run_loop(harness, state, messages, llm):
                                           source=preview["pdf_path"]), ensure_ascii=False)
                if preview.get("preview_layout") else "")
             + "\nActual scoped Analysis consultation (if requested):\n" + json.dumps(_assessment_view(work.get("scientific_assessment"), state=state), ensure_ascii=False)
-            + "\nRead any linked coordinator decision and independent Analysis reassessment in full, apply it to this same manuscript, and retain any limitation. Read the full native opinion and its specific claim checks where relevant, and the original evidence and saved code/results. Start with the load-bearing corrections in the actual manuscript. For each, follow its consequences through the abstract, method, results, figure artwork, tables and discussion. Establish a revised paired draft before spending the remaining time on optional checks. Independently reproduce critic calculations before adopting them. "
+            + "\nRead any linked coordinator decision and independent Analysis reassessment in full, apply it to this same manuscript, and retain any limitation. Read the full native opinion and its specific claim checks where relevant, and the original evidence and saved code/results. Start with the load-bearing corrections in the actual manuscript. For each, follow its consequences through the abstract, method, results, figure artwork, tables and discussion. Establish a revised paired draft before spending the remaining time on optional checks. A source-based recomputation by Analysis already checks the critic independently. Use the saved script and results. "
               "Check the critic's proposed study meaning as well as its arithmetic. If the study record omits a decision rule, "
               "classification mapping or operational definition, retain that unknown and narrow the inference; do not choose "
               "a rule suggested by the critic and report it as what the study actually did. "
-              "For a consequential scientific dispute beyond straightforward editing/recomputation, use consult_scientific_evidence "
+              "Read the existing Analysis answer before requesting another consultation. Only for a decision-changing gap, changed evidence or a concrete discrepancy, ask for the missing comparison alone via consult_scientific_evidence "
               "with the actual question, manuscript locations and evidence. Analysis decides whether existing evidence suffices or "
               "permitted supplemental analysis, derivation or experiment is necessary, interprets the actual results, and returns "
               "to you in this same author context. Read its real answer and new evidence, then update the whole argument; "

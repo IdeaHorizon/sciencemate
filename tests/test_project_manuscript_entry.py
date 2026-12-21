@@ -42,6 +42,7 @@ async def test_project_manuscript_entry_keeps_history_and_exposes_writing(tmp_pa
         assert current[0].role == "system"
         assert "Historical direct-author role" not in current[0].content
         assert "writing" in current[0].content
+        assert all(current[0].content.count(item) == 1 for item in [*harness.rules, *harness.guidelines])
         assert any(m.content == "Keep this study history." for m in current) == legacy_author
         tools = {t.name for t in list_tools_for_node(state.node_type, harness.tools, state=state)}
         assert "run_node" in tools and "submit_manuscript" not in tools

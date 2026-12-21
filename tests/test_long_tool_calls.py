@@ -147,11 +147,14 @@ def test_no_new_tools_were_added():
 
     `answer` 同样只交还框架持有的当前 pause 身份与用户答复，不恢复循环；
     恢复仍由原暂停驱动器负责，shell 无法代替这次交接。
+
+    `resolve_research` 将取舍依据关联到宿主持有的本次委托与子节点回执，
+    不执行新计算，也不能替代整稿核验。
     """
     from shared.tools.library import runtime_control as rc
     assert "tail_file" not in rc._RC_ACTIONS
     assert set(rc._RC_ACTIONS) == {
-        "inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later"}
+        "inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later", "resolve_research"}
 
 
 def test_every_action_param_is_declared_in_schema():

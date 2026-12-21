@@ -251,7 +251,7 @@ async def session_detail(
         view["resourceNotice"] = await harness_session_manager.resource_notice(
             project_id, session_id, view["runId"], language_for(user)
         )
-    return {**result, "science_goal": await science_goals.read_goal(session)}
+    return {**result, "science_goal": await science_goals.read_goal(session, db=db)}
 
 
 @router.get("/{project_id}/sessions/{session_id}/science-goal", response_model=ScienceGoalOut)
@@ -262,7 +262,7 @@ async def science_goal_detail(
     db: AsyncSession = Depends(get_db),
 ):
     _, session = await get_session(db, user, project_id, session_id)
-    return await science_goals.read_goal(session)
+    return await science_goals.read_goal(session, db=db)
 
 
 @router.patch("/{project_id}/sessions/{session_id}/science-goal", response_model=ScienceGoalOut)

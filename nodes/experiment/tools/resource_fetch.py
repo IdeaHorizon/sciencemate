@@ -80,6 +80,10 @@ class AcquisitionError(RuntimeError):
     """A requested acquisition violates the fixed adapter contract."""
 
 
+class AcquisitionTimeout(AcquisitionError):
+    """The requested transfer did not finish within its shared wall budget."""
+
+
 class NetworkAccessRequired(AcquisitionError):
     """The exact next host needs an explicit per-run egress grant."""
 
@@ -617,7 +621,7 @@ def _network_failure_guidance(
     elif returncode == 7 or "failed to connect" in text or "connection refused" in text:
         cause = "连不上目标主机（网络、代理或防火墙）：先原样重试一次，持续失败再按 detail 找部署方；"
     elif returncode == 28 or "timed out" in text:
-        cause = "请求超时：先原样重试一次；源文件很大时调大 timeout_seconds；"
+        cause = "请求超时，核对传输进度与剩余时间；"
     elif returncode in (35, 51, 58, 60) or "ssl" in text or "certificate" in text:
         cause = "TLS/证书错误：检查 URL 与部署的 CA 配置，不要关闭证书校验；"
     elif returncode == 22 or "returned error" in text:
@@ -642,6 +646,7 @@ def _curl_argv(url: str, payload: Path, timeout_seconds: int, max_bytes: int) ->
         # Python 侧按 rc 选择性重试；curl --retry-all-errors 会把 rc=63 的确定性超限
         # 也重放三次，既浪费带宽又把“改参数后再试”伪装成瞬时失败。
         "--connect-timeout", "20", "--max-time", str(timeout_seconds),
+        "--speed-limit", "1", "--speed-time", "60",
         "--max-filesize", str(max_bytes), "--proto", "=https",
         "--output", str(payload), "--write-out", "%{json}", "--", url,
     ]
@@ -911,6 +916,10 @@ async def _fetch_resource(
             payload = staging / ("repository" if kind == "git" else "download")
             redirects: list[dict[str, Any]] = []
 
+            # One acquisition, including redirects, retries, submodules and
+            # verification, consumes one caller budget.
+            deadline = monotonic() + timeout_seconds
+
             async def _spawn(
                 argv: list[str], url: str = source_url, *,
                 network: bool = True, ok_codes: tuple[int, ...] = (0,),
@@ -918,12 +927,13 @@ async def _fetch_resource(
             ) -> bytes:
                 is_curl = network and argv[:1] == ["curl"]
                 attempts = _MAX_CURL_ATTEMPTS if is_curl else 1
-                deadline = monotonic() + timeout_seconds
                 for attempt in range(attempts):
                     if attempt:
                         payload.unlink(missing_ok=True)
                     _raise_if_fetch_cancelled(state)
                     remaining_seconds = deadline - monotonic()
+                    if remaining_seconds <= 0:
+                        raise AcquisitionTimeout("Acquisition budget exhausted before the next step.")
                     # ceil keeps the caller's complete first-attempt budget:
                     # int(timeout_seconds - a few microseconds) silently made
                     # 10 seconds become 9.  The outer timeout remains the
@@ -969,6 +979,8 @@ async def _fetch_resource(
                             await _sleep_for_curl_retry(state, delay, deadline)
                             if deadline - monotonic() > 0:
                                 continue
+                    if status == "timeout" or (is_curl and status == "done" and returncode == 28):
+                        raise AcquisitionTimeout(f"Transfer timed out (status={status}, rc={returncode}): {detail}")
                     raise AcquisitionError(
                         (f"受控 {kind} 下载失败（status={status}, rc={returncode}）：{detail}\n"
                          + _network_failure_guidance(returncode, raw_detail, url, state))
@@ -1159,6 +1171,11 @@ async def _fetch_resource(
         return result
     except AcquisitionError as exc:
         _v3_settle_action(state, _v3_handle, outcome="failed", stderr_text=str(exc)[:400])
+        from core.blockers import record_blocker, unattended_experiment
+        if isinstance(exc, AcquisitionTimeout) and unattended_experiment(state):
+            record_blocker(state, category="missing_input", reported_by="framework:fetch_resource",
+                           summary=f"{public_source_url[:300]}: {exc}",
+                           facts={"kind": "acquisition_timeout", "timeout_seconds": timeout_seconds})
         try:
             state.append_transcript(
                 "resource_acquisition_failed",
@@ -1252,7 +1269,7 @@ register_tool(
                     "default": _DEFAULT_TIMEOUT_SECONDS,
                     "minimum": 10,
                     "maximum": _MAX_TIMEOUT_SECONDS,
-                    "description": "受控下载总时限，默认 900 秒，最高 3600 秒。",
+                    "description": "整个取回过程共用一个时限，含重试和重定向。默认 900 秒，最高 3600 秒。",
                 },
             },
             "required": ["url"],

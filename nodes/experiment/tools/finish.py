@@ -1858,11 +1858,20 @@ def _record_core_delivery(state: Any, result: dict[str, Any]) -> None:
         return
     from core.task_outcome import record_task_outcome
 
+    # Surface the sealed observation and proposed check together, even on success.
+    # The advice does not downgrade the task or authorize another experiment.
+    findings = None
+    if delivery.get("scope") != "operation" and delivery.get("next_step"):
+        findings = {
+            "counts": {key: len(delivery.get(key) or []) for key in ("gaps", "contradictions", "limitations")},
+            "example": delivery.get("summary"), "pending": delivery["next_step"],
+            "artifact_id": (result.get("artifact_ids") or {}).get("clean_results"), "field": "/delivery",
+        }
     # 此投影参与 Core 的完成判定，不能静默漏记。异常时保留已封存 C，
     # 下次 finish 重放即可补记；不改证据、不重跑载荷、不清除其他 blocker。
     record_task_outcome(
         state, delivery["outcome"], detail=delivery.get("summary", ""),
-        reported_by="experiment.finish",
+        reported_by="experiment.finish", findings=findings,
     )
     effect, contribution = _child_obligation_effect(delivery)
     try:
@@ -2229,7 +2238,7 @@ register_tool(
                     "path": {"type": "string"}, "obligation_id": {"type": "string"}, "note": {"type": "string"}},
                     "additionalProperties": False}},
                 "limitations": {"type": "array", "items": {"type": "string"}},
-                "next_step": {"type": "string"},
+                "next_step": {"type": "string", "description": "可选。若 summary 中的观察值得追查，给出能改变判断的最小检验，即使本次任务已成功。"},
                 "blocker": {"type": "object", "properties": {"blocker_id": {"type": "string"},
                                                               "summary": {"type": "string"}},
                             "additionalProperties": False},

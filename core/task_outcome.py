@@ -33,6 +33,8 @@ operation run 可能收尾完整、审计通过，而任务本身是 failed / pa
 """
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 #: 合法结局。`cancelled` 现在没有生产方，先占位 —— 词表要一次定齐，
@@ -51,17 +53,68 @@ _STATUS_FLOOR = {"blocked": "blocked"}
 _KEY = "node_task_outcome"
 
 
+def _findings(state: Any, facts: dict) -> dict:
+    """A node owns the assessment. Core binds its short report to readable evidence."""
+    from shared.lib.artifact_policy import is_run_local
+
+    from .artifact_provenance import true_producer
+    from .ledger import sha256_text
+    from .secrets import redact
+    from .structured_results import field_value
+
+    counts = facts.get("counts")
+    if (not isinstance(counts, dict) or not 1 <= len(counts) <= 16
+            or any(not isinstance(k, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", k)
+                   or type(v) is not int or not 0 <= v < 2**63 for k, v in counts.items())
+            or redact(list(counts)) != list(counts)):
+        raise ValueError("findings require bounded nonnegative integer counts")
+    report = {"version": 1, "counts": dict(counts)}
+    for key in ("example", "pending"):
+        if value := facts.get(key):
+            if not isinstance(value, str):
+                raise ValueError(f"findings.{key} must be text")
+            report[key] = redact(value)[:160]
+
+    aid, pointer = facts.get("artifact_id"), facts.get("field")
+    if not aid:
+        return {**report, "detail_error": "not_stored"}
+    if (not isinstance(aid, str) or len(aid) > 200 or not isinstance(pointer, str)
+            or not pointer.startswith("/") or len(pointer) > 160
+            or redact([aid, pointer]) != [aid, pointer]):
+        return {**report, "detail_error": "invalid_reference"}
+    try:
+        if not any(a["id"] == aid for a in state.list_artifacts(own_only=True)):
+            raise ValueError
+        record = state.read_artifact(aid)
+        if (not record or is_run_local(record["type"])
+                or true_producer(record) != (state.node_type, state.run_id)
+                or sha256_text(record["content"]) != record["content_hash"]):
+            raise ValueError
+        field_value(json.loads(record["content"]), pointer)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return {**report, "detail_error": "unavailable"}
+    report["detail_ref"] = {
+        "run_id": state.run_id, "artifact_id": aid, "field": pointer,
+        "version": record["version"], "content_hash": record["content_hash"],
+    }
+    return report
+
+
 def record_task_outcome(
     state: Any,
     outcome: str,
     *,
     detail: str = "",
     reported_by: str | None = None,
+    findings: dict | None = None,
 ) -> dict:
     """登记这一趟**任务**的结局。由节点在收尾时调用，`finalize_run` 原样写进 summary。
 
     重复调用以最后一次为准（收尾过程里结论可能被降格，例如声明 success 被机械
     降成 partial）；每次都落一条 transcript，改判过程本身是可审计的。
+
+    节点可在 findings 中提供 counts、example、pending 及本次交付的 artifact_id
+    和 JSON 指针 field，接法见 docs/node-lifecycle.md 的部分交付一节。
 
     `outcome` 不在词表里直接 `ValueError` —— 静默改写调用方的结论，是这条轴
     最不该有的行为。
@@ -76,6 +129,8 @@ def record_task_outcome(
     }
     if reported_by:
         record["reported_by"] = str(reported_by)[:120]
+    if findings is not None:
+        record["findings"] = _findings(state, findings)
     previous = state.hook_state.get(_KEY)
     state.hook_state[_KEY] = record
     try:
@@ -85,6 +140,7 @@ def record_task_outcome(
             detail=record["detail"],
             reported_by=record.get("reported_by"),
             previous=(previous or {}).get("outcome"),
+            **({"findings": record["findings"]} if "findings" in record else {}),
         )
     except Exception:       # 记账失败不能把结论本身弄丢
         pass

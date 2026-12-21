@@ -1,25 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canManageScienceGoal, dragDestination, toggleScienceGoal, type ScienceGoal } from "./science-goal.ts";
+import { canManageScienceGoal, hasSavedMandate, toggleScienceGoal, type ScienceGoal } from "./science-goal.ts";
 import { adaptCanonicalSession } from "./session-adapter.ts";
 import { scienceGoalPath } from "./session-paths.ts";
 
-const goal: ScienceGoal = { revision: 7, enabled: true };
+const goal: ScienceGoal = { revision: 7, enabled: true, goal: "Compare baselines", status: "running" };
 
-test("the switch uses a session endpoint and an explicit revision with no project permissions", () => {
-  assert.equal(scienceGoalPath("p /a", "s+b"), "/projects/p%20%2Fa/sessions/s%2Bb/science-goal");
-  assert.deepEqual(toggleScienceGoal(goal, false), { action: "disable", expectedRevision: 7 });
-  assert.deepEqual(toggleScienceGoal({ ...goal, enabled: false }, true),
-    { action: "enable", expectedRevision: 7 });
-  assert.equal(toggleScienceGoal(goal, true), null);
+test("ordinary sessions never offer an optional research mode", () => {
+  assert.equal(hasSavedMandate(null), false);
+  assert.equal(hasSavedMandate({ ...goal, status: "ready", goal: "" }), false);
+  assert.equal(hasSavedMandate({ ...goal, status: "ended" }), false);
+  assert.equal(hasSavedMandate({ ...goal, status: "completed" }), false);
+  assert.equal(hasSavedMandate({ ...goal, status: "paused", enabled: false }), true);
+  assert.equal(hasSavedMandate(goal), true);
 });
 
-test("drag direction sets the destination, a tap is left to native button activation", () => {
-  assert.equal(dragDestination(0), null);
-  assert.equal(dragDestination(-2), null);
-  assert.equal(dragDestination(12), true);
-  assert.equal(dragDestination(-12), false);
-  assert.equal(toggleScienceGoal(goal, dragDestination(12)!), null);
+test("controls for saved mandates are scoped by session and revision", () => {
+  assert.equal(scienceGoalPath("p /a", "s+b"), "/projects/p%20%2Fa/sessions/s%2Bb/science-goal");
+  assert.deepEqual(toggleScienceGoal(goal), { action: "disable", expectedRevision: 7 });
+  assert.deepEqual(toggleScienceGoal({ ...goal, enabled: false }), { action: "enable", expectedRevision: 7 });
 });
 
 test("project approval and session driving permissions are independent", () => {

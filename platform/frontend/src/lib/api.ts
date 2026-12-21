@@ -1168,7 +1168,7 @@ export class ApiClient {
    * （IP + Referer）。所以后端代取，前端连外链都拿不到。
    */
   feedImageUrl(itemId: string) {
-    return `${API_BASE}/feed/items/${encodeURIComponent(itemId)}/image?v=4`;
+    return `${API_BASE}/feed/items/${encodeURIComponent(itemId)}/image?v=5`;
   }
 
   async getFeedStatus() {

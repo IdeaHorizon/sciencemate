@@ -1098,3 +1098,28 @@ async def test_unrecoverable_child_closes_parent_exchange_without_replaying(boun
     assert not unresolved_tool_calls(messages)
     assert child.transcript_path.read_bytes() == transcript
     assert len(list(parent.root.parent.iterdir())) == 2
+
+
+@pytest.mark.asyncio
+async def test_partial_findings_return_from_terminal_child_without_retry(bound_pair, monkeypatch):
+    from core.task_outcome import record_task_outcome
+    from shared.tools.run_node import _recover_run_node
+
+    parent, child, _, args = bound_pair
+    aid = child.save_artifact("clean_results", "result", '{"delivery":{"gaps":[1]}}')["id"]
+    outcome = record_task_outcome(child, "partial", detail="x" * 5000, findings={
+        "counts": {"missing": 1}, "artifact_id": aid, "field": "/delivery/gaps",
+    })
+    child.write_summary({
+        "node_type": child.node_type, "run_id": child.run_id, "status": "incomplete",
+        "state_dir": str(child.root), "artifacts": child.list_artifacts(),
+        "node_task_outcome": outcome, "final_text_preview": "x" * 1000,
+    })
+    child.append_transcript("run_end", status="incomplete")
+
+    async def forbidden(**kwargs):
+        pytest.fail("a terminal child was executed again")
+
+    monkeypatch.setattr("core.executor.execute_node", forbidden)
+    recovered = await _recover_run_node(args, state=parent, tool_call_id="same-call")
+    assert recovered["result"]["node_task_outcome"] == outcome

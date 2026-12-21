@@ -165,7 +165,7 @@ def refresh_context(state, messages) -> None:
     from core.ledger import iter_heads
     from core.llm import framework_notice, framework_notice_body, is_framework_notice
     from core.project_workspace import _git
-    from shared.lib.artifact_policy import science_goal_role
+    from shared.lib.artifact_policy import research_evidence_role
 
     root = Path(root)
     descriptor = identity(state)
@@ -174,7 +174,7 @@ def refresh_context(state, messages) -> None:
     head = _git(root, "rev-parse", "HEAD").strip()
     # The ledger already contains versions and hashes, even for large tables.
     # Reading an index must neither read those bodies nor certify their content.
-    entries = [a for a in iter_heads(root) if science_goal_role(a.artifact_type)
+    entries = [a for a in iter_heads(root) if research_evidence_role(a.artifact_type)
                or a.artifact_type in {"hypothesis", "analysis_report"}]
     refs = []
     for entry in entries[-24:]:

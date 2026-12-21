@@ -1467,3 +1467,32 @@ def test_the_real_sandbox_applies_the_git_environment(
 
     assert b"credential.helper" in leaked, (leaked, _err)   # 对照：沙箱确实带着宿主 HOME
     assert status == "done" and returncode == 1 and isolated == b"", (status, returncode, err)
+
+
+@pytest.mark.parametrize("unattended", [True, False])
+def test_redirect_chain_spends_only_one_acquisition_window(tmp_path, monkeypatch, unattended):
+    state = _state(tmp_path)
+    state.parent_run_id = "scheduler"
+    state.hook_state["human_intake_ref"] = {"index": -1}
+    monkeypatch.setattr("core.pause_driver.unattended", lambda: unattended)
+    clock = [0.]
+    budgets = []
+    start = "https://github.com/o/r/data"
+    mirror = "https://github.com/o/r/mirror"
+
+    async def redirect(*args, **kwargs):
+        budgets.append(kwargs["timeout"])
+        clock[0] += 7 if len(budgets) == 1 else 3
+        if len(budgets) == 2:
+            return "timeout", None, b"", b""
+        return "done", 0, json.dumps({"http_code": 302, "redirect_url": mirror}).encode(), b""
+
+    monkeypatch.setattr(fetch, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(fetch, "spawn_and_wait", redirect)
+    result = _run(state, url=start, destination="unavailable.bin", timeout_seconds=10)
+    assert budgets == [10, 3]
+    assert result["status"] == "error"
+    if unattended:
+        assert state.hook_state["blockers"][0]["kind"] == "acquisition_timeout"
+    else:
+        assert not state.hook_state.get("blockers")

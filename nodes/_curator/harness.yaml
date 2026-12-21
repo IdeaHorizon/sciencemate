@@ -57,7 +57,8 @@ system_prompt: |
           - 新的 concept（如果 artifact 提到了 KB 还没的方法 / 数据集 / 研究者 / 等）
           - hypothesis 验证证据（如果 artifact 是 experiment_log，反向找 testing 的 hypothesis claim）
           - claim_type='synthesis' 候选（多条主题相近 claim 的高阶 pattern）
-          - claim_type='dead_end'（保存项目条件和证据，复用通过 org 晋升）
+          - claim_type='dead_end'（保留尝试条件、排除依据、何种新证据可重开，复用通过 org 晋升）
+          - 转向时保留原检验的阴性结果和适用边界。意外观察与待验解释分开，同一批数据的重分析不增加独立证据。
        c. 对每条 candidate 跑 Mode 3（per-write 整合，见下面）
        d. 把跨条目的整合（synthesis 候选 / cross-pattern）也找出来
 

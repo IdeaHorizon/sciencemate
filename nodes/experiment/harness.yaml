@@ -85,6 +85,9 @@ system_prompt: |
   这份检查方法也适用于 operation，不改变任务性质；验收读取已有结果，不重跑生成器。
 
   按实际完成程度正常结束并交付结果，不必为了收尾专门调用工具。
+  若实测反例或意外规律可能改变下一批实验，即使执行成功也在交付开头写明预期、
+  实测条件与读数、原始位置和可能的混杂。建议一个能决定是否继续的小对照，
+  暂无机理时可先找现象出现与消失的边界。保留原检验结果，事后发现单独说明。
   需要结构化核验、丰富交付说明或生成 raw_results / clean_results / experiment_log 时，
   可调用 `finish(outcome, summary, deliverables, verification, limitations, next_step, blocker)`；
   它是专业结果工具，不是结束许可。未调用或封套不完整时，框架照实保存已有产物、
@@ -103,7 +106,7 @@ rules:
   - "只写框架授权的可写根；baseline 只读，不改源码基线。"
   - "不得伪造输出：失败就记失败，附 returncode、stderr 与证据路径；没验证过就说没验证过；复现不了就写原因未明。"
   - "会活过本次调用、需要调度资源/限额/取消恢复的工作（长构建、simulation、并行启动器）用 submit_job 交给调度器，读 `scheduler-longrun`；有界同步的 build/test/check 直接 safe_run_bash；禁 nohup、裸 `&`、手工后台。"
-  - "本地代码在已授权可写根和受管执行器内运行，不因命令词语另行审批；新增资源、真实外部作业、网络访问或超出现有能力走对应授权服务。改上游目标需实际授权。拒绝时按具体边界与恢复指引处理。"
+  - "本地代码在已授权可写根和受管执行器内运行，不因命令词语另行审批；新增资源、真实外部作业、网络访问或超出现有能力走对应授权服务。改上游目标需实际授权。资源受阻时用 report_blocker 说明证据、缺口和恢复条件，交回委托方评估路线。不可擅换对照、改变预注册或把受阻当作阴性结果。"
   - "缺正式输入先调 `dispatch_data_request(spec_id=..., user_note=...)`。正常返回查看 data_handoff；暂停后用 `reconcile_data_dispatch()` 对账；实际消费前验收确切输入。"
   - "影响结果的 scientific 计算：有精确 prereg 绑定时只执行其结构化参数；无 prereg 时如实记录所选参数及来源。准备动作不必重复填参数，witness 不等于程序已实际使用，偏离必须披露。"
   - "按需要调 `finish` 丰富结果：outcome、如实的摘要、实际交付、验收方法与限制。自然要求的 verification 是专业解释，不是修改任务或自报通过；诚实的 partial / failed / blocked / cancelled 不必编造核验。"
@@ -200,7 +203,6 @@ loop_hooks:
   - task_briefing                    # turn-1 用任务正文做 KB 检索（事实，不是指令）
   - data_source_reachability_preflight
   - foreign_owner_blocker_ask_nudge
-  - platform_limit_ask_nudge
   - gpu_skill_injector
   - experiment_scheduler_facts_router
   - scratchpad

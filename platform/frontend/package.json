@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@tanstack/react-query": "^5.100.9",
+    "character-entities": "^2.0.2",
     "katex": "^0.18.7",
     "lucide-react": "^1.11.0",
     "nanoid": "^5.1.11",

@@ -21,6 +21,7 @@ from .llm import (
     framework_notice,
     is_framework_notice,
     is_primary_input,
+    message_text,
     opening_system_prompt,
 )
 from .state import State
@@ -55,37 +56,30 @@ def _get_encoder():
     return _TIKTOKEN_ENC
 
 
-def estimate_tokens(messages: list[LLMMessage]) -> int:
-    """Estimate messages; without the tokenizer, use conservative UTF-8 bytes."""
+def estimate_text_tokens(text: str) -> int:
+    """Count literal data, including examples of tokenizer control words."""
+    if not text:
+        return 0
     enc = _get_encoder()
     if enc is not None:
-        total = 0
-        for m in messages:
-            if m.content:
-                total += len(enc.encode(m.content))
-            # v3.1（审计）：reasoning model（DeepSeek V4 / o1 等）的 reasoning_content
-            # 会原样回传给 API —— 不计它会系统性低估 context，压缩触发过晚。
-            rc = getattr(m, "reasoning_content", None)
-            if rc:
-                total += len(enc.encode(rc))
-            if m.tool_calls:
-                for tc in m.tool_calls:
-                    # tc 是 dict，serialize 后 encode
-                    total += len(enc.encode(str(tc)))
-            # 每条消息有 ~4 token role + format overhead（按 OpenAI 公式）
-            total += 4
-        return total
-    # Offline initialization must not silently make Chinese inputs appear smaller.
-    chars = 0
-    for m in messages:
-        chars += len((m.content or "").encode("utf-8")) + 4
-        rc = getattr(m, "reasoning_content", None)
-        if rc:
-            chars += len(rc.encode("utf-8"))
-        if m.tool_calls:
-            for tc in m.tool_calls:
-                chars += len(str(tc).encode("utf-8"))
-    return chars
+        try:
+            return len(enc.encode_ordinary(text))
+        except (ValueError, OverflowError, RuntimeError) as exc:
+            # A bad segment must neither switch the whole session's scale nor
+            # leak research data through the tokenizer's exception message.
+            log.warning("Token estimate using UTF-8 bytes for one segment (%s)", type(exc).__name__)
+    return len(text.encode("utf-8", errors="backslashreplace"))
+
+
+def estimate_tokens(messages: list[LLMMessage]) -> int:
+    """Text budget for messages, including replayed reasoning and tool calls."""
+    total = 4 * len(messages)  # role and framing
+    for message in messages:
+        total += estimate_text_tokens(message_text(message))
+        total += estimate_text_tokens(getattr(message, "reasoning_content", None) or "")
+        for call in message.tool_calls or ():
+            total += estimate_text_tokens(str(call))
+    return total
 
 
 # ── SummarizerContext ────────────────────────────────────────────────────────
@@ -235,16 +229,6 @@ def effective_context_window(harness: NodeHarness, state) -> int:
     if ceiling > 0:
         window = min(window, ceiling)
     return window
-
-
-def estimate_text_tokens(text: str) -> int:
-    """单段文本的 token 估算（tool schema 用；与 estimate_tokens 同一 encoder）。"""
-    if not text:
-        return 0
-    enc = _get_encoder()
-    if enc is not None:
-        return len(enc.encode(text))
-    return len(text.encode("utf-8"))
 
 
 def effective_calibration(state) -> float:
@@ -1326,7 +1310,7 @@ def _render_messages_for_compression(messages: list[LLMMessage]) -> str:
             tag = ("framework-notice" if is_framework_notice(m) else
                    "parent delegation" if m.origin == "delegation" else
                    "legacy-unknown" if m.origin == "legacy_unknown" else "user")
-            lines.append(f"[{tag}]: {m.content or ''}")
+            lines.append(f"[{tag}]: {message_text(m)}")
         elif role == "system":
             lines.append(f"[system]: {m.content or ''}")
     return "\n".join(lines)

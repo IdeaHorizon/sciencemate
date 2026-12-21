@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { renderFeedAbstract } from "../lib/feed-abstract";
+import { useEffect, useRef, useState } from "react";
+import { FeedText, FeedTitleCover, needsTextCover } from "./FeedText";
+import { hasBrokenMathTranslation } from "../lib/feed-abstract";
 import { retainDetailTranslation, type DetailTranslation } from "../lib/feed-detail-translation";
 import { ExternalLink, X } from "lucide-react";
 import { Badge } from "@/shared/ui";
@@ -22,11 +23,6 @@ import { useFeedImageAsset } from "../hooks/useFeedImage";
 import { HandoffAction } from "./HandoffAction";
 import { FeedSaveAction } from "./FeedSaveAction";
 import { FeedAttribution } from "./FeedAttribution";
-
-function DetailSummary({ text, paper }: { text: string | null; paper: boolean }) {
-  const content = useMemo(() => paper && text ? renderFeedAbstract(text) : text, [paper, text]);
-  return content ? <p className="feed-dialog-summary">{content}</p> : null;
-}
 
 /**
  * 点开一张卡之后的详情窗。
@@ -71,6 +67,8 @@ export function FeedItemDialog({
   });
   if (detailTranslation !== previousTranslation) setPreviousTranslation(detailTranslation);
   const displayedTitleZh = lang === "zh" ? detailTranslation.titleZh : undefined;
+  const paper = item.kind === "paper";
+  const title = <span><FeedText text={item.title} paper={paper} /></span>;
   const displayedSummaryZh = lang === "zh" ? detailTranslation.summaryZh : undefined;
   const imageAsset = useFeedImageAsset(item.id);
   const imageSrc = imageAsset?.src ?? null;
@@ -119,7 +117,9 @@ export function FeedItemDialog({
           <X size={18} />
         </button>
 
-        {imageSrc && (
+        {imageSrc && (paper && imageAsset?.kind === "generated_cover" && needsTextCover(item.title) ? (
+          <FeedTitleCover title={item.title} venue={item.venue} className="feed-dialog-image" />
+        ) : (
           // eslint-disable-next-line @next/next/no-img-element -- 见 FeedItemCard
           <img
             className={`feed-dialog-image${imageAsset?.kind === "journal_cover" ? " feed-journal-cover" : ""}`}
@@ -127,7 +127,7 @@ export function FeedItemDialog({
             alt={imageAsset?.kind === "journal_cover" ? say({ zh: "期刊封面", en: "Journal cover" }, lang) : ""}
             decoding="async"
           />
-        )}
+        ))}
 
         <div className="feed-dialog-body">
           <div className="feed-card-head">
@@ -150,13 +150,13 @@ export function FeedItemDialog({
               rel="noopener noreferrer"
               onClick={() => record.mutate({ itemId: item.id, action: "open" })}
             >
-              {item.title}
+              {title}
               <ExternalLink size={14} aria-hidden />
             </a>
           ) : (
-            <h2 className="feed-dialog-title">{item.title}</h2>
+            <h2 className="feed-dialog-title">{title}</h2>
           )}
-          {displayedTitleZh && <p className="feed-card-title-zh">{displayedTitleZh}</p>}
+          {displayedTitleZh && <p className="feed-card-title-zh"><FeedText text={displayedTitleZh} paper={paper} original={item.title} /></p>}
 
           {reason && <p className="feed-card-reason">{reason}</p>}
 
@@ -164,7 +164,21 @@ export function FeedItemDialog({
           {Boolean(item.extra.school_library) && <p className="feed-dialog-attribution">{say({ zh: "学校馆藏：{name}", en: "School library: {name}" }, lang, { name: String(item.extra.school_library) })}</p>}
 
           {/* 摘要**不截断** —— 这正是打开详情要看的东西。 */}
-          <DetailSummary text={displayedSummaryZh || item.summary} paper={item.kind === "paper"} />
+          {(displayedSummaryZh || item.summary) && (
+            <p className="feed-dialog-summary">
+              <FeedText text={displayedSummaryZh || item.summary} paper={paper} original={item.summary} />
+            </p>
+          )}
+          {paper && hasBrokenMathTranslation(item.summary, displayedSummaryZh) && (
+            <p className="feed-dialog-attribution">
+              {say({ zh: "译文里的公式与原文不符，这里显示原文。", en: "A translated formula differs from the original. Showing the original abstract." }, lang)}
+            </p>
+          )}
+          {paper && (item.summary?.includes("\uFFFD") || displayedSummaryZh?.includes("\uFFFD")) && (
+            <p className="feed-dialog-attribution">
+              {say({ zh: "摘要有字符缺失，请查看论文原文。", en: "Some characters are missing from this abstract. Check the original paper." }, lang)}
+            </p>
+          )}
 
           <div className="feed-dialog-actions">
             {typeof item.extra.school_fulltext_url === "string" && item.extra.school_fulltext_url && (

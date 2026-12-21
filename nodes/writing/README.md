@@ -2,7 +2,7 @@
 
 日常路径：**收材料和模板 → 在副本里写 → 有缺图才派图 → 交 PDF 和源码**。主笔不自行画图。
 完整稿由 `_reviewer` 独立审读。附件、引用和排版由 Writing 返修；重大意见不等于需要重算。
-审读明确指定 Analysis 并给出待核实的问题时，Writing 才自动派单。作者看过原始材料后也可以主动咨询。
+审读明确转交 Analysis、有证据反驳稿中论断，或本轮重大科学异议列明依据、影响及受影响的用途时，交 Analysis 核查。作者也能主动咨询。同一委托、问题及证据版本可复用已核实的答复。
 需等图时，在原位置放 `\WritingFigurePending{fig:key}`，图题和 `\label{fig:key}` 单写。
 `request_figures` 可以直接接收上传原表的 `source_paths`。上传模板里的示例文章不是待图稿：主笔先写正文，再发布或复用阅读版、派图。用户上传的是已有成稿时，用 `source_role="manuscript"` 保留原文。
 只看预览用 `publish_reading_preview`；只请求图或源码可指定 `reading_language="none"`。阅读版在副本中略去标准插图，不改原稿、不触发正式交稿；

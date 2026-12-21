@@ -14,6 +14,8 @@ import secrets
 import shutil
 import subprocess
 import time
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -276,10 +278,50 @@ def _live_holders(data: dict[str, Any] | None) -> list[dict[str, Any]]:
     return live
 
 
+# A cyclic State may be collected *inside* any ledger operation. Never wait
+# for another handle on that lock from the finalizer. Queue before trying the
+# lock so its current owner can drain the original leases on the way out.
+_pending_releases: dict[tuple[Path, str], GpuLease] = {}
+
+
+def _drain_releases(root: Path) -> None:
+    for key, lease in _pending_releases.copy().items():
+        if key[0] == root:
+            try:
+                _release_run_locked(root, lease)
+            except OSError:
+                continue  # best effort, retry at the next ledger operation
+            _pending_releases.pop(key, None)
+
+
+@contextmanager
 def _mutex():
     from shared.lib import filelock
 
-    return filelock.exclusive(_locks_dir() / ".mutex")
+    root = _locks_dir().absolute()
+    with filelock.exclusive(root / ".mutex"):
+        _drain_releases(root)
+        try:
+            yield root
+        finally:
+            _drain_releases(root)
+
+
+def _release_collected(root: Path, pid: int, lease: GpuLease) -> None:
+    from shared.lib import filelock
+
+    if os.getpid() != pid or not root.is_dir():
+        return
+    _pending_releases[root, lease.token] = lease
+    try:
+        with filelock.exclusive(root / ".mutex", blocking=False):
+            _drain_releases(root)
+    except OSError:
+        pass  # lock held here or elsewhere, leave the lease queued
+
+
+def finalize_run_lease(state: Any, lease: GpuLease) -> weakref.finalize:
+    return weakref.finalize(state, _release_collected, _locks_dir().absolute(), os.getpid(), lease)
 
 
 def ledger(visible: list[int] | None = None) -> list[dict[str, Any]]:
@@ -429,28 +471,31 @@ def release_job(control: Path, record: dict[str, Any]) -> bool:
 
 def release_run(lease: GpuLease) -> list[int]:
     """run 放掉自己那一份。返回这次真正空出来的卡（没有作业还占着的）。"""
+    with _mutex() as root:
+        return _release_run_locked(root, lease)
+
+
+def _release_run_locked(root: Path, lease: GpuLease) -> list[int]:
     freed: list[int] = []
     me = os.getpid()
-    with _mutex():
-        for index in lease.indices:
-            path = _locks_dir() / f"{index}.json"
-            data = _read(path)
-            if (not lease.token or data is None or data.get("run_id") != lease.run_id
-                    or data.get("token") != lease.token or data.get("target") != lease.target):
-                continue                    # 早已被回收、或已经是别人的了
-            holders = [h for h in data.get("holders") or [] if isinstance(h, dict)
-                       and not (h.get("role") == "run" and int(h.get("pid") or 0) == me
-                                and h.get("run_id") == lease.run_id)]
-            live = [h for h in holders if _holder_alive(h)]
-            if live:
-                data["holders"] = live
-                _write(path, data)
-            else:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-                freed.append(index)
+    for index in lease.indices:
+        path = root / f"{index}.json"
+        data = _read(path)
+        if (not lease.token or data is None or data.get("run_id") != lease.run_id
+                or data.get("token") != lease.token or data.get("target") != lease.target):
+            continue
+        holders = data.get("holders") or []
+        remaining = [h for h in holders if not (
+            isinstance(h, dict) and h.get("role") == "run" and h.get("pid") == me
+            and h.get("run_id") == lease.run_id)]
+        if len(remaining) == len(holders):
+            continue  # already transferred to a job, or owned by another process
+        if remaining:
+            data["holders"] = remaining
+            _write(path, data)
+        else:
+            path.unlink(missing_ok=True)
+            freed.append(index)
     return freed
 
 
