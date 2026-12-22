@@ -182,3 +182,24 @@ async def test_wsl_discovers_tex_in_its_own_managed_path(
         error = latex._launch_failure(result, "", {})
         assert error["error_code"] == latex._errs.TOOLCHAIN_MISSING
         assert error["execution_target"] == "wsl:Ubuntu"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX TeX Live frontends")
+def test_texlive_symlink_finds_sibling_programs_without_replacing_engine(monkeypatch, tmp_path):
+    """A service can see two links while latexmk's PDF converter is absent from PATH."""
+    import shutil
+
+    links, dist = tmp_path / "bin", tmp_path / "texlive/bin/arch"
+    links.mkdir()
+    dist.mkdir(parents=True)
+    for name in ("latexmk", "xetex", "xdvipdfmx", "bibtex"):
+        (dist / name).touch(mode=0o755)
+    (dist / "xelatex").symlink_to("xetex")
+    for name in ("latexmk", "xelatex"):
+        (links / name).symlink_to(dist / name)
+    monkeypatch.setenv("PATH", str(links))
+    tools = latex.select_host_tools()
+    assert tools.engine_binary == str(links / "xelatex")
+    assert tools.helper("bibtex") == str(dist / "bibtex")
+    assert shutil.which("xdvipdfmx", path=tools.search_path) == str(dist / "xdvipdfmx")
+    assert latex.select_host_tools(path_only=True).search_path == os.environ["PATH"] == str(links)

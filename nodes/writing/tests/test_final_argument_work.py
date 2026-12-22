@@ -58,7 +58,7 @@ async def test_new_objection_after_revision_gets_author_repair_and_only_requeste
                         if needs_analysis and objection else {"action": "revise" if objection else "proceed"}),
                     "concerns": [{"title": "Check final inference", "severity": "major",
                                   "description": "Read the actual count before changing the final paragraph."}] if objection else []
-                }}, call_id=f"opinion-{len(reviewers)}")
+                }}, call_id=f"opinion-{len(reviewers)}-{step}")
             if state.node_type == "analysis":
                 if step == 1:
                     return response("report_scientific_assessment", {
@@ -96,11 +96,14 @@ async def test_new_objection_after_revision_gets_author_repair_and_only_requeste
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("layout_change", ["none", "pagination", "science", "science_with_objection"])
+@pytest.mark.parametrize("layout_change", ["none", "pagination", "pagination_full", "science", "science_with_objection"])
 async def test_stable_revised_argument_is_independently_read_before_any_serial_page_work(tmp_path, monkeypatch, layout_change):
     from core.review_revision import native_critique
     parent, inputs, _ = parent_and_inputs(tmp_path)
+    if layout_change == "pagination_full":
+        inputs["writing_work"]["final_review_scope"] = "full"
     reviewers, visuals, edits = [], [], set()
+    submissions = Counter()
 
     class Provider:
         model = "fixture-provider-review-order"
@@ -108,7 +111,14 @@ async def test_stable_revised_argument_is_independently_read_before_any_serial_p
         async def chat(self, messages, **kwargs):
             state = current_state()
             if state.node_type == "_reviewer":
-                reviewers.append(state.run_id)
+                # The initial assessment and the final review share one reviewer run.
+                submissions[state.run_id] += 1
+                if submissions[state.run_id] == 1:
+                    reviewers.append(state.run_id)
+                else:
+                    assert submissions[state.run_id] == 2
+                    last = next(m for m in reversed(messages) if m.role == "tool")
+                    assert json.loads(last.content)["phase"] == "independent_assessment_saved"
                 new_objection = layout_change == "science_with_objection" and len(reviewers) == 3
                 return response("submit_scientific_review", {"review": {
                     "summary": "Fixture independent opinion of the supplied argument; pixels unchecked.",
@@ -117,7 +127,7 @@ async def test_stable_revised_argument_is_independently_read_before_any_serial_p
                     "recommended_action": {"action": "redirect_upstream", "target_node": "analysis",
                                            "feedback_to_next_run": "Does the measured count support the edited sign?"}
                     if new_objection else {"action": "proceed"},
-                    "unverified_checks": ["No pixel inspection."]}}, call_id=f"review-{len(reviewers)}")
+                    "unverified_checks": ["No pixel inspection."]}}, call_id=f"review-{len(reviewers)}-{submissions[state.run_id]}")
             if state.node_type == "analysis":
                 if not state.list_artifacts("analysis_report", own_only=True):
                     return response("report_scientific_assessment", {"assessment": "The count provides no sign.",
@@ -135,7 +145,7 @@ async def test_stable_revised_argument_is_independently_read_before_any_serial_p
                                 call_id="actual-layout-science-repair")
             if stage == "layout_revision" and stage not in edits and layout_change != "none":
                 edits.add(stage)
-                text = path.read_text() + (r"\newpage" if layout_change == "pagination" else "The effect reverses.") + "\n"
+                text = path.read_text() + (r"\newpage" if layout_change.startswith("pagination") else "The effect reverses.") + "\n"
                 return response("write_file", {"path": str(path), "content": text}, call_id="layout-change")
             return response(text="Actual fixture work saved.")
 
@@ -156,10 +166,10 @@ async def test_stable_revised_argument_is_independently_read_before_any_serial_p
     work = json.loads((parent.root.parent / result["child_run_id"] / "writing_execution.json").read_text())
     if layout_change == "science_with_objection":
         assert work["final_assessment"]["child_run_id"] and "final_repair" in edits
-    assert len(set(reviewers)) == {"science": 3, "science_with_objection": 4}.get(layout_change, 2)
+    assert len(set(reviewers)) == {"science": 3, "science_with_objection": 4, "pagination_full": 3}.get(layout_change, 2)
     assert visuals == [("final_document:0", reviewers[1]), ("final_document_after_layout:0", reviewers[-1])]
     assert work["final_visual_after_layout"]["pages_unobserved"] == [1, 2]
-    assert work["layout_scientific_scope"]["needs_read"] == layout_change.startswith("science")
+    assert work["layout_scientific_scope"]["needs_read"] == (layout_change.startswith("science") or layout_change == "pagination_full")
     if layout_change == "pagination":
         assert work["delivery"]["review_summary"]["binding"] == "unverified"
         historical = work["delivery"]["review_summary"]["earlier_scientific_opinion"]
@@ -181,11 +191,16 @@ def test_same_sources_with_different_printed_scientific_text_need_another_read(t
     _native_reviewer(author, monkeypatch, visual=False)
     review = asyncio.run(w_referee._referee_review(author))
     assert review["status"] == "success", review
-    assert not layout_review_scope(author, review)["needs_read"]
+    assert not layout_review_scope(author, review, exact=True)["needs_read"]
     paper = paper_dir(author)
-    (paper / "pages.txt").write_text("Different computed count for the same sources.")
+
     pdf = paper / "manuscript.pdf"
     pdf.write_bytes(b"%PDF-1.4 changed fixture render")
+    write_json(author, paper / "render_report.json", {"status":"success", "pdf_path":str(pdf), "pages":1,
+                                                     **w_deliver.capture_render_binding(author, pdf)})
+    assert not layout_review_scope(author, review)["needs_read"]
+    assert layout_review_scope(author, review, exact=True)["needs_read"]
+    (paper / "pages.txt").write_text("Different computed count for the same sources.")
     write_json(author, paper / "render_report.json", {"status":"success", "pdf_path":str(pdf), "pages":1,
                                                      **w_deliver.capture_render_binding(author, pdf)})
     scope = layout_review_scope(author, review)

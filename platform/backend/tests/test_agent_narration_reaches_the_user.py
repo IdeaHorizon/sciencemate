@@ -100,6 +100,27 @@ def test_a_trivial_ack_is_not_worth_a_card() -> None:
          "content": "好的"}) is None
 
 
+@pytest.mark.parametrize("tool", ["run_node", "run_nodes_parallel"])
+def test_short_dispatch_explanation_is_visible_but_arguments_are_private(tool):
+    from app.services.execution_ingest import ExecutionIngestService
+
+    raw = {
+        "event": "llm_response", "at": "2026-08-11T10:00:00+00:00",
+        "tool_calls": [{"name": tool, "args_preview": "PRIVATE_TASK"}],
+        "reasoning_content": "PRIVATE_THOUGHT",
+    }
+    text = "缺数据，先查替代方案。"
+    draft = ExecutionIngestService.narration_draft({**raw, "content": text})
+    assert draft.kind == "agent.message"
+    assert draft.payload["text"] == text and "PRIVATE" not in json.dumps(draft.payload)
+    for content in ("好的", "", None):
+        assert ExecutionIngestService.narration_draft({**raw, "content": content}) is None
+    for calls in (None, [None], [{"name": "read_file"}]):
+        assert ExecutionIngestService.narration_draft(
+            {**raw, "content": text, "tool_calls": calls}
+        ) is None
+
+
 def test_it_does_not_summarize_or_rewrite() -> None:
     """原样送达。一旦开始加工，就会有人问"它替我省略了什么"。"""
     from app.services.execution_ingest import ExecutionIngestService

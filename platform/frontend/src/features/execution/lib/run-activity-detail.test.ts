@@ -469,6 +469,28 @@ test("recorded terminal events also interrupt an unfinished tool without parent 
   assert.equal(detail.currentStatus, undefined);
 });
 
+test("only the most recent owning lifecycle controls progress while run detail is still alive", () => {
+  const start = event(1, "run.started", { owningRun: true });
+  for (const kind of ["run.completed", "run.incomplete", "run.failed", "run.cancelled",
+    "run.status_unknown", "session.completed"] as const) {
+    const end = event(2, kind, { owningRun: true });
+    const childEnd = { ...end, runId: "child", parentRunId: "run-a" };
+    assert.equal(projectRunActivity([start, childEnd]).rootEnded, false, kind);
+    assert.equal(projectRunActivity([start, event(2, kind, { owningRun: false })]).rootEnded, false, kind);
+    const events = [start, end, event(3, "session.message", { role: "assistant", content: "Done" }),
+      { ...event(4, "run.started", {}), runId: "child", parentRunId: "run-a" },
+      event(5, "run.resumed", { owningRun: false })];
+    const finished = projectRunActivity(events, false);
+    assert.equal(finished.rootEnded, true, kind);
+    assert.equal(finished.currentStatus, undefined, kind);
+    const active = projectRunActivity([...events, event(6, "run.resumed", {}),
+      event(7, "tool.started", { toolName: "read_file", toolCallId: "t" })]);
+    assert.equal(active.rootEnded, false, kind);
+    assert.ok(active.currentStatus, kind);
+    assert.equal(active.steps.flatMap(step => step.tools)[0].status, "running", kind);
+  }
+});
+
 test("reported blockers surface as a readable activity line", () => {
   // v2.1：report_blocker 是新架构的一等机制（节点只报事实+证据+需求）。
   // 此前平台既不投影事件、UI 也没有展示 —— 节点报了阻塞，用户只看到 run

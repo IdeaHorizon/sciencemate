@@ -29,6 +29,48 @@ def _announcements(state):
             if (record := json.loads(line)).get("event") == "node_dispatched"]
 
 
+@pytest.mark.asyncio
+async def test_continuation_can_explain_a_dispatch_without_an_extra_turn(tmp_path, monkeypatch):
+    import chat
+    from core.llm import LLMMessage, LLMResponse, opening_system_prompt
+
+    state = _state(tmp_path)
+    history = [opening_system_prompt("Old instructions"), LLMMessage(role="user", content="核对证据"),
+               LLMMessage(role="assistant", content="还缺独立对照。")]
+    note = "先查独立对照。"
+
+    class Coordinator:
+        calls = 0
+
+        async def chat(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                assert "同一条回复正文" in messages[0].content
+                assert "还缺什么证据" in messages[0].content
+                args = {"node_type": "literature", "task": "PRIVATE_TASK"}
+                return LLMResponse(content=note, usage={}, finish_reason="tool_calls", tool_calls=[{
+                    "id": "lookup", "type": "function",
+                    "function": {"name": "run_node", "arguments": json.dumps(args)}}])
+            assert self.calls == 2
+            assert any(m.tool_call_id == "lookup" and "incomplete" in m.content for m in messages)
+            return LLMResponse(content="没有找到原文，对照仍未核实。", usage={}, finish_reason="stop",
+                               tool_calls=[])
+
+    async def child(**kwargs):
+        return {"run_id": "lookup-child", "status": "incomplete", "artifacts": [],
+                "final_text_preview": "没有找到原文。"}
+
+    monkeypatch.setattr("core.executor.execute_node", child)
+    model = Coordinator()
+    await chat._run_one_turn_raw(state, load_harness("_orchestrator"), history, model, "继续核对。")
+    rows = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
+    reply, dispatch, returned, final = [r for r in rows if r["event"] in {
+        "llm_response", "node_dispatched", "subagent_call_end"}]
+    assert reply["content"] == note and reply["tool_calls"][0]["name"] == "run_node"
+    assert "PRIVATE_TASK" not in json.dumps(dispatch)
+    assert returned["child_status"] == "incomplete" and "仍未核实" in final["content"]
+
+
 @pytest.mark.parametrize("inputs", [None, {}, {"mode": "targeted_lookup"},
                                         {"research_question": " \n "}])
 def test_missing_actual_task_never_launches_a_child(tmp_path, inputs):

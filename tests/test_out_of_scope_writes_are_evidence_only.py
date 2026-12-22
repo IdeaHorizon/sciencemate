@@ -63,11 +63,11 @@ def worktree(tmp_path: Path) -> Path:
 def test_an_escape_is_reported_with_owner_and_next_step(worktree: Path) -> None:
     """越界写 → 文件原地不动 + 证据事件 + 指名 owner 和正确做法。"""
     state = _State(worktree)
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     escaped = worktree / "experiments/escaped.txt"
     escaped.write_text("x\n", encoding="utf-8")
 
-    report = enforce_after_tool(state, "safe_run_bash")
+    report = enforce_after_tool(state, "safe_run_bash", state_before)
 
     assert escaped.exists(), "见证层不许动文件 —— 销毁能力已下线"
     assert escaped.read_text(encoding="utf-8") == "x\n"
@@ -84,12 +84,12 @@ def test_an_escape_is_reported_with_owner_and_next_step(worktree: Path) -> None:
 def test_a_reviewer_critique_survives(worktree: Path) -> None:
     """2026-08-11 的那份评审意见：从未提交过 → 一删就是永久丢失。回放它。"""
     state = _State(worktree)
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     critique = worktree / "reviews/artifacts/review_critique__x.json"
     critique.parent.mkdir(parents=True, exist_ok=True)
     critique.write_text('{"verdict": "needs_revision"}', encoding="utf-8")
 
-    enforce_after_tool(state, "safe_run_bash")
+    enforce_after_tool(state, "safe_run_bash", state_before)
 
     assert critique.exists()
     assert critique.read_text(encoding="utf-8") == '{"verdict": "needs_revision"}'
@@ -102,8 +102,8 @@ def test_pre_existing_dirt_is_not_re_reported(worktree: Path) -> None:
     leftover = worktree / "experiments/leftover_from_child.txt"
     leftover.write_text("child work\n", encoding="utf-8")
 
-    capture_before_tool(state)
-    report = enforce_after_tool(state, "kb_overview")
+    state_before = capture_before_tool(state)
+    report = enforce_after_tool(state, "kb_overview", state_before)
 
     assert report is None, "调用前就在场的文件不是这次调用的越界证据"
     assert leftover.exists()
@@ -118,9 +118,9 @@ def test_modifying_a_preexisting_outside_file_is_also_witnessed(worktree: Path) 
     upstream = worktree / "experiments/results.json"
     upstream.write_text('{"v": 1}', encoding="utf-8")
 
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     upstream.write_text('{"v": "tampered"}', encoding="utf-8")
-    report = enforce_after_tool(state, "safe_run_bash")
+    report = enforce_after_tool(state, "safe_run_bash", state_before)
 
     assert report is not None and "experiments/results.json" in report["paths"]
     assert upstream.read_text(encoding="utf-8") == '{"v": "tampered"}', (
@@ -153,20 +153,20 @@ def test_legacy_quarantine_dirs_stay_out_of_the_witness(worktree: Path) -> None:
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_text("{}", encoding="utf-8")
 
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     # 就算它是"这次调用后新出现"的形状也不报：写进隔离区的只有旧版守卫自己
-    report = enforce_after_tool(state, "safe_run_bash")
+    report = enforce_after_tool(state, "safe_run_bash", state_before)
 
     assert report is None
 
 
 def test_own_scope_writes_are_never_reported(worktree: Path) -> None:
     state = _State(worktree)
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     mine = worktree / ".research/orchestration/artifacts/note.json"
     mine.parent.mkdir(parents=True, exist_ok=True)
     mine.write_text("{}", encoding="utf-8")
 
-    report = enforce_after_tool(state, "save_artifact")
+    report = enforce_after_tool(state, "save_artifact", state_before)
 
     assert report is None

@@ -238,3 +238,19 @@ def test_repair_reuse_does_not_hide_new_or_unresolved_science(tmp_path, monkeypa
         assert result["status"] == "error" and not calls
     else:
         assert len(calls) == 1 and result["status"] == "success", result
+
+
+@pytest.mark.parametrize("focus", ["", "Check the population."])
+def test_fresh_whole_review_reads_current_work_first_and_focused_followup_keeps_its_issue(tmp_path, monkeypatch, focus):
+    author = _state(tmp_path)
+    _rendered(author)
+    _native_reviewer(author, monkeypatch, concern="major", claims=False, visual=False)
+    earlier = asyncio.run(w_referee._referee_review(author))
+    calls = _native_reviewer(author, monkeypatch, child_id="new_reviewer", critique_name="new_critique",
+                             claims=False, visual=False)
+    latest = asyncio.run(w_referee._referee_review(author, fresh_review=True, focus=focus))
+    dispatch, = calls
+    assert latest["review_request"]["kind"] == ("focused" if focus else "full")
+    assert bool(dispatch["node_inputs"].get("independent_read")) == (not focus)
+    expected = [latest["subject_artifact_id"]] + ([earlier["critique_artifact_id"]] if focus else [])
+    assert dispatch["forward_artifact_ids"] == expected

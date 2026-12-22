@@ -471,8 +471,8 @@ def test_parent_guard_does_not_revert_a_dispatched_child_writing_its_own_dir(tmp
     这里只是父在派发期间不再把它当外人。
     """
     from core.project_workspace import (
-        _delegated_workspaces,
         capture_before_tool,
+        dispatch_scope,
         enforce_after_tool,
         note_delegated_workspace,
     )
@@ -483,19 +483,19 @@ def test_parent_guard_does_not_revert_a_dispatched_child_writing_its_own_dir(tmp
         "_orchestrator", tmp_path / "runtime",
         project_id="project-1", project_worktree=project,
     )
-    assert _delegated_workspaces(state) == []
 
     # 只登记**直接被派的那一个**。孙辈那次登记发生在子的 state 上（生产里
     # experiment 调 data / literature 是自己的服务入口），父收不到 —— 所以
     # 这里绝不能替父把孙节点再登记一遍：那是在验证一个生产中不存在的场景。
     # 委派面必须由 note_delegated_workspace 自己按子树推导出来。
-    capture_before_tool(state)
-    note_delegated_workspace(state, "experiment")
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "experiment")
     # 记录必须**活到 enforce**：守卫的比对发生在工具返回之后
     # （capture_before_tool → 工具体 → enforce_after_tool）。做成退出即清的
     # contextmanager 时，enforce 时记录已空，子节点的正当产出照样被回滚 ——
     # 实测踩过，而且当时单元测试还是绿的。
-    assert {str(p) for p in _delegated_workspaces(state)} == {
+    assert {str(p) for p in state_before.delegated} == {
         "experiments", "data", "literature",
     }
     produced = []
@@ -504,15 +504,13 @@ def test_parent_guard_does_not_revert_a_dispatched_child_writing_its_own_dir(tmp
         artifact.parent.mkdir(parents=True, exist_ok=True)
         artifact.write_text("{}", encoding="utf-8")
         produced.append(artifact)
-    # 由 enforce_after_tool 消费后清空：委派面的生命周期 = 这一次工具调用
-    assert enforce_after_tool(state, "run_node") is None
+    assert enforce_after_tool(state, "run_node", state_before) is None
     assert all(artifact.exists() for artifact in produced)
-    assert _delegated_workspaces(state) == []
 
     # 未绑 worktree（CLI）时是无操作，不影响既有行为
     plain = State.new("_orchestrator", tmp_path / "rt2", project_id="p2")
     note_delegated_workspace(plain, "hypothesis")
-    assert _delegated_workspaces(plain) == []
+    assert capture_before_tool(plain) is None
 
 
 @pytest.mark.asyncio
@@ -526,7 +524,7 @@ async def test_run_node_registers_delegation_at_the_tool_entry_point(tmp_path: P
     两次都是"判据/生命周期挂错对象"，两次单元测试都没抓到。
     """
     from core.project_workspace import (
-        _delegated_workspaces,
+        dispatch_scope,
         capture_before_tool,
         enforce_after_tool,
     )
@@ -540,14 +538,15 @@ async def test_run_node_registers_delegation_at_the_tool_entry_point(tmp_path: P
     )
     state.hook_state["_callable_nodes"] = ["*"]
 
-    capture_before_tool(state)
-    try:
-        await _run_node_tool(state, node_type="hypothesis", user_note="测试派发", node_inputs={"research_question": "x"})
-    except Exception:
-        pass                      # 测试环境没有 LLM，子节点跑不起来是预期的
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        try:
+            await _run_node_tool(state, node_type="hypothesis", user_note="测试派发", node_inputs={"research_question": "x"})
+        except Exception:
+            pass  # No live model is configured in the fixture.
     # 委派面是**子树**：hypothesis 自己会调 literature（callable_nodes 声明），
     # 孙辈那次登记发生在子的 state 上，父收不到 —— 所以必须在这里就推导出来。
-    assert {str(p) for p in _delegated_workspaces(state)} == {
+    assert {str(p) for p in state_before.delegated} == {
         "plan", "literature", "data", "observation", "derivation", "experiments",
     }
 
@@ -563,7 +562,7 @@ async def test_run_node_registers_delegation_at_the_tool_entry_point(tmp_path: P
     (project / "literature" / "artifacts").mkdir(parents=True, exist_ok=True)
     grandchild = project / "literature" / "artifacts" / "survey.json"
     grandchild.write_text("{}", encoding="utf-8")
-    assert enforce_after_tool(state, "run_node") is None
+    assert enforce_after_tool(state, "run_node", state_before) is None
     assert produced.exists(), "子节点写自己目录的产出被父守卫回滚了"
     assert grandchild.exists(), "孙节点（子调用的服务）写自己目录的产出被父守卫回滚了"
 
@@ -599,12 +598,12 @@ async def test_subtree_relaxation_does_not_open_the_door_outside_a_dispatch(
     assert str((project / "figures").resolve()) not in roots
     assert str((project / "paper").resolve()) in roots
 
-    capture_before_tool(state)                      # 注意：没有 note_delegated_workspace
+    state_before = capture_before_tool(state)                      # 注意：没有 note_delegated_workspace
 
     smuggled = project / "figures" / "fig1.png"
     smuggled.write_bytes(b"png")                    # 模拟降级部署下的漏网写
 
-    report = enforce_after_tool(state, "safe_run_bash")
+    report = enforce_after_tool(state, "safe_run_bash", state_before)
     assert report is not None and "figures/fig1.png" in report["paths"], (
         "没在派发期间写别人的目录必须被报出来"
     )
@@ -629,6 +628,7 @@ async def test_writing_can_call_the_figure_service_without_the_parent_flagging_i
     """
     from core.project_workspace import (
         capture_before_tool,
+        dispatch_scope,
         enforce_after_tool,
         note_delegated_workspace,
     )
@@ -640,33 +640,35 @@ async def test_writing_can_call_the_figure_service_without_the_parent_flagging_i
         "_orchestrator", tmp_path / "rt-parent",
         project_id="project-1", project_worktree=project,
     )
-    capture_before_tool(parent)
-    note_delegated_workspace(parent, "writing")
+    parent_before = capture_before_tool(parent)
+    with dispatch_scope(parent_before):
+        note_delegated_workspace(parent, "writing")
 
     # 子：writing 跑起来，写自己的稿子
     child = State.new(
         "writing", tmp_path / "rt-child",
         project_id="project-1", project_worktree=project,
     )
-    capture_before_tool(child)
+    child_before = capture_before_tool(child)
     (project / "paper" / "artifacts").mkdir(parents=True, exist_ok=True)
     (project / "paper" / "artifacts" / "manuscript.tex").write_text("x", encoding="utf-8")
 
     # 孙：writing 调图表服务，服务写自己的目录
-    note_delegated_workspace(child, "postprocess")
+    with dispatch_scope(child_before):
+        note_delegated_workspace(child, "postprocess")
     grandchild = State.new(
         "postprocess", tmp_path / "rt-grand",
         project_id="project-1", project_worktree=project,
     )
-    capture_before_tool(grandchild)
+    grandchild_before = capture_before_tool(grandchild)
     (project / "figures" / "artifacts").mkdir(parents=True, exist_ok=True)
     figure = project / "figures" / "fig1.png"
     figure.write_bytes(b"png")
 
     # 三层守卫依次收工，从里往外 —— 和真实返回顺序一致
-    assert enforce_after_tool(grandchild, "save_artifact") is None
-    assert enforce_after_tool(child, "run_node") is None
-    assert enforce_after_tool(parent, "run_node") is None, (
+    assert enforce_after_tool(grandchild, "save_artifact", grandchild_before) is None
+    assert enforce_after_tool(child, "run_node", child_before) is None
+    assert enforce_after_tool(parent, "run_node", parent_before) is None, (
         "父的见证把孙辈的正当产出报成了越界写"
     )
     assert figure.exists()
@@ -885,10 +887,10 @@ def test_bookkeeping_only_host_change_keeps_actual_fingerprint_and_no_author_war
     project = _worktree(tmp_path)
     state = State.new("writing", tmp_path / "runtime", project_id="p", project_worktree=project)
     saved = state.save_artifact("manuscript", "stable", "actual source")
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     state.mark_frozen(saved["id"])
     ledger = project / ".research/ledger/records.jsonl"
-    assert enforce_after_tool(state, "freeze_host_record") is None
+    assert enforce_after_tool(state, "freeze_host_record", state_before) is None
     internal = [e for e in _changes(state) if e.get("internal_only")]
     assert internal[-1]["paths"] == [".research/ledger/records.jsonl"]
     assert internal[-1]["file_stats"][0]["after_signature"] == hashlib.sha256(ledger.read_bytes()).hexdigest()
@@ -900,11 +902,11 @@ def test_mixed_host_bookkeeping_and_other_owner_change_preserves_nonattributed_o
 
     project = _worktree(tmp_path)
     state = State.new("writing", tmp_path / "runtime", project_id="p", project_worktree=project)
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     state.save_artifact("manuscript", "own", "actual own source")
     other = project / "figures/existing.png"
     other.write_bytes(b"changed outside the observer's owner")
-    report = enforce_after_tool(state, "observed_host_changes")
+    report = enforce_after_tool(state, "observed_host_changes", state_before)
     assert report["paths"] == ["figures/existing.png"]
     assert "未归因" in report["note"]
     assert "你" not in report["note"]

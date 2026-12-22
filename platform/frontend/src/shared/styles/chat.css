@@ -847,6 +847,14 @@ button.chat-run-node-toggle:focus-visible {
   overflow-wrap: anywhere;
 }
 .chat-run-node-card.state-running .chat-run-node-description { color: var(--color-fg); }
+.chat-run-node-issue {
+  display: block;
+  margin-top: 4px;
+  color: var(--color-fg);
+  font-size: var(--font-size-meta);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 .chat-run-node-live-action {
   display: inline-flex;
   align-items: center;

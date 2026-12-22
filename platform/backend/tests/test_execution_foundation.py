@@ -1904,3 +1904,54 @@ async def test_a_run_attributes_each_response_to_its_actual_model_after_a_live_s
         execution_db, service=service, context=context, path=path, harness_states={})
     assert run.summary["modelBackendIds"] == ["original", "replacement"]
     assert run.total_tokens == 30
+
+
+@pytest.mark.asyncio
+async def test_coordinator_updates_replay_as_public_speech_and_independent_usage(execution_db):
+    context = _context(actor=None)
+    binding = {"backend_id": "main", "model": "coordinator", "role": "reasoning"}
+    text = "缺数据，先查来源。"
+    update = {
+        "event": "coordinator_update", "at": AT, "turn": 2,
+        "content": text, "usage": {"prompt_tokens": 8, "completion_tokens": 3,
+                                  "cost": "0.01", "currency": "USD"},
+        "model_binding": binding, "tool_calls": [{"name": "run_node", "args": "PRIVATE"}],
+        "node_type": "PRIVATE", "content_preview": "PRIVATE", "reasoning_content": "PRIVATE",
+        "runtime_build": {"extra": "PRIVATE"}, "error": "PRIVATE",
+    }
+    path = _runtime_transcript("runs/coordinator/transcript.jsonl", [
+        {"event": "run_start", "at": AT, "node_type": "project_chat"},
+        {"event": "llm_response", "at": AT, "turn": 2, "usage_is_cumulative": True,
+         "usage": {"prompt_tokens": 100, "completion_tokens": 20}},
+        update,
+        {**update, "content": "  ", "model_binding": None,
+         "usage": {"prompt_tokens": 4, "cost": "0.02", "currency": "USD"}},
+        {"event": "llm_response", "at": AT, "turn": 3, "usage_is_cumulative": True,
+         "usage": {"prompt_tokens": 150, "completion_tokens": 40}},
+    ])
+
+    for _ in range(2):
+        await ingest_transcript_like_production(
+            execution_db, service=ExecutionIngestService(), context=context,
+            path=path, harness_states={},
+        )
+        run = await execution_db.get(Run, context.run_id)
+        assert (run.prompt_tokens, run.completion_tokens, run.total_tokens) == (162, 43, 205)
+        assert run.cost == Decimal("0.03")
+        assert "assistantMessage" not in run.summary
+        assert run.summary["modelBackendIds"] == ["main"]
+        events = list(await execution_db.scalars(
+            select(ExecutionEvent).where(ExecutionEvent.run_id == context.run_id)
+            .order_by(ExecutionEvent.sequence)
+        ))
+        assert not any(e.kind == "session.message" for e in events)
+        updates = [e for e in events if e.source.get("rawEvent") == "coordinator_update"]
+        assert [e.kind for e in updates] == ["agent.message", "usage.updated", "usage.updated"]
+        assert updates[0].payload == {
+            "text": text, "turn": 2, "nodeType": "_orchestrator", "previewOnly": False,
+        }
+        assert updates[0].source == updates[1].source
+        assert updates[1].payload["modelBinding"] == binding
+        assert "modelBinding" not in updates[2].payload
+        assert [e.payload["totalTokens"] for e in updates[1:]] == [11, 4]
+        assert "PRIVATE" not in json.dumps([e.payload for e in events])

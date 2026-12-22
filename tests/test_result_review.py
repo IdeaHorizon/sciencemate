@@ -1,18 +1,65 @@
 """Integration at the real dispatch boundary. No scores or remote calls here."""
+import asyncio
 import json
 
 import pytest
 
-from core import result_review, runtime_phase, study_feedback
-from core.llm import LLMMessage, LLMResponse
+from core import child_dispatch, result_review, runtime_phase, study_feedback
+from core.agent_loop import run_loop
+from core.llm import LLMMessage, LLMResponse, is_framework_notice
 from core.loader import load_harness
-from core.research_intake import record_human_input
+from core.research_intake import record_human_input, session_human_requests
 from core.science_evidence import collect_science_evidence
+from nodes.writing.tests.test_complete_work_owner_loop import response
 from shared.lib.study_comparison import record_return
 from tests import test_planned_task_proposals
 from tests.test_study_feedback import _run
 
 project = test_planned_task_proposals.project
+ASSESSMENT_QUESTION = "Which claims can the available evidence support?"
+
+
+async def commission_assessment(parent, monkeypatch, analyst, *, repeat=False, yield_after_return=False):
+    """Exercise a real provider exchange, including the optional follow-up decision boundary."""
+    offer, = result_review.offers(parent)
+    ref = offer["assessment_ref"]
+    args = {"node_type": "analysis", "assessment_ref": ref, "task": ASSESSMENT_QUESTION}
+
+    class Coordinator:
+        calls = 0
+
+        async def chat(self, messages, **kwargs):
+            self.calls += 1
+            assert self.calls <= 2 + int(repeat)
+            if self.calls == 1:
+                assert not analyst.calls
+                assert any(is_framework_notice(m) and ref in m.content for m in messages)
+                return response("run_node", args, call_id="assess")
+            receipt, = [m for m in messages if m.role == "tool" and m.tool_call_id == "assess"]
+            report = json.loads(receipt.content)
+            # A large handoff can be paged. Check the complete receipt below.
+            assert report.get("status") == "success", report
+            assert report.get("returned_assessment") or report.get("result_ref")
+            assert not result_review.offers(parent)
+            if repeat and self.calls == 2:
+                return response("run_node", args, call_id="repeat-assessment")
+            return response(text="The available evidence limits the conclusion.")
+
+    monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: analyst)
+    messages = [LLMMessage(role="user", content=session_human_requests(parent)[-1]["text"])]
+    result = await run_loop(load_harness("_orchestrator"), parent, messages, Coordinator(),
+                            yield_after_tools=("run_node",) if yield_after_return else ())
+    assert result.status == ("suspended" if yield_after_return else "completed"), result.final_text
+    assert not runtime_phase.load(parent)["phases"]
+    assert not result_review.offers(parent)
+    if repeat:
+        error = result.tool_calls[1]["result"]
+        assert error["error_code"] == "assessment_changed" and error["child_started"] is False
+    receipt, = [m for m in result.messages if m.role == "tool" and m.tool_call_id == "assess"]
+    assert receipt.name == "run_node" and analyst.calls == 2
+    report = result.tool_calls[0]["result"]
+    assert report["child_run_id"] and report["child_node_type"] == "analysis" and report["returned_assessment"]
+    return report, result.messages
 
 
 def measured(parent, dispatch="first"):
@@ -36,6 +83,7 @@ class Analyst:
             assert not result_review.assigned_studies(current_state())
             return LLMResponse(content="No supported effect.", tool_calls=[], finish_reason="stop", usage={})
         assert list(result_review.assigned_studies(current_state())) == ["first"]
+        assert current_state().hook_state["node_inputs"]["task_constraints"]["new_experiment_execution"] is False
         args = {"assessment": "No overlap in measured controls. Cannot infer equivalence.",
                 "basis": "supplemented_evidence", "disposition": "revise",
                 "study_dispatch_id": "first", "artifact_ids": ["clean_results__first"]}
@@ -57,20 +105,52 @@ async def test_real_dispatch_commits_once_and_does_not_certify_evidence(project,
         }))
     measured(parent)
     assert any("Analysis" in gap for gap in collect_science_evidence(parent)["gaps"])
-    llm = Analyst()
-    monkeypatch.setattr("core.llm.LLMClient", lambda *a, **k: llm)
-    msgs = [LLMMessage(role="user", content="Evaluate the returned experiment.")]
-    for _ in range(2):
-        parent.hook_state["_study_returned"] = True
-        await result_review.hand_back(parent, load_harness("_orchestrator"), msgs, llm, 1)
+    receipt, _ = await commission_assessment(parent, monkeypatch, Analyst(), repeat=True)
     status, = study_feedback.study_status(parent)
-    assert status["action"] == "exploratory", str(msgs[-1].content)[:1400]
+    assert status["action"] == "exploratory", receipt
     assert status["owed_by"] is None
     assert status["evidence_use"] == "diagnostic"
-    phase, = runtime_phase.load(parent)["phases"].values()
-    assert phase["result"]["child_run_id"] and phase["intent"]["node_type"] == "analysis"
-    assert phase["intent"]["node_inputs"]["task_constraints"]["new_experiment_execution"] is False
+    parent.hook_state["_study_returned"] = True
+    replay = []
+    result_review.present(parent, replay)
+    assert not replay
     assert not any("尚待 Analysis" in gap for gap in collect_science_evidence(parent)["gaps"])
+
+
+@pytest.mark.asyncio
+async def test_completed_assessment_recovers_on_its_original_call_without_another_child(project, monkeypatch):
+    from shared.tools.run_node import _recover_run_node
+
+    parent, _ = project
+    parent.session_id = "recovery"
+    record_human_input(parent, "Evaluate the returned experiment.")
+    parent.hook_state["_callable_nodes"] = ["analysis"]
+    measured(parent)
+    analyst = Analyst()
+    finish = child_dispatch.finished
+
+    def interrupt_after_save(state, dispatch_id, result=None):
+        saved = finish(state, dispatch_id, result)
+        if state is parent and result is not None:
+            raise asyncio.CancelledError("Parent stopped after saving the result")
+        return saved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(child_dispatch, "finished", interrupt_after_save)
+        with pytest.raises(asyncio.CancelledError):
+            await commission_assessment(parent, patch, analyst)
+    saved = child_dispatch.checkpoint(parent)
+    launch, = saved["child_dispatches"].values()
+    call, = saved["messages"][-1]["tool_calls"]
+    args = json.loads(call["function"]["arguments"])
+    assert saved["hook_state"]["_assessments_dispatched"][args["assessment_ref"]] == launch["dispatch_id"]
+    assert not result_review.offers(parent)
+    for _ in range(2):
+        recovered = await _recover_run_node(args, state=parent, tool_call_id=call["id"])
+        assert recovered["result"]["child_run_id"] == launch["child_run_id"]
+        assert recovered["result"]["returned_assessment"] == launch["finished"]["returned_assessment"]
+    assert analyst.calls == 2
+    assert not runtime_phase.load(parent)["phases"]
 
 
 @pytest.mark.asyncio
@@ -91,8 +171,7 @@ async def test_later_observation_is_a_hint_not_a_retroactive_assignment(project)
     assert not list(study_feedback.study_status(parent))
 
 
-@pytest.mark.asyncio
-async def test_changed_review_never_starts_or_interrupts_an_unrelated_turn(project):
+def test_changed_review_never_starts_or_interrupts_an_unrelated_turn(project):
     parent, _ = project
     parent.session_id = "current"
     record_human_input(parent, "Recheck this evidence.")
@@ -100,7 +179,7 @@ async def test_changed_review_never_starts_or_interrupts_an_unrelated_turn(proje
         "reviewer_run_id": "expired", "goal_digest": study_feedback.goal_digest(parent),
         "review_critique": {"artifact_id": "missing"}, "node_inputs": {}, "forward_artifact_ids": []}}
     messages = []
-    await result_review.hand_back(parent, load_harness("_orchestrator"), messages, Analyst(), 1)
+    result_review.present(parent, messages)
     assert not runtime_phase.load(parent)["phases"]
     assert "changed before dispatch" in messages[-1].content
     assert not parent.hook_state["_review_returns"]
@@ -194,6 +273,13 @@ async def test_blocked_prerequisite_gets_one_route_review_without_inventing_a_co
             self.calls += 1
             assert current_state().node_type == "analysis"
             assert not result_review.assigned_studies(current_state())
+            dispatch, = child_dispatch.load(parent, "assess")
+            assert dispatch["child_run_id"] == current_state().run_id
+            assert dispatch["assessment_subject"]["blocked_run_id"] == child.run_id
+            inputs = dispatch["execution"]["node_inputs"]
+            assert "Input access denied" in inputs["task"]
+            assert ASSESSMENT_QUESTION in inputs["task"]
+            assert inputs["task_constraints"]["external_download"] is False
             if self.calls > 1:
                 return LLMResponse(content="Keep the claim open.", tool_calls=[], finish_reason="stop", usage={})
             args = {"assessment": "No measurements. A simulation cannot test this claim.",
@@ -202,17 +288,16 @@ async def test_blocked_prerequisite_gets_one_route_review_without_inventing_a_co
                 "name": "report_scientific_assessment", "arguments": json.dumps(args)}}],
                 finish_reason="tool_calls", usage={})
 
-    client = Feasibility()
-    monkeypatch.setattr("core.llm.LLMClient", lambda *a, **k: client)
-    messages = []
-    for _ in range(2):
-        parent.hook_state["_review_returns"] = {child.run_id: request}
-        await result_review.hand_back(parent, load_harness("_orchestrator"), messages, client, 1)
-    phase, = runtime_phase.load(parent)["phases"].values()
-    assert phase["result"]["returned_assessment"]
-    assert phase["intent"]["subject_identity"]["blocked_run_id"] == child.run_id
+    parent.hook_state["_review_returns"] = {child.run_id: request}
+    receipt, _ = await commission_assessment(parent, monkeypatch, Feasibility(), repeat=True)
+    assert receipt["returned_assessment"]
     assert not list(study_feedback.study_status(parent))
     assert not parent.hook_state["_review_returns"]
+    parent.hook_state["_review_returns"] = {child.run_id: request}
+    assert not result_review.offers(parent)
+    replay = []
+    result_review.present(parent, replay)
+    assert not replay and not parent.hook_state["_review_returns"]
 
 
 def test_resource_assessment_requires_real_current_blocked_child(project):

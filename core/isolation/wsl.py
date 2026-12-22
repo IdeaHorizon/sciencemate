@@ -300,6 +300,7 @@ class WslBackend:
             "cwd": self.to_linux(spec.cwd),
             "writable": [self.to_linux(p) for p in spec.writable_roots],
             "readonly": [self.to_linux(p) for p in spec.readonly_roots],
+            "withheld_files": [self.to_linux(p) for p in spec.withheld_files],
             "limits": {
                 "memory_bytes": int(getattr(limits, "memory_bytes", 0) or 0),
                 "pids": int(getattr(limits, "pids", 0) or 0),

@@ -29,6 +29,14 @@ test("returns null when idle and not waiting for input", () => {
   );
 });
 
+test("the last root event hides stale live status until the run resumes", () => {
+  const events = [ev(1, "run.started", { runId: "root" }), ev(2, "run.completed", { runId: "root" })];
+  const banner = () => projectSessionLiveBanner({ turnRunning: true, waitingPause: null, events: [...events], lang: "zh" });
+  assert.equal(banner(), null);
+  events.push(ev(3, "run.resumed", { runId: "root" }));
+  assert.equal(banner()?.kind, "running");
+});
+
 test("surfaces active child node goal, live tool, and progress count while running", () => {
   const childRun = "run_root::_orchestrator->analysis@d1";
   const events: ExecutionEvent[] = [

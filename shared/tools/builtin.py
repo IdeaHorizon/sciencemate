@@ -49,7 +49,13 @@ def _resolve_path(state: State, path: str, *, write: bool = False) -> Path:
     """把 path 解析成绝对路径；相对写入锚在所属工作目录，历史记录只读兼容。"""
     from core.project_workspace import resolve_tool_path
 
-    return resolve_tool_path(state, path, write=write, root_file=write)
+    resolved = resolve_tool_path(state, path, write=write, root_file=write)
+    if not write and getattr(state, "node_type", None) == "_reviewer":
+        from core.project_workspace import ProjectWorkspaceError
+        from core.review_dialogue import withheld_files
+        if resolved.resolve() in withheld_files(state):
+            raise ProjectWorkspaceError("This review material is available after open_review_dialogue.")
+    return resolved
 
 
 # ── save_artifact ────────────────────────────────────────────────────────────
@@ -438,6 +444,11 @@ async def _read_artifact(
                 return {"status": "error", "error": "Recorded version exists but its original bytes are unavailable"}
     if rec is None:
         return {"status": "error", "error": f"找不到 artifact {artifact_id!r}"}
+    if state.node_type == "_reviewer":
+        from core.review_dialogue import reading_view
+        rec = reading_view(state, rec)
+        if rec is None or (metadata_key == "revision_context" and (rec.get("metadata") or {}).get("dialogue_available")):
+            return {"status": "error", "error": "Use open_review_dialogue with your independent assessment of this revision first."}
     has_finding_selector = finding_group is not None or finding_index is not None
     location = {"artifact_id": artifact_id, "version": rec.get("version")}
     if metadata_key is not None and has_finding_selector:
@@ -1991,8 +2002,12 @@ async def _search_files(state: State, pattern: str, path: str = ".",
     matches: list[dict] = []
     out_bytes = 0
     skipped_sensitive = 0
+    from core.review_dialogue import withheld_files
+    withheld = withheld_files(state)
     for f in files:
         fp = Path(f)
+        if withheld and fp.resolve() in withheld:
+            continue
         if is_sensitive_path(fp):
             skipped_sensitive += 1
             continue

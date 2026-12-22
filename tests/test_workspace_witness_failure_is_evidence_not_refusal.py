@@ -57,7 +57,7 @@ async def test_after_witness_crash_keeps_the_real_result(tmp_path, monkeypatch):
     """工具已跑完、副作用已发生：把真实结果换成 error 会让模型重试已成功的副作用。"""
     from core.tool_registry import execute
 
-    def _boom(_state, _tool_name):
+    def _boom(_state, _tool_name, _baseline):
         raise OSError("git status timed out")
 
     monkeypatch.setattr(project_workspace, "enforce_after_tool", _boom)
@@ -78,7 +78,7 @@ async def test_missing_baseline_is_stamped_on_the_result(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         project_workspace, "enforce_after_tool",
-        lambda _s, _t: {"witness_unavailable": True, "paths": [], "note": "本次调用没有越界见证"},
+        lambda _s, _t, _before: {"witness_unavailable": True, "paths": [], "note": "本次调用没有越界见证"},
     )
     state = State.new(node_type="data", base_dir=tmp_path)
 

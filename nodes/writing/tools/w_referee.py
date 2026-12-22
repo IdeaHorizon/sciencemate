@@ -8,6 +8,7 @@ import yaml
 from pathlib import Path
 from typing import Any
 
+from core.review_dialogue import independent_first
 from core.review_findings import receive as published_review_findings
 from core.tool_registry import ToolDefinition, register_tool
 from shared.tools.run_node import _run_node_tool
@@ -312,10 +313,17 @@ def _settle_previous_review(state, attempt):
     return True
 
 
+def _review_inputs(state, identifier, version, metadata, hint):
+    """Use the same frozen assignment on dispatch and recovery, including older snapshots."""
+    return {"artifact_id": identifier, "subject_version": version,
+            "source_node_type": "writing", "producer_run_id": state.run_id, "rubric_hint": hint,
+            **({"independent_read": True} if metadata.get("independent_read") else {})}
+
+
 async def _runtime_referee_review(state: Any, *, owner_digest: str, phase_key: str,
                                   prior_full_opinion: bool | None = None) -> dict:
     """Actual runtime-origin scientific work, with a recoverable typed subject."""
-    from nodes.writing.work_owner import load_owner, effective_scope
+    from nodes.writing.work_owner import delivery_plan, load_owner, effective_scope
     owner = load_owner(state)
     if not owner or owner["accepted_digest"] != owner_digest or effective_scope(state, owner) != "complete_manuscript":
         raise ValueError("Runtime scientific work needs its actual complete Writing owner")
@@ -344,10 +352,8 @@ async def _runtime_referee_review(state: Any, *, owner_digest: str, phase_key: s
         active = {"round": metadata["review_round"], "subject_artifact_id": identifier,
             "render": metadata.get("source_binding") or metadata.get("render_binding"),
             "revision_context": metadata.get("revision_context"), "evidence_manifest": metadata.get("evidence_manifest"),
-            "tool_call_id": None, "runtime_phase": binding, "node_inputs": {
-                "artifact_id": identifier, "subject_version": record["version"],
-                "source_node_type": "writing", "producer_run_id": state.run_id,
-                "rubric_hint": metadata["runtime_rubric_hint"]}}
+            "tool_call_id": None, "runtime_phase": binding,
+            "node_inputs": _review_inputs(state, identifier, record["version"], metadata, metadata["runtime_rubric_hint"])}
         state.hook_state["writing_active_review"] = active
         return await _dispatch_review_attempt(state, active)
     # A timed complete-paper run has two distinct editorial decisions: which
@@ -364,8 +370,8 @@ async def _runtime_referee_review(state: Any, *, owner_digest: str, phase_key: s
     # An owner without a completed full opinion needs a full review even during
     # verification. An unqualified verification can reuse a signed, scoped
     # opinion on the same manuscript when only the reply changed.
-    plan = owner["accepted"]["original_node_inputs"].get("writing_work") or {}
-    full_requested = isinstance(plan, dict) and plan.get("final_review_scope") == "full"
+    plan = delivery_plan(state, owner)
+    full_requested = plan.get("final_review_scope") == "full"
     may_follow_up = prior_full_opinion is True or (prior_full_opinion is None and ":verify:" in phase_key)
     scope = "auto" if phase_key.startswith("final_argument:") and may_follow_up and not full_requested else "full"
     return await _prepare_and_review(state, scope=scope, mode="auto", runtime_phase=binding)
@@ -506,7 +512,8 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
             raise ValueError("Source changed during review capture; no reviewer was started")
         review_request = build_review_request(state, focus=focus, paths=paths, target_ids=target_ids,
             targets=final_targets, render=render, evidence=evidence_manifest,
-            revision_context=revision_context, snapshot_dir=snapshot_dir, content=content, scope=scope)
+            revision_context=revision_context, snapshot_dir=snapshot_dir, content=content,
+            scope=("full" if fresh_review and scope == "auto" and not (focus or paths or target_ids) else scope))
     except (OSError, ValueError) as exc:
         return {"status": "error", "error": f"Cannot prepare evidence-bound review: {exc}"}
     rounds = int(state.hook_state.get("writing_referee_rounds") or 0) + 1
@@ -647,7 +654,11 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
         subject_hint += ("evidence_manifest.analysis_file_sources links the Analysis answer to its input and output files. "
                          "For a disputed decision, check which rule the original source actually specifies, the population "
                          "it covers, and what was measured. If several interpretations fit, report the conditional outcomes. ")
-    if revision_context:
+    if independent_first(metadata):
+        metadata["independent_read"] = True
+        subject_hint += ("本次整稿复审先独立检查当前论证和原始证据，用 open_review_dialogue 保存初判后再读历史。"
+                         "逐条判断作者如何回应、原质疑是否成立，依据证据保留或修正初判。")
+    elif revision_context:
         subject_hint += ('复审时用 metadata_key="revision_context" 查冻结的前轮意见和作者答复。'
                          '核实旧问题后记录实际处置，作者答复本身不证明问题已解决。')
     hint = (review_request_hint(review_request) + ("本轮重点：" + focus + "。" if focus else "") + subject_hint +
@@ -673,10 +684,8 @@ async def _prepare_and_review(state: Any, focus: str = "", previous_critique_id:
                "revision_context": revision_context,
                "evidence_manifest": evidence_manifest,
                **({"runtime_phase": runtime_phase} if runtime_phase else {}),
-               "tool_call_id": call_id, "node_inputs": {
-        "artifact_id": snapshot["id"], "subject_version": snapshot["version"],
-        "source_node_type": "writing", "producer_run_id": state.run_id,
-        "rubric_hint": hint}}
+               "tool_call_id": call_id,
+               "node_inputs": _review_inputs(state, snapshot["id"], snapshot["version"], metadata, hint)}
     state.hook_state["writing_active_review"] = attempt
     return await _dispatch_review_attempt(state, attempt)
 
@@ -687,7 +696,9 @@ async def _dispatch_review_attempt(state: Any, attempt: dict) -> dict:
     # use Core's existing child dispatch rather than mint a different subject.
     forwarded = [attempt["subject_artifact_id"]]
     prior_id = ((attempt.get("revision_context") or {}).get("prior_critique") or {}).get("artifact_id")
-    if prior_id:
+    # Full re-readers get the authenticated history via the subject after their own reading.
+    # Resuming an existing dispatch must preserve its exact original inputs.
+    if prior_id and not attempt["node_inputs"].get("independent_read"):
         forwarded.append(prior_id)
     if attempt.get("runtime_phase"):
         from core.runtime_phase import dispatch_child, load
@@ -929,7 +940,7 @@ register_tool(ToolDefinition(name="referee_review", result_compactor=_compact_re
         "mode": {"type": "string", "enum": ["auto", "source", "pdf"], "description": "Default auto attaches a real current PDF when available, otherwise reviews the actual frozen source project without a PDF. source always reviews source only; pdf explicitly requires a current PDF for page/layout work. No mode certifies science or permits export."},
         "source_only": {"type": "boolean", "description": "Alias for an explicit source-only scientific review, independent of missing/stale builds. Final PDF layout remains unseen; cannot combine with mode=pdf."},
         "scope": {"type": "string", "enum": ["auto", "full", "focused"], "description": "Default auto: initial full review, then focus on actual revision consequences and prior concerns. Explicit full requests a whole-paper assessment; scope is not approval."},
-        "fresh_review": {"type": "boolean", "description": "Request another independent assessment even if the source/PDF/evidence and question are identical. Otherwise an authenticated identical previous observation can be returned explicitly as reused, never a new review."},
+        "fresh_review": {"type": "boolean", "description": "Request another independent assessment even if the source/PDF/evidence and question are identical. With auto scope and no focus, paths or targets, this is a whole-paper review. Otherwise an authenticated identical previous observation can be returned explicitly as reused, never a new review."},
         "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional project-relative source paths/directories to focus on. Selectors do not restrict the reviewer's project access or certify unaffected claims."},
         "target_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional existing final_claim_targets IDs. Unmatched selectors are reported; other relevant targets may still be checked."},
         "previous_critique_id": {"type": "string", "description": "Optional actual native critique ID, especially for an inherited manuscript; cannot replace this session's newer review."},

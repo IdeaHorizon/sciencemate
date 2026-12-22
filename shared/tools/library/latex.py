@@ -427,8 +427,9 @@ def _texlive_bin_dirs():
         arch = f"{os.uname().machine}-linux"
     else:
         return
-    for release in sorted(_TEXLIVE_ROOT.glob("[0-9][0-9][0-9][0-9]"), reverse=True):
-        yield release / "bin" / arch
+    for root in (_TEXLIVE_ROOT, Path.home() / "texlive"):
+        for release in sorted(root.glob("[0-9][0-9][0-9][0-9]"), reverse=True):
+            yield release / "bin" / arch
 
 
 def _host_tex_programs(engine: str = "xelatex") -> dict[str, str | None]:
@@ -496,6 +497,14 @@ def select_host_tools(engine: str = "xelatex", *, path_only: bool = False) -> Ho
     if executable.is_absolute() and search_path.split(os.pathsep, 1)[0] != str(executable.parent):
         search_path = os.pathsep.join((str(executable.parent), search_path))
     engine_binary = shutil.which(engine, path=search_path) if kind == "latexmk" else None
+    # A user bin directory often contains only frontend links. Keep the
+    # requested engine name (xelatex and xetex select different formats), but
+    # also let its children find the distribution's sibling executables.
+    frontend = binary if kind in _TEX_ENGINES else engine_binary
+    if frontend and not path_only and Path(frontend).is_symlink():
+        directory = Path(frontend).resolve().parent
+        if str(directory) not in search_path.split(os.pathsep):
+            search_path = os.pathsep.join((search_path, str(directory)))
     helpers = tuple((name, shutil.which(name, path=search_path)) for name in ("biber", "bibtex"))
     return HostTexTools(kind, binary, search_path, tex_configuration(), engine_binary, helpers)
 

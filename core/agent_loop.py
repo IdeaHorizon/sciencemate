@@ -999,10 +999,8 @@ async def _run_loop_body(
 
         if state.node_type == "_orchestrator" and (state.hook_state.get("_study_returned")
                                                    or state.hook_state.get("_review_returns")):
-            from core.result_review import hand_back
-            paused = await hand_back(state, harness, messages, llm, turn)
-            if paused is not None:
-                return paused
+            from core.result_review import present
+            present(state, messages)
 
         # A restart must reattach the selected physical job before another
         # model turn. Submission and ordinary status queries remain nonblocking.
@@ -1726,7 +1724,7 @@ async def _run_loop_body(
                         terminal_cause="memory_output_violation")
                     break
 
-            if coordinator and final_text.strip() and state.hook_state.get("_research_followup"):
+            if coordinator and state.hook_state.get("_research_followup"):
                 from core.research_followup import before_finish
                 if notice := before_finish(state):
                     if notice == "incomplete" or turn >= _max_turns:
@@ -1931,6 +1929,7 @@ async def _run_loop_body(
         tool_request = ToolRequest(binding_for_tools(request_llm) if binding_for_tools else None)
         _pre_executed = await _pre_execute_safe_prefix(
             state, harness, response.tool_calls, turn=turn, tool_request=tool_request)
+        dispatch_introduced = len((response.content or "").strip()) >= 4
         for call in response.tool_calls:
             from core.naming import canonical_tool_name
 
@@ -1969,6 +1968,14 @@ async def _run_loop_body(
                         "error": f"工具 {tool_name!r} 不在本节点的白名单内。",
                     }
                 else:
+                    if coordinator and tool_name in {"run_node", "run_nodes_parallel"}:
+                        from core.coordinator_update import explain
+
+                        # A second serial call now has a receipt the original
+                        # reply could not see. Parallel jobs share a single call.
+                        if not dispatch_introduced:
+                            await explain(state, messages, request_llm, turn, call=call)
+                        dispatch_introduced = False
                     state.append_transcript("tool_call", turn=turn, name=tool_name, args=args)
                     _emit_progress(state, tool_name, args)   # P1-8：live 进度
                     # Archive visibility does not decide if a read already executed.

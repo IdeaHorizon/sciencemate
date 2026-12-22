@@ -291,6 +291,12 @@ async def dispatch_child(state, *, phase_key: str, request_identity: str, subjec
             "forward_artifact_ids": forward_artifact_ids or [], "read_only": bool(read_only)})
         saved = load(state)
         phase = saved["phases"].get(phase_key)
+        # A receipt cannot originate a new coordinator assignment. An older
+        # bound child may still be reconciled by its exact durable handle.
+        existing = phase and (phase.get("result") is not None
+                              or (phase.get("dispatch") or {}).get("child_run_id"))
+        if state.node_type == "_orchestrator" and not existing:
+            raise ValueError("New coordinator assignments require an explicit run_node call")
         if phase is None:
             phase = {"phase_key": phase_key, "intent": intent, "intent_sha256": _digest(intent)}
             saved["phases"][phase_key] = phase

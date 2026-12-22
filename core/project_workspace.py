@@ -28,8 +28,15 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
+import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -42,7 +49,6 @@ _SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
 FINGERPRINT_KEY = "_project_workspace_fingerprint"
 #: 上一次观测时的影子 tree —— "这一次工具调用改了什么"的比较基准。
 _BASELINE_TREE_KEY = "_project_workspace_baseline_tree"
-_GUARD_BASELINE_KEY = "_project_workspace_guard_baseline"
 #: 超过这个大小的文件不进影子 tree（进去就等于每次工具调用往对象库塞一份
 #: 副本；一份每步都在长的模拟日志能把仓库撑爆）。它们只记身份不记内容。
 _MAX_OBSERVED_BLOB_BYTES = 5_000_000
@@ -765,7 +771,27 @@ def validate_tool_cwd(state: Any, value: str | None) -> Path:
     return resolved
 
 
-_DELEGATED_KEY = "_project_workspace_delegated"
+@dataclass(eq=False, slots=True)
+class WorkspaceBaseline:
+    """One tool invocation owns its observations. Never persist these on shared State."""
+
+    owner: Any
+    head: str
+    outside: dict[str, tuple[int, ...]]
+    delegated: set[Path] = field(default_factory=set)
+
+
+_active_call: ContextVar[WorkspaceBaseline | None] = ContextVar("workspace_call", default=None)
+
+
+@contextmanager
+def dispatch_scope(baseline: WorkspaceBaseline | None) -> Iterator[None]:
+    """Child dispatches add their scopes to this call, including parallel branches."""
+    token = _active_call.set(baseline)
+    try:
+        yield
+    finally:
+        _active_call.reset(token)
 
 
 def _dispatch_subtree_workspaces(node_type: str) -> list[str]:
@@ -828,22 +854,10 @@ def _callable_nodes(node_type: str) -> tuple[str, ...]:
 
 
 def note_delegated_workspace(state: Any, node_type: str) -> None:
-    """登记"本次工具调用期间派发了这个子节点"，其**子树**目录随之视为在场。
-
-    由 run_node 在**工具入口**调用（多条派发路径的必经点）。记录由
-    enforce_after_tool 消费后清空 —— 生命周期 = 这一次工具调用。
-    唯一用途是给事后**见证**降噪：派发期间子树目录里出现的新文件是子节点的
-    正当产出，不该被报成本节点的越界写。没有任何执法动作挂在它上面。
-    """
-    owned_dirs = _dispatch_subtree_workspaces(node_type)
-    if not owned_dirs or getattr(state, "project_worktree", None) is None:
-        return
-    active = list(state.hook_state.get(_DELEGATED_KEY) or [])
-    state.hook_state[_DELEGATED_KEY] = active + [d for d in owned_dirs if d not in active]
-
-
-def _delegated_workspaces(state: Any) -> list[Path]:
-    return [Path(p) for p in (state.hook_state.get(_DELEGATED_KEY) or []) if p]
+    """Record delegated output locations for observation only, never as write grants."""
+    call = _active_call.get()
+    if call is not None and call.owner is state:
+        call.delegated.update(Path(p) for p in _dispatch_subtree_workspaces(node_type))
 
 
 #: Docker 的只读 bind/rootfs 通常报 EROFS，也可能由内核权限报 EPERM/EACCES。
@@ -911,44 +925,68 @@ def explain_permission_denied(state: Any, text: str) -> str | None:
     return None
 
 
-def capture_before_tool(state: Any) -> None:
-    """给事后见证拍一张"调用前"的路径快照。
-
-    只记**路径集合**（不记字节、不记 mode、不做任何可执行动作的准备）：
-    调用后新出现的越界路径 = 这一次调用的越界证据。已经在场的不重复报 ——
-    它们要么上次报过，要么是别人（框架 / 子节点）的正当在制品。
-    """
+def capture_before_tool(state: Any) -> WorkspaceBaseline | None:
+    """The dispatch owns this observation, including during parallel and nested calls."""
     root_value = getattr(state, "project_worktree", None)
-    owned_value = str(getattr(state, "workspace_relative_path", "") or "")
-    if root_value is None or not owned_value:
-        return
+    owned = getattr(state, "workspace_relative_path", None)
+    if not root_value or not owned:
+        return None
     root = Path(root_value)
-    state.hook_state[_GUARD_BASELINE_KEY] = {
-        "head": _git(root, "rev-parse", "HEAD").strip(),
-        "outside": _outside_paths(state, root, [Path(owned_value), *_delegated_workspaces(state)]),
-    }
+    head = _git(root, "rev-parse", "HEAD").strip()
+    outside = _outside_paths(root, [Path(owned)])
+    if sys.platform == "linux" and outside:
+        _separate_timestamp_tick(getattr(state, "root", None), outside)
+    return WorkspaceBaseline(state, head, outside)
 
 
-#: 历史隔离区（守卫还会销毁东西的年代留下的）。已不再写入，但存量目录在
-#: worktree 里未提交 —— 从见证范围里排除，否则每次调用都报一遍旧账。
+def _separate_timestamp_tick(directory: Path | None, entries: dict[str, tuple[int, ...]]) -> None:
+    """Linux may assign a whole clock tick's writes the same inode timestamps.
+
+    Use the kernel's actual file clock, not the higher-resolution process clock.
+    Only a collision with a just-observed ctime needs a new tick. The anonymous
+    clock file lives in the run directory, outside the research worktree.
+    """
+    observed = {stamp[-1] for stamp in entries.values() if stamp}
+    if not observed:
+        return
+    with tempfile.TemporaryFile(dir=directory) as clock:
+        fd = clock.fileno()
+        delay = 0.001
+        while os.fstat(fd).st_ctime_ns in observed:
+            if delay >= 1:
+                raise OSError("Filesystem clock did not advance past the observation")
+            time.sleep(delay)
+            os.utime(fd)
+            delay *= 2
+
+
 _LEGACY_QUARANTINE = Path(".research/quarantine")
 
 
-def _outside_paths(state: Any, root: Path, permitted: list[Path]) -> dict[str, str]:
-    """作用域之外的脏路径 → 内容指纹。
+def _outside_paths(
+    root: Path, permitted: list[Path], previous: Iterable[str] = (),
+) -> dict[str, tuple[int, ...]]:
+    """Observe directory entries, never the payloads of unrelated research files.
 
-    指纹是必要的：只比路径集合，"已在场文件被改了内容"就不可见 —— 而篡改
-    上游文件恰恰是最贵的那类越界。只哈希内容，不看 mode（mode 会被 chmod
-    类操作扰动，正是旧守卫的误判源之一），不存字节（见证不需要恢复能力）。
+    Retain prior paths in the comparison. An untracked file can disappear and
+    a modified file can become clean. A checkpoint alone changes neither entry.
+    Metadata changes are signals only. Publication requires an independent digest.
     """
     dirty = _status_paths(_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all"))
-    out: dict[str, str] = {}
-    for item in dirty:
-        if Path(item).is_relative_to(_LEGACY_QUARANTINE):
+    out = {}
+    for item in set(dirty).union(previous):
+        relative = Path(item)
+        if relative.is_relative_to(_LEGACY_QUARANTINE) or any(relative.is_relative_to(p) for p in permitted):
             continue
-        if any(Path(item).is_relative_to(area) for area in permitted):
-            continue
-        out[item] = _content_signature(root / item)
+        try:
+            entry = (root / relative).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            out[item] = ()
+        else:
+            out[item] = (
+                stat.S_IFMT(entry.st_mode), entry.st_dev, entry.st_ino, entry.st_size,
+                entry.st_mtime_ns, entry.st_ctime_ns,
+            )
     return out
 
 
@@ -962,16 +1000,16 @@ def record_root_delivery(state: Any, path: Path, data: bytes) -> None:
 
 
 def _content_signature(target: Path) -> str:
+    """Read bytes only for a concrete delivery or a changed bookkeeping record."""
     try:
-        if target.is_symlink():
-            return "symlink:" + target.readlink().as_posix()
-        if target.is_dir():
-            return "dir"
-        if not target.exists():
-            return "missing"
-        return hashlib.sha256(target.read_bytes()).hexdigest()
+        if not stat.S_ISREG(target.lstat().st_mode):
+            return "non-regular"
+        with target.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest()
+    except FileNotFoundError:
+        return "missing"
     except OSError:
-        return "unreadable"          # 读不了就当"说不清"，enforce 侧不据此报警
+        return "unreadable"
 
 
 def _committed_paths_between(root: Path, base: str, head: str) -> list[str] | None:
@@ -1065,7 +1103,9 @@ def unchanged_since(
     return not dirty.strip()
 
 
-def enforce_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
+def enforce_after_tool(
+    state: Any, tool_name: str, baseline: WorkspaceBaseline | None = None,
+) -> dict[str, Any] | None:
     """事后**见证**：报告这一次工具调用的越界写与 HEAD 变化。只报告。
 
     墙在别处（core/sandbox.py 的进程沙箱 + dangerous_commands 的 git 闸 +
@@ -1087,9 +1127,8 @@ def enforce_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
     if root_value is None or not owned_value:
         return None
     root = Path(root_value)
-    baseline = state.hook_state.pop(_GUARD_BASELINE_KEY, {}) or {}
-    permitted = [Path(owned_value), *_delegated_workspaces(state)]
-    state.hook_state.pop(_DELEGATED_KEY, None)
+    if baseline and baseline.owner is not state:
+        raise ValueError("Workspace observation belongs to another run")
 
     # ── HEAD：快进 = 平台的 checkpoint 权威在干活，抬基线；其余留证据 ──────
     #
@@ -1097,9 +1136,7 @@ def enforce_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
     # 不含 `.git`。所以"是不是快进"就够分类了 —— 不再需要"这个提交碰的路径
     # 在不在我派发过的子树里"那套 run 级委派记账（它曾经是误删实验数据的
     # 推断链条的一环）。
-    expected_head = str(
-        baseline.get("head") or state.hook_state.get("_project_workspace_expected_head") or ""
-    )
+    expected_head = baseline.head if baseline else state.hook_state.get("_project_workspace_expected_head")
     actual_head = _git(root, "rev-parse", "HEAD").strip()
     if expected_head and actual_head != expected_head:
         committed = _committed_paths_between(root, expected_head, actual_head)
@@ -1122,8 +1159,7 @@ def enforce_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
             )
 
     # ── 越界写：新出现的才是这一次调用的证据；报告，不动 ──────────────────
-    outside_before = baseline.get("outside")
-    if outside_before is None:
+    if baseline is None:
         # capture 没跑成 → 归因不了。不误报（没有 paths），也不假报「干净」：
         # 如实说这一次没见证。
         return {
@@ -1134,13 +1170,8 @@ def enforce_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
                 "「这次有没有在作用域外写东西」算不出来 —— 不是「没有越界」。"
             ),
         }
-    outside_now = _outside_paths(state, root, permitted)
-    fresh = sorted(
-        item for item, signature in outside_now.items()
-        if signature != "unreadable"
-        and outside_before.get(item, "") != signature
-        and outside_before.get(item) != "unreadable"
-    )
+    outside_now = _outside_paths(root, [Path(owned_value), *baseline.delegated], baseline.outside)
+    fresh = sorted(item for item, version in outside_now.items() if baseline.outside.get(item) != version)
     # Host lifecycle tools legitimately update runtime bookkeeping outside a
     # node's research directory. Preserve those observed signatures for platform
     # telemetry without blaming the author or asking it to repair control data.
@@ -1150,12 +1181,13 @@ def enforce_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
             "workspace_changed", tool_name=tool_name, node_type=state.node_type,
             run_id=state.run_id, workspace_prefix=".research", paths=bookkeeping,
             files_changed=len(bookkeeping), internal_only=True,
-            file_stats=[{"path": item, "before_signature": outside_before.get(item),
-                         "after_signature": outside_now[item]} for item in bookkeeping],
+            file_stats=[{"path": item, "after_signature": _content_signature(root / item)}
+                        for item in bookkeeping],
         )
     fresh = [item for item in fresh if classify_project_path(item) != BOOKKEEPING]
     deliveries = state.hook_state.get("_project_root_deliveries", {})
-    delivered = [item for item in fresh if deliveries.get(item) == outside_now[item]]
+    delivered = [item for item in fresh
+                 if item in deliveries and _content_signature(root / item) == deliveries[item]]
     if delivered:
         state.append_transcript(
             "workspace_changed", tool_name=tool_name, node_type=state.node_type, run_id=state.run_id,
@@ -1166,9 +1198,9 @@ def enforce_after_tool(state: Any, tool_name: str) -> dict[str, Any] | None:
         return None
     owners = {item: owning_node_for_path(root, root / item) for item in fresh}
     note = (
-        f"⚠️ 本次调用前后，作用域 `{owned_value}` 之外的 {len(fresh)} 个路径观测到变化"
+        f"⚠️ 本次调用前后，作用域 `{owned_value}` 之外的 {len(fresh)} 个路径观测到文件状态变化"
         f"（{', '.join(fresh[:5])}{'…' if len(fresh) > 5 else ''}）。"
-        "该差分的写入者未归因；文件保留在原地，观察记录已保存。"
+        "该差分的写入者未归因。已保存观察记录，平台未回退文件。"
     )
     state.append_transcript(
         "workspace_out_of_scope_writes",

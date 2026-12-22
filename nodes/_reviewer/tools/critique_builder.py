@@ -110,6 +110,11 @@ def _review_subject_snapshot(state: State, artifact_id: str) -> dict[str, Any]:
             f"artifact_under_review {artifact_id} has a stale record content_hash"
         )
     inputs = state.hook_state.get("node_inputs") or {}
+    if inputs.get("source_node_type") == "writing" and inputs.get("subject_version") is not None:
+        reference = inputs.get("artifact_id")
+        if (not reference or artifact_id != (state.resolve_artifact_id(reference) or reference)
+                or inputs["subject_version"] != record.get("version")):
+            raise ValueError("Review the assigned manuscript and its exact version.")
     assigned = inputs.get("project_review_assignment")
     if inputs.get("review_subject") is not None:
         from core.project_review_scope import verify_review_subject
@@ -564,7 +569,10 @@ async def _compose_review_critique(
         revision_review, claim_coverage = assessment_summary(
             state, artifact_under_review.strip(), d.get("revision_assessments") or [],
             d.get("final_claim_checks") or [])
-        _, revision_context = subject_context(state, artifact_under_review.strip())
+        subject_record, revision_context = subject_context(state, artifact_under_review.strip())
+        from core.review_dialogue import initial_opinion
+        if revision_context and (opening := initial_opinion(state, subject_record)):
+            revision_review["initial_assessment"] = opening
         current_concerns = carry_unassessed_concerns(
             revision_context, d["concerns"], d.get("revision_assessments") or [])
     except (OSError, ValueError) as exc:

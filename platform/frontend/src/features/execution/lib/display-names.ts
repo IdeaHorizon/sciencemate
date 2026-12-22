@@ -47,6 +47,27 @@ export function nodeDisplayName(nodeType: string | null | undefined, lang: Langu
   return label ? say(label, lang) : nodeType;
 }
 
+const BLOCKER_CATEGORIES: Record<string, Phrase> = {
+  missing_input: { zh: "缺少必要输入", en: "Missing input" },
+  missing_capability: { zh: "缺少所需工具或能力", en: "Missing capability" },
+  upstream_quality: { zh: "上游结果不满足要求", en: "Upstream quality issue" },
+  scientific_uncertainty: { zh: "科学依据尚不确定", en: "Scientific uncertainty" },
+  environment: { zh: "环境受限", en: "Environment" },
+  permission: { zh: "权限受限", en: "Permission" },
+  data: { zh: "数据缺失", en: "Data issue" },
+  compute: { zh: "算力受限", en: "Compute limit" },
+  network: { zh: "网络受限", en: "Network limit" },
+  upstream: { zh: "上游缺口", en: "Upstream gap" },
+  external_job: { zh: "外部作业受阻", en: "External job blocked" },
+  external_wait: { zh: "等待外部作业", en: "External wait" },
+  other: { zh: "执行受阻", en: "Blocked" },
+};
+
+export function blockerCategoryLabel(category: string, lang: Language): string {
+  const key = category.toLowerCase();
+  return Object.hasOwn(BLOCKER_CATEGORIES, key) ? say(BLOCKER_CATEGORIES[key], lang) : category;
+}
+
 /** 执行事件类型 → 一句短的说法。名单与 `execution-event.ts` 的 EXECUTION_EVENT_KINDS 对齐。 */
 export const EVENT_KIND_LABELS: Record<string, Phrase> = {
   "session.started": { zh: "会话开始", en: "Session started" },

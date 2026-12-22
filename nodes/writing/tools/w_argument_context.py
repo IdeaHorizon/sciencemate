@@ -79,6 +79,10 @@ def frozen_review_subject(state):
     subject = {"kind": "native_review_subject", "artifact_id": identifier,
                "version": record["version"], "content_hash": record["content_hash"],
                "source_revision": metadata.get("source_revision"), "pdf_sha256": metadata.get("pdf_sha256")}
+    from core.review_dialogue import reading_view
+    metadata = reading_view(state, record)["metadata"]
+    if metadata.get("dialogue_available"):
+        subject["dialogue_available"] = metadata["dialogue_available"]
     if metadata.get("scientific_revision_scope"):
         subject["scientific_revision_scope"] = metadata["scientific_revision_scope"]
     if metadata.get("revision_context"):

@@ -61,6 +61,13 @@ def direct_session_assignment(state, inputs, *, resumed=False):
     requests = _human_requests(state)
     if not requests:
         return inputs
+    # Resolve an unqualified whole research article once, before freezing the
+    # author assignment. Explicit draft or format requests remain narrower.
+    if inputs.get("mode") != "reader_edition":
+        outputs = plan.setdefault("requested_outputs", ["source", "pdf"])
+        if isinstance(outputs, list) and "pdf" in outputs and "source" in outputs:
+            plan["final_review_scope"] = "full"
+        inputs = {**inputs, "writing_work": plan}
     current = requests[-1]
     resolved = {**inputs, "task": current["text"]}
     resolved.pop("study_direction_sources", None)
@@ -197,6 +204,16 @@ def continuation_inputs(state, incoming: dict) -> dict:
     return {**original, "writing_revision_delta": incoming,
             "writing_owner": {"run_id": state.run_id, "accepted_digest": owner["accepted_digest"],
                               "scope": effective_scope(state, owner)}}
+
+
+def delivery_plan(state, owner):
+    """Read the current whole-paper outputs without changing the frozen brief."""
+    original = owner["accepted"]["original_node_inputs"].get("writing_work") or {}
+    delta = (state.hook_state.get("node_inputs") or {}).get("writing_revision_delta") or {}
+    revision = delta.get("writing_work") if isinstance(delta, dict) else None
+    if not isinstance(revision, dict) or revision.get("scope") not in (None, "complete_manuscript"):
+        return original
+    return {**original, **{k: revision[k] for k in ("requested_outputs", "final_review_scope") if k in revision}}
 
 
 def revision_action_stamp(state, delta):

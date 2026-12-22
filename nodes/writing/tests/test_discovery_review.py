@@ -103,11 +103,10 @@ async def test_valid_but_redundant_result_can_reach_coordinator_under_approval(t
 
     # The coordinator commissions a single diagnostic against the proposal.
     # Reuse the batch assessment to resume this author instead of a second review.
-    from core import result_review, runtime_phase, study_feedback
-    from core.loader import load_harness
+    from core import result_review, study_feedback
     from nodes.writing.project_replan import decision_for
     from shared.lib.study_comparison import bind_comparison, record_return
-    from tests.test_result_review import Analyst
+    from tests.test_result_review import Analyst, commission_assessment
     from tests.test_study_feedback import _run
 
     parent.hook_state["_callable_nodes"] = ["writing", "analysis"]
@@ -130,15 +129,10 @@ async def test_valid_but_redundant_result_can_reach_coordinator_under_approval(t
         assert result_review._paper_question(parent, [{**row, **change}]) is None
         assert result_review._paper_question(parent, [row, {**row, **change}]) is None
 
-    analyst = Analyst()
-    monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: analyst)
-    messages = []
-    await result_review.hand_back(parent, load_harness("_orchestrator"), messages, analyst, 1)
-    phase, = [item for item in runtime_phase.load(parent)["phases"].values()
-              if item["intent"]["node_type"] == "analysis"]
-    ref = phase["result"]["returned_assessment"]
+    receipt, _ = await commission_assessment(parent, monkeypatch, Analyst())
+    ref = receipt["returned_assessment"]
     assert ref["reassesses_project_replan"] == source
-    assert "project_replan_decision" in messages[-1].content
+    assert "project_replan_decision.reassessment_id" in receipt["research_followup"]
     decision = decision_for(parent, {"source": source}, {"source": source, "reassessment_id": ref["artifact_id"]})
     assert decision["decision"] == "reassessed"
     assert not result_review._assignment(parent)

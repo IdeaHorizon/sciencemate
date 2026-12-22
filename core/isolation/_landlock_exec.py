@@ -4,7 +4,7 @@
 独立脚本，不 import core（它跑在墙内，越少越好）。用法：
 
     python -I _landlock_exec.py abi                        # 内核 Landlock ABI（0 = 不可用）
-    python -I _landlock_exec.py [--network deny|allow] '<roots json>' -- cmd …
+    python -I _landlock_exec.py [--network deny|allow] [--withhold '<files json>'] '<roots json>' -- cmd …
 
 Landlock 不需要 user namespace（bwrap 需要），内核 ≥ 5.13 的普通用户就能用 ——
 所以它是 CI runner、node20、HPC 作业里的写墙主力。两条边，各有各的答案：
@@ -31,6 +31,7 @@ import json
 import os
 import stat
 import sys
+from pathlib import Path
 
 SYS_LANDLOCK_CREATE_RULESET = 444
 SYS_LANDLOCK_ADD_RULE = 445
@@ -164,18 +165,28 @@ def landlock_abi() -> int:
     return max(0, int(abi))
 
 
-def _filesystem_rules(roots: list[str], handled: int):
-    """The read side is open except for /dev. Device access is opt-in.
+def _filesystem_rules(roots: list[str], handled: int, withheld_files: tuple[str, ...] = ()):
+    """The read side is open except for /dev and explicitly withheld files.
 
     Landlock cannot subtract paths from an allow rule on /. Grant read
     access to its other children instead, without following aliases. Only
     standard streams, shared memory, PTYs and the assigned accelerator
     nodes get device access. Ordinary data roots never enable ioctl.
     """
-    with os.scandir("/") as entries:
-        for entry in entries:
-            if entry.name != "dev" and not entry.is_symlink():
-                yield entry.path, READ_FILE
+    # An ancestor grant would admit every descendant. Expand only those
+    # ancestors, keeping sibling grants and the existing device policy.
+    withheld = set(withheld_files)
+    ancestors = {str(parent) for path in withheld for parent in Path(path).parents}
+    pending = ["/"]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.path == "/dev" or entry.path in withheld or entry.is_symlink():
+                    continue
+                if entry.path in ancestors:
+                    pending.append(entry.path)
+                else:
+                    yield entry.path, READ_FILE
     for name in ("null", "zero", "full", "random", "urandom", "tty", "shm", "pts", "mqueue"):
         path = "/dev/" + name
         if not os.path.islink(path) and os.path.exists(path):
@@ -187,7 +198,7 @@ def _filesystem_rules(roots: list[str], handled: int):
         yield root, rights
 
 
-def restrict_writes_to(roots: list[str], *, network: bool = False) -> None:
+def restrict_writes_to(roots: list[str], *, network: bool = False, withheld_files: tuple[str, ...] = ()) -> None:
     """把自己关进「只许写这几个根」的规则集；``network=False`` 时再断网：ABI ≥ 4 用 Landlock
     拒 TCP bind/connect，再加一层 seccomp 禁建 AF_INET / AF_INET6 socket（UDP / DNS / 老内核
     上的 TCP 一起断，#1180）。
@@ -223,7 +234,7 @@ def restrict_writes_to(roots: list[str], *, network: bool = False) -> None:
         raise OSError(ctypes.get_errno(), "landlock_create_ruleset_failed")
     try:
         file_ok = READ_FILE | WRITE_FILE | TRUNCATE | IOCTL_DEV
-        for root, granted in _filesystem_rules(roots, handled):
+        for root, granted in _filesystem_rules(roots, handled, withheld_files):
             fd = os.open(root, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
             try:
                 mode = os.fstat(fd).st_mode
@@ -259,21 +270,25 @@ def main(argv: list[str]) -> int:
         # 显式两个词，不用布尔旗：`--network` 后面少写一个词就是用法错误，而不是
         # 静默落到某个默认值上。默认（不给）= deny，与 CommandSpec 的默认一致。
         if len(rest) < 2 or rest[1] not in ("allow", "deny"):
-            print("usage: _landlock_exec.py [--network allow|deny] '<roots json>' -- cmd ...",
+            print("usage: _landlock_exec.py [--network allow|deny] [--withhold '<files json>'] '<roots json>' -- cmd ...",
                   file=sys.stderr)
             return 64
         network = rest[1] == "allow"
         rest = rest[2:]
     try:
+        withheld = ()
+        if rest[0] == "--withhold":
+            withheld = tuple(json.loads(rest[1]))
+            rest = rest[2:]
         roots = json.loads(rest[0])
         assert rest[1] == "--" and len(rest) > 2
         command = rest[2:]
-    except (IndexError, ValueError, AssertionError):
-        print("usage: _landlock_exec.py [--network allow|deny] '<roots json>' -- cmd ...",
+    except (IndexError, TypeError, ValueError, AssertionError):
+        print("usage: _landlock_exec.py [--network allow|deny] [--withhold '<files json>'] '<roots json>' -- cmd ...",
               file=sys.stderr)
         return 64
     try:
-        restrict_writes_to([str(r) for r in roots], network=network)
+        restrict_writes_to([str(r) for r in roots], network=network, withheld_files=withheld)
     except OSError as exc:
         print(f"HARNESS_ISOLATION_ERROR landlock_setup_failed:{exc}", file=sys.stderr, flush=True)
         return 127

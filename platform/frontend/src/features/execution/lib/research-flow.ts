@@ -13,7 +13,7 @@ import {
   verdictTone,
   type BadgeTone,
 } from "../../research-state/lib/research-state.ts";
-import { nodeDisplayName } from "./display-names.ts";
+import { blockerCategoryLabel, nodeDisplayName } from "./display-names.ts";
 import type { ExecutionEvent } from "./execution-event.ts";
 import { parseRunLineage } from "./research-map.ts";
 import { belongsToRun, sameRun } from "./run-scope.ts";
@@ -325,20 +325,6 @@ function reviewVerdictLabel(verdict: string, lang: Language): string {
   if (v.includes("revise") || v.includes("rework")) return say({ zh: "需修订返工", en: "Revisions needed" }, lang);
   if (v.includes("block") || v.includes("reject") || v === "abort") return say({ zh: "审稿拦截", en: "Blocked by review" }, lang);
   return verdict || say({ zh: "审稿完成", en: "Reviewed" }, lang);
-}
-
-function blockerCategoryLabel(category: string, lang: Language): string {
-  const map: Record<string, { zh: string; en: string }> = {
-    environment: { zh: "环境受限", en: "Environment" },
-    permission: { zh: "权限受限", en: "Permission" },
-    data: { zh: "数据缺失", en: "Data issue" },
-    compute: { zh: "算力受限", en: "Compute limit" },
-    network: { zh: "网络受限", en: "Network limit" },
-    upstream: { zh: "上游缺口", en: "Upstream gap" },
-    external_wait: { zh: "等待外部作业", en: "External wait" },
-  };
-  const hit = map[category.toLowerCase()];
-  return hit ? say(hit, lang) : category;
 }
 
 function toReviewOutcome(detail: RecordReviewDetail, artifactPath: string | undefined, lang: Language): FlowReviewOutcome {
