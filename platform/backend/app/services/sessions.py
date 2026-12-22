@@ -1334,7 +1334,35 @@ async def session_execution_view(
     return current_run, state, view
 
 
-async def latest_context_window(db: AsyncSession, *, session_id: str) -> dict | None:
+async def session_navigation(
+    db: AsyncSession, *, user: User, project: Project, sessions: list[SessionProjection]
+) -> list[dict]:
+    """Share the live execution/approval view without reading Git or context history."""
+    if not sessions:
+        return []
+    capabilities = await effective_capabilities(db, user, project, api_names=True)
+    tokens = dict((await db.execute(
+        select(Run.session_id, func.sum(Run.total_tokens))
+        .where(Run.project_id == str(project.id))
+        .group_by(Run.session_id)
+    )).all())
+    items = []
+    for session in sessions:
+        _, _, view = await session_execution_view(db, user=user, project=project, session=session)
+        items.append({
+            "id": session.session_id,
+            "projectId": session.project_id,
+            "title": session.title,
+            "lifecycleStatus": session.lifecycle_status,
+            "capabilities": capabilities,
+            "updatedAt": session.updated_at,
+            "executionView": view,
+            "usage": {"totalTokens": int(tokens.get(session.session_id) or 0)},
+        })
+    return items
+
+
+async def latest_context_window(db: AsyncSession, *, tenant_id: str, session_id: str) -> dict | None:
     """这个会话的调度器上一次请求把窗口占到了哪里。
 
     只认**顶层** run 的报告（`parent_run_id IS NULL`）：子节点各有各的
@@ -1345,6 +1373,7 @@ async def latest_context_window(db: AsyncSession, *, session_id: str) -> dict | 
     row = await db.scalar(
         select(ExecutionEvent)
         .where(
+            ExecutionEvent.tenant_id == tenant_id,
             ExecutionEvent.session_id == session_id,
             ExecutionEvent.kind == "context.updated",
             ExecutionEvent.parent_run_id.is_(None),
@@ -1414,6 +1443,7 @@ async def session_response(
     # 这里只要别替它编一个数出来。
     unknown_cost_runs = int(run_stats[5] or 0)
     cost_value = None if unknown_cost_runs else run_stats[2]
+    capabilities = await effective_capabilities(db, user, project, api_names=True)
     return {
         "id": session.session_id,
         "projectId": session.project_id,
@@ -1460,8 +1490,8 @@ async def session_response(
             else None
         ),
         "modelBackendName": backend.display_name if backend else None,
-        "effectiveCapabilities": await effective_capabilities(db, user, project, api_names=True),
-        "capabilities": await effective_capabilities(db, user, project, api_names=True),
+        "effectiveCapabilities": capabilities,
+        "capabilities": capabilities,
         # 同上：会话状态 = **当前这一轮**的状态，不是"最新被更新的那条 run"。
         # 子 run 的 updated_at 天然晚于父 run，用 latest_run 会让会话顶部标签
         # 显示成子节点的状态（例如上一轮遗留子 run 的 "Needs input"）。
@@ -1495,7 +1525,9 @@ async def session_response(
         },
         # 上一次请求的窗口占用（顶层 run 的 `context.updated` 最新一条）。
         # 在飞的那一轮由事件流实时补，这里给的是"此刻已知的最新"。
-        "contextWindow": await latest_context_window(db, session_id=session.session_id),
+        "contextWindow": await latest_context_window(
+            db, tenant_id=session.tenant_id, session_id=session.session_id,
+        ),
         "retryCount": int(run_stats[3] or 0),
         "createdAt": session.created_at,
         "updatedAt": session.updated_at,

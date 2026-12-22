@@ -164,14 +164,15 @@ async def test_the_session_reads_the_newest_top_level_report_only(
         ]),
     )
 
-    got = await latest_context_window(execution_db, session_id="session-latest")
+    got = await latest_context_window(execution_db, tenant_id=turn2.tenant_id, session_id="session-latest")
     assert got is not None
     assert got["effectiveTokens"] == 61_000, got
     assert got["turn"] == 3
     assert got["runId"] == "run-turn-2"
     assert got["at"].replace(tzinfo=None) == datetime.fromisoformat(AT).replace(tzinfo=None)
 
-    assert await latest_context_window(execution_db, session_id="session-none") is None
+    assert await latest_context_window(execution_db, tenant_id=turn2.tenant_id, session_id="session-none") is None
+    assert await latest_context_window(execution_db, tenant_id="other-tenant", session_id="session-latest") is None
 
 
 def test_request_measurements_and_compaction_outcomes_keep_their_separate_units():

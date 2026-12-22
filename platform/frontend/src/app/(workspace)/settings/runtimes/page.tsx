@@ -9,6 +9,7 @@ import { qk } from "@/lib/query/keys";
 import { runtimeCheckTarget, type RemoteServer } from "@/lib/remote-runtime";
 import { RemoteRuntimeUpdate, useRemoteRuntime } from "@/features/update/RemoteRuntimeUpdate";
 import { useComputeInventory } from "@/features/compute/hooks/useComputeInventory";
+import { useProjectCardVisibility } from "@/features/projects/hooks/useProjectCardVisibility";
 import { RemoteServerForm } from "@/features/settings/components/RemoteServerForm";
 import { ModelConnections, type ModelsClient } from "@/features/settings/components/ModelConnections";
 import { Button } from "@/shared/ui";
@@ -61,6 +62,7 @@ function RemoteServerCard({ server, editing, onEdit, modelsOpen, onToggleModels 
 }) {
   const t = useT();
   const cache = useQueryClient();
+  const { rowRef, visible } = useProjectCardVisibility<HTMLElement>();
   const operation = useMutation({
     mutationFn: async (action: "check" | "disconnect" | "remove") => {
       if (action === "check") await api.checkRemoteServer(server.id);
@@ -69,16 +71,21 @@ function RemoteServerCard({ server, editing, onEdit, modelsOpen, onToggleModels 
     },
     onSuccess: async (_, action) => {
       if (action === "disconnect" && modelsOpen) onToggleModels();
-      await cache.invalidateQueries({ queryKey: qk.remoteServers() });
+      await Promise.all([
+        cache.invalidateQueries({ queryKey: qk.remoteServers(), exact: true }),
+        cache.invalidateQueries({ queryKey: qk.remoteVersion(server.id) }),
+        cache.invalidateQueries({ queryKey: qk.runtimeModels(server.id) }),
+        cache.invalidateQueries({ queryKey: qk.runtimeModelRoles(server.id) }),
+      ]);
     },
   });
-  // Re-read the live version after a connection change, including reconfiguration.
-  const runtime = useRemoteRuntime(editing || operation.isPending ? "" : runtimeCheckTarget(server));
+  // The settings list can contain many servers. Only visible cards need a live check.
+  const runtime = useRemoteRuntime(!visible || editing || operation.isPending ? "" : runtimeCheckTarget(server), "settings");
   const busy = editing || operation.isPending || runtime.updating;
   const disconnected = server.enabled === false;
   const connected = !disconnected && (server.connected || !!runtime.data);
 
-  return <section className="runtime-card" aria-label={server.name}>
+  return <section ref={rowRef} className="runtime-card" aria-label={server.name}>
     <h2>
       <Server size={16} />
       <span>{server.name}</span>
@@ -91,9 +98,13 @@ function RemoteServerCard({ server, editing, onEdit, modelsOpen, onToggleModels 
       {(disconnected || runtime.error) && server.version && t({ zh: " · 上次部署 {version}", en: " · Last installed {version}" }, { version: server.version })}
     </p>
     <p>{t({ zh: "项目和运行记录保存在服务器上。断开连接或关闭桌面不会停止远程任务。", en: "Projects and run records live on the server. Disconnecting or closing the desktop does not stop remote tasks." })}</p>
+    {/* Reserve the status line before observing the card. Adding it later can push
+        another visible server out of the viewport just after its check starts. */}
     {disconnected
       ? <small className="runtime-version-note">{t({ zh: "点击「连接检查」恢复连接后即可检查更新。", en: "Use Check connection to reconnect and check for updates." })}</small>
-      : <RemoteRuntimeUpdate runtime={runtime} surface="settings" />}
+      : runtime.id
+        ? <RemoteRuntimeUpdate runtime={runtime} surface="settings" />
+        : <small className="runtime-version-note" aria-hidden="true">&nbsp;</small>}
     <div className="runtime-actions">
       <Button size="sm" disabled={busy} onClick={() => operation.mutate("check")}>
         {operation.isPending && operation.variables === "check"

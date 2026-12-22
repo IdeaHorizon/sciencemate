@@ -2393,6 +2393,18 @@ async def test_harness_pause_is_waiting_human_and_not_fake_completion(
     assert pause_projection["payload"]["options"] == ["窄范围", "宽范围"]
     assert pause_projection["payload"]["askingNodeType"] == "literature"
 
+    async def pending_for_sidebar():
+        response = await client.post(
+            "/api/v1/sidebar/pending", json={"projectIds": [project_id]},
+            headers=_headers(researcher),
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["items"]
+
+    pending = await pending_for_sidebar()
+    assert [item["id"] for item in pending] == [conversation_id]
+    assert pending[0]["executionView"]["answer"]["pause"]["prompt"] == answer["pause"]["prompt"]
+
     resumed = await client.post(
         f"/api/v1/chat/projects/{project_id}/stream",
         headers=_headers(researcher),
@@ -2422,6 +2434,7 @@ async def test_harness_pause_is_waiting_human_and_not_fake_completion(
     assert completed.json()["attempts"][0]["status"] == "completed"
     assert resumed_done["command_id"] != done["command_id"]
     assert resumed_done["run_id"] == done["run_id"]
+    assert await pending_for_sidebar() == []
     completed_projection = await client.get(
         f"/api/v1/sessions/{done['session_id']}/events", headers=_headers(researcher)
     )

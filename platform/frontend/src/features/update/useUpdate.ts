@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { qk } from "@/lib/query/keys";
 import { useLanguage } from "@/shared/i18n";
 
 import { api, type UpdateStatus, type UpdateDownloadProgress } from "@/lib/api";
@@ -34,40 +36,37 @@ export const RESTART_NOTICE_MS = 2000;
 const wait = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
 
 export function useUpdate(options?: { checkOnMount?: boolean }) {
-  const checkOnMount = options?.checkOnMount ?? true;
-  const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const cache = useQueryClient();
+  const language = useLanguage();
+  // The banner and About share one check. Only the last subscriber aborts it on unmount.
+  const { data: status = null, dataUpdatedAt, error, refetch } = useQuery({
+    queryKey: qk.updateStatus(language),
+    queryFn: ({ signal }) => api.getUpdateStatus(signal),
+    enabled: options?.checkOnMount ?? true,
+    staleTime: 60_000,
+    retry: false,
+  });
   const [phase, setPhase] = useState<UpdatePhase>("idle");
-  const [problem, setProblem] = useState<string | null>(null);
-  /** 这个页面上一次问后端是什么时候。`status.checked_at` 是后端那一刻，这个是这一次。 */
-  const [lastChecked, setLastChecked] = useState<Date | null>(null);
+  const [actionError, setProblem] = useState<string | null>(null);
+  const problem = actionError ?? (phase === "idle" ? error?.message : null) ?? null;
+  const lastChecked = dataUpdatedAt ? new Date(dataUpdatedAt) : null;
   const [progress, setProgress] = useState<UpdateDownloadProgress | null>(null);
 
   const check = useCallback(async (): Promise<UpdateStatus | null> => {
     setPhase("checking");
     setProblem(null);
     try {
-      const next = await api.getUpdateStatus();
-      setStatus(next);
-      setLastChecked(new Date());
+      // A connection change can affect cached answers for other languages.
+      cache.removeQueries({ queryKey: qk.updateChecks(), type: "inactive" });
+      const next = await refetch({ throwOnError: true });
       setPhase("idle");
-      return next;
+      return next.data ?? null;
     } catch (error) {
       setProblem(error instanceof Error ? error.message : String(error));
       setPhase("idle");
       return null;
     }
-  }, []);
-
-  // 状态里那几句（没查成的原因、上次没装上的原因）是后端按这一屏的语言说的：换了语言重问一次。
-  const language = useLanguage();
-  useEffect(() => {
-    if (!checkOnMount) return;
-    let cancelled = false;
-    api.getUpdateStatus()
-      .then((next) => { if (!cancelled) { setStatus(next); setLastChecked(new Date()); } })
-      .catch((error) => { if (!cancelled) setProblem(error instanceof Error ? error.message : String(error)); });
-    return () => { cancelled = true; };
-  }, [checkOnMount, language]);
+  }, [cache, refetch]);
 
   /** 下载、验证、暂存，然后重启。装完才重启，顺序反过来就是重启到同一个旧版本。 */
   const install = useCallback(async (fallbackMessage: string) => {
@@ -76,7 +75,9 @@ export function useUpdate(options?: { checkOnMount?: boolean }) {
     setProblem(null);
     try {
       const staged = await api.installUpdate(setProgress);
-      setStatus(staged);
+      await cache.cancelQueries({ queryKey: qk.updateChecks() });
+      cache.removeQueries({ queryKey: qk.updateChecks(), type: "inactive" });
+      cache.setQueryData(qk.updateStatus(language), staged);
       if (!staged.staged_version) {
         setPhase("failed");
         setProblem(staged.error ?? fallbackMessage);
@@ -89,18 +90,19 @@ export function useUpdate(options?: { checkOnMount?: boolean }) {
       setPhase("failed");
       setProblem(error instanceof Error ? error.message : String(error));
     }
-  }, []);
+  }, [cache, language]);
 
   /** 人看到「已更新到 X」了：后端记下，之后不再提。失败不打扰人 —— 下次启动再说一次而已。 */
   const acknowledge = useCallback(async () => {
-    setStatus((current) => (current ? { ...current, just_updated: null } : current));
+    cache.setQueriesData<UpdateStatus>({ queryKey: qk.updateChecks() },
+      current => current ? { ...current, just_updated: null } : current);
     try {
       await api.acknowledgeUpdate();
-      setStatus(await api.getUpdateStatus());
+      await refetch();
     } catch {
       // 记不下也不要紧：最坏是下次打开再提示一次。
     }
-  }, []);
+  }, [cache, refetch]);
 
   const restart = useCallback(async () => {
     setPhase("restarting");

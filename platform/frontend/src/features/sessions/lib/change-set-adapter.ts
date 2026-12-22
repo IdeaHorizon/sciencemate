@@ -99,12 +99,14 @@ export function adaptSessionChangeSet(
     throw new SessionRevisionContractError("ChangeSet identity does not match the requested Project Session");
   }
   const paths = changedPaths(field(source, "changedPaths", "changed_paths"));
+  const conflicts = Array.isArray(source.conflicts) ? source.conflicts.map(conflict) : undefined;
   return {
     projectId,
     sessionId,
     changedPaths: paths,
     changeCount: paths.length,
-    conflictCount: Array.isArray(source.conflicts) ? source.conflicts.length : 0,
+    conflictCount: conflicts?.length ?? 0,
+    conflicts,
     gitBranch: nullableString(field(source, "gitBranch", "git_branch"), "ChangeSet.gitBranch"),
     gitBaseCommitSha: nullableString(field(source, "gitBaseCommitSha", "git_base_commit_sha"), "ChangeSet.gitBaseCommitSha"),
     gitHeadCommitSha: nullableString(field(source, "gitHeadCommitSha", "git_head_commit_sha"), "ChangeSet.gitHeadCommitSha"),
@@ -140,10 +142,12 @@ function conflict(value: unknown, index: number): SessionMergeConflict {
   const resolution = item.resolution === undefined || item.resolution === null
     ? null
     : record(item.resolution, `Conflicts[${index}].resolution`);
+  // Git identifies a conflict by the same repository path used for resolution.
+  const path = item.path === undefined ? undefined : string(item.path, `Conflicts[${index}].path`);
   return {
-    id: string(item.id, `Conflicts[${index}].id`),
-    resourceType: resourceType(field(item, "resourceType", "resource_type"), `Conflicts[${index}].resourceType`),
-    resourceKey: string(field(item, "resourceKey", "resource_key"), `Conflicts[${index}].resourceKey`),
+    id: path ?? string(item.id, `Conflicts[${index}].id`),
+    resourceType: path ? "file" : resourceType(field(item, "resourceType", "resource_type"), `Conflicts[${index}].resourceType`),
+    resourceKey: path ?? string(field(item, "resourceKey", "resource_key"), `Conflicts[${index}].resourceKey`),
     baseVersionId: nullableString(field(item, "baseVersionId", "base_version_id"), `Conflicts[${index}].baseVersionId`),
     projectVersionId: nullableString(field(item, "projectVersionId", "project_version_id"), `Conflicts[${index}].projectVersionId`),
     proposedVersionId: nullableString(field(item, "proposedVersionId", "proposed_version_id"), `Conflicts[${index}].proposedVersionId`),
@@ -166,6 +170,9 @@ export function adaptSessionConflicts(payload: unknown) {
 
 export function adaptSessionConflict(payload: unknown) {
   const outer = record(payload, "Conflict response");
+  if (outer.path !== undefined && (outer.choice === "use_project" || outer.choice === "use_proposed")) {
+    return { path: string(outer.path, "Conflict response.path"), choice: outer.choice };
+  }
   return conflict(outer.conflict ?? outer, 0);
 }
 

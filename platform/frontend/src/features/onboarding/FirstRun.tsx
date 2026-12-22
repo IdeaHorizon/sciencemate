@@ -25,17 +25,17 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Compass, Cpu, LayoutDashboard, X } from "lucide-react";
 import { InterestPicker } from "@/features/feed/components/InterestPicker";
 import { useCapabilities, useHasCapability } from "@/features/capabilities";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
 import { LANDING_OPTIONS } from "@/features/settings/lib/landing-options";
-import { api, type DefaultLanding, type ModelRole } from "@/lib/api";
+import { api, type DefaultLanding } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import { Button } from "@/shared/ui";
 import { pushError } from "@/stores/notification";
-import { useLanguage, useT, type Phrase } from "@/shared/i18n";
+import { useT, type Phrase } from "@/shared/i18n";
 import { useProjectId } from "@/shared/routing/route-params";
 import { LanguageSwitch } from "@/features/settings/components/LanguageSwitch";
 import { GuidedTour } from "./GuidedTour";
@@ -57,6 +57,7 @@ const STEP_ICON: Record<OnboardingStep, typeof Cpu> = {
 
 export function FirstRun() {
   const t = useT();
+  const client = useQueryClient();
   const preference = useInterfaceSettings();
   const { capabilities } = useCapabilities();
   const canConnect = useHasCapability("connections");
@@ -72,16 +73,18 @@ export function FirstRun() {
   const [index, setIndex] = useState(0);
   const [dismissed, setDismissed] = useState(false);
   const [tourStarted, setTourStarted] = useState(false);
+  const needsOnboarding = preference.ready && !preference.settings.onboarding_done && !dismissed;
 
   // 事实只取一次：开场问的是"这台机器现在什么样"，问完就按那个样子走完。
   // 中途跟着状态变会让步骤在用户眼皮底下增减。
   useEffect(() => {
     if (canConnect === null || onAProject || facts !== null) return;
+    if (!needsOnboarding) return;
     let active = true;
     void (async () => {
       const [roles, interests] = await Promise.all([
-        api.listModelRoles().catch(() => []),
-        api.getFeedInterests().catch(() => null),
+        client.fetchQuery({ queryKey: qk.modelRoles(), queryFn: () => api.listModelRoles() }).catch(() => []),
+        client.fetchQuery({ queryKey: qk.feedInterests(), queryFn: () => api.getFeedInterests() }).catch(() => null),
       ]);
       if (!active) return;
       setFacts({
@@ -90,10 +93,10 @@ export function FirstRun() {
       });
     })();
     return () => { active = false; };
-  }, [canConnect, onAProject, facts]);
+  }, [canConnect, onAProject, facts, client, needsOnboarding]);
 
   const steps = facts ? stepsToShow(facts) : [];
-  const running = !dismissed && !onAProject && preference.ready && !preference.settings.onboarding_done && facts !== null;
+  const running = needsOnboarding && !onAProject && facts !== null;
   // 开场 = 几张卡片 + 最后贴在侧栏上的三个气泡。没有卡片要问（都配好了、只是没
   // 教过）就直接走气泡那一段 —— 那也是升级上来的老安装唯一会看到的东西。
   const open = running && steps.length > 0 && !tourStarted;
@@ -193,19 +196,12 @@ function ModelStep({
   const sharedWithOthers = useHasCapability("auth");
   const client = useQueryClient();
   const savedIds = useRef(new Map<string, string>());
-  const [roles, setRoles] = useState<ModelRole[]>([]);
+  // 和缺少模型提示共用同一份角色，切换语言时由界面设置统一刷新。
+  const { data: roles = [] } = useQuery({ queryKey: qk.modelRoles(), queryFn: () => api.listModelRoles() });
   const [main, setMain] = useState<ConnectionDraft>(emptyDraft());
   const [extras, setExtras] = useState<Record<string, ConnectionDraft>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // 角色的名字和说明是后端按语言给的：换了语言（第一张卡片顶上就能换）要重取。
-  const language = useLanguage();
-  useEffect(() => {
-    let active = true;
-    void api.listModelRoles().then((list) => { if (active) setRoles(list); }).catch(() => {});
-    return () => { active = false; };
-  }, [language]);
 
   const required = roles.find((role) => role.required);
   const optional = roles.filter((role) => !role.required);

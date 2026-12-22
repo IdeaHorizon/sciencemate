@@ -4,8 +4,11 @@ export function scienceGoalPath(projectId: string, sessionId: string) {
 
 export function projectSessionsCollectionPath(
   projectId: string,
-  options: { includeArchived?: boolean } = {},
+  options: { includeArchived?: boolean; navigation?: boolean } = {},
 ) {
   const path = `/projects/${encodeURIComponent(projectId)}/sessions`;
-  return options.includeArchived ? `${path}?includeArchived=true` : path;
+  const query = new URLSearchParams();
+  if (options.includeArchived) query.set("includeArchived", "true");
+  if (options.navigation) query.set("view", "navigation");
+  return query.size ? `${path}?${query}` : path;
 }

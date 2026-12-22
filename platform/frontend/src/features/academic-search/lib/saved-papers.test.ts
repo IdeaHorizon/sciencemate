@@ -42,7 +42,7 @@ test("检索页的「收藏」接到资讯的收藏，「点赞」没有了", ()
   const screen = readFileSync("src/features/academic-search/components/AcademicSearch.tsx", "utf8");
   // 以前两个按钮都只是页面里的 useState：刷新就没了，也进不了「收藏」页签。
   assert.doesNotMatch(screen, /setLiked|setSaved|AC\.like/, "点赞 / 收藏又退回成了页面里的一个状态");
-  assert.match(screen, /usePaperSaves\(\)/);
+  assert.match(screen, /usePaperSaves\(active && !!search\.data\?\.papers\.length\)/);
   const hook = readFileSync("src/features/academic-search/hooks/usePaperSaves.ts", "utf8");
   assert.match(hook, /api\.savePaperToFeedFolder\(/);
   assert.match(hook, /api\.undoFeedEngagement\(itemId, "save"\)/);

@@ -104,3 +104,40 @@ async def test_feed_response_attaches_shared_cache_without_model(monkeypatch, tm
     await feed._attach_cached_translations(items)
     assert items[0].title_zh == '颗粒沉降'
     assert items[0].abstract_zh == '流体模拟。'
+
+
+@pytest.mark.asyncio
+async def test_visible_page_disconnect_cancels_only_its_translation(monkeypatch):
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def translate(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    async def receive():
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    monkeypatch.setattr(literature, "translate_literature_page", translate)
+    payload = LiteratureTranslateIn(papers=[{"key": "a", "title": "Veterinary medicine"}])
+    with pytest.raises(literature.HTTPException) as exc:
+        await asyncio.wait_for(literature.translate_visible_page(
+            payload, SimpleNamespace(receive=receive), user=SimpleNamespace(), db=AsyncMock(), lang="en",
+        ), timeout=2)
+    assert exc.value.status_code == 499
+    assert stopped.is_set()
+
+
+@pytest.mark.asyncio
+async def test_visible_page_completes_without_waiting_for_a_disconnect(monkeypatch):
+    translated = object()
+    monkeypatch.setattr(literature, "translate_literature_page", AsyncMock(return_value=translated))
+    payload = LiteratureTranslateIn(papers=[{"key": "a", "title": "Veterinary medicine"}])
+    result = await asyncio.wait_for(literature.translate_visible_page(
+        payload, SimpleNamespace(receive=asyncio.Event().wait), user=SimpleNamespace(), db=AsyncMock(), lang="en",
+    ), timeout=2)
+    assert result is translated

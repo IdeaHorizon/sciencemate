@@ -36,3 +36,18 @@ export function inspectorRunIds(
   for (const run of runs ?? []) if (!run.parentRunId) push(run.id);
   return ids;
 }
+
+/** Only cleanly finished history may be folded. A missing run (e.g. outside
+ * the list limit), an error, or a pending decision still needs its own view. */
+export function deferRunHistory(
+  view: { phase: string; outcome?: string | null; waitingOn?: unknown; error?: unknown; transcriptIncomplete?: boolean } | undefined,
+  pending: boolean,
+  current: boolean,
+): "wait" | "fold" | "show" {
+  if (current) return "show";
+  if (pending) return "wait";
+  if (view?.phase === "ended" && view.outcome === "ok" && !view.error && !view.waitingOn && !view.transcriptIncomplete) {
+    return "fold";
+  }
+  return "show";
+}

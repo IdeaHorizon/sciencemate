@@ -480,6 +480,12 @@ async def _recommendation_progress(db, user, profile, *, recommendable: int,
     )
 
 
+def _ranking_snapshot(items: list[FeedItem]) -> list[FeedItem]:
+    """排序只读候选列。即使请求取消、数据库回滚，工作线程也不会触发 ORM 懒加载。"""
+    columns = FeedItem.__table__.columns.keys()
+    return [FeedItem(**{name: getattr(item, name) for name in columns}) for item in items]
+
+
 async def _build_feed_pool(user: User, db: AsyncSession, lang: Language | None = None) -> FeedTodayOut:
     """打开平台第一眼 —— Top 3 + 几个分区。
 
@@ -493,19 +499,19 @@ async def _build_feed_pool(user: User, db: AsyncSession, lang: Language | None =
     profile = await profile_service.build_profile(
         db, user=user, suppressed_item_ids=suppressed
     )
-    candidates = await ranking.candidate_items(db, profile=profile)
-    scored = ranking.rank(candidates, profile)
+    # 后台翻译会重建完整候选池。逐篇比对每个项目时，让会话等其他请求仍能得到响应。
+    candidates = _ranking_snapshot(await ranking.candidate_items(db, profile=profile))
+    scored = await asyncio.to_thread(ranking.rank, candidates, profile)
     # 小红书候选由期刊、Project画像和网页搜索三路汇合：各路先用自己的
     # 指标评分，再按5:3:2动态混排；不足的一路由其余路线自然递补。
-    rednote_scored = ranking.rank_rednote(
-        candidates, profile, user_id=str(user.id), base_scored=scored
+    rednote_scored = await asyncio.to_thread(
+        ranking.rank_rednote, candidates, profile, user_id=str(user.id), base_scored=scored
     )
     rednote_scored = await ranking.apply_behavior_preferences(
         db, user_id=str(user.id), scored=rednote_scored
     )
-    field_dynamics = await ranking.apply_behavior_preferences(
-        db, user_id=str(user.id), scored=ranking.rank_field_dynamics(candidates, profile)
-    )
+    dynamics = await asyncio.to_thread(ranking.rank_field_dynamics, candidates, profile)
+    field_dynamics = await ranking.apply_behavior_preferences(db, user_id=str(user.id), scored=dynamics)
 
     # 关注方向可能由旧客户端、管理员或其他入口修改；不能只依赖设置接口
     # 是否成功清理缓存。若今日选摘中的条目全部与当前画像无命中，丢弃旧选摘
@@ -727,9 +733,11 @@ async def preparing_translation_pool(user: User, db: AsyncSession) -> FeedTodayO
     async def build():
         suppressed = await ranking.suppressed_ids(db, user_id=user.id)
         profile = await profile_service.build_profile(db, user=user, suppressed_item_ids=suppressed)
-        candidates = await ranking.candidate_items(db, profile=profile, include_preparing=True)
-        matched = ranking.rank_rednote(candidates, profile, user_id=str(user.id))
-        dynamics = ranking.rank_field_dynamics(candidates, profile)
+        candidates = _ranking_snapshot(
+            await ranking.candidate_items(db, profile=profile, include_preparing=True)
+        )
+        matched = await asyncio.to_thread(ranking.rank_rednote, candidates, profile, user_id=str(user.id))
+        dynamics = await asyncio.to_thread(ranking.rank_field_dynamics, candidates, profile)
         seen, cards = set(), []
         for value in [*matched, *dynamics]:
             item = value.item
@@ -1549,7 +1557,9 @@ async def subscription_items(
         if not ranking.is_journal_notice(item)
         and (ranking.show_in_feed(item) or ranking.matches_subscribed_journal(item, profile))
     ]
-    ranked = ranking.rank([item for item, _, _ in matched], profile)
+    ranked = await asyncio.to_thread(
+        ranking.rank, _ranking_snapshot([item for item, _, _ in matched]), profile,
+    )
     reasons = {str(item.id): (source, reason) for item, source, reason in matched}
     chosen = [value.item for value in ranked[offset:offset + limit]]
     source_names, author_names = await _lookup_names(db, chosen)

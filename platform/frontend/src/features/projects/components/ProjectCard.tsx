@@ -7,6 +7,7 @@ import { useDeleteProject } from "../hooks/useProjects";
 import { formatRelativeTime } from "@/shared/format/dates";
 import { useLanguage, useT } from "@/shared/i18n";
 import { projectActivity } from "../lib/project-activity";
+import { useProjectCardVisibility } from "../hooks/useProjectCardVisibility";
 import { useProjectSessions } from "@/features/sessions/hooks/useSessions";
 import type { Project } from "@/lib/api";
 
@@ -17,9 +18,9 @@ export function ProjectCard({ project }: { project: Project }) {
   const t = useT();
   const mode = process.env.NEXT_PUBLIC_SESSION_MODE === "demo" ? "fixture" : "api";
   const reachable = !project.home || project.home.kind === "local" || project.home.reachable;
-  const enabled = project.status !== "archived" && reachable;
-  // Share the sidebar's query and execution projection, including remote routing.
-  // Poll only while the project list is mounted; hidden windows use Query defaults.
+  const { rowRef, visible } = useProjectCardVisibility();
+  // Offscreen cards release their subscription. The sidebar can still watch the same project.
+  const enabled = visible && project.status !== "archived" && reachable;
   const sessions = useProjectSessions(enabled ? project.id : undefined, mode, {
     refetchInterval: enabled && mode === "api" ? 15000 : false,
   });
@@ -31,6 +32,7 @@ export function ProjectCard({ project }: { project: Project }) {
   return (
     <>
     <Link
+      ref={rowRef}
       href={`/projects/${encodeURIComponent(project.id)}/chat`}
       className="project-list-row"
       onContextMenu={menu.onContextMenu}

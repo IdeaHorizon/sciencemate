@@ -486,8 +486,6 @@ def score_item(
         overlap = terms & signal.terms
         if len(overlap) < MIN_PROJECT_TERM_HITS:
             continue
-        if not _project_subject_matches(signal.name + " " + " ".join(signal.terms), item.title, item.summary):
-            continue
         # 泛词可以提高排序，但不能单独制造“和你的课题对得上”。
         specific_overlap = overlap - GENERIC_PROJECT_TERMS
         if not specific_overlap:
@@ -500,6 +498,10 @@ def score_item(
             # 是在编一个用户一眼就能证伪的理由。
             continue
         if best is None or strength > best[0]:
+            # 只有可能胜出的项目才需要拼接全部术语并核对文章主题。
+            topic = signal.name + " " + " ".join(signal.terms)
+            if not _project_subject_matches(topic, item.title, item.summary):
+                continue
             best = (
                 strength,
                 signal.project_id,
@@ -517,7 +519,6 @@ def score_item(
     routes = acquisition_routes(item)
     query = str(extra.get("discovery_query") or "")
     primary_query_term = query.split()[0] if query.split() else ""
-    query_subject_matches = bool(query) and _project_subject_matches(query, item.title, item.summary)
     # Chinese model queries often have a specific subject first, followed by a
     # broad method. A hit on the method alone is not evidence for the subject.
     primary_missed = bool(
@@ -529,18 +530,22 @@ def score_item(
         best = None
     owners = {str(value) for value in (extra.get("profile_user_ids") or [])}
     query_is_current = profile.active_project_queries is None or query in profile.active_project_queries
-    active_project_subject = any(
+    # 期刊等来源和已经失效的检索词用不上这条证据，跳过逐项目的主题核验。
+    can_use_query = (
+        query_is_current and bool(query) and not primary_missed and str(profile.user_id) in owners
+        and bool(routes & {"project_profile", "web"})
+    )
+    if can_use_query and any(
         (_project_subject_matches(signal.name + " " + " ".join(signal.terms), item.title, item.summary)
          or _particle_physics_evidence(signal.name + " " + " ".join(signal.terms), item.title, item.summary))
         for signal in profile.projects
-    )
-    if (query_is_current and active_project_subject and profile.projects
-            and str(profile.user_id) in owners and routes & {"project_profile", "web"}):
+    ):
+        query_subject_matches = _project_subject_matches(query, item.title, item.summary)
         try:
             query_relevance = float(extra.get("profile_query_relevance") or 0)
         except (TypeError, ValueError):
             query_relevance = 0.0
-        if query and not primary_missed and query_subject_matches and query_relevance >= MIN_PROJECT_QUERY_RELEVANCE:
+        if query_subject_matches and query_relevance >= MIN_PROJECT_QUERY_RELEVANCE:
             overlap = terms & extract_terms(query)
             specific = overlap - GENERIC_QUERY_TERMS
             # Chassis is also a biological production host. Vehicle alone can
@@ -558,9 +563,9 @@ def score_item(
         # A precise title is stronger evidence than the old broad search
         # score.  Keep this independent of that score so genuinely relevant
         # papers with low retrieval scores can still enter the project lane.
-        if query and not primary_missed and query_subject_matches and not matched_query_terms and "project_profile" in routes:
+        if query_subject_matches and not matched_query_terms and "project_profile" in routes:
             matched_query_terms = _vehicle_dynamics_title_evidence(query, item.title)
-        if query and not primary_missed and not matched_query_terms and "project_profile" in routes:
+        if not matched_query_terms and "project_profile" in routes:
             for signal in profile.projects:
                 evidence = _particle_physics_evidence(
                     signal.name + " " + " ".join(signal.terms), item.title, item.summary,

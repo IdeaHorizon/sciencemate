@@ -280,6 +280,27 @@ class ScienceGoalOut(ApiModel):
     manuscript_id: str = ""
 
 
+class NavigationUsageOut(ApiModel):
+    total_tokens: int
+
+
+class SessionNavigationOut(ApiModel):
+    """Only the fields shown in the sidebar and project cards."""
+
+    id: str
+    project_id: str
+    title: str
+    lifecycle_status: str
+    capabilities: list[str]
+    updated_at: datetime
+    execution_view: ExecutionViewOut
+    usage: NavigationUsageOut
+
+
+class SessionNavigationListOut(ApiModel):
+    items: list[SessionNavigationOut]
+
+
 class SessionOut(ApiModel):
     science_goal: ScienceGoalOut | None = None
     id: str
@@ -355,9 +376,20 @@ class SessionMessageOut(ApiModel):
     created_at: datetime
 
 
+class SessionInputUpdate(ApiModel):
+    id: str
+    command_id: str
+    sequence: int
+    run_id: str | None
+    input_status: str | None
+
+
 class SessionMessagesOut(ApiModel):
     items: list[SessionMessageOut]
     next_after_sequence: int
+    has_older: bool | None = None
+    pending_items: list[SessionMessageOut] = Field(default_factory=list)
+    updates: list[SessionInputUpdate] = Field(default_factory=list)
 
 
 class SessionInterruptRequest(ApiModel):

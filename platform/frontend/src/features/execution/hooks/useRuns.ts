@@ -55,7 +55,7 @@ export function useVisibleRuns(limit = 4) {
 export function useSessionRuns(sessionId: string, enabled = true, limit = 10) {
   return useQuery({
     queryKey: qk.sessionRuns(sessionId, limit),
-    queryFn: () => api.listRuns(undefined, limit, sessionId),
+    queryFn: ({ signal }) => api.listRuns(undefined, limit, sessionId, signal),
     enabled: enabled && !!sessionId,
   });
 }
@@ -64,7 +64,7 @@ export function useRunDetail(runId: string | null, enabled = true) {
   return useQuery({
     queryKey: runId ? qk.run(runId) : ["run", "none"],
     queryFn: runId
-      ? async () => assertCanonicalRunDetail(await api.getRun(runId), runId)
+      ? async ({ signal }) => assertCanonicalRunDetail(await api.getRun(runId, signal), runId)
       : skipToken,
     enabled,
   });
@@ -91,7 +91,7 @@ export function useRunEvents(
     queryFn: async ({ signal }) => {
       const cached = queryClient.getQueryData<ExecutionEvent[]>(key) ?? [];
       const incoming = await readCanonicalRunEventsAfter(
-        client, sessionId, runId, cached.at(-1)?.sequence ?? 0, signal,
+        client, sessionId, runId, cached.at(-1)?.sequence ?? 0, signal, 1000,
       );
       return mergeCanonicalRunEvents(
         queryClient.getQueryData<ExecutionEvent[]>(key) ?? [], incoming, sessionId, runId,
@@ -99,6 +99,7 @@ export function useRunEvents(
     },
     enabled: enabled && !!sessionId && !!runId,
     staleTime: Number.POSITIVE_INFINITY,
+    structuralSharing: false,
   });
 
   useEffect(() => {
@@ -107,10 +108,18 @@ export function useRunEvents(
     // rebuilding history and invalidating session state for old lifecycle events.
     if (!enabled || !follow || !query.isSuccess || !sessionId || !projectId || !runId) return;
 
-    const storeEvents = (incoming: readonly ExecutionEvent[]) => {
+    const storeEvents = (incoming: ExecutionEvent[], previous?: ExecutionEvent[], added?: ExecutionEvent[]) => {
+      if (queryClient.getQueryData(key) === incoming) return;
       let merged: ExecutionEvent[] = [];
       let novel: ExecutionEvent[] = [];
       queryClient.setQueryData<ExecutionEvent[]>(key, (current = []) => {
+        // The registry already checked scope, sequence and id conflicts. Only
+        // reconcile the full snapshot if a separate fetch raced this delivery.
+        if (current === previous && added) {
+          novel = added;
+          merged = incoming;
+          return incoming;
+        }
         const knownIds = new Set(current.map((event) => event.id));
         novel = incoming.filter((event) => !knownIds.has(event.id));
         merged = mergeCanonicalRunEvents(current, incoming, sessionId, runId);
@@ -125,7 +134,8 @@ export function useRunEvents(
       // 里最后一条是 run.started，客户端就会一直显示「运行中」。
       // 状态由后端现算（run_liveness + execution_view），这里只负责让它去问。
       const sawRunLifecycle = novel.some((event) => event.kind.startsWith("run."));
-      if (sawRunLifecycle || novel.some((event) => DETAIL_REFRESH_EVENT_KINDS.has(event.kind))) {
+      const needsDetail = novel.some((event) => DETAIL_REFRESH_EVENT_KINDS.has(event.kind));
+      if (sawRunLifecycle || needsDetail) {
         void queryClient.invalidateQueries({ queryKey: qk.run(runId), exact: true });
       }
       // run 生命周期事件 → 会话 runs 列表也要追上来。这份列表是很多判断的
@@ -139,6 +149,10 @@ export function useRunEvents(
         // 于是一轮跑起来之后顶栏会一直挂着**上一轮**的终态（实测：上一次 503
         // 的 Failed + 标题生成之前那段原始 prompt）。
         void invalidateSessionLifecycle(queryClient, projectId, sessionId);
+      } else if (needsDetail) {
+        // A decision or permission may arrive before a run pause. Refresh the
+        // answer affordance immediately even while live polling is throttled.
+        void invalidateSessionLifecycle(queryClient, projectId, sessionId);
       }
       return merged.at(-1)?.sequence ?? 0;
     };
@@ -149,7 +163,7 @@ export function useRunEvents(
       sessionId,
       runId,
       initialEvents: queryClient.getQueryData<ExecutionEvent[]>(key) ?? [],
-      readStream: async (afterSequence, signal, onEvent, onToken, onTokenGap) => {
+      readStream: async (afterSequence, signal, onEvent, onToken, onTokenGap, onReady) => {
         if (typeof WebSocket === "function") {
           try {
             return await readCanonicalRunEventStreamViaWs({
@@ -164,6 +178,7 @@ export function useRunEvents(
               onEvent,
               onToken,
               onTokenGap,
+              onReady,
             });
           } catch (error) {
             if (!(error instanceof WebSocketTransportUnavailableError)) throw error;
@@ -179,15 +194,18 @@ export function useRunEvents(
           onEvent,
           onToken,
           onTokenGap,
+          onReady,
         });
       },
-      readFallback: (afterSequence) => readCanonicalRunEventsAfter(
+      readFallback: (afterSequence, signal) => readCanonicalRunEventsAfter(
         client,
         sessionId,
         runId,
         afterSequence,
+        signal,
+        1000,
       ),
-      onEvents: (events) => { storeEvents(events); },
+      onEvents: storeEvents,
       async onTerminal(end) {
           queryClient.setQueryData<RunDetailResponse>(qk.run(runId), (current) => current
             ? {

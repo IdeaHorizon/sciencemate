@@ -1,38 +1,57 @@
 "use client";
 
-import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import { api, type FeedEngagementAction, type FeedSubscriptions, type FeedToday } from "@/lib/api";
+import { useMemo } from "react";
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, type FeedEngagementAction, type FeedSubscriptions } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
-import { useT } from "@/shared/i18n";
+import { editFeedCard, feedHead, feedTail, restoreDismissed, updateSave } from "../lib/feed-pages";
+import { useLanguage, useT } from "@/shared/i18n";
 import { pushError, pushSuccess } from "@/stores/notification";
 
 export function useFeedToday(enabled = true, sources = "domain,journal,scholar,project", progressEnabled = true) {
-  const pageSize = 21;
+  const language = useLanguage();
+  const read = api.getFeedToday.bind(api);
   const progress = useQuery({
     queryKey: ["feed", "progress"], enabled: enabled && progressEnabled,
-    queryFn: () => api.getFeedProgress(),
+    subscribed: enabled && progressEnabled,
+    queryFn: ({ signal }) => api.getFeedProgress(signal),
     refetchInterval: (query) => query.state.data?.pending || query.state.data?.translation_pending
       || query.state.data?.source_progress?.some((row) => ["searching", "preparing", "translating", "waiting"].includes(row.phase))
       || query.state.data?.phase === "searching"
       || query.state.data?.domain_progress?.some((row) => ["searching", "preparing", "translating", "not_started"].includes(row.phase)) ? 5000 : 60000,
   });
-  const list = useInfiniteQuery({
-    queryKey: [...qk.feedToday(), sources],
+  const first = useQuery({
+    ...feedHead(sources, language, read),
     enabled,
-    initialPageParam: 0,
+    subscribed: enabled,
     placeholderData: keepPreviousData,
-    queryFn: ({ pageParam }) => api.getFeedToday({ limit: pageSize, offset: pageParam, ready_only: true, sources }),
-    getNextPageParam: (lastPage, _pages, lastPageParam) =>
-      lastPage.has_more ? lastPageParam + pageSize : undefined,
-    // 在线采集运行时才短轮询；完成后的最后一次响应会把它自动关掉。
     refetchInterval: (query) => {
       if (!enabled) return false;
-      const first = query.state.data?.pages[0];
-      return first?.refreshing ? 15000 : first?.progress?.pending || first?.progress?.translation_pending || first?.progress?.project_error ? 15000 : 60000;
+      const page = query.state.data?.pages[0];
+      return page?.refreshing || page?.progress?.pending || page?.progress?.translation_pending
+        || page?.progress?.project_error ? 15000 : 60000;
     },
   });
-  return { ...list, data: list.data && { ...list.data, pages: list.data.pages.map((page, index) =>
-    index === 0 && progressEnabled && progress.data ? { ...page, progress: progress.data } : page) } };
+  const more = useInfiniteQuery({
+    ...feedTail(sources, language, first.data, read),
+    subscribed: enabled && !!first.data?.pages[0].has_more,
+  });
+  const page = first.data?.pages[0];
+  const tail = page?.has_more && !first.isPlaceholderData ? more.data : undefined;
+  const data = useMemo(() => {
+    if (!page) return undefined;
+    const head = progressEnabled && progress.data ? { ...page, progress: progress.data } : page;
+    return { pages: [head, ...(tail?.pages ?? [])], pageParams: [0, ...(tail?.pageParams ?? [])] };
+  }, [page, progressEnabled, progress.data, tail]);
+  return {
+    ...first,
+    data,
+    rankingChanged: first.data?.rankingChanged,
+    hasNextPage: !!page?.has_more && (!tail || more.hasNextPage),
+    isFetchingNextPage: more.isFetching,
+    isFetchNextPageError: more.isError,
+    fetchNextPage: more.fetchNextPage,
+  };
 }
 
 export function useRefreshFeedToday() {
@@ -58,10 +77,12 @@ export function useFeedItems(filters: {
   saved?: boolean;
   folder_id?: string;
   limit?: number;
-}) {
+}, enabled = true) {
   return useQuery({
+    enabled,
+    subscribed: enabled,
     queryKey: qk.feedItems(filters),
-    queryFn: () => api.listFeedItems(filters),
+    queryFn: ({ signal }) => api.listFeedItems(filters, signal),
   });
 }
 
@@ -114,7 +135,7 @@ export function useSaveFeedItem() {
       // update. Academic search instead uses its returned FeedItem projection.
       return { saved: true, saved_folder_id: folderId };
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["feed"] }),
+    onSuccess: (_, { itemId, folderId }) => updateSave(qc, itemId, true, folderId),
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "保存失败，请重试", en: "Could not save the article. Please try again." })),
   });
 }
@@ -122,7 +143,7 @@ export function useSaveFeedItem() {
 export function useFeedSubscriptionSearch(kind: "journal" | "scholar", query: string) {
   return useQuery({
     queryKey: qk.feedSubscriptionSearch(kind, query),
-    queryFn: () => api.searchFeedSubscriptions(kind, query),
+    queryFn: ({ signal }) => api.searchFeedSubscriptions(kind, query, signal),
     enabled: query.trim().length > 0,
   });
 }
@@ -131,7 +152,7 @@ export function useFeedSubscriptionItems(kind: "domain" | "journal" | "scholar" 
   return useInfiniteQuery({
     queryKey: [...qk.feedSubscriptionItems(), kind],
     initialPageParam: 0,
-    queryFn: ({ pageParam }) => api.getFeedSubscriptionItems(pageParam, 100, kind),
+    queryFn: ({ pageParam, signal }) => api.getFeedSubscriptionItems(pageParam, 100, kind, signal),
     getNextPageParam: (lastPage, _pages, lastPageParam) =>
       lastPage.length === 100 ? lastPageParam + 100 : undefined,
   });
@@ -167,9 +188,7 @@ export function useSaveFeedSubscriptions() {
       if (qc.isMutating({ mutationKey }) !== 1) return;
       // Keep the page mounted and the search results stable. Recommendations
       // refresh on return to their tab, rather than interrupting subscriptions.
-      qc.setQueryData<InfiniteData<FeedToday, number>>(qk.feedToday(), (current) =>
-        current ? { ...current, pages: current.pages.slice(0, 1), pageParams: current.pageParams.slice(0, 1) } : current);
-      void qc.invalidateQueries({ queryKey: qk.feedToday(), exact: true, refetchType: "none" });
+      void qc.invalidateQueries({ queryKey: qk.feedToday(), refetchType: "none" });
       void qc.invalidateQueries({ queryKey: qk.feedSubscriptions(), exact: true });
       void qc.invalidateQueries({ queryKey: qk.feedSubscriptionItems() });
     },
@@ -200,58 +219,35 @@ export function useFeedStatus() {
   });
 }
 
-/**
- * 记一次互动。
- *
- * `dismiss` 会把这条从候选池里永久移除，所以它必须让今天的选摘失效重取 ——
- * 否则用户点了"不感兴趣"，那张卡还留在原地，看起来像是按钮坏了。
- */
+/** 曝光只上报，不影响已加载的列表。 */
 export function useFeedImpression() {
   return useMutation({
     mutationFn: (itemId: string) => api.recordFeedEngagement(itemId, "impression"),
   });
 }
 
+/** 互动成功后只改对应卡片。撤销“不感兴趣”时按原页和原位置放回。 */
 export function useFeedEngagement() {
   const t = useT();
   const qc = useQueryClient();
-  const invalidate = () => {
-    void qc.invalidateQueries({ queryKey: ["feed"] });
-  };
   const record = useMutation({
     mutationFn: (vars: { itemId: string; action: FeedEngagementAction }) =>
       api.recordFeedEngagement(vars.itemId, vars.action),
-    onSuccess: (_data, vars) => {
-      if (vars.action === "open") {
-        qc.setQueriesData<InfiniteData<FeedToday>>({ queryKey: qk.feedToday() }, (current) =>
-          current && {
-            ...current,
-            pages: current.pages.map((page) => ({
-              ...page,
-              feed: page.feed.map((card) => card.item.id === vars.itemId
-                ? { ...card, item: { ...card.item, viewed: true } }
-                : card),
-            })),
-          });
-      }
-      if (vars.action === "dismiss") {
-        qc.setQueriesData<InfiniteData<FeedToday>>({ queryKey: qk.feedToday() }, (current) =>
-          current && {
-            ...current,
-            pages: current.pages.map((page) => ({
-              ...page,
-              feed: page.feed.filter((card) => card.item.id !== vars.itemId),
-            })),
-          });
-      }
-      invalidate();
+    onSuccess: (_, { itemId, action }) => {
+      if (action === "open") editFeedCard(qc, itemId, { viewed: true });
+      if (action === "dismiss") editFeedCard(qc, itemId, null);
+      if (action === "save") return updateSave(qc, itemId, true, null);
     },
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "操作失败，请重试", en: "Action failed. Please try again." })),
   });
   const undo = useMutation({
     mutationFn: (vars: { itemId: string; action: FeedEngagementAction }) =>
       api.undoFeedEngagement(vars.itemId, vars.action),
-    onSuccess: invalidate,
+    onSuccess: (_, { itemId, action }) => {
+      if (action === "save") return updateSave(qc, itemId, false, null);
+      if (action === "dismiss") return restoreDismissed(qc, itemId);
+      if (action === "open") editFeedCard(qc, itemId, { viewed: false });
+    },
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "取消操作失败，请重试", en: "Could not undo the action. Please try again." })),
   });
   return { record, undo };

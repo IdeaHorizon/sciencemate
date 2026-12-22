@@ -1,6 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { projectRead } from "@/features/research-state/lib/project-read";
 import { api } from "@/lib/api";
 import { researchReviewKey } from "@/features/research-state/lib/research-session";
 import { useT } from "@/shared/i18n";
@@ -28,8 +29,8 @@ export function PersonalReviews({ projectId, sessionId }: { projectId: string; s
   const key = researchReviewKey(projectId, sessionId);
   const query = useQuery({
     queryKey: key,
-    queryFn: () => api.request<ReviewPage>(reviewUrl(projectId, sessionId)),
-    refetchOnMount: "always",
+    ...projectRead(client, projectId, (signal) =>
+      api.request<ReviewPage>(reviewUrl(projectId, sessionId), { signal })),
     retry: false,
     enabled: !!projectId,
   });

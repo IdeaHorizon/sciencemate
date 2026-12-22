@@ -1,10 +1,11 @@
 import { API_BASE_URL, ApiError, api, type CurrentUser } from "@/lib/api";
 import {
-  adaptCanonicalMessages,
   adaptCanonicalSession,
-  type CanonicalMessagePayload,
+  adaptSessionNavigation,
+  type NavigationPayload,
   type CanonicalSessionPayload,
 } from "../lib/session-adapter";
+import { readMessageWindow, type WindowOptions, type MessageWindow } from "../lib/message-window";
 import { sessionFixtures, sessionMessageFixtures } from "../fixtures/session-fixtures";
 import type { ScienceGoal, ScienceGoalPatch } from "../lib/science-goal";
 import { projectSessionsCollectionPath, scienceGoalPath } from "../lib/session-paths";
@@ -17,10 +18,10 @@ import {
 } from "../lib/change-set-adapter";
 import type {
   ResearchSession,
+  SessionNavigationItem,
   ProjectFileTree,
   SessionCandidateInput,
   SessionChangeSet,
-  SessionMessage,
 } from "../types";
 import { say, type Language } from "@/shared/i18n";
 import { resultCode } from "@/features/feedback/report";
@@ -51,15 +52,18 @@ export async function listProjectSessions(
   lang: Language,
   currentUser?: CurrentUser | null,
   mode: SessionDataMode = "api",
-): Promise<ResearchSession[]> {
+  signal?: AbortSignal,
+): Promise<SessionNavigationItem[]> {
   if (mode === "fixture") return sessionFixtures(projectId, lang, currentUser);
   // 不再顺带拉 /runs：会话的局面由后端在 payload 里给成品。原先这里拉项目
   // 最近 100 条 run 供客户端自己推导，于是 run 多的项目里，老会话拿不到自己
   // 的 run，一律显示成 "Ready"。
-  const payload = await requestJson<CanonicalSessionPayload[] | { items: CanonicalSessionPayload[] }>(
-    projectSessionsCollectionPath(projectId, { includeArchived: true }),
+  // Older servers ignore the view parameter and return a full array.
+  const payload = await requestJson<NavigationPayload[] | { items: NavigationPayload[] }>(
+    projectSessionsCollectionPath(projectId, { includeArchived: true, navigation: true }),
+    { signal },
   );
-  return payloadItems(payload).map((session) => adaptCanonicalSession(session, lang, currentUser));
+  return payloadItems(payload).map((session) => adaptSessionNavigation(session, lang));
 }
 
 export async function getProjectSession(
@@ -68,6 +72,7 @@ export async function getProjectSession(
   lang: Language,
   currentUser?: CurrentUser | null,
   mode: SessionDataMode = "api",
+  signal?: AbortSignal,
 ): Promise<ResearchSession> {
   if (mode === "fixture") {
     const fixture = sessionFixtures(projectId, lang, currentUser).find((session) => session.id === sessionId);
@@ -77,8 +82,11 @@ export async function getProjectSession(
   }
   const payload = await requestJson<CanonicalSessionPayload>(
     `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}`,
+    { signal },
   );
-  if (payload.projectId !== projectId) throw new ContractViolation("Session project identity mismatch.");
+  if (payload.projectId !== projectId || payload.id !== sessionId) {
+    throw new ContractViolation("Session identity mismatch.");
+  }
   return adaptCanonicalSession(payload, lang, currentUser);
 }
 
@@ -93,24 +101,14 @@ export async function listSessionMessages(
   projectId: string,
   sessionId: string,
   lang: Language,
-  mode: SessionDataMode = "api",
-): Promise<SessionMessage[]> {
-  if (mode === "fixture") return sessionMessageFixtures(sessionId, lang);
-  const messages: CanonicalMessagePayload[] = [];
-  let cursor = 0;
-  const path = projectSessionsCollectionPath(projectId) + "/" + encodeURIComponent(sessionId) + "/messages";
-  while (true) {
-    const page = await requestJson<CanonicalMessagePayload[] | { items: CanonicalMessagePayload[] }>(
-      path + "?limit=500&afterSequence=" + cursor,
-    );
-    const items = payloadItems(page);
-    messages.push(...items);
-    if (Array.isArray(page) || items.length < 500) break;
-    const next = items[items.length - 1].sequence;
-    if (next <= cursor) throw new ContractViolation("Session message cursor did not advance.");
-    cursor = next;
+  mode: SessionDataMode,
+  options: WindowOptions,
+): Promise<MessageWindow> {
+  if (mode === "fixture") {
+    return { items: sessionMessageFixtures(sessionId, lang), before: null, after: 0 };
   }
-  return adaptCanonicalMessages(messages);
+  const path = projectSessionsCollectionPath(projectId) + "/" + encodeURIComponent(sessionId) + "/messages";
+  return readMessageWindow(sessionId, (params, signal) => requestJson(path + "?" + params, { signal }), options);
 }
 
 /** 标题由调用方按界面语言给 —— 它会存进库，此后谁打开都是这几个字。 */
@@ -436,13 +434,24 @@ export async function getSessionProjectTree(
   projectId: string,
   sessionId: string,
   path = "",
-): Promise<ProjectFileTree> {
+  expanded: string[] = [],
+  signal?: AbortSignal,
+) {
   const params = new URLSearchParams();
   if (sessionId) params.set("sessionId", sessionId);
   if (path) params.set("path", path);
+  for (const item of expanded) params.append("expanded", item);
   const query = params.size ? `?${params}` : "";
-  return requestJson<ProjectFileTree>(
-    `/projects/${encodeURIComponent(projectId)}/repository/tree${query}`,
+  return requestJson<ProjectFileTree & { levels?: ProjectFileTree[] }>(
+    `/projects/${encodeURIComponent(projectId)}/repository/tree${query}`, { signal },
+  );
+}
+
+export function getSessionMaterials(projectId: string, sessionId: string, signal: AbortSignal) {
+  // Older servers ignore view but still return the same receipt fields from sources.
+  const query = new URLSearchParams({ sessionId, path: "sources", view: "materials" });
+  return requestJson<{ entries: { name: string; path: string; sha256?: string; missing?: boolean }[] }>(
+    `/projects/${encodeURIComponent(projectId)}/repository/tree?${query}`, { signal },
   );
 }
 
@@ -521,7 +530,7 @@ export async function repairSessionEnvironment(
   );
 }
 
-export function latestSessionId(sessions: ResearchSession[]) {
+export function latestSessionId(sessions: SessionNavigationItem[]) {
   return [...sessions]
     .filter((session) => session.lifecycleStatus !== "archived")
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0]?.id ?? null;

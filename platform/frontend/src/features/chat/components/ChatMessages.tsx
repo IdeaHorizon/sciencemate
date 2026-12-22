@@ -67,7 +67,14 @@ function AssistantReply({ text, ...props }: React.ComponentProps<typeof RichText
   );
 }
 
+export interface ChatHistory {
+  loading: boolean;
+  failed: boolean;
+  load: () => Promise<void>;
+}
+
 export function ChatMessages({
+  history,
   sessionKey,
   messages,
   artifacts,
@@ -78,6 +85,7 @@ export function ChatMessages({
   bodyOwnedByAccessory,
   children,
 }: {
+  history?: ChatHistory;
   sessionKey: string;
   messages: ChatMessage[];
   onConceptClick?: (conceptId: string) => void;
@@ -99,6 +107,18 @@ export function ChatMessages({
   const { settings: interfaceSettings } = useInterfaceSettings();
   const messagesRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const prepend = useRef<{ anchor: HTMLElement; viewportTop: number; firstId?: string } | null>(null);
+  // Preserve the message under the reader's eyes even if the browser already
+  // applied some scroll anchoring of its own while the older page mounted.
+  useLayoutEffect(() => {
+    const saved = prepend.current;
+    const viewport = messagesRef.current;
+    if (!saved || !viewport || messages[0]?.id === saved.firstId) return;
+    if (saved.anchor.isConnected) {
+      viewport.scrollTop += saved.anchor.getBoundingClientRect().top - saved.viewportTop;
+    }
+    prepend.current = null;
+  }, [messages]);
   const [showJump, setShowJump] = useState(false);
   const followActiveRun = interfaceSettings.follow_active_run;
   const redundantOfferIds = useMemo(() => redundantOfferBodyIds(messages), [messages]);
@@ -166,6 +186,24 @@ export function ChatMessages({
     <div className="chat-transcript-viewport">
       <div className="messages" ref={messagesRef}>
         <div className="chat-transcript-content" ref={contentRef}>
+          {history && (
+            <button
+              type="button"
+              className="chat-history-action"
+              disabled={history.loading}
+              onClick={() => {
+                const anchor = contentRef.current?.querySelector<HTMLElement>("[data-chat-message-id]");
+                if (anchor) prepend.current = {
+                  anchor, viewportTop: anchor.getBoundingClientRect().top, firstId: messages[0]?.id,
+                };
+                void history.load();
+              }}
+            >
+              {history.loading ? t({ zh: "正在加载更早的消息…", en: "Loading earlier messages…" })
+                : history.failed ? t({ zh: "重试加载更早的消息", en: "Retry loading earlier messages" })
+                  : t({ zh: "加载更早的消息", en: "Load earlier messages" })}
+            </button>
+          )}
           {messages.map((m) => {
             const accessory = renderMessageAccessory?.(m);
             const suppressBody = isBlankUserMessage(m) || redundantOfferIds.has(m.id);

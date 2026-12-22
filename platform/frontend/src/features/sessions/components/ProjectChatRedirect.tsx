@@ -19,8 +19,9 @@ export function ProjectChatRedirect({ projectId, mode = "api" }: { projectId: st
   const { create } = useSessionMutations(projectId);
   const canCreate = canStartSession(user, project.data, mode);
   const opening = create.isPending || create.isSuccess;
-  // After archive/delete the cached list can still contain the session we just left.
-  const current = sessions.isSuccess && !sessions.isFetching ? sessions.data : undefined;
+  // Use a fresh sidebar result during a poll. Archive/delete invalidates the
+  // list immediately, so a stale result must still wait for its replacement.
+  const current = sessions.isSuccess && (!sessions.isFetching || !sessions.isStale) ? sessions.data : undefined;
 
   useEffect(() => {
     if (!current || opening) return;
@@ -44,8 +45,8 @@ export function ProjectChatRedirect({ projectId, mode = "api" }: { projectId: st
     );
   }
 
-  const hasSession = sessions.data?.some((session) => session.lifecycleStatus !== "archived");
-  if (!sessions.data || hasSession || project.isLoading) {
+  const hasSession = current?.some((session) => session.lifecycleStatus !== "archived");
+  if (!current || hasSession || project.isLoading) {
     return (
       <div className="session-redirect-loading">
         <Skeleton height={54} rounded="sm" />

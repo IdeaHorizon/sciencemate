@@ -178,7 +178,7 @@ def build(worktree: Path | str | None) -> list[CatalogEntry]:
         registration = {"registered": False, "stage": "", "errors": []}
         basis = "frozen" if is_frozen else "unsubmitted"
         if SUBMISSION_FIELD in head.metadata:
-            registration = submission_status(store.record(head.artifact_id), root)
+            registration = submission_status(store.record_from_head(head), root)
             basis = "registered" if registration["registered"] else "stale_submission"
         if head.metadata.get("deliverable") is False:
             basis = "excluded"

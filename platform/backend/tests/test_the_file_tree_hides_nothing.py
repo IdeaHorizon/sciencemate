@@ -232,3 +232,41 @@ def test_a_directory_is_bookkeeping_only_if_everything_in_it_is(tmp_path: Path) 
     assert top[".research"]["bookkeeping"] is True, (
         "调度器搬去 notes/ 之后，.research/ 里只剩平台自己的账（含记录账本）"
     )
+
+
+def test_expanded_folders_share_only_the_current_snapshot(tmp_path, monkeypatch):
+    repository, root = _workspace(tmp_path)
+    _fill(root, "paper/chapter", 3)
+    paths = ["paper", "paper/chapter", "paper/chapter"]
+    expected = [repository.file_tree("p1", session_id="s1", path=p, max_entries=2)
+                for p in ["", *paths[:2]]]
+    git = repository._git
+    calls = []
+
+    def traced(root, command, *args, **kwargs):
+        calls.append(command)
+        return git(root, command, *args, **kwargs)
+
+    monkeypatch.setattr(repository, "_git", traced)
+    result = repository.file_tree("p1", session_id="s1", expanded=paths, max_entries=2)
+    assert result.pop("levels") == expected[1:]
+    assert result == expected[0]
+    assert calls == ["ls-files", "ls-files", "diff"]
+    (root / "paper" / "chapter" / "extra.txt").write_text("new")
+    refreshed = repository.file_tree("p1", session_id="s1", expanded=paths)
+    assert refreshed["levels"][1]["totalEntries"] == 4
+
+    calls.clear()
+    assert repository.material_inventory("p1", session_id="s1") == {"entries": []}
+    assert calls == []
+
+
+def test_expanded_paths_obey_repository_boundaries(tmp_path):
+    import pytest
+    from app.services.project_repository import ProjectRepositoryError
+    repository, _ = _workspace(tmp_path)
+    for path in ["../elsewhere", ".git/refs", "/absolute"]:
+        with pytest.raises(ProjectRepositoryError):
+            repository.file_tree("p1", session_id="s1", expanded=[path])
+    with pytest.raises(ProjectRepositoryError):
+        repository.material_inventory("p1", session_id="not-attached")

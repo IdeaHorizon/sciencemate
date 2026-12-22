@@ -6,12 +6,14 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { api, type InterfaceSettings } from "@/lib/api";
 import { queryClient } from "@/lib/query/client";
 import { useAuth } from "@/features/auth";
 import { languageToSettleOnFirstOpen } from "@/features/settings/lib/first-language";
+import { hasLocalizedContent } from "@/features/settings/lib/localized-queries";
 import { isLanguage, languageForASystem, say, type Language } from "@/shared/i18n";
 
 export const INTERFACE_SETTINGS_CACHE_KEY = "atrium.interface_settings";
@@ -90,18 +92,22 @@ export function normalizeInterfaceSettings(value: unknown): InterfaceSettings | 
   } as InterfaceSettings;
 }
 
-/** 上一次摆出来的语言 —— 换了语言，后端按旧语言给的字（角色说明、资讯、状态句）就得重取。 */
-let languageOnScreen: string | null = null;
+let languageInQueries: Language | null = null;
 
-export function applyInterfaceSettings(settings: InterfaceSettings) {
+export function applyInterfaceSettings(settings: InterfaceSettings, committed = true) {
   // 后端的报错照这一屏的语言说：每一问都带上它（见 `api.speaking`）。
   api.speaking(settings.language);
-  if (languageOnScreen !== null && languageOnScreen !== settings.language) {
-    // 2026-10-19 真跑：开场卡片上点了 English，卡片标题换了，角色说明还是中文 —— 那段是
-    // 后端按语言给的，按中文取过一次就留着。查询全部作废、在屏的重取。
-    void queryClient.invalidateQueries();
+  // 导航状态和部分资讯读账号里已保存的语言，乐观切换时不要提前按旧语言重取。
+  if (committed && languageInQueries !== null && languageInQueries !== settings.language) {
+    const localized = {
+      predicate: (query: { queryKey: readonly unknown[]; state: { data: unknown } }) =>
+        hasLocalizedContent(query.queryKey, query.state.data),
+    };
+    // Initial reads without cached data would otherwise be joined by invalidateQueries.
+    void queryClient.cancelQueries(localized);
+    void queryClient.invalidateQueries(localized);
   }
-  languageOnScreen = settings.language;
+  if (committed) languageInQueries = settings.language;
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   root.lang = settings.language === "zh" ? "zh-CN" : "en";
@@ -145,19 +151,26 @@ function forgetLanguageBeforeSignIn() {
   }
 }
 
-function cacheAndApply(settings: InterfaceSettings) {
-  if (typeof localStorage !== "undefined") {
+function cacheAndApply(settings: InterfaceSettings, committed = true) {
+  try {
     localStorage.setItem(INTERFACE_SETTINGS_CACHE_KEY, JSON.stringify(settings));
+  } catch {
+    // Private browsing may disallow storage. The account remains authoritative.
   }
-  applyInterfaceSettings(settings);
+  applyInterfaceSettings(settings, committed);
 }
 
 export function InterfaceSettingsProvider({ children }: { children: React.ReactNode }) {
-  const { authenticated, ready: authReady } = useAuth();
+  const { authenticated, ready: authReady, user } = useAuth();
+  const account = user?.id ?? null;
   const [settings, setSettings] = useState(DEFAULT_INTERFACE_SETTINGS);
-  const [ready, setReady] = useState(false);
+  const [readyFor, setReadyFor] = useState<string | null>();
+  const ready = authReady && account === readyFor;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const revision = useRef(0);
+  const reading = useRef<AbortController | null>(null);
+  const pendingWrite = useRef<Promise<InterfaceSettings | null> | null>(null);
 
   useEffect(() => {
     const cached = readCachedSettings();
@@ -177,57 +190,93 @@ export function InterfaceSettingsProvider({ children }: { children: React.ReactN
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!authenticated) {
-      setReady(authReady);
+    const request = ++revision.current;
+    reading.current?.abort();
+    setSaving(false);
+    if (!account) {
+      setReadyFor(null);
       return null;
     }
+    const controller = new AbortController();
+    reading.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 5000);
     try {
-      const response = await api.getInterfaceSettings();
-      let current = normalizeInterfaceSettings(response) ?? DEFAULT_INTERFACE_SETTINGS;
-      // 这个人还没选过语言 → 按系统语言替他定一次，并存进账号（后端的文案读的是那一份，
-      // 不存的话界面是英文、资讯和失败说明还是中文）。存下之后这一问就答"选过了"。
-      // 问不到就不猜，照账号那份摆 —— 切换钮在侧栏上，用目标语言写着。
-      const hint = await api.getInterfaceLanguageHint().catch(() => null);
-      const language = hint && languageToSettleOnFirstOpen(hint, readLanguageBeforeSignIn(), browserLanguages());
-      if (language) {
-        const saved = await api.saveInterfaceSettings({ ...current, language }).catch(() => null);
-        current = (saved && normalizeInterfaceSettings(saved)) ?? { ...current, language };
-        forgetLanguageBeforeSignIn();
-      }
+      const preferences = api.getInterfaceSettings(controller.signal);
+      const languageHint = api.getInterfaceLanguageHint(controller.signal).catch(() => null);
+      const current = normalizeInterfaceSettings(await preferences) ?? DEFAULT_INTERFACE_SETTINGS;
+      if (request !== revision.current) return null;
       setSettings(current);
       cacheAndApply(current);
       setError(null);
-      return current;
+      // 账号已经给出了启动页。系统语言探测和首次写回不能挡住工作区。
+      setReadyFor(account);
+      const hint = await languageHint;
+      if (request !== revision.current) return null;
+      const language = hint && languageToSettleOnFirstOpen(hint, readLanguageBeforeSignIn(), browserLanguages());
+      if (!language) return current;
+      const selected = { ...current, language };
+      setSettings(selected);
+      cacheAndApply(selected, false);
+      // Give this write the remaining startup budget. A manual save queues behind it.
+      reading.current = null;
+      const write = api.saveInterfaceSettings({ ...current, language }, controller.signal).catch(() => null);
+      pendingWrite.current = write;
+      const saved = await write;
+      if (pendingWrite.current === write) pendingWrite.current = null;
+      if (request !== revision.current) return null;
+      const settled = normalizeInterfaceSettings(saved) ?? selected;
+      setSettings(settled);
+      cacheAndApply(settled);
+      if (saved) forgetLanguageBeforeSignIn();
+      return settled;
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : say(
+      if (request !== revision.current) return null;
+      setError(!controller.signal.aborted && caught instanceof Error ? caught.message : say(
         { zh: "无法加载界面设置", en: "Interface settings could not be loaded" },
-        // 这个 Provider 自己就是语言的出处，不能反过来去 useLanguage()。
-        isLanguage(settings.language) ? settings.language : "zh",
+        languageInQueries ?? "zh",
       ));
+      setReadyFor(account);
       return null;
     } finally {
-      setReady(true);
+      window.clearTimeout(timeout);
+      if (reading.current === controller) reading.current = null;
     }
-  }, [authenticated, authReady, settings.language]);
+  }, [account]);
+
+  const abandon = useCallback(() => {
+    ++revision.current;
+    reading.current?.abort();
+    pendingWrite.current = null;
+  }, []);
 
   useEffect(() => {
     if (!authReady) return;
     void refresh();
-  }, [authReady, refresh]);
+    return abandon;
+  }, [authReady, refresh, abandon]);
 
   const save = useCallback(async (next: InterfaceSettings) => {
+    const request = ++revision.current;
+    reading.current?.abort();
     const previous = settings;
     setSettings(next);
-    cacheAndApply(next);
+    cacheAndApply(next, false);
     setSaving(true);
     setError(null);
     try {
-      const response = await api.saveInterfaceSettings(next);
+      // 首次自动选择可能已开始写入，完整的偏好对象必须按先后顺序保存。
+      if (pendingWrite.current) await pendingWrite.current;
+      if (request !== revision.current) return next;
+      const write = api.saveInterfaceSettings(next);
+      pendingWrite.current = write.catch(() => null);
+      const response = await write;
       const saved = normalizeInterfaceSettings(response) ?? next;
+      if (request !== revision.current) return saved;
       setSettings(saved);
       cacheAndApply(saved);
       return saved;
     } catch (caught) {
+      if (request !== revision.current) throw caught;
       setSettings(previous);
       cacheAndApply(previous);
       setError(caught instanceof Error ? caught.message : say(
@@ -236,9 +285,13 @@ export function InterfaceSettingsProvider({ children }: { children: React.ReactN
       ));
       throw caught;
     } finally {
-      setSaving(false);
+      if (request === revision.current) {
+        pendingWrite.current = null;
+        setSaving(false);
+        setReadyFor(account);
+      }
     }
-  }, [settings]);
+  }, [settings, account]);
 
   const chooseLanguage = useCallback(async (language: Language) => {
     if (authenticated) {

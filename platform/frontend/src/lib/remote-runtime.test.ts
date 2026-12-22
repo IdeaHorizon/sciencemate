@@ -4,8 +4,38 @@ import { ApiClient } from "./api.ts";
 import {
   availabilityPollInterval, canKeepCachedSession, canReuseRemoteLogin, changeProjectRuntime, runtimeCheckTarget,
   runtimeUpdateOffer, runtimeUpdateStep, runtimeVersionSummary, shouldPromptRuntimeUpdate,
-  runtimeUpdateMode,
+  createSettingsVersionReader, retryRemoteOperation, runtimeUpdateMode,
 } from "./remote-runtime.ts";
+
+test("remote operation polling stops on expired IDs and bounds transient retries", () => {
+  const http = (status: number) => Object.assign(new Error("fixture"), { status });
+  for (const status of [400, 401, 403, 404, 409]) {
+    assert.equal(retryRemoteOperation(0, http(status)), false);
+  }
+  for (const error of [new TypeError("offline"), http(408), http(429), http(503)]) {
+    assert.deepEqual([0, 1, 2].map(n => retryRemoteOperation(n, error)), [true, true, false]);
+  }
+});
+
+test("settings checks use three slots and never start a queued server after it leaves the viewport", async () => {
+  const started: string[] = [];
+  const release: (() => void)[] = [];
+  const read = createSettingsVersionReader(async id => {
+    started.push(id);
+    await new Promise<void>(resolve => release.push(resolve));
+    return { name: id, remote_version: "1", desktop_version: "1", update_available: false, supports_unattended: true };
+  });
+  const signals = Array.from({ length: 5 }, () => new AbortController());
+  const calls = signals.map((item, i) => read(String(i), item.signal));
+  assert.deepEqual(started, ["0", "1", "2"]);
+  signals[3].abort();
+  await assert.rejects(calls[3], { name: "AbortError" });
+  release[0]();
+  await calls[0];
+  assert.deepEqual(started, ["0", "1", "2", "4"]);
+  release.slice(1).forEach(done => done());
+  await Promise.all([calls[1], calls[2], calls[4]]);
+});
 
 function recordingClient(payload: unknown = {}) {
   const requests: { url: string; init: RequestInit }[] = [];

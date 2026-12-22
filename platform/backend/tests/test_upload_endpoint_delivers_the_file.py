@@ -243,3 +243,32 @@ def _harness_checkout(monkeypatch):
     harness_contract._harness_root.cache_clear()
     yield
     harness_contract._harness_root.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_material_receipts_and_expanded_tree_keep_session_permissions(runtime_client):
+    client, _ = runtime_client
+    token = await _token(client, "researcher@atrium.local")
+    pid, sid = await _open_session(client, token)
+    path = f"/api/v1/projects/{pid}/repository/tree"
+    response = await client.post(
+        f"/api/v1/projects/{pid}/sessions/{sid}/files", headers=_headers(token),
+        files={"file": ("notes.txt", b"notes", "text/plain")},
+    )
+    assert response.status_code == 201
+    receipt = response.json()
+    options = {"sessionId": sid, "path": "sources", "view": "materials"}
+    response = await client.get(path, params=options, headers=_headers(token))
+    assert response.json()["entries"] == [{
+        "path": receipt["path"], "name": "notes.txt",
+        "sha256": receipt["sha256"], "missing": False,
+    }]
+    levels = {"sessionId": sid, "expanded": ["sources", "paper"]}
+    response = await client.get(path, params=levels, headers=_headers(token))
+    assert [level["path"] for level in response.json()["levels"]] == ["sources", "paper"]
+    assert response.json()["levels"][0]["entries"][0]["path"] == receipt["path"]
+    outsider = _headers(await _token(client, "outsider@other.local"))
+    for params in [levels, options]:
+        assert (await client.get(path, params=params, headers=outsider)).status_code == 403
+        missing = await client.get(path, params={**params, "sessionId": "other"}, headers=_headers(token))
+        assert missing.status_code == 404

@@ -9,6 +9,7 @@ import type {
   SessionGroup,
   SessionLifecycleStatus,
   SessionMessage,
+  SessionNavigationItem,
   SessionPendingApproval,
 } from "../types";
 
@@ -232,20 +233,35 @@ function attributionLabel(userId: string | null | undefined, lang: Language, cur
   return say({ zh: "项目成员", en: "Project member" }, lang);
 }
 
+export type NavigationPayload = Pick<CanonicalSessionPayload,
+  "id" | "projectId" | "title" | "lifecycleStatus" | "updatedAt" | "executionView" | "capabilities"
+> & { usage?: Pick<RunUsage, "totalTokens"> };
+
+export function adaptSessionNavigation(payload: NavigationPayload, lang: Language): SessionNavigationItem {
+  return {
+    id: payload.id,
+    projectId: payload.projectId,
+    title: payload.title || say({ zh: "未命名的研究", en: "Untitled research" }, lang),
+    lifecycleStatus: payload.lifecycleStatus,
+    updatedAt: payload.updatedAt,
+    execution: adaptExecutionView(payload.executionView),
+    usage: { totalTokens: payload.usage?.totalTokens ?? 0 },
+    capabilities: payload.capabilities ?? [],
+    source: "canonical",
+  };
+}
+
 export function adaptCanonicalSession(
   payload: CanonicalSessionPayload,
   lang: Language,
   currentUser?: CurrentUser | null,
 ): ResearchSession {
   return {
-    id: payload.id,
-    projectId: payload.projectId,
+    ...adaptSessionNavigation(payload, lang),
     scienceGoal: payload.scienceGoal,
-    title: payload.title || say({ zh: "未命名的研究", en: "Untitled research" }, lang),
     summary: payload.summary ?? null,
     createdByUserId: payload.createdByUserId ?? null,
     primaryDriverUserId: payload.primaryDriverUserId ?? null,
-    lifecycleStatus: payload.lifecycleStatus,
     baseCommitSha: payload.baseCommitSha ?? null,
     headCommitSha: payload.headCommitSha ?? null,
     aheadBy: payload.aheadBy ?? 0,
@@ -257,20 +273,16 @@ export function adaptCanonicalSession(
     modelBackendId: payload.modelBackendId ?? null,
     modelBackendName: payload.modelBackendName ?? null,
     createdAt: payload.createdAt,
-    updatedAt: payload.updatedAt,
     archivedAt: payload.archivedAt ?? null,
     runCount: payload.runCount ?? 0,
     unpublishedChangeCount: payload.unpublishedChangeCount ?? 0,
     materialMaxBytes: payload.materialMaxBytes,
     conflictCount: payload.conflictCount ?? 0,
-    execution: adaptExecutionView(payload.executionView),
     usage: payload.usage ?? { ...EMPTY_USAGE },
     contextWindow: readContextWindow(payload.contextWindow),
     retryCount: payload.retryCount ?? 0,
     driverLabel: payload.primaryDriverName || attributionLabel(payload.primaryDriverUserId, lang, currentUser),
     creatorLabel: payload.createdByName || attributionLabel(payload.createdByUserId, lang, currentUser),
-    capabilities: payload.capabilities ?? [],
-    source: "canonical",
   };
 }
 

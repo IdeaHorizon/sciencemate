@@ -103,7 +103,6 @@ def _read_session_changes(project_id: str, session: SessionProjection) -> Sessio
     from app.services.project_repository import (
         ProjectRepositoryError,
         get_project_repository,
-        run_in_repository_thread,
     )
 
     if not session.git_branch:
@@ -113,8 +112,7 @@ def _read_session_changes(project_id: str, session: SessionProjection) -> Sessio
         workspace = repository.session_status(
             project_id, session.session_id, base_commit=session.git_base_commit_sha
         )
-        ours, theirs = repository.session_change_paths(project_id, session.session_id)
-        differing = set(repository.paths_differing_from_main(project_id, session.session_id))
+        ours, conflicts = repository.session_paths_and_conflicts(workspace)
     except ProjectRepositoryError as exc:
         logger.warning("cannot read session changes for %s: %s", session.session_id, exc)
         return _empty()
@@ -126,10 +124,7 @@ def _read_session_changes(project_id: str, session: SessionProjection) -> Sessio
         behind_by=workspace.behind_by,
         worktree_clean=workspace.clean,
         changed_paths=tuple(ours),
-        # Native ledger streams are merged by actual record identity at the
-        # publish owner. A shared append-only filename is not a user conflict.
-        conflicting_paths=tuple(sorted((set(ours) & set(theirs) & differing)
-                                       - {repository._LEDGER_RELATIVE})),
+        conflicting_paths=tuple(conflicts),
     )
 
 

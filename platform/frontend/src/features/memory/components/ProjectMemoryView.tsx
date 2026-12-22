@@ -1,6 +1,7 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { projectRead } from "@/features/research-state/lib/project-read";
 import { api } from "@/lib/api";
 import { useProjectTruthSession } from "@/features/research-state/hooks/useProjectTruthSession";
 import { researchMemoryKey } from "@/features/research-state/lib/research-session";
@@ -23,10 +24,10 @@ export function ProjectMemoryView({ projectId, sessionId }: { projectId: string;
 
 function MemorySections({ projectId, sessionId }: { projectId: string; sessionId?: string }) {
   const t = useT();
+  const client = useQueryClient();
   const { data, isLoading, error } = useQuery({
     queryKey: researchMemoryKey(projectId, sessionId),
-    queryFn: () => api.listMemoryEntries(projectId, sessionId),
-    refetchOnMount: "always",
+    ...projectRead(client, projectId, (signal) => api.listMemoryEntries(projectId, sessionId, signal)),
   });
   if (isLoading) return <Skeleton height={140} />;
   if (error) {

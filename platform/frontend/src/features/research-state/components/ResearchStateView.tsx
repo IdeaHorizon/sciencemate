@@ -1,7 +1,8 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { projectRead } from "@/features/research-state/lib/project-read";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import { Badge, Card, Empty, Skeleton } from "@/shared/ui";
@@ -32,11 +33,12 @@ export function ResearchStateView({ projectId, sessionId }: { projectId: string;
   const t = useT();
   const lang = useLanguage();
   const truth = useProjectTruthSession(projectId, sessionId);
+  const client = useQueryClient();
   const records = useQuery({
     queryKey: qk.projectRecords(projectId, truth.sessionId ?? ""),
-    queryFn: () => api.getProjectRecords(projectId, truth.sessionId, "research_state"),
+    ...projectRead(client, projectId, (signal) =>
+      api.getProjectRecords(projectId, truth.sessionId, "research_state", { signal })),
     enabled: !!projectId && !truth.isLoading,
-    refetchOnMount: "always", // 共享工作区的另一会话可能刚写入了新进展。
   });
 
   if (truth.isLoading || records.isLoading) return <Skeleton height={180} />;

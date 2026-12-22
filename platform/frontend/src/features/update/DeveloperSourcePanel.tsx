@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { qk } from "@/lib/query/keys";
 
 import { sayWhereItRuns } from "@/features/update/say-where-it-runs";
 import { UpdateProgress } from "@/features/update/UpdateProgress";
@@ -30,32 +32,44 @@ export function DeveloperSourcePanel({ phase, restart }: {
 }) {
   const t = useT();
   const language = useLanguage();
+  const cache = useQueryClient();
   const [told, setTold] = useState<DeveloperSource | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [path, setPath] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const next = await api.getDeveloperSource();
+  useEffect(() => {
+    let active = true;
+    void cache.fetchQuery({
+      queryKey: qk.developerSource(language),
+      queryFn: () => api.getDeveloperSource(),
+      staleTime: 30_000,
+      retry: false,
+    }).then(next => {
+      if (!active) return;
       setTold(next);
       setPath((current) => current || next.declared || "");
-    } catch (error) {
+    }).catch(error => {
+      if (!active) return;
       if (error instanceof ApiError && error.status === 403) { setUnavailable(true); return; }
       setProblem(error instanceof Error ? error.message : String(error));
-    }
-  }, []);
+    });
+    return () => { active = false; };
+  }, [cache, language]);
 
-  // 后端那几句（目录为什么不合格）是按这一屏的语言说的：换了语言重问一次。
-  useEffect(() => { void load(); }, [load, language]);
+  const remember = (next: DeveloperSource) => {
+    cache.removeQueries({ queryKey: qk.developerSources() });
+    cache.setQueryData(qk.developerSource(language), next);
+    setTold(next);
+  };
 
   const save = async () => {
     setBusy(true);
     setProblem(null);
     try {
       const next = await api.setDeveloperSource(path.trim());
-      setTold(next);
+      remember(next);
       setPath(next.declared ?? "");
     } catch (error) {
       setProblem(error instanceof Error ? error.message : String(error));
@@ -68,7 +82,7 @@ export function DeveloperSourcePanel({ phase, restart }: {
     setBusy(true);
     setProblem(null);
     try {
-      setTold(await api.clearDeveloperSource());
+      remember(await api.clearDeveloperSource());
       setPath("");
     } catch (error) {
       setProblem(error instanceof Error ? error.message : String(error));

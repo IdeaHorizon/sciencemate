@@ -78,6 +78,48 @@ export function runtimeCheckTarget(server: Pick<RemoteServer, "id" | "enabled">)
   return server.enabled === false ? "" : server.id;
 }
 
+/** An expired operation ID is terminal. Retry transport errors and temporary HTTP failures twice. */
+export function retryRemoteOperation(failures: number, error: Error) {
+  if (failures >= 2) return false;
+  const status = "status" in error ? error.status : undefined;
+  return typeof status !== "number" || status === 408 || status === 429 || status >= 500;
+}
+
+/** Large viewports and browsers without IntersectionObserver can expose many cards at once. */
+export function createSettingsVersionReader(read: (id: string, signal: AbortSignal) => Promise<RuntimeVersion>) {
+  let active = 0;
+  const waiting = new Set<() => void>();
+  return async (id: string, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (active < 3) {
+      active++;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const start = () => {
+          signal.removeEventListener("abort", cancel);
+          resolve();
+        };
+        const cancel = () => {
+          waiting.delete(start);
+          reject(signal.reason);
+        };
+        waiting.add(start);
+        signal.addEventListener("abort", cancel, { once: true });
+      });
+    }
+    try {
+      signal.throwIfAborted();
+      return await read(id, signal);
+    } finally {
+      const next = waiting.values().next().value;
+      if (next) {
+        waiting.delete(next);
+        next(); // Transfer this slot directly to the next visible server.
+      } else active--;
+    }
+  };
+}
+
 export function runtimeVersionSummary({ remote_version: remote, desktop_version: desktop, update_available }: RuntimeVersion) {
   if (!remote) return { zh: "无法获取远程后端版本", en: "Server version unavailable" };
   if (!desktop) return { zh: `远程后端 ${remote}，无法获取桌面端版本`, en: `Server ${remote} · Desktop version unavailable` };

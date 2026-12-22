@@ -455,8 +455,11 @@ class RecordStore:
         """head 的 record；正文读不到（文件没了 / 解析到目录之外 / 不是 UTF-8）
         就是 None —— "账本里有、盘上没有"不是一份内容为空的记录，是读不到的记录。"""
         head = self.head(artifact_id, include_saves=False)
-        if head is None:
-            return None
+        return self.record_from_head(head) if head is not None else None
+
+    def record_from_head(self, head: Head) -> dict | None:
+        """Read the body against a head already selected in this ledger traversal."""
+        artifact_id = head.artifact_id
         content = self._read_content(head)
         if content is None:
             return None

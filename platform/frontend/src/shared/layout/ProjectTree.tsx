@@ -1,7 +1,10 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
+import { useQueryClient } from "@tanstack/react-query";
+import { qk } from "@/lib/query/keys";
+import { reviewsChanged } from "./sidebar-index";
 import { useRouter } from "next/navigation";
 import {
   Archive,
@@ -32,7 +35,7 @@ import {
   useRenameProject,
   useRestoreProject,
 } from "@/features/projects/hooks/useProjects";
-import { useProjectSessions, useSessionMutations, type ResearchSession } from "@/features/sessions";
+import { useProjectSessions, useSessionMutations, type SessionNavigationItem } from "@/features/sessions";
 import { useSessionDiagnostics } from "@/features/sessions/hooks/useSessionDiagnostics";
 import { useProjectId, useSessionId } from "@/shared/routing/route-params";
 import { ContextMenu, useContextMenu, type ContextMenuItem } from "@/shared/ui/ContextMenu";
@@ -43,10 +46,12 @@ import { useNotificationSettings } from "@/features/settings/useNotificationSett
 import { pushError, pushSuccess, useNotifications } from "@/stores/notification";
 import { useSettingsModal } from "@/stores/settings-modal";
 import { pendingReview, reviewPresentation, reviewSessionHref } from "@/features/sessions/lib/pending-review";
+import { observeProjectCard } from "@/features/projects/hooks/useProjectCardVisibility";
+import { useSidebarIndex } from "./useSidebarIndex";
 import { visibleSessions } from "./project-navigation";
 
 function SessionItem({ session, selected, canManage, mode }: {
-  session: ResearchSession; selected: boolean; canManage: boolean; mode: "api" | "fixture";
+  session: SessionNavigationItem; selected: boolean; canManage: boolean; mode: "api" | "fixture";
 }) {
   const t = useT();
   const router = useRouter();
@@ -190,7 +195,7 @@ function SessionItem({ session, selected, canManage, mode }: {
   );
 }
 
-function usePendingReviewAlerts(projectName: string, sessions: ResearchSession[] | undefined,
+function usePendingReviewAlerts(projectName: string, sessions: SessionNavigationItem[] | undefined,
                                 selectedId: string, enabled: boolean) {
   const t = useT();
   const router = useRouter();
@@ -247,7 +252,10 @@ function usePendingReviewAlerts(projectName: string, sessions: ResearchSession[]
   }, [enabled, projectName, router, selectedId, sessions, t]);
 }
 
-function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnabled }: {
+function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnabled,
+  titleMatchAt, reviews, watchCollapsed }: {
+  titleMatchAt: number; reviews?: SessionNavigationItem[];
+  watchCollapsed: (id: string) => () => void;
   project: Project; activeProjectId: string; selectedId: string; query: string; alertsEnabled: boolean;
 }) {
   const t = useT();
@@ -267,24 +275,53 @@ function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnab
   const restoreProject = useRestoreProject();
   const deleteProject = useDeleteProject();
   const active = project.id === activeProjectId;
-  const open = expanded || Boolean(query.trim());
+  const searching = !!query.trim();
+  const open = expanded || searching;
   const mode = process.env.NEXT_PUBLIC_SESSION_MODE === "demo" ? "fixture" : "api";
+  const projectMatches = project.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   const watchesReviews = mode === "api" && (active || watched);
-  const sessions = useProjectSessions(open || watchesReviews ? project.id : undefined, mode, {
-    refetchInterval: mode === "api" && (open || watchesReviews) ? 15000 : false,
-    refetchInBackground: watchesReviews && alertsEnabled,
+  const collapsedWatch = watchesReviews && !expanded && !active;
+  useEffect(() => collapsedWatch ? watchCollapsed(project.id) : undefined,
+    [collapsedWatch, project.id, watchCollapsed]);
+
+  // Searching only expands the presentation. Hydrate actual matches as they
+  // enter the sidebar viewport without creating new recurring subscriptions.
+  const [inView, setInView] = useState(false);
+  const observe = useCallback((row: HTMLElement | null) => {
+    if (!row) return;
+    const release = observeProjectCard(row, setInView);
+    return () => { release?.(); setInView(false); };
+  }, []);
+  const candidate = projectMatches || titleMatchAt > 0 || mode === "fixture";
+  const regular = active || expanded;
+  const searchOnly = searching && candidate && !regular;
+  const sessions = useProjectSessions(regular || searchOnly || collapsedWatch ? project.id : undefined, mode, {
+    enabled: regular || (searchOnly && (inView || mode === "fixture")),
+    refetchInterval: mode === "api" && regular ? 15000 : false,
+    refetchInBackground: watchesReviews && alertsEnabled && regular,
   });
-  usePendingReviewAlerts(project.name, sessions.data, selectedId, watchesReviews && alertsEnabled);
+  const client = useQueryClient();
+  const staleOffers = collapsedWatch && reviews && sessions.data && reviewsChanged(sessions.data, reviews);
+  useEffect(() => {
+    if (staleOffers) void client.invalidateQueries({
+      queryKey: qk.sessions(project.id, mode), exact: true, refetchType: "none",
+    });
+  }, [client, project.id, mode, staleOffers]);
+  // A changed aggregate key (another project collapsed) is briefly pending.
+  // Never fall back to a superseded list and re-announce the same decision.
+  const reviewRows = collapsedWatch ? reviews : sessions.isFetching ? undefined : sessions.data;
+  usePendingReviewAlerts(project.name, reviewRows, selectedId, watchesReviews && alertsEnabled);
   const mutations = useSessionMutations(project.id);
   const canCreate = canStartSession(user, project, mode);
   const canArchive = canCreate;
   const canManageSettings = mode === "api" && Boolean(project.capabilities?.includes("manage_settings"));
   const canArchiveProject = mode === "api" && Boolean(project.can_archive);
   const root = `/projects/${encodeURIComponent(project.id)}`;
-  const projectMatches = project.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
   const needle = projectMatches ? "" : query;
   const live = (sessions.data ?? []).filter((session) => session.lifecycleStatus !== "archived");
-  const pendingCount = mode === "api" ? live.filter(pendingReview).length : 0;
+  const [pendingCount, setPendingCount] = useState(0);
+  const count = mode === "api" ? reviewRows?.filter(pendingReview).length : 0;
+  if (count !== undefined && count !== pendingCount) setPendingCount(count);
   const archived = (sessions.data ?? []).filter((session) => session.lifecycleStatus === "archived");
   const selectedArchived = archived.some((session) => session.id === selectedId);
   const rows = visibleSessions(live, selectedId, limit, needle);
@@ -305,7 +342,15 @@ function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnab
     } catch { /* The mutation presents its error and leaves the current session open. */ }
   };
 
-  if (query.trim() && !projectMatches && sessions.data && rows.length === 0 && archivedRows.length === 0) return null;
+  // Keep a new title match observable even when an older cached list has no
+  // such row. Only the visible matches should request a replacement.
+  const missingMatch = searching && !projectMatches && !(rows.length || archivedRows.length);
+  const newerTitle = missingMatch && titleMatchAt > sessions.dataUpdatedAt;
+  const { isFetching, isError, refetch } = sessions;
+  useEffect(() => {
+    if (newerTitle && (regular || inView) && !isFetching && !isError) void refetch();
+  }, [newerTitle, regular, inView, isFetching, isError, refetch]);
+  if (missingMatch && !newerTitle && (!candidate || sessions.data)) return null;
 
   const projectMenuItems: ContextMenuItem[] = [];
   if (canCreate) {
@@ -375,7 +420,7 @@ function ProjectBranch({ project, activeProjectId, selectedId, query, alertsEnab
   }
 
   return (
-    <section className={cn("project-tree-branch", active && "is-active")}>
+    <section ref={searchOnly ? observe : undefined} className={cn("project-tree-branch", active && "is-active")}>
       <div className="project-tree-heading" data-menu-open={menu.at ? "true" : undefined} onContextMenu={menu.onContextMenu}>
         <button type="button" className="project-tree-disclosure" aria-expanded={open} aria-controls={childrenId}
           aria-label={t({ zh: "展开或收起 {name}", en: "Expand or collapse {name}" }, { name: project.name })}
@@ -460,6 +505,16 @@ export function ProjectTree() {
   const [query, setQuery] = useState("");
   const all = [...(projects.data ?? []), ...(activeProject.data ? [activeProject.data] : [])];
   const visible = all.filter((project) => project.status !== "archived" || project.id === activeProjectId);
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const watchCollapsed = useCallback((id: string) => {
+    setCollapsed(prev => new Set(prev).add(id));
+    return () => setCollapsed(prev => {
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+  const index = useSidebarIndex(visible, collapsed, query, alertsEnabled);
   return (
     <nav className="project-tree" aria-label={t({ zh: "项目和会话", en: "Projects and sessions" })} data-tour="research">
       <div className="project-tree-section-heading">
@@ -476,8 +531,13 @@ export function ProjectTree() {
       {projects.isError && <button type="button" className="project-tree-more" onClick={() => void projects.refetch()}>{t({ zh: "项目加载失败，重试", en: "Could not load projects. Retry" })}</button>}
       {projects.data && visible.length === 0 && <Link href="/projects?create=1" className="project-tree-more">{t({ zh: "创建第一个项目", en: "Create your first project" })}</Link>}
       <div className="project-tree-results">
-      {visible.map((project) => <ProjectBranch key={project.id} project={project} activeProjectId={activeProjectId} selectedId={selectedId} query={query} alertsEnabled={alertsEnabled} />)}
-      {query.trim() && <p className="project-tree-no-results">{t({ zh: "没有匹配的项目或会话", en: "No matching projects or sessions" })}</p>}
+      {visible.map((project) => <ProjectBranch key={project.id} project={project} activeProjectId={activeProjectId} selectedId={selectedId} query={query} alertsEnabled={alertsEnabled}
+        titleMatchAt={index.matches.get(project.id) ?? 0} watchCollapsed={watchCollapsed}
+        reviews={index.pending.get(project.id)} />)}
+      {index.loading && <p className="project-tree-message">{t({ zh: "正在搜索会话…", en: "Searching sessions…" })}</p>}
+      {index.failed && <button type="button" className="project-tree-more" onClick={() => void index.retry()}>
+        {t({ zh: "搜索失败，点击重试", en: "Search failed. Retry" })}</button>}
+      {query.trim() && !index.loading && !index.failed && <p className="project-tree-no-results">{t({ zh: "没有匹配的项目或会话", en: "No matching projects or sessions" })}</p>}
       </div>
       {all.some((project) => project.status === "archived" && project.id !== activeProjectId) && <Link href="/projects" className="project-tree-more">{t({ zh: "查看已归档项目", en: "View archived projects" })}</Link>}
     </nav>

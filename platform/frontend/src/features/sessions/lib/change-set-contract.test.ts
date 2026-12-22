@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 
-import { adaptSessionChangeSet } from "./change-set-adapter.ts";
+import { adaptSessionChangeSet, adaptSessionConflict } from "./change-set-adapter.ts";
 import { sessionUnpublishedCount, visibleSessionChangePaths } from "./session-change-projection.ts";
 
 /**
@@ -57,10 +57,16 @@ test("有改动那个样本：路径、统计、冲突都到得了面板", () =>
   assert.ok(changeSet.patch.includes("diff --git"));
 
   // 冲突的那个路径在冲突卡片里出现，正文列表就不再重复一遍。
-  const visible = visibleSessionChangePaths(changeSet.changedPaths, [
-    { id: "c1", resourceType: "artifact", resourceKey: "SHARED.md", status: "open" },
-  ] as never);
+  assert.equal(changeSet.conflicts?.[0].id, "SHARED.md");
+  assert.equal(changeSet.conflicts?.[0].resourceType, "file");
+  const visible = visibleSessionChangePaths(changeSet.changedPaths, changeSet.conflicts ?? []);
   assert.deepEqual(visible, ["literature/notes.md"]);
+});
+
+test("a conflict acknowledgement identifies the path without claiming it has disappeared", () => {
+  const receipt = { path: "SHARED.md", choice: "use_project", headCommitSha: "a".repeat(40) };
+  assert.deepEqual(adaptSessionConflict(receipt), { path: receipt.path, choice: receipt.choice });
+  assert.throws(() => adaptSessionConflict({ ...receipt, path: "" }));
 });
 
 test("干净会话是 0，不是「读不出来」", () => {

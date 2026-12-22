@@ -209,6 +209,11 @@ export interface ResearchSession {
   source: SessionSource;
 }
 
+/** Project navigation never supplies file or context details. */
+export type SessionNavigationItem = Pick<ResearchSession,
+  "id" | "projectId" | "title" | "lifecycleStatus" | "updatedAt" | "execution" | "capabilities" | "source"
+> & { usage: Pick<RunUsage, "totalTokens"> };
+
 export interface SessionMessage {
   id: string;
   sessionId: string;
@@ -271,6 +276,7 @@ export interface SessionChangeSet {
   changedPaths: string[];
   changeCount: number;
   conflictCount: number;
+  conflicts?: SessionMergeConflict[];
   gitBranch: string | null;
   gitBaseCommitSha: string | null;
   gitHeadCommitSha: string | null;
@@ -298,7 +304,7 @@ export interface SessionChangeItem {
 
 export interface SessionMergeConflict {
   id: string;
-  resourceType: RevisionResourceType;
+  resourceType: RevisionResourceType | "file";
   resourceKey: string;
   baseVersionId: string | null;
   projectVersionId: string | null;

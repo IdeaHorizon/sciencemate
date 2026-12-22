@@ -1035,3 +1035,16 @@ button.chat-run-node-toggle:hover .chat-run-node-arrow { opacity: 1; }
 .message-rich-text li > input + p { display: inline; margin-left: .5em; }
 .message-rich-text .katex-display { overflow-x: auto; overflow-y: hidden; padding: .25em 0; }
 .message-footnote { display: flex; gap: .5em; font-size: .9em; }
+
+.chat-history-action {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--color-fg-subtle);
+  font-size: var(--font-size-meta);
+}
+.chat-history-action:hover { color: var(--color-fg); background: var(--color-bg-subtle); }
+.chat-history-action:disabled { cursor: progress; }

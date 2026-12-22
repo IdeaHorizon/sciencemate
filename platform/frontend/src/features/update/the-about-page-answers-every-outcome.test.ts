@@ -31,7 +31,8 @@ test("it says which version is installed, and where that version came from", () 
 
 test("checking again is a button, and it really asks the backend", () => {
   assert.match(PANEL, /onClick=\{\(\) => void check\(\)\}/, "「检查更新」没接上 check()");
-  assert.match(HOOK, /api\.getUpdateStatus\(\)/, "check() 没有真去问后端");
+  assert.match(HOOK, /api\.getUpdateStatus\(signal\)/, "没有发起可取消的更新检查");
+  assert.match(HOOK, /await refetch\(/, "手动检查没有以共享查询重新检查");
 });
 
 /**

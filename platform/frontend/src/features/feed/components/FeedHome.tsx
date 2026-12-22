@@ -226,7 +226,8 @@ export function FeedHome() {
   const [onboardingStep, setOnboardingStep] = useState<"interests" | "subscriptions">("interests");
   const [recommendationSources, setRecommendationSources] = useState<Record<RecommendationSource, boolean>>({ domain: true, journal: true, scholar: true, project: true });
   const selectedSources = Object.entries(recommendationSources).filter(([, selected]) => selected).map(([source]) => source).join(",");
-  const today = useFeedToday(pane === "recommendations" && !subscriptionsOpen, selectedSources, POLL_FEED_PROGRESS);
+  const readingRecommendations = pane === "recommendations" && !subscriptionsOpen;
+  const today = useFeedToday(readingRecommendations, selectedSources, POLL_FEED_PROGRESS);
   // 截稿倒计时共用同一个时刻，避免同一屏的日界判断不一致。
   const now = useMemo(() => new Date(), []);
 
@@ -247,7 +248,7 @@ export function FeedHome() {
   };
 
   const [savedFolder, setSavedFolder] = useState("all");
-  const saved = useFeedItems({ saved: true, limit: 50, ...(savedFolder !== "all" ? { folder_id: savedFolder } : {}) });
+  const saved = useFeedItems({ saved: true, limit: 50, ...(savedFolder !== "all" ? { folder_id: savedFolder } : {}) }, pane === "saved");
 
   const data = useMemo(() => {
     const pages = today.data?.pages;
@@ -266,7 +267,7 @@ export function FeedHome() {
   const [translationRetry, setTranslationRetry] = useState(0);
   // 译文只给中文界面。英文界面读原文：不翻译，卡片也不用等译文出来才显示。
   const translating = lang === "zh";
-  const translations = useFeedTranslation(translating ? data?.feed.map((c) => c.item) ?? [] : [], translationRetry, translationRetry > 0);
+  const translations = useFeedTranslation(translating ? data?.feed.map((c) => c.item) ?? [] : [], translationRetry, readingRecommendations && translationRetry > 0);
   const sourceFeed = useMemo(
     () => data?.feed.filter((card) => card.recommendation_sources.some((source) => recommendationSources[source])) ?? [],
     [data?.feed, recommendationSources],
@@ -278,7 +279,7 @@ export function FeedHome() {
   const pendingTranslations = sourceFeed.length - visibleFeed.length;
   useEffect(() => {
     const node = loadMoreRef.current;
-    if (subscriptionsOpen || pane !== "recommendations" || today.isPlaceholderData || !hasNextPage || isFetchingNextPage || refreshToday.isPending) return;
+    if (subscriptionsOpen || pane !== "recommendations" || today.isPlaceholderData || today.isFetchNextPageError || !hasNextPage || isFetchingNextPage || refreshToday.isPending) return;
     // Hidden untranslated cards must not consume the first visible page.
     if (shouldPreloadFeedPage(data?.feed.length ?? 0, visibleFeed.length)) {
       void fetchNextPage();
@@ -290,7 +291,7 @@ export function FeedHome() {
     }, { rootMargin: "300px" });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [pane, subscriptionsOpen, today.isPlaceholderData, data?.feed.length, hasNextPage, isFetchingNextPage, fetchNextPage, refreshToday.isPending, pendingTranslations, visibleFeed.length]);
+  }, [pane, subscriptionsOpen, today.isPlaceholderData, today.isFetchNextPageError, data?.feed.length, hasNextPage, isFetchingNextPage, fetchNextPage, refreshToday.isPending, pendingTranslations, visibleFeed.length]);
   useEffect(() => {
     if (data && onboardingActive === null) setOnboardingActive(!data.onboarded);
   }, [data, onboardingActive]);
@@ -321,7 +322,7 @@ export function FeedHome() {
 
   if (pane === "recommendations" && today.isLoading) return <Skeleton height={420} />;
 
-  if (pane === "recommendations" && today.isError) {
+  if (pane === "recommendations" && today.isError && !today.data) {
     return (
       <Empty
         title={fc("home.error.title", lang)}
@@ -408,7 +409,7 @@ export function FeedHome() {
 
 
       <section className="feed-section" hidden={pane !== "search"}>
-        <AcademicSearch />
+        <AcademicSearch active={pane === "search"} />
       </section>
 
       {pane === "saved" && (
@@ -440,7 +441,9 @@ export function FeedHome() {
             <div className="feed-section-head">
               <div>
                 <h2 className="feed-section-title">{headline.title}</h2>
-                <p className="feed-section-subtitle">{headline.subtitle}</p>
+                <p className="feed-section-subtitle" role="status">{today.rankingChanged
+                  ? say({ zh: "推荐有更新，点击刷新查看。", en: "New recommendations available. Refresh to see them." }, lang)
+                  : headline.subtitle}</p>
               </div>
               <div className="feed-recommendation-controls">
                 <Button
@@ -519,6 +522,7 @@ export function FeedHome() {
                 </div>
               )
             )}
+            {today.isFetchNextPageError && <p role="alert">{fc("home.error.title", lang)}</p>}
             {today.hasNextPage && <div ref={loadMoreRef} style={{ minHeight: 1 }} aria-hidden />}
             <div className="feed-recommendation-controls">
               {today.hasNextPage && <Button variant="secondary" size="sm"

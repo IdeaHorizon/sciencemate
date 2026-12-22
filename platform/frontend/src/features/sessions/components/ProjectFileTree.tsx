@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { FileText, Folder } from "lucide-react";
 
 import { useSessionProjectTree } from "../hooks/useSessions";
@@ -80,61 +80,65 @@ export function ProjectFileTree({
    */
   onOpenFile?: (path: string) => void;
 }) {
-  const t = useT();
-  // 没有会话时问项目主干 —— 开关是 projectId，不是 sessionId。
-  const root = useSessionProjectTree(projectId, sessionId, "", !!projectId);
+  return <WorkspaceTree key={JSON.stringify([projectId, sessionId])}
+    projectId={projectId} sessionId={sessionId} onOpenFile={onOpenFile} />;
+}
 
-  if (root.isLoading && !root.data) {
-    return <p className="muted">{t({ zh: "正在加载文件…", en: "Loading files…" })}</p>;
+type TreeProps = {
+  levels: ReadonlyMap<string, ProjectFileTreeData>;
+  subscribe: (path: string) => () => void;
+  onOpenFile?: (path: string) => void;
+};
+
+function WorkspaceTree({ projectId, sessionId, onOpenFile }: {
+  projectId: string; sessionId: string; onOpenFile?: (path: string) => void;
+}) {
+  const t = useT();
+  const [paths, setPaths] = useState<string[]>([]);
+  const subscribe = useCallback((path: string) => {
+    setPaths(current => [...current, path].sort());
+    return () => setPaths(current => current.filter(item => item !== path));
+  }, []);
+  const query = useSessionProjectTree(projectId, sessionId, paths);
+  const levels = useMemo(() => new Map(query.data?.map(item => [item.path ?? "", item])), [query.data]);
+  const root = levels.get("");
+  if (query.isError && !root) {
+    return <button type="button" onClick={() => void query.refetch()}>{t({ zh: "加载失败，点击重试", en: "Could not load. Retry" })}</button>;
   }
-  if (root.data && root.data.entries.length === 0) {
+  if (!root) return <p className="muted">{t({ zh: "正在加载文件…", en: "Loading files…" })}</p>;
+  if (!root.entries.length) {
     return <p className="muted">{t({ zh: "还没有文件。助手生成的文件会显示在这里。", en: "No files yet. Files the assistant creates will appear here." })}</p>;
   }
 
   return (
     <section className="project-files-panel" aria-label={t({ zh: "项目文件", en: "Project files" })}>
       <p className="project-files-count">
-        {t({ zh: "项目里共 {count} 个文件", en: "{count} Project files" }, { count: root.data?.totalFiles ?? 0 })}
+        {t({ zh: "项目里共 {count} 个文件", en: "{count} Project files" }, { count: root.totalFiles })}
       </p>
       <div className="project-files-tree">
-        <Level
-          projectId={projectId}
-          sessionId={sessionId}
-          path=""
-          listing={root.data}
-          loading={root.isLoading}
-          onOpenFile={onOpenFile}
-        />
+        <Level path="" levels={levels} subscribe={subscribe} onOpenFile={onOpenFile} />
       </div>
     </section>
   );
 }
 
-/**
- * 一层：目录行（可展开）在前，文件行在后，平台记账单独分区。
- *
- * 根这一层的数据由上面传进来（它已经取过了），更深的层自己取 —— `enabled`
- * 跟着挂载：一个目录没被展开，它那层的请求就不会发出去。
- */
-function Level({
-  projectId,
-  sessionId,
-  path,
-  listing: given,
-  loading: givenLoading,
-  onOpenFile,
-}: {
-  projectId: string;
-  sessionId: string;
-  path: string;
-  listing?: ProjectFileTreeData;
-  loading?: boolean;
-  onOpenFile?: (path: string) => void;
+// A closed native details still mounts its children. Only subscribe to a level
+// while the user can see it, including folders in the bookkeeping section.
+function LazyFolder({ summary, children, className }: {
+  summary: ReactNode; children: ReactNode; className?: string;
 }) {
+  const [open, setOpen] = useState<boolean>(false);
+  return <details className={className} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{summary}</summary>
+    {open && children}
+  </details>;
+}
+
+function Level({ path, ...tree }: TreeProps & { path: string }) {
   const t = useT();
-  const fetched = useSessionProjectTree(projectId, sessionId, path, !given && !!projectId);
-  const listing = given ?? fetched.data;
-  const loading = given ? givenLoading : fetched.isLoading;
+  const { levels, subscribe } = tree;
+  useEffect(() => path ? subscribe(path) : undefined, [path, subscribe]);
+  const listing = levels.get(path);
 
   const [outputs, bookkeeping] = useMemo(() => {
     const all = listing?.entries ?? [];
@@ -144,7 +148,7 @@ function Level({
     ];
   }, [listing]);
 
-  if (loading && !listing) {
+  if (!listing) {
     return <p className="muted">{t({ zh: "正在加载…", en: "Loading…" })}</p>;
   }
 
@@ -152,25 +156,14 @@ function Level({
   // 而那份名单漏了 derivation / observation 两个后加的节点（真机看出来的）。
   return (
     <>
-      <EntryList
-        entries={outputs}
-        projectId={projectId}
-        sessionId={sessionId}
-        onOpenFile={onOpenFile}
-      />
+      <EntryList entries={outputs} {...tree} />
       {bookkeeping.length > 0 && (
-        <details className="project-files-bookkeeping">
-          <summary>
-            <span>{t({ zh: "平台记录", en: "Platform records" })}</span>
-            <small>{t({ zh: "{count} 个（如 .history/，不属于研究成果）", en: "{count} (such as .history/; not research outputs)" }, { count: bookkeeping.length })}</small>
-          </summary>
-          <EntryList
-            entries={bookkeeping}
-            projectId={projectId}
-            sessionId={sessionId}
-            onOpenFile={onOpenFile}
-          />
-        </details>
+        <LazyFolder className="project-files-bookkeeping" summary={<>
+          <span>{t({ zh: "平台记录", en: "Platform records" })}</span>
+          <small>{t({ zh: "{count} 个（如 .history/，不属于研究成果）", en: "{count} (such as .history/; not research outputs)" }, { count: bookkeeping.length })}</small>
+        </>}>
+          <EntryList entries={bookkeeping} {...tree} />
+        </LazyFolder>
       )}
       {listing && <LevelNotice listing={listing} />}
     </>
@@ -193,17 +186,8 @@ function LevelNotice({ listing }: { listing: ProjectFileTreeData }) {
   );
 }
 
-function EntryList({
-  entries,
-  projectId,
-  sessionId,
-  onOpenFile,
-}: {
-  entries: ProjectFileEntry[];
-  projectId: string;
-  sessionId: string;
-  onOpenFile?: (path: string) => void;
-}) {
+function EntryList({ entries, ...tree }: TreeProps & { entries: ProjectFileEntry[] }) {
+  const { onOpenFile } = tree;
   const t = useT();
   const lang = useLanguage();
   return (
@@ -211,23 +195,16 @@ function EntryList({
       {entries.map((entry) =>
         entry.kind === "directory" ? (
           <li key={entry.path} className={`is-${entry.status}`}>
-            <details>
-              <summary>
+            <LazyFolder summary={<>
                 <Folder size={12} />
                 <code>{entry.name}</code>
                 <small>
                   {t({ zh: "{count} 个文件", en: "{count} files" }, { count: entry.fileCount ?? 0 })} · {formatBytes(entry.sizeBytes)}
                   {entry.changedCount ? ` · ${t({ zh: "{count} 个未提交", en: "{count} uncommitted" }, { count: entry.changedCount })}` : ""}
                 </small>
-              </summary>
-              {/* 挂载即取数：没展开的目录一个请求都不发。 */}
-              <Level
-                projectId={projectId}
-                sessionId={sessionId}
-                path={entry.path}
-                onOpenFile={onOpenFile}
-              />
-            </details>
+            </>}>
+              <Level path={entry.path} {...tree} />
+            </LazyFolder>
           </li>
         ) : (
           <li key={entry.path} className={`is-${entry.status}`}>

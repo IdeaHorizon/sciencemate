@@ -670,6 +670,8 @@ async def get_project_repository_tree(
     project_id: str,
     session_id: str | None = Query(default=None, alias="sessionId"),
     path: str = Query(default="", max_length=1_000),
+    expanded: list[str] | None = Query(default=None, max_length=64),
+    view: Literal["listing", "materials"] = "listing",
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     lang: Language = Depends(language_on_screen),
@@ -687,12 +689,16 @@ async def get_project_repository_tree(
         run_in_repository_thread,
     )
 
+    if any(not item or len(item) > 1000 for item in expanded or ()):
+        raise HTTPException(status_code=422, detail="Invalid directory path")
+    repository = get_project_repository()
     try:
+        if view == "materials":
+            return await run_in_repository_thread(
+                repository.material_inventory, project_id, session_id=session_id,
+            )
         listing = await run_in_repository_thread(
-            get_project_repository().file_tree,
-            project_id,
-            session_id=session_id,
-            path=path,
+            repository.file_tree, project_id, session_id=session_id, path=path, expanded=expanded or (),
         )
     except ProjectRepositoryError as exc:
         raise HTTPException(status_code=409, detail=said_of(exc, lang, otherwise={

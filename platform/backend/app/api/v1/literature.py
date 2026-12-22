@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from urllib.parse import unquote
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 
 from app.auth import get_current_user
@@ -137,12 +137,32 @@ async def school_fulltext(record_id: str, user: User = Depends(get_current_user)
 @router.post("/translate", response_model=LiteratureTranslateOut, name="translate_literature_page")
 async def translate_visible_page(
     payload: LiteratureTranslateIn,
+    request: Request,
     user: User = Depends(get_current_user),
     db=Depends(get_db),
     lang: Language = Depends(language_on_screen),
 ) -> LiteratureTranslateOut:
     """按需翻译当前可见页；独立请求，不阻塞学术索引搜索结果。"""
-    return await translate_literature_page(payload, user=user, db=db, lang=lang)
+    # FastAPI has already consumed this POST body. Wait for the ASGI disconnect
+    # without polling. Only interactive page translations are tied to this tab.
+    async def disconnected():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    translation = asyncio.create_task(translate_literature_page(payload, user=user, db=db, lang=lang))
+    closed = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait((translation, closed), return_when=asyncio.FIRST_COMPLETED)
+        if translation in done:
+            return translation.result()
+        closed.result()
+        raise HTTPException(status_code=499, detail=say({
+            "zh": "已停止翻译离开的页面。", "en": "Translation stopped when the page closed."}, lang))
+    finally:
+        for task in (translation, closed):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(translation, closed, return_exceptions=True)
 
 
 async def translate_literature_page(

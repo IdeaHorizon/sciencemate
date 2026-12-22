@@ -43,6 +43,8 @@ export function useFeedTranslation(items: FeedItem[], retry = 0, autoTranslate =
   const pageKey = JSON.stringify(items.map((item, index) => [papers[index].key, item.title_zh, item.abstract_zh]));
 
   useEffect(() => {
+    if (!autoTranslate) return;
+    const controller = new AbortController();
     const publish = (updates: Awaited<ReturnType<typeof api.translateLiteraturePage>>["translations"]) => setTranslations((current) => {
       const next = { ...current };
       for (const item of updates) {
@@ -54,16 +56,16 @@ export function useFeedTranslation(items: FeedItem[], retry = 0, autoTranslate =
       return next;
     });
     const titles = new FeedTranslationQueue(
-      (batch) => api.translateLiteraturePage(batch.map((paper) => ({ ...paper, abstract: null })), false, { translate_abstracts: false }),
+      (batch) => api.translateLiteraturePage(batch.map((paper) => ({ ...paper, abstract: null })), false, { translate_abstracts: false }, controller.signal),
       publish, 2000, ["title"],
     );
     const abstracts = new FeedTranslationQueue(
-      (batch) => api.translateLiteraturePage(batch, false, { translate_titles: false }),
+      (batch) => api.translateLiteraturePage(batch, false, { translate_titles: false }, controller.signal),
       publish, 2000, ["abstract"],
     );
     queues.current = { titles, abstracts };
-    return () => { titles.dispose(); abstracts.dispose(); queues.current = null; };
-  }, [retry]);
+    return () => { titles.dispose(); abstracts.dispose(); controller.abort(); queues.current = null; };
+  }, [retry, autoTranslate]);
 
   useEffect(() => {
     if (!autoTranslate) return;

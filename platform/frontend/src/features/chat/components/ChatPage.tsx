@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import type { DragEvent, ReactNode } from "react";
-import { ChatMessages } from "./ChatMessages";
+import { ChatMessages, type ChatHistory } from "./ChatMessages";
 import type { ChatMessage, ArtifactLinkContext } from "../types";
 import type { ChatFailurePresentation } from "../lib/chat-error-presentation";
 import { useT } from "@/shared/i18n";
@@ -22,6 +22,7 @@ function ChatFailure({ failure }: { failure: ChatFailurePresentation }) {
  * messages yet, the greeting and a one-line description sit above the composer.
  */
 export function ChatPage({
+  history,
   sessionKey,
   messages,
   composer,
@@ -37,6 +38,7 @@ export function ChatPage({
   bodyOwnedByAccessory,
   onDropFiles,
 }: {
+  history?: ChatHistory;
   sessionKey: string;
   messages: ChatMessage[];
   composer: ReactNode;
@@ -60,7 +62,7 @@ export function ChatPage({
   }, []);
 
   const realMessages = messages.filter((m) => m.id !== "welcome");
-  const isEmpty = mounted && realMessages.length === 0;
+  const isEmpty = mounted && realMessages.length === 0 && !history;
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
     if (!event.dataTransfer.types.includes("Files")) return;
@@ -92,6 +94,7 @@ export function ChatPage({
     >
       <ChatMessages
         key={sessionKey}
+        history={history}
         sessionKey={sessionKey}
         messages={realMessages}
         artifacts={artifacts}
