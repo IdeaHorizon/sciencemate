@@ -45,13 +45,14 @@ _PROBE_CONNECT = (
 )
 
 
-def _rule(path: Path, verb: str) -> str:
+def _rule(path: Path, verb: str, access: str = "file-write*") -> str:
     quoted = str(path).replace("\\", "\\\\").replace('"', '\\"')
     kind = "literal" if path.is_file() else "subpath"
-    return f'({verb} file-write* ({kind} "{quoted}"))'
+    return f'({verb} {access} ({kind} "{quoted}"))'
 
 
-def seatbelt_profile(layers: WriteLayers, *, network: bool) -> str:
+def seatbelt_profile(layers: WriteLayers, *, network: bool,
+                     withheld_files: tuple[Path, ...] = ()) -> str:
     """规则后写的赢 —— 按 ``layers.ordered``（深度升序）发射，于是"最具体的声明赢"。
 
     这里此前发的是 broad → readonly → priority：一个住在只读根里的可写根会排在只读
@@ -65,6 +66,7 @@ def seatbelt_profile(layers: WriteLayers, *, network: bool) -> str:
         '(allow file-write* (subpath "/dev"))',
         *(_rule(path, "allow" if mode == "rw" else "deny") for path, mode in layers.ordered),
         *(_rule(path, "deny") for path in layers.git),
+        *(_rule(path, "deny", "file-read-data") for path in withheld_files),
     ]
     if not network:
         # ``network*`` 覆盖 ``network-outbound``，而 path-based 的 AF_UNIX connect 就是
@@ -146,7 +148,7 @@ class DarwinBackend:
         scratch_dir = private_scratch()
         layers = write_layers(spec.writable_roots, spec.readonly_roots, scratch_dir=scratch_dir,
                               persistent_cache=spec.persistent_cache)
-        profile = seatbelt_profile(layers, network=spec.network_access)
+        profile = seatbelt_profile(layers, network=spec.network_access, withheld_files=spec.withheld_files)
         exe = shutil.which("sandbox-exec") or SANDBOX_EXEC
         # 最内层是我们的垫片：sandbox-exec 自己 execvp 载荷失败只会
         # `sandbox-exec: execvp() of 'x' failed: …` + rc 71（本机实测），从咽喉看和"命令

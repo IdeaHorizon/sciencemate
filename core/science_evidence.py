@@ -416,12 +416,18 @@ def _inspect(view, ordered, manuscript_id, result, expected):
     result["manuscript_id"] = paper.artifact_id
     if (
         meta.get("delivery_format") != "pdf"
+        or not meta.get("build_id")
         or not meta.get("source_revision")
         or not all(
             meta.get(f"{key}_{field}") for key in ("source", "pdf") for field in ("path", "sha256")
         )
     ):
         gaps.append("缺少同版可编辑稿或 PDF")
+    elif status.get("working_copy_matches") is True:
+        result["pdf_verified"] = True
+        result["rebuild_verified"] = bool(
+            meta.get("rebuild_verified") is True and meta.get("source_bundle_sha256")
+            and meta.get("verified_bundle_sha256") == meta["source_bundle_sha256"])
     if status.get("working_copy_matches") is not True:
         gaps.append("工作区源码或 PDF 与已登记稿件不一致")
     if status["stage"] == "needs_research":
@@ -480,6 +486,8 @@ def manuscript_evidence(state, author, record, pin):
     facts = collect_science_evidence(state, manuscript_id=pin["artifact_id"], expected=pin)
     receipt = dict(manuscript=pin, review=facts.get("review"), stage=submission.get("stage"),
                    checks_complete=facts["ready"], gaps=facts["gaps"], plan=facts["plan"])
+    for check in ("pdf_verified", "rebuild_verified"):
+        receipt[check] = facts.get(check, False)
     if facts["binding"]:
         receipt.update(binding=facts["binding"], fingerprint=facts["fingerprint"])
     return receipt

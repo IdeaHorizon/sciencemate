@@ -1,11 +1,11 @@
 import { say, type Language } from "../../../shared/i18n/language.ts";
 import type { ExecutionEvent } from "./execution-event.ts";
-import { belongsToRun } from "./run-scope.ts";
+import { belongsToRun, sameRun } from "./run-scope.ts";
 import { retryProgressLabel } from "./failure-surface.ts";
 import { nodeDisplayName } from "./display-names.ts";
 import { nodeDispatchOf, type NodeDispatch } from "./dispatch-presentation.ts";
 import { readPayload, type EventPayloadView } from "./payload-view.ts";
-import { stepProgressLabel } from "./step-progress.ts";
+import { blockerDescription, childIssue, stepProgressLabel } from "./step-progress.ts";
 import {
   isVisibleResearchTool,
   researchToolFailurePresentation,
@@ -63,6 +63,7 @@ export type RunActivityStep = {
   nextDispatchStart?: number;
   title?: string;
   summary?: string;
+  issue?: string;
   currentStatus?: string;
   status: "running" | "completed" | "incomplete" | "failed" | "interrupted";
   /** Typed Data delivery classification separated from child lifecycle (#1096, #1189). */
@@ -76,9 +77,7 @@ export type RunActivityStep = {
   tools: RunActivityTool[];
 };
 
-/** Conversation view model: speech, receipts, or locally rendered dispatch status.
- * Dispatch text is generated from the typed fact, never copied from task inputs.
- */
+/** Dispatches carry card identity only. Only an actual utterance has text. */
 export type RunActivitySaid = {
   id: string;
   runId?: string;
@@ -139,6 +138,8 @@ export type RunActivityDetail = {
   steps: RunActivityStep[];
   directModelResponse: boolean;
   toolCount: number;
+  /** 根运行已有终态事件，且之后没有恢复。详情快照可能还没刷新。 */
+  rootEnded?: boolean;
   currentStatus?: string;
   retryCount: number;
   artifacts: RunActivityArtifact[];
@@ -329,6 +330,32 @@ function toolStatus(events: readonly ExecutionEvent[], parentInterrupted: boolea
   return "running";
 }
 
+/** 旧记录可能把内层生命周期记在父 run 上，只有 owningRun 才能结束或重启本轮。 */
+function rootTerminal(events: readonly ExecutionEvent[]) {
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.parentRunId || event.payload.owningRun === false) continue;
+    switch (event.kind) {
+      case "session.completed":
+      case "run.completed":
+        return "completed";
+      case "run.incomplete":
+      case "run.cancelled":
+      case "run.failed":
+      case "run.status_unknown":
+        return "interrupted";
+      case "run.queued":
+      case "run.started":
+      case "run.resumed":
+      case "run.continued":
+      case "run.rejoined":
+      case "run.retrying":
+      case "run.recovering":
+        return undefined;
+    }
+  }
+}
+
 function currentRunStatus(events: readonly ExecutionEvent[], terminal: boolean, lang: Language) {
   if (terminal) return undefined;
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -336,6 +363,14 @@ function currentRunStatus(events: readonly ExecutionEvent[], terminal: boolean, 
     const progress = stepProgressLabel(event, lang);
     if (progress) return progress;
     const payload = readPayload(event);
+    if (event.kind === "tool.completed" && (payload.technicalName === "run_node" || payload.technicalName === "run_nodes_parallel")) {
+      if (payload.resultStatus === "blocked") {
+        return say({ zh: "节点报告受阻", en: "A node reported a blocker." }, lang);
+      }
+      if (payload.resultStatus === "success" || payload.resultStatus === "incomplete") {
+        return say({ zh: "已收到节点回报", en: "Node report received" }, lang);
+      }
+    }
     if (event.kind.startsWith("tool.") && payload.technicalName && !isVisibleResearchTool(payload.technicalName)) {
       continue;
     }
@@ -346,7 +381,16 @@ function currentRunStatus(events: readonly ExecutionEvent[], terminal: boolean, 
       continue;
     }
     if (event.kind === "tool.retrying") return say({ zh: "正在重试工具操作", en: "Retrying an action" }, lang);
-    if (event.kind === "tool.completed") return say({ zh: "正在分析工具结果", en: "Analyzing tool results" }, lang);
+    if (event.kind === "tool.completed") {
+      if (payload.technicalName === "run_bash" || payload.technicalName === "safe_run_bash") {
+        return say({ zh: "正在核对命令输出", en: "Reviewing command output" }, lang);
+      }
+      if (payload.technicalName) {
+        const action = researchToolTitle(payload.technicalName, undefined, undefined, lang);
+        return say({ zh: "正在分析「{action}」的结果", en: "Analyzing the result of “{action}”" }, lang, { action });
+      }
+      return say({ zh: "正在分析工具结果", en: "Analyzing tool results" }, lang);
+    }
     // 执行还没结束：这次失败交给助手下一步处理，用户此刻不需要做什么。
     if (event.kind === "tool.failed") return say({ zh: "工具调用出错，正在处理", en: "A tool call failed; handling it" }, lang);
     if (event.kind === "run.recovering" && event.payload.reason === "void_turn") {
@@ -368,7 +412,7 @@ function currentRunStatus(events: readonly ExecutionEvent[], terminal: boolean, 
       const node = typeof event.payload.reportingNode === "string" && event.payload.reportingNode
         ? nodeDisplayName(event.payload.reportingNode, lang)
         : "";
-      const summary = typeof event.payload.summary === "string" ? event.payload.summary : "";
+      const summary = blockerDescription(event.payload, lang);
       const head = node
         ? say({ zh: "{node} 无法继续", en: "{node} is blocked" }, lang, { node })
         : say({ zh: "有一步无法继续", en: "A step is blocked" }, lang);
@@ -450,20 +494,12 @@ export function projectRunActivity(
   lang: Language,
 ): RunActivityDetail {
   const ordered = [...events].sort((left, right) => left.sequence - right.sequence);
-  // 父 run 的终态只认**它自己**的生命周期事件（子事件都带 parentRunId）。
-  // 事件流含子节点后，扫全量会把"某个子节点失败了"当成"这一轮结束了"——
-  // 实测：experiment 失败、调度器接着派 literature，literature 被判成
-  // interrupted。身份和范围，还是那条规则（[[两件事一条规则]]）。
-  const recordedTerminalStatus = ordered.some((event) => event.kind === "run.cancelled" && !event.parentRunId)
-    ? "cancelled"
-    : ordered.some((event) => event.kind === "run.failed" && !event.parentRunId)
-      ? "failed"
-      : ordered.some((event) => event.kind === "run.status_unknown" && !event.parentRunId)
-        // 本地 token，不借用 run 状态词表的写法 —— 借用会让人以为这里在读
-        // run.status（它不是：它是从**事件种类**推出来的）。
-        ? "unknown"
-        : undefined;
-  const parentInterrupted = parentInterruptedHint ?? recordedTerminalStatus !== undefined;
+  // 终态事件和界面详情可能先后到达。只用根运行的事件收起进度，不改写详情或断开订阅。
+  const rootRunId = ordered.find((event) => !event.parentRunId && event.runId)?.runId
+    ?? ordered[0]?.runId;
+  const rootEvents = ordered.filter((event) => !event.runId || sameRun(event.runId, rootRunId));
+  const terminal = rootTerminal(rootEvents);
+  const parentInterrupted = Boolean(parentInterruptedHint || terminal === "interrupted");
   const warnings = warningCodes(ordered);
   const stepEvents = new Map<string, ExecutionEvent[]>();
   const toolEvents = new Map<string, ExecutionEvent[]>();
@@ -539,11 +575,6 @@ export function projectRunActivity(
     };
   });
 
-  // 一步属于哪条 run —— 子节点的动作现在也在这批事件里（`includeChildren`），
-  // 而它们各有自己的 run_id。哪条 run 是"这一轮自己的"，取事件里最靠前那条：
-  // 顶层 run 的第一条事件必然排在它派出去的子节点之前。
-  const rootRunId = ordered.find((event) => !event.parentRunId)?.runId
-    ?? ordered[0]?.runId;
   // Group once, in first-event order. A step can exist only in tool events.
   const toolsByStep = new Map<string, RunActivityTool[]>();
   const unassociated: RunActivityTool[] = [];
@@ -806,8 +837,14 @@ export function projectRunActivity(
       step.summary = stepProgressLabel(review, lang) ?? step.summary;
     }
     const terminalRun = dispatchEvents.findLast((event) =>
-      event.kind === "run.completed" || event.kind === "run.incomplete" || event.kind === "run.failed",
+      event.kind === "run.completed" || event.kind === "run.incomplete" || event.kind === "run.failed"
+        || event.kind === "run.cancelled" || event.kind === "run.status_unknown",
     );
+    if (terminalRun && step.status !== "running") {
+      const outcome = terminalRun.payload.taskOutcomeDetail;
+      if (step.status === "completed" && typeof outcome === "string" && outcome.trim()) step.summary ??= outcome.trim();
+    }
+    step.issue = childIssue(step, dispatchEvents, terminalRun, lang);
     const deliveryKind = typeof terminalRun?.payload?.deliveryKind === "string"
       ? terminalRun.payload.deliveryKind
       : undefined;
@@ -856,9 +893,6 @@ export function projectRunActivity(
     const payload = readPayload(event);
     return payload.role === "assistant" && Boolean(payload.text);
   });
-  const rootEvents = ordered.filter((event) => !event.runId || (rootRunId && belongsToRun({ runId: event.runId }, rootRunId)));
-  const completed = rootEvents.some((event) =>
-    event.kind === "run.completed" || event.kind === "run.incomplete" || event.kind === "session.completed");
   const artifactIds = new Set<string>();
   const artifacts = ordered.flatMap((event): RunActivityArtifact[] => {
     if (!event.kind.startsWith("artifact.")) return [];
@@ -947,9 +981,7 @@ export function projectRunActivity(
           id: event.id,
           runId: event.runId,
           sequence: event.sequence,
-          text: say({ zh: "已交给{node}节点处理。", en: "Dispatched to {node}." }, lang, {
-            node: nodeDisplayName(dispatch.nodeType, lang),
-          }),
+          text: "",
           aboutNodeType: dispatch.nodeType,
           dispatch,
           submissionId: String(raw.submissionId ?? "") || undefined,
@@ -993,7 +1025,7 @@ export function projectRunActivity(
         submissionId: String(raw.submissionId ?? "") || undefined,
       };
     })
-    .filter((item) => item.receipt !== undefined || item.text.trim().length > 0);
+    .filter((item) => item.dispatch !== undefined || item.receipt !== undefined || item.text.trim().length > 0);
 
   return {
     steps,
@@ -1001,7 +1033,8 @@ export function projectRunActivity(
     said,
     directModelResponse: tools.length === 0 && hasAssistantResponse,
     toolCount: tools.length,
-    currentStatus: currentRunStatus(rootEvents, completed || parentInterrupted, lang),
+    rootEnded: terminal !== undefined,
+    currentStatus: currentRunStatus(rootEvents, terminal !== undefined || parentInterrupted, lang),
     retryCount: ordered.filter((event) =>
       event.kind === "run.retrying" || event.kind === "run.recovering").length,
     artifacts,

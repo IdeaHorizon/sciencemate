@@ -304,7 +304,7 @@ def test_runtime_service_read_only_does_not_invent_a_human_parent_promise(tmp_pa
     from core.pause import find_child_state
     from core.bootstrap import bootstrap
     bootstrap()
-    parent = State.new("_orchestrator", tmp_path / "runs", session_id="host-work")
+    parent = State.new("writing", tmp_path / "runs", session_id="host-work")
     parent.hook_state["_callable_nodes"] = ["_curator"]
     receipt = parent.save_artifact("manuscript", "actual_host_subject", "Actual host-owned source subject")
     subject = parent.read_artifact(receipt["id"])

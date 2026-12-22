@@ -179,13 +179,14 @@ async def _settle_tree(state, proc, tree, observer, launch, kill_group, *,
             report["errors"].append(f"backend_cleanup_failed:{type(exc).__name__}")
     if not report["cleanup_confirmed"] and getattr(launch, "scratch_dir", None) is not None:
         report["retained_scratch_path"] = str(launch.scratch_dir)
-    try:
-        state.append_transcript("process_tree_settlement", **report)
-        reaped = [pid for pid in report["reaped_pids"] if pid != proc.pid]
-        if reaped:
-            state.append_transcript("orphans_reaped", count=len(reaped), pids=reaped[:20])
-    except Exception as exc:
-        log.warning("process tree settlement record failed: %s", exc)
+    if state is not None:  # Host capability probes have no run transcript.
+        try:
+            state.append_transcript("process_tree_settlement", **report)
+            reaped = [pid for pid in report["reaped_pids"] if pid != proc.pid]
+            if reaped:
+                state.append_transcript("orphans_reaped", count=len(reaped), pids=reaped[:20])
+        except Exception as exc:
+            log.warning("process tree settlement record failed: %s", exc)
     # The transcript owns the full process list. Keep the model-facing receipt
     # bounded even if a Pool created thousands of children.
     receipt = dict(report)
@@ -195,7 +196,7 @@ async def _settle_tree(state, proc, tree, observer, launch, kill_group, *,
     transcript_path = getattr(state, "transcript_path", None)
     if transcript_path is not None:
         receipt["transcript_path"] = str(transcript_path)
-    receipt["transcript_event"] = "process_tree_settlement"
+        receipt["transcript_event"] = "process_tree_settlement"
     if not receipt["cleanup_confirmed"]:
         approvals.record_physical_unknown(state, receipt)
     return receipt
@@ -369,6 +370,7 @@ async def spawn_and_wait(
             backend = _isolation.select_backend()
             backend_name = getattr(backend, "name", None)
             windows_native = getattr(backend, "name", "") == "win32"
+            from core.review_dialogue import withheld_files
             spec = _isolation.CommandSpec(
                 argv=tuple(inner),
                 cwd=str(sandbox_cwd),
@@ -381,6 +383,7 @@ async def spawn_and_wait(
                 # model commands are permanently networkless.
                 network_access=bool(network_access),
                 ephemeral=bool(sandbox_ephemeral),
+                withheld_files=tuple(sorted(withheld_files(state))) if sandbox_ephemeral else (),
                 private_cache=sandbox_private_cache,
             )
             # 这条 run 跑在什么墙后面 —— 第一条命令之前记一次，进 transcript。

@@ -1,9 +1,7 @@
 """An exploratory lead and the decision on the original measurement are distinct."""
 import pytest
 
-from core import result_review, study_feedback
-from core.llm import LLMMessage
-from core.loader import load_harness
+from core import study_feedback
 from core.research_intake import record_human_input
 from core.tool_registry import execute
 from nodes.analysis.assessment_window import prior_direction_context
@@ -11,6 +9,7 @@ from nodes.analysis.tools.scientific_assessment import current_assessment_record
 from nodes.writing.tests.test_complete_work_owner_loop import response
 from shared.lib.study_comparison import bind_comparison, record_return
 from tests import test_planned_task_proposals
+from tests.test_result_review import commission_assessment
 from tests.test_study_feedback import _observe, _return, _run, _study
 
 project = test_planned_task_proposals.project
@@ -121,10 +120,6 @@ async def test_new_analyst_sees_only_the_proposal_bound_to_this_comparison(proje
                 }, call_id="decide")
             return response(text="No further probe needed.")
 
-    model = Analyst()
-    monkeypatch.setattr("core.llm.LLMClient", lambda *args, **kwargs: model)
-    messages = [LLMMessage(role="user", content="Investigate the unexpected reversal.")]
-    await result_review.hand_back(parent, load_harness("_orchestrator"), messages, model, 1)
+    await commission_assessment(parent, monkeypatch, Analyst())
     status, = study_feedback.study_status(parent)
     assert status["action"] == "exploratory" and status["owed_by"] is None
-    assert model.calls == 2

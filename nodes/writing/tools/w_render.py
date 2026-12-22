@@ -965,11 +965,11 @@ async def _checkpoint_author_render(state, report, *, recovering=False, prior_re
     requested_pdf = (state.hook_state.get("_node_work_owner") or {}).get("requested_pdf")
     if report.get("status") != "success":
         return
-    from nodes.writing.work_owner import effective_scope, load_owner
+    from nodes.writing.work_owner import delivery_plan, effective_scope, load_owner
     owner = load_owner(state)
     if owner:
-        plan = owner["accepted"]["original_node_inputs"].get("writing_work") or {}
-        outputs = plan.get("requested_outputs") if isinstance(plan, dict) else None
+        plan = delivery_plan(state, owner)
+        outputs = plan.get("requested_outputs")
         if effective_scope(state, owner) != "complete_manuscript" or (outputs and "pdf" not in outputs):
             return
         # Pre-segment continuations can enter the ordinary render tool with

@@ -763,11 +763,11 @@ async def run_loop(harness, state, messages, llm):
         owner = work_owner.load_owner(state)
     has_human_brief = _bind_session_brief(state, owner, messages)
     inputs = owner["accepted"].get("original_node_inputs") or {}
-    plan = inputs.get("writing_work")
-    outputs = plan.get("requested_outputs") if isinstance(plan, dict) else None
+    plan = work_owner.delivery_plan(state, owner)
+    outputs = plan.get("requested_outputs")
     from core.task_constraints import load as load_task_constraints
     constraints = load_task_constraints(state)
-    if (inputs.get("mode") == "reader_edition" and isinstance(plan, dict) and plan.get("material_paths")
+    if (inputs.get("mode") == "reader_edition" and plan.get("material_paths")
             and ("_reviewer" in constraints.effective_disallowed_callees()
                  or (constraints.allowed_callees is not None and "_reviewer" not in constraints.allowed_callees))):
         # An explicitly author-only revision still uses the normal manuscript
@@ -1169,7 +1169,8 @@ async def run_loop(harness, state, messages, llm):
         await _render_requested_pdf(state, work)
         if work.get("post_layout_science_cycle") != cycle:
             from .tools.w_visual_science_scope import layout_review_scope
-            scope = layout_review_scope(state, work.get("final_scientific_read") or {})
+            scope = layout_review_scope(state, work.get("final_scientific_read") or {},
+                                        exact=plan.get("final_review_scope") == "full")
             attempted = work.get("unavailable_science_inputs")
             if (not scope["critique_artifact_id"] and work.get("previsual_science_cycle") == cycle
                     and attempted and attempted == work_owner.revision_action_stamp(state, {})):

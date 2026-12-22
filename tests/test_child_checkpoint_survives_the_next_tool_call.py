@@ -38,8 +38,9 @@ from pathlib import Path
 import pytest
 
 from core.project_workspace import (
-    _DELEGATED_KEY,
     enforce_after_tool,
+    capture_before_tool,
+    dispatch_scope,
     note_delegated_workspace,
 )
 
@@ -101,17 +102,21 @@ def test_a_child_checkpoint_survives_the_next_dispatch(worktree: Path) -> None:
     state = _State(worktree)
 
     # ── 工具调用 1：派发 experiment，平台给它 checkpoint ──────────────────
-    note_delegated_workspace(state, "experiment")
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "experiment")
     checkpoint = _platform_checkpoint(worktree, "experiment", "prod_T0.60_r1.log")
-    enforce_after_tool(state, "run_node")
+    enforce_after_tool(state, "run_node", state_before)
 
     assert _git(worktree, "rev-parse", "HEAD") == checkpoint, (
         "派发它的那一次调用就不该回退（2026-08-08 已修）"
     )
 
     # ── 工具调用 2：派发另一个节点，没有新提交 ────────────────────────────
-    note_delegated_workspace(state, "hypothesis")
-    report = enforce_after_tool(state, "run_node")
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "hypothesis")
+    report = enforce_after_tool(state, "run_node", state_before)
 
     assert _git(worktree, "rev-parse", "HEAD") == checkpoint, (
         f"下一次工具调用把上一次的 checkpoint 回退了：{report}"
@@ -139,14 +144,17 @@ def test_a_checkpoint_that_landed_outside_a_tool_call_still_survives(worktree: P
 
     # 工具调用 1：派发 experiment；checkpoint 落在之后的恢复路径上，
     # 守卫没有机会更新基线。
-    note_delegated_workspace(state, "experiment")
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "experiment")
     checkpoint = _platform_checkpoint(worktree, "experiment", "prod_T0.60_r1.log")
     # ← 此处**不调** enforce_after_tool（恢复路径不经过它）
-    state.hook_state.pop(_DELEGATED_KEY, None)   # 用真实常量，别写字面量
 
     # 工具调用 2：派发别的节点
-    note_delegated_workspace(state, "hypothesis")
-    report = enforce_after_tool(state, "run_node")
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "hypothesis")
+    report = enforce_after_tool(state, "run_node", state_before)
 
     assert _git(worktree, "rev-parse", "HEAD") == checkpoint, (
         f"陈旧基线把上一次合法 checkpoint 回退了：{report}"
@@ -202,19 +210,19 @@ def test_working_tree_writes_keep_the_per_call_scope(worktree: Path) -> None:
     墙在沙箱（写的那一刻拒掉，见 test_out_of_bounds_writes_fail_at_write_time）；
     这里是降级部署下的见证 —— 报告，不动文件（销毁能力 2026-08-13 下线）。
     """
-    from core.project_workspace import capture_before_tool
 
     state = _State(worktree)
 
     # 工具调用 1：派发 experiment（委派记录用完即清）
-    capture_before_tool(state)
-    note_delegated_workspace(state, "experiment")
-    enforce_after_tool(state, "run_node")
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "experiment")
+    enforce_after_tool(state, "run_node", state_before)
 
     # 工具调用 2：没有派发任何人，却用 shell 往 experiment/ 写了个文件
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     (worktree / "experiments/shell_wrote_this.txt").write_text("x\n", encoding="utf-8")
-    report = enforce_after_tool(state, "safe_run_bash")
+    report = enforce_after_tool(state, "safe_run_bash", state_before)
 
     assert report is not None and "experiments/shell_wrote_this.txt" in report["paths"], (
         "上一次的委派不该漂移到这一次 —— 见证的作用域仍是单次调用"

@@ -574,6 +574,12 @@ def _json_cost_number(cost: Decimal | None) -> float | None:
     return float(cost) if cost is not None else None
 
 
+def _has_model_usage(raw: dict[str, Any]) -> bool:
+    return raw.get("event") in ("llm_response", "coordinator_update") and isinstance(
+        raw.get("usage"), dict
+    )
+
+
 class TranscriptAdapter:
     """Deterministic adapter for current Harness JSONL facts."""
 
@@ -1001,7 +1007,7 @@ class TranscriptAdapter:
             if isinstance(result, dict) and isinstance(result.get("count"), int):
                 payload["resultCount"] = result["count"]
             return EventDraft("tool.completed", EventVisibility.STANDARD, payload, at)
-        if raw_event == "llm_response" and isinstance(raw.get("usage"), dict):
+        if _has_model_usage(raw):
             payload = self._usage_payload(raw, adapter_state)
             return EventDraft("usage.updated", EventVisibility.SUMMARY, payload, at)
         if raw_event in {"llm_truncation_recovery_injected", "llm_retry_scheduled"}:
@@ -1379,10 +1385,12 @@ class TranscriptAdapter:
         total = int(usage.get("total_tokens") or usage.get("totalTokens") or prompt + completion)
         cost = _validated_cost(usage.get("cost"))
         coverage = str(usage.get("coverage") or "partial")
-        cumulative = raw.get("usage_is_cumulative") is True or usage.get("scope") in {
-            "run_cumulative",
-            "cumulative",
-        }
+        # Coordinator calls report only their own usage. They never advance or
+        # reset the running total of an ordinary model response stream.
+        cumulative = raw.get("event") == "llm_response" and (
+            raw.get("usage_is_cumulative") is True
+            or usage.get("scope") in {"run_cumulative", "cumulative"}
+        )
         if cumulative:
             previous = adapter_state.get("cumulativeUsage")
             if not isinstance(previous, dict):
@@ -1538,10 +1546,10 @@ def _reject_unserializable_source(source: dict[str, Any]) -> None:
 
 class ExecutionIngestService:
 
-    #: 短于这个长度的回复不值一条卡片（"好的"/"收到"/"明白"…）。
-    #: 判据用**长度**而不是关键词名单 —— 名单对没见过的说法默认漏过
-    #: （"护栏要扫盘不要写名单"的同款方向问题）。
+    # Dispatch turns can convey the reason for a handoff in a short sentence.
+    # Still suppress trivial acknowledgements such as “好的。” and empty turns.
     NARRATION_MIN_CHARS = 12
+    DISPATCH_NARRATION_MIN_CHARS = 4
 
     @staticmethod
     def narration_draft(raw: dict) -> EventDraft | None:
@@ -1619,6 +1627,23 @@ class ExecutionIngestService:
                 },
                 occurred,
             )
+        if raw.get("event") == "coordinator_update":
+            # A separate, user-facing request. Empty content is usage-only.
+            # Never substitute a preview, tool arguments or a failure diagnostic.
+            content = raw.get("content")
+            if not isinstance(content, str) or not content.strip():
+                return None
+            try:
+                occurred = _parse_time(raw.get("at"))
+            except TranscriptParseError:
+                return None
+            return EventDraft(
+                "agent.message",
+                EventVisibility.STANDARD,
+                {"text": content.strip(), "turn": int(raw.get("turn") or 0),
+                 "nodeType": "_orchestrator", "previewOnly": False},
+                occurred,
+            )
         if raw.get("event") != "llm_response":
             return None
 
@@ -1632,7 +1657,14 @@ class ExecutionIngestService:
         if not text:
             text = str(raw.get("content_preview") or "").strip()
             preview_only = bool(text)
-        if len(text) < ExecutionIngestService.NARRATION_MIN_CHARS:
+        calls = raw.get("tool_calls")
+        dispatching = isinstance(calls, list) and any(
+            isinstance(call, dict) and call.get("name") in ("run_node", "run_nodes_parallel")
+            for call in calls
+        )
+        minimum = (ExecutionIngestService.DISPATCH_NARRATION_MIN_CHARS if dispatching
+                   else ExecutionIngestService.NARRATION_MIN_CHARS)
+        if len(text) < minimum:
             return None
         # 时间缺失 / 不合法时不抛：这条是"观察"，不该打断摄取主流程。
         try:
@@ -1835,6 +1867,11 @@ class ExecutionIngestService:
                 parent_run_id=context.run_id,
             )
 
+        if raw.get("event") == "coordinator_update":
+            # Keep the transport envelope out of the model response. The worker's
+            # submission ID has already been captured in adapter_state above.
+            raw = {k: raw[k] for k in ("event", "at", "turn", "content", "usage", "model_binding")
+                   if k in raw}
         redaction = self.redaction_policy.sanitize(raw)
         sanitized = redaction.value if isinstance(redaction.value, dict) else {"redacted": True}
         raw_line_hash = hashlib.sha256(raw_line).hexdigest()
@@ -1923,7 +1960,7 @@ class ExecutionIngestService:
 
         # ── agent 每轮写的话，额外落一条（2026-08-11）────────────────────
         #
-        # `llm_response` 的 draft 位子被 usage.updated 占着（一条 raw 出一个
+        # `llm_response` 和 `coordinator_update` 的 draft 位子被 usage.updated 占着（一条 raw 出一个
         # draft），而正文和 token 数是**两件事**：一个给用户看"它在干什么"，
         # 一个给记账。合成一条就必然丢一个 —— 之前丢的是正文。
         #
@@ -2064,7 +2101,7 @@ class ExecutionIngestService:
     @staticmethod
     def _preflight_raw(raw: dict[str, Any], *, context: IngestContext) -> None:
         _parse_time(raw.get("at"))
-        if raw.get("event") == "llm_response" and isinstance(raw.get("usage"), dict):
+        if _has_model_usage(raw):
             _validated_cost(raw["usage"].get("cost"))
         if raw.get("event") != "decision_package_presented":
             return

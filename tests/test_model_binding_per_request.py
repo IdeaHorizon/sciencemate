@@ -286,3 +286,30 @@ async def test_existing_client_can_request_after_its_constructor_is_wrapped(monk
         monkeypatch.setattr(llm_module, "LLMClient", lambda *args, **kwargs: client)
         response = await client.chat([LLMMessage("user", "continue")])
         assert response.content == "finished" and len(endpoint.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_dispatch_explanation_uses_active_coordinator_without_tools_or_streaming(tmp_path):
+    from core.coordinator_update import explain
+    from core.state import State
+
+    state = State.new("_orchestrator", tmp_path)
+    async with provider() as server:
+        install_selection({"reasoning": binding(server, "lead", "local-test-credential")})
+        client = LLMClient()
+        streamed = []
+        client.stream_display = streamed.append
+        call = {"id": "check", "function": {"name": "run_node", "arguments": json.dumps({
+            "node_type": "experiment", "task": "Hold utility constant and compare the two orders.",
+            "node_inputs": {"private_context": "not part of the question"}})}}
+        messages = [LLMMessage("user", "Does the order still matter?"),
+                    LLMMessage("assistant", tool_calls=[call], reasoning_content="private reasoning")]
+        await explain(state, messages, await client.for_request(), 2, call=call)
+        (body, auth), = server.calls
+        assert body["model"] == "lead" and auth == "Bearer local-test-credential"
+        assert not body.get("tools") and not streamed
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+        assert "private" not in str(body) and "Hold utility constant" in str(body)
+        row, = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
+        assert row["event"] == "coordinator_update" and row["content"] == "finished"
+        assert row["model_binding"]["backend_id"] == "lead" and state.tokens_used == 12

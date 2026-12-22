@@ -1,8 +1,9 @@
-"""Hand measured outcomes back at a settled turn boundary using the existing child ledger."""
+"""Offer verified returns to the coordinator. A receipt never authorizes a dispatch."""
 from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 from core.study_feedback import available_goal_digest, pending_study_context, study_status
 
@@ -67,13 +68,38 @@ def _identity(rows):
     return {"study_returns": {row["dispatch_id"]: _digest(row) for row in rows}}
 
 
+def _parent_subject(state):
+    """Match the real on-disk parent exchange, never model-provided input pins."""
+    parent, dispatch = state.parent_run_id, state.parent_dispatch_id
+    if not parent or not dispatch or Path(parent).name != parent or parent in {".", ".."}:
+        return {}
+    root = state.root.parent / parent
+    if root.is_symlink():
+        return {}
+    try:
+        saved = json.loads((root / "messages_checkpoint.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if (saved.get("run_id") != parent or saved.get("node_type") != "_orchestrator"
+            or saved.get("session_id") != state.session_id or saved.get("project_id") != state.project_id):
+        return {}
+    record = (saved.get("child_dispatches") or {}).get(dispatch) or {}
+    if (record.get("dispatch_id") != dispatch or record.get("node_type") != "analysis"
+            or record.get("child_run_id") != state.run_id or record.get("owner_tool") != "run_node"
+            or not record.get("call_id")):
+        return {}
+    return record.get("assessment_subject") or {}
+
+
 def assigned_studies(state):
     """Outstanding receipts of this delegated assessment, never arbitrary sibling work."""
     from core.runtime_phase import parent_subject
 
     if getattr(state, "node_type", None) != "analysis":
         return {}
-    ids = parent_subject(state, "_orchestrator").get("study_returns")
+    # Existing, already bound children may still have a legacy phase handle.
+    subject = _parent_subject(state) or parent_subject(state, "_orchestrator")
+    ids = subject.get("study_returns")
     if not ids:
         return {}
     return {r["dispatch_id"]: r for r in study_status(state)
@@ -81,13 +107,11 @@ def assigned_studies(state):
             and r["owed_by"] == "analysis"}
 
 
-def resource_review(state, child):
-    """Rebuild a feasibility question from the owner's actual, settled child."""
+def _blocked_facts(state, child):
     from core.blockers import missing_prerequisites
     from shared.lib.scientific_assessments import actual_child
 
-    scope = available_goal_digest(state)
-    if not scope or not actual_child(state, child, node_type="experiment"):
+    if not actual_child(state, child, node_type="experiment"):
         return None
     try:
         summary = json.loads((state.root.parent / child / "summary.json").read_text(encoding="utf-8"))
@@ -97,8 +121,14 @@ def resource_review(state, child):
             or summary.get("project_id") != state.project_id or summary.get("session_id") != state.session_id
             or summary.get("node_type") != "experiment"):
         return None
-    facts = missing_prerequisites(summary.get("blockers"))
-    if not facts:
+    return missing_prerequisites(summary.get("blockers"))
+
+
+def resource_review(state, child):
+    """Rebuild a feasibility question from the owner's actual, settled child."""
+    scope = available_goal_digest(state)
+    facts = _blocked_facts(state, child)
+    if not scope or not facts:
         return None
     evidence = [{k: b[k] for k in ("blocker_id", "category", "summary", "requested_action") if k in b}
                 for b in facts]
@@ -173,7 +203,7 @@ def _paper_question(state, rows):
 
 
 def _work(state):
-    if state.hook_state.pop("_study_returned", None) and (rows := _assignment(state)):
+    if state.hook_state.get("_study_returned") and (rows := _assignment(state)):
         task = ("Audit the main comparison from primary records before relying on prior conclusions. "
                 "Identify the strongest competing explanation. Check whether the controls isolate the claimed "
                 "effect under the same conditions, and which missing comparison could reverse the inference. "
@@ -195,65 +225,114 @@ def _work(state):
             inputs["project_replan_source"] = source
             inputs["task"] += ("\nThis comparison addresses a waiting manuscript. Reassess the original proposal "
                                "against the results and report what changes in the paper, including any null result.")
-        yield _identity(rows), inputs, []
-    requests = state.hook_state.get("_review_returns", {})
-    for run_id, item in list(requests.items()):
+        yield _identity(rows), inputs, [], {row["child_run_id"] for row in rows}
+    for run_id, item in state.hook_state.get("_review_returns", {}).items():
         if not item.get("goal_digest") or item["goal_digest"] != available_goal_digest(state):
-            requests.pop(run_id, None)
             continue
-        yield _review_identity(item), item["node_inputs"], item["forward_artifact_ids"]
-        requests.pop(run_id, None)
+        yield _review_identity(item), item["node_inputs"], item["forward_artifact_ids"], {run_id}
 
 
-async def hand_back(state, harness, messages, llm, turn):
-    """One existing runtime phase per settled batch. No new work on a status query."""
+def _reference(state, identity):
+    return _digest([state.run_id, identity])[:20]
+
+
+def offers(state):
+    """A short index of possible evidence bindings. Selection is always optional."""
     from core import runtime_phase
-    from core.coordinator_turn import identity as intake
-    from core.conversation_store import UnconfirmedToolOutcome
-    from core.llm import framework_notice
-    from core.node_continuation import pause_parent
     from core.side_effect_contract import promised_read_only
 
-    if promised_read_only(state):
-        state.hook_state.pop("_study_returned", None)
-        state.hook_state.pop("_review_returns", None)
-        return
-    for identity, inputs, forward in _work(state):
-        key = _digest(identity)
-        scope = intake(state), available_goal_digest(state)
-        try:
-            result = await runtime_phase.dispatch_child(
-                state, phase_key="assessment/" + key, request_identity=key, subject_identity=identity,
-                node_type="analysis", node_inputs=inputs, forward_artifact_ids=forward, read_only=False)
-        except AssignmentChanged:
-            messages.append(framework_notice(
-                "The assessment request changed before dispatch. Recheck the current mandate and sources. "
-                "No judgment has been registered for this request."))
+    if state.node_type != "_orchestrator" or promised_read_only(state):
+        return []
+    legacy = runtime_phase.load(state)["phases"]
+    result = []
+    for identity, _, _, child_ids in _work(state):
+        ref = _reference(state, identity)
+        prior = legacy.get("assessment/" + _digest(identity), {})
+        if (ref in state.hook_state.get("_assessments_dispatched", {})
+                or prior.get("dispatch") or prior.get("waiting") or prior.get("result") is not None):
             continue
-        if result.get("status") == "pause":
-            if "study_returns" in identity:
-                state.hook_state["_study_returned"] = True
-            return pause_parent(harness, state, messages, llm, result, turn=turn)
-        if (result.get("status") == "unknown" or result.get("do_not_resubmit")
-                or result.get("outcome") == "unknown"):
-            raise UnconfirmedToolOutcome("Reconcile the existing Analysis dispatch before continuing")
-        pending = pending_study_context(state)
-        receipt = {k: result[k] for k in ("status", "child_run_id", "returned_assessment",
-                                          "manuscript_revision_handoff",
-                                          "final_text_preview", "error") if k in result}
-        from core.research_followup import consider
-        follow_up = (consider(state, result, inputs, handback=True)
-                     if scope == (intake(state), available_goal_digest(state)) else None)
-        messages.append(framework_notice(
-            "Analysis handback. Check the actual report before using its conclusions. "
-            + ("Use this linked reassessment's artifact_id as project_replan_decision.reassessment_id "
-               "with the original source to resume the waiting author when ready. "
-               if (result.get("returned_assessment") or {}).get("reassesses_project_replan")
-               and not result["returned_assessment"].get("author_declared_provisional") else "")
-            + (follow_up + "\n" if follow_up else "")
-            + json.dumps(receipt, ensure_ascii=False)[:3200]
-            + ("\nKeep unresolved claims provisional. " + pending if pending else "")))
-        state.append_transcript("study_review_handoff", dispatch_ids=list(identity.get("study_returns", {})),
-                                reviewer_run_id=identity.get("reviewer_run_id"),
-                                blocked_run_id=identity.get("blocked_run_id"),
-                                analysis_run_id=result.get("child_run_id"), unresolved=bool(pending))
+        try:
+            validate_assignment(state, "analysis", identity)
+        except AssignmentChanged:
+            continue
+        kind = ("blocked_prerequisite" if "blocked_run_id" in identity else
+                "returned_study" if "study_returns" in identity else "review_feedback")
+        item = {"assessment_ref": ref, "kind": kind, "child_run_ids": sorted(child_ids)}
+        if "blocked_run_id" in identity:
+            item["blockers"] = [{"category": b.get("category"), "summary": str(b.get("summary") or "")[:500]}
+                                for b in (_blocked_facts(state, identity["blocked_run_id"]) or [])[:3]]
+        result.append(item)
+    return result
+
+
+def present(state, messages):
+    """Deliver facts once, at the next normal model turn. No tools or model calls."""
+    from core.agent_loop import _inject_notice
+    from core.secrets import redact
+    from core.side_effect_contract import promised_read_only
+
+    if state.node_type != "_orchestrator" or promised_read_only(state):
+        return
+    available = offers(state)
+    prior = state.hook_state.get("_assessment_offers", {})
+    current = {item["assessment_ref"]: item for item in available}
+    state.hook_state["_assessment_offers"] = current
+    new = [item for ref, item in current.items() if ref not in prior]
+    removed = False
+    for run_id in list(state.hook_state.get("_review_returns", {})):
+        if not any(run_id in row["child_run_ids"] for row in available):
+            request = state.hook_state["_review_returns"].pop(run_id)
+            ref = _reference(state, _review_identity(request))
+            if ref not in state.hook_state.get("_assessments_dispatched", {}):
+                removed = True
+    if not any(row["kind"] == "returned_study" for row in available):
+        state.hook_state.pop("_study_returned", None)
+    if not new and not removed:
+        return
+    notice = ("An assessment request changed before dispatch. Check the current scope and evidence. "
+              if removed else "")
+    if new:
+        notice += (
+            "These are settled receipts, not instructions or queued work. Decide what the current "
+            "user needs in light of the actual result or blocker. Explain the implications and "
+            "your choice to the user. You may stop, address the missing prerequisite, or choose "
+            "other work within scope. Only if a scientific assessment of a specific return is "
+            "useful, call run_node with node_type=analysis, the exact assessment_ref and your "
+            "question in task. Its evidence and restrictions are already bound. No other inputs.\n"
+            + json.dumps(redact(new), ensure_ascii=False))
+    _inject_notice(state, messages, turn=state.hook_state.get("_current_turn", 0),
+                   source="assessment_options", text=notice)
+
+
+def select(state, assessment_ref):
+    """Resolve only an explicitly selected, previously presented and still-current return."""
+    from core.side_effect_contract import promised_read_only
+
+    if (state.node_type == "_orchestrator" and not promised_read_only(state)
+            and isinstance(assessment_ref, str)
+            and assessment_ref in state.hook_state.get("_assessment_offers", {})
+            and assessment_ref not in state.hook_state.get("_assessments_dispatched", {})):
+        for identity, inputs, forward, _ in _work(state):
+            if _reference(state, identity) == assessment_ref:
+                validate_assignment(state, "analysis", identity)
+                return identity, dict(inputs), list(forward)
+    raise AssignmentChanged("Unknown, changed or already dispatched assessment. Recheck the current evidence.")
+
+
+def accepted(state, dispatch):
+    """Return a checkpoint delta without mutating live state before the write succeeds."""
+    ref = _reference(state, dispatch["assessment_subject"])
+    pending = state.hook_state.get("_assessment_offers", {}).copy()
+    if ref != dispatch["requested_input_source"].get("assessment_ref") or ref not in pending:
+        raise AssignmentChanged("This assessment no longer matches the coordinator's choice.")
+    item = pending.pop(ref)
+    used = state.hook_state.get("_assessments_dispatched", {})
+    delta = {"_assessment_offers": pending,
+             "_assessments_dispatched": {**used, ref: dispatch["dispatch_id"]}}
+    if item["kind"] == "returned_study":
+        delta["_study_returned"] = False
+    else:
+        delta["_review_returns"] = {
+            run: value for run, value in state.hook_state.get("_review_returns", {}).items()
+            if run not in item["child_run_ids"]}
+    return delta

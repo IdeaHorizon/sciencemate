@@ -641,16 +641,18 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
     # 判决拆除（2026-09-02）：照跑工具，把「这一次没见证」如实记进结果与
     # transcript；对称面在 enforce_after_tool（baseline 缺席报 witness_unavailable
     # 而不是空集）。
-    witness_failure: str | None = None
-    try:
-        from core.project_workspace import capture_before_tool
+    from core.project_workspace import capture_before_tool, dispatch_scope
 
-        capture_before_tool(state)
+    witness_failure: str | None = None
+    baseline = None
+    try:
+        baseline = capture_before_tool(state)
     except Exception as exc:
         witness_failure = f"{type(exc).__name__}: {exc}"
         _record_witness_failure(state, tool_name, phase="before", error=witness_failure)
-    result = await _cancel.run(_execute_dispatch(tool_name, state, **kwargs),
-                               where=f"tool:{tool_name}", state=state)
+    with dispatch_scope(baseline):
+        result = await _cancel.run(_execute_dispatch(tool_name, state, **kwargs),
+                                   where=f"tool:{tool_name}", state=state)
     # 写边界的墙在 spawn 那一刻（core/sandbox.py 的进程沙箱）；这里是事后
     # **见证**：读文件系统的真实结果，发现越界写只报告（transcript 事件 +
     # 结果附注），不回退不删除 —— 守卫的销毁能力已整体下线（2026-08-13）。
@@ -668,7 +670,7 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
         if note and isinstance(result, dict):
             result = {**result, "boundary_note": note}
 
-        report = enforce_after_tool(state, tool_name)
+        report = enforce_after_tool(state, tool_name, baseline)
         if report and isinstance(result, dict):
             if report.get("witness_unavailable"):
                 # 快照缺席：账上写「没见证」，不写「没越界」

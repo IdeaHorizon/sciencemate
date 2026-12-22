@@ -41,6 +41,7 @@ from core.project_workspace import (
     bind_project_workspace,
     capture_before_tool,
     enforce_after_tool,
+    dispatch_scope,
     note_delegated_workspace,
 )
 from core.state import State
@@ -101,12 +102,13 @@ def test_platform_checkpoint_of_a_dispatched_child_is_not_a_violation(tmp_path):
     state = _orchestrator(tmp_path, root)
     head_before = _run(root, "rev-parse", "HEAD").strip()
 
-    capture_before_tool(state)
-    note_delegated_workspace(state, "literature")           # 派发子节点
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "literature")           # 派发子节点
     new_head = _commit(root, "literature/artifacts/pkg.json", "{}",
                        "node(literature): checkpoint 1786070189-61d8df")
 
-    report = enforce_after_tool(state, "run_node")
+    report = enforce_after_tool(state, "run_node", state_before)
     assert report is None, f"合法 checkpoint 被当成越界：{report}"
     assert _run(root, "rev-parse", "HEAD").strip() == new_head   # 没被冲掉
     # 基线抬到新 HEAD —— 否则下一次工具调用会把同一个 checkpoint 再判一次
@@ -127,10 +129,10 @@ def test_commit_outside_the_permitted_scope_is_reported(tmp_path):
     root = _worktree(tmp_path)
     state = _orchestrator(tmp_path, root)
 
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     new_head = _commit(root, "paper/manuscript.md", "偷偷写的", "sneaky")
 
-    report = enforce_after_tool(state, "run_bash")
+    report = enforce_after_tool(state, "run_bash", state_before)
     assert report is None
     assert _run(root, "rev-parse", "HEAD").strip() == new_head       # 不回退
     assert (root / "paper/manuscript.md").exists()
@@ -147,10 +149,10 @@ def test_a_backwards_head_is_the_unattributed_case(tmp_path):
     newer = _commit(root, "a.txt", "a", "second")
     state = _orchestrator(tmp_path, root)          # 基线 = second
 
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     _run(root, "reset", "-q", "--hard", "HEAD~1")  # HEAD 往回走
 
-    enforce_after_tool(state, "run_node")
+    enforce_after_tool(state, "run_node", state_before)
     assert _events(state, "workspace_head_changed_unattributed"), (
         "回退 / 换分支说不清 —— 必须吵一声，不能静默"
     )
@@ -159,9 +161,9 @@ def test_a_backwards_head_is_the_unattributed_case(tmp_path):
 def test_own_scope_commit_is_allowed(tmp_path):
     root = _worktree(tmp_path)
     state = _orchestrator(tmp_path, root)
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     new_head = _commit(root, ".research/orchestration/notes.md", "x", "own scope")
-    assert enforce_after_tool(state, "run_node") is None
+    assert enforce_after_tool(state, "run_node", state_before) is None
     assert _run(root, "rev-parse", "HEAD").strip() == new_head
 
 

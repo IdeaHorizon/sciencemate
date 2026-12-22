@@ -366,10 +366,38 @@ def _printed_evidence(state, subject, observation):
     raise ValueError("No observed pixels for this page, inspection and exact manuscript PDF")
 
 
+def _revision_quote(state: Any, subject: dict, context: dict, quote: str) -> list[dict]:
+    """Locate a reviewer-supplied passage. Its scientific relevance remains the reviewer's judgment."""
+    if not isinstance(quote, str) or not quote.strip():
+        raise ValueError("evidence_quote must be an exact passage from the frozen manuscript or reply")
+    sources = [({"artifact_id": subject["id"]}, subject["content"].encode("utf-8"))]
+    reply = context.get("author_response")
+    if reply:
+        path = _project_path(state, reply["snapshot_path"])
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != reply["sha256"]:
+            raise ValueError("Frozen author response changed")
+        sources.append(({"path": str(path)}, raw))
+    needle = quote.encode("utf-8")
+    # Authors often quote the revised manuscript verbatim in their reply.
+    # A passage that is unique within each source has two valid locations.
+    matches = []
+    for source, data in sources:
+        start = data.find(needle)
+        if start != -1 and start == data.rfind(needle):
+            matches.append({**source, "location": f"UTF-8 bytes [{start}, {start + len(needle)})"})
+    if not matches:
+        raise ValueError("Use a unique exact evidence_quote in the frozen manuscript or reply, or provide references")
+    return matches
+
+
 def revision_assessment(state: Any, subject_id: str, assessment: dict) -> dict:
     if not isinstance(assessment, dict):
         raise ValueError("Each revision assessment must be an object")
     subject, context = subject_context(state, subject_id)
+    from core.review_dialogue import initial_opinion
+    if (state.hook_state.get("node_inputs") or {}).get("independent_read") and not initial_opinion(state, subject):
+        raise ValueError("Read the original objection via open_review_dialogue before deciding its disposition")
     identifier = str(assessment.get("prior_concern_id") or "")
     prior = next((row for row in context.get("prior_concerns") or []
                   if row["concern_id"] == identifier), None)
@@ -379,13 +407,25 @@ def revision_assessment(state: Any, subject_id: str, assessment: dict) -> dict:
     rationale = str(assessment.get("rationale") or "").strip()
     if disposition not in DISPOSITIONS or not rationale:
         raise ValueError("Revision assessment needs an explicit disposition and scientific rationale")
-    references = capture_references(state, assessment.get("references"))
+    # A substantive response can leave the objection intact. The reviewer can
+    # also retract a mistaken objection without any action by the author.
+    observations = {}
+    if "author_responded" in assessment:
+        if type(assessment["author_responded"]) is not bool:
+            raise ValueError("author_responded must be true or false; omit it if not assessed")
+        observations["author_responded"] = assessment["author_responded"]
+    references = list(assessment.get("references") or [])
+    if "evidence_quote" in assessment:
+        quote = assessment["evidence_quote"]
+        references.extend(_revision_quote(state, subject, context, quote))
+        observations["evidence_quote"] = quote
+    references = capture_references(state, references)
     printed = _printed_evidence(state, subject, assessment)
     if disposition in {"resolved", "withdrawn"} and not references:
-        raise ValueError("Resolving/withdrawing a prior concern needs actual source or calculation references")
+        raise ValueError("Resolution or withdrawal needs actual references or an exact evidence_quote from the frozen manuscript or reply")
     return {"prior_concern_id": identifier, "prior_concern_hash": prior["concern_hash"],
             "prior_severity": prior.get("severity"), "disposition": disposition,
-            "rationale": rationale, "references": references, **printed}
+            "rationale": rationale, "references": references, **observations, **printed}
 
 
 def claim_check(state: Any, subject_id: str, check: dict) -> dict:

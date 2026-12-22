@@ -218,6 +218,7 @@ async def test_scientific_conflict_reaches_analysis_once_for_review_and_author(t
     (None, "running", False), (None, "paused", False), ("before_revision", "paused", True),
 ])
 async def test_outer_review_uses_verified_manuscript_and_scope(tmp_path, monkeypatch, sequence, goal, wake):
+    from core import result_review
     from core.loader import load_harness
     from core.state import State
     from core.tool_registry import execute
@@ -287,6 +288,7 @@ async def test_outer_review_uses_verified_manuscript_and_scope(tmp_path, monkeyp
     parent.hook_state.pop("_current_tool_call_id_being_executed", None)
     _persist_messages_checkpoint(parent, [], turn=2)
     assert bool(parent.hook_state.get("_review_returns")) == wake, result
+    assert bool(result_review.offers(parent)) == wake
     if sequence == "review_only":
         assert "manuscript_assessment_request" not in result
         assert result["current_delivery"]["review_opinions"]
@@ -303,8 +305,8 @@ async def test_outer_review_uses_verified_manuscript_and_scope(tmp_path, monkeyp
     assert compact["manuscript_assessment_request"] == request
     if wake:
         from core.cancellation import current_state
-        from core.result_review import hand_back
         from nodes.writing.tests.test_complete_work_owner_loop import response
+        from tests.test_result_review import commission_assessment
 
         class Analyst:
             model = "scripted-review-return"
@@ -320,14 +322,14 @@ async def test_outer_review_uses_verified_manuscript_and_scope(tmp_path, monkeyp
                         "manuscript_implications": ["Remove the treatment claim."]})
                 return response(text="Assessment returned.")
 
-        analyst, messages = Analyst(), []
-        monkeypatch.setattr("core.llm.LLMClient", lambda *a, **kw: analyst)
-        harness = load_harness("_orchestrator")
-        parent.hook_state["_callable_nodes"] = list(harness.callable_nodes)
-        for _ in range(2):
-            parent.hook_state["_review_returns"] = {reviewer.run_id: request}
-            await hand_back(parent, harness, messages, analyst, 1)
-            assert "returned_assessment" in messages[-1].content, messages[-1].content
-        assert analyst.calls == 2, "Repeated handoff must recover the exact original child"
+        parent.hook_state["_callable_nodes"] = list(load_harness("_orchestrator").callable_nodes)
+        receipt, _ = await commission_assessment(parent, monkeypatch, Analyst(), repeat=True)
+        assert receipt["returned_assessment"]
+        assert not parent.hook_state["_review_returns"]
+        parent.hook_state["_review_returns"] = {reviewer.run_id: request}
+        assert not result_review.offers(parent)
+        replay = []
+        result_review.present(parent, replay)
+        assert not replay and not parent.hook_state["_review_returns"]
     author.save_artifact("manuscript", "v1", "Superseding revision")
     assert not review_assessment_request(parent, ref, reviewer.run_id)

@@ -187,7 +187,7 @@ function formatFileSummary(
   }
   if (files.length > 0 && totalCount > 1) {
     return say(
-      { zh: "产出 {first} 等 {count} 个文件", en: "Updated {first} and {rest} more" },
+      { zh: "{first} 等 {count} 个文件有变更", en: "Updated {first} and {rest} more" },
       lang,
       { first: files[0].basename, count: totalCount, rest: totalCount - 1 },
     );
@@ -261,12 +261,18 @@ export function summarizeChildStep(
     };
   }
 
-  const headline = (step.summary && cleanNarrationSnippet(step.summary, 155))
-    ?? latestSnippet
-    ?? fileSummary
-    ?? (lastCompletedAction
-      ? say({ zh: "最近完成 · {action}", en: "Last completed · {action}" }, lang, { action: lastCompletedAction.title })
-      : undefined);
+  // A workspace diff can include environment files and older outputs. It cannot
+  // establish what an unfinished dispatch delivered.
+  let headline = step.summary && cleanNarrationSnippet(step.summary, 155);
+  if (!headline && latestSnippet) {
+    headline = step.issue
+      ? say({ zh: "最后进展 · {note}", en: "Last update · {note}" }, lang, { note: latestSnippet })
+      : latestSnippet;
+  }
+  if (!headline && step.status === "completed") headline = fileSummary;
+  if (!headline && lastCompletedAction) {
+    headline = say({ zh: "最近完成 · {action}", en: "Last completed · {action}" }, lang, { action: lastCompletedAction.title });
+  }
 
   return {
     headline,

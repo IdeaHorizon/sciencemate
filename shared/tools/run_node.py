@@ -1062,6 +1062,34 @@ def _resolve_deliverable(
     return {"artifact_type": kind, "path": path}, None
 
 
+def _assessment_call(state: State, ref: str, task: str | None) -> bool:
+    """Only the coordinator's current, checkpointed run_node call can select an assessment."""
+    from core import child_dispatch, runtime_phase
+    from core.tool_call_recovery import parse_tool_arguments
+
+    call_id = state.hook_state.get("_current_tool_call_id_being_executed")
+    if not call_id or runtime_phase.current(state) is not None:
+        return False
+    saved = child_dispatch.checkpoint(state) or {}
+    if (saved.get("tool_dispatch") != call_id or saved.get("run_id") != state.run_id
+            or saved.get("session_id") != state.session_id or saved.get("project_id") != state.project_id):
+        return False
+    expected = {"node_type": "analysis", "assessment_ref": ref}
+    if task is not None:
+        expected["task"] = task
+    # A provider may reuse a call ID after the earlier exchange has settled.
+    for message in reversed(saved.get("messages") or []):
+        if message.get("role") == "tool" and message.get("tool_call_id") == call_id:
+            return False
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            if call.get("id") == call_id:
+                fn = call["function"]
+                return fn.get("name") == "run_node" and parse_tool_arguments(fn.get("arguments")) == expected
+    return False
+
+
 async def _run_node_tool(
     state: State,
     node_type: str,
@@ -1083,6 +1111,7 @@ async def _run_node_tool(
     task_contract_digest: str | None = None,
     resource_budget: dict | None = None,
     verification_depth: str | None = None,
+    assessment_ref: str | None = None,
     **_: Any,
 ) -> dict:
     """工具实现。延迟 import 避免循环依赖。"""
@@ -1116,6 +1145,8 @@ async def _run_node_tool(
         node_inputs = {**(node_inputs or {}), "verification_depth": verification_depth}
     requested_input_source = {"node_inputs": node_inputs, "task": task,
                               "node_inputs_file": node_inputs_file}
+    if assessment_ref is not None:
+        requested_input_source["assessment_ref"] = assessment_ref
     recovering_call = getattr(state, "_recovering_child_call", None)
     if recovering_call:
         from core import child_dispatch
@@ -1141,11 +1172,41 @@ async def _run_node_tool(
     paths = (node_inputs or {}).get("material_paths")
     selected_for_handoff = [ref for group in (forward_artifact_ids, paths)
                             if isinstance(group, list) for ref in group if isinstance(ref, str)]
+    assessment_subject = None
+    if assessment_ref is not None:
+        from core import result_review
+        from core.side_effect_contract import promised_read_only
+
+        # The reference selects a host-verified question. The caller may add
+        # context but cannot replace its evidence, permissions or constraints.
+        if (state.node_type != "_orchestrator" or node_type != "analysis"
+                or not isinstance(assessment_ref, str) or not assessment_ref.strip()
+                or (task is not None and (not isinstance(task, str) or not task.strip()))
+                or any((node_inputs, node_inputs_file, forward_artifact_ids, background, curate_artifact_ids,
+                        task_id, resume_run_id, deliverable, planned_stop_authorized, planned_stop_note,
+                        read_only, read_only_note, task_constraints, task_instance_uuid,
+                        task_contract_digest, resource_budget, verification_depth, _))
+                or promised_read_only(state) or not _assessment_call(state, assessment_ref, task)):
+            return {"status": "error", "error_code": "invalid_assessment_dispatch", "child_started": False,
+                    "error": "Only a current coordinator run_node call may select an assessment. "
+                             "Use node_type='analysis', assessment_ref and optionally task, with no overrides."}
+        try:
+            assessment_subject, inputs, forward_artifact_ids = result_review.select(state, assessment_ref)
+        except result_review.AssignmentChanged as exc:
+            return {"status": "error", "error_code": "assessment_changed",
+                    "error": str(exc), "child_started": False}
+        node_inputs = {**inputs}
+        if task:
+            node_inputs["task"] += "\nAdditional question from the coordinator: " + task.strip()
+        task = None
     from core.delegation_inputs import resolve as resolve_delegation_inputs
     node_inputs, input_file_observation, input_error = resolve_delegation_inputs(
         state, node_inputs, task=task, inputs_file=node_inputs_file)
     if input_error is not None:
         return input_error
+    if "assessment_ref" in (node_inputs or {}):
+        return {"status": "error", "error_code": "invalid_assessment_dispatch", "child_started": False,
+                "error": "Select an assessment only with the top-level assessment_ref of run_node."}
     if node_type == "writing" and (node_inputs or {}).get("revision_action") and resume_run_id != "fresh":
         from nodes.writing.work_owner import author_for_review
         author = author_for_review(state, node_inputs["revision_action"])
@@ -1771,6 +1832,7 @@ async def _run_node_tool(
         "dispatch_id": _dispatch_id,
         "node_type": node_type,
         **({"study_goal_digest": study_goal_digest} if study_goal_digest else {}),
+        **({"assessment_subject": assessment_subject} if assessment_subject is not None else {}),
         "execution": {key: value for key, value in exec_kwargs.items()
                       if key not in {"llm", "parent_state", "state_dir"}},
         "task_id": task_id,
@@ -1782,6 +1844,10 @@ async def _run_node_tool(
         "requested_inputs": requested_inputs,
         "requested_input_source": requested_input_source,
     })
+    if assessment_subject is not None:
+        launch = (child_dispatch.checkpoint(state) or {}).get("child_dispatches", {}).get(_dispatch_id)
+        if not launch or launch.get("assessment_subject") != assessment_subject:
+            raise ValueError("The selected assessment has no durable child dispatch")
 
     if node_type == "writing" and _resume_run_id and state.node_type == "_orchestrator" and not read_only:
         from shared.lib.scientific_assessments import record_author_revision_dispatch
@@ -2626,9 +2692,6 @@ def _finish_child(
         if papers:
             current_delivery["manuscript_evidence"] = papers
             state.append_transcript("manuscript_evidence_checked", papers=papers, child_run_id=summary.get("run_id"))
-            control = getattr(state, "science_goal", None)
-            if control and control.running and node_type == "writing":
-                control.observe(papers, study_goal_digest)
         opinions = [item["review_opinion"] for item in current_artifacts if item.get("review_opinion")]
         if opinions:
             current_delivery["review_opinions"] = opinions
@@ -2800,7 +2863,15 @@ def _finish_child(
                 and launch.get("execution", {}).get("human_intake_ref") == state.hook_state.get("human_intake_ref")):
             from core.study_feedback import available_goal_digest
             if study_goal_digest == available_goal_digest(state):
-                if advice := consider(state, out, node_inputs or {}):
+                handback = bool(launch.get("assessment_subject"))
+                advice = consider(state, out, node_inputs or {}, handback=handback)
+                assessment = out.get("returned_assessment") or {}
+                if (handback and assessment.get("reassesses_project_replan")
+                        and not assessment.get("author_declared_provisional")):
+                    advice = ("On resume, keep the source and set project_replan_decision.reassessment_id "
+                              "to /returned_assessment/artifact_id."
+                              + ("\n" + advice if advice else ""))
+                if advice:
                     out["research_followup"] = advice
     child_dispatch.finished(state, dispatch_id, out)
     return out
@@ -3083,6 +3154,7 @@ _HANDOFF_FIELDS = (
     "child_run_id",
     "child_node_type",
     "child_status",
+    "research_followup",
     "can_start_standard_review",
     "manuscript_revision_handoff", "manuscript_assessment_request",
     "literature_follow_up",
@@ -3090,7 +3162,6 @@ _HANDOFF_FIELDS = (
     "next_action",
     "stopped_author",
     "study_comparison_result",
-    "research_followup",
     "returned_assessment", "reader_document", "deliverable_receipt",
     "review_stage_handoff",
     "project_replan_handoff",
@@ -3460,7 +3531,7 @@ _DELEGATED_INPUTS_SCHEMA = {
             "final_review_scope": {"type": "string", "enum": ["full"],
                                    "description": "Require a whole-paper final read when the assignment calls for it."},
             "requested_outputs": {"type": "array", "items": {"type": "string"},
-                                  "description": "The outputs the user actually wants, e.g. source and pdf."},
+                                  "description": "Requested outputs. A complete session manuscript defaults to source and pdf with a full final read. Specify source for a source-only draft."},
         },
     }},
     "additionalProperties": True,
@@ -3501,6 +3572,8 @@ register_tool(
             fields=(*_HANDOFF_FIELDS, "current_delivery", "post_node_review", "outcome",
                     "do_not_resubmit", "error_code", "error", "final_text_preview"),
             priority_paths=(
+                "/research_followup", "/returned_assessment/artifact_id", "/returned_assessment/reassesses_project_replan",
+                "/blockers/0/category", "/blockers/0/summary", "/blockers/0/requested_action",
                 "/node_task_outcome/outcome",
                 "/node_task_outcome/findings/counts", "/node_task_outcome/findings/detail_ref",
                 "/node_task_outcome/findings/detail_error", "/node_task_outcome/findings/example",
@@ -3512,8 +3585,7 @@ register_tool(
                 "/literature_follow_up/items/0/location", "/literature_follow_up/items/0/pointer",
                 "/literature_follow_up/items/0/reason",
                 "/returned_assessment/disposition", "/returned_assessment/direction_choice/action",
-                "/project_replan_handoff", "/returned_assessment/reassesses_project_replan",
-                "/research_followup", "/returned_assessment/direction_choice/distinguishing_evidence",
+                "/project_replan_handoff", "/returned_assessment/direction_choice/distinguishing_evidence",
                 "/returned_assessment/direction_choice/selected_course",
                 "/returned_assessment/direction_choice/decisive_premise",
                 "/returned_assessment/finding", "/returned_assessment/manuscript_implications",
@@ -3527,6 +3599,11 @@ register_tool(
             "type": "object",
             "properties": {
                 **_ASSIGNMENT_FIELDS,
+                "assessment_ref": {"type": "string", "minLength": 1, "description": (
+                    "Coordinator only. Choose a current assessment with node_type='analysis'. "
+                    "Optionally add a question in task. The verified evidence and limits are retained. "
+                    "Do not specify other options or use a parallel job."
+                )},
                 "node_inputs_file": {"type": "string", "description": "Optional existing JSON/YAML object file, using ordinary readable project coordinates. Runtime reads the exact data and checkpoints accepted inputs."},
                 "node_inputs": _DELEGATED_INPUTS_SCHEMA,
                 "forward_artifact_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit selection of existing artifacts. Project source files remain readable directly."},
@@ -3573,6 +3650,9 @@ async def _run_nodes_parallel(
     # **嵌套** required，这一处是它的共享检查。
     if not isinstance(jobs, list):
         raise TypeError(f"jobs 须是数组，收到 {type(jobs).__name__}")
+    if "assessment_ref" in _:
+        return {"status": "error", "error_code": "invalid_assessment_dispatch", "child_started": False,
+                "error": "Select an assessment via run_node, not run_nodes_parallel."}
     # v1.4: owner_config 可 per-node override（state.hook_state）
     effective_max_parallel = state.hook_state.get("_subagent_max_parallel_override", MAX_PARALLEL)
     cap = min(int(max_parallel or effective_max_parallel), effective_max_parallel)
@@ -3588,6 +3668,9 @@ async def _run_nodes_parallel(
                     "error": f"job[{idx}] 缺 node_type 字段。",
                     "job_index": idx,
                 }
+            if "assessment_ref" in job:
+                return {"status": "error", "error_code": "invalid_assessment_dispatch", "child_started": False,
+                        "job_index": idx, "error": "Select an assessment via run_node, not a parallel job."}
             try:
                 prior = next((record for record in _.get("_recovery_records", [])
                               if record.get("slot") == idx), None)
@@ -3823,6 +3906,11 @@ async def _read_external_artifact(state: State, run_id: str, artifact_id: str, *
     rec = store.record(artifact_id)
     if rec is None:
         return {"status": "error", "error": f"找不到 artifact：{run_id}/{artifact_id}"}
+    if state.node_type == "_reviewer":
+        from core.review_dialogue import reading_view
+        rec = reading_view(state, rec)
+        if rec is None:
+            return {"status": "error", "error": "Use open_review_dialogue with your independent assessment first."}
     return {"status": "success", "artifact": rec, "path": str(resolved)}
 
 

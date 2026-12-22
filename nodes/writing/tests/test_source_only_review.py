@@ -40,8 +40,12 @@ class SourceReviewer:
             source = self.manuscript_excerpt or "".join(row["content"] for row in result["manuscript"])
             assert "SOURCE_ONLY_FINAL_FRAGMENT" in source
             name, arguments = "inspect_manuscript", {}
-        elif self.step == 3:
-            assert result["status"] != "success", result
+        elif self.step == 3 or (self.step == 4 and result.get("phase") == "independent_assessment_saved"):
+            if self.step == 3:
+                assert result["status"] != "success", result
+            else:
+                assert result["status"] == "success" and "artifact_id" not in result
+                assert result["prior_concern_count"] >= 1
             name, arguments = "submit_scientific_review", {"review": {
                 "summary": "Actual source lifecycle opinion; no PDF or pixel observation.",
                 "concerns": [{"severity": "major", "title": "Unverified comparison", "description": "Evidence is needed to establish the comparison."}],

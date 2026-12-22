@@ -128,9 +128,10 @@ _PROBE_UDP = (
 )
 
 
-def _landlock_argv(roots: list[str], *, network: bool) -> list[str]:
+def _landlock_argv(roots: list[str], *, network: bool, withheld_files: tuple[Path, ...] = ()) -> list[str]:
+    withheld = ["--withhold", json.dumps(list(map(str, withheld_files)))] if withheld_files else []
     return [sys.executable, "-I", "-B", str(_LANDLOCK_EXEC),
-            "--network", "allow" if network else "deny", json.dumps(roots), "--"]
+            "--network", "allow" if network else "deny", *withheld, json.dumps(roots), "--"]
 
 
 def _probe_landlock() -> tuple[int, bool, str, str]:
@@ -529,7 +530,7 @@ class LinuxBackend:
         return out
 
     def _bwrap_argv(self, layers: WriteLayers, *, network: bool,
-                    minors: tuple[int, ...] = ()) -> list[str]:
+                    minors: tuple[int, ...] = (), withheld_files: tuple[Path, ...] = ()) -> list[str]:
         assert self._bwrap
         argv = _bwrap_base(self._bwrap, minors)
         if not network:
@@ -553,6 +554,9 @@ class LinuxBackend:
             argv += ["--ro-bind", str(path), str(path)]
         for mountpoint in self._always_hidden:
             argv += ["--tmpfs", mountpoint]
+        # Mask only after every project mount, so a parent bind cannot restore the bytes.
+        for path in withheld_files:
+            argv += ["--ro-bind", "/dev/null", str(path)]
         if not network:
             argv.append("--unshare-net")
         return argv
@@ -560,6 +564,8 @@ class LinuxBackend:
     def prepare(self, spec: CommandSpec, *, state: Any) -> NativeLaunch:
         del state
         self._probe()
+        if spec.withheld_files and not (self._bwrap or self._landlock):
+            raise IsolationContractError("Withholding files requires bwrap or Landlock")
         if spec.gpu_minors and not self.gpu_device_scope:
             raise IsolationContractError("No enforceable device boundary for a GPU job")
         for root in (*spec.writable_roots, *spec.readonly_roots):
@@ -623,7 +629,8 @@ class LinuxBackend:
                     "本 run 批到了 GPU：/proc 在墙里可写（CUDA 运行时要写线程名），同一用户"
                     "自己进程的 comm / oom_score_adj 等因此也改得动",
                 ))
-            inner = [*_landlock_argv(roots, network=spec.network_access), *inner]
+            inner = [*_landlock_argv(roots, network=spec.network_access,
+                                     withheld_files=spec.withheld_files), *inner]
         else:
             # bwrap 自己 execvp 载荷失败 → `bwrap: execvp X: …` + rc 1，从咽喉看和"命令跑完
             # 返回 1"一模一样（2026-09-09 三轮就是这个长相）。Landlock 那支由启动器自己
@@ -631,7 +638,7 @@ class LinuxBackend:
             inner = [*exec_shim_argv(), *inner]
         if self._bwrap:
             inner = [*self._bwrap_argv(layers, network=spec.network_access,
-                                         minors=spec.gpu_minors),
+                                         minors=spec.gpu_minors, withheld_files=spec.withheld_files),
                      "--", *inner]
         unit = None
         stop: list[str] = []

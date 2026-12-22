@@ -130,7 +130,7 @@ function SessionCanonicalRunAccessory({
   fixtureDetail,
   fixtureEvents,
   submitting,
-  showStreamingDraft = false,
+  localDraft,
   sequenceWindow,
   interjectionMessageId,
   turnReplyText,
@@ -141,7 +141,7 @@ function SessionCanonicalRunAccessory({
   fixtureDetail?: RunDetailResponse;
   fixtureEvents?: readonly ExecutionEvent[];
   submitting: boolean;
-  showStreamingDraft?: boolean;
+  localDraft?: string;
   sequenceWindow?: { start: number; end: number | null };
   interjectionMessageId?: string;
   turnReplyText?: string;
@@ -155,7 +155,7 @@ function SessionCanonicalRunAccessory({
       loading={!fixtureDetail && runQuery.isLoading}
       error={fixtureDetail ? undefined : runQuery.error}
       submitting={submitting}
-      showStreamingDraft={showStreamingDraft}
+      localDraft={localDraft}
       sequenceWindow={sequenceWindow}
       interjectionMessageId={interjectionMessageId}
       turnReplyText={turnReplyText}
@@ -759,16 +759,20 @@ export function SessionWorkspace({
         || run.view.outcome === "failed" || run.view.outcome === "cancelled" || run.view.outcome === "incomplete")
       .map((run) => run.id),
   ), [sessionRunsQuery.data]);
+  // /chat 的草稿会拼接整轮文字。获得 runId 后交给时间线展示，不能作为最终答复去重。
+  const localDraft = chat.sendingAssistantId
+    ? chat.messages.findLast(message => message.id === chat.sendingAssistantId && message.runId)
+    : undefined;
   // 回复回声去重：每条 assistant 消息的正文，供它窗口下的时间线滤掉同文叙述。
   const replyTextByRun = useMemo(() => {
     const map = new Map<string, string>();
     for (const message of chat.messages) {
-      if (message.role === "assistant" && message.runId?.trim() && message.text.trim()) {
+      if (message !== localDraft && message.role === "assistant" && message.runId?.trim() && message.text.trim()) {
         map.set(message.runId, message.text);
       }
     }
     return map;
-  }, [chat.messages]);
+  }, [chat.messages, localDraft]);
   const resetChat = chat.reset;
   const runSegmentsByMessage = useMemo(() => {
     // 时间穿插归属：一条消息名下渲染它的 sequence 窗口内发生的活动段，
@@ -1584,7 +1588,7 @@ export function SessionWorkspace({
           error={chat.error}
           onDropFiles={canCompose ? addFiles : undefined}
           composer={<DraftComposer source={draftSource}>{renderComposer}</DraftComposer>}
-          bodyOwnedByAccessory={(message) => message.id === pauseAnchorMessageId}
+          bodyOwnedByAccessory={(message) => message.id === pauseAnchorMessageId || message.id === localDraft?.id}
           renderMessageAction={mode === "api" ? message => (
             <FeedbackButton target={messageTarget(projectId, sessionId, message, savedMessages.get(message.id))} />
           ) : undefined}
@@ -1620,8 +1624,8 @@ export function SessionWorkspace({
                   sequenceWindow={segment.window}
                   interjectionMessageId={segment.interjection ? message.id : undefined}
                   enabled={mode === "api"}
-                  submitting={chat.sending || false}
-                  showStreamingDraft={!chat.sending}
+                  submitting={chat.sending && segment.runId === liveRunId && segment.window.end === null}
+                  localDraft={segment.runId === localDraft?.runId && segment.window.end === null ? localDraft.text : undefined}
                 />
               );
             }), receipt, pausePrompt];
@@ -1661,7 +1665,6 @@ export function SessionWorkspace({
               fixtureEvents={fixtureLiveBundle?.events}
               enabled={mode === "api"}
               submitting={false}
-              showStreamingDraft
               // 这条 standalone accessory 也要能点开右栏 —— 漏掉它，正在跑
               // 的那张卡（最常被点的一张）就是死的（2026-08-18 实测）。
               onOpenNodeDetail={mode === "api" ? openNodeDetail : undefined}

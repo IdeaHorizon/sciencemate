@@ -26,11 +26,15 @@ def checkpoint(state) -> dict | None:
     return value
 
 
-def _save(state, value: dict) -> None:
+def _save(state, value: dict, *, hook_updates=None) -> None:
     from core.conversation_store import state_snapshot, write_snapshot
 
     value.update(state_snapshot(state))
+    if hook_updates:
+        value["hook_state"].update(hook_updates)
     write_snapshot(state.root / "messages_checkpoint.json", value)
+    if hook_updates:
+        state.hook_state.update(hook_updates)
     state._child_dispatches = value.get("child_dispatches", {})
 
 
@@ -46,7 +50,13 @@ def prepare(state, dispatch: dict) -> None:
     records = value.setdefault("child_dispatches", {})
     records[dispatch["dispatch_id"]] = {**dispatch, "call_id": call_id,
                                         "platform_run_id": getattr(state, "platform_run_id", None)}
-    _save(state, value)
+    updates = None
+    if dispatch.get("assessment_subject"):
+        # Consume the evidence reference in the same write as the accepted
+        # tool dispatch, including if the worker stops before the child binds.
+        from core.result_review import accepted
+        updates = accepted(state, dispatch)
+    _save(state, value, hook_updates=updates)
 
 
 def bind(state, dispatch_id: str, child) -> None:

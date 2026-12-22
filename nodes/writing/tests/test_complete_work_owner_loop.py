@@ -397,6 +397,8 @@ async def test_direct_whole_paper_uses_current_session_words_in_accepted_dispatc
     accepted = json.loads(receipt.read_text())["accepted"]
     effective = accepted["original_node_inputs"].copy()
     handoff = effective.pop("coordinator_handoff", None)
+    if compact:
+        plan.update(requested_outputs=["source", "pdf"], final_review_scope="full")
     assert effective == {**assignment, "writing_work": plan, "task": latest}
     assert (handoff and handoff["instructions"]) == supplement
     assert [row["text"] for row in accepted["human_requests"]] == [

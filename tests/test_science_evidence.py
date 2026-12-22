@@ -120,7 +120,11 @@ def test_actual_author_return_carries_only_the_verified_current_paper(project, m
     goal = legacy_worker(state, state.root.parent)
     goal.declare(policy())
     goal.begin(policy(), "run_unattended")
-    goal.observe(reports, available_goal_digest(state))
+    from core import research_followup
+    research_followup.consider(state, {"child_node_type": "writing", "child_run_id": "first"}, {"edit_target": "main.tex"})
+    assert not research_followup.consider(state, dict(payload, child_node_type="writing", child_run_id=author.run_id),
+                                          {"writing_work": {"scope": "complete_manuscript"}})
+    assert goal.delivery["scope"] == available_goal_digest(state)
     if damage == "after":
         table.write_text("changed")
     if damage == "amendment":
@@ -270,3 +274,58 @@ def test_analysis_observations_require_live_content_and_exclude_goal_files(proje
     assert "observations.csv" in current["summary"] and "Negative effect" in current["summary"]
     data.write_text("test,delta\na,0\n")
     assert collect_science_evidence(state)["fingerprint"] == initial["fingerprint"]
+
+
+def _handoff(state, author, aid, **work):
+    from core import research_followup
+    from shared.tools.run_node import _child_delivery_view
+
+    summary = dict(run_id=author.run_id, state_dir=str(author.root),
+                   artifacts=[r for r in author.list_artifacts(own_only=True) if r["id"] == aid])
+    items, _ = _child_delivery_view(state, summary, [])
+    receipt, = [r["manuscript_evidence"] for r in items if r.get("manuscript_evidence")]
+    return research_followup.consider(state, dict(child_run_id=author.run_id, child_node_type="writing",
+        current_delivery={"manuscript_evidence": [receipt]}), {"writing_work": dict(scope="complete_manuscript", **work)})
+
+
+def test_source_fallback_does_not_satisfy_pdf_even_after_narrower_dispatch(project):
+    from core import research_followup
+
+    state, author, _ = project
+    record_human_input(state, "Send the PDF and sources.")
+    _rendered(author)
+    saved = asyncio.run(w_deliver._submit_manuscript(author, source_only=True))
+    aid = saved["artifact"]["id"]
+    assert not _handoff(state, author, aid, requested_outputs=["source"])
+    assert "PDF" in _handoff(state, author, aid, requested_outputs=["source", "pdf"])
+    assert "PDF" in _handoff(state, author, aid, requested_outputs=["source"])
+    research_followup.resolve(state, author.run_id, "Compiler unavailable.")
+    assert research_followup.before_finish(state) == "incomplete"
+
+
+def test_independent_rebuild_and_full_review_are_separate(project, monkeypatch):
+    from core import research_followup
+
+    state, author, _ = project
+    record_human_input(state, "Check the paper and rebuild its source archive.")
+    aid, _ = _write(author, monkeypatch)
+    assert not _handoff(state, author, aid, requested_outputs=["pdf"], final_review_scope="full")
+    assert research_followup.before_finish(state) is None
+    assert "重编" in _handoff(state, author, aid, requested_outputs=["pdf", "source"])
+    assert research_followup.before_finish(state)
+
+
+@pytest.mark.parametrize("review", [True, False])
+def test_current_delivery_rechecked_at_close_without_requiring_unsolicited_review(project, monkeypatch, review):
+    from core import research_followup
+
+    state, author, _ = project
+    record_human_input(state, "Return the current PDF.")
+    aid, table = _write(author, monkeypatch, review=review)
+    request = dict(final_review_scope="full") if review else dict(requested_outputs=["pdf"])
+    assert not _handoff(state, author, aid, **request)
+    assert research_followup.before_finish(state) is None
+    target = table if review else state.project_worktree / state.read_artifact(aid)["metadata"]["pdf_path"]
+    target.write_text("changed after return")
+    assert author.run_id in research_followup.before_finish(state)
+    assert research_followup.before_finish(state) == "incomplete"

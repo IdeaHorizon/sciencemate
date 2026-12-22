@@ -13,7 +13,7 @@ from nodes.writing.tests.test_complete_work_owner_loop import response
 from shared.lib.study_comparison import bind_comparison
 from shared.tools.run_node import _finish_child
 from tests import test_planned_task_proposals
-from tests.test_result_review import measured
+from tests.test_result_review import commission_assessment, measured
 from tests.test_study_feedback import _run
 
 project = test_planned_task_proposals.project
@@ -47,12 +47,9 @@ async def review(owner, monkeypatch):
                     "study_dispatch_id": "first", "artifact_ids": ["clean_results__first"]})
             return response(text="Revise the claim.")
 
-    model = Analyst()
-    monkeypatch.setattr("core.llm.LLMClient", lambda *args, **kw: model)
-    messages = [LLMMessage(role="user", content=QUESTION)]
-    await result_review.hand_back(owner, load_harness("_orchestrator"), messages, model, 1)
-    assert LEAD["distinguishing_evidence"] in messages[-1].content
-    assert model.calls == 2
+    # Stop at the real tool result so each test can exercise its own pending choice.
+    receipt, messages = await commission_assessment(owner, monkeypatch, Analyst(), yield_after_return=True)
+    assert LEAD["distinguishing_evidence"] in receipt["research_followup"]
     return messages
 
 
@@ -128,7 +125,9 @@ async def test_wrong_version_and_stale_advice_cannot_settle_or_reopen_work(owner
     assert followup.resolve(owner, entry["child_run_id"], "Old.")["status"] == "error"
 
 
-def test_full_review_gap_is_scoped_and_repaired_in_place(owner):
+def test_full_review_gap_is_scoped_and_repaired_in_place(owner, monkeypatch):
+    monkeypatch.setattr("core.science_evidence.collect_science_evidence",
+                        lambda *args, **kw: {"ready": kw["expected"] == paper["manuscript"]})
     pin = dict(artifact_id="paper", version=1, content_hash="v1")
     paper = dict(manuscript=pin, checks_complete=False, gaps=["Missing control"])
     result = dict(child_run_id="author", current_delivery={"manuscript_evidence": [paper]})
@@ -235,3 +234,23 @@ def test_advice_alone_or_a_provisional_draft_does_not_force_work(owner, change):
         report["author_declared_provisional"] = True
     assert not followup.consider(owner, result, {}, handback=True)
     assert not followup.before_finish(owner)
+
+
+def test_saved_mandate_and_whole_paper_share_the_native_author_request(owner):
+    from nodes.writing.work_owner import direct_session_assignment
+    from tests.test_science_goal import legacy_worker, policy
+
+    goal = legacy_worker(owner, owner.root.parent)
+    goal.declare(policy())
+    goal.begin(policy(), "run_unattended")
+    assert goal.running
+    plan = direct_session_assignment(owner, {"complete_manuscript": True})["writing_work"]
+    assert plan["final_review_scope"] == "full"
+    assert set(plan["requested_outputs"]) == {"source", "pdf"}
+    edit = {"edit_target": "main.tex"}
+    assert "scope" not in direct_session_assignment(owner, edit)["writing_work"]
+    result = {"child_run_id": "writer", "child_node_type": "writing"}
+    assert not followup.consider(owner, result, {"writing_work": {"scope": "standalone_document"}})
+    assert "整稿" in followup.consider(owner, result, edit)
+    assert followup.before_finish(owner)
+    assert followup.before_finish(owner) == "incomplete"

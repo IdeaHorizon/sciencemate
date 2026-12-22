@@ -120,7 +120,7 @@ test("the user bubble DOM has exactly one width-owning wrapper around paragraph 
 });
 
 test("a route-restored Run can show its app-lifetime transient assistant draft", () => {
-  assert.match(component, /showStreamingDraft && eventsQuery\.assistantDraft/);
+  assert.match(component, /timelineDraft\(.*eventsQuery\.assistantDraft\)/);
   assert.match(component, /chat-run-streaming-response/);
   assert.match(chatHook, /typeof event\.runId === "string"/);
   assert.match(chatHook, /message\.id === assistantId \? \{ \.\.\.message, runId:/);

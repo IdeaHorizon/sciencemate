@@ -49,7 +49,7 @@ from pathlib import Path
 
 import pytest
 
-from core.project_workspace import _DELEGATED_KEY, enforce_after_tool, note_delegated_workspace
+from core.project_workspace import capture_before_tool, dispatch_scope, enforce_after_tool, note_delegated_workspace
 from shared.lib.dangerous_commands import match_boundary_violation
 
 
@@ -258,13 +258,15 @@ def test_an_unattributable_commit_is_reported_not_destroyed(worktree: Path) -> N
 def test_a_legitimate_checkpoint_advances_the_baseline_quietly(worktree: Path) -> None:
     """能归因的（派发过的子节点自己的目录）照旧安静放行并抬基线。"""
     state = _State(worktree)
-    note_delegated_workspace(state, "experiment")
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "experiment")
     (worktree / "experiments/result.json").write_text("{}\n", encoding="utf-8")
     _git(worktree, "add", "-A")
     _git(worktree, "commit", "-qm", "node(experiment): checkpoint")
     head = _git(worktree, "rev-parse", "HEAD")
 
-    enforce_after_tool(state, "run_node")
+    enforce_after_tool(state, "run_node", state_before)
 
     assert state.hook_state["_project_workspace_expected_head"] == head
     events = [name for name, _ in state.transcript]
@@ -280,18 +282,21 @@ def test_a_stale_baseline_can_no_longer_delete_anything(worktree: Path) -> None:
     state = _State(worktree)
 
     # 派发 experiment；checkpoint 落在恢复暂停的路径上（不经过守卫）
-    note_delegated_workspace(state, "experiment")
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "experiment")
     logs = [f"experiments/prod_T{t}_r{r}.log" for t in ("0.60", "0.70", "0.80") for r in (1, 2)]
     for rel in logs:
         (worktree / rel).write_text("LAMMPS production run\n" * 900, encoding="utf-8")
     _git(worktree, "add", "-A")
     _git(worktree, "commit", "-qm", "node(experiment): checkpoint 1786410296-fc9b0b")
     checkpoint = _git(worktree, "rev-parse", "HEAD")
-    state.hook_state.pop(_DELEGATED_KEY, None)     # 跨进程恢复丢掉了派发记录
 
     # 下一次工具调用：派发别人
-    note_delegated_workspace(state, "hypothesis")
-    enforce_after_tool(state, "run_node")
+    state_before = capture_before_tool(state)
+    with dispatch_scope(state_before):
+        note_delegated_workspace(state, "hypothesis")
+    enforce_after_tool(state, "run_node", state_before)
 
     assert _git(worktree, "rev-parse", "HEAD") == checkpoint
     for rel in logs:
@@ -320,13 +325,12 @@ def test_uncommitted_out_of_bounds_writes_are_reported_not_reverted(worktree: Pa
     写进**自己目录**的三份产物送进了隔离区 —— 事后层分不出作者，它的任何
     破坏性动作都建立在推断上。墙已移到写的那一刻（沙箱）；这里只留证据。
     """
-    from core.project_workspace import capture_before_tool
 
     state = _State(worktree)
-    capture_before_tool(state)
+    state_before = capture_before_tool(state)
     (worktree / "experiments/shell_wrote_this.txt").write_text("x\n", encoding="utf-8")
 
-    report = enforce_after_tool(state, "safe_run_bash")
+    report = enforce_after_tool(state, "safe_run_bash", state_before)
 
     assert report is not None and "experiments/shell_wrote_this.txt" in report["paths"]
     assert (worktree / "experiments/shell_wrote_this.txt").exists(), "见证层不许动文件"

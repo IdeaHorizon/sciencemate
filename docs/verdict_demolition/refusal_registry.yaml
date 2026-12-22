@@ -28,6 +28,33 @@
 #       probe_toolchain / resource_fetch / run_contract / hooks   共 +7
 #
 entries:
+  - file: shared/tools/run_node.py
+    class: B
+    why: 只有本轮总调度器实际发出的 run_node 调用可以选择评估，防止其他调用冒用派单记录或替换评估输入。
+  - file: shared/tools/run_node.py
+    class: B
+    why: 结果或证据发生变化后，不能用旧 assessment_ref 接续评估，以免把新结论绑定到旧证据。
+  - file: shared/tools/run_node.py
+    class: C
+    why: assessment_ref 是 run_node 的顶层参数，放入子节点输入会绕过派单协议，须在启动前指出位置错误。
+  - file: shared/tools/run_node.py
+    class: C
+    why: run_nodes_parallel 的批次没有唯一评估接收方，批次级 assessment_ref 必须改由单次 run_node 传递。
+  - file: shared/tools/run_node.py
+    class: C
+    why: 并行批次的单个作业也不能代替总调度器的直接评估派单，逐项报告不支持的 assessment_ref 及作业位置。
+  - file: nodes/_reviewer/tools/dialogue.py
+    class: B
+    why: open_review_dialogue 无法核验指定稿件版本及冻结对话，或本版初判未能留档时，返回错误以免误报已保存初判。
+  - file: shared/tools/builtin.py
+    class: B
+    why: 全文复审记录本版独立初判前，_resolve_path 暂不开放已登记的历史审稿与答复文件，防止将读过前轮对话的判断记为独立初判。
+  - file: shared/tools/builtin.py
+    class: B
+    why: 全文复审时，read_artifact 在本版初判留档后才提供前轮审稿意见和 revision_context，保留初判与核对答复的先后顺序。
+  - file: shared/tools/run_node.py
+    class: B
+    why: 全文复审记录本版独立初判前，read_external_artifact 暂不返回其他运行的审稿意见，防止跨运行读取使初判记录失真。
   - file: core/research_followup.py
     class: B
     why: 记录调度取舍须有当前委托的待处理子节点回执和非空依据，防止用别的会话或历史意见代替本次决定。

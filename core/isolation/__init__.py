@@ -232,6 +232,8 @@ class CommandSpec:
     private_cache: bool = False
     # Physical NVIDIA device minors from the job lease, never user ordinals.
     gpu_minors: tuple[int, ...] = ()
+    # Host-selected ordinary files outside this read-only observation's scope.
+    withheld_files: tuple[Path, ...] = ()
 
     @property
     def persistent_cache(self) -> bool:
@@ -240,6 +242,9 @@ class CommandSpec:
     def __post_init__(self) -> None:
         if not self.argv or any(not isinstance(part, str) or "\x00" in part for part in self.argv):
             raise IsolationContractError("argv must be a non-empty sequence of NUL-free strings")
+        if self.withheld_files and (not self.ephemeral or any(
+                not p.is_absolute() or p.resolve() != p or not p.is_file() for p in self.withheld_files)):
+            raise IsolationContractError("Withholding files requires a read-only command and canonical files")
         if self.ephemeral and self.writable_roots:
             raise IsolationContractError(
                 "an ephemeral command declares no writable root: whatever it wrote there "

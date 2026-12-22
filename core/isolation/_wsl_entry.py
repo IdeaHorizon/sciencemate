@@ -204,6 +204,7 @@ def run(spec_path: str) -> int:
             cwd=spec["cwd"],
             writable_roots=tuple(Path(p) for p in spec["writable"]),
             readonly_roots=tuple(Path(p) for p in spec.get("readonly") or ()),
+            withheld_files=tuple(Path(p) for p in spec.get("withheld_files") or ()),
             limits=limits,
             environment=spec.get("env") or None,
             network_access=bool(spec.get("network")),

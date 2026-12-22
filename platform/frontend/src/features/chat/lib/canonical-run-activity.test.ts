@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { RunDetailResponse } from "../../../lib/api.ts";
-import { canonicalRunAttention, canonicalRunPause } from "./canonical-run-activity.ts";
+import type { ChatMessage } from "../types.ts";
+import { activityForSnapshot } from "../../execution/lib/run-activity-detail.ts";
+import type { ExecutionEvent } from "../../execution/lib/execution-event.ts";
+import { canonicalRunAttention, canonicalRunPause, showRunProgress } from "./canonical-run-activity.ts";
+import { messageRunSegments } from "./message-run.ts";
 
 const detail = (overrides: Record<string, unknown> = {}): RunDetailResponse => ({
   run: {
@@ -55,6 +59,63 @@ function setStatus(d: RunDetailResponse, status: string) {
   };
   d.run.view = { ...d.run.view, ...(map[status] ?? {}) } as RunDetailResponse["run"]["view"];
 }
+
+test("下一轮启动和刷新回放时，上一轮已交付的回答下面不会再次显示进度", () => {
+  const history: ChatMessage[] = [
+    { id: "u1", role: "user", text: "写论文", runId: "run-a", sequence: 1 },
+    { id: "a1", role: "assistant", text: "manuscript.pdf", runId: "run-a", sequence: 14414 },
+  ];
+  const previous = detail();
+  const current = detail();
+  setStatus(current, "running");
+  current.run.id = "run-b";
+  current.run.view.runId = current.run.id;
+  const runs = new Map([previous.run, current.run].map(run => [run.id, run]));
+  const progressSlots = (messages: ChatMessage[]) =>
+    messageRunSegments(messages).filter(({ runId, window }) =>
+      showRunProgress(runs.get(runId)!.view, window.end === null),
+    ).map(segment => segment.messageId);
+  assert.deepEqual(progressSlots([
+    ...history,
+    { id: "u2", role: "user", text: "继续推进" },
+    { id: "a2", role: "assistant", text: "", runId: "run-b" },
+  ]), ["a2"]);
+  const replay: ChatMessage[] = [
+    ...history,
+    { id: "u2", role: "user", text: "继续推进", runId: "run-b", sequence: 14415 },
+    { id: "u3", role: "user", text: "进度如何？", runId: "run-b", sequence: 14431 },
+  ];
+  assert.deepEqual(progressSlots(replay), ["u3"]);
+  setStatus(current, "completed");
+  assert.deepEqual(progressSlots(replay), []);
+});
+
+test("待人答复、等待授权和所有终态都不转圈，后台计算仍有进度", () => {
+  const d = detail();
+  for (const status of ["waiting_human", "waiting_permission", "completed", "completed_with_warning",
+    "incomplete", "failed", "cancelled", "stale_unknown"]) {
+    setStatus(d, status);
+    assert.equal(showRunProgress(d.run.view, true), false, status);
+  }
+  setStatus(d, "running");
+  d.run.view.waitingOn = { kind: "compute" };
+  assert.equal(showRunProgress(d.run.view, true), true);
+});
+
+test("根事件先于详情到达时，收起转圈并在恢复执行时重新显示", () => {
+  const d = detail();
+  setStatus(d, "running");
+  const end: ExecutionEvent = {
+    id: "end", sequence: 14413, at: d.run.updatedAt, schemaVersion: 1,
+    workspaceId: d.run.workspaceId, projectId: d.run.projectId, sessionId: d.run.sessionId,
+    runId: d.run.id, origin: "app_command", source: {}, visibility: "summary",
+    kind: "run.completed", payload: { owningRun: true },
+  };
+  const progress = (events: ExecutionEvent[]) => showRunProgress(d.run.view, true, activityForSnapshot(events, false, "zh"));
+  assert.equal(progress([{ ...end, runId: "child", parentRunId: d.run.id }]), true);
+  assert.equal(progress([end]), false);
+  assert.equal(progress([end, { ...end, sequence: 14415, id: "resume", kind: "run.resumed" }]), true);
+});
 
 test("被打断的一轮是「接着跑」，不是「失败」", () => {
   // wangd 2026-08-18：「失败是啥？为啥会有'失败'这么一个状态？」

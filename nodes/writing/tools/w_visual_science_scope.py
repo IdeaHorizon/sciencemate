@@ -9,9 +9,9 @@ from .w_deliver import manuscript_revision, read_report_observation, render_fres
 from .w_project import review_source_manifest
 
 
-def _printed_change(state, meta):
+def _printed_change(state, meta, exact):
     if not meta.get("render_binding"):
-        return None
+        return "no reviewed PDF" if exact else None
     # The same source can render different text (e.g. generated statistics).
     # A matching text observation never vouches for the current page pixels.
     render = read_report_observation(paper_dir(state) / "render_report.json")
@@ -19,6 +19,8 @@ def _printed_change(state, meta):
         return "current printed content unavailable"
     if render["pdf_sha256"] == meta["render_binding"].get("pdf_sha256"):
         return None
+    if exact:
+        return "final PDF differs from the reviewed PDF"
     texts = []
     for path, binding in ((Path(meta["pages_path"]), meta["render_binding"]),
                           (paper_dir(state) / "pages.txt", render)):
@@ -29,7 +31,7 @@ def _printed_change(state, meta):
     return "printed content changed across layout revisions" if texts[0] != texts[1] else None
 
 
-def layout_review_scope(state, review):
+def layout_review_scope(state, review, *, exact=False):
     """Scheduling observation only. Never promote an opinion to a different subject."""
     result = {"needs_read": True, "reason": "no bound independent opinion", "visual_status": "unverified",
               "reviewed_subject": review.get("review_subject"), "critique_artifact_id": review.get("critique_artifact_id")}
@@ -45,7 +47,11 @@ def layout_review_scope(state, review):
         result.update(reviewed_subject=pin, reviewed_source_revision=original["revision"], current_source_revision=current["revision"])
         if review_evidence_manifest(state)["revision"] != meta["evidence_revision"]:
             return {**result, "reason": "scientific evidence changed"}
-        printed_change = _printed_change(state, meta)
+        if exact and (opinion.get("review_request") or {}).get("kind") != "full":
+            return {**result, "reason": "whole-paper review requested"}
+        if exact and original["revision"] != current["revision"]:
+            return {**result, "reason": "final source differs from the reviewed source"}
+        printed_change = _printed_change(state, meta, exact)
         if printed_change:
             return {**result, "reason": printed_change}
         if original["revision"] == current["revision"]:

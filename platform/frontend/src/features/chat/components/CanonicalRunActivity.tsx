@@ -44,7 +44,7 @@ import { shouldShowFailureDrawer, unrecoveredFailedTools } from "@/features/exec
 import { childQuickFiles, summarizeChildStep } from "@/features/execution/lib/child-step-summary";
 import { GitDiffViewer, type GitDiffStat } from "@/shared/ui";
 import { RichText } from "./RichText";
-import { canonicalRunAttention, canonicalRunPause } from "../lib/canonical-run-activity";
+import { canonicalRunAttention, canonicalRunPause, showRunProgress, timelineDraft } from "../lib/canonical-run-activity";
 import { PausedRecord } from "./PausedRecord";
 import { nodeDisplayName } from "@/features/execution/lib/display-names";
 import { ARTIFACT_KIND_LABEL } from "@/features/catalog/lib/kind-label";
@@ -170,16 +170,6 @@ const CHANGE_VERBS: Record<string, Phrase> = {
 };
 const EDITED: Phrase = { zh: "修改", en: "Edited" };
 
-/**
- * "Edited research_state.py +19 -4" —— 一次工具调用对 Project 文件的改动，
- * 内联在它发生的位置（2026-08-17 用户以 Claude Code 的内联卡为范本点名要的
- * 形态），点开是这一次改动的 diff 正文。
- *
- * 卡片只说"这一次"。它此前报的是整个节点目录对 HEAD 的累计改动 —— 写了 6 个
- * 文件的那一步会显示 "Edited 14 files +1869"，因为上一步的 8 个文件仍然是脏
- * 的、被整个又数了一遍。行数与正文现在同一个口径（采集端 tree↔tree），不会
- * 出现"数字说 14 个文件、正文只有 6 个"这种两份真相。
- */
 function OrchestratorSaid({ said, repeats, child, onOpen, narration, workspaceChanges, trace }: {
   said: RunActivitySaid;
   repeats?: number;
@@ -277,6 +267,16 @@ function RanCommands({ tools, trace }: { tools: RunActivityTool[]; trace: boolea
   );
 }
 
+/**
+ * "Edited research_state.py +19 -4" —— 一次工具调用对 Project 文件的改动，
+ * 内联在它发生的位置（2026-08-17 用户以 Claude Code 的内联卡为范本点名要的
+ * 形态），点开是这一次改动的 diff 正文。
+ *
+ * 卡片只说"这一次"。它此前报的是整个节点目录对 HEAD 的累计改动 —— 写了 6 个
+ * 文件的那一步会显示 "Edited 14 files +1869"，因为上一步的 8 个文件仍然是脏
+ * 的、被整个又数了一遍。行数与正文现在同一个口径（采集端 tree↔tree），不会
+ * 出现"数字说 14 个文件、正文只有 6 个"这种两份真相。
+ */
 function WorkspaceChangeRecord({ change }: { change: RunActivityWorkspaceChange }) {
   const t = useT();
   const openFile = useWorkspaceFileOpener();
@@ -561,7 +561,7 @@ function NodeStatusCard({
     );
   }
   if (summary.actionCount > 0) metaParts.push(actionCount(summary.actionCount, lang));
-  if (summary.changedFileCount > 0) {
+  if (summary.changedFileCount > 0 && (status === "completed" || expanded)) {
     metaParts.push(
       t(
         { zh: "{count} 个文件", en: "{count} file{s}" },
@@ -611,6 +611,7 @@ function NodeStatusCard({
             {summary.headline}
           </span>
         )}
+        {step.issue && <span className="chat-run-node-issue">{step.issue}</span>}
         {status === "running" && summary.liveAction && (
           <span className="chat-run-node-live-action" aria-live="polite">
             <Loader2 className="spin" size={11} aria-hidden />
@@ -626,7 +627,7 @@ function NodeStatusCard({
   const liveTrail = status === "running" && !expanded && summary.recentMilestones.length > 1
     ? summary.recentMilestones.slice(-3, -1)
     : [];
-  const quickFiles = !expanded && status !== "running"
+  const quickFiles = !expanded && status === "completed" && !hasUnmetDelivery
     ? childQuickFiles(summary.meaningfulFiles, isOpenableChange)
     : [];
 
@@ -849,7 +850,7 @@ export function CanonicalRunActivity({
   loading,
   error,
   submitting = false,
-  showStreamingDraft = false,
+  localDraft,
   sequenceWindow,
   interjectionMessageId,
   turnReplyText,
@@ -861,7 +862,7 @@ export function CanonicalRunActivity({
   loading: boolean;
   error?: unknown;
   submitting?: boolean;
-  showStreamingDraft?: boolean;
+  localDraft?: string;
   /**
    * 只渲染 (start, end) sequence 窗口内的活动段。同一个 run 会以多个窗口实例
    * 出现在它经过的每条消息下面（时间穿插），end=null 的尾窗实例负责渲染
@@ -926,7 +927,7 @@ export function CanonicalRunActivity({
   const anchored = interjectionMessageId && activity
     ? saidsAnchoredTo(activity.said, interjectionMessageId)
     : undefined;
-  const runActive = Boolean(detail && detail.run.view.phase === "alive");
+  const runActive = detail?.run.view.phase === "alive" && !activity?.rootEnded;
   const anchoredBlock = anchored && (anchored.replies.length || anchored.receipt)
     ? (
       <>
@@ -957,11 +958,7 @@ export function CanonicalRunActivity({
     );
   }
 
-  // 「要人管吗」「干净收尾了吗」：读后端那一次现算，不再按状态词猜。
   const view = detail.run.view;
-  const attention = view.phase === "interrupted"
-    || Boolean(view.waitingOn && view.waitingOn.kind !== "compute")
-    || (view.outcome !== null && view.outcome !== "ok");
   const completed = view.outcome === "ok";
   const hasTools = Boolean(activity?.toolCount);
   const retryCount = Math.max(detail.run.retryCount, activity?.retryCount ?? 0);
@@ -982,6 +979,8 @@ export function CanonicalRunActivity({
   // 失败横幅/状态行）只由尾窗实例（end=null）渲染 —— 它们说的是 run 的现状，
   // 不属于任何一个历史窗口。
   const isTailWindow = !sequenceWindow || sequenceWindow.end === null;
+  const liveProgress = showRunProgress(view, isTailWindow, activity);
+  const draft = liveProgress ? timelineDraft(detail.run.id, activity?.narration, localDraft, eventsQuery.assistantDraft) : "";
   if (sequenceWindow && !isTailWindow && windowedTimeline.length === 0 && windowedSteps.length === 0
       && !anchoredBlock) {
     return null;
@@ -1022,9 +1021,9 @@ export function CanonicalRunActivity({
         onOpenNodeDetail={onOpenNodeDetail} />
       {/* 流式草稿是**最新**的一段话，按时间它排在已经发生的动作之后 ——
           原来它固定在最顶上，越新的内容离视线越远，顺序正好是反的。 */}
-      {isTailWindow && showStreamingDraft && eventsQuery.assistantDraft && (
+      {draft && (
         <p className="chat-run-streaming-response" aria-live="polite">
-          {eventsQuery.assistantDraft}
+          {draft}
         </p>
       )}
       {isTailWindow && activity?.artifacts.map((artifact) => {
@@ -1082,7 +1081,7 @@ export function CanonicalRunActivity({
       {isTailWindow && autonomyNotice && (
         <p className="chat-run-continue-note" role="status">{autonomyNotice.reason}</p>
       )}
-      {isTailWindow && (runActive || submitting) && !attention && activeNodes
+      {liveProgress && activeNodes
         .filter(({ sequence }) => !inWindow(sequence))
         .map(({ step }) => (
           <NodeStatusCard
@@ -1094,7 +1093,7 @@ export function CanonicalRunActivity({
             trace={settings.execution_detail === "trace"}
           />
         ))}
-      {isTailWindow && (runActive || submitting) && !attention && activeNodes.length === 0 && (
+      {liveProgress && activeNodes.length === 0 && (
         <div className="chat-transcript-status is-live" role="status" aria-live="polite">
           <Loader2 className="spin" size={12} aria-hidden />
           <span>{activity?.currentStatus ?? t({ zh: "正在处理你的请求", en: "Working on your request" })}</span>

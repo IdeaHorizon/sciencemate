@@ -64,6 +64,7 @@ export function projectSessionLiveBanner(input: {
   if (!turnRunning) return null;
 
   const activity = events?.length ? activityForSnapshot(events, false, lang) : undefined;
+  if (activity?.rootEnded) return null;
   const activeChild = activity?.steps.findLast(
     (step) => step.kind === "child" && step.status === "running",
   );

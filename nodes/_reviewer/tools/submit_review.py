@@ -28,6 +28,14 @@ _REVIEW["required"] = ["summary"]
 _REVIEW["properties"]["summary"]["minLength"] = 1
 for key in ("claim_checks", "revision_assessments"):
     _REVIEW["properties"][key].pop("minItems", None)  # Empty optional lists do not require fabricated findings.
+_REVIEW["properties"]["revision_assessments"]["items"]["properties"].update({
+    "author_responded": {"type": "boolean", "description": (
+        "JSON boolean. Did the manuscript, reply or rebuttal address the original question? True even for an "
+        "unconvincing answer. False if unanswered. Omit if unknown.")},
+    "evidence_quote": {"type": "string", "description": (
+        "Optional unique verbatim passage from the frozen manuscript or author reply. "
+        "The host locates the passage. Explain in rationale why the evidence matters.")},
+})
 _ANNOTATIONS = {key: copy.deepcopy(_REVIEW["properties"][key])
                 for key in ("claim_checks", "revision_assessments")}
 
@@ -54,6 +62,10 @@ _REVIEW["properties"]["claim_checks"]["description"] += (
     ' Copy each target_id from this subject via read_artifact(metadata_key="final_claim_targets") '
     'or read_claim_context. Use the exact target ID, never an invented topic label. '
     'Put observations without a matching target in the summary or concerns.')
+_REVIEW["properties"]["revision_assessments"]["description"] += (
+    " Judge each original objection separately from author_responded. Use maintained if still valid, "
+    "resolved if addressed, withdrawn if mistaken, unverified if undecided. Resolution and withdrawal "
+    "need references or evidence_quote. Record different new objections in concerns.")
 _REVIEW["properties"].update({
     "concerns": {"type": "array", "description": (
         "For a demonstrated gap in the requested scientific contribution, even with correct results, "
@@ -223,6 +235,16 @@ def _saved_result(state, invocation):
                     "recovered_original_submission": True,
                     "current_subject_revalidated": False,
                     "note": "Recovered the already-saved opinion of its recorded subject/version. Later source/PDF/task changes are not revalidated, reviewed or approved by this original operation receipt."}
+    inputs = state.hook_state.get("node_inputs") or {}
+    if inputs.get("independent_read") and inputs.get("artifact_id"):
+        from core.review_dialogue import initial_opinion
+        from core.review_revision import subject_context
+        from .dialogue import dialogue_receipt
+        subject = state.read_artifact(inputs["artifact_id"])
+        saved = subject and initial_opinion(state, {**subject, "id": inputs["artifact_id"]})
+        if saved and state.hook_state["review_opening"].get("submission") == invocation:
+            _, history = subject_context(state, inputs["artifact_id"])
+            return dialogue_receipt(state, saved, history)
     return None
 
 
@@ -268,7 +290,14 @@ def _bound_annotations(state, subject_id, review):
         value = review.get(field, [])
         rows = value if isinstance(value, list) else [value]
         checked[field] = []
-        for index, row in enumerate(rows):
+        for index, original in enumerate(rows):
+            # The optional wire schema is advisory. Decode only literal JSON
+            # booleans declared by the canonical schema, never truthy text.
+            row = original
+            if isinstance(original, dict):
+                properties = _ANNOTATIONS[field]["items"]["properties"]
+                row = {key: json.loads(item) if (properties.get(key, {}).get("type") == "boolean"
+                       and item in ("true", "false")) else item for key, item in original.items()}
             errors = ([f"{field} must be an array"] if not isinstance(value, list) else
                       schema_errors(_ANNOTATIONS[field]["items"], row) +
                       _unknown_fields(_ANNOTATIONS[field]["items"], row, f"{field}[{index}]"))
@@ -282,7 +311,7 @@ def _bound_annotations(state, subject_id, review):
                     subject_context(state, subject_id)
                     errors = [str(exc)]
             unbound.append({"field": field, "index": index, "status": "unverified",
-                            "reason": "; ".join(errors), "requested_observation": copy.deepcopy(row)})
+                            "reason": "; ".join(errors), "requested_observation": copy.deepcopy(original)})
     return checked, unbound
 
 
@@ -368,7 +397,17 @@ async def _submit_scientific_review(state, review: dict | str, artifact_under_re
         identity = _request_identity(state, invocation, subject_id)
         from core.review_revision import subject_context
 
-        _, revision_context = subject_context(state, subject_id)
+        subject_record, revision_context = subject_context(state, subject_id)
+        # A first opinion on a full revision starts the dialogue regardless
+        # of whether the reviewer wrote prose or used the submission form.
+        from core.review_dialogue import initial_opinion, open_dialogue, independent_first
+        inputs = state.hook_state.get("node_inputs") or {}
+        if (inputs.get("independent_read") and independent_first(subject_record["metadata"])
+                and not initial_opinion(state, subject_record)):
+            from .dialogue import dialogue_receipt
+            public = json.dumps(original_review, ensure_ascii=False, indent=2)
+            saved, history = open_dialogue(state, public, submission=invocation)
+            return dialogue_receipt(state, saved, history)
     except (OSError, ValueError, TypeError) as exc:
         return {"status": "error", "error": str(exc)}
     # The receipt binds raw arguments before any independent annotation work.
@@ -487,7 +526,7 @@ register_tool(ToolDefinition(
 
 register_tool(ToolDefinition(
     name="submit_scientific_review",
-    description="提交一份连贯、基于实际来源的科学审读。review.summary写完整科学意见；concerns/strengths/实际论断核查/旧异议重审/未核查范围可一并提交。无需逐字段调用、评分或填满检查。可选字段坏值原样保留为未核实，不抹去完整意见，也不需要格式重投。主对象默认取真实审读任务；host绑定实际版本、来源hash、PDF、producer和专业说明。未检查不变成通过，原异议不被新好评抹去。",
+    description="提交一份连贯、基于实际来源的科学审读。全文复审若尚未读旧意见，首次提交保存初判并返回历史入口，复核后再提交完整终评。review.summary写完整科学意见；concerns/strengths/实际论断核查/旧异议重审/未核查范围可一并提交。无需逐字段调用、评分或填满检查。可选字段坏值原样保留为未核实，不抹去完整意见，也不需要格式重投。主对象默认取真实审读任务；host绑定实际版本、来源hash、PDF、producer和专业说明。未检查不变成通过，原异议不被新好评抹去。",
     parameters_schema={"type": "object", "properties": {"review": _REVIEW_INPUT,
         "artifact_under_review": {"type": "string", "description": "Optional actual artifact ID or registered project record path; by default use the review task's subject."}},
         "required": ["review"], "additionalProperties": False},

@@ -6,7 +6,7 @@ const INTERNAL_TOOL_PATTERNS = [
   /^platform_/,
   /^hook_injection$/,
   /^resolve_research_context$/,
-  /^run_node$/,
+  /^run_node(s_parallel)?$/,
   /^request_human_input$/,
   /^present_decision_package$/,
 ];
@@ -173,6 +173,14 @@ const TOOL_ACTIONS: readonly { match: RegExp; copy: ToolAction }[] = [
   {
     match: /^search_|_search$/,
     copy: { action: { zh: "检索研究记录", en: "Search research records" }, running: { zh: "正在检索研究记录", en: "Searching research records" } },
+  },
+  {
+    match: /^describe_acquisition_capabilities$/,
+    copy: { action: { zh: "检查资源获取方式", en: "Check resource access" }, running: { zh: "正在检查可用的资源获取方式", en: "Checking how to obtain resources" } },
+  },
+  {
+    match: /^fetch_resource$/,
+    copy: { action: { zh: "下载外部资源", en: "Download resource" }, running: { zh: "正在下载外部资源", en: "Downloading a resource" } },
   },
   {
     match: /^read_|^fetch_|get_source|load_artifact/,

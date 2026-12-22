@@ -181,3 +181,17 @@ def test_author_accepts_paper_once_and_brief_keeps_its_own_assignment(tmp_path):
     assert work_owner.effective_scope(brief) == "unknown"
     assert work_owner.effective_scope(paper) == "complete_manuscript"
     assert work_owner.load_owner(paper)["accepted"]["human_requests"][-1]["text"].startswith("Prepare a full paper")
+
+
+def test_author_uses_current_delivery_requirements_without_rewriting_original_scope(tmp_path):
+    state = author(tmp_path)
+    record_intake(state.project_root, "Continue work on this article.", session_id="current")
+    plan = {"scope": "complete_manuscript", "requested_outputs": ["source"]}
+    owner = work_owner.accept_owner(state, {"writing_work": plan})
+    current = dict(plan, requested_outputs=["pdf", "source"], final_review_scope="full")
+    state.hook_state["node_inputs"] = work_owner.continuation_inputs(state, {"writing_work": current})
+    assert work_owner.delivery_plan(state, owner) == current
+    assert work_owner.load_owner(state)["accepted"]["original_node_inputs"]["writing_work"] == plan
+    state.hook_state["node_inputs"] = work_owner.continuation_inputs(state, {
+        "writing_work": dict(current, scope="standalone_document")})
+    assert work_owner.delivery_plan(state, owner) == plan

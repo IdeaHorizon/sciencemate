@@ -85,7 +85,8 @@ export function useChat({
   const queryClient = useQueryClient();
   const notificationSettings = useNotificationSettings();
   const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
-  const [sending, setSending] = useState(false);
+  const [sendingAssistantId, setSendingAssistantId] = useState<string | null>(null);
+  const sending = sendingAssistantId !== null;
   const [error, setError] = useState<ChatFailurePresentation | null>(null);
   const [activities, setActivities] = useState<ChatActivity[]>([]);
   const [terminal, setTerminal] = useState<ChatTerminalState>(EMPTY_CHAT_TERMINAL);
@@ -136,7 +137,7 @@ export function useChat({
       };
       if (scope.kind === "global" || answer.kind === "choice") showTurn();
       if (!secondary) {
-        setSending(true);
+        setSendingAssistantId(assistantId);
         setError(null);
         setActivities([]);
         setTerminal(EMPTY_CHAT_TERMINAL);
@@ -229,7 +230,7 @@ export function useChat({
         // 编一个 "error" 局面出来（编出来的那个会盖住真实的可续状态）。
         if (presented) setTerminal(EMPTY_CHAT_TERMINAL);
         setMessages((c) => c.filter((m) => m.id !== assistantId));
-        setSending(false);
+        setSendingAssistantId(null);
         abortRef.current = null;
         if (structured) {
           // 小弹窗把原因说完整；重发无用（retryable=false）时不给这个按钮，
@@ -259,7 +260,7 @@ export function useChat({
           }
           if (!secondary) {
             setTerminal(EMPTY_CHAT_TERMINAL);
-            setSending(false);
+            setSendingAssistantId(null);
             abortRef.current = null;
           }
           if (scope.kind === "project" && conversationId) {
@@ -299,7 +300,7 @@ export function useChat({
         );
         setTerminal(nextTerminal);
         setConcepts((meta.concept_annotations as ConceptAnnotation[]) ?? undefined);
-        setSending(false);
+        setSendingAssistantId(null);
         abortRef.current = null;
         onStreamDone?.(nextTerminal, meta);
         // 通知的判据也读**局面**，不读状态词。三条各自手写的状态名单
@@ -348,5 +349,5 @@ export function useChat({
   );
   sendRef.current = send;
 
-  return { messages, setMessages, reset, send, sending, error, activities, terminal };
+  return { messages, setMessages, reset, send, sending, sendingAssistantId, error, activities, terminal };
 }

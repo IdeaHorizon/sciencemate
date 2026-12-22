@@ -12,10 +12,14 @@ from core.side_effect_contract import promised_read_only
 from core.study_feedback import available_goal_digest
 
 
-def _current(state):
+def _current(state, *, create=False):
     review = state.hook_state.get("_research_followup")
-    if (review and review["owner"] == identity(state)
-            and review["goal"] == available_goal_digest(state)):
+    goal = available_goal_digest(state)
+    if review and review["owner"] == identity(state) and review["goal"] == goal:
+        return review
+    if create and goal:
+        review = {"owner": identity(state), "goal": goal, "pending": {}}
+        state.hook_state["_research_followup"] = review
         return review
 
 
@@ -28,22 +32,8 @@ def consider(state, result, inputs, *, handback=False):
         # The existing upstream rework obligation already owns a project replan.
         return
     papers = (result.get("current_delivery") or {}).get("manuscript_evidence") or []
-    work = inputs.get("writing_work")
-    work = work if isinstance(work, dict) else {}
-    full = work.get("final_review_scope") == "full"
-    if papers or (result.get("child_node_type") == "writing" and full):
-        whole = inputs.get("complete_manuscript") is True or work.get("scope") == "complete_manuscript"
-        prior = _current(state)
-        full = full or bool(prior and prior["pending"].get(owner, {}).get("required"))
-        if not papers:
-            _open(state, owner, {"child_run_id": owner}, "全文核验", "未收到本次整稿核验回执。", required=True)
-        for item in papers:
-            pin = item["manuscript"]
-            _settle(state, owner, manuscript_received=pin)
-            if item.get("checks_complete"):
-                _settle(state, pin["artifact_id"], verified_manuscript=pin)
-            elif full or (whole and item.get("stage") == "needs_research"):
-                _open(state, owner, pin, "全文核验", str(item.get("gaps") or [])[:450], required=full)
+    if papers or result.get("child_node_type") == "writing":
+        _manuscripts(state, owner, inputs, papers)
     elif handback or inputs.get("reconsider_direction") is True:
         if report.get("author_declared_provisional") or not report.get("artifact_id"):
             return
@@ -60,19 +50,75 @@ def consider(state, result, inputs, *, handback=False):
     return _notice(state)
 
 
-def _open(state, owner, pin, action, question, *, required=False):
-    if not (review := _current(state)):
-        if not (goal := available_goal_digest(state)):
-            return
-        review = {"owner": identity(state), "goal": goal, "pending": {}}
-        state.hook_state["_research_followup"] = review
+def _manuscripts(state, owner, inputs, papers):
+    work = inputs.get("writing_work")
+    work = work if isinstance(work, dict) else {}
+    scope = work.get("scope")
+    whole = scope == "complete_manuscript" or (not scope and inputs.get("complete_manuscript") is True)
+    outputs = work.get("requested_outputs")
+    control = getattr(state, "science_goal", None)
+    mandate = control and control.running and scope in (None, "unknown", "complete_manuscript")
+    checks = set()
+    if work.get("final_review_scope") == "full" or mandate:
+        checks.add("checks_complete")
+    if whole and isinstance(outputs, list) and "pdf" in outputs:
+        checks.add("rebuild_verified" if "source" in outputs else "pdf_verified")
+    if not (review := _current(state, create=bool(checks or (whole and papers)))):
+        return
+    # Until a manuscript exists, the commission belongs to its author. Once
+    # identified, its requirements travel with the paper across revisions.
+    deliveries = review.setdefault("deliveries", {})
+    # An unscoped legacy edit has no article owner yet. Only the original
+    # mandate's own accepted receipt can clear this outstanding request.
+    if mandate and papers:
+        control.observe(papers, review["goal"])
+        if control.delivery:
+            _settle(state, control.owner, verified_manuscript=control.delivery["manuscript_id"])
+    checks.update(review["pending"].get(owner, {}).get("checks", ()))
+    if not papers:
+        if checks:
+            key = control.owner if mandate and not whole else owner
+            _open(state, owner, {"child_run_id": owner}, "全文核验",
+                  "未收到整稿核验回执。核对原稿，按完整论文委托继续，保留实际交付要求。",
+                  checks=checks, key=key)
+        return
+    _settle(state, owner, manuscript_received=papers[0]["manuscript"])
+    for item in papers:
+        pin = item["manuscript"]
+        key = pin["artifact_id"]
+        required = checks.union(deliveries.get(key, {}).get("checks", ()))
+        if required:
+            delivery = dict(owner=owner, manuscript=pin, checks=sorted(required))
+            deliveries[key] = delivery
+            _check_delivery(state, delivery, item)
+        elif item.get("checks_complete"):
+            _settle(state, key, verified_manuscript=pin)
+        elif whole and item.get("stage") == "needs_research":
+            _open(state, owner, pin, "全文核验", str(item.get("gaps"))[:450])
+
+
+def _check_delivery(state, delivery, facts):
+    pin = delivery["manuscript"]
+    missing = [label for check, label in (
+        ("checks_complete", "同版全文独审"), ("pdf_verified", "登记的同版 PDF"),
+        ("rebuild_verified", "从交付源码包独立重编核对 PDF"),
+    ) if check in delivery["checks"] and not facts.get(check)]
+    if missing:
+        detail = "待核验 " + "、".join(missing) + "。" + str(facts.get("gaps") or [])[:450]
+        _open(state, delivery["owner"], pin, "全文核验", detail, checks=delivery["checks"])
+    else:
+        _settle(state, pin["artifact_id"], verified_manuscript=pin)
+
+
+def _open(state, owner, pin, action, question, *, checks=(), key=None):
+    if not (review := _current(state, create=True)):
+        return
     entry = dict(child_run_id=owner, source=pin, action=action, question=question)
-    key = pin.get("artifact_id", owner)
+    key = key or pin.get("artifact_id", owner)
     existing = review["pending"].get(key, {})
-    if required or existing.get("required"):
-        entry["required"] = True
-    if (existing.get("source") == pin and bool(existing.get("required")) == bool(entry.get("required"))
-            and existing.get("question") == question):
+    if checks:
+        entry.update(required=True, checks=sorted(checks))
+    if all(existing.get(name) == value for name, value in entry.items()):
         return
     review["pending"][key] = entry
     state.append_transcript("research_choice_returned", **entry)
@@ -132,8 +178,16 @@ def _notice(state):
 
 def before_finish(state):
     """A new report or a wording change alone cannot reset the one-shot correction."""
-    if (not (review := _current(state)) or not review["pending"] or promised_read_only(state)
+    if (not (review := _current(state)) or promised_read_only(state)
             or state.hook_state.get("scheduled_observation") or state.hook_state.get("_unconfirmed_tool_calls")):
+        return
+    from core.science_evidence import collect_science_evidence
+
+    for key, delivery in review.get("deliveries", {}).items():
+        if key not in review["pending"] and (pin := delivery.get("manuscript")):
+            facts = collect_science_evidence(state, manuscript_id=key, expected=pin)
+            _check_delivery(state, delivery, dict(facts, checks_complete=facts["ready"]))
+    if not review["pending"]:
         return
     if review.get("offered") or not (notice := _notice(state)):
         return "incomplete"

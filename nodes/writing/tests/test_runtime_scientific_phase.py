@@ -158,6 +158,13 @@ def test_timed_formative_read_cannot_stand_in_for_the_final_full_review(tmp_path
     final = run("final_argument:0:read:0")
     assert final["status"] == "success" and final["review_request"]["kind"] == "full"
     assert final["full_scope_opinion_received"] and final["subject_artifact_id"] != first["subject_artifact_id"]
+    from core.runtime_phase import load
+    intent = load(author)["phases"]["final_argument:0:read:0"]["intent"]
+    assert intent["node_inputs"]["independent_read"] is True
+    assert intent["forward_artifact_ids"] == [final["subject_artifact_id"]]
+    recovered = run("final_argument:0:read:0")
+    assert recovered["critique_artifact_id"] == final["critique_artifact_id"]
+
 
 
 def test_final_review_after_lost_provider_collection_uses_changed_manuscript(tmp_path, monkeypatch):

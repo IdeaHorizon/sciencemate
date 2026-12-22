@@ -1,5 +1,6 @@
 import type { RunDetailResponse, ResearchRun } from "../../../lib/api.ts";
-import type { RunActivityTool } from "../../execution/lib/run-activity-detail.ts";
+import { sameRun } from "../../execution/lib/run-scope.ts";
+import type { RunActivityDetail, RunActivityNarration, RunActivityTool } from "../../execution/lib/run-activity-detail.ts";
 import { normalizeChatPause, type ChatPause } from "./chat-terminal.ts";
 import { say, type Language, type Phrase } from "../../../shared/i18n/language.ts";
 
@@ -15,6 +16,26 @@ export type CanonicalRunActivitySummary = {
   usage: string;
   retries: string;
 };
+
+/** 每轮都有自己的尾窗。会话正在发送下一条消息，不能让已结束的轮次重新显示进度。 */
+export function showRunProgress(
+  view: ResearchRun["view"], isTailWindow: boolean, activity?: RunActivityDetail,
+): boolean {
+  return isTailWindow && view.phase === "alive" && !activity?.rootEnded
+    && (!view.waitingOn || view.waitingOn.kind === "compute");
+}
+
+/**
+ * The local stream covers tokens emitted before the run observer attaches.
+ * After the first coordinator message, use the observer’s per-message draft.
+ * The local stream accumulates all messages and would repeat the whole timeline.
+ */
+export function timelineDraft(
+  runId: string, narration: readonly RunActivityNarration[] | undefined, localDraft: string | undefined, observerDraft: string,
+): string {
+  if (!localDraft || narration?.some(note => sameRun(note.runId, runId))) return observerDraft;
+  return localDraft;
+}
 
 export type CanonicalRunAttention = {
   title: string;
