@@ -288,8 +288,8 @@ export class ApiClient {
     return this.onThisMachine<{ version: string | null; installed_from: UpdateStatus["installed_from"] }>("/version");
   }
 
-  async getUpdateStatus() {
-    return this.request<UpdateStatus>("/update");
+  async getUpdateStatus(signal?: AbortSignal) {
+    return this.request<UpdateStatus>("/update", { signal });
   }
 
   setUpdateConnection(mode: "system" | "direct") {
@@ -405,8 +405,8 @@ export class ApiClient {
     });
   }
 
-  remoteConnectionOperation(id: string) {
-    return this.onThisMachine<RuntimeOperation>(`/remote-servers/operations/${encodeURIComponent(id)}`);
+  remoteConnectionOperation(id: string, signal?: AbortSignal) {
+    return this.onThisMachine<RuntimeOperation>(`/remote-servers/operations/${encodeURIComponent(id)}`, { signal });
   }
 
   remoteRuntimeVersion(id: string, signal?: AbortSignal) {
@@ -473,16 +473,16 @@ export class ApiClient {
     );
   }
 
-  async listRuns(projectId?: string, limit = 50, sessionId?: string) {
+  async listRuns(projectId?: string, limit = 50, sessionId?: string, signal?: AbortSignal) {
     const query = new URLSearchParams();
     if (projectId) query.set("projectId", projectId);
     if (sessionId) query.set("sessionId", sessionId);
     query.set("limit", String(limit));
-    return this.request<RunListResponse>(`/runs?${query.toString()}`);
+    return this.request<RunListResponse>(`/runs?${query.toString()}`, { signal });
   }
 
-  async getRun(runId: string) {
-    return this.request<RunDetailResponse>(`/runs/${encodeURIComponent(runId)}`);
+  async getRun(runId: string, signal?: AbortSignal) {
+    return this.request<RunDetailResponse>(`/runs/${encodeURIComponent(runId)}`, { signal });
   }
 
   async getProject(id: string) {
@@ -544,10 +544,10 @@ export class ApiClient {
    * 一件产物带着哪些点得开的文件。前端一个字都不重算 —— 重算就是第七个
    * 各说各话的入口。
    */
-  async getProjectCatalog(projectId: string, sessionId?: string) {
+  async getProjectCatalog(projectId: string, sessionId?: string, signal?: AbortSignal) {
     const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
     return this.request<ProjectCatalogPayload>(
-      `/projects/${encodeURIComponent(projectId)}/catalog${query}`,
+      `/projects/${encodeURIComponent(projectId)}/catalog${query}`, { signal },
     );
   }
 
@@ -556,7 +556,7 @@ export class ApiClient {
     projectId: string,
     sessionId?: string,
     type?: string,
-    options?: { includeHistory?: boolean; view?: "flow" },
+    options?: { includeHistory?: boolean; view?: "flow"; signal?: AbortSignal },
   ) {
     const params = new URLSearchParams();
     if (sessionId) params.set("sessionId", sessionId);
@@ -565,7 +565,7 @@ export class ApiClient {
     if (options?.view) params.set("view", options.view);
     const query = params.toString() ? `?${params.toString()}` : "";
     return this.request<ProjectRecordsPayload>(
-      `/projects/${encodeURIComponent(projectId)}/repository/records${query}`,
+      `/projects/${encodeURIComponent(projectId)}/repository/records${query}`, { signal: options?.signal },
     );
   }
 
@@ -744,10 +744,10 @@ export class ApiClient {
   }
 
   // ── Memory ───────────────────────────────────────────────────
-  async listMemoryEntries(projectId: string, sessionId?: string) {
+  async listMemoryEntries(projectId: string, sessionId?: string, signal?: AbortSignal) {
     const params = new URLSearchParams({ project_id: projectId });
     if (sessionId) params.set("session_id", sessionId);
-    return this.request<MemoryEntry[]>(`/memory/entries?${params}`);
+    return this.request<MemoryEntry[]>(`/memory/entries?${params}`, { signal });
   }
 
   // ── Chat ─────────────────────────────────────────────────────
@@ -915,9 +915,10 @@ export class ApiClient {
     });
   }
 
-  async translateLiteraturePage(papers: LiteratureTranslatePaperInput[], generateSummaries = true, fields: { translate_titles?: boolean; translate_abstracts?: boolean } = {}) {
+  async translateLiteraturePage(papers: LiteratureTranslatePaperInput[], generateSummaries = true, fields: { translate_titles?: boolean; translate_abstracts?: boolean } = {}, signal?: AbortSignal) {
     return this.request<LiteratureTranslateResponse>("/literature/translate", {
       method: "POST",
+      signal,
       body: JSON.stringify({ papers, generate_summaries: generateSummaries, ...fields }),
     });
   }
@@ -975,20 +976,20 @@ export class ApiClient {
   }
 
   // ── Research feed ────────────────────────────────────────────
-  async getFeedProgress(): Promise<FeedProgress> {
-    return this.request<FeedProgress>("/feed/progress");
+  async getFeedProgress(signal?: AbortSignal): Promise<FeedProgress> {
+    return this.request<FeedProgress>("/feed/progress", { signal });
   }
   async refreshFeedRecommendations() {
     return this.request<void>("/feed/refresh", { method: "POST" });
   }
-  async getFeedToday(opts?: { limit?: number; offset?: number; ready_only?: boolean; sources?: string }) {
+  async getFeedToday(opts?: { limit?: number; offset?: number; ready_only?: boolean; sources?: string }, signal?: AbortSignal) {
     const params = new URLSearchParams();
     if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
     if (opts?.offset !== undefined) params.set("offset", String(opts.offset));
     if (opts?.ready_only !== undefined) params.set("ready_only", String(opts.ready_only));
     if (opts?.sources !== undefined) params.set("sources", opts.sources);
     const query = params.size ? `?${params.toString()}` : "";
-    return this.request<FeedToday>(`/feed/today${query}`);
+    return this.request<FeedToday>(`/feed/today${query}`, { signal });
   }
 
   async listFeedItems(opts?: {
@@ -998,7 +999,7 @@ export class ApiClient {
     folder_id?: string;
     limit?: number;
     offset?: number;
-  }) {
+  }, signal?: AbortSignal) {
     const params = new URLSearchParams();
     if (opts?.domain) params.set("domain", opts.domain);
     if (opts?.kind) params.set("kind", opts.kind);
@@ -1006,16 +1007,16 @@ export class ApiClient {
     if (opts?.folder_id !== undefined) params.set("folder_id", opts.folder_id);
     params.set("limit", String(opts?.limit ?? 30));
     params.set("offset", String(opts?.offset ?? 0));
-    return this.request<FeedItem[]>(`/feed/items?${params}`);
+    return this.request<FeedItem[]>(`/feed/items?${params}`, { signal });
   }
 
   /** Build the complete private save index, including records beyond the first page. */
-  async listSavedFeedItems(): Promise<FeedItem[]> {
+  async listSavedFeedItems(signal?: AbortSignal): Promise<FeedItem[]> {
     const pageSize = 100;
     const items = new Map<string, FeedItem>();
     let offset = 0;
     while (true) {
-      const page = await this.listFeedItems({ saved: true, limit: pageSize, offset });
+      const page = await this.listFeedItems({ saved: true, limit: pageSize, offset }, signal);
       const before = items.size;
       for (const item of page) items.set(item.id, item);
       // Old servers can ignore offset. Repeated/overlapping pages must not loop forever.
@@ -1094,14 +1095,14 @@ export class ApiClient {
     });
   }
 
-  async searchFeedSubscriptions(kind: "journal" | "scholar", query: string) {
+  async searchFeedSubscriptions(kind: "journal" | "scholar", query: string, signal?: AbortSignal) {
     const params = new URLSearchParams({ kind, q: query });
-    return this.request<FeedSubscriptionSearch>(`/feed/subscriptions/search?${params}`);
+    return this.request<FeedSubscriptionSearch>(`/feed/subscriptions/search?${params}`, { signal });
   }
 
-  async getFeedSubscriptionItems(offset = 0, limit = 100, kind: "domain" | "journal" | "scholar" | "all" = "all") {
+  async getFeedSubscriptionItems(offset = 0, limit = 100, kind: "domain" | "journal" | "scholar" | "all" = "all", signal?: AbortSignal) {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset), kind });
-    return this.request<FeedCard[]>(`/feed/subscriptions/items?${params}`);
+    return this.request<FeedCard[]>(`/feed/subscriptions/items?${params}`, { signal });
   }
 
   async getFeedDomainCatalog() {
@@ -1180,19 +1181,20 @@ export class ApiClient {
     return this.request<PlatformSettings>("/settings/");
   }
 
-  async getInterfaceSettings() {
-    return this.onThisMachine<InterfaceSettings>("/settings/interface");
+  async getInterfaceSettings(signal?: AbortSignal) {
+    return this.onThisMachine<InterfaceSettings>("/settings/interface", { signal });
   }
 
   /** 界面语言选过没有 + 这个人电脑上的系统语言（只有桌面版答得出，组织服务器给空列表）。 */
-  async getInterfaceLanguageHint() {
-    return this.onThisMachine<InterfaceLanguageHint>("/settings/interface/language");
+  async getInterfaceLanguageHint(signal?: AbortSignal) {
+    return this.onThisMachine<InterfaceLanguageHint>("/settings/interface/language", { signal });
   }
 
-  async saveInterfaceSettings(data: InterfaceSettings) {
+  async saveInterfaceSettings(data: InterfaceSettings, signal?: AbortSignal) {
     return this.onThisMachine<InterfaceSettings>("/settings/interface", {
       method: "PUT",
       body: JSON.stringify(data),
+      signal,
     });
   }
 

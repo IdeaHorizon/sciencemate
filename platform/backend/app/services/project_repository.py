@@ -1503,6 +1503,26 @@ class GitProjectRepository:
         safe_path = self._safe_relative_path(relative_path)
         return self._git(self.project_path(project_id), "show", f"{revision}:{safe_path}")
 
+    def _listing_root(self, project_id: str, session_id: str | None) -> Path:
+        if not session_id:
+            return self.project_path(project_id)
+        self._require_conversation_workspace(project_id, session_id)
+        root = self.session_path(project_id, session_id)
+        if not root.is_dir():
+            raise ProjectRepositoryError(f"Research workspace is unavailable: {root}")
+        return root
+
+    def material_inventory(self, project_id: str, *, session_id: str | None = None) -> dict:
+        """The composer only needs material receipts, including names of missing files."""
+        root = self._listing_root(project_id, session_id)
+        materials = _materials_if_available()
+        references = materials.inventory(root) if materials is not None else ()
+        rows = [
+            {"path": ref.path, "name": ref.name, "sha256": ref.sha256, "missing": not ref.present}
+            for ref in references
+        ]
+        return {"entries": sorted(rows, key=_listing_order)}
+
     def file_tree(
         self,
         project_id: str,
@@ -1510,6 +1530,7 @@ class GitProjectRepository:
         session_id: str | None = None,
         path: str = "",
         max_entries: int = _MAX_LISTING_ENTRIES,
+        expanded: Sequence[str] = (),
     ) -> dict[str, object]:
         """列举 `path` 这一层的直接子项 —— 目录在前，文件在后。
 
@@ -1532,14 +1553,9 @@ class GitProjectRepository:
         返回值里的 `totalFiles` 是整个工作区的文件总数 —— 界面要能回答"这个
         项目一共有多少文件"，那个问题不该靠把它们全列一遍来回答。
         """
-        if session_id:
-            self._require_conversation_workspace(project_id, session_id)
-        root = (
-            Path(self.session_status(project_id, session_id).path)
-            if session_id
-            else self.project_path(project_id)
-        )
+        root = self._listing_root(project_id, session_id)
         prefix = self._safe_relative_path(path) if str(path).strip() else ""
+        levels = dict.fromkeys([prefix, *(self._safe_relative_path(item) for item in expanded)])
         materials = _materials_if_available()
         tracked = {
             self._safe_relative_path(item)
@@ -1606,68 +1622,79 @@ class GitProjectRepository:
         for relative, row in material_rows.items():
             every_file[relative] = int(row["sizeBytes"])
 
-        scope = f"{prefix}/" if prefix else ""
-        depth = len(PurePosixPath(prefix).parts) if prefix else 0
-        files: list[dict[str, object]] = []
-        directories: dict[str, dict[str, object]] = {}
-        for relative, size in every_file.items():
-            if scope and not relative.startswith(scope):
-                continue
-            parts = PurePosixPath(relative).parts
-            if len(parts) == depth + 1:
-                row = material_rows.get(relative)
-                if row is None:
-                    row = {
-                        "path": relative,
-                        "name": parts[-1],
-                        "kind": "file",
-                        "sizeBytes": size,
-                        "owner": _owner_of(relative),
-                        "bookkeeping": _is_bookkeeping(relative),
-                        "tracked": relative in tracked,
-                        "status": status_of(relative),
-                    }
-                files.append(row)
-                continue
-            child = "/".join(parts[: depth + 1])
-            bucket = directories.get(child)
-            if bucket is None:
-                bucket = directories[child] = {
-                    "path": child,
-                    "name": parts[depth],
-                    "kind": "directory",
-                    "sizeBytes": 0,
-                    "fileCount": 0,
-                    "changedCount": 0,
-                    "owner": _owner_of(child),
-                    # 目录行的记账status 由**里面的东西**决定，下面按孩子逐个收敛。
-                    # 只要里面有一件研究产出，这个目录就不是记账 —— 否则
-                    # `.research/`（里面既有框架账本、也有调度器的整个工作区）
-                    # 会被整个折起来，调度器编出来的论文又一次找不到，只是这次
-                    # 少埋一层。容器是不是内务，得看它装着什么。
-                    "bookkeeping": True,
-                    "tracked": True,
-                    "status": "committed",
-                }
-            bucket["sizeBytes"] = int(bucket["sizeBytes"]) + size
-            bucket["fileCount"] = int(bucket["fileCount"]) + 1
-            if not _is_bookkeeping(relative):
-                bucket["bookkeeping"] = False
-            if status_of(relative) != "committed":
-                bucket["changedCount"] = int(bucket["changedCount"]) + 1
-                bucket["status"] = "modified"
-
-        ordered = sorted(directories.values(), key=_listing_order) + sorted(
-            files, key=_listing_order
-        )
-        limit = max(1, int(max_entries))
-        return {
-            "path": prefix,
-            "entries": ordered[:limit],
-            "totalEntries": len(ordered),
-            "truncated": len(ordered) > limit,
-            "totalFiles": len(every_file),
+        # A refresh covers only the requested levels. Share one snapshot within this
+        # request, never across permission checks, uploads or workspace switches.
+        by_level: dict[str, tuple[list[dict], dict[str, dict]]] = {
+            level: ([], {}) for level in levels
         }
+        for relative, size in every_file.items():
+            parts = PurePosixPath(relative).parts
+            for depth in range(len(parts)):
+                parent = "/".join(parts[:depth])
+                if parent not in by_level:
+                    continue
+                files, directories = by_level[parent]
+                if len(parts) == depth + 1:
+                    row = material_rows.get(relative)
+                    if row is None:
+                        row = {
+                            "path": relative,
+                            "name": parts[-1],
+                            "kind": "file",
+                            "sizeBytes": size,
+                            "owner": _owner_of(relative),
+                            "bookkeeping": _is_bookkeeping(relative),
+                            "tracked": relative in tracked,
+                            "status": status_of(relative),
+                        }
+                    files.append(row)
+                    continue
+                child = "/".join(parts[: depth + 1])
+                bucket = directories.get(child)
+                if bucket is None:
+                    bucket = directories[child] = {
+                        "path": child,
+                        "name": parts[depth],
+                        "kind": "directory",
+                        "sizeBytes": 0,
+                        "fileCount": 0,
+                        "changedCount": 0,
+                        "owner": _owner_of(child),
+                        # 目录行的记账status 由**里面的东西**决定，下面按孩子逐个收敛。
+                        # 只要里面有一件研究产出，这个目录就不是记账 —— 否则
+                        # `.research/`（里面既有框架账本、也有调度器的整个工作区）
+                        # 会被整个折起来，调度器编出来的论文又一次找不到，只是这次
+                        # 少埋一层。容器是不是内务，得看它装着什么。
+                        "bookkeeping": True,
+                        "tracked": True,
+                        "status": "committed",
+                    }
+                bucket["sizeBytes"] = int(bucket["sizeBytes"]) + size
+                bucket["fileCount"] = int(bucket["fileCount"]) + 1
+                if not _is_bookkeeping(relative):
+                    bucket["bookkeeping"] = False
+                if status_of(relative) != "committed":
+                    bucket["changedCount"] = int(bucket["changedCount"]) + 1
+                    bucket["status"] = "modified"
+
+        def listing(level: str) -> dict:
+            files, directories = by_level[level]
+            ordered = sorted(directories.values(), key=_listing_order) + sorted(
+                files, key=_listing_order
+            )
+            limit = max(1, int(max_entries))
+            return {
+                "path": level,
+                "entries": ordered[:limit],
+                "totalEntries": len(ordered),
+                "truncated": len(ordered) > limit,
+                "totalFiles": len(every_file),
+            }
+
+        result = listing(prefix)
+        if expanded:
+            result["levels"] = [listing(level) for level in levels if level != prefix]
+        return result
 
     def _resolve_worktree_file(
         self,
@@ -2226,6 +2253,17 @@ class GitProjectRepository:
         return found.splitlines()[0] if found else None
 
 
+    def _paths_between(self, root: Path, before: str, after: str) -> set[str]:
+        if before == after:
+            return set()
+        return {
+            self._safe_relative_path(path)
+            for path in self._git(
+                root, "diff", "--name-only", "--no-renames", "-z", before, after, "--"
+            ).split("\0")
+            if path.strip()
+        }
+
     def paths_differing_from_main(self, project_id: str, session_id: str) -> list[str]:
         """此刻会话与 main **内容确实不一样**的文件（两点 diff）。
 
@@ -2237,16 +2275,7 @@ class GitProjectRepository:
         之后冲突还挂在那里，永远解不掉。
         """
         workspace = self.session_status(project_id, session_id)
-        root = Path(workspace.path)
-        return sorted(
-            {
-                self._safe_relative_path(path)
-                for path in self._git(
-                    root, "diff", "--name-only", "--no-renames", "-z", DEFAULT_BRANCH, "HEAD"
-                ).split("\0")
-                if path.strip()
-            }
-        )
+        return sorted(self._paths_between(Path(workspace.path), DEFAULT_BRANCH, "HEAD"))
 
 
     def _published_session_source(
@@ -2295,6 +2324,24 @@ class GitProjectRepository:
         return (self.changed_paths(project_id, session_id),
                 self.paths_changed_on_main_since(project_id, session_id))
 
+    def session_paths_and_conflicts(
+        self, workspace: SessionWorkspace,
+    ) -> tuple[list[str], list[str]]:
+        """Use the observed commits for this read. Publication rechecks both heads separately."""
+        ours = self._workspace_changed_paths(workspace)
+        # The native ledger merges by record identity, not by the shared filename.
+        candidates = set(ours) - {self._LEDGER_RELATIVE}
+        if not candidates:
+            return ours, []
+        repo = self.project_path(workspace.project_id)
+        main = self._git(repo, "rev-parse", DEFAULT_BRANCH)
+        if main == workspace.head_commit or main == workspace.base_commit:
+            return ours, []
+        candidates &= self._paths_between(repo, workspace.base_commit, main)
+        if candidates:
+            candidates &= self._paths_between(Path(workspace.path), main, workspace.head_commit)
+        return ours, sorted(candidates)
+
     def paths_changed_on_main_since(self, project_id: str, session_id: str) -> list[str]:
         """从这个会话分出去之后，main 上又改了哪些文件。
 
@@ -2304,15 +2351,7 @@ class GitProjectRepository:
         """
         repo = self.project_path(project_id)
         base = self.session_status(project_id, session_id).base_commit
-        return sorted(
-            {
-                self._safe_relative_path(path)
-                for path in self._git(
-                    repo, "diff", "--name-only", "--no-renames", "-z", f"{base}..{DEFAULT_BRANCH}"
-                ).split("\0")
-                if path.strip()
-            }
-        )
+        return sorted(self._paths_between(repo, base, DEFAULT_BRANCH))
 
 
     def take_main_version(self, project_id: str, session_id: str, path: str) -> str:
@@ -2336,25 +2375,15 @@ class GitProjectRepository:
 
     def changed_paths(self, project_id: str, session_id: str) -> list[str]:
         """All committed Session paths that differ from canonical main."""
-        workspace = self.session_status(project_id, session_id)
-        root = Path(workspace.path)
-        session_record = (
-            f".research/orchestration/sessions/{self._safe_id(session_id, 'session_id')}.yaml"
+        return self._workspace_changed_paths(self.session_status(project_id, session_id))
+
+    def _workspace_changed_paths(self, workspace: SessionWorkspace) -> list[str]:
+        session_id = self._safe_id(workspace.session_id, "session_id")
+        paths = self._paths_between(
+            Path(workspace.path), workspace.base_commit, workspace.head_commit
         )
-        return sorted(
-            {
-                self._safe_relative_path(path)
-                for path in self._git(
-                    root,
-                    "diff",
-                    "--name-only", "--no-renames", "-z",
-                    f"{workspace.base_commit}..HEAD",
-                    "--",
-                    ".",
-                ).split("\0")
-                if path.strip() and path != session_record
-            }
-        )
+        paths.discard(f".research/orchestration/sessions/{session_id}.yaml")
+        return sorted(paths)
 
 
     @staticmethod

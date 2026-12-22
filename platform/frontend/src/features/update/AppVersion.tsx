@@ -6,10 +6,11 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import { useT } from "@/shared/i18n";
+import { useSettingsModal } from "@/stores/settings-modal";
 
 /**
  * 侧栏最底下一行：装着的是哪一版（wangd 10-19：「打开了，为啥我看不到版本号？」——
- * 版本号此前只在「设置 → 关于」里）。点它进关于页：查更新、看更新源都在那儿。
+ * 版本号此前只在「设置 → 关于」里）。点击后在设置弹窗中打开「关于与更新」。
  *
  * 读 `GET /version`（不联网）。一次窗口里不会变：更新会重启后端、壳把窗口整个换掉，
  * 所以不轮询（`staleTime: Infinity`）。读不到就不画 —— 一个版本号不值得一条报错；
@@ -32,7 +33,15 @@ export function AppVersion() {
       : null;
   if (!label) return null;
   return (
-    <Link href="/settings/about" className="app-version" title={t({ zh: "关于与更新", en: "About and updates" })}>
+    <Link
+      href="/settings/about"
+      className="app-version"
+      title={t({ zh: "关于与更新", en: "About and updates" })}
+      onNavigate={(event) => {
+        event.preventDefault();
+        useSettingsModal.getState().openSettings("about");
+      }}
+    >
       {label}
     </Link>
   );

@@ -77,3 +77,37 @@ async def test_a_chatty_child_still_gets_its_result_read(tmp_path, monkeypatch) 
         "子进程往 stderr 写了 9MB 之后，stdout 上那行结果读不回来了 —— "
         "stderr 这条管道没人排，子进程堵在写它上面。"
     )
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_visible_page_reaps_its_worker(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.config import settings
+    from app.services.feed import bridge
+
+    _fake_harness(tmp_path)
+    (tmp_path / "platform_runtime.py").write_text(
+        "import sys,time\nsys.stdin.readline()\ntime.sleep(10)\n", encoding="utf-8")
+    monkeypatch.setattr(settings, "harness_bridge_enabled", True)
+    monkeypatch.setattr(settings, "harness_root", str(tmp_path))
+    monkeypatch.setattr(settings, "harness_python", sys.executable)
+    monkeypatch.setattr(bridge, "resolved_api_key", lambda backend: "test-key")
+    monkeypatch.setattr(bridge, "_provider_base_url", lambda backend: "http://localhost:1/v1")
+    created = asyncio.get_running_loop().create_future()
+    spawn = asyncio.create_subprocess_exec
+
+    async def capture(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        created.set_result(process)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    task = asyncio.create_task(bridge.call(
+        op="literature_translate_page", payload={}, result_type="probe_result",
+        backend=SimpleNamespace(model="test-model")))
+    process = await asyncio.wait_for(created, timeout=3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=3)
+    assert process.returncode is not None

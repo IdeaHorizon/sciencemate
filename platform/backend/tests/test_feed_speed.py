@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,6 +12,50 @@ from app.schemas.feed import FeedTodayOut
 from app.services.feed import abstract_backfill, pool_cache
 from nodes.literature.tools import local_index
 import platform_runtime as runtime
+
+
+@pytest.mark.asyncio
+async def test_recommendations_and_translation_leave_the_request_loop_free(db_session, monkeypatch, tmp_path):
+    from sqlalchemy import inspect
+
+    from app.api.v1 import feed
+    from app.services.feed import literature_projection, ranking
+    from tests._clock import just_now
+
+    monkeypatch.setattr(feed.settings, "feed_external_fetch_enabled", False)
+    monkeypatch.setattr(literature_projection, "literature_papers_root", lambda: tmp_path)
+    user = User(email="ranking@test.local", display_name="Reader", hashed_password="x",
+                preferences={"feed": {"subscriptions": {"journals": [{"name": "Nature", "key": "nature"}]}}})
+    item = FeedItem(canonical_key="ranking:1", kind="paper", title="New particle study",
+                    summary="An abstract about particles.", venue="Nature", published_at=just_now(),
+                    extra={"feed_acquisition_routes": ["journal"]})
+    db_session.add_all([user, item])
+    await db_session.commit()
+    item_id = item.id
+    loop_thread = threading.get_ident()
+    calls = []
+
+    def watch(fn):
+        def checked(items, *args, **kwargs):
+            assert threading.get_ident() != loop_thread
+            assert [row.id for row in items] == [item_id]
+            assert all(inspect(row).transient for row in items)
+            calls.append(fn.__name__)
+            return fn(items, *args, **kwargs)
+        return checked
+
+    for fn in (ranking.rank, ranking.rank_rednote, ranking.rank_field_dynamics):
+        monkeypatch.setattr(ranking, fn.__name__, watch(fn))
+
+    pool = await feed._build_feed_pool(user, db_session)
+    assert [card.item.id for card in pool.feed] == [item_id]
+    assert set(calls) == {"rank", "rank_rednote", "rank_field_dynamics"}
+    calls.clear()
+    await feed.preparing_translation_pool(user, db_session)
+    assert set(calls) == {"rank", "rank_rednote", "rank_field_dynamics"}
+    subscriptions = await feed.subscription_items(limit=5, offset=0, user=user, db=db_session)
+    assert [card.item.id for card in subscriptions] == [item_id]
+    assert inspect(item).persistent
 
 
 @pytest.mark.asyncio

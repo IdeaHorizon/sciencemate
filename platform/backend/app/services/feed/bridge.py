@@ -179,9 +179,19 @@ async def call(
                     await on_progress(event)
         remaining = deadline - asyncio.get_running_loop().time()
         await asyncio.wait_for(process.wait(), timeout=max(0.1, remaining))
-    except (TimeoutError, asyncio.TimeoutError) as exc:
-        process.kill()
+    except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        # This process belongs exclusively to this call. Drain both pipes while
+        # reaping it, including when the browser left during a translation.
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        if process.stdout is not None:
+            await process.stdout.read()
         await process.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise BridgeUnavailable(f"{op} timed out") from exc
     finally:
         if stderr_drain is not None and not stderr_drain.done():

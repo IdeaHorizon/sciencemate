@@ -4,8 +4,6 @@ import { useState } from "react";
 import { AlertTriangle, ChevronDown, GitBranch, GitCompareArrows, GitPullRequest } from "lucide-react";
 import type {
   ResearchSession,
-  RevisionOperation,
-  RevisionResourceType,
   SessionChangeSet,
   SessionMergeConflict,
 } from "../types";
@@ -19,7 +17,8 @@ import { GitDiffViewer } from "@/shared/ui";
 import { ContractViolation } from "@/shared/contract-violation";
 import { useT, useLanguage, say, type Language, type Phrase } from "@/shared/i18n";
 
-const resourceLabels: Record<RevisionResourceType, Phrase> = {
+const resourceLabels: Record<SessionMergeConflict["resourceType"], Phrase> = {
+  file: { zh: "文件", en: "File" },
   artifact: { zh: "成果", en: "Output" },
   project_doc: { zh: "项目文档", en: "Project document" },
   project_config: { zh: "项目设置", en: "Project settings" },

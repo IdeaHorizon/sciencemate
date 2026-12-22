@@ -45,7 +45,7 @@ import {
 import {
   addFileToSession,
   MaterialNameConflict,
-  getSessionProjectTree,
+  getSessionMaterials,
   interruptRun,
   interjectQueuedInput,
   withdrawQueuedInput,
@@ -74,7 +74,7 @@ import {
   useSessionTerminalRefresh,
 } from "../hooks/useSessions";
 import { rememberProjectSession, type SessionDataMode } from "../api/session-repository";
-import { inspectorRunIds } from "../lib/inspector-run-ids";
+import { deferRunHistory, inspectorRunIds } from "../lib/inspector-run-ids";
 import { sessionUnpublishedCount } from "../lib/session-change-projection";
 import {
   sessionHasActiveDriver,
@@ -370,8 +370,16 @@ export function SessionWorkspace({
     () => latestContextWindow(sessionQuery.data?.contextWindow ?? null, liveEventsQuery.data),
     [sessionQuery.data?.contextWindow, liveEventsQuery.data],
   );
-  const changeSetQuery = useSessionChangeSet(projectId, sessionId, mode === "api");
-  const conflictsQuery = useSessionConflicts(projectId, sessionId, mode === "api");
+  const [changesOpen, setChangesOpen] = useState(false);
+  // The detail response already includes live Git counts. Load the patch and
+  // conflict records only for a requested panel or an outstanding conflict.
+  const loadChanges = mode === "api" && (changesOpen || (sessionQuery.data?.conflictCount ?? 0) > 0);
+  const changeSetQuery = useSessionChangeSet(projectId, sessionId, loadChanges);
+  const changeSet = loadChanges ? changeSetQuery.data : undefined;
+  // Current servers include conflicts in the patch. Only older servers need a second read.
+  const fetchConflicts = !!changeSet && !changeSet.conflicts;
+  const conflictsQuery = useSessionConflicts(projectId, sessionId, fetchConflicts);
+  const sessionConflicts = fetchConflicts ? conflictsQuery.data : changeSet?.conflicts;
   const projectQuery = useProject(mode === "api" ? projectId : undefined);
   const headerSlot = useProjectHeaderSlot();
   const queryClient = useQueryClient();
@@ -507,7 +515,7 @@ export function SessionWorkspace({
   const withdrawMutation = useMutation({
     mutationFn: (item: SessionMessage) => withdrawQueuedInput(projectId, sessionId, item.commandId!),
     onSuccess: (_, item) => {
-      queryClient.setQueryData<SessionMessage[]>(messageKey, rows => rows?.map(row =>
+      messageQuery.updateMessages(rows => rows?.map(row =>
         row.id === item.id ? { ...row, inputStatus: "withdrawn" } : row));
       restoreInput(item.content);
     },
@@ -554,8 +562,8 @@ export function SessionWorkspace({
   const session = sessionQuery.data;
   const science = useScienceGoal(projectId, sessionId, session);
   const materialsQuery = useQuery({
-    queryKey: qk.sessionProjectTree(projectId, sessionId, "sources"),
-    queryFn: () => getSessionProjectTree(projectId, sessionId, "sources"),
+    queryKey: qk.sessionMaterials(projectId, sessionId),
+    queryFn: ({ signal }) => getSessionMaterials(projectId, sessionId, signal),
     enabled: mode === "api" && session?.source === "canonical",
     refetchOnWindowFocus: "always",
   });
@@ -651,10 +659,6 @@ export function SessionWorkspace({
   // worktree 就是这些路径的来源，所以 sessionId 直接给当前这个。
   const openWorkspaceFile = useCallback((path: string) =>
     openPanelFile({ projectId, sessionId, path }), [openPanelFile, projectId, sessionId]);
-  // 「N files changed」汇总面板不常驻对话流（2026-08-17 用户：每次改了啥
-  // 已经有内联卡原位记录，改完接着输出就行，别搞一块全量统计占地方）。
-  // 只在点 composer 的 changes chip 时展开；有待解决冲突时强制显示。
-  const [changesOpen, setChangesOpen] = useState(false);
   const loadedRef = useRef(false);
   const hydratedMessagesRef = useRef(messageQuery.data);
   // 这里曾有第二个手工维护的"在飞"标志 `answeringRef`：只在 sendText 返回 false
@@ -702,7 +706,7 @@ export function SessionWorkspace({
     initialMessages,
     onStreamDone: mode === "api" ? refreshAfterTerminal : undefined,
     onQueued: (receipt, text) => {
-      queryClient.setQueryData<SessionMessage[]>(messageKey, rows =>
+      messageQuery.updateMessages(rows =>
         recordQueueReceipt(rows, receipt, text, sessionId, user?.id ?? null));
     },
     onSendError: text => restoreInput(text),
@@ -725,7 +729,7 @@ export function SessionWorkspace({
       interjectQueuedInput(projectId, sessionId, item.commandId!, runId),
     onSuccess: (receipt, { item }) => {
       const update = { runId: receipt.runId, sequence: receipt.messageSequence, inputStatus: receipt.status };
-      queryClient.setQueryData<SessionMessage[]>(messageKey, rows => rows?.map(row =>
+      messageQuery.updateMessages(rows => rows?.map(row =>
         row.id === item.id && row.inputStatus === "queued" ? { ...row, ...update } : row));
       // Hydration is suspended during this tab's stream. Keep its observer alive.
       chat.setMessages(rows => rows.some(row => row.id === item.id) ? rows : [...rows, {
@@ -806,6 +810,18 @@ export function SessionWorkspace({
     }
     return byMessage;
   }, [chat.messages, chat.sending, chat.terminal.runId]);
+  const runViews = useMemo(() => new Map(
+    sessionRunsQuery.data?.items.map(run => [run.id, run.view]),
+  ), [sessionRunsQuery.data]);
+  const [expandedRuns, setExpandedRuns] = useState<ReadonlySet<string>>(() => new Set());
+  const historyControls = useMemo(() => {
+    const first = new Map<string, string>();
+    for (const [messageId, segments] of runSegmentsByMessage) {
+      if (savedMessages.get(messageId)?.inputStatus === "unused") continue;
+      for (const { runId } of segments) if (!first.has(runId)) first.set(runId, messageId);
+    }
+    return first;
+  }, [runSegmentsByMessage, savedMessages]);
   const recoveredRunNeedsStandalone = Boolean(
     recoveredLiveRunId && !chat.messages.some((message) => message.runId === recoveredLiveRunId),
   );
@@ -1001,11 +1017,11 @@ export function SessionWorkspace({
   // 一遍（isDriver || canAcquire），于是同一件事有两套规矩：输入框自己会
   // 接管，菜单里的操作却要先按另一个按钮。
   const canOperate = mode === "api" && session.source === "canonical" && canCompose;
-  const changeSet = changeSetQuery.data;
-  const openConflicts = (conflictsQuery.data ?? []).filter((conflict) => conflict.status === "open");
+  const openConflicts = (sessionConflicts ?? []).filter((conflict) => conflict.status === "open");
   const canPublish = mode === "api"
     && session.capabilities.includes("publish")
     && !!changeSet
+    && !!sessionConflicts
     && changeSet.filesChanged > 0
     && changeSet.worktreeClean
     && openConflicts.length === 0;
@@ -1579,6 +1595,7 @@ export function SessionWorkspace({
         <ChatPage
           sessionKey={`${projectId}:${sessionId}`}
           messages={chat.messages}
+          history={messageQuery.history}
           greeting={t({ zh: "这个会话要研究什么？", en: "What should this research session accomplish?" })}
           emptyDescription={turnRunning
             ? t({ zh: "这个会话正在后台运行，进展会自动显示在这里。", en: "This session is running in the background. Progress will appear here automatically." })
@@ -1610,10 +1627,35 @@ export function SessionWorkspace({
             // 必然有 segment，那条分支永远走不到：让位做了、接住没做，答复两头
             // 落空（#766 实拍）。现在锚到插话的答复由它自己的窗口实例画。
             return [...segments.map((segment) => {
+              const runId = segment.runId;
+              const policy = deferRunHistory(runViews.get(runId), sessionRunsQuery.isPending,
+                mode !== "api" || runId === liveRunId || runId === chat.terminal.runId
+                || runId === localDraft?.runId || message.id === pauseAnchorMessageId);
+              if (policy === "wait") return null;
+              const expanded = expandedRuns.has(runId);
+              const control = policy === "fold" && historyControls.get(runId) === message.id ? (
+                <button
+                  key={`history:${runId}`}
+                  type="button"
+                  className="chat-history-action"
+                  aria-expanded={expanded}
+                  onClick={() => setExpandedRuns(current => {
+                    const next = new Set(current);
+                    if (next.has(runId)) next.delete(runId);
+                    else next.add(runId);
+                    return next;
+                  })}
+                >
+                  <Route size={13} aria-hidden />
+                  {expanded ? t({ zh: "收起执行过程", en: "Hide execution" })
+                    : t({ zh: "查看执行过程", en: "Show execution" })}
+                </button>
+              ) : null;
+              if (policy === "fold" && !expanded) return control;
               const segmentFixture = mode === "fixture"
                 ? showcaseRunBundle(projectId, sessionId, segment.runId, lang)
                 : undefined;
-              return (
+              return [control, (
                 <SessionCanonicalRunAccessory
                   key={`${segment.runId}@${segment.window.start}`}
                   runId={segment.runId}
@@ -1627,7 +1669,7 @@ export function SessionWorkspace({
                   submitting={chat.sending && segment.runId === liveRunId && segment.window.end === null}
                   localDraft={segment.runId === localDraft?.runId && segment.window.end === null ? localDraft.text : undefined}
                 />
-              );
+              )];
             }), receipt, pausePrompt];
           }}
         >
@@ -1695,9 +1737,9 @@ export function SessionWorkspace({
           {(changesOpen || openConflicts.length > 0) && <SessionChangesPanel
             session={session}
             changeSet={changeSet}
-            conflicts={conflictsQuery.data}
-            loading={changeSetQuery.isLoading || conflictsQuery.isLoading}
-            error={changeSetQuery.error ?? conflictsQuery.error ?? mutations.publish.error ?? mutations.resolveConflict.error}
+            conflicts={sessionConflicts}
+            loading={changeSetQuery.isLoading || (fetchConflicts && conflictsQuery.isLoading)}
+            error={changeSetQuery.error ?? (fetchConflicts ? conflictsQuery.error : null) ?? mutations.publish.error ?? mutations.resolveConflict.error}
             canPublish={canPublish}
             canResolve={canResolve}
             publishing={mutations.publish.isPending}

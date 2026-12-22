@@ -170,6 +170,7 @@ class SharedRunEventSocket {
     runId: string;
     afterSequence: number;
     language: string;
+    onReady?: () => void;
     signal?: AbortSignal;
     onEvent: (event: ExecutionEvent) => void;
     onToken?: (token: TransientRunToken) => void;
@@ -223,6 +224,7 @@ class SharedRunEventSocket {
           afterSequence: options.afterSequence,
           language: options.language,
         }));
+        options.onReady?.();
       } catch (error) {
         cleanup();
         reject(error);
@@ -241,6 +243,7 @@ export async function readCanonicalRunEventStreamViaWs(options: {
   runId: string;
   afterSequence: number;
   language: string;
+  onReady?: () => void;
   signal?: AbortSignal;
   onEvent: (event: ExecutionEvent) => void;
   onToken?: (token: TransientRunToken) => void;

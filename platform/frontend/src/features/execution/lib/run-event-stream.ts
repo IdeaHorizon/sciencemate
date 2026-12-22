@@ -51,6 +51,7 @@ export type CanonicalRunEventStreamOptions = {
   onEvent: (event: ExecutionEvent) => void;
   onToken?: (token: TransientRunToken) => void;
   onTokenGap?: (gap: TransientRunTokenGap) => void;
+  onReady?: () => void;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -135,6 +136,7 @@ export async function readCanonicalRunEventStream({
   onEvent,
   onToken,
   onTokenGap,
+  onReady,
 }: CanonicalRunEventStreamOptions): Promise<CanonicalRunStreamEnd> {
   if (!Number.isSafeInteger(afterSequence) || afterSequence < 0) {
     throw new ExecutionReadContractError("Run stream cursor must be a non-negative integer");
@@ -158,6 +160,7 @@ export async function readCanonicalRunEventStream({
     throw new ExecutionReadContractError("Run event stream returned the wrong content type");
   }
 
+  onReady?.();
   let cursor = afterSequence;
   let completed: CanonicalRunStreamEnd | undefined;
   let pendingEvent: string | undefined;

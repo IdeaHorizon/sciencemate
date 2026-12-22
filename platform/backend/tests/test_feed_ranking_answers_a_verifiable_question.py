@@ -57,6 +57,31 @@ def _profile(*projects: tuple[str, str], domains: tuple[str, ...] = ()) -> Profi
     )
 
 
+def test_only_a_possible_winner_needs_the_subject_check(monkeypatch):
+    from app.services.feed import ranking
+
+    profile = _profile(
+        ("Common", "cavity waveguide"),
+        ("Sodium-ion", "photonics heterodyne optics"),
+        ("Optics", "photonics heterodyne"),
+        ("Tied", "photonics heterodyne"),
+    )
+    fillers = [_item(f"Cavity waveguide {i}") for i in range(12)]
+    paper = _item("Heterodyne photonics and optics", extra={"feed_acquisition_routes": ["journal"]})
+    subjects = []
+    original = ranking._project_subject_matches
+
+    def check(topic, title, summary):
+        subjects.append(topic.split()[0])
+        return original(topic, title, summary)
+
+    monkeypatch.setattr(ranking, "_project_subject_matches", check)
+    first = rank([*fillers, paper], profile, now=NOW)[0]
+    assert first.item == paper
+    assert first.project_name == "Optics"
+    assert subjects == ["Sodium-ion", "Optics"]
+
+
 def test_a_generic_word_overlap_is_not_a_match() -> None:
     """两个到处都是的词凑在一起不构成关联。
 

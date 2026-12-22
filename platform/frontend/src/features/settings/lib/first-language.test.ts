@@ -68,8 +68,8 @@ test("第一屏、设置页（通用与外观）、登录页、注册页提供�
 test("第一次打开真的去问了，并且把定下的存进账号", () => {
   const PROVIDER = read("../InterfaceSettingsProvider.tsx");
   const refresh = PROVIDER.slice(PROVIDER.indexOf("const refresh = useCallback"));
-  assert.match(refresh, /api\.getInterfaceLanguageHint\(\)/, "没问后端选过没有");
+  assert.match(refresh, /api\.getInterfaceLanguageHint\(controller\.signal\)/, "没有发起可取消的语言检查");
   assert.match(refresh, /languageToSettleOnFirstOpen\(/, "没走那条判据");
-  assert.match(refresh, /api\.saveInterfaceSettings\(\{ \.\.\.current, language \}\)/,
+  assert.match(refresh, /api\.saveInterfaceSettings\(\{ \.\.\.current, language \}, controller\.signal\)/,
     "定下了却没存进账号 —— 后端的文案还按默认语言出");
 });

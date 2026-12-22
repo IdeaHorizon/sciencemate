@@ -270,3 +270,43 @@ test("leaving a session aborts idle streams after grace window and switching fre
   assert.equal(signals.b[0].aborted, true);
   registry.stopAll();
 });
+
+test("batched stream keeps identity checks, publishes deltas and flushes before decisions and terminal frames", async () => {
+  const registry = new CanonicalRunEventRegistry({ batchMs: 500 });
+  const stream = deferred<{ runId: string; status: string; nextAfterSequence: number }>();
+  let emit!: (event: ExecutionEvent) => void;
+  const writes: number[] = [];
+  const added: number[] = [];
+  let latest: ExecutionEvent[] | undefined;
+  const key = "session-a:run-a";
+  const release = registry.acquire({
+    key, sessionId: "session-a", runId: "run-a", initialEvents: [event(1)],
+    readStream(_after, _signal, onEvent, _token, _gap, onReady) {
+      emit = onEvent;
+      onReady();
+      return stream.promise;
+    },
+    async readFallback() { return []; },
+    onEvents(events, previous, delta) {
+      if (latest) assert.equal(previous, latest);
+      writes.push(events.length);
+      added.push(delta?.length ?? 0);
+      latest = events;
+    },
+    onTerminal() { assert.deepEqual(writes, [1, 52, 53]); },
+  }, () => {});
+  assert(registry.hasRecentActivity(key));
+  for (let i = 2; i <= 51; i++) emit({ ...event(i), kind: "context.updated" });
+  assert.deepEqual(writes, [1]);
+  assert.throws(() => emit(event(10)), /conflicting/);
+  assert.throws(() => emit({ ...event(52), sessionId: "other" }), /identity/);
+  emit({ ...event(52), kind: "decision.required" });
+  assert.deepEqual(writes, [1, 52]);
+  emit({ ...event(53), kind: "context.updated" });
+  stream.resolve({ runId: "run-a", status: "completed", nextAfterSequence: 53 });
+  await Promise.resolve();
+  assert.deepEqual(added, [0, 51, 1]);
+  assert.equal(registry.hasRecentActivity(key), false);
+  release();
+  registry.stopAll();
+});

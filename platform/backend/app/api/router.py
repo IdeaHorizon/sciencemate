@@ -26,7 +26,7 @@ from app.api.v1 import (
     update,
 )
 from app.auth import get_current_user
-from app.api.v1 import remote_servers
+from app.api.v1 import remote_servers, sidebar
 from app.policies import require_project_access
 
 api_router = APIRouter()
@@ -52,6 +52,7 @@ api_router.include_router(skills.router, tags=["skills"], dependencies=authentic
 api_router.include_router(update.router, tags=["update"], dependencies=authenticated)
 api_router.include_router(execution_targets.router, tags=["execution"], dependencies=authenticated)
 api_router.include_router(chat.router, prefix="/chat", tags=["chat"], dependencies=authenticated)
+api_router.include_router(sidebar.router, tags=["sessions"], dependencies=authenticated)
 api_router.include_router(
     projects.router, prefix="/projects", tags=["projects"], dependencies=authenticated
 )

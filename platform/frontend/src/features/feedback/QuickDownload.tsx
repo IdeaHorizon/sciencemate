@@ -7,7 +7,8 @@ import { qk } from "@/lib/query/keys";
 import { PRODUCT_NAME } from "@/shared/brand";
 import { saveBlobAs } from "@/shared/save-file";
 import { useT } from "@/shared/i18n";
-import type { ResearchSession, SessionMessage } from "../sessions/types";
+import type { MessageWindow } from "../sessions/lib/message-window";
+import type { ResearchSession } from "../sessions/types";
 import { quickReport, type ExportAttempt } from "./quick-report";
 
 type Document = { text: string; name: string };
@@ -35,7 +36,7 @@ function snapshot(cache: QueryClient, project?: string, session?: string, versio
     agent: navigator.userAgent, online: navigator.onLine,
     version: version || cache.getQueryData<{ version?: string }>(qk.installedVersion())?.version,
     detail: project && session ? cache.getQueryData<ResearchSession>(qk.session(project, session)) : undefined,
-    messages: project && session ? cache.getQueryData<SessionMessage[]>(qk.sessionMessages(project, session)) : undefined,
+    messages: project && session ? cache.getQueryData<MessageWindow>(qk.sessionMessages(project, session))?.items : undefined,
   });
   return { text: JSON.stringify(report, null, 2), name: PRODUCT_NAME + "-diagnostics-" + report.report_id.slice(0, 12) + ".json" };
 }

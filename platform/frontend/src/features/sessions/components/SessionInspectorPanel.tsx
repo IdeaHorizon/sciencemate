@@ -9,11 +9,19 @@ import { createExecutionReadClient } from "@/features/execution/lib/execution-re
 import type { ExecutionEvent } from "@/features/execution/lib/execution-event";
 import {
   mergeCanonicalRunEvents,
-  readCanonicalRunEvents,
+  readCanonicalRunEventsAfter,
 } from "@/features/execution/lib/run-event-reader";
+import { createHistoryQueue, publicationChanged } from "../lib/inspector-history";
 import { projectResearchFlow } from "@/features/execution/lib/research-flow";
 import { ResearchFlowView } from "@/features/execution/components/ResearchFlowView";
 import { useT, useLanguage } from "@/shared/i18n";
+
+function combineHistories(queries: readonly { isLoading: boolean; data?: ExecutionEvent[] }[]) {
+  return {
+    histories: queries.map(query => query.data),
+    loading: queries.some(query => query.isLoading),
+  };
+}
 
 /**
  * 右栏「执行过程」面板：因果研究流程图与决策驾驶舱。
@@ -57,46 +65,49 @@ export function SessionInspectorPanel({
     fetchImpl: (input, init) => api.fetchWithAuth(input, init),
   }), []);
 
-  const eventQueries = useQueries({
+  const readHistory = useMemo(() => createHistoryQueue(), []);
+  const { histories, loading } = useQueries({
     queries: rootRunIds.map((runId) => ({
       queryKey: qk.runEvents(sessionId, runId),
-      queryFn: async () => mergeCanonicalRunEvents(
+      queryFn: ({ signal }: { signal: AbortSignal }) => readHistory(signal, async () => mergeCanonicalRunEvents(
         [],
-        await readCanonicalRunEvents(client, sessionId, runId),
+        await readCanonicalRunEventsAfter(client, sessionId, runId, 0, signal, 1000),
         sessionId,
         runId,
-      ),
+      )),
       staleTime: Number.POSITIVE_INFINITY,
+      structuralSharing: false,
     })),
+    combine: combineHistories,
   });
 
   const recordsQuery = useQuery({
     queryKey: qk.projectRecordsHistory(projectId ?? "", sessionId),
-    queryFn: () => api.getProjectRecords(projectId!, sessionId, undefined, { includeHistory: true, view: "flow" }),
+    queryFn: ({ signal }) => api.getProjectRecords(projectId!, sessionId, undefined, { includeHistory: true, view: "flow", signal }),
     enabled: Boolean(projectId),
-    staleTime: 10_000,
+    refetchOnMount: "always",
     retry: false,
   });
 
-  const loading = eventQueries.some((query) => query.isLoading);
   const perRunEvents = useMemo(
-    () => eventQueries
-      .map((query) => query.data)
-      .filter((data): data is ExecutionEvent[] => Boolean(data?.length)),
-    [eventQueries],
+    () => histories.filter((data): data is ExecutionEvent[] => Boolean(data?.length)),
+    [histories],
   );
-
-  const lastPublication = perRunEvents.map(events => events.findLast(e =>
-    ["artifact.created", "artifact.versioned", "artifact.frozen", "run.completed", "run.incomplete", "run.failed", "run.cancelled"]
-      .includes(e.kind))?.id ?? "").join("|");
-  const lastFetchedPublication = useRef(lastPublication);
-  const {refetch: refetchRecords} = recordsQuery;
+  const publications = useRef(new Map<string, string>());
+  const pendingRefresh = useRef<number | null>(null);
+  const { refetch: refetchRecords } = recordsQuery;
   useEffect(() => {
-    if (projectId && lastPublication !== lastFetchedPublication.current) {
-      lastFetchedPublication.current = lastPublication;
+    if (!projectId || !publicationChanged(publications.current, sessionId, rootRunIds, histories)) return;
+    if (pendingRefresh.current !== null) return;
+    pendingRefresh.current = window.setTimeout(() => {
+      pendingRefresh.current = null;
       void refetchRecords();
-    }
-  }, [projectId, sessionId, lastPublication, refetchRecords]);
+    }, 150);
+  }, [projectId, sessionId, rootRunIds, histories, refetchRecords]);
+  useEffect(() => () => {
+    if (pendingRefresh.current !== null) window.clearTimeout(pendingRefresh.current);
+    pendingRefresh.current = null;
+  }, [projectId, sessionId]);
 
   const flow = useMemo(
     () => projectResearchFlow(perRunEvents, {

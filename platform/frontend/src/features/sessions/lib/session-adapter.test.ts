@@ -4,6 +4,7 @@ import {
   adaptCanonicalMessages,
   adaptCanonicalSession,
   adaptExecutionView,
+  adaptSessionNavigation,
   groupSession,
   groupSessions,
 } from "./session-adapter.ts";
@@ -57,6 +58,29 @@ const canonical = (overrides: Record<string, unknown> = {}) => ({
 
 /** 下面这些用例看的是形状，不看文案 —— 语言随便定一种。 */
 const adapt = (payload: Parameters<typeof adaptCanonicalSession>[0]) => adaptCanonicalSession(payload, "en");
+
+test("navigation keeps pending reviews, token counts and permissions with either server shape", () => {
+  const payload = {
+    ...canonical(),
+    capabilities: ["drive" as const],
+    executionView: view({
+      phase: "alive", waitingOn: { kind: "human" },
+      answer: { via: "pause", pause: { runId: "run-a", prompt: "Choose a method" } },
+    }),
+  };
+  const full = adapt(payload);
+  const navigation = adaptSessionNavigation({
+    id: payload.id, projectId: payload.projectId, title: payload.title,
+    updatedAt: payload.updatedAt, lifecycleStatus: payload.lifecycleStatus,
+    capabilities: payload.capabilities, executionView: payload.executionView, usage: { totalTokens: 150 },
+  }, "en");
+  assert.deepEqual(navigation, adaptSessionNavigation(payload, "en"));
+  assert.deepEqual(navigation.execution, full.execution);
+  assert.equal(navigation.execution.answer.via, "pause");
+  assert.equal(navigation.usage.totalTokens, 150);
+  assert.deepEqual(navigation.capabilities, ["drive"]);
+  assert.equal("conflictCount" in navigation, false);
+});
 
 test("a canonical session renders the backend view instead of deriving one", () => {
   const session = adapt(canonical());

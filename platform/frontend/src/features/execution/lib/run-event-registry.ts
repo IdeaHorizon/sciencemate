@@ -5,7 +5,7 @@ import type {
   TransientRunToken,
   TransientRunTokenGap,
 } from "./run-event-stream.ts";
-import { mergeCanonicalRunEvents } from "./run-event-reader.ts";
+import { createRunEventIndex, mergeCanonicalRunEvents } from "./run-event-reader.ts";
 
 export type RunEventRegistrySnapshot = {
   events: ExecutionEvent[];
@@ -27,9 +27,10 @@ export type RunEventRegistryOptions = {
     onEvent: (event: ExecutionEvent) => void,
     onToken: (token: TransientRunToken) => void,
     onTokenGap: (gap: TransientRunTokenGap) => void,
+    onReady: () => void,
   ) => Promise<CanonicalRunStreamEnd>;
-  readFallback: (afterSequence: number) => Promise<ExecutionEvent[]>;
-  onEvents: (events: ExecutionEvent[]) => void;
+  readFallback: (afterSequence: number, signal: AbortSignal) => Promise<ExecutionEvent[]>;
+  onEvents: (events: ExecutionEvent[], previous?: ExecutionEvent[], added?: ExecutionEvent[]) => void;
   onTerminal: (end: CanonicalRunStreamEnd) => void | Promise<void>;
   maxReconnectAttempts?: number;
   waitBeforeReconnect?: (attempt: number, signal: AbortSignal) => Promise<void>;
@@ -41,6 +42,10 @@ type RegistryEntry = {
   listeners: Set<(snapshot: RunEventRegistrySnapshot) => void>;
   controller: AbortController;
   running: boolean;
+  lastActivity?: number;
+  index?: ReturnType<typeof createRunEventIndex>;
+  pending: ExecutionEvent[];
+  batchTimer?: ReturnType<typeof globalThis.setTimeout>;
   idleTimer?: ReturnType<typeof globalThis.setTimeout>;
   /**
    * 连续失败的次数，**挂在条目上而不是一次 follow 的局部变量上**。
@@ -75,7 +80,10 @@ export class CanonicalRunEventRegistry {
   private entries = new Map<string, RegistryEntry>();
   private readonly idleGraceMs: number;
 
-  constructor(options?: { idleGraceMs?: number }) {
+  private readonly batchMs: number;
+
+  constructor(options?: { idleGraceMs?: number; batchMs?: number }) {
+    this.batchMs = options?.batchMs ?? 0;
     this.idleGraceMs = options?.idleGraceMs ?? 2_000;
   }
 
@@ -89,8 +97,10 @@ export class CanonicalRunEventRegistry {
   private pauseIdleEntry(entry: RegistryEntry, reason: string) {
     this.clearIdleTimer(entry);
     if (entry.running) {
+      this.flush(entry);
       entry.controller.abort(new DOMException(reason, "AbortError"));
       entry.running = false;
+      entry.index = undefined;
     }
   }
 
@@ -108,8 +118,8 @@ export class CanonicalRunEventRegistry {
     let entry = this.entries.get(options.key);
     if (!entry) {
       const events = mergeCanonicalRunEvents(
-        [],
         options.initialEvents,
+        [],
         options.sessionId,
         options.runId,
       );
@@ -124,12 +134,15 @@ export class CanonicalRunEventRegistry {
         listeners: new Set(),
         controller: new AbortController(),
         running: false,
+        pending: [],
         reconnectFailures: 0,
       };
       this.entries.set(options.key, entry);
     } else {
       this.clearIdleTimer(entry);
+      this.flush(entry);
       entry.options = options;
+      const previous = entry.snapshot.events;
       entry.snapshot = {
         ...entry.snapshot,
         events: mergeCanonicalRunEvents(
@@ -139,6 +152,7 @@ export class CanonicalRunEventRegistry {
           options.runId,
         ),
       };
+      if (entry.snapshot.events !== previous) entry.index = undefined;
     }
 
     entry.listeners.add(listener);
@@ -179,57 +193,92 @@ export class CanonicalRunEventRegistry {
     return this.entries.get(key)?.snapshot;
   }
 
+  hasRecentActivity(key: string) {
+    const entry = this.entries.get(key);
+    return Boolean(entry?.running && entry.listeners.size && entry.snapshot.phase === "live"
+      && entry.lastActivity && Date.now() - entry.lastActivity < 20_000);
+  }
+
   stopAll(reason = "Run event registry stopped") {
     for (const entry of this.entries.values()) {
       this.clearIdleTimer(entry);
+      globalThis.clearTimeout(entry.batchTimer);
       entry.controller.abort(new DOMException(reason, "AbortError"));
       entry.running = false;
     }
     this.entries.clear();
   }
 
-  private publish(entry: RegistryEntry, snapshot: RunEventRegistrySnapshot) {
-    const eventsChanged = entry.snapshot.events !== snapshot.events;
+  private publish(entry: RegistryEntry, snapshot: RunEventRegistrySnapshot, added?: ExecutionEvent[]) {
+    const previous = entry.snapshot.events;
     entry.snapshot = snapshot;
-    // Streaming text and transport state do not change durable history. Feeding
-    // it back through Query for every token used to deep-merge the entire Run.
-    if (eventsChanged) entry.options.onEvents(snapshot.events);
+    if (previous !== snapshot.events) entry.options.onEvents(snapshot.events, previous, added);
     for (const listener of entry.listeners) listener(snapshot);
+  }
+
+  private flush(entry: RegistryEntry, clearDraft = false) {
+    globalThis.clearTimeout(entry.batchTimer);
+    entry.batchTimer = undefined;
+    if (!entry.pending.length) return;
+    const added = entry.pending;
+    entry.pending = [];
+    const current = entry.snapshot.events;
+    const events = current.concat(added);
+    if (added.some((event, i) => event.sequence <= (events[current.length + i - 1]?.sequence ?? 0))) {
+      events.sort((a, b) => a.sequence - b.sequence);
+    }
+    this.publish(entry, {
+      ...entry.snapshot, events,
+      assistantDraft: clearDraft ? "" : entry.snapshot.assistantDraft,
+    }, added);
+  }
+
+  private append(entry: RegistryEntry, event: ExecutionEvent) {
+    if (!entry.index) {
+      const index = createRunEventIndex(entry.options.sessionId, entry.options.runId);
+      for (const known of entry.snapshot.events) index.accept(known);
+      entry.index = index;
+    }
+    const accepted = entry.index.accept(event);
+    if (!accepted) return;
+    entry.pending.push(accepted);
+    // Receipts, decisions and run lifecycle changes are interactive. Never
+    // leave them waiting behind a frame's worth of trace/progress events.
+    const narration = event.kind === "agent.message"
+      && belongsToRun({ runId: event.runId }, entry.options.runId);
+    if (!this.batchMs || narration || /^(run|decision|permission|interrupt|interject)\./.test(event.kind)) {
+      this.flush(entry, narration);
+    } else if (entry.batchTimer === undefined) {
+      entry.batchTimer = globalThis.setTimeout(() => this.flush(entry), this.batchMs);
+    }
   }
 
   private async follow(entry: RegistryEntry) {
     const maximum = entry.options.maxReconnectAttempts ?? 5;
+    const { signal } = entry.controller;
+    const connected = () => {
+      if (signal.aborted) return;
+      entry.lastActivity = Date.now();
+      if (entry.snapshot.phase !== "live") this.publish(entry, { ...entry.snapshot, phase: "live" });
+    };
     let cursor = entry.snapshot.events.at(-1)?.sequence ?? 0;
 
-    while (!entry.controller.signal.aborted && entry.reconnectFailures < maximum) {
+    while (!signal.aborted && entry.reconnectFailures < maximum) {
       this.publish(entry, { ...entry.snapshot, phase: entry.reconnectFailures ? "reconnecting" : "live", error: undefined });
       try {
         const end = await entry.options.readStream(
           cursor,
-          entry.controller.signal,
+          signal,
           (event) => {
-            const events = mergeCanonicalRunEvents(
-              entry.snapshot.events,
-              [event],
-              entry.options.sessionId,
-              entry.options.runId,
-            );
-            cursor = events.at(-1)?.sequence ?? cursor;
+            if (signal.aborted) return;
+            this.append(entry, event);
+            cursor = Math.max(cursor, event.sequence);
             entry.reconnectFailures = 0;
-            // The conversation draft belongs to the owning run. Child notes
-            // may arrive while the assistant is still writing its update.
-            const recordedNarration = event.kind === "agent.message"
-              && belongsToRun({ runId: event.runId }, entry.options.runId);
-            this.publish(entry, {
-              ...entry.snapshot,
-              events,
-              assistantDraft: recordedNarration ? "" : entry.snapshot.assistantDraft,
-              phase: "live",
-              error: undefined,
-            });
+            connected();
           },
           (token) => {
-            if (!belongsToRun(token, entry.options.runId)) return;
+            if (signal.aborted || !belongsToRun(token, entry.options.runId)) return;
+            connected();
             if (entry.snapshot.assistantDraftIncomplete) return;
             this.publish(entry, {
               ...entry.snapshot,
@@ -238,7 +287,8 @@ export class CanonicalRunEventRegistry {
             });
           },
           (gap) => {
-            if (!belongsToRun(gap, entry.options.runId)) return;
+            if (signal.aborted || !belongsToRun(gap, entry.options.runId)) return;
+            connected();
             this.publish(entry, {
               ...entry.snapshot,
               assistantDraft: "",
@@ -246,7 +296,11 @@ export class CanonicalRunEventRegistry {
               phase: "live",
             });
           },
+          connected,
         );
+        if (signal.aborted) return;
+        this.flush(entry);
+        entry.index = undefined;
         this.publish(entry, {
           ...entry.snapshot,
           assistantDraft: "",
@@ -258,14 +312,14 @@ export class CanonicalRunEventRegistry {
         entry.running = false;
         return;
       } catch (error) {
-        if (entry.controller.signal.aborted) {
-          entry.running = false;
-          return;
-        }
+        if (signal.aborted) return;
+        this.flush(entry);
+        entry.lastActivity = undefined;
         entry.reconnectFailures += 1;
         let failure: unknown = error;
         try {
-          const missed = await entry.options.readFallback(cursor);
+          const missed = await entry.options.readFallback(cursor, signal);
+          if (signal.aborted) return;
           if (missed.length > 0) {
             const events = mergeCanonicalRunEvents(
               entry.snapshot.events,
@@ -274,12 +328,15 @@ export class CanonicalRunEventRegistry {
               entry.options.runId,
             );
             cursor = events.at(-1)?.sequence ?? cursor;
+            entry.index = undefined;
             this.publish(entry, { ...entry.snapshot, events, phase: "reconnecting" });
           }
         } catch (fallbackError) {
+          if (signal.aborted) return;
           failure = fallbackError;
         }
         if (entry.reconnectFailures >= maximum) {
+          entry.index = undefined;
           this.publish(entry, { ...entry.snapshot, phase: "error", error: failure });
           entry.running = false;
           return;
@@ -287,16 +344,16 @@ export class CanonicalRunEventRegistry {
         try {
           await (entry.options.waitBeforeReconnect ?? defaultReconnectDelay)(
             entry.reconnectFailures,
-            entry.controller.signal,
+            signal,
           );
         } catch {
-          entry.running = false;
+          if (!signal.aborted) entry.running = false;
           return;
         }
       }
     }
-    entry.running = false;
+    if (!signal.aborted) entry.running = false;
   }
 }
 
-export const canonicalRunEventRegistry = new CanonicalRunEventRegistry();
+export const canonicalRunEventRegistry = new CanonicalRunEventRegistry({ batchMs: 16 });

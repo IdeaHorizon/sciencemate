@@ -20,6 +20,7 @@ import {
 import { Badge, Button, Card, CardBody, CardFooter, CardHeader } from "@/shared/ui";
 import { useT } from "@/shared/i18n";
 import { pushError } from "@/stores/notification";
+import { translatePage } from "../lib/translation-page";
 import {paginationItems} from "../lib/pagination";
 import {
   api,
@@ -31,8 +32,6 @@ import {
 type ScoreDimension = "relevance" | "cas" | "citation" | "recency";
 type JcrFilter = "all" | "Q1" | "Q2" | "Q3" | "Q4";
 type FilterControl = "year" | "jcr" | "impact" | "sort" | null;
-const TRANSLATION_BATCH_SIZE = 3;
-const TRANSLATION_WORKERS = 3;
 
 function paperKey(paper: LiteraturePaper): string {
   return (paper.doi || paper.url || paper.title).toLowerCase();
@@ -252,7 +251,7 @@ function AcademicPaperDialog({ paper, onClose }: { paper: LiteraturePaper; onClo
   );
 }
 
-export function AcademicSearch() {
+export function AcademicSearch({ active = true }: { active?: boolean }) {
   const t = useT();
   const queryInputRef = useRef<HTMLTextAreaElement>(null);
   const pageSize = 20;
@@ -272,15 +271,13 @@ export function AcademicSearch() {
   const [activeControl, setActiveControl] = useState<FilterControl>(null);
   const [page, setPage] = useState(1);
   // 「收藏」接的是科研资讯的收藏（usePaperSaves）；「点赞」没有对应的后端，删了。
-  const saves = usePaperSaves();
+  const saves = usePaperSaves(active && !!search.data?.papers.length);
   const [shared, setShared] = useState<Set<string>>(new Set());
   // 浏览器不支持系统分享时只是把链接复制进剪贴板：按钮要说「已复制链接」，不说「已分享」。
   const [copied, setCopied] = useState<Set<string>>(new Set());
   const [selectedPaper, setSelectedPaper] = useState<LiteraturePaper | null>(null);
   const [translations, setTranslations] = useState<Record<string, LiteratureTranslation>>({});
   const [translationStatus, setTranslationStatus] = useState<"idle" | "pending" | "error">("idle");
-  const translationRequestId = useRef(0);
-  const requestedTranslations = useRef<Set<string>>(new Set());
   const filterBarRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const closeOnOutsideClick = (event: PointerEvent) => {
@@ -320,7 +317,6 @@ export function AcademicSearch() {
       setPage(1);
       setSelectedPaper(null);
       setTranslationStatus("idle");
-      requestedTranslations.current.clear();
       setJcrFilter("all");
       setImpactMin(0);
       setImpactMax(null);
@@ -405,14 +401,15 @@ export function AcademicSearch() {
   }, [category, impactFilterActive, impactMin, jcrFilter, result, selectedImpactMax, selectedYearMax, selectedYearMin, showBackground, sortMode, yearFilterActive]);
   const pageCount = Math.max(1, Math.ceil(visiblePapers.length / pageSize));
   const currentPage = Math.min(page, pageCount);
-  const pagedPapers = visiblePapers.slice((currentPage - 1) * pageSize, currentPage * pageSize);
-  const translationPageKey = pagedPapers.map(paperKey).join("|");
-
+  const pagedPapers = useMemo(() => visiblePapers.slice((currentPage - 1) * pageSize, currentPage * pageSize),
+    [currentPage, visiblePapers]);
+  // Streaming results may replace the outer result without changing this page.
+  const translationPageKey = useMemo(() => JSON.stringify(pagedPapers.map((paper) =>
+    [paperKey(paper), paper.title, paper.abstract, paper.title_zh, paper.abstract_zh, paper.ai_summary])), [pagedPapers]);
   useEffect(() => {
-    if (!result || !translationPageKey) return;
+    if (!active) return;
     const targets = pagedPapers.filter((paper) => {
       const key = paperKey(paper);
-      if (requestedTranslations.current.has(key)) return false;
       const translated = translations[key];
       const needsAbstract = Boolean(
         paper.abstract
@@ -429,58 +426,41 @@ export function AcademicSearch() {
       setTranslationStatus("idle");
       return;
     }
-    for (const paper of targets) requestedTranslations.current.add(paperKey(paper));
-    const requestId = ++translationRequestId.current;
+    const controller = new AbortController();
     setTranslationStatus("pending");
-    // Separate requests use separate bridge processes. Keep each request small
-    // while allowing a few independent website translation sessions to run.
-    const batches = Array.from({ length: Math.ceil(targets.length / TRANSLATION_BATCH_SIZE) }, (_, index) =>
-      targets.slice(index * TRANSLATION_BATCH_SIZE, (index + 1) * TRANSLATION_BATCH_SIZE));
-    let nextBatch = 0;
-    let failed = false;
-    const worker = async () => {
-      while (nextBatch < batches.length) {
-        const batch = batches[nextBatch++];
-        try {
-          const response = await api.translateLiteraturePage(batch.map((paper) => ({
-            // Large author lists can breach the translation input contract.
-            key: paperKey(paper).slice(0, 500),
-            title: paper.title.slice(0, 1000),
-            doi: paper.doi,
-            url: paper.url,
-            abstract: paper.abstract,
-            authors: paper.authors.slice(0, 10),
-            year: paper.year,
-            venue: paper.venue?.slice(0, 1000) ?? null,
-          })));
-          setTranslations((current) => {
-            const next = { ...current };
-            for (const item of response.translations) {
-              const previous = next[item.key];
-              next[item.key] = {
-                key: item.key,
-                title_zh: item.title_zh || previous?.title_zh || null,
-                abstract_zh: item.abstract_zh || previous?.abstract_zh || null,
-                ai_summary: item.ai_summary || previous?.ai_summary || null,
-              };
-            }
-            return next;
-          });
-          if (response.status === "failed" || response.status === "partial") {
-            for (const paper of batch) requestedTranslations.current.delete(paperKey(paper));
-            failed = true;
-          }
-        } catch {
-          for (const paper of batch) requestedTranslations.current.delete(paperKey(paper));
-          failed = true;
+    void translatePage(targets, controller.signal, async (batch, signal) => {
+      const response = await api.translateLiteraturePage(batch.map((paper) => ({
+        key: paperKey(paper).slice(0, 500),
+        title: paper.title.slice(0, 1000),
+        doi: paper.doi,
+        url: paper.url,
+        abstract: paper.abstract,
+        authors: paper.authors.slice(0, 10),
+        year: paper.year,
+        venue: paper.venue?.slice(0, 1000) ?? null,
+      })), true, {}, signal);
+      if (signal.aborted) return false;
+      setTranslations((current) => {
+        const next = { ...current };
+        for (const item of response.translations) {
+          const previous = next[item.key];
+          next[item.key] = {
+            key: item.key,
+            title_zh: item.title_zh || previous?.title_zh || null,
+            abstract_zh: item.abstract_zh || previous?.abstract_zh || null,
+            ai_summary: item.ai_summary || previous?.ai_summary || null,
+          };
         }
-      }
-    };
-    void Promise.all(Array.from({ length: Math.min(TRANSLATION_WORKERS, batches.length) }, () => worker()))
-      .then(() => {
-        if (translationRequestId.current === requestId) setTranslationStatus(failed ? "error" : "idle");
+        return next;
       });
-  }, [category, currentPage, result, translationPageKey]);
+      return response.status !== "failed" && response.status !== "partial";
+    }).then((complete) => {
+      if (!controller.signal.aborted) setTranslationStatus(complete ? "idle" : "error");
+    });
+    return () => controller.abort();
+    // The key tracks source changes. A response must not restart sibling workers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, category, currentPage, translationPageKey]);
 
   return (
     <div className="academic-search academic-search-discovery">

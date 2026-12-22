@@ -6,6 +6,7 @@ import { CircleCheck, Loader2 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
 import {
+  createSettingsVersionReader, retryRemoteOperation,
   runtimeUpdateMode, runtimeUpdateOffer, runtimeUpdateStep, runtimeVersionSummary, shouldPromptRuntimeUpdate,
   type RuntimeOperation, type RuntimeUpdateSurface, type RuntimeVersion,
 } from "@/lib/remote-runtime";
@@ -16,7 +17,9 @@ import { pushError, pushSuccess } from "@/stores/notification";
 // "Later" lasts for this window and this pair of versions. The inline action stays available.
 const deferred = new Set<string>();
 
-export function useRemoteRuntime(home: string) {
+const settingsVersion = createSettingsVersionReader((id, signal) => api.remoteRuntimeVersion(id, signal));
+
+export function useRemoteRuntime(home: string, surface: "settings" | "live" = "live") {
   const id = home.startsWith("remote:") ? home : "";
   // The prompt unmounts on confirmation. Follow the selected server even after switching away.
   const update = useMutationState({
@@ -29,11 +32,11 @@ export function useRemoteRuntime(home: string) {
   const updating = update?.status === "pending";
   const version = useQuery({
     queryKey: qk.remoteVersion(id),
-    queryFn: ({ signal }) => api.remoteRuntimeVersion(id, signal),
+    queryFn: ({ signal }) => surface === "settings" ? settingsVersion(id, signal) : api.remoteRuntimeVersion(id, signal),
     enabled: !!id && !updating,
     refetchInterval: query => query.state.data?.update_available
       && query.state.data.update_idle === false ? 30_000 : false,
-    staleTime: 0,
+    staleTime: surface === "settings" ? 30_000 : 0,
     retry: false,
   });
   const checking = !!id && version.isFetching;
@@ -143,7 +146,7 @@ function UpdatePrompt({ id, version, offer, error, surface }: {
       // Installation continues on the desktop even if this form closes. Only poll reads.
       for (;;) {
         const result = await cache.fetchQuery({
-          queryKey: qk.remoteOperation(operation_id), staleTime: 0, retry: 2,
+          queryKey: qk.remoteOperation(operation_id), staleTime: 0, retry: retryRemoteOperation,
           queryFn: () => api.remoteConnectionOperation(operation_id),
         });
         if (result.done) {

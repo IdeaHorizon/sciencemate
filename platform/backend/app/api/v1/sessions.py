@@ -5,6 +5,7 @@ import logging
 import shutil
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from fastapi import (
     APIRouter,
@@ -39,6 +40,7 @@ from app.schemas.session import (
     SessionForkRequest,
     SessionInterruptRequest,
     SessionMessagesOut,
+    SessionNavigationListOut,
     SessionOut,
     SessionPauseRecovery,
     SessionUpdate,
@@ -65,6 +67,7 @@ from app.services.sessions import (
     require_capability,
     resume_stale_session,
     session_is_empty,
+    session_navigation,
     session_response,
     set_session_model_backend,
 )
@@ -187,13 +190,14 @@ def _too_large_detail(size_bytes: int, max_bytes: int, lang: Language) -> dict:
     }
 
 
-@router.get("/{project_id}/sessions", response_model=list[SessionOut])
+@router.get("/{project_id}/sessions", response_model=list[SessionOut] | SessionNavigationListOut)
 async def list_sessions(
     project_id: str,
     include_archived: bool = Query(default=False, alias="includeArchived"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[dict]:
+    view: Literal["full", "navigation"] = "full",
+) -> list[dict] | dict:
     project = await require_capability(db, user, project_id, "view_session")
     query = select(SessionProjection).where(SessionProjection.project_id == project_id)
     if not include_archived:
@@ -201,6 +205,8 @@ async def list_sessions(
     sessions = list(
         (await db.execute(query.order_by(SessionProjection.updated_at.desc()))).scalars().all()
     )
+    if view == "navigation":
+        return {"items": await session_navigation(db, user=user, project=project, sessions=sessions)}
     return [
         await session_response(db, user=user, project=project, session=item) for item in sessions
     ]
@@ -400,40 +406,72 @@ async def delete_empty_session(
     return Response(status_code=204)
 
 
-@router.get("/{project_id}/sessions/{session_id}/messages", response_model=SessionMessagesOut)
+@router.get(
+    "/{project_id}/sessions/{session_id}/messages",
+    response_model=SessionMessagesOut,
+    response_model_exclude_unset=True,
+)
 async def session_messages(
     project_id: str,
     session_id: str,
     after_sequence: int = Query(default=0, ge=0, alias="afterSequence"),
     limit: int = Query(default=200, ge=1, le=500),
+    latest: bool = False,
+    before_sequence: int | None = Query(default=None, ge=1, alias="beforeSequence"),
+    watch: list[str] | None = Query(default=None, max_length=64),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     await get_session(db, user, project_id, session_id)
-    items = list(
-        (
-            await db.execute(
-                select(SessionMessage)
+    backwards = latest or before_sequence is not None
+    query = select(SessionMessage).where(
+        SessionMessage.session_id == session_id,
+        SessionMessage.sequence > after_sequence,
+    )
+    if before_sequence is not None:
+        query = query.where(SessionMessage.sequence < before_sequence)
+    order = SessionMessage.sequence.desc() if backwards else SessionMessage.sequence
+    items = list((await db.scalars(query.order_by(order).limit(limit + int(backwards)))).all())
+    extras = {}
+    pending = []
+    if backwards:
+        extras["hasOlder"] = len(items) > limit
+        items = items[:limit][::-1]
+        # A queued input can predate the visible transcript. It must still be
+        # available for withdrawal, but must not move either pagination cursor.
+        if latest and extras["hasOlder"]:
+            pending = list((await db.scalars(
+                turn_inputs.pending_inputs(session_id)
+                .with_only_columns(SessionMessage)
                 .where(
                     SessionMessage.session_id == session_id,
-                    SessionMessage.sequence > after_sequence,
+                    SessionMessage.sequence < items[0].sequence,
                 )
-                .order_by(SessionMessage.sequence)
-                .limit(limit)
+            )).all())
+
+    # Promotions can change both status and sequence. A forward cursor alone
+    # cannot observe withdrawal or delivery. Never echo old message bodies here.
+    watched = []
+    if watch:
+        watched = (await db.execute(
+            select(SessionMessage.id, SessionMessage.command_id, SessionMessage.sequence, SessionMessage.run_id)
+            .where(
+                SessionMessage.session_id == session_id,
+                SessionMessage.role == "user",
+                SessionMessage.command_id.in_(watch),
             )
-        )
-        .scalars()
-        .all()
-    )
-    actor_ids = {item.actor_user_id for item in items if item.actor_user_id}
+        )).all()
+    visible = [*items, *pending]
+    actor_ids = {item.actor_user_id for item in visible if item.actor_user_id}
     actors = {
         actor.id: actor
         for actor in (await db.execute(select(User).where(User.id.in_(actor_ids)))).scalars().all()
     }
-    command_ids = {item.command_id for item in items if item.command_id and item.role == "user"}
+    command_ids = {item.command_id for item in visible if item.command_id and item.role == "user"}
+    command_ids.update(row.command_id for row in watched)
     statuses = await turn_inputs.message_statuses(db, session_id, command_ids)
     payload = []
-    for item in items:
+    for item in visible:
         actor = actors.get(item.actor_user_id)
         payload.append(
             {
@@ -451,7 +489,24 @@ async def session_messages(
                 "createdAt": item.created_at,
             }
         )
-    return {"items": payload, "nextAfterSequence": items[-1].sequence if items else after_sequence}
+    if pending:
+        extras["pendingItems"] = payload[len(items):]
+    if watch:
+        extras["updates"] = [
+            {
+                "id": row.id,
+                "commandId": row.command_id,
+                "sequence": row.sequence,
+                "runId": row.run_id,
+                "inputStatus": statuses.get(row.command_id),
+            }
+            for row in watched
+        ]
+    return {
+        "items": payload[:len(items)],
+        "nextAfterSequence": items[-1].sequence if items else after_sequence,
+        **extras,
+    }
 
 
 @router.get("/{project_id}/sessions/{session_id}/diagnostics")

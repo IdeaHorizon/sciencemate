@@ -54,6 +54,37 @@ def _record(root: Path, *, type: str, name: str, directory: str, content: str = 
     return rec["id"]
 
 
+def test_registered_outputs_read_the_ledger_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from core.artifact_delivery import SUBMISSION_FIELD, submission_receipt
+    from core.ledger import RecordStore
+
+    state = SimpleNamespace(node_type="analysis", run_id="run-1")
+    for index in range(5):
+        content = f"Analysis {index}"
+        meta = {"deliverable": True}
+        meta[SUBMISSION_FIELD] = submission_receipt(state, content, meta)
+        _record(tmp_path, type="analysis_report", name=f"report_{index}", directory="analysis",
+                content=content, metadata=meta, produced_by_node_type=state.node_type,
+                produced_by_run_id=state.run_id)
+    calls = []
+    original = RecordStore.rows
+
+    def count_rows(store):
+        calls.append(store.ledger_path)
+        return original(store)
+
+    monkeypatch.setattr(RecordStore, "rows", count_rows)
+    entries = catalog.build(tmp_path)
+    assert len(entries) == 5
+    assert all(e.delivery_basis == "registered" for e in entries)
+    assert len(calls) == 1
+    # Reusing a head must not skip the working file checks.
+    (tmp_path / entries[0].record_path).write_text("changed")
+    assert sum(e.delivery_basis == "stale_submission" for e in catalog.build(tmp_path)) == 1
+
+
 def _project(tmp_path: Path) -> Path:
     """一个够真的工作区：冻结的论文 + 它的 PDF、没冻的草稿、一堆框架内务。"""
     root = tmp_path / "wt"

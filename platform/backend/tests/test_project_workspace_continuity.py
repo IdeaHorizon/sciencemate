@@ -104,6 +104,47 @@ def test_save_and_publish_are_independent_revisions(repository):
     assert (Path(workspace.path) / "plan/plan.md").read_text() == "draft plan"
 
 
+def test_session_change_read_checks_status_once_and_does_not_cache_it(repository, monkeypatch):
+    from app.models.execution import SessionProjection
+    from app.services import project_repository, session_changes
+
+    workspace = attach(repository, "first")
+    session = SessionProjection(session_id="first", git_branch=workspace.branch)
+    monkeypatch.setattr(project_repository, "get_project_repository", lambda: repository)
+    calls = []
+    git = repository._git
+
+    def count(root, command, *args, **kwargs):
+        calls.append(command)
+        return git(root, command, *args, **kwargs)
+
+    monkeypatch.setattr(repository, "_git", count)
+    clean = session_changes._read_session_changes("p", session)
+    assert clean.worktree_clean and clean.changed_paths == ()
+    assert calls.count("status") == 1 and "diff" not in calls
+
+    saved = checkpoint(repository, "first", "draft")
+    (Path(workspace.path) / "plan/plan.md").write_text("pending edits")
+    calls.clear()
+    updated = session_changes._read_session_changes("p", session)
+    assert not updated.worktree_clean and updated.head_commit == saved.commit_sha
+    assert updated.changed_paths == ("plan/plan.md",) and not updated.has_conflicts
+    assert calls.count("status") == 1 and calls.count("diff") == 1
+
+
+def test_session_conflict_compares_the_observed_head_even_if_the_branch_moves(repository):
+    attach(repository, "first")
+    branch = repository.workspace_catalogue("p").create(source_id="primary", title="Alternative")
+    attach(repository, "alternate", branch["id"])
+    checkpoint(repository, "first", "main")
+    checkpoint(repository, "alternate", "different")
+    observed = repository.session_status("p", "alternate")
+    checkpoint(repository, "alternate", "main")
+    current = repository.session_status("p", "alternate")
+    assert repository.session_paths_and_conflicts(observed) == (["plan/plan.md"], ["plan/plan.md"])
+    assert repository.session_paths_and_conflicts(current) == (["plan/plan.md"], [])
+
+
 def legacy(repo, session, *, plan=None):
     root = repo.worktree_root / "p" / session
     root.parent.mkdir(parents=True, exist_ok=True)

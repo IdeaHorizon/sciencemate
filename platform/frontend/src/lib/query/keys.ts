@@ -35,18 +35,27 @@ export const qk = {
   visibleRuns: (limit = 4) => ["runs", "visible", limit] as const,
 
   // Canonical project Sessions + Revision staging
+  sidebar: (view: "titles" | "pending", user: string | undefined, ids: string[]) =>
+    ["sidebar", view, user, ids] as const,
+  sidebarPrefix: () => ["sidebar"] as const,
   sessionsPrefix: (projectId: string) => ["sessions", projectId] as const,
   sessions: (projectId: string, mode: string = "api") => ["sessions", projectId, mode] as const,
   session: (projectId: string, sessionId: string, mode: string = "api") =>
     ["sessions", projectId, sessionId, mode] as const,
   sessionMessages: (projectId: string, sessionId: string, mode: string = "api") =>
     ["sessions", projectId, sessionId, "messages", mode] as const,
+  sessionHistory: (projectId: string, sessionId: string, mode: string, before?: number | null) =>
+    ["sessions", projectId, sessionId, "messages", mode, "history", before] as const,
   sessionChangeSet: (projectId: string, sessionId: string) =>
     ["sessions", projectId, sessionId, "change-set"] as const,
   sessionConflicts: (projectId: string, sessionId: string) =>
     ["sessions", projectId, sessionId, "conflicts"] as const,
   /** 装着的是哪一版（侧栏底部）。不联网，一次会话里不会变 —— 更新会重启整个窗口。 */
   installedVersion: () => ["app", "installed-version"] as const,
+  updateChecks: () => ["app", "update"] as const,
+  updateStatus: (language: string) => [...qk.updateChecks(), language] as const,
+  developerSources: () => ["app", "developer-source"] as const,
+  developerSource: (language: string) => [...qk.developerSources(), language] as const,
   /** 这台机器上命令可以在哪里跑：本机 + 注册过的 WSL 发行版（`GET /execution-targets`）。 */
   executionTargets: () => ["app", "execution-targets"] as const,
   /** worker 起来时哪些持久化前提没成立 + 修复提案（会话顶部的环境条幅）。 */
@@ -62,7 +71,7 @@ export const qk = {
   /**
    * 这个会话的整棵文件树 —— **前缀**，不带层。
    *
-   * 树是一层一个 query（展开一层取一层），所以"刷新这棵树"要作用在所有层上。
+   * 附件和当前展开目录共用失效前缀，上传后都应刷新。
    * 前缀只在这里定义一次：失效那边自己拼一个数组的话，加一段就会静默失配 ——
    * 而失配的表现是"跑完一轮树不刷新"，没有任何报错。
    */
@@ -70,8 +79,10 @@ export const qk = {
     ["projects", projectId, "catalog", sessionId] as const,
   sessionProjectTreeRoot: (projectId: string, sessionId: string) =>
     ["sessions", projectId, sessionId, "project-tree"] as const,
-  sessionProjectTree: (projectId: string, sessionId: string, path = "") =>
-    [...qk.sessionProjectTreeRoot(projectId, sessionId), path] as const,
+  sessionMaterials: (projectId: string, sessionId: string) =>
+    [...qk.sessionProjectTreeRoot(projectId, sessionId), "materials"] as const,
+  sessionProjectTree: (projectId: string, sessionId: string, paths: readonly string[]) =>
+    [...qk.sessionProjectTreeRoot(projectId, sessionId), "levels", paths] as const,
   /**
    * 右栏打开的那个文件。**刻意不复用 projectFileTree 的 key**：树每 5 秒轮询
    * 一次（要显示 live changes），预览跟着轮询就是开着一份 PDF 每 5 秒重下一遍。

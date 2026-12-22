@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { qk } from "@/lib/query/keys";
-import { canReuseRemoteLogin, type RemoteServer, type RemoteServerInput } from "@/lib/remote-runtime";
+import { canReuseRemoteLogin, retryRemoteOperation, type RemoteServer, type RemoteServerInput } from "@/lib/remote-runtime";
 import { Button } from "@/shared/ui";
 import { useT } from "@/shared/i18n";
 import { pushError } from "@/stores/notification";
@@ -32,17 +32,21 @@ export function RemoteServerForm({ server, onDone, onCancel }: {
   });
   const operation = useQuery({
     queryKey: qk.remoteOperation(operationId),
-    queryFn: () => api.remoteConnectionOperation(operationId!),
+    queryFn: ({ signal }) => api.remoteConnectionOperation(operationId!, signal),
     enabled: !!operationId,
-    refetchInterval: (query) => query.state.data?.done ? false : 1000,
-    retry: false,
+    refetchInterval: (query) => query.state.status === "error" || query.state.data?.done ? false : 1000,
+    retry: retryRemoteOperation,
+    refetchOnReconnect: false,
   });
   const outcome = operation.data;
   const busy = start.isPending || (!!operationId && !outcome?.done && !operation.isError);
 
   useEffect(() => {
     if (outcome?.phase === "ready" && outcome.server) {
-      void cache.invalidateQueries({ queryKey: qk.remoteServers() });
+      void cache.invalidateQueries({ queryKey: qk.remoteServers(), exact: true });
+      void cache.invalidateQueries({ queryKey: qk.remoteVersion(outcome.server.id) });
+      void cache.invalidateQueries({ queryKey: qk.runtimeModels(outcome.server.id) });
+      void cache.invalidateQueries({ queryKey: qk.runtimeModelRoles(outcome.server.id) });
       void cache.invalidateQueries({ queryKey: qk.projects() });
       onDone(outcome.server);
     }

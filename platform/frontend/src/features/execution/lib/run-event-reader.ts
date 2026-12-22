@@ -26,6 +26,7 @@ export async function readCanonicalRunEventsAfter(
   runId: string,
   initialAfterSequence: number,
   signal?: AbortSignal,
+  pageSize = 200,
 ): Promise<ExecutionEvent[]> {
   if (!Number.isSafeInteger(initialAfterSequence) || initialAfterSequence < 0) {
     throw new ExecutionReadContractError("Run event cursor must be a non-negative integer");
@@ -39,7 +40,7 @@ export async function readCanonicalRunEventsAfter(
     // 结果我只接了首屏那一次，实时轮询那条路照旧不带，UI 上正在跑的那一轮
     // 一个子节点都看不到（2026-08-12 实测）。只有一个取值被走到的参数，
     // 唯一的作用是给"忘了传"留位置。
-    const page = await client.listSessionEvents(sessionId, afterSequence, 200, runId, true, signal);
+    const page = await client.listSessionEvents(sessionId, afterSequence, pageSize, runId, true, signal);
     signal?.throwIfAborted();
     // 契约照旧：读回来的每一条都必须属于这条 run。要子代时，"属于"扩到
     // 「它自己，或它派出去的直接子节点」—— 边界放宽了，但**仍然是边界**，
@@ -72,17 +73,13 @@ function eventSignature(event: ExecutionEvent) {
   return JSON.stringify(stableValue(event));
 }
 
-/** Merge at-least-once page/SSE delivery without hiding identity conflicts. */
-export function mergeCanonicalRunEvents(
-  current: readonly ExecutionEvent[],
-  incoming: readonly ExecutionEvent[],
-  sessionId: string,
-  runId: string,
-): ExecutionEvent[] {
+/** Apply the same scope, identity and duplicate rules to page and stream
+ * deliveries. Live subscriptions retain the index across individual events. */
+export function createRunEventIndex(sessionId: string, runId: string) {
   const bySequence = new Map<number, ExecutionEvent>();
   const byId = new Map<string, ExecutionEvent>();
 
-  for (const delivered of [...current, ...incoming]) {
+  const accept = (delivered: ExecutionEvent) => {
     const event = canonicalDispatchEvent(delivered);
     // 与读取端同一条边界：要子代时，"属于"扩到「它自己或它的直接子节点」，
     // 但仍然是**边界** —— 别人的 run 混进来照样要吵。
@@ -103,10 +100,24 @@ export function mergeCanonicalRunEvents(
         `Run event id ${event.id} has conflicting canonical content`,
       );
     }
-    bySequence.set(event.sequence, idOwner ?? event);
-    byId.set(event.id, idOwner ?? event);
-  }
+    if (idOwner) return undefined;
+    bySequence.set(event.sequence, event);
+    byId.set(event.id, event);
+    return event;
+  };
+  return { accept, bySequence };
+}
 
+/** Merge at-least-once page/SSE delivery without hiding identity conflicts. */
+export function mergeCanonicalRunEvents(
+  current: readonly ExecutionEvent[],
+  incoming: readonly ExecutionEvent[],
+  sessionId: string,
+  runId: string,
+): ExecutionEvent[] {
+  const { accept, bySequence } = createRunEventIndex(sessionId, runId);
+  for (const event of current) accept(event);
+  for (const event of incoming) accept(event);
   const merged = [...bySequence.values()].sort((left, right) => left.sequence - right.sequence);
   // Token/connection notifications must not create a new history projection.
   return current.length === merged.length && current.every((event, index) => event === merged[index])

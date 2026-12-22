@@ -31,7 +31,7 @@ test("记账判决由后端给，界面不拿路径形状猜", () => {
 
 test("记账是分区不是隐藏 —— 看不见的东西没法被审计", () => {
   assert.match(source, /bookkeeping\.length > 0/, "记账要照样列出来");
-  assert.match(source, /平台记账/, "要有明确的分区标题");
+  assert.match(source, /zh: "平台记录", en: "Platform records"/, "要有明确的分区标题");
 });
 
 test("计数说的是整个工作区，不是这次拿到了多少", () => {
