@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from shared.contrib.literature_identity import ARXIV_DOI, arxiv_reference, publication_id
+
 CATALOG_FILENAME = "literature_catalog.sqlite3"
 
 
@@ -84,6 +86,22 @@ def _connect(path: Path) -> sqlite3.Connection:
 
 
 
+def _catalog_key(record: dict[str, Any]) -> str:
+    # Cards already stored by URL must still find the original unabridged abstract.
+    # Only explicit identifiers take precedence over the historical URL key.
+    url = str(record.get("url") or "").strip()
+    if url and not any(record.get(k) for k in ("doi", "arxiv_id", "arxiv_url")):
+        return "url:" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
+    ref = arxiv_reference(record)
+    if ref.error:
+        return ""
+    if ref.version:
+        # Different archived versions may name the same journal publication.
+        # Separate their asset pointers without rewriting the DOI in metadata.
+        return ARXIV_DOI + ref.identifier
+    return publication_id(record)
+
+
 def upsert_papers(papers_root: str | Path, records: list[dict[str, Any]]) -> None:
     """Batch upsert paper indexes in one SQLite transaction.
 
@@ -94,12 +112,9 @@ def upsert_papers(papers_root: str | Path, records: list[dict[str, Any]]) -> Non
     path = catalog_path(papers_root)
     prepared = []
     for record in records:
-        doi = str(record.get("doi") or "").strip().lower()
+        doi = _catalog_key(record)
         if not doi:
-            url = str(record.get("url") or "").strip()
-            if not url:
-                continue
-            doi = "url:" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
+            continue
         image = record.get("image") if isinstance(record.get("image"), dict) else {}
         year = record.get("year")
         try: year = int(year) if year not in (None, "") else None
@@ -137,14 +152,9 @@ def upsert_papers(papers_root: str | Path, records: list[dict[str, Any]]) -> Non
 
 def upsert_paper(papers_root: str | Path, record: dict[str, Any]) -> None:
     """Register one per-paper index; safe to call repeatedly across runs."""
-    doi = str(record.get("doi") or "").strip().lower()
+    doi = _catalog_key(record)
     if not doi:
-        # RSS and some repository feeds have no DOI.  Use a deterministic URL
-        # key so they remain searchable without pretending a DOI exists.
-        url = str(record.get("url") or "").strip()
-        if not url:
-            return
-        doi = "url:" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:32]
+        return
     image = record.get("image") if isinstance(record.get("image"), dict) else {}
     year = record.get("year")
     try:

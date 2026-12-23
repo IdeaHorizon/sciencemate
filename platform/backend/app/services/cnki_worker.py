@@ -10,7 +10,9 @@ from datetime import timedelta
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
+import httpx
 from sqlalchemy import select
+from websockets.exceptions import ConnectionClosed
 
 from app.config import settings, the_data_root
 from app.database import get_session_factory
@@ -21,14 +23,22 @@ from app.services import cnki as store
 from app.services.cnki_browser import Browser, CollectionError
 
 logger = logging.getLogger(__name__)
+RETRY_WINDOW_SECONDS = 60
+LOCAL_INTERRUPTS = {"browser_connect_failed", "browser_disconnected", "browser_command_failed"}
+VERIFICATION_CODES = {"waiting_for_verification", "verification_result_pending", "search_http_417"}
 MESSAGES = {
     "waiting_for_verification": "知网要求人工验证，平台已保留进度；请在运行平台的电脑上完成知网验证（远程部署请联系管理员），之后点击“重试知网”。",
     "rate_limited": "知网暂时限制请求，已保留进度，可稍后点击“重试知网”。",
     "access_denied": "知网拒绝当前访问（HTTP 403），已暂停该会话的检索和摘要请求；已取得的题录仍可使用。可在运行平台的电脑上检查知网访问，再点击“重试知网”。",
-    "session_paused": "知网会话因上次 HTTP 403 暂停，当前请求未发送到知网；这不代表知网刚刚再次拒绝。已取得的题录仍可使用，稍后重新搜索或点击“重试知网”可检查恢复情况。",
+    "session_paused": "知网会话已暂停，本次请求尚未发出。已获取的文献会保留，请稍后点击“重试知网”。",
+    "unconfirmed_denial": "知网检索中断，未收到明确的 HTTP 状态码。已保留进度，请检查采集窗口后点击“重试知网”。",
     "virtual_display_unavailable": "后台浏览器需要虚拟桌面组件，请管理员安装 Xvfb 与 xvfb-run。",
     "browser_not_installed": "采集服务器未找到 Chrome 或 Edge，请联系管理员。",
-    "browser_start_failed": "知网采集浏览器启动失败，请管理员检查浏览器运行环境。",
+    "browser_start_failed": "知网采集浏览器未能启动或已提前退出。请确认 Chrome 或 Edge 可以打开，再点击“重试知网”。",
+    "browser_start_timeout": "知网采集浏览器启动超时。请稍后点击“重试知网”。",
+    "browser_connect_failed": "未能连接到知网采集浏览器。已保留进度，请点击“重试知网”重新连接。",
+    "browser_disconnected": "与知网采集浏览器的连接中断。已保留进度，请点击“重试知网”继续。",
+    "browser_command_failed": "知网采集浏览器未能完成页面操作。已保留进度，请检查窗口后点击“重试知网”。",
     "browser_profile_in_use": "旧知网采集资料仍被占用或无法移动，请关闭平台打开的采集浏览器后再重建会话；已获取的文献保留。",
     "browser_profile_backup_failed": "知网采集资料备份未完成，已停止重建会话；请检查本机资料目录的访问权限和可用空间。",
     "browser_activation_failed": "知网检索控件未能正常操作，已保留进度；请检查当前知网页面。",
@@ -72,13 +82,16 @@ class Collector:
         self.browser = browser
         self.task = None
         self._requested: set[str] = set()
-        self._keep_verification_window = False
+        self._verification_jobs: set[str] = set()
+        self._retry_wakeup: asyncio.Event | None = None
 
     def start(self, *job_ids: str):
         """Called only after committing a user request, including explicit retries."""
         if not settings.cnki_server_enabled or not job_ids:
             return
         self._requested.update(job_ids)
+        if self._retry_wakeup is not None:
+            self._retry_wakeup.set()
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self.run(), name="cnki-search")
             self.task.add_done_callback(self._finished)
@@ -98,9 +111,9 @@ class Collector:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
-        if self._keep_verification_window:
+        if self._verification_jobs:
             await self.browser.close()
-            self._keep_verification_window = False
+            self._verification_jobs.clear()
 
     async def claim(self, user_id=None, *, server_slots=1, job_ids=None):
         async with self.sessions.begin() as db:
@@ -125,17 +138,19 @@ class Collector:
                     return device, job
         return None
 
-    async def report(self, device, task, state="working", detail="", *, metrics=None, code=None):
+    async def report(self, device, task, state="working", detail="", *, metrics=None, code=None,
+                     http_status=None, endpoint=None):
         async with self.sessions.begin() as db:
             await store.lock_user(db, device.user_id)
             job = await store.leased_job(db, device, task["id"], task["lease"])
             job.last_report_at, job.last_report = store.now(), {"state":state, "detail":detail}
             if code:
-                job.last_report = {**job.last_report, "code": code}
+                job.last_report = {**job.last_report, "code": code,
+                                   "http_status": http_status, "endpoint": endpoint}
             job.lease_until = store.now()+timedelta(seconds=90) if state=="working" else store.now()
             if metrics:
                 job.checkpoint = {**job.checkpoint, **metrics}
-            if state == "paused" and code in {"access_denied", "session_paused"}:
+            if state == "paused" and code == "access_denied" and http_status == 403:
                 await store.request_session_reset(db, device.user_id, {job.id}, automatic=True)
 
     async def batch(self, device, task, **values):
@@ -171,7 +186,9 @@ class Collector:
                 if title == row["title"] and len(detail.get("abstract", "")) > len(paper.get("abstract", "")):
                     paper.update(abstract=detail["abstract"], abstract_truncated=detail.get("abstract_truncated", False))
         except CollectionError as exc:
-            if str(exc) in {"waiting_for_verification", "rate_limited", "access_denied", "session_paused"}:
+            if str(exc) in LOCAL_INTERRUPTS or str(exc) in {
+                "waiting_for_verification", "rate_limited", "access_denied", "session_paused",
+            }:
                 raise
             # Retain the original index, never merge a different paper's export.
             # A bad export must not restart the browser or the whole query.
@@ -207,9 +224,15 @@ class Collector:
             await self.report(device, task, detail=f"中文题录已获取，正在读取知网摘要 {i+1}–{min(i+2,len(pending))}/{len(pending)} 篇")
             replies = await asyncio.gather(*(self.metadata(row, None) for row in pending[i:i+2]), return_exceptions=True)
             await self.batch(device, task, papers=[p for p in replies if isinstance(p,dict)], total=task["total"])
-            for result in replies:
-                if isinstance(result, BaseException):
-                    raise result
+            failures = [result for result in replies if isinstance(result, BaseException)]
+            if failures:
+                # gather returns input order. A paused sibling must not hide
+                # the actual response, or replace a pending human challenge.
+                raise max(failures, key=lambda exc: (
+                    isinstance(exc, asyncio.CancelledError),
+                    isinstance(exc, CollectionError) and str(exc) in VERIFICATION_CODES,
+                    isinstance(exc, CollectionError) and exc.http_status is not None,
+                ))
         async with self.sessions.begin() as db:
             await store.lock_user(db, device.user_id)
             job = await store.leased_job(db, device, task["id"], task["lease"])
@@ -297,20 +320,26 @@ class Collector:
             raise
         except Exception as exc:
             code = str(exc) if isinstance(exc, CollectionError) else type(exc).__name__
-            waiting = code in {"waiting_for_verification", "verification_result_pending", "search_http_417"}
-            state = "waiting_for_verification" if waiting else "paused" if code in {"access_denied", "session_paused", "result_type_mismatch"} else "error"
+            if isinstance(exc, httpx.TransportError):
+                code = "browser_connect_failed"
+            elif isinstance(exc, (ConnectionClosed, ConnectionError)):
+                code = "browser_disconnected"
+            http_status = exc.http_status if isinstance(exc, CollectionError) else None
+            endpoint = exc.endpoint if isinstance(exc, CollectionError) else None
+            if code == "access_denied" and http_status != 403:
+                code = "unconfirmed_denial"
+            waiting = code in VERIFICATION_CODES
+            state = "waiting_for_verification" if waiting else "paused" if code in {"access_denied", "unconfirmed_denial", "session_paused", "result_type_mismatch"} else "error"
             try:
                 await self.report(device, task, state, MESSAGES.get(code, "知网采集暂时失败，已保留进度，可稍后点击“重试知网”。"),
-                                  code=code,
+                                  code=code, http_status=http_status, endpoint=endpoint,
                                   metrics={f"{task.get('phase', 'index')}_seconds":round(time.monotonic()-started, 3),
                                            **({"resume_verification": True} if waiting and task.get("phase", "index") == "index" else {})})
             except Exception:
                 pass  # Cancelled/expired leases must not be overwritten.
-            logger.info("CNKI collection job=%s kind=%s phase=%s state=%s code=%s endpoint=%s http_status=%s",
+            logger.info("CNKI collection job=%s kind=%s phase=%s state=%s code=%s endpoint=%s http_status=%s cause=%s",
                         task["id"], task.get("document_kind"), task.get("phase", "index"), state, code,
-                        getattr(exc, "endpoint", None), getattr(exc, "http_status", None))
-            if code in {"browser_start_failed", "browser_start_timeout", "browser_command_failed", "ConnectionClosedError", "ConnectError"}:
-                await self.browser.close()
+                        endpoint, http_status, type(exc.__cause__ or exc).__name__)
         finally:
             pulse.cancel()
             await asyncio.gather(pulse, return_exceptions=True)
@@ -398,7 +427,8 @@ class Collector:
         self.browser = self.browser or Browser()
         active = {}
         scope: set[str] = set()
-        keep_window = False
+        waiting: set[str] = set()
+        close_reason = "worker_stopped"
         try:
             while True:
                 scope.update(self._requested)
@@ -432,12 +462,15 @@ class Collector:
                     continue
                 # No further pages/metadata to claim. A still-valid lease (e.g.
                 # after backend restart) may temporarily block an explicit request.
+                # A new trigger may only concern the journal tab. Check the
+                # sibling's outstanding challenge too, without claiming its job.
                 async with self.sessions() as db:
                     jobs = (await db.scalars(select(CnkiJob).join(User, User.id == CnkiJob.user_id).where(
-                        User.is_active.is_(True), CnkiJob.id.in_(scope), CnkiJob.enabled.is_(True), CnkiJob.recurring.is_(False),
+                        User.is_active.is_(True), CnkiJob.id.in_(scope | self._verification_jobs),
+                        CnkiJob.enabled.is_(True), CnkiJob.recurring.is_(False),
                         CnkiJob.last_completed_at.is_(None)))).all()
-                states = [store.job_state(job) for job in jobs
-                          if (job.checkpoint or {}).get("executor", "server") == "server"]
+                jobs = [job for job in jobs if (job.checkpoint or {}).get("executor", "server") == "server"]
+                states = [store.job_state(job) for job in jobs if job.id in scope]
                 if self._requested:
                     continue
                 if any(state in {"queued", "working"} for state in states):
@@ -445,7 +478,29 @@ class Collector:
                     continue
                 # Verification is manual: leave the challenge visible but stop
                 # polling. The search page's Retry submits the next wake-up.
-                keep_window = "waiting_for_verification" in states
+                owner = getattr(self.browser, "user_id", None)
+                waiting = {job.id for job in jobs if (not owner or job.user_id == owner)
+                           and store.job_state(job) == "waiting_for_verification"}
+                if waiting:
+                    logger.info("CNKI browser action=keep_open reason=verification jobs=%d", len(waiting))
+                    return
+                # Never close a tab while another category is still using the
+                # window. A visible, connected browser can be reused briefly on
+                # explicit retry. There is no polling or automatic resubmission.
+                if (getattr(self.browser, "can_wait_for_retry", False)
+                        and any((job.last_report or {}).get("code") in LOCAL_INTERRUPTS for job in jobs)):
+                    self._retry_wakeup = asyncio.Event()
+                    try:
+                        logger.info("CNKI browser action=wait_for_retry seconds=%s", RETRY_WINDOW_SECONDS)
+                        await asyncio.wait_for(self._retry_wakeup.wait(), RETRY_WINDOW_SECONDS)
+                    except TimeoutError:
+                        close_reason = "retry_window_expired"
+                        return
+                    finally:
+                        self._retry_wakeup = None
+                    scope.clear()
+                    continue
+                close_reason = "search_idle"
                 return
         finally:
             for _, work in active.values():
@@ -453,8 +508,9 @@ class Collector:
             await asyncio.gather(*(work for _, work in active.values()), return_exceptions=True)
             try:
                 if lock:
-                    self._keep_verification_window = keep_window
-                    if not keep_window:
+                    self._verification_jobs = waiting
+                    if not waiting:
+                        logger.info("CNKI browser action=close reason=%s", close_reason)
                         await self.browser.close()
             finally:
                 if lock:

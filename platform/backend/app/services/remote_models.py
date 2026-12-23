@@ -257,6 +257,8 @@ async def apply_desktop_defaults(db, user, bundle: DesktopModels) -> dict:
             row.provider, row.model, row.base_url = model.provider, model.model, model.base_url
             row.display_name = model.display_name
             row.roles = list(model.roles)
+            if old_identity != (row.provider, row.model, row.base_url):
+                row.catalog_window_tokens = None
             row.context_window_tokens = model.context_window_tokens
             key = model.api_key.get_secret_value() if model.api_key else None
             changed = (

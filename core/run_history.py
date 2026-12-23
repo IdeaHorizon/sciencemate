@@ -222,6 +222,10 @@ class RunRecord:
         后者与 QC 无关、RunRecord 也没有它的判据，所以照旧维持 —— 复核绝不
         变成"看不懂的降级就当没有"。
         """
+        # No missing *required* artifact is not proof that a truncated
+        # generation delivered an answer. Some evidence nodes have no mandatory file.
+        if self.failure_category == "output_limit":
+            return False
         if not self.was_evaluated:
             return False          # 没跑到评估 → 没有可复核的证据（撞 max_turns / 崩了）
         if self.failure_signals:

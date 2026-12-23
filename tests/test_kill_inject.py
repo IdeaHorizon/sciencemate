@@ -242,6 +242,52 @@ async def test_cancel_node_writes_kill_signal(tmp_path: Path):
     assert sig is not None
     assert sig["reason"] == "user said stop"
     assert sig["requested_by"].endswith(parent.run_id)
+    assert cancellation.signal_for(parent) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["self", "shared_execution", "ancestor", "sibling"])
+async def test_model_cannot_cancel_its_own_or_another_branch(tmp_path: Path, target):
+    actor = State.new(node_type="_orchestrator", base_dir=tmp_path / "actor")
+    actor.hook_state.update(autonomy_mode="continuous_research", continuous_loop=True)
+    # Standalone tool calls replace unstarted executions. Bind a live owner
+    # before composing the execution tree as the orchestrator does at runtime.
+    cancellation.begin(actor)
+    other = State.new(node_type="analysis", base_dir=tmp_path / "other")
+    if target == "self":
+        other = actor
+    elif target == "shared_execution":
+        other.parent_run_id = actor.run_id
+        other.execution = actor.execution
+    elif target == "ancestor":
+        actor.execution.attach(other.execution)
+    else:
+        root = cancellation.Execution()
+        actor.execution.attach(root)
+        other.execution.attach(root)
+    register_active(ActiveRunInfo(run_id=other.run_id, node_type=other.node_type, state=other))
+
+    result = await execute_tool("runtime_control", actor, action="cancel",
+                                child_run_id=other.run_id, reasoning="No further progress.")
+
+    assert result["status"] == "error"
+    assert cancellation.signal_for(actor) is None
+    assert cancellation.signal_for(other) is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_runtime_action_cannot_fall_through_to_cancel(tmp_path: Path):
+    from shared.tools.library.runtime_control import _runtime_control
+
+    parent = State.new(node_type="_orchestrator", base_dir=tmp_path / "parent")
+    child = State.new(node_type="analysis", base_dir=tmp_path / "child")
+    child.execution.attach(parent.execution)
+    register_active(ActiveRunInfo(run_id=child.run_id, node_type=child.node_type, state=child))
+    # Exercise the dispatcher itself, even if schema validation was already done.
+    result = await _runtime_control(state=parent, action="unknown", child_run_id=child.run_id,
+                                    reasoning="An obsolete action.")
+    assert result["status"] == "error"
+    assert cancellation.signal_for(child) is None
 
 
 @pytest.mark.asyncio

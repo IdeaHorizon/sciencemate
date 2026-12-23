@@ -153,7 +153,10 @@ async def test_model_sees_empty_result_reason_and_can_follow_adjacent_titles(pro
                     "function": {"name": names[len(results)], "arguments": json.dumps(args)}}
             return LLMResponse(content="", tool_calls=[call], finish_reason="tool_calls", usage={})
 
-    harness = NodeHarness(node_type="literature", max_turns=4, tools=names)
+    # Exercise structured pagination on a deployment with a 4 KiB page,
+    # independent of the default context window.
+    harness = NodeHarness(node_type="literature", max_context_tokens=16000,
+                          max_output_tokens=2048, max_turns=4, tools=names)
     run = await run_loop(harness, state, [], Reader())
     assert run.status == "completed"
     assert not state.hook_state.get(academic_tool.SEEN_KEY)
@@ -593,3 +596,31 @@ async def test_original_chinese_query_plan_does_not_claim_an_english_translation
     assert result["search_plan"][0]["zh"] == "颗粒沉降"
     assert result["search_plan"][0]["en"] == ""
     assert result["strategy_diagnostics"]["query_provenance"]["translation_performed"] is False
+
+
+@pytest.mark.asyncio
+async def test_only_a_survey_gets_one_writing_prompt_and_no_extra_queries(providers, tmp_path):
+    from core.state import State
+    from core.tool_request import ToolRequest
+
+    request = ToolRequest()
+    args = dict(query="particle sedimentation", topic="settling", include_cnki=False)
+    state = State.new("literature", tmp_path)
+    first = await request.execute("search_papers", state, args)
+    assert "引言" in first["survey_guidance"] and "方法" in first["survey_guidance"]
+    more = await request.execute("read_literature_candidates", state,
+                                 {"search_id": first["search_id"], "offset": first["next_offset"]})
+    assert more["papers"] and "survey_guidance" not in more
+    queries = len(providers.queries)
+    assert queries > 0
+    again = await request.execute("search_papers", state, args)
+    assert "survey_guidance" not in again
+    for mode in ("targeted_lookup", "method_lookup", "contradiction_check", "landscape"):
+        state = State.new("literature", tmp_path)
+        state.hook_state["_request_mode"] = mode
+        limited = dict(args, topic_search_limit=1) if mode == "landscape" else args
+        result = await request.execute("search_papers", state, limited)
+        assert "survey_guidance" not in result
+        assert result["candidate_count"] == first["candidate_count"]
+        assert [p["doi"] for p in result["papers"]] == [p["doi"] for p in first["papers"]]
+    assert len(providers.queries) == 6 * queries

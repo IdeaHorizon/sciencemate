@@ -75,6 +75,30 @@ def test_standard_copy_skips_author_page_and_direct_link(tmp_path, monkeypatch):
     assert title in result["text"]
 
 
+@pytest.mark.parametrize("extra", [{}, {"url": "https://journal.test/article"},
+                                   {"public_sources": ["https://author.test/preprint"]},
+                                   {"url": "https://journal.test/article", "pdf_url": "https://journal.test/p.pdf"}])
+@pytest.mark.parametrize("match", [False, True])
+def test_ordinary_pdf_checked_regardless_of_alternate_links(tmp_path, monkeypatch, extra, match):
+    target = "Wetting of small tubes"
+    path = tmp_path / "paper.pdf"
+    path.write_bytes(pdf_bytes(target if match else "Unrelated result", ""))
+    monkeypatch.setattr(scihub_fetcher, "_standard_full_text", lambda *a: {
+        "pdf_path": str(path), "source": "arxiv", "text": "unverified"})
+    attempts = []
+    def unavailable(url, **kwargs):
+        attempts.append(url)
+        return url, b"No document"
+    monkeypatch.setattr(public_copy, "fetch_public", unavailable)
+    result = scihub_fetcher.get_full_text(SimpleNamespace(title=target, **extra), str(tmp_path))
+    if match:
+        assert target in result["text"] and not attempts
+    else:
+        assert not result["text"] and not result["pdf_path"]
+        assert result["failure_reasons"]["arxiv"] == "title_mismatch"
+        assert bool(attempts) == bool(extra.get("public_sources") or extra.get("pdf_url"))
+
+
 @pytest.mark.parametrize("identifier", ["", "10.1234/another"])
 def test_unpaywall_record_can_confirm_omitted_but_not_conflicting_doi(tmp_path, monkeypatch, identifier):
     title, doi = "Independent study", "10.1234/primary"
@@ -191,7 +215,7 @@ async def test_followup_uses_known_doi_and_does_not_repeat_regular_lookup(tmp_pa
     title, doi = "Public followup", "10.1234/known"
     monkeypatch.setattr(archive, "paper_cache_dir", lambda: str(tmp_path))
     monkeypatch.setattr(archive, "_restore_original_metadata", lambda record: False)
-    monkeypatch.setattr(archive, "fetch_paper_image_url", lambda *args: {"status": "unavailable"})
+    monkeypatch.setattr(archive, "fetch_paper_image_url", lambda *args, **kw: {"status": "unavailable"})
     monkeypatch.setattr(archive, "extract_paper_image", lambda *a, **kw: {"status": "not_requested"})
     calls = []
 
@@ -419,7 +443,7 @@ async def test_author_landing_page_to_evidence_package(tmp_path, monkeypatch):
     monkeypatch.setattr(scihub_fetcher, "paper_cache_dir", lambda output_dir=None: output_dir or str(tmp_path))
     monkeypatch.setattr(archive_papers, "paper_cache_dir", lambda: str(tmp_path))
     monkeypatch.setattr(archive_papers, "_restore_original_metadata", lambda record: False)
-    monkeypatch.setattr(archive_papers, "fetch_paper_image_url", lambda *args: {"status": "unavailable"})
+    monkeypatch.setattr(archive_papers, "fetch_paper_image_url", lambda *args, **kw: {"status": "unavailable"})
     monkeypatch.setattr(archive_papers, "extract_paper_image", lambda *a, **kw: {"status": "not_requested"})
 
     async def metadata(*_):
@@ -554,7 +578,7 @@ async def test_followup_archive_keeps_checked_paper_and_survey(tmp_path, monkeyp
     pdf = tmp_path / _article_dir_name(paper) / "paper" / "author.pdf"
     pdf.parent.mkdir(parents=True)
     pdf.write_bytes(pdf_bytes(paper["title"], doi))
-    def collect(record, *args):
+    def collect(record, *args, **kwargs):
         if record["doi"] == doi:
             return dict(record, fulltext_status="downloaded", pdf_path=str(pdf),
                         reading_state="full_text_obtained")
@@ -605,3 +629,36 @@ async def test_find_passage_returns_page_and_offset_for_readback(tmp_path, monke
     assert len(saved["unresolved"]) == 1
     miss = await reading.read_page(state, index, 0, find="random seeds")
     assert miss["matches"] == [] and miss["next_page"] is None
+
+
+@pytest.mark.parametrize("problem,expected", [
+    ("no_title", "missing_target_title"), ("bad_pdf", "invalid_pdf"),
+    ("wrong_doi", "doi_not_confirmed_on_first_page"), ("no_parser", "pdf_parser_unavailable"),
+])
+def test_ordinary_failure_reports_specific_safe_reason(tmp_path, monkeypatch, problem, expected):
+    target = "Wetting fronts"
+    path = tmp_path / "from-cache.pdf"
+    path.write_bytes(b"corrupt" if problem == "bad_pdf" else pdf_bytes(target, "10.1234/other"))
+    monkeypatch.setattr(scihub_fetcher, "_standard_full_text", lambda *args: {
+        "source": "unpaywall", "pdf_path": str(path), "text": "unverified"})
+    if problem == "no_parser":
+        import sys
+        monkeypatch.setitem(sys.modules, "fitz", None)
+    p = SimpleNamespace(title="" if problem == "no_title" else target, doi="10.1234/target")
+    result = scihub_fetcher.get_full_text(p, str(tmp_path))
+    assert not result["pdf_path"] and not result["text"]
+    assert result["failure_reasons"]["unpaywall"] == expected
+
+
+def test_bad_standard_copy_does_not_hide_a_verified_alternative(tmp_path, monkeypatch):
+    target, doi = "Wetting fronts", "10.1234/target"
+    bad = tmp_path / "wrong.pdf"
+    bad.write_bytes(pdf_bytes("Different title", doi))
+    monkeypatch.setattr(scihub_fetcher, "_standard_full_text", lambda *args: {
+        "source": "unpaywall", "pdf_path": str(bad), "text": "unverified"})
+    monkeypatch.setattr(public_copy, "fetch_public", lambda url, **opts: (url, pdf_bytes(target, doi)))
+    p = SimpleNamespace(title=target, doi=doi, public_sources=["https://author.test/ok.pdf"])
+    result = scihub_fetcher.get_full_text(p, str(tmp_path))
+    assert result["source"] == "public_copy" and Path(result["pdf_path"]) != bad
+    assert result["failure_reasons"]["unpaywall"] == "title_mismatch"
+    assert target in result["text"] and "Different title" not in result["text"]

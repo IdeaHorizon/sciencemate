@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {collectChinese, collectChineseCategories, cnkiProgressLabel, limitCategories, mergeLiteratureResults, type SearchChannel} from './bilingual-search.ts';
+import {collectChinese, collectChineseCategories, cnkiNotice, cnkiProgressLabel, limitCategories, mergeLiteratureResults, type SearchChannel} from './bilingual-search.ts';
+import {say} from '../../../shared/i18n/language.ts';
 import type {LiteratureSearchResponse, LiteraturePaper} from '@/lib/api';
 import type {CnkiJob} from '../api/cnki';
 const paper = (title:string, source='crossref', extra={}) => ({title,year:2026,source,score:0,...extra} as LiteraturePaper);
@@ -206,6 +207,52 @@ test(`a waiting journal job cannot prevent theses from arriving or taking their 
  assert.deepEqual(visibleLabels,language==='zh'?Object.values(labels):['Chinese journals','Theses','Conference papers','Books','Other']);
 });
 }
+
+test('a browser error cannot hide the other categories waiting for verification',async()=>{
+ let latest:SearchChannel={state:'queued',detail:''};
+ await collectChineseCategories(plan,{status:async()=>({collector}),
+  create:async(_q,_limit,kind)=>{
+   if (kind==='journal') return {...job('error'),error_code:'browser_start_failed',detail:'采集浏览器未能启动。请点击“重试知网”。'};
+   if (kind==='thesis') return {...job('error',Array.from({length:11},(_,i)=>paper('文献'+i,'cnki',{publication_category:'学位论文'}))),
+     error_code:'browser_disconnected',detail:'与浏览器的连接中断。请点击“重试知网”。'};
+   return {...job('waiting_for_verification'),error_code:'waiting_for_verification',detail:'需要人工验证。验证后请点击“重试知网”。'};
+  },read:async()=>{throw Error('a blocked job cannot be polled');},sleep:async()=>{},active:()=>true,
+  update:s=>{latest=s;},
+ },'zh');
+ assert.equal(latest.state,'waiting_for_verification');
+ assert.equal(latest.resettable,false);
+ const text=cnkiNotice(latest,(phrase,fields)=>say(phrase,'zh',fields));
+ assert.match(text,/已获取 11 篇.*会议文章、书籍、其他.*人工验证.*中文期刊.*启动.*学位论文.*中断/);
+ assert.equal(text.match(/人工验证/g)?.length,1);
+ assert.equal(text.match(/重试知网/g)?.length,1);
+ assert.doesNotMatch(text,/403/);
+});
+
+test('confirmed denial in a different category cannot reset an active verification',async()=>{
+ let latest:SearchChannel={state:'queued',detail:''};
+ await collectChineseCategories(plan,{status:async()=>({collector}),
+  create:async(_q,_limit,kind)=>kind==='journal'
+    ? {...job('paused'),error_code:'access_denied',http_status:403,detail:'HTTP 403'}
+    : {...job('waiting_for_verification'),error_code:'waiting_for_verification',detail:'需要人工验证。'},
+  read:async()=>job('completed'),sleep:async()=>{},active:()=>true,update:s=>{latest=s;},
+ },'en');
+ const text=cnkiNotice(latest,(phrase,fields)=>say(phrase,'en',fields));
+ assert.equal(latest.resettable,false);
+ assert.match(text,/verification.*403/i);
+ assert.doesNotMatch(text,/人工验证/);
+});
+
+test('a paused session or an unconfirmed denial must not cause a profile reset on retry',async()=>{
+ for (const [code,status,expected] of [['session_paused',null,false],['access_denied',null,false],
+   ['access_denied',403,true],['access_denied',417,false]] as const) {
+  let latest:SearchChannel={state:'queued',detail:''};
+  await collectChineseCategories(plan,{status:async()=>({collector}),
+   create:async()=>({...job('paused'),error_code:code,http_status:status}),
+   read:async()=>job('completed'),sleep:async()=>{},active:()=>true,update:s=>{latest=s;},
+  },'zh');
+  assert.equal(latest.resettable,expected);
+ }
+});
 
 test('unavailable category collector ends as unavailable instead of perpetual searching',async()=>{
  let state='';

@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
+from functools import partial
+from time import time
 from typing import Any
 
-from core.remote_resources import call
+from core.remote_resources import (
+    ACTIVE_STATES,
+    TERMINAL_STATES,
+    call,
+    matches_submission,
+    submission_id,
+)
+from core.research_isolation import active, held_names
 from core.tool_registry import ToolDefinition, register_tool
 
 
@@ -23,11 +33,63 @@ async def resource(state, action: str, **params: Any):
     return await call(state, action, **params)
 
 
+def _exec_key(state, tool_call_id, anchor):
+    # A provider can reuse a call ID. Only its host-recorded dispatch anchor
+    # distinguishes two otherwise identical commands in the same run.
+    if not tool_call_id or not anchor:
+        return None
+    identity = ("remote_exec", state.project_id, state.run_id, tool_call_id, anchor)
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _uncertain(result):
+    return (
+        result.get("retryable") is True
+        or result.get("status") == "unknown"
+        or result.get("outcome") == "unknown"
+        or result.get("state") in ("unknown", "lost")
+    )
+
+
+def _unconfirmed(resource_id):
+    return dict(
+        status="unknown", outcome="unknown", execution_outcome="unconfirmed",
+        error_code="unconfirmed_tool_outcome", do_not_resubmit=True, safe_to_retry=False,
+        resource_id=resource_id,
+        error="Remote outcome is unconfirmed. Verify the original without resubmitting.",
+    )
+
+
 async def remote_exec(state, resource_id: str, command: str, **params: Any):
-    return await call(state, "exec", resource_id=resource_id, command=command, **params)
+    if not active(state):
+        return await call(state, "exec", resource_id=resource_id, command=command, **params)
+    from core.approvals import current_operation
+
+    operation = current_operation(state) or {}
+    if operation.get("tool") == "remote_exec" and not params.get("idempotency_key"):
+        key = _exec_key(state, operation.get("tool_call_id"), operation.get("dispatch_anchor"))
+        if key:
+            params["idempotency_key"] = key
+    # The supervisor defaults to 60 seconds for exec but a day for lookup.
+    params.setdefault("timeout", 60)
+    result = await call(state, "exec", resource_id=resource_id, command=command, **params)
+    if _uncertain(result) or result.get("state") in ACTIVE_STATES:
+        return _unconfirmed(resource_id)
+    if (result.get("status") == "success" and params.get("idempotency_key")
+            and not matches_submission(state, resource_id, params, result)):
+        return _unconfirmed(resource_id)
+    return result
 
 
-_TERMINAL_REMOTE_STATES = frozenset({"completed", "failed", "cancelled", "timed_out"})
+_OBSERVATION_TIMEOUT_S = 5
+
+
+def _with_wait(result, resource_id):
+    if result.get("state") in ACTIVE_STATES:
+        result["next_action"] = dict(
+            tool="remote_job", action="wait", resource_id=resource_id, job_id=result["job_id"]
+        )
+    return result
 
 
 async def remote_job(state, action: str, resource_id: str, **params: Any):
@@ -45,13 +107,26 @@ async def remote_job(state, action: str, resource_id: str, **params: Any):
             poll_interval_s=params.get("poll_interval_s"),
             max_wait_s=params.get("max_wait_s"),
         )
-        if waited.get("state") in _TERMINAL_REMOTE_STATES:
+        if waited.get("state") in TERMINAL_STATES:
             _resource_budget.release(state, job_key=f"remote:{resource_id}:{params['job_id']}")
         return waited
     submit_budget_key = None
+    researching = action == "submit" and active(state)
     if action == "submit":
-        raw_key = str(params.get("idempotency_key") or "").strip()
-        submit_budget_key = f"remote:{resource_id}:{raw_key}" if raw_key else f"remote:{resource_id}:{hashlib.sha256(json.dumps(params, sort_keys=True, default=str).encode()).hexdigest()[:16]}"
+        if researching:
+            raw_key = submission_id(resource_id, params)
+            command = params.get("command")
+            if not raw_key or not isinstance(command, str) or not command.strip():
+                return dict(status="error", executed=False,
+                            error="submit requires command and idempotency_key")
+        else:
+            raw_key = str(params.get("idempotency_key") or "").strip()
+            if not raw_key:
+                encoded = json.dumps(params, sort_keys=True, default=str).encode()
+                raw_key = hashlib.sha256(encoded).hexdigest()[:16]
+        submit_budget_key = f"remote:{resource_id}:{raw_key}"
+        usage = _resource_budget.usage(state) if researching else None
+        already_reserved = submit_budget_key in (usage or {}).get("active_job_keys", ())
         timeout_s = float(params.get("timeout_s") or params.get("timeout") or 0)
         exhausted = _resource_budget.reserve(
             state,
@@ -66,12 +141,22 @@ async def remote_job(state, action: str, resource_id: str, **params: Any):
     result = await call(
         state, "jobs" if action == "list" else action, resource_id=resource_id, **params
     )
+    cancel = action == "cancel"
+    if researching or (cancel and active(state)):
+        if (_uncertain(result)
+                or (cancel and result.get("state") in ACTIVE_STATES)
+                or (result.get("status") == "success"
+                    and not matches_submission(state, resource_id, params, result, cancel=cancel))):
+            # A lost ACK can follow a real launch. Keep its reservation until
+            # the original remote identity has been positively reconciled.
+            return _unconfirmed(resource_id)
     if action == "submit" and submit_budget_key:
         if result.get("status") != "success":
-            _resource_budget.release(state, job_key=submit_budget_key, aborted=True)
+            if not already_reserved:
+                _resource_budget.release(state, job_key=submit_budget_key, aborted=True)
         else:
             job_id = result.get("job_id")
-            if result.get("state") in _TERMINAL_REMOTE_STATES:
+            if result.get("state") in TERMINAL_STATES:
                 _resource_budget.release(state, job_key=submit_budget_key)
             elif job_id:
                 canonical_key = f"remote:{resource_id}:{job_id}"
@@ -86,13 +171,9 @@ async def remote_job(state, action: str, resource_id: str, **params: Any):
                         disk_bytes=int(params.get("disk_bytes") or 0),
                         source="remote_job.submit",
                     )
-    elif action in ("status", "cancel") and result.get("state") in _TERMINAL_REMOTE_STATES:
+    elif action in ("status", "cancel") and result.get("state") in TERMINAL_STATES:
         _resource_budget.release(state, job_key=f"remote:{resource_id}:{params['job_id']}")
-    if action in ("submit", "status") and result.get("state") in ("launching", "running"):
-        result["next_action"] = dict(
-            tool="remote_job", action="wait", resource_id=resource_id, job_id=result["job_id"]
-        )
-    return result
+    return _with_wait(result, resource_id) if action in ("submit", "status") else result
 
 
 async def remote_file(
@@ -119,8 +200,15 @@ async def remote_file(
         if action == "upload":
             if local.stat().st_size > 8 * 1024 * 1024:
                 raise ValueError("File exceeds 8 MiB transfer limit")
-            request["content_base64"] = base64.b64encode(local.read_bytes()).decode()
+            uploaded = local.read_bytes()
+            request["content_base64"] = base64.b64encode(uploaded).decode()
         result = await call(state, "put" if action == "upload" else "get", **request)
+        if action == "upload" and active(state):
+            if _uncertain(result) or (result.get("status") == "success"
+                    and result.get("sha256") != hashlib.sha256(uploaded).hexdigest()):
+                # put has no durable operation handle. A later matching file
+                # cannot prove the original writer has finished.
+                return _unconfirmed(resource_id)
         if result["status"] != "success":
             return result
         if action == "download":
@@ -134,15 +222,69 @@ async def remote_file(
         return dict(status="error", error=str(exc))
 
 
-def _can_reconcile_job(arguments, *, state=None, tool_call_id=None):
-    # The existing SSH owner derives job_id and rejects request-digest conflicts.
-    # Core never derives an ID or invents a new key for this recovery.
-    return (
-        arguments.get("action") == "submit"
-        and isinstance(arguments.get("idempotency_key"), str)
-        and bool(arguments["idempotency_key"].strip())
-        and bool(arguments.get("resource_id"))
-    )
+async def _recover_remote(tool, arguments, *, state, tool_call_id):
+    from core import research_deadline, resource_budget
+
+    resource_id = arguments.get("resource_id")
+    action = "exec" if tool == "remote_exec" else arguments.get("action")
+    if action not in ("exec", "submit", "cancel") or not resource_id:
+        return None
+    if not active(state) and tool_call_id not in held_names(state):
+        # Preserve the ordinary adapter's idempotent submit policy.
+        return action == "submit" and bool(submission_id(resource_id, arguments))
+
+    cancel = action == "cancel"
+    if cancel:
+        if not arguments.get("job_id"):
+            return None
+        params = {"job_id": arguments["job_id"]}
+    else:
+        if not isinstance(arguments.get("command"), str) or not arguments["command"].strip():
+            return None
+        params = {key: arguments[key] for key in (
+            "command", "cwd", "timeout", "environment", "idempotency_key", "input_manifest_sha256",
+        ) if key in arguments}
+        if action == "exec":
+            anchor = getattr(state, "_tool_dispatches", {}).get(tool_call_id)
+            params.setdefault("idempotency_key", _exec_key(state, tool_call_id, anchor))
+            params.setdefault("timeout", 60)
+        if not submission_id(resource_id, params):
+            return None
+
+    # Failed observations must neither monopolize a research turn nor spin.
+    # Keep the next probe time on the same durable hold, never sleep in Core.
+    hold = getattr(state, "_research_holds", {}).get(tool_call_id)
+    if hold and hold.get("remote_probe_after", 0) > time():
+        return None
+    try:
+        async with research_deadline.wall_window(state), asyncio.timeout(_OBSERVATION_TIMEOUT_S):
+            result = await call(state, "status" if cancel else "lookup",
+                                resource_id=resource_id, **params)
+    except research_deadline.ResearchTimeExpired:
+        return None
+    except TimeoutError:
+        result = None
+    if (not result or not matches_submission(state, resource_id, params, result, cancel=cancel)
+            or (action != "submit" and result["state"] not in TERMINAL_STATES)):
+        if hold is not None:
+            # The read-only SSH transport may still be unwinding a timed-out probe.
+            minimum = 40 if result is None else 5
+            delay = min(300, max(minimum, 2 * hold.get("remote_probe_delay", 0)))
+            hold.update(remote_probe_delay=delay, remote_probe_after=time() + delay)
+        return None
+    if action != "exec" and result["state"] in TERMINAL_STATES:
+        resource_budget.release(state, job_key=f"remote:{resource_id}:{result['job_id']}")
+    # A recovered result enters the transcript directly. Do not import raw
+    # commands, environment variables or remote logs through this path.
+    receipt = {key: result[key] for key in (
+        "status", "project_id", "resource_id", "job_id", "request_digest", "input_manifest_sha256",
+        "state", "exit_code", "started_at", "finished_at", "analysis_eligible",
+    ) if key in result}
+    if action == "exec" and receipt["state"] != "succeeded":
+        receipt.update(status="error", error="The original remote command did not succeed.")
+    if cancel:
+        receipt["cancellation_confirmed"] = receipt["state"] == "cancelled"
+    return {"result": _with_wait(receipt, resource_id)}
 
 
 def _compact_job_result(content: str) -> str:
@@ -218,13 +360,14 @@ register(
     {**COMMAND, "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 300}},
     ["resource_id", "command"],
     remote_exec,
+    interrupted_recovery=partial(_recover_remote, "remote_exec"),
 )
 register(
     "remote_job",
     "受管 SSH 长任务：submit 启动后立即返回，可先提交多个独立任务；status 查询（含日志），"
-    "wait 将指定 job_id 的等待交给 Harness，终态后自动继续，不耗模型轮次；"
+    "wait 等待指定 job_id。持续科研定期交回仍在运行的作业状态，先做独立工作，再按原编号复查。"
     "等待已有任务用 wait，不要用 shell sleep/进程名轮询。list 列出持久任务，cancel 终止进程组。"
-    "submit 必须给稳定 idempotency_key，连接失败后复用同一个键或查询返回的 job_id，避免重复启动。"
+    "submit 必须给稳定 idempotency_key。持续科研遇到不确定回执会自动只读核查，禁止重复提交。"
     "任务由远端监督器守护，平台重启和 SSH 断线后仍可跟踪。timeout 为强制墙钟上限，默认一天。"
     "status=success 仅表示调用成功；作业完成与否看 state/exit_code。"
     "command 是 Bash 程序，管道按 Bash 规则返回状态；不要用 tail/head 装饰提交的计算命令，"
@@ -238,7 +381,8 @@ register(
             "type": "number",
             "exclusiveMinimum": 0,
             "description": (
-                "Optional observation budget. Omit to wait until terminal or diagnostic state."
+                "Optional observation budget. In continuous research, "
+                "a running job may return for a check-in."
             ),
         },
         "idempotency_key": S,
@@ -257,7 +401,7 @@ register(
     },
     ["action", "resource_id"],
     remote_job,
-    interrupted_recovery=_can_reconcile_job,
+    interrupted_recovery=partial(_recover_remote, "remote_job"),
     result_compactor=_compact_job_result,
     replayable_read=lambda arguments: arguments.get("action") in {"list", "status", "wait"},
 )

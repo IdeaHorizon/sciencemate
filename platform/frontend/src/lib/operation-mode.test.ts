@@ -38,3 +38,10 @@ test("the wildcard badge reflects the latest server config, including same-mode 
     assert.deepEqual(projectApproval(refreshed), { mode, wildcard: false });
   }
 });
+
+test("continuous research stays distinct from legacy blanket approval", () => {
+  assert.ok(OPERATION_MODES.includes("continuous_research"));
+  assert.deepEqual(projectApproval({
+    operation_mode: "continuous_research", autonomous_authorized_risk_classes: ["*"],
+  }), { mode: "continuous_research", wildcard: true });
+});

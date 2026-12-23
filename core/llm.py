@@ -29,6 +29,7 @@ import random
 import re
 import time
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
@@ -1071,6 +1072,28 @@ def model_request_identity(client) -> dict | None:
     return None
 
 
+@asynccontextmanager
+async def _research_generation(state, timeout):
+    """Bound a single admission + decode, never the duration of the project.
+
+    A saturated slot queue or a stream of endless token fragments can evade
+    HTTP read timeouts. Exit via the normal transient model failure channel.
+    """
+    from core.research_isolation import active
+
+    if not state or not active(state) or not timeout or timeout <= 0:
+        yield
+        return
+    guard = asyncio.timeout(4 * timeout)
+    try:
+        async with guard:
+            yield
+    except TimeoutError as exc:
+        if not guard.expired():
+            raise
+        state.append_transcript("research_generation_timeout", seconds=4 * timeout)
+        raise httpx.ReadTimeout("Model admission or generation did not complete") from exc
+
 
 class LLMClient:
     """OpenAI-compatible chat 接口的轻量 async 封装。
@@ -1252,18 +1275,31 @@ class LLMClient:
         timeout: float | None = None,        # v1.4: per-call override（NodeHarness.llm_timeout_s）
         max_retries: int | None = None,      # v2.x: per-call override（NodeHarness.llm_max_retries）
         _no_cache: bool = False,
+        require_action: bool = False,
     ) -> LLMResponse:
         from core import cancellation as _cancel
         _cancel.check("llm.chat")
         from core.research_deadline import model_window
-        async with model_window(_cancel.current_state()):
+        state = _cancel.current_state()
+        limit = timeout if timeout is not None else self.timeout
+        async with model_window(state), _research_generation(state, limit):
             request = await self.for_request()
-            return await request._chat_bound(
-                messages, tools=tools, max_tokens=max_tokens, temperature=temperature,
-                timeout=timeout, max_retries=max_retries, _no_cache=_no_cache)
+            options = dict(tools=tools, max_tokens=max_tokens, temperature=temperature,
+                           timeout=timeout, max_retries=max_retries, _no_cache=_no_cache or require_action)
+            if require_action and tools:
+                try:
+                    return await request._chat_bound(messages, **options, require_action=True)
+                except LLMHTTPError as exc:
+                    # Some OpenAI-compatible backends only accept auto. Retry
+                    # only a rejected generation request, never a tool effect.
+                    if exc.status not in {400, 422} or context_overflow_numbers(exc) is not None:
+                        raise
+                    log.info("Retrying the narrowed tool request without required tool choice")
+            return await request._chat_bound(messages, **options)
 
     async def _chat_bound(
         self, messages, *, tools, max_tokens, temperature, timeout, max_retries, _no_cache,
+        require_action=False,
     ) -> LLMResponse:
         from core import cancellation as _cancel
         _cancel.check("llm.chat")
@@ -1330,7 +1366,7 @@ class LLMClient:
         }
         if tools:
             payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+            payload["tool_choice"] = "required" if require_action else "auto"
         request_digest = hashlib.sha256(json.dumps(
             payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -1620,7 +1656,9 @@ class LLMClient:
                     line_iter = resp.aiter_lines().__aiter__()
                     last_data_at = time.monotonic()
                     while True:
-                        remaining = timeout - (time.monotonic() - last_data_at)
+                        remaining = (min(timeout, 2.0) if saw_terminal else timeout) - (time.monotonic() - last_data_at)
+                        if remaining <= 0 and saw_terminal:
+                            break
                         if remaining <= 0:
                             raise httpx.ReadTimeout("SSE stream stalled without data")
                         try:
@@ -1628,10 +1666,11 @@ class LLMClient:
                         except StopAsyncIteration:
                             break
                         except TimeoutError as exc:
+                            if saw_terminal:
+                                break
                             raise httpx.ReadTimeout("SSE stream stalled without data") from exc
                         if not line or not line.startswith("data:"):
                             continue
-                        last_data_at = time.monotonic()
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
                             saw_terminal = True
@@ -1640,21 +1679,31 @@ class LLMClient:
                             chunk = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+                        if not isinstance(chunk, dict):
+                            continue
                         if chunk.get("usage"):
                             usage = chunk["usage"]
                         if isinstance(chunk.get("model"), str):
                             response_model = chunk["model"]
                         choices = chunk.get("choices") or []
-                        if not choices:
+                        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                             continue
                         ch = choices[0]
                         if ch.get("finish_reason"):
+                            if not saw_terminal:
+                                last_data_at = time.monotonic()
                             saw_terminal = True
                             finish_reason = ch["finish_reason"]
                         delta = ch.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            continue
+                        # Empty data frames, metadata and keepalives can
+                        # continue indefinitely after a provider stops decoding.
                         if any(delta.get(key) for key in (
-                            "content", "reasoning_content", "reasoning", "tool_calls", "refusal",
-                        )):
+                            "content", "reasoning_content", "reasoning", "refusal",
+                        )) or any((tc.get("function") or {}).get(k)
+                                  for tc in delta.get("tool_calls") or () for k in ("name", "arguments")):
+                            last_data_at = time.monotonic()
                             if first_output_at is None:
                                 first_output_at = last_data_at
                             last_output_at = last_data_at

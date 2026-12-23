@@ -2,8 +2,11 @@
 
 日常路径：**收材料和模板 → 在副本里写 → 有缺图才派图 → 交 PDF 和源码**。主笔不自行画图。
 完整稿由 `_reviewer` 独立审读。附件、引用和排版由 Writing 返修；重大意见不等于需要重算。
-审读明确转交 Analysis、有证据反驳稿中论断，或本轮重大科学异议列明依据、影响及受影响的用途时，交 Analysis 核查。作者也能主动咨询。同一委托、问题及证据版本可复用已核实的答复。
-需等图时，在原位置放 `\WritingFigurePending{fig:key}`，图题和 `\label{fig:key}` 单写。
+读表、计算比例和比较方案由主笔完成。关键结果需要运行代码复算，或用户明确要求独立复核时，主笔可以咨询 Analysis。
+只改稿就按已有证据写清结论和局限。获准继续研究时，若两种解释会改变论文结论或贡献，说明哪项比较能区分它们，再请 Analysis 核查。已有核查能回答的，不重复派单。
+审读明确转交 Analysis、有证据反驳稿中论断，或本轮重大科学异议列明依据、影响及受影响的用途时，系统会交给 Analysis 核查。同一委托、问题和证据版本可复用已核实的答复。
+只交含图位的源码，用标准 LaTeX 图题、标签和文本占位，不用缺失图文件或预览专用命令。
+需等图时，在原位置暂放 `\WritingFigurePending{fig:key}`，图题和 `\label{fig:key}` 单写。
 `request_figures` 可以直接接收上传原表的 `source_paths`。上传模板里的示例文章不是待图稿：主笔先写正文，再发布或复用阅读版、派图。用户上传的是已有成稿时，用 `source_role="manuscript"` 保留原文。
 只看预览用 `publish_reading_preview`；只请求图或源码可指定 `reading_language="none"`。阅读版在副本中略去标准插图，不改原稿、不触发正式交稿；
 模板自绘图形不保证被隐藏。需要 PDF 的完整稿，若初稿因尚未回图编不过，也会在首轮科学审读前尝试出阅读版。成功后在 GUI「成果 → 过程文件」打开 `reading-preview.pdf`；它不是被审的正式 PDF，回图后另交完整版本。
@@ -38,11 +41,11 @@ ZIP、PDF 和编译设置不用再编。只有源码或验证失败不能说 PDF
 通用的连续重复读取保护仍独立生效。日志可查 `revision_source_observed`、`revision_milestone_observed`
 和 `revision_progress_review`，记录中不额外保存稿件正文。
 
-上传的 LaTeX 工程可以显式选 `source_role="template"` 或 `source_role="manuscript"`。
-已有正文、等图时可用 `publish_reading_preview` 保存一份阅读 PDF，并在
-`request_figures` 的请求项中填 `source_paths` 把原表交给图表服务。最终交齐 PDF 和源码时，
-`submit_manuscript(verified_pdf=true)` 从实际交付 ZIP 独立重编，逐页核对后登记验证结果。
-重编结果、科学审读和页面核查各自记录。
+改稿先用 `configure_manuscript_project` 选原件。独立的 `.tex` 只复制这一个文件；带图、
+参考文献或分节文件就传完整目录或 ZIP。返回的 `editing_sources` 是所选入口下方法和结果的
+短摘录，可能不完整；术语按原文定义，结论回到数据核对。建议从关键比较写起，最后核对摘要。
+新稿写进 `prepare_manuscript_format` 返回的 `section_paths`，不是 `paper/` 根目录。
+内部保存交付快照时，长路径用短名并记录对应关系，交付 ZIP 内的文件名和引用保持不变。
 
 旧体裁 `sci_article_en`、`nature_article`、`sci_article_zh`、`project_summary` 保留兼容。
 语言、研究指导、章节组织、目标期刊/类型/阶段与实际模板资源分别选择。旧名称不认证期刊合规。
@@ -55,7 +58,11 @@ PLOS、TMLR 八组资源。`prepare_manuscript_format` 在新目录安装完整�
 不覆盖已有工程，明确改投才另建目标版本并由作者迁移全文。资源的下载日期、来源、原字节及
 上游 docstrip 派生记录保留，样例作者/数据/参考文献不植入稿件。官方资源实施代码不挤入
 论文正文预览；全工程依旧保存并绑定，未知或改过的宏源不能借用原版身份。
-自建英文 Elsevier 预印本使用 TeX 的 `lmodern` 字体包，让正文和连字可搜索、可复制。上传的模板沿用原字体。
+已选版式跟随工程目录和入口文件。换稿不沿用上一稿的版式；切回原入口时可继续使用原记录。
+新稿把正文写到返回的 `section_paths`。例如 Elsevier 双栏传 `format_id="elsevier", columns=2`，
+默认用 5p；指定 3p 双栏再传 `journal_option="3p"`。录用稿明确选 1p、3p 或 5p。
+版式冲突或不认识期刊时，按 `needs_selection` 提示核实，不替作者换版。只写工作稿可明确选
+`format_id="generic", stage="working"`。Elsevier 新建工程用 lmodern，上传的工程沿用原字体。
 这表示资源可用，不代表八组具体期刊均完成生产写作验收。Word 原生路线仍单独验证，
 不能把 LaTeX 或 reference-doc 转换成功称为任意 Word 模板支持。
 

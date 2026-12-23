@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from weakref import WeakValueDictionary
 
-from core import remote_resources
+from core import remote_resources, research_isolation
 from core.secrets import is_sensitive_path
 from core.side_effect_contract import promised_read_only
 from shared.lib import dangerous_commands
@@ -216,6 +216,55 @@ async def _submission(state: Any, action: str, intent: dict) -> dict:
     )
 
 
+async def recover_submission(state: Any, dispatch: dict, resource_id: str | None) -> dict | None:
+    """Authenticate the original launch. Do not start, cancel or collect a job."""
+    rows = ledger.open_ledger(state).records()
+    markers = [row for row in rows if row.get("kind") == "submission_attempted"
+               and row.get("scheduler") == SCHEDULER and row.get("original_dispatch") == dispatch]
+    if len(markers) != 1 or not resource_id:
+        return None
+    nonce = markers[0]["nonce"]
+    intent, _ = _intent_for(state, nonce, nonce) or (None, [])
+    if not intent or intent["ssh_request"]["resource_id"] != resource_id:
+        return None
+    # Project Resources lookup authenticates the stored command, cwd, timeout
+    # and input manifest under the original key. It never starts an absent job.
+    try:
+        async with asyncio.timeout(5):
+            resources = (await discover(state, resource_id))["project_resources"]
+            if len(resources) != 1 or resources[0]["binding_sha256"] != intent.get("resource_binding_sha256"):
+                return None
+            result = await _submission(state, "lookup", intent)
+    except TimeoutError:
+        return None
+    params = {"idempotency_key": nonce, "input_manifest_sha256": intent["ssh_request"].get("input_manifest_sha256")}
+    if not remote_resources.matches_submission(state, resource_id, params, result):
+        return None
+    if not _bind(state, intent, result):
+        return None
+    return {"scheduler": SCHEDULER, "resource_id": resource_id,
+            "submission_nonce": nonce, "job_id": result["job_id"]}
+
+
+def _project_output_path(request: dict, observed_path: str) -> str:
+    """Use Core's project-relative coordinates, not a redacted absolute prefix.
+
+    The frozen snapshot already validated the exact output selection. Match
+    only one original declared output under this intent's own job directory;
+    never reverse redaction, guess an account home, or fetch an undeclared file.
+    """
+    path = PurePosixPath(observed_path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("invalid frozen SSH output path")
+    cwd = _relative(request["cwd"], directory=True)
+    matches = [str(PurePosixPath(cwd) / _relative(name))
+               for name in request["output_paths"]
+               if path.as_posix().endswith("/" + str(PurePosixPath(cwd) / _relative(name)))]
+    if len(matches) != 1:
+        raise ValueError("frozen SSH file does not match one declared job output")
+    return matches[0]
+
+
 async def _collect(state: Any, terminal: dict, request: dict, max_bytes: int) -> dict:
     observation = slurm_files._frozen_observation(terminal)
     report: dict[str, Any] = {"status": "complete", "files": [], "unavailable": []}
@@ -236,7 +285,8 @@ async def _collect(state: Any, terminal: dict, request: dict, max_bytes: int) ->
             local = root / (hashlib.sha256(path.encode()).hexdigest()[:24] + "_" + suffix)
             if not local.exists() and not local.is_symlink():
                 received = await remote_resources.call(
-                    state, "get", resource_id=request["resource_id"], path=path
+                    state, "get", resource_id=request["resource_id"],
+                    path=_project_output_path(request, path),
                 )
                 if received.get("status") != "success":
                     raise OSError("SSH output transfer failed")
@@ -247,14 +297,18 @@ async def _collect(state: Any, terminal: dict, request: dict, max_bytes: int) ->
                     or received.get("sha256") != digest
                 ):
                     raise ValueError("download differs from the frozen job output")
-                with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
-                    temporary = Path(stream.name)
-                    try:
+                temporary = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
+                        temporary = Path(stream.name)
                         stream.write(data)
                         stream.flush()
                         os.fsync(stream.fileno())
-                        os.link(temporary, local)  # never overwrite an existing mirror
-                    finally:
+                    # Windows cannot remove an open NamedTemporaryFile. Close
+                    # the flushed object before linking/unlinking its name.
+                    os.link(temporary, local)  # never overwrite an existing mirror
+                finally:
+                    if temporary is not None:
                         temporary.unlink(missing_ok=True)
                 max_bytes -= size
             persistence.fsync_directory(root)
@@ -411,7 +465,7 @@ async def status(
     result = await _submission(state, "lookup", intent)
     if result.get("status") != "success" or not result.get("job_id"):
         bound = ledger.project_jobs(rows).get(intent["nonce"], {}).get("external_id")
-        return _unresolved(intent, can_replay=not bound)
+        return _unresolved(intent, can_replay=not bound and not research_isolation.active(state))
     if cancel_reason is not None and result.get("state") in _ACTIVE:
         if blocked := _remote_mutation_refusal(state):
             return blocked
@@ -774,6 +828,7 @@ async def _submit_intent(
             nonce=nonce,
             scheduler=SCHEDULER,
             output_baseline=baseline,
+            **rm._submission_dispatch(state),
         )
     except (OSError, ValueError, KeyError, TypeError, ledger.LedgerError) as exc:
         rows = led.records()
@@ -817,7 +872,7 @@ async def _launch(
                 )
             except (OSError, ledger.LedgerError):
                 pass  # The earlier attempted marker still keeps the effect open.
-        return _unresolved(intent, can_replay=not job.get("external_id"))
+        return _unresolved(intent, can_replay=not job.get("external_id") and not research_isolation.active(state))
     response = await _observe(state, intent, submitted, 256 * 1024**2)
     if foreground_wait_s and response.get("scheduler_phase") == "running":
         return await wait(state, response["job_id"], nonce, foreground_wait_s, None)

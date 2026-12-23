@@ -383,7 +383,7 @@ export class ApiClient {
       },
       save: (data: SaveModelBackendRequest, id?: string) => this.remoteRequest(serverId, id ? `/settings/model-backends/${encodeURIComponent(id)}` : "/settings/model-backends", { method: id ? "PUT" : "POST", body: JSON.stringify(data) }),
       remove: (id: string) => this.remoteRequest(serverId, `/settings/model-backends/${encodeURIComponent(id)}`, { method: "DELETE" }),
-      probe: (id: string) => this.remoteRequest(serverId, `/settings/model-backends/${encodeURIComponent(id)}/probe`, { method: "POST" }),
+      probe: (id: string) => this.remoteRequest<ModelProbe>(serverId, `/settings/model-backends/${encodeURIComponent(id)}/probe?inference=true`, { method: "POST" }),
       setEnabled: (id: string, is_enabled: boolean) => this.remoteRequest(serverId, `/settings/model-backends/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ is_enabled }) }),
       setConcurrency: (id: string, capacity: number | null) => this.setModelConcurrency(id, capacity, serverId),
       roles: async () => (await this.remoteRequest<{ roles: ModelRole[] }>(serverId, "/settings/model-roles")).roles,
@@ -1364,8 +1364,8 @@ export class ApiClient {
   }
 
   async probeModelBackend(id: string) {
-    return this.onThisMachine<ModelBackend & { probed_now: boolean; cooldown_seconds: number }>(
-      `/settings/model-backends/${encodeURIComponent(id)}/probe`,
+    return this.onThisMachine<ModelProbe>(
+      `/settings/model-backends/${encodeURIComponent(id)}/probe?inference=true`,
       { method: "POST" },
     );
   }
@@ -1599,9 +1599,12 @@ export interface CreateProjectRequest {
   home?: string;
 }
 
+export type StorageDrive = { drive: string; free_bytes: number | null; app_data: boolean };
+
 export type ProjectFolderListing = { available: false } | {
   available: true;
   default_parent: string;
+  drives?: StorageDrive[];
   path: string;
   parent: string | null;
   directories: { name: string; path: string }[];
@@ -2323,7 +2326,7 @@ export interface ComputeInventory {
     architecture: string;
     cpu: { status: ResourceHealth; logical_cores: number | null };
     memory: { status: ResourceHealth; total_bytes: number | null; available_bytes: number | null };
-    storage: { status: ResourceHealth; total_bytes: number | null; free_bytes: number | null };
+    storage: { drives?: StorageDrive[]; status: ResourceHealth; total_bytes: number | null; free_bytes: number | null };
     gpu: {
       status: ResourceHealth;
       count: number | null;
@@ -2856,6 +2859,16 @@ export interface ModelConcurrency {
   fallback: number;
 }
 
+export type ModelProbe = ModelBackend & {
+  probed_now: boolean;
+  cooldown_seconds: number;
+  inference_probe?: {
+    ok: boolean | null;
+    result: string;
+    guidance: Partial<Record<"zh" | "en", string>>;
+  } | null;
+};
+
 export interface ModelBackend {
   id: string;
   provider: string;
@@ -2864,12 +2877,15 @@ export interface ModelBackend {
   models?: string[];
   base_url: string | null;
   /**
-   * 这个模型能吃多少 token。决定摘要器何时压缩（阈值为窗口的 70%）。
+   * 模型窗口容量。运行时按当前节点的压缩阈值和输出预留计算预算。
    *
    * 可选：老后端 / legacy provider 列表不返这个字段。缺失与 null 同义 ——
    * 「没配，用平台默认」，不去猜一个数。
    */
   context_window_tokens?: number | null;
+  registered_window_tokens?: number | null;
+  catalog_window_tokens?: number | null;
+  effective_window_tokens?: number;
   concurrency?: ModelConcurrency;
   status: "ready" | "not_configured" | "unreachable" | "unknown" | string;
   is_default: boolean;

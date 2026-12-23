@@ -6,12 +6,15 @@ import type {
   TransientRunTokenGap,
 } from "./run-event-stream.ts";
 import { createRunEventIndex, mergeCanonicalRunEvents } from "./run-event-reader.ts";
+import { eventReadFailure, retryableEventRead, type EventReadFailure } from "./run-event-recovery.ts";
 
 export type RunEventRegistrySnapshot = {
   events: ExecutionEvent[];
   assistantDraft: string;
   assistantDraftIncomplete: boolean;
-  phase: "connecting" | "live" | "reconnecting" | "terminal" | "error";
+  phase: "connecting" | "live" | "reconnecting" | "polling" | "terminal" | "error";
+  lastStreamFailure?: EventReadFailure;
+  lastBackfillFailure?: EventReadFailure;
   error?: unknown;
   end?: CanonicalRunStreamEnd;
 };
@@ -34,6 +37,7 @@ export type RunEventRegistryOptions = {
   onTerminal: (end: CanonicalRunStreamEnd) => void | Promise<void>;
   maxReconnectAttempts?: number;
   waitBeforeReconnect?: (attempt: number, signal: AbortSignal) => Promise<void>;
+  waitBeforePoll?: (signal: AbortSignal) => Promise<void>;
 };
 
 type RegistryEntry = {
@@ -56,16 +60,26 @@ type RegistryEntry = {
   reconnectFailures: number;
 };
 
-function defaultReconnectDelay(attempt: number, signal: AbortSignal) {
-  const milliseconds = Math.min(4_000, 250 * (2 ** (attempt - 1)));
+function delay(milliseconds: number, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
-    const timeout = globalThis.setTimeout(resolve, milliseconds);
-    signal.addEventListener("abort", () => {
+    signal.throwIfAborted();
+    const timeout = globalThis.setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, milliseconds);
+    function abort() {
       globalThis.clearTimeout(timeout);
       reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-    }, { once: true });
+    }
+    signal.addEventListener("abort", abort, { once: true });
   });
 }
+
+function defaultReconnectDelay(attempt: number, signal: AbortSignal) {
+  return delay(Math.min(4_000, 250 * (2 ** (attempt - 1))), signal);
+}
+
+const defaultPollDelay = (signal: AbortSignal) => delay(5_000, signal);
 
 /**
  * App-lifetime registry for active durable Run subscriptions.
@@ -158,15 +172,8 @@ export class CanonicalRunEventRegistry {
     entry.listeners.add(listener);
     options.onEvents(entry.snapshot.events);
     listener(entry.snapshot);
-    const maximum = options.maxReconnectAttempts ?? 5;
-    if (
-      !entry.running
-      && entry.snapshot.phase !== "terminal"
-      && entry.reconnectFailures < maximum
-    ) {
-      entry.controller = new AbortController();
-      entry.running = true;
-      void this.follow(entry);
+    if (!entry.running && entry.snapshot.phase !== "terminal" && entry.snapshot.phase !== "error") {
+      this.start(entry);
     }
 
     const currentEntry = entry;
@@ -191,6 +198,20 @@ export class CanonicalRunEventRegistry {
 
   snapshot(key: string) {
     return this.entries.get(key)?.snapshot;
+  }
+
+  private start(entry: RegistryEntry) {
+    entry.controller = new AbortController();
+    entry.running = true;
+    void this.follow(entry);
+  }
+
+  retry(key: string) {
+    const entry = this.entries.get(key);
+    if (!entry?.listeners.size || !["error", "polling", "reconnecting"].includes(entry.snapshot.phase)) return;
+    this.pauseIdleEntry(entry, "run-event-reader-retry");
+    entry.reconnectFailures = 0;
+    this.start(entry);
   }
 
   hasRecentActivity(key: string) {
@@ -253,26 +274,64 @@ export class CanonicalRunEventRegistry {
     }
   }
 
+  // Keep one reader per run. After the fast reconnect budget, poll the
+  // durable log every 5s and probe the stream once per 30s. An empty page
+  // is a successful read, not evidence of either a failure or completion.
+  private async backfill(entry: RegistryEntry, signal: AbortSignal, polling: boolean) {
+    const { sessionId, runId, readFallback } = entry.options;
+    try {
+      const cursor = entry.snapshot.events.at(-1)?.sequence ?? 0;
+      const missed = await readFallback(cursor, signal);
+      if (signal.aborted) return;
+      const current = entry.snapshot.events;
+      const events = missed.length ? mergeCanonicalRunEvents(current, missed, sessionId, runId) : current;
+      if (events !== current) entry.index = undefined;
+      this.publish(entry, {
+        ...entry.snapshot, events, phase: polling ? "polling" : "reconnecting", error: undefined,
+      });
+    } catch (error) {
+      if (signal.aborted) return;
+      this.publish(entry, {
+        ...entry.snapshot, phase: retryableEventRead(error) ? "reconnecting" : "error",
+        error, lastBackfillFailure: eventReadFailure("backfill", error),
+      });
+    }
+  }
+
   private async follow(entry: RegistryEntry) {
-    const maximum = entry.options.maxReconnectAttempts ?? 5;
+    const maximum = Math.max(1, entry.options.maxReconnectAttempts ?? 5);
     const { signal } = entry.controller;
     const connected = () => {
       if (signal.aborted) return;
       entry.lastActivity = Date.now();
-      if (entry.snapshot.phase !== "live") this.publish(entry, { ...entry.snapshot, phase: "live" });
+      if (entry.snapshot.phase !== "live") this.publish(entry, { ...entry.snapshot, phase: "live", error: undefined });
     };
-    let cursor = entry.snapshot.events.at(-1)?.sequence ?? 0;
-
-    while (!signal.aborted && entry.reconnectFailures < maximum) {
-      this.publish(entry, { ...entry.snapshot, phase: entry.reconnectFailures ? "reconnecting" : "live", error: undefined });
+    while (!signal.aborted) {
+      if (entry.reconnectFailures >= maximum) {
+        for (let tick = 0; tick < 6; tick++) {
+          try {
+            await (entry.options.waitBeforePoll ?? defaultPollDelay)(signal);
+          } catch {
+            if (!signal.aborted) entry.running = false;
+            return;
+          }
+          if (signal.aborted) return;
+          await this.backfill(entry, signal, true);
+          if (signal.aborted) return;
+          if (entry.snapshot.phase === "error") {
+            entry.running = false;
+            return;
+          }
+        }
+      }
+      if (!entry.reconnectFailures) this.publish(entry, { ...entry.snapshot, phase: "connecting", error: undefined });
       try {
         const end = await entry.options.readStream(
-          cursor,
+          entry.snapshot.events.at(-1)?.sequence ?? 0,
           signal,
           (event) => {
             if (signal.aborted) return;
             this.append(entry, event);
-            cursor = Math.max(cursor, event.sequence);
             entry.reconnectFailures = 0;
             connected();
           },
@@ -305,42 +364,29 @@ export class CanonicalRunEventRegistry {
           ...entry.snapshot,
           assistantDraft: "",
           assistantDraftIncomplete: false,
-          phase: "terminal",
+          phase: "terminal", error: undefined,
           end,
         });
-        await entry.options.onTerminal(end);
         entry.running = false;
+        await entry.options.onTerminal(end);
         return;
       } catch (error) {
-        if (signal.aborted) return;
+        if (signal.aborted || entry.snapshot.phase === "terminal") return;
         this.flush(entry);
         entry.lastActivity = undefined;
-        entry.reconnectFailures += 1;
-        let failure: unknown = error;
-        try {
-          const missed = await entry.options.readFallback(cursor, signal);
-          if (signal.aborted) return;
-          if (missed.length > 0) {
-            const events = mergeCanonicalRunEvents(
-              entry.snapshot.events,
-              missed,
-              entry.options.sessionId,
-              entry.options.runId,
-            );
-            cursor = events.at(-1)?.sequence ?? cursor;
-            entry.index = undefined;
-            this.publish(entry, { ...entry.snapshot, events, phase: "reconnecting" });
-          }
-        } catch (fallbackError) {
-          if (signal.aborted) return;
-          failure = fallbackError;
-        }
-        if (entry.reconnectFailures >= maximum) {
-          entry.index = undefined;
-          this.publish(entry, { ...entry.snapshot, phase: "error", error: failure });
+        entry.reconnectFailures = Math.min(maximum, entry.reconnectFailures + 1);
+        entry.index = undefined;
+        this.publish(entry, {
+          ...entry.snapshot, phase: "reconnecting", assistantDraft: "", assistantDraftIncomplete: false,
+          lastStreamFailure: eventReadFailure("stream", error),
+        });
+        await this.backfill(entry, signal, entry.reconnectFailures >= maximum);
+        if (signal.aborted) return;
+        if (entry.snapshot.phase === "error") {
           entry.running = false;
           return;
         }
+        if (entry.reconnectFailures >= maximum) continue;
         try {
           await (entry.options.waitBeforeReconnect ?? defaultReconnectDelay)(
             entry.reconnectFailures,

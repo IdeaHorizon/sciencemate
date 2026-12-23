@@ -220,10 +220,10 @@ def refresh_context(state, messages) -> None:
     ]
     from core import research_state_reader
 
-    current = research_state_reader.latest(root)
+    current = research_state_reader.latest(root, state=state)
     research_state = None
     if current:
-        research_state = research_state_reader.workspace_state_view(*current)
+        research_state = research_state_reader.workspace_state_view(*current, state=state)
     view = {
         "project_id": state.project_id,
         "workspace": descriptor,

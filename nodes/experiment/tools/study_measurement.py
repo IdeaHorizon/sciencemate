@@ -164,6 +164,11 @@ def check_launch(state, binding, *, runner, command, workdir):
         raise ProposalPending("study_implementation_unverified", str(exc)[:350]) from exc
 
 
+def _integrity_detail(name, expected, actual):
+    return {"path": name, "status": "unverifiable" if actual is None else "changed",
+            "expected_sha256": expected, "actual_sha256": actual}
+
+
 def pinned_inputs(state, launch):
     """Pin the same inputs in the native write boundary, through physical exit."""
     from core.formal_study import formal_binding
@@ -172,11 +177,16 @@ def pinned_inputs(state, launch):
     if not binding or binding["task_contract_digest"] != launch["task_contract_digest"]:
         raise ProposalPending("study_assignment_changed", "Study contract unavailable before physical launch")
     check_dispatch(state, binding)
+    files = (binding["execution_contract"].get("implementation") or {}).get("files")
+    if not files or files != launch.get("files"):
+        raise ProposalPending("study_assignment_changed", "Registered files differ from the job intent")
     pinned = []
-    for name, expected in launch["files"].items():
+    for name, expected in files.items():
         path = _file(state, name)
-        if _hash(path) != expected:
-            raise ProposalPending("study_input_changed", "Registered file changed before job launch")
+        actual = _hash(path)
+        if actual != expected:
+            raise ProposalPending("study_input_changed", "Registered file changed before job launch",
+                                  input_integrity=_integrity_detail(name, expected, actual))
         pinned.append(path)
     return pinned
 
@@ -194,16 +204,31 @@ def intent(state, command, workdir):
     return {"study_launch": launch}
 
 
-def _input_problem(state, files):
-    """Report changed or unreadable evidence even when the command itself failed."""
+def _input_problem(state, files, observation=None):
+    """A later read cannot erase an input conflict already seen by this job."""
+    window = observation or {}
+    if window.get("coordinate_space") in {"project_ssh", "slurm_remote"}:
+        window = {}  # Remote names are not local workspace identities.
+    identities = window.get("identities") or {}
+    deleted = set(window.get("deleted") or ())
+    root = Path(state.project_worktree).resolve()
     for name, expected in files.items():
+        # Match the original name without following a replacement. A timestamp
+        # change or an entry omitted from a bounded scan alone proves nothing.
+        key = str(root / name)
+        observed = identities.get(key) or {}
+        for phase in ("before", "after"):
+            actual = (observed.get(phase) or {}).get("sha256")
+            if actual and actual != expected:
+                return _integrity_detail(name, expected, actual)
+        if key in deleted:
+            return _integrity_detail(name, expected, None)
         try:
             actual = _hash(_file(state, name))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             actual = None
         if actual != expected or actual is None:
-            return {"path": name, "status": "unverifiable" if actual is None else "changed",
-                    "expected_sha256": expected, "actual_sha256": actual}
+            return _integrity_detail(name, expected, actual)
     return None
 
 
@@ -220,7 +245,9 @@ def terminal(state, nonce, record, observation, derived_state, exit_code):
         rows = ledger.open_ledger(state).records()
         launch = next(r["study_launch"] for r in _attempts(rows) if r["nonce"] == nonce)
         files = (contract.get("implementation") or {}).get("files") or {}
-        if problem := _input_problem(state, files):
+        if launch.get("task_contract_digest") != binding["task_contract_digest"] or launch.get("files") != files:
+            raise ValueError("Study input binding differs from the registered launch")
+        if problem := _input_problem(state, files, observation):
             reason = f"Registered study input {problem['status']}: {problem['path']}"
             return {"study_measurement": {"conformance": "missing", "reason": reason[:300],
                                           "input_integrity": problem}}

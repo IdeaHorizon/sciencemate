@@ -377,3 +377,53 @@ def test_targets_cannot_escape_the_working_manuscript(tmp_path):
     assert revision_progress._target(state, spec, SECTION) == file
     for path in ("../unrelated.tex", "sections/other.tex", str(outside)):
         assert revision_progress._target(state, spec, path) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revisit", ["offset", "cache", "new_page", "new_revision"])
+async def test_revision_progress_across_context_evictions(tmp_path, revisit):
+    """Only previously delivered material counts across compaction, even after a refocus."""
+    from core import read_progress, work_progress
+
+    state, target = _copy(tmp_path)
+    original = target.read_bytes()
+    ctx = HookContext(load_harness("writing"), state, [], 1)
+    revision_progress.begin(ctx)
+
+    def page(start, ref="v1"):
+        return dict(status="success", historical=True, result_ref=ref, field="content",
+                    offset=start, content="x" * 100)
+
+    for turn in range(1, 51):
+        ctx.turn = turn
+        prior = page(100 * (turn - 1))
+        message = LLMMessage(role="tool", name="read_tool_result", tool_call_id=str(turn),
+                             content=json.dumps(prior))
+        read_progress.acknowledge(state, [message])
+        # This page has since left the prompt. Recovering it once must be allowed.
+        ctx.delivered_reads = ()
+        if revisit == "cache":
+            record = {"name": "read_file", "result": {
+                "result_ref": "v1", "repeat_count": 2, "already_in_context": False,
+                "first_page_visible": False, "status": "success"}}
+        else:
+            offset = turn * 100 if revisit == "new_page" else (turn - 1) * 100
+            ref = "v2" if revisit == "new_revision" else "v1"
+            record = {"name": "read_tool_result", "result": page(offset, ref)}
+        ctx.tool_call_records = [record]
+        assert read_progress.read_counts(state, [record], ()) == (1, 0)
+        await revision_progress.observe(ctx)
+        if turn == 12:
+            assert not work_progress.revision_report(state)["refocused"]
+        if "_loop_terminal" in state.hook_state:
+            break
+    report = work_progress.revision_report(state)
+    assert target.read_bytes() == original
+    if revisit.startswith("new_"):
+        assert not report["refocused"] and "_loop_terminal" not in state.hook_state
+        assert report["read_rounds_since_change"] == 50
+    else:
+        assert report["refocused"] and report["mostly_repeated_rounds"] >= 6
+        assert state.hook_state["_loop_terminal"]["status"] == "failed"
+        reviews = _events(state, "revision_progress_review")
+        assert reviews[-1]["turn"] - reviews[-2]["turn"] > 12

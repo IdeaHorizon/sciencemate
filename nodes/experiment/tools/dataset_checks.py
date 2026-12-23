@@ -64,6 +64,21 @@ def _result(
     }
 
 
+def _request_pin(asset: Mapping[str, Any]) -> str:
+    reference = asset.get("acquisition_reference")
+    if not isinstance(reference, Mapping):
+        return ""
+    return str(reference.get("expected_sha256") or "").lower()
+
+
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
                            required_assets: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Consume the producer's actual byte inventory, not legacy review paperwork.
@@ -92,11 +107,7 @@ def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
         try:
             if not path.is_file():
                 raise FileNotFoundError(str(path))
-            digest = hashlib.sha256()
-            with path.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-            actual = digest.hexdigest()
+            actual = _file_digest(path)
             fact.update(path=str(path.resolve()), actual_sha256=actual, bytes=path.stat().st_size,
                         hash_matches=actual == expected)
             if actual != expected:
@@ -114,6 +125,7 @@ def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
     missing_assets: list[str] = []
     undeclared: list[str] = []
     ambiguous: list[str] = []
+    conflicting: list[str] = []
     requested = list(required_assets)
     external_owner_assets: list[dict[str, str]] = []
     for asset in requested:
@@ -135,6 +147,11 @@ def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
             undeclared.append(name)
         elif len({fact["path"] for fact in matches}) > 1:
             ambiguous.append(name)
+        elif matches[0].get("hash_matches") and (
+            (pin := _request_pin(asset)) and matches[0]["actual_sha256"] != pin
+        ):
+            errors.append("requested_sha256_mismatch:" + name)
+            conflicting.append(name)
         elif matches[0].get("hash_matches"):
             bindings[name] = matches[0]["path"]
         else:
@@ -172,6 +189,7 @@ def _inspect_file_delivery(record: Mapping[str, Any], view: Mapping[str, Any],
         artifact_identity=_identity(record))
     result.update(inspection_kind="data_file_identity", files=observed, file_bindings=bindings,
         ambiguous_requested_assets=ambiguous, external_owner_assets=external_owner_assets,
+        conflicting_requested_assets=conflicting,
         delivery_kind=(handoff_receipt or {}).get("delivery_kind") or view.get("delivery_kind"),
         satisfies_formal_spec=(handoff_receipt or {}).get("satisfies_formal_spec"),
         data_handoff=dict(handoff_receipt) if isinstance(handoff_receipt, Mapping) else None,
@@ -297,18 +315,45 @@ def inspect_dataset_package(
     )
 
     asset_names: list[str] = []
+    pins: dict[str, str] = {}
     for asset in required_assets:
         name = asset.get("name") if isinstance(asset, Mapping) else None
         if isinstance(name, str) and name:
             asset_names.append(name)
+            if pin := _request_pin(asset):
+                pins[name] = pin
         else:
             missing.append("required_asset_invalid")
 
     undeclared = [name for name in asset_names if name not in contract_text]
     missing_assets: list[str] = []
+    conflicting: list[str] = []
+    ambiguous: list[str] = []
     if package_path is not None:
         for name in asset_names:
             direct = package_path / name
+            if name in pins:
+                # Legacy staged packages have no byte inventory. Resolve the exact
+                # requested suffix inside this package before comparing a pin.
+                try:
+                    selected = {direct.resolve()} if direct.is_file() else {
+                        path.resolve() for path in package_path.rglob(Path(name).name)
+                        if path.is_file() and path.parts[-len(Path(name).parts):] == Path(name).parts
+                    }
+                    if not selected:
+                        missing_assets.append(name)
+                    elif len(selected) != 1:
+                        ambiguous.append(name)
+                    else:
+                        target = selected.pop()
+                        if not target.is_relative_to(package_path):
+                            missing.append("requested_file_outside_package:" + name)
+                        elif _file_digest(target) != pins[name]:
+                            conflicting.append(name)
+                            missing.append("requested_sha256_mismatch:" + name)
+                except (OSError, RuntimeError, ValueError):
+                    missing.append("requested_file_unreadable:" + name)
+                continue
             # Preserve the existing consumer's staged-directory compatibility:
             # a requested basename may live below a declared stage directory.
             found = direct.is_file() or any(
@@ -318,8 +363,8 @@ def inspect_dataset_package(
             if not found:
                 missing_assets.append(name)
 
-    return _result(
-        passed=not missing and not undeclared and not missing_assets,
+    result = _result(
+        passed=not missing and not undeclared and not missing_assets and not ambiguous,
         missing=missing,
         undeclared=undeclared,
         missing_assets=missing_assets,
@@ -327,3 +372,9 @@ def inspect_dataset_package(
         manifest_path=manifest_path,
         artifact_identity=artifact_identity,
     )
+    if pins:
+        result.update(conflicting_requested_assets=conflicting, ambiguous_requested_assets=ambiguous)
+        result["limitations"] = [
+            item for item in result["limitations"] if item != "file_content_hashes_not_recomputed"
+        ] + ["only_requested_pins_checked"]
+    return result

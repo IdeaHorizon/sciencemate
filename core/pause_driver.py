@@ -72,11 +72,11 @@ class ReviewedChoice(dict):
 
 
 def uses_independent_review() -> bool:
-    return AUTO_APPROVE_ENABLED and _APPROVAL_POLICY in {"autonomous", "unattended"}
+    return AUTO_APPROVE_ENABLED and _APPROVAL_POLICY in {"autonomous", "unattended", "continuous_research"}
 
 
 def unattended() -> bool:
-    return AUTO_APPROVE_ENABLED and _APPROVAL_POLICY == "unattended"
+    return AUTO_APPROVE_ENABLED and _APPROVAL_POLICY in {"unattended", "continuous_research"}
 
 
 async def _review_or_defer(event: PauseEvent, manual_ask: AskFn) -> AnswerValue:
@@ -120,6 +120,11 @@ async def _review_or_defer(event: PauseEvent, manual_ask: AskFn) -> AnswerValue:
         return _clean_answer(await manual_ask(event))
     if kind in approvals.PERMISSION_TYPES:
         return AutomaticAnswer("deny")
+    if _APPROVAL_POLICY == "continuous_research":
+        return Unanswered(
+            "未获得人工答复或新授权。保留原始目标和限制，搁置依赖该决定的操作。"
+            "避免重复提问，推进已授权的独立研究。当前方向不可行就重查文献并重新设计。"
+        )
     return Unanswered(
         "无人值守，未获得人工答复或新授权。保留原始目标，跳过依赖该决定的工作，"
         "尝试已授权的替代方案。没有可行方案时交付已有结果并说明阻碍，不要重复询问。"
@@ -325,6 +330,10 @@ async def resolve_orphan_pauses(state, orphans: list) -> bool:
             drive_pause_chain(ask_fn=_answer_unless_a_person_must, finalize_fn=finalize_run),
             timeout=ORPHAN_PAUSE_RESOLVE_MAX_S,
         )
+        if (_APPROVAL_POLICY == "continuous_research"
+                and any(_pause.get_paused_run(ctx.run_id) is ctx for ctx in orphans)):
+            _t(state, "orphan_pause_unresolved", paused_runs=ids)
+            return False
         _t(state, "orphan_pause_resolved", paused_runs=ids)
         return True
     except _LeftForAPerson as left:
@@ -926,11 +935,16 @@ def _settle_relays(leaf: PausedRunContext) -> None:
     """
     child = leaf
     while child.parent_run_id:
+        # A detached question is not a relay of the coordinator's own offer.
+        # Permission settlement calls here directly, outside drive_pause_chain.
+        if _background_owner(child) is not None:
+            return
         parent = get_paused_run(child.parent_run_id)
         if parent is None:
             return
         waiting = [c for c in list_paused()
-                   if c.parent_run_id == parent.run_id and c.run_id != child.run_id]
+                   if c.parent_run_id == parent.run_id and c.run_id != child.run_id
+                   and _background_owner(c) is None]
         if waiting:
             _present_again(parent, waiting[0].pause_event, reason="sibling_still_waiting")
             return
@@ -977,6 +991,109 @@ def _relay_again(run_id: str) -> None:
         child = parent
 
 
+def _handoff_unconfirmed(ctx):
+    """Return an answered child's work to its original owner, without finalizing it."""
+    from core import research_isolation
+    from core.pause import unregister_active
+    from shared.tools.run_node import isolate_paused_background
+
+    if get_paused_run(ctx.run_id) is not None:
+        return False
+    if isolate_paused_background(ctx):
+        return True
+    parent = get_paused_run(ctx.parent_run_id) if ctx.parent_run_id else None
+    if parent is None or not research_isolation.active(parent.state):
+        return False
+    phase = (parent.pause_event.metadata or {}).get("runtime_phase_parent") or {}
+    if not ctx.parent_tool_call_id and phase.get("child_run_id") != ctx.run_id:
+        return False
+    # The checkpoint owns the effect. A stale executor registration would
+    # prevent the next turn from ever rejoining it.
+    unregister_active(ctx.run_id, status="interrupted")
+    return True
+
+
+async def _resume_owned(ctx, work):
+    try:
+        return await work
+    except UnconfirmedToolOutcome:
+        if not _handoff_unconfirmed(ctx):
+            raise
+        return None
+
+
+async def _resumed_child_receipt(ctx, parent, result, summary):
+    from core import research_isolation
+    from core.child_dispatch import finish_paused_tool
+    from shared.tools.run_node import _unknown_child
+
+    if result is not None:
+        try:
+            payload = _cascade_tool_result(ctx, parent, result, summary)
+            return await finish_paused_tool(
+                parent.state, ctx.parent_tool_call_id, ctx.run_id, payload, messages=parent.messages)
+        except UnconfirmedToolOutcome:
+            if not research_isolation.active(parent.state):
+                raise
+            # The enclosing tool has not confirmed its own outcome even if
+            # its nested child is complete. Preserve the child's real receipt.
+            return dict(status="interrupted", outcome="unknown", do_not_resubmit=True,
+                        child_run_id=ctx.run_id, outer_tool_incomplete=True)
+    return _unknown_child(parent.state, ctx.state.node_type, ctx.state.parent_dispatch_id,
+                          run_id=ctx.run_id)
+
+
+def _background_owner(ctx):
+    """Only an exact detached dispatch may leave the automatic answer chain."""
+    from core.session_driver import can_continue_with_background
+    from shared.tools.run_node import _BG_PAUSED_CONTINUATIONS
+
+    saved = _BG_PAUSED_CONTINUATIONS.get(ctx.run_id)
+    if not saved:
+        return None
+    parent = saved["parent_state"]
+    dispatch_id = saved.get("dispatch_id")
+    dispatch = getattr(parent, "_child_dispatches", {}).get(dispatch_id) or {}
+    if (can_continue_with_background(parent) and dispatch.get("background")
+            and dispatch.get("child_run_id") == ctx.run_id
+            and ctx.state.parent_dispatch_id == dispatch_id
+            and parent.execution.contains(ctx.state.execution)):
+        return parent
+
+
+async def _continue_background(parent, ctx, work, finalize_fn):
+    """Wait for the original answer to be consumed, not for hours of child work."""
+    from core import cancellation
+    from core.pause import unregister_active
+    from shared.tools.run_node import finish_background_continuation, isolate_paused_background
+
+    async def resume():
+        try:
+            result = await work
+            if result.status == "paused":
+                return  # same continuation, fresh offer
+            summary = await finalize_fn(ctx.state, ctx.harness, result, ctx.llm,
+                                        depth=ctx.state.depth, sub_run_id=ctx.state.sub_run_id)
+            if not isinstance(summary, dict) or summary.get("do_not_resubmit"):
+                raise UnconfirmedToolOutcome("Background work has no confirmed completion")
+            finish_background_continuation(ctx.run_id, summary)
+        except (Exception, cancellation.RunCancelled, asyncio.CancelledError) as exc:
+            if get_paused_run(ctx.run_id) is ctx:
+                raise  # acceptance failed, the original card is still live
+            parent.append_transcript("research_background_resume_interrupted",
+                                     child_run_id=ctx.run_id, error=type(exc).__name__)
+            if not isolate_paused_background(ctx):
+                unregister_active(ctx.run_id, status="interrupted")
+            if not isinstance(exc, Exception) and parent.execution.signal:
+                raise
+
+    task = parent.execution.create_task(resume(), name=f"child-dispatch:{ctx.state.parent_dispatch_id}")
+    while get_paused_run(ctx.run_id) is ctx and not task.done():
+        await asyncio.wait({task}, timeout=0.05)
+    if task.done():
+        task.result()
+
+
 async def drive_pause_chain(
     *,
     ask_fn: AskFn | None = None,
@@ -1002,6 +1119,7 @@ async def drive_pause_chain(
     """
     ask = ask_fn or _default_ask
     final_text: str = ""
+    auto_answers: dict[str, tuple[tuple, int]] = {}
 
     while True:
         ctx = get_deepest_paused()
@@ -1013,8 +1131,26 @@ async def drive_pause_chain(
         if not answer:
             answer = "(user 取消 / 没回答)"
 
-        from core import approvals
-        if (ctx.pause_event.metadata or {}).get("type") in approvals.PERMISSION_TYPES:
+        from core import approvals, research_isolation
+        # An inner resume starts a fresh model loop. Reworded questions or
+        # changing recommendations must not monopolize a single outer turn.
+        yield_unanswered = False
+        permission = (ctx.pause_event.metadata or {}).get("type") in approvals.PERMISSION_TYPES
+        if (isinstance(answer, (AutomaticAnswer, ReviewedChoice)) and unattended()
+                and research_isolation.active(ctx.state)):
+            from core.research_progress import KEY
+            watch = research_isolation.root(ctx.state).hook_state.get(KEY) or {}
+            recent = tuple(watch.get("recent") or ())
+            previous, count = auto_answers.get(ctx.run_id, ((), 0))
+            count = count + 1 if previous == recent else 1
+            auto_answers[ctx.run_id] = (recent, count)
+            if count >= _DECISION_REASK_MAX:
+                yield_unanswered = True
+                answer = (AutomaticAnswer("deny") if permission else
+                          Unanswered("连续提问未取得新证据，未获得用户授权。改做独立研究。"))
+                ctx.state.append_transcript("research_decisions_deferred", count=count,
+                                            tool_call_id=ctx.pending_tool_call_id)
+        if permission:
             try:
                 approvals.choice_for(ctx.pause_event.to_dict(), answer)
             except approvals.ApprovalError as exc:
@@ -1068,13 +1204,19 @@ async def drive_pause_chain(
         # pause 类型 writing_gate_override 已随 writing-gate 整套退场（判决拆除第三波）。
 
         # 答复已受理：沿途转发这张卡的祖先先收起「等人」（#1254），再去续跑叶子。
-        if (ctx.pause_event.metadata or {}).get("type") not in approvals.PERMISSION_TYPES:
+        background = _background_owner(ctx) if finalize_fn and unattended() else None
+        if background is None and not permission:
             _settle_relays(ctx)
 
         # 3. resume 这级
-        result = await resume_loop(ctx, answer, recorded_decision=_authoritative)
+        work = resume_loop(ctx, answer, recorded_decision=_authoritative,
+                           **({"yield_unanswered": True} if yield_unanswered else {}))
+        if background is not None:
+            await _continue_background(background, ctx, work, finalize_fn)
+            continue
+        result = await _resume_owned(ctx, work)
 
-        if result.status == "paused":
+        if result is not None and result.status == "paused":
             # 同一级又 pause 了（agent 在 resume 之后又调了 request_human_input）
             # ctx 已被 clear，run_loop 内重新注册了新 ctx → 下次循环捡起来。
             # run_node binds this edge after the child's first pause. A new
@@ -1103,14 +1245,16 @@ async def drive_pause_chain(
             # void/paused 五种，`blocked` 和 `incomplete` 的子 run 到父 run 眼里
             # 一律变成 `success`。定稿后的终态只在这份 summary 里。
             child_summary: dict | None = None
-            if finalize_fn is not None and finalize_current:
+            if result is not None and finalize_fn is not None and finalize_current:
                 try:
                     child_summary = await finalize_fn(
                         ctx.state, ctx.harness, result, ctx.llm,
                         depth=ctx.state.depth, sub_run_id=ctx.state.sub_run_id,
                     )
                 except UnconfirmedToolOutcome:
-                    raise
+                    if not _handoff_unconfirmed(ctx):
+                        raise
+                    result = None
                 except Exception as e:
                     log.warning("finalize_fn failed for run %s: %s", ctx.run_id, e)
             if not isinstance(child_summary, dict):
@@ -1129,12 +1273,16 @@ async def drive_pause_chain(
                     # 级联路径以前一样都不做 —— 于是「暂停过一次」这件事本身改变了
                     # 收尾语义：父 LLM 看到 success、blockers 丢失、审查义务不登记。
                     # 同一个问题两条路答不一样，就一定会分叉。
-                    new_payload = _cascade_tool_result(ctx, parent_ctx, result, child_summary)
-                    from core.child_dispatch import finish_paused_tool
+                    from core import research_isolation
+                    from core.conversation_store import tool_result_is_unconfirmed
 
-                    new_payload = await finish_paused_tool(
-                        parent_ctx.state, ctx.parent_tool_call_id, ctx.run_id, new_payload,
-                        messages=parent_ctx.messages)
+                    new_payload = await _resumed_child_receipt(ctx, parent_ctx, result, child_summary)
+                    pending = tool_result_is_unconfirmed(new_payload)
+                    if pending and research_isolation.active(parent_ctx.state):
+                        original = next(call for msg in reversed(parent_ctx.messages)
+                                        for call in msg.tool_calls or ()
+                                        if call.get("id") == ctx.parent_tool_call_id)
+                        research_isolation.remember(parent_ctx.state, original)
                     for i in range(len(parent_ctx.messages) - 1, -1, -1):
                         m = parent_ctx.messages[i]
                         if (m.role == "tool"
@@ -1173,7 +1321,7 @@ async def drive_pause_chain(
                         parent_ctx.state.append_transcript(
                             "loop_resume",
                             pending_tool_call_id=ctx.parent_tool_call_id,
-                            response_preview=f"子 run {ctx.run_id} 恢复后已收尾"[:200],
+                            response_preview=("子任务回执待核查" if pending else f"子 run {ctx.run_id} 恢复后已收尾"[:200]),
                             recorded_decision=None,
                             cascaded_from_run_id=ctx.run_id,
                         )
@@ -1183,11 +1331,11 @@ async def drive_pause_chain(
                     except Exception:
                         pass
                     from core.node_continuation import continue_node
-                    parent_result = await continue_node(
+                    parent_result = await _resume_owned(parent_ctx, continue_node(
                         parent_ctx.harness, parent_ctx.state,
                         parent_ctx.messages, parent_ctx.llm,
-                    )
-                    if parent_result.status == "paused":
+                    ))
+                    if parent_result is not None and parent_result.status == "paused":
                         renewed = get_paused_run(parent_ctx.run_id)
                         if (renewed is not None
                                 and renewed.parent_run_id == parent_ctx.parent_run_id
@@ -1206,8 +1354,8 @@ async def drive_pause_chain(
                 phase = (parent_ctx.pause_event.metadata or {}).get("runtime_phase_parent") if parent_ctx else None
                 if isinstance(phase, dict) and phase.get("child_run_id") == ctx.run_id:
                     from core.node_continuation import resume_after_child
-                    parent_result = await resume_after_child(parent_ctx, ctx.run_id)
-                    if parent_result.status == "paused":
+                    parent_result = await _resume_owned(parent_ctx, resume_after_child(parent_ctx, ctx.run_id))
+                    if parent_result is not None and parent_result.status == "paused":
                         _relay_again(parent_ctx.run_id)
                         break
                     ctx, result = parent_ctx, parent_result
@@ -1217,7 +1365,8 @@ async def drive_pause_chain(
             # v3.1（审计 高危#13）：run_nodes_parallel 的多个子 run 可能各自 paused
             # —— 以前处理完一条链就 break，其余兄弟永远无人问。现在 drain 到
             # registry 清空为止（get_deepest_paused 返 None 才退出）。
-            final_text = result.final_text or ""
+            if result is not None:
+                final_text = result.final_text or ""
             break
 
     return final_text

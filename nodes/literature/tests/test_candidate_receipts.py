@@ -134,7 +134,7 @@ async def test_model_gets_candidate_and_can_reread_after_reranking(tmp_path, mon
             "source_counts": {"crossref": 3}, "unavailable_sources": ["arxiv"]}, 25)
     monkeypatch.setattr(tool, "search", search)
     monkeypatch.setattr(archive_papers, "paper_cache_dir", lambda: str(tmp_path / "papers"))
-    monkeypatch.setattr(archive_papers, "_archive_one", lambda p, *_: dict(
+    monkeypatch.setattr(archive_papers, "_archive_one", lambda p, *_, **kw: dict(
         p, fulltext_status="unavailable", reading_state="metadata_only"))
 
     class Reader:
@@ -179,7 +179,10 @@ async def test_model_gets_candidate_and_can_reread_after_reranking(tmp_path, mon
             self.report = payload["report"]
             return reply()
 
-    harness = NodeHarness(node_type="literature", max_turns=8,
+    # Exercise structured pagination on a deployment with a 4 KiB page,
+    # independent of the default context window.
+    harness = NodeHarness(node_type="literature", max_context_tokens=16000,
+                          max_output_tokens=2048, max_turns=8,
                           tools=["search_papers", "read_literature_candidates", "read_tool_result",
                                  "archive_papers", "save_literature_reading"])
     reader = Reader()

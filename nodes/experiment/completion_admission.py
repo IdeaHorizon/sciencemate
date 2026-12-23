@@ -18,8 +18,10 @@ from core.task_outcome import OUTCOMES
 
 try:
     from .tools import action_boundary, contract_audit, delivery_transaction, ledger
+    from .tools.finish_findings import declared_summary, sealed_findings_summary as _sealed_findings_summary
 except ImportError:  # standalone node bootstrap
     from tools import action_boundary, contract_audit, delivery_transaction, ledger
+    from tools.finish_findings import declared_summary, sealed_findings_summary as _sealed_findings_summary
 
 
 def _digest(value: Any) -> str:
@@ -250,7 +252,8 @@ def return_sealed_finish(ctx):
     if delivery.get("limitations"):
         parts.append("限制\n" + "\n".join(delivery["limitations"]))
     if delivery.get("gaps") or delivery.get("contradictions"):
-        parts.append(f"封存记录含 {len(delivery['gaps'])} 项缺口和 {len(delivery['contradictions'])} 项矛盾。")
+        parts.append(declared_summary(manifest))
+        parts.extend(_sealed_findings_summary(delivery))
     if delivery.get("next_step"):
         parts.append(delivery["next_step"])
     checks = receipt.get("verification_observations") or {}

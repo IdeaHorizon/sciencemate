@@ -1417,6 +1417,7 @@ def _project_lock(state_root: Path) -> Iterator[None]:
                 "model_binding_scope": "request",
                 "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION,
                 "supports_review_pending": True,
+                "supports_continuous_research": True,
                 "supports_science_goal": True,
                 "events_path": str(session_events_path(state_root)),
                 # 命令面地址。reattach 的新后端靠它接回来（P0-4）——
@@ -3703,6 +3704,7 @@ class PlatformSession:
 
             payload["runtime_build"] = {"codeVersion": _code_version(), **facts(components=True)}
             payload["supports_review_pending"] = True
+            payload["supports_continuous_research"] = True
             payload["supports_science_goal"] = True
         self._event_sink(event_type, **payload)
         # ── 心跳（D10）──────────────────────────────────────────────────────
@@ -4602,6 +4604,9 @@ class PlatformSession:
             self.state.append_transcript("inbox_item_superseded", item_id=gone.item_id,
                                          message_id=gone.message_id, by="stop", reason="stop_cancels_queued_messages")
         discard_unread_notices(self.state)
+        # A manual stop racing a watcher disconnect wins, even if the first
+        # immutable cancellation signal already names the disconnected watcher.
+        self._user_stopped_execution = self.state.execution
         n_children = chat._do_stop_signal(
             self.state,
             reason="用户请求停止当前轮（平台停止按钮）",
@@ -4677,7 +4682,9 @@ class PlatformSession:
         """Inbox messages and execution interruption can both wake a parked run."""
         from core import cancellation
         woken = self._wake_signal()
-        woken.clear()
+        from core import continuous_research
+        if not continuous_research.enabled(self.state):
+            woken.clear()
         try:
             await cancellation.run(asyncio.wait_for(woken.wait(), timeout=delay_s),
                                    where="session.park", state=self.state)
@@ -4685,6 +4692,8 @@ class PlatformSession:
             return True
         except TimeoutError:
             return False
+        finally:
+            woken.clear()
         return True
 
     async def _handle_drained_interrupt(self, item) -> None:
@@ -4780,8 +4789,12 @@ class PlatformSession:
         self._authorized_risk_classes = list(categories)
         self.state.hook_state["authorized_risk_classes"] = list(categories)
         if mode is not None:
+            previous = self.state.hook_state.get("autonomy_mode")
             self._autonomy_mode = mode
             self.state.hook_state["autonomy_mode"] = mode
+            if (getattr(self, "_suppress_terminal_result", False) and previous != mode
+                    and "continuous_research" in (previous, mode)):
+                self._wake_signal().set()
         continuous = apply_autonomy(self.state)
         # 拼错一个字，症状是"我明明授权了，它还是停下来问人" —— 一个静默的
         # 无效声明，而无人值守正是没人看着的时候。所以要吵。
@@ -4807,7 +4820,7 @@ class PlatformSession:
         request_id: str,
         message: str,
         *,
-        max_turns: int = 200,
+        max_turns: int | None = None,
         system_continuation: bool = False,
         pending_answer: dict | None = None,
     ) -> dict[str, Any]:
@@ -4824,14 +4837,15 @@ class PlatformSession:
         续轮**策略**用 core.session_driver（与 CLI 同一份）；本方法只做平台侧
         的 I/O：把决定变成下一次 turn。判断只有一处，两个前端不许各判各的。
 
-        有界（max_turns）：一个为了"能自己跑完"而写的循环，自己变成无限循环
-        就全白做。到界即如实收尾，不静默。
+        普通模式默认 200 轮。持续科研不因模型声称已完成或无路可走而结束。
+        每轮重读当前档位，允许用户在运行中切换。
         """
         self.state.submission_id = request_id
         import asyncio
 
         import chat
-        from core import cancellation
+        from core import cancellation, continuous_research
+        from core.coordinator_turn import current
         from core.session_driver import next_action
         from core.research_deadline import ResearchTimeExpired, remaining, finish_session
 
@@ -4870,6 +4884,13 @@ class PlatformSession:
         goal = getattr(self.state, "science_goal", None)
         started_tokens = self.state.tokens_used
         artifacts = set()
+        # Background returns can land between inner RPC turns, outside either
+        # turn's snapshot. Attribute them to the original outer operation.
+        research_start = _artifact_snapshot(self.base_dir) if continuous_research.enabled(self.state) else None
+        if system_continuation and research_start is not None:
+            if reminder := continuous_research.resume_assignment(self.state):
+                message += "\n" + reminder
+        bounded = False
         turns = 0
         result: dict[str, Any] = {}
         # 消费者要盖住**整趟**，不只是内层某一轮：轮与轮之间还有 `next_action`
@@ -4886,17 +4907,32 @@ class PlatformSession:
                     )
                 turns = 1
                 artifacts.update(result.get("artifact_paths") or [])
-                while turns < max_turns:
+                # Entering or leaving ongoing research should not retroactively
+                # charge those iterations against the ordinary 200-turn limit.
+                ordinary_turns = 0
+                while True:
+                    ongoing = continuous_research.enabled(self.state)
+                    if ongoing and research_start is None:
+                        research_start = _artifact_snapshot(self.base_dir)
+                    ordinary_turns = 0 if ongoing else ordinary_turns + 1
+                    bounded = turns >= max_turns if max_turns is not None else ordinary_turns >= 200
+                    if bounded:
+                        break
                     status = str(result.get("status") or "")
                     if status == "paused" or result.get("dialogue_only"):
                         # 高风险确认之类：必须回到人手上。这不是失败，是设计。
                         break
-                    if status in {"incomplete", "cancelled"}:
+                    if status == "cancelled":
+                        break
+                    if status == "incomplete" and not (ongoing and (
+                        self.state.hook_state.get("_unattended_stop")
+                        or current(self.state).get("cause") in continuous_research.RECOVERABLE
+                    )):
                         break
                     science_turn = bool(goal and goal.engaged)
                     action = await next_action(
                         self.state, str(result.get("final_text") or ""),
-                        reason=status or "completed",
+                        reason="void_turn" if status == "void" else status or "completed",
                     )
                     if action.kind == "stop":
                         # 停机是研究的一等事实，必须**到得了人**。只落一个
@@ -5004,21 +5040,51 @@ class PlatformSession:
                     # A switch change while waiting invalidates a pending science action.
                     if goal and (goal.halted or (science_turn and not goal.engaged)):
                         break
+                    if ongoing != continuous_research.enabled(self.state):
+                        # The user switched modes during a wait. Discard the old instruction.
+                        continue
+                    if ongoing:
+                        # A background decision may arrive after next_action,
+                        # including during a backoff that elapsed uneventfully.
+                        # Consume it via the shared owner before turn() checks
+                        # its no-pending-card precondition.
+                        from core.pause import get_deepest_paused
+                        if get_deepest_paused() is not None:
+                            continue
                     turns += 1
-                    if goal and goal.running:
+                    if (goal and goal.running) or continuous_research.enabled(self.state):
                         result = await self.turn(
                             request_id, action.prompt, system_continuation=True)
                     else:
                         result = await self.turn(request_id, action.prompt)
                     artifacts.update(result.get("artifact_paths") or [])
-                else:
+                if (research_start is not None and self.state.execution.pending_tasks
+                        and not self.state.execution.signal and result.get("status") != "paused"):
+                    # Only an internal turn may leave live work to the next one.
+                    # Join here even if a mode change or an explicit turn limit
+                    # ended the outer loop before the children finished.
+                    await self._wait_for_background()
+                    from core.pause import get_deepest_paused
+                    if get_deepest_paused() is not None:
+                        result = await self._operation_end(
+                            operation="run_unattended", status="paused", final_text="",
+                            before_artifacts=research_start, tokens_used_before=started_tokens,
+                        )
+                    else:
+                        from core.session_driver import checkpoint_session
+                        checkpoint_session(self.state, self.messages, result["status"])
+                if bounded:
                     self.state.append_transcript(
-                        "unattended_loop_bounded", turns=turns, max_turns=max_turns)
+                        "unattended_loop_bounded", turns=turns, max_turns=max_turns or 200)
                     # The final allowed turn can itself finish the request. A
                     # scheduled observation or an unfinished loop cannot.
                     if (result.get("status") == "completed" and not result.get("dialogue_only")
-                            and not (goal and goal.engaged) and chat._turn_disposition(self.state) != "complete"):
+                            and not (goal and goal.engaged)
+                            and (continuous_research.enabled(self.state) or chat._turn_disposition(self.state) != "complete")):
                         result.update(status="incomplete", bounded=True, stop_reason="turn_limit")
+                    elif (continuous_research.enabled(self.state) and result.get("status") == "incomplete"
+                          and current(self.state).get("cause") in continuous_research.RECOVERABLE):
+                        result.update(bounded=True, stop_reason="turn_limit")
         except ResearchTimeExpired:
             result = await self._operation_end(
                 operation="run_unattended", status="incomplete",
@@ -5058,12 +5124,21 @@ class PlatformSession:
             )
             self._suppress_terminal_result = False
             self.state.execution.finish("cancelled")
+            if (self.state.execution.signal.get("requested_by") == "no_watcher"
+                    and getattr(self, "_user_stopped_execution", None) is not self.state.execution
+                    and continuous_research.enabled(self.state)
+                    and not (goal and goal.halted)):
+                result["stop_reason"] = "no_watcher"
         else:
             if goal and goal.engaged:
-                goal.finish(result, bounded=turns >= max_turns)
+                goal.finish(result, bounded=bounded)
             self.state.execution.finish(str(result.get("status") or "completed"))
+        if research_start is not None:
+            artifacts.update(path for path, marker in _artifact_snapshot(self.base_dir).items()
+                             if research_start.get(path) != marker)
+            result["artifact_paths"] = sorted(artifacts.union(result.get("artifact_paths") or []))
         if goal and goal.engaged:
-            if self.state.execution.signal:
+            if self.state.execution.signal and result.get("stop_reason") != "no_watcher":
                 goal.stop_turn()
             artifacts.update(result.get("artifact_paths") or [])
             result.update(science_goal=goal.status(), tokens_used=self.state.tokens_used,
@@ -5233,7 +5308,8 @@ class PlatformSession:
                         )
                     except _AdditionalPauseRequired:
                         final_text = ""
-            if not dialogue_only:
+            from core.session_driver import can_continue_with_background
+            if not dialogue_only and not can_continue_with_background(self.state):
                 await self._wait_for_background()
             status = "paused" if get_deepest_paused() is not None else "completed"
             return await self._operation_end(
@@ -5506,9 +5582,7 @@ async def serve_jsonl(
                 if not isinstance(message, str) or not message.strip():
                     raise RequestError("invalid_message", "message must be a non-empty string")
                 max_turns = raw.get("max_turns")
-                if max_turns is None:
-                    max_turns = 200
-                if not isinstance(max_turns, int) or not (1 <= max_turns <= 1000):
+                if max_turns is not None and (type(max_turns) is not int or not 1 <= max_turns <= 1000):
                     raise RequestError(
                         "invalid_max_turns", "max_turns must be an integer in [1, 1000]"
                     )
@@ -5549,7 +5623,9 @@ async def serve_jsonl(
                     ),
                     **({"review_pending": True} if recheck else {}),
                 }
-                if goal and goal.running:
+                from core import continuous_research
+                if (goal and goal.running) or (raw.get("allow_continuation") is True
+                                               and continuous_research.enabled(session.state)):
                     await session.run_unattended(request_id, "", pending_answer=reply)
                 else:
                     await session.answer(request_id, **reply)
@@ -5795,6 +5871,7 @@ async def serve_jsonl(
                         "model_binding_scope": "request",
                         "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION,
                         "supports_review_pending": True,
+                        "supports_continuous_research": True,
                         "supports_science_goal": True,
                         "code_version": _code_version(),
                         "spawn_token": os.environ.get("HARNESS_SPAWN_TOKEN", ""),
@@ -6131,6 +6208,7 @@ async def _handle_management_op(
             authorized_risk_classes=list(session._authorized_risk_classes),
             autonomy_mode=getattr(session, "_autonomy_mode", None),
             supports_review_pending=True,
+            supports_continuous_research=True,
             supports_science_goal=True,
             occupancy="working" if session._operation_active else "idle",
         )

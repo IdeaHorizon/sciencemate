@@ -1,9 +1,4 @@
-"""MPI runtime failure classification and safe Open MPI retry recipes.
-
-This module never runs or resubmits a job. It only recognizes a narrow,
-well-known UCX/HCOLL failure family and prepares a changed foreground command
-for the caller to review and submit through the normal high-risk gate.
-"""
+"""Diagnose observed MPI failures without launching or resubmitting a job."""
 from __future__ import annotations
 
 import re
@@ -21,6 +16,42 @@ _MCA_BTL_RE = re.compile(r"(?:--mca\s+btl\s+\S+|OMPI_MCA_btl=\S+)")
 _MCA_HCOLL_RE = re.compile(r"(?:--mca\s+coll_hcoll_enable\s+\S+|OMPI_MCA_coll_hcoll_enable=\S+)")
 
 _TCP_NO_HCOLL_ARGS = "--mca pml ob1 --mca btl tcp,self --mca coll_hcoll_enable 0"
+
+# Accept rank/size pairs on the same line. PMI_RANK and unrelated counters
+# (iteration, mesh size, etc.) do not establish an MPI world.
+_WORLD_RE = re.compile(
+    r'\brank"?[ \t:=]+(\d+)[ \t,/:]+(?:of[ \t]+|"?(?:world_)?size"?[ \t:=]+)(\d+)\b',
+    re.IGNORECASE,
+)
+
+
+def singleton_diagnosis(text: str, requested_ranks: int) -> dict[str, Any] | None:
+    """Repeated singleton reports are a warning, never a scheduler verdict."""
+    if type(requested_ranks) is not int or requested_ranks < 2 or "rank" not in text.lower():
+        return None
+    evidence = []
+    for match in _WORLD_RE.finditer(text):
+        if match.groups() != ("0", "1"):
+            # Mixed logs may contain a successful retry or a subcommunicator.
+            return None
+        if len(evidence) < 2:
+            evidence.append(match.group())
+    if len(evidence) < 2:
+        return None
+    return {
+        "kind": "mpi_singleton_worlds",
+        "status": "check_launcher",
+        "requested_ranks": requested_ranks,
+        "evidence": evidence,
+        "reason": (
+            "多进程任务反复报告 rank 0 / size 1，未证实并行通信。"
+            "先排除重复日志或子通信组，再核对实际加载的 MPI 库与启动器的 PMI/PMIx 接口。"
+        ),
+        "next_action": (
+            "核实原作业已结束。缺少通信证据时用 hpc-build 的 validation/mpi_probe.py "
+            "在原环境验证，按授权仅更换一次兼容启动器。验证后用同一应用和输入复验。"
+        ),
+    }
 
 
 def _evidence(text: str, limit: int = 3) -> list[str]:

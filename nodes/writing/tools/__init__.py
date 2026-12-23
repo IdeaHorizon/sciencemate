@@ -7,6 +7,7 @@ from . import (  # noqa: F401
     w_dossier,
     w_figures,
     w_referee,
+    w_revision,
     w_render,
     w_author,
     w_project,

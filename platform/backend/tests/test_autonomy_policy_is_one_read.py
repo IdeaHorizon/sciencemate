@@ -81,6 +81,7 @@ async def test_a_machine_without_a_boundary_downgrades_the_policy(monkeypatch) -
 @pytest.mark.parametrize("stored, grants, mode, authorized, restart", [
     (OperationMode.ASSISTED, ["*", "compute"], "assisted", (), False),
     (OperationMode.AUTONOMOUS, ["compute"], "autonomous", ("compute",), False),
+    (OperationMode.CONTINUOUS_RESEARCH, ["compute"], "continuous_research", ("compute",), True),
     (OperationMode.UNATTENDED, [], "unattended", (), True),
     (OperationMode.UNATTENDED, ["compute"], "unattended", ("compute",), True),
     (OperationMode.AUTONOMOUS, [" * "], "unattended", ("*",), True),

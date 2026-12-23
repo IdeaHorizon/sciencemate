@@ -39,6 +39,102 @@ def _state(tmp_path):
     return state, paper, manuscript
 
 
+def test_guidance_follows_manuscript_language_before_there_is_a_brief(tmp_path):
+    state, _, _ = _state(tmp_path)
+    state.hook_state["node_inputs"] = {"research_question": "请按要求润色论文章节。"}
+
+    def style(**options):
+        return asyncio.run(w_author._load_writing_guidance(state, **options))["style"]
+
+    zh = w_author.load_genre("sci_article_zh")["style"]
+    en = w_author.load_genre("sci_article_en")["style"]
+    assert style() not in (zh, en)
+    assert style(language_body="en") == en
+    state.hook_state["node_inputs"].update(language_body="zh", genre="sci_article_en")
+    assert style() == zh
+    guide = asyncio.run(w_author._load_writing_guidance(state, topic="conclusion"))
+    assert guide["style"] == zh and guide["guidance"] == w_author.craft("discussion_conclusion")
+
+
+def test_table_orientation_keeps_literal_column_labels_or_falls_back_to_original():
+    from nodes.writing.tools.w_project import _table_opening
+
+    raw = (r"\begin{tabular}{cc}\toprule Batch \& lot & Yield (g) \\ \midrule "
+           r"B & 2.5 \\ C & 8.3 \\ \bottomrule")
+    assert _table_opening(raw).splitlines() == [
+        r"Batch \& lot → B | Yield (g) → 2.5", r"Batch \& lot → C | Yield (g) → 8.3",
+    ]
+    for unclear in (raw[:-6], raw.replace("B & 2.5", "B"), raw.replace("C", r"\multirow{2}")):
+        assert _table_opening(unclear) == unclear
+
+
+def test_editing_uses_only_the_selected_document_and_its_current_sources(tmp_path):
+    from core.loop_hooks import HookContext
+    from nodes.writing.hooks import _current_working_context
+    from nodes.writing.tools.w_project import _configure_manuscript_project
+
+    state, _, manuscript = _state(tmp_path)
+    (manuscript / "old.tex").write_text(r"\documentclass{article}\section{Methods}Density.")
+    (manuscript / "main.tex").write_text(
+        "\\documentclass{article}\n\\begin{document}\n% \\section{Methods}Not used.\n"
+        r"\section{Materials and methods}\input{mass}\input{attachment.dat}"
+        r"\section{Results}Both samples met the limit.\end{document}"
+    )
+    part = manuscript / "mass.tex"
+    part.write_text("Dry mass, not wet mass.")
+    (manuscript / "attachment.dat").write_text("Unrelated binary attachment")
+
+    def open_as(role):
+        return asyncio.run(_configure_manuscript_project(
+            state, source_path=str(manuscript), main_tex="main.tex", source_role=role,
+        ))
+
+    assert "editing_sources" not in open_as("template")
+    reading = str(open_as("manuscript")["editing_sources"])
+    assert "Dry mass" in reading and "Both samples" in reading
+    assert "Not used." not in reading and "Density." not in reading
+    assert "Unrelated binary attachment" not in reading
+    part.write_text("Wet mass in grams.")
+    new = str(open_as("manuscript")["editing_sources"])
+    assert "Dry mass" not in new and "Wet mass" in new
+
+    (manuscript / "main.tex").write_text(
+        r"\documentclass{article}\begin{document}\section{结果}" + "前文" * 500
+        + r"\begin{tabular}{cc}N & Yield \\ 12 & 4 \end{tabular}"
+        + r"\begin{longtable}{cc}Speed & Mass \\ 5 & 7 \end{longtable}"
+        + r"\end{document}"
+    )
+    tables = str(open_as("manuscript")["editing_sources"])
+    assert "N & Yield" in tables and "12 & 4" in tables and "Speed & Mass" in tables
+    assert "前文" * 500 not in tables
+    ctx = HookContext(SimpleNamespace(), state, [], 1)
+    assert "12 & 4" in _current_working_context(ctx).content
+    entry = manuscript / "main.tex"
+    entry.write_text(entry.read_text().replace("12 & 4", "15 & 8"))
+    latest = _current_working_context(ctx).content
+    assert "15 & 8" in latest and "12 & 4" not in latest
+    open_as("template")
+    assert "current_result_excerpt" not in _current_working_context(ctx).content
+
+
+def test_author_can_find_summaries_without_replaying_their_prose_each_turn(tmp_path):
+    from core.loop_hooks import HookContext
+    from nodes.writing.hooks import _current_working_context
+
+    state, _, _ = _state(tmp_path)
+    abstract = next(t for t in build_final_claim_targets(state)
+                    if t["location"]["kind"] == "abstract")
+    ctx = HookContext(SimpleNamespace(), state, [], 1)
+    navigation = _current_working_context(ctx).content
+    location = abstract["location"]
+    assert "passage_locations" in navigation and location["path"] in navigation
+    assert "seven independent batches" not in navigation
+    selector = {k: location[k] for k in ("path", "start_line", "end_line")}
+    read_claim_context(state, targets=[selector])
+    selected = _current_working_context(ctx).content
+    assert "seven independent batches" in selected
+
+
 def test_first_author_turn_can_inspect_context_before_any_scaffold_exists(tmp_path):
     from core.loop_hooks import HookContext
     from nodes.writing.hooks import _current_working_context

@@ -16,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from core import managed_command
 from core.state import State
 from core.supervision import consult
 from core.tool_registry import RecordView, ToolDefinition, register_tool
@@ -781,7 +782,6 @@ async def _run_bash(state: State, cmd: str, timeout: int | None = None,
     workspace = options.get("workspace")
     timeout = sandbox.command_walltime(timeout, managed=bool(options.get("managed")))
     if options.get("managed"):
-        from core import managed_command
         from core.project_workspace import validate_tool_cwd
         if workspace is not None:
             return {"status": "error", "error": "Managed jobs cannot outlive a staged workspace."}
@@ -998,6 +998,7 @@ async def _bash_process(state, cmd, timeout, cwd, resource_profile, stage=None, 
 register_tool(
     ToolDefinition(
         name="run_bash",
+        interrupted_recovery=managed_command.recover,
         description=(
             "执行一条 shell 命令并返回 stdout / stderr 的尾部 + returncode。"
             "查依赖先用 inspect_environment，按解释器、项目路径或已知缓存定位。"

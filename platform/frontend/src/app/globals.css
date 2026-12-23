@@ -3879,7 +3879,7 @@ pre {
 .runtime-status-pill.is-connected { background: var(--color-success-bg); color: var(--color-success); }
 .runtime-card p, .runtime-connection-form p { margin: 0 0 6px; font-size: 13px; line-height: 1.6; color: var(--color-fg-muted); }
 .runtime-endpoint code { font-family: var(--font-mono); font-size: 12px; padding: 2px 6px; border-radius: 6px; background: var(--color-bg-elevated); color: var(--color-fg); }
-.runtime-compute-strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin: 14px 0 0; padding-top: 14px; border-top: 1px solid var(--color-hairline); }
+.runtime-compute-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 10px; margin: 14px 0 0; padding-top: 14px; border-top: 1px solid var(--color-hairline); }
 .runtime-compute-strip > div { display: grid; gap: 2px; min-width: 0; }
 .runtime-compute-strip dt { color: var(--color-fg-subtle); font-size: 11.5px; }
 .runtime-compute-strip dd { margin: 0; color: var(--color-fg); font-size: 15px; font-weight: 580; letter-spacing: -.015em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

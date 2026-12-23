@@ -6,6 +6,8 @@ export type CnkiJob = {
   id: string; query: string; category: CnkiCategory; recurring: boolean; enabled: boolean;
   state: string; count: number; total: number; page: number; detail: string;
   error_code?: string | null;
+  http_status?: number | null;
+  endpoint?: string | null;
   phase?: "index" | "metadata";
   last_completed_at: string | null; result?: LiteratureSearchResponse;
   paper_ids?: string[]; next_cursor?: string; has_more?: boolean;

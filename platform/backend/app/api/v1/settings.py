@@ -40,6 +40,7 @@ from app.services.model_backends import (
     get_visible_backend,
     list_visible_backends,
     managed_scope,
+    inference_probe,
     record_backend_probe,
     select_effective_backend,
     serves_vision_role,
@@ -285,8 +286,8 @@ class ModelBackendWrite(BaseModel):
     base_url: str | None = Field(default=None, max_length=1000)
     api_key: str | None = Field(default=None, min_length=1)
     credential_source: Literal["none", "environment", "encrypted"] | None = None
-    # 上下文窗口 = 这个模型能吃多少 token。留空 = 用平台默认。
-    # 它决定摘要器什么时候压缩（阈值是窗口的 70%），填错的代价是要么频繁
+    # 留空时从当前连接的模型目录获取窗口，无法获取时由运行时选择默认值。
+    # 运行时据此计算压缩预算。填错的代价是要么频繁
     # 压缩丢上下文，要么撞上 provider 的硬上限。
     context_window_tokens: int | None = Field(default=None, ge=8000, le=2_000_000)
 
@@ -300,7 +301,7 @@ class ModelBackendUpdate(BaseModel):
     api_key: str | None = Field(default=None, min_length=1)
     is_enabled: bool | None = None
     # 上下文窗口 = 这个模型能吃多少 token。留空 = 用平台默认。
-    # 它决定摘要器什么时候压缩（阈值是窗口的 70%），填错的代价是要么频繁
+    # 运行时据此计算压缩预算。填错的代价是要么频繁
     # 压缩丢上下文，要么撞上 provider 的硬上限。
     context_window_tokens: int | None = Field(default=None, ge=8000, le=2_000_000)
 
@@ -386,7 +387,12 @@ async def put_model_concurrency(
 
 
 def _response(config: ModelBackendConfig, user: User, effective_id: str | None) -> dict:
+    from app.services.harness_imports import harness_module
+
     concurrency = _model_concurrency(config, user)
+    effective = harness_module("core.harness").model_window(
+        config.model, config.context_window_tokens
+    )
     return {
         "id": config.id,
         "roles": list(config.roles or []),
@@ -401,6 +407,9 @@ def _response(config: ModelBackendConfig, user: User, effective_id: str | None) 
         "model": config.model,
         "base_url": config.base_url,
         "context_window_tokens": config.context_window_tokens,
+        "registered_window_tokens": config.registered_window_tokens,
+        "catalog_window_tokens": config.catalog_window_tokens,
+        "effective_window_tokens": effective,
         **({"concurrency": concurrency} if concurrency is not None else {}),
         "status": backend_status(config),
         "is_default": config.id == effective_id,
@@ -418,7 +427,7 @@ def _response(config: ModelBackendConfig, user: User, effective_id: str | None) 
         # 2026-08-21 wangd 的原话是「感觉很多都不能用，放着有啥用」——正是
         # 这个。判决（status）留着，但证据必须一起交出去，让人看得见它多旧。
         "is_enabled": config.is_enabled,
-        "last_probe_at": config.last_probe_at,
+        "last_probe_at": _aware(config.last_probe_at) if config.last_probe_at else None,
         "last_probe_ok": config.last_probe_ok,
         "last_probe_detail": config.last_probe_detail,
     }
@@ -662,6 +671,13 @@ async def update_model_backend(
     # 到 except 里再读属性就是一次同步 IO（`MissingGreenlet`）—— 兜底自己
     # 变成另一个 500。（这行不是防御性代码，是真跑出来的。）
     backend_id_value = config.id
+    deployment_changed = (
+        identity["model"] != config.model or identity["base_url"] != config.base_url
+    )
+    window_changed = (
+        "context_window_tokens" in data.model_fields_set
+        and data.context_window_tokens != config.registered_window_tokens
+    )
     roles_changed = False
     try:
         # 赋值也在 savepoint 里：撞键之后回滚要把这条连接原样退回去，别在
@@ -669,8 +685,11 @@ async def update_model_backend(
         async with db.begin_nested():
             if config.inherited_from_desktop:
                 config.inherited_from_desktop = config.inherited_backend_id = None
-            for field in ("display_name", "model", "base_url", "is_enabled",
-                          "context_window_tokens"):
+            if deployment_changed:
+                config.catalog_window_tokens = None
+            if deployment_changed or window_changed:
+                config.context_window_tokens = data.context_window_tokens
+            for field in ("display_name", "model", "base_url", "is_enabled"):
                 value = getattr(data, field)
                 if value is not None:
                     setattr(config, field, value)
@@ -693,7 +712,7 @@ async def update_model_backend(
             raise
         raise clash from exc
     credential_changed = data.api_key is not None or data.base_url is not None
-    if credential_changed or roles_changed:
+    if credential_changed or roles_changed or deployment_changed or window_changed:
         # 换了 key / 换了地址 = 旧观测作废。**改了角色也要重探** —— 刚被
         # 指派给视觉角色的连接，这一刻才第一次需要回答"它认不认图"。
         await record_backend_probe(db, config)
@@ -728,6 +747,7 @@ PROBE_COOLDOWN = timedelta(seconds=60)
 @router.post("/model-backends/{backend_id}/probe")
 async def probe_model_backend(
     backend_id: str,
+    inference: bool = False,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
@@ -745,8 +765,14 @@ async def probe_model_backend(
             fresh = False
     if fresh:
         await record_backend_probe(db, config)
+    # Only the explicit test button requests a potentially billable completion.
+    # Keep the credential verdict independent of model availability or quota.
+    result = None
+    if inference and fresh and config.last_probe_ok is True:
+        result = await inference_probe(config)
     return {
         **_response(config, user, await _effective_id(db, user)),
+        "inference_probe": result,
         # 告诉调用方这次到底有没有真去打：省略它，UI 就只能假装每次都是新的。
         "probed_now": fresh,
         "cooldown_seconds": int(PROBE_COOLDOWN.total_seconds()),

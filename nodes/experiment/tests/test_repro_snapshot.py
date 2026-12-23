@@ -2,12 +2,59 @@
 from __future__ import annotations
 
 import errno
+import os
 
 import pytest
 
 from core.state import State
 from nodes.experiment.tools import repro_snapshot
 from nodes.experiment.tools.repro_snapshot import extract_verdict_credibility
+
+
+def test_web_references_do_not_reach_filesystem_or_exhaust_path_budget(tmp_path, monkeypatch):
+    state = State.new("experiment", tmp_path / "runs")
+    refs = [f"https://example.invalid/data/{i}/source.tar.gz?file=abc"
+            for i in range(repro_snapshot._REPRO_MAX_CANDIDATES + 1)]
+    refs.extend(["git+ssh://example.invalid/sim", "//example.invalid/a/b",
+                 "file://example.invalid/a/b", "https://example.invalid/a,b/c"])
+    path = tmp_path / "actual"
+    text = " ".join([*refs, path.as_posix()])
+    probes = []
+    monkeypatch.setattr(repro_snapshot, "_git_root_near", lambda p: probes.append(p))
+    monkeypatch.setattr(repro_snapshot, "_existing_file_candidate",
+                        lambda p, **kw: probes.append(p))
+    repro_snapshot.discover_repo_paths(state, text)
+    repro_snapshot._candidate_files_from_text(text, lambda _: True)
+    assert probes == [str(path), str(path)]
+
+
+def test_prose_cannot_expand_into_a_network_probe(monkeypatch):
+    monkeypatch.setenv("REMOTE_FIXTURE", "//example.invalid/share")
+    assert not repro_snapshot._path_tokens("$REMOTE_FIXTURE/path https://example.invalid")
+    assert not repro_snapshot._path_tokens(r"\\example.invalid\share\input/file")
+
+
+def test_quoted_local_paths_and_duplicate_tokens(tmp_path):
+    path = tmp_path / "数据 folder" / "model"
+    assert repro_snapshot._path_tokens(f'"{path}" "{path}"') == [os.fspath(path)]
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_tool_lookup_batched_with_legacy_fallback(monkeypatch, complete):
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        if cmd.startswith("for tool "):
+            return "gcc\0/space dir/gcc\0done" if complete else "gcc\0partial"
+        if cmd.startswith("command -v gcc "):
+            return "/space dir/gcc"
+        return ""
+
+    monkeypatch.setattr(repro_snapshot, "_run", run)
+    monkeypatch.setattr(repro_snapshot, "_PROBE_TOOLS", {"compiler": ["gcc", "clang"]})
+    assert repro_snapshot._tool_paths() == {"gcc": "/space dir/gcc"}
+    assert len(calls) == (1 if complete else 3)
 
 
 def test_explicit_inconclusive_wins_over_validated_prose():

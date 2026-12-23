@@ -73,7 +73,7 @@ try:
         matching_path_roles,
         validate_path_roles,
     )
-    from .mpi_runtime import mpi_runtime_remediation
+    from .mpi_runtime import mpi_runtime_remediation, singleton_diagnosis
     from .pbs_scheduler import (
         pbs_flavor,
         query_pbs_job,
@@ -95,7 +95,7 @@ except ImportError:
         matching_path_roles,
         validate_path_roles,
     )
-    from tools.mpi_runtime import mpi_runtime_remediation
+    from tools.mpi_runtime import mpi_runtime_remediation, singleton_diagnosis
     from tools.pbs_scheduler import (
         pbs_flavor,
         query_pbs_job,
@@ -3980,6 +3980,7 @@ def _persist_submission_intent(
     nonce = str(base.get("submission_nonce") or "").strip()
     payload = {
         **base,
+        **_submission_dispatch(state),
         "intent_status": "prepared",
         "route_attempt_id": route_attempt_id,
         "command_sha256": hashlib.sha256(
@@ -6965,6 +6966,66 @@ def _referenced_files_payload(command: str, workdir: Any, state: Any) -> dict[st
         return {}
 
 
+def _submission_dispatch(state: State) -> dict:
+    """Bind the launch to Core's original invocation, before dispatching it."""
+    from core import approvals, research_isolation
+
+    if not research_isolation.active(state):
+        return {}
+    operation = approvals.current_operation(state)
+    if not operation or operation["tool"] != "submit_job":
+        return {}
+    return {"original_dispatch": {
+        "run_id": operation["run_id"],
+        "tool_call_id": operation["tool_call_id"],
+        "dispatch_anchor": operation["dispatch_anchor"],
+        "arguments_sha256": approvals.invocation_arguments_digest(operation["arguments"]),
+    }}
+
+
+async def _recover_submission(arguments, *, state=None, tool_call_id=None):
+    """Only return the original scheduler acceptance, never replay submit_job."""
+    from core import approvals, research_isolation
+
+    anchor = getattr(state, "_tool_dispatches", {}).get(tool_call_id)
+    if not anchor or arguments.get("dry_run") is not False:
+        return None
+    if not research_isolation.active(state) and tool_call_id not in research_isolation.held_names(state):
+        return None
+    dispatch = {
+        "run_id": state.run_id,
+        "tool_call_id": tool_call_id,
+        "dispatch_anchor": anchor,
+        "arguments_sha256": approvals.invocation_arguments_digest(arguments),
+    }
+    if arguments.get("scheduler") == "ssh" or arguments.get("resource_id") is not None:
+        from . import managed_ssh
+
+        identity = await managed_ssh.recover_submission(state, dispatch, arguments.get("resource_id"))
+    else:
+        from . import external_submission_recovery as recovery
+
+        intents = [row for row in recovery._all_payloads(state, recovery._INTENT_TYPE)
+                   if row.get("original_dispatch") == dispatch]
+        if len(intents) != 1:
+            return None
+        intent = intents[0]
+        nonce = intent.get("submission_nonce")
+        if not nonce or recovery._attempt_key(intent) != nonce:
+            return None
+        receipt = await asyncio.to_thread(recovery.reconcile_external_submission, state, nonce)
+        identity = receipt.get("resolved_identity") or {}
+        if (receipt.get("status") != "success" or receipt.get("route_attempt_id") != nonce
+                or identity.get("scheduler") != intent.get("scheduler")):
+            return None
+        identity = {**identity, "submission_nonce": nonce,
+                    "recovery_artifact_id": receipt.get("recovery_artifact_id")}
+    if not identity or not identity.get("job_id"):
+        return None
+    return {"result": {**identity, "status": "submitted", "do_not_resubmit": True,
+                       "safe_to_retry": False, "observation_source": "original_submission"}}
+
+
 def _route_project_ssh(native_submit):
     """Route before applying native resource defaults to omitted arguments."""
     contract = signature(native_submit)
@@ -6974,6 +7035,7 @@ def _route_project_ssh(native_submit):
     async def submit(
         state: State, command: str, scheduler: str = default_scheduler, *args, **kwargs
     ) -> dict:
+        from core import research_isolation
         from core.research_deadline import closing
         supplied = contract.bind(state, command, scheduler, *args, **kwargs).arguments
         if not supplied.get("dry_run", True):
@@ -6991,8 +7053,15 @@ def _route_project_ssh(native_submit):
                 return {"status": "error", "reason": "resource_requires_ssh", "job_submitted": False}
             extras = supplied.pop("_", {})
             del supplied["state"], supplied["scheduler"]
-            return await submit_ssh(state, **supplied, **extras)
-        return await native_submit(state, command, scheduler, *args, **kwargs)
+            result = await submit_ssh(state, **supplied, **extras)
+        else:
+            result = await native_submit(state, command, scheduler, *args, **kwargs)
+        if (not supplied.get("dry_run", True) and research_isolation.active(state)
+                and (result.get("reason") == "ssh_job_unconfirmed"
+                     or result.get("status") in {"submission_outcome_unknown", "accepted_identity_unresolved",
+                                                 "submitted_needs_recovery"})):
+            return {**result, "outcome": "unknown", "do_not_resubmit": True, "safe_to_retry": False}
+        return result
 
     return submit
 
@@ -9761,6 +9830,10 @@ def _probe_external_job_health_impl(state: Any, scheduler: str, job_id: str,
     # error_evidence / decision / 任何门都不读它；它只让模型在同一份 health 里
     # 看到"这行日志对应哪条修法"。
     diagnosis: list[dict[str, Any]] = []
+    requested = record.get("requested_resources") or {}
+    ranks = requested.get("mpi_ranks", 1) if isinstance(requested, dict) else 1
+    check_world = phase == "terminal" and type(ranks) is int and ranks > 1
+    payload_tails = {}
     for path in log_paths + bootstrap_paths:
         if not isinstance(path, str) or not path:
             continue
@@ -9768,6 +9841,8 @@ def _probe_external_job_health_impl(state: Any, scheduler: str, job_id: str,
         if not _path_is_within(real, allowed, remote=record.get("slurm_target") is not None):
             continue
         text = _job_tail(record, real)
+        if check_world and path in log_paths:
+            payload_tails[real] = text
         for marker in _health_error_markers(contract):
             if marker and str(marker).casefold() in text.casefold():
                 errors.append({"path": real, "marker": str(marker)})
@@ -9782,6 +9857,14 @@ def _probe_external_job_health_impl(state: Any, scheduler: str, job_id: str,
             if candidate is not None:
                 remediation = candidate
                 errors.append({"path": real, "marker": candidate["kind"]})
+    # A launcher can split ranks across streams or recover later in this job.
+    # Reuse the authorized payload tails once, excluding bootstrap and aliases.
+    if payload_tails and remediation is None:
+        remediation = singleton_diagnosis("\n".join(payload_tails.values()), ranks)
+        if remediation:
+            for source, tail in payload_tails.items():
+                if any(sample in tail for sample in remediation["evidence"]):
+                    errors.append({"path": source, "marker": remediation["kind"]})
     stall_after_s = int(contract.get("stall_after_s") or 900)
     progress_age_s = (
         None if progress_newest is None else max(0.0, now - progress_newest)
@@ -9895,11 +9978,17 @@ async def _wait_for_external_job(
     _raise_if_external_wait_cancelled(state)
     from core import job_wait
     from core.research_deadline import ResearchTimeExpired, wall_window
+
+    async def read_health():
+        return await job_wait.read_observation(
+            state, _probe_external_job_health_cancellable(
+                state, scheduler, job_id, namespace, **_nonce_kwargs(submission_nonce)),
+            identity=dict(scheduler=scheduler, job_id=job_id, submission_nonce=submission_nonce))
+
     initial = None
     try:
         async with wall_window(state):
-            initial = await _probe_external_job_health_cancellable(
-                state, scheduler, job_id, namespace, **_nonce_kwargs(submission_nonce))
+            initial = await read_health()
     except ResearchTimeExpired:
         return job_wait.deadline_observation(initial, scheduler=scheduler, job_id=job_id,
                                              submission_nonce=submission_nonce)
@@ -9939,8 +10028,7 @@ async def _wait_for_external_job(
     job_wait.register(state, "wait_for_external_job", arguments, identity)
 
     async def observe():
-        health = await _probe_external_job_health_cancellable(
-            state, scheduler, job_id, namespace, **_nonce_kwargs(submission_nonce))
+        health = await read_health()
         state.append_transcript("external_job_wait_tick", scheduler=scheduler, job_id=job_id,
                                 health_state=health.get("health_state"),
                                 resource_health=health.get("resource_health"),
@@ -9986,7 +10074,7 @@ async def _wait_for_external_job(
         "wait_outcome": "wait_elapsed_running",
         "health": health,
         "handoff_eligible": handoff_eligible,
-        "note": (
+        "note": health.get("research_followup") or (
             (
                 "仍在运行；健康证据等级见 health_state/health_evidence_level。"
                 "已完成一次受管等待。若本次会话无需继续监控，"
@@ -14478,6 +14566,7 @@ def _submit_job_properties(properties: dict) -> dict:
 register_tool(
     ToolDefinition(
         name="submit_job",
+        interrupted_recovery=_recover_submission,
         description=(
             '把会活过本次调用的工作交给调度器：真正的构建、simulation、并行启动器、长任务。默认 dry_run=true 只渲染脚本；dry_run=false 才提交。\n'
             '\n'
@@ -14500,7 +14589,13 @@ register_tool(
                     "enum": list(SUBMIT_SCHEDULERS),
                 },
                 "job_name": {"type": "string"},
-                "mpi_ranks": {"type": "integer", "minimum": 1},
+                "mpi_ranks": {
+                    "type": "integer", "minimum": 1,
+                    "description": (
+                        "请求进程数。多 rank 先用同环境已有通信证据，缺证时可用 hpc-build 的 "
+                        "validation/mpi_probe.py。实际应用仍需验证通信规模与结果。"
+                    ),
+                },
                 "cpus_per_rank": {"type": "integer", "minimum": 1},
                 "gpus": {"type": "integer", "minimum": 0},
                 "memory_gb": {

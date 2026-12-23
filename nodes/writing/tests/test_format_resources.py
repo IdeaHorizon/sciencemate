@@ -21,13 +21,71 @@ def test_bundled_source_and_derived_assets_match_recorded_upstream_bytes(family)
     assert all((root / r["path"]).is_file() for r in rows)
 
 
-@pytest.mark.parametrize("family,language", [(f, "en") for f in ["generic", "revtex", "ieee", "acm", "springer_nature", "elsevier", "plos", "tmlr"]] + [("generic", "zh")])
-def test_real_prepared_project_builds_custom_structure_equation_citations_table(tmp_path, family, language):
+@pytest.mark.parametrize("request_options,expected", [
+    ({"venue": "generic"}, "11pt,a4paper"),
+    ({"venue": "Elsevier", "columns": 2}, "final,5p,twocolumn"),
+    ({"format_id": "elsevier", "journal_option": "3p", "columns": 2}, "final,3p,twocolumn"),
+    ({"format_id": "elsevier", "reference_style": "elsarticle-harv"}, "preprint,12pt,authoryear"),
+    ({"format_id": "elsevier", "journal_option": "review"}, "review,12pt"),
+    ({"format_id": "revtex", "journal_option": "pra", "columns": 2}, "aps,pra,reprint,twocolumn"),
+    ({"format_id": "ieee", "article_type": "conference", "columns": 1}, "conference,onecolumn"),
+    ({"format_id": "elsevier", "stage": "accepted", "journal_option": "1p"}, "final,1p"),
+])
+def test_requested_journal_layout_reaches_the_entry(tmp_path, request_options, expected):
+    bootstrap()
+    prepared = asyncio.run(execute(
+        "prepare_manuscript_format", _state(tmp_path),
+        section_ids=["discussion"], **request_options,
+    ))
+    assert prepared["status"] == "success", prepared
+    entry = Path(prepared["main_path"]).read_text()
+    assert entry.startswith(r"\documentclass[" + expected + "]")
+    assert prepared["format"]["columns"] == request_options.get("columns", 1)
+    assert r"\input{sections/discussion.tex}" in entry
+    assert r"\begin{abstract}" not in entry and "sections/abstract.tex" not in entry
+    assert not (Path(prepared["main_path"]).parent / "sections/abstract.tex").exists()
+
+
+@pytest.mark.parametrize("options", [
+    {"format_id": "elsevier", "journal_option": "preprint", "columns": 2},
+    {"format_id": "elsevier", "journal_option": "5p", "columns": 1},
+    {"format_id": "elsevier", "journal_option": "1p", "columns": 2},
+    {"format_id": "elsevier", "journal_option": "cas-dc"},
+    {"format_id": "tmlr", "columns": 2},
+    {"format_id": "elsevier", "stage": "accepted"},
+    {"format_id": "elsevier", "stage": "accepted", "journal_option": "review"},
+    {"format_id": "ieee", "article_type": "journal", "journal_option": "conference"},
+    {"venue": "Unknown journal", "stage": "initial"},
+    {"venue": "Unknown journal"},
+    {"venue": "IEEE", "format_id": "elsevier"},
+    {"venue": "https://elsevier.com.invalid/journal", "stage": "revision"},
+])
+def test_unresolved_layout_never_installs_a_different_template(tmp_path, options):
     bootstrap()
     state = _state(tmp_path)
-    prepared = asyncio.run(execute("prepare_manuscript_format", state, format_id=family,
-        title="工程排版验证" if language == "zh" else "Engineering format verification", language=language,
-        section_ids=["abstract", "definitions", "proof"], stage="initial", **({"anonymous": True} if family == "acm" else {})))
+    result = asyncio.run(execute("prepare_manuscript_format", state, **options))
+    assert result["status"] == "needs_selection" and result["error"]
+    assert not (paper_dir(state) / "formatted-manuscript").exists()
+
+
+@pytest.mark.parametrize("family,language,columns", [
+    (f, "en", None) for f in
+    ["generic", "revtex", "ieee", "acm", "springer_nature", "elsevier", "plos", "tmlr"]
+] + [("generic", "zh", None), ("elsevier", "en", 2), ("revtex", "en", 2)])
+def test_real_prepared_project_builds_custom_structure_equation_citations_table(
+    tmp_path, family, language, columns,
+):
+    bootstrap()
+    state = _state(tmp_path)
+    multiple = family in {"elsevier", "revtex", "springer_nature"}
+    authors = ["K. Example", "J. Sample"] if multiple else []
+    prepared = asyncio.run(execute(
+        "prepare_manuscript_format", state, format_id=family, authors=authors,
+        title="工程排版验证" if language == "zh" else "Engineering format verification",
+        language=language,
+        section_ids=["abstract", "definitions", "proof"], stage="initial", columns=columns,
+        **({"anonymous": True} if family == "acm" else {}),
+    ))
     assert prepared["status"] == "success", prepared
     paths = prepared["section_paths"]
     Path(paths["abstract"]).write_text("This document tests a local formatting implementation. It makes no research claim.")
@@ -42,6 +100,9 @@ only to test bibliography transport~\cite{shannon1948}.
 \end{table}
 """)
     Path(paths["proof"]).write_text(r"\section{Verification} Expanding the product gives Eq.~\ref{eq:identity}. Table~\ref{tab:values} exercises a cross-reference. This is a build regression, not a study or manuscript-quality evaluation.")
+    if columns == 2:
+        with Path(paths["proof"]).open("a") as stream:
+            stream.write(r"\par\ifdim\columnwidth<.8\textwidth Two columns\else One column\fi")
     root = Path(prepared["main_path"]).parent
     (root / "refs.bib").write_text("""@article{shannon1948,
  author={Claude E. Shannon},
@@ -67,6 +128,10 @@ only to test bibliography transport~\cite{shannon1948}.
     compact = "".join(text.casefold().split())
     assert ("工程排版验证" if language == "zh" else "engineeringformatverification") in compact
     assert "definitions" in compact and "verification" in compact
+    if authors:
+        assert "example" in compact and "sample" in compact
+    if columns == 2:
+        assert "twocolumns" in compact
     # Native outline navigation must never fabricate sections/<id> paths.
     before = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*.tex")}
     outline = asyncio.run(execute("write_outline", state, outline={"parts": [
@@ -117,6 +182,27 @@ def test_invalid_selection_does_not_install_or_overwrite_an_author_project(tmp_p
     assert result["status"] == "error", result
     assert not (paper_dir(state) / "manuscript_project.json").exists()
     assert not (paper_dir(state) / "formatted-manuscript/main.tex").exists()
+
+
+def test_layout_follows_the_selected_entry_not_the_last_template(tmp_path):
+    from nodes.writing.tools.w_format import format_context
+
+    bootstrap()
+    state = _state(tmp_path)
+    initial = asyncio.run(execute("prepare_manuscript_format", state, venue="Elsevier", columns=2))
+    root = Path(initial["main_path"]).parent
+    for directory, entry in [(root, "letter.tex"), (root.parent / "other", "main.tex")]:
+        directory.mkdir(exist_ok=True)
+        (directory / entry).write_text(r"\documentclass{article}\begin{document}Text\end{document}")
+        changed = asyncio.run(execute(
+            "configure_manuscript_project", state, source_path=str(directory), main_tex=entry,
+        ))
+        assert changed["status"] == "success"
+        assert format_context(state) == {}
+    asyncio.run(execute(
+        "configure_manuscript_project", state, source_path=str(root), main_tex="main.tex",
+    ))
+    assert format_context(state)["columns"] == 2
 
 
 def test_structure_reports_real_defects_without_requiring_imrad(tmp_path):

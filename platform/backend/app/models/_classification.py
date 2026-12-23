@@ -142,7 +142,7 @@ BY_TABLE: dict[str, dict[str, str]] = {
         "inherited_from_desktop": IDENTITY, "inherited_backend_id": IDENTITY,
         "credential_source": DECISION,
         "encrypted_api_key": DECISION,
-        "context_window_tokens": DECISION,
+        "context_window_tokens": DECISION, "catalog_window_tokens": PAST,
     },
     "user_model_backend_preferences": {"role": IDENTITY, "backend_id": DECISION},
     "sessions": {

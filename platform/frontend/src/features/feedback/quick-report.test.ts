@@ -2,6 +2,27 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ResearchSession, SessionMessage } from "../sessions/types";
 import { quickReport } from "./quick-report.ts";
+import { eventReadFailure } from "../execution/lib/run-event-recovery.ts";
+import { ExecutionReadApiError } from "../execution/lib/execution-read-client.ts";
+
+test("an alive worker and a degraded event reader are recorded separately without raw errors or unrelated runs", () => {
+  const detail = { projectId: "p", id: "s", execution: {
+    runId: "current", phase: "alive", observation: { observer: "connected", disconnectCount: 0 },
+  } } as ResearchSession;
+  const input = { project: "p", session: "s", detail, attempts: [], agent: "Windows", online: true };
+  const reader = {
+    runId: "current", stream: "polling", history: "success", cursor: 91,
+    failures: [eventReadFailure("stream", new Error("private")), eventReadFailure("backfill",
+      new ExecutionReadApiError({ status: 503, code: "private", message: "private", requestId: "private" }))],
+  };
+  const run = quickReport({ ...input, reader }).session?.run;
+  assert.equal(run?.has_error, false);
+  assert.equal(run?.event_reader?.stream, "polling");
+  assert.equal(run?.event_reader?.cursor, 91);
+  assert.deepEqual(run?.event_reader?.last_failures.map(f => f.stage), ["stream", "backfill"]);
+  assert.doesNotMatch(JSON.stringify(run), /private/);
+  assert.equal(quickReport({ ...input, reader: { ...reader, runId: "other" } }).session?.run?.event_reader, undefined);
+});
 
 test("quick download runs without cached data, network, a token or a version request", () => {
   const report = quickReport({ online: false, attempts: [], build: "0.5.27", agent: "Windows private" });

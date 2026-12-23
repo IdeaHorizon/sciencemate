@@ -44,6 +44,25 @@ def test_exported_pair_survives_later_working_source_pdf_zip_and_note_edits(tmp_
     assert submission_status(record, state.project_worktree)["working_copy_matches"] is False
 
 
+def test_deep_source_names_fit_snapshot_without_renaming_bundle_members(tmp_path):
+    from zipfile import ZipFile
+
+    state = _state(tmp_path)
+    source = manuscript_dir(state) / "sections" / ("measurement_" * 10 + "series.tex")
+    source.write_text("A separate source file.")
+    record = _export(state, source_only=True)
+    meta = record["metadata"]
+    rows = meta["delivery_snapshot"]["source_files"]
+    captured = next(r for r in rows if Path(r["path"]).name == source.name)
+    saved = state.project_worktree / captured["snapshot_path"]
+    assert len(str(saved)) < 248 and saved.read_bytes() == source.read_bytes()
+    with ZipFile(_saved(state, meta, "source_bundle_path")) as bundle:
+        assert bundle.read(f"sections/{source.name}") == source.read_bytes()
+    assert submission_status(record, state.project_worktree)["registered"]
+    saved.write_text("changed")
+    assert not submission_status(record, state.project_worktree)["registered"]
+
+
 def test_new_same_title_export_preserves_both_versioned_pairs(tmp_path):
     state = _state(tmp_path)
     _rendered(state)

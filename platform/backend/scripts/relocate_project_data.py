@@ -26,7 +26,7 @@ import asyncio
 import shutil
 import subprocess
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -60,8 +60,13 @@ def _relocated(target_root: Path, recorded_path: str) -> Path:
     目录名怎么拼是 `project_repository` 的事（POSIX 用 id 原文，Windows 用 sha256 的前 12 位，
     见 `_worktree_dir_name`）；这里不重新算 —— 重算过一次，Windows 上就把 0/1 个会话判成
     "搬完仍然查无此处"（升级彩排抓到的）。路径即身份，身份不变，变的只是根。"""
-    old = Path(recorded_path)
-    return target_root / "project-worktrees" / old.parent.name / old.name
+    # The source platform determines the separator, not the host doing the restore.
+    win = PureWindowsPath(recorded_path)
+    old = win if win.drive else PurePosixPath(recorded_path)
+    parts = (old.parent.name, old.name)
+    if any(not name or name in {".", ".."} or Path(name).name != name for name in parts):
+        raise ValueError("Invalid recorded worktree path")
+    return target_root.joinpath("project-worktrees", *parts)
 
 
 def _repository_dir_under(target_root: Path, project_id: str) -> Path | None:

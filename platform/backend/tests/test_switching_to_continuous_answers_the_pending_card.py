@@ -21,8 +21,11 @@ from tests.test_local_runtime_api import _headers, _token, runtime_client  # noq
 _BINDING = AppRunBinding("u", "s", "r", "s")
 
 
-@pytest.mark.parametrize("mode", ["autonomous", "unattended"])
-async def test_old_worker_gets_latest_scope_and_waits_for_human_until_restart(mode, caplog):
+@pytest.mark.parametrize(("mode", "approval_capable"), [
+    ("autonomous", False), ("unattended", False),
+    ("continuous_research", False), ("continuous_research", True),
+])
+async def test_old_worker_keeps_latest_scope_until_restart(mode, approval_capable, caplog):
     session = _ProjectHarnessSession(
         project_id="p", session_id="s", owner_user_id="u", platform_context_hash=None,
         process=SimpleNamespace(returncode=None), stderr_task=None, provider_secrets=(),
@@ -31,7 +34,8 @@ async def test_old_worker_gets_latest_scope_and_waits_for_human_until_restart(mo
 
     async def rpc(payload, **_kwargs):
         assert payload["op"] == "status"
-        return {"type": "status", "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION}
+        return {"type": "status", "sandbox_protocol_version": SANDBOX_PROTOCOL_VERSION,
+                "supports_review_pending": approval_capable}
 
     session._rpc_locked = rpc
     assert await _probe_worker_status(session)
@@ -50,6 +54,7 @@ async def test_create_and_update_keep_mode_and_permission_scope_separate(
     requests = []
     monkeypatch.setattr(local_execution, "review_pending_decisions", requests.append)
     for override, expected in [
+        ({"operation_mode": "continuous_research"}, "continuous_research"),
         ({}, "autonomous"), ({"operation_mode": "unattended"}, "unattended"),
     ]:
         created = await client.post(
@@ -78,14 +83,14 @@ async def test_create_and_update_keep_mode_and_permission_scope_separate(
     await update(operation_mode="unattended")
     await update(cycle_soft_limit=3)
     assert requests == [project_id]
-    for mode in ("unattended", "assisted", "autonomous"):
+    for mode in ("unattended", "assisted", "continuous_research", "autonomous"):
         await update(
             operation_mode="autonomous", autonomous_authorized_risk_classes=[" * ", "compute"],
         )
         config = await update(operation_mode=mode)
         assert config["operation_mode"] == mode
         assert config["autonomous_authorized_risk_classes"] == ["compute"]
-    assert requests == [project_id] * 6
+    assert requests == [project_id] * 8
 
 
 @pytest.mark.parametrize("mode, status, still_paused, should_review", [
@@ -93,6 +98,7 @@ async def test_create_and_update_keep_mode_and_permission_scope_separate(
     ("unattended", "waiting_human", True, True),
     ("autonomous", "waiting_permission", True, False),
     ("unattended", "waiting_permission", True, True),
+    ("continuous_research", "waiting_permission", True, True),
     ("unattended", "waiting_human", False, False),
     ("unattended", "completed", True, False),
 ])

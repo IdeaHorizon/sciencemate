@@ -47,6 +47,7 @@ def runtime_versions(record: dict, info: dict, desktop: str | None) -> dict:
         "desktop_version": desktop,
         "update_available": bool(remote and desktop and is_newer(desktop, remote)),
         "supports_unattended": unattended,
+        "supports_continuous_research": isinstance(modes, list) and "continuous_research" in modes,
         "update_idle": info.get("update_idle")
         if type(info.get("update_idle")) is bool else None,
     }
@@ -231,13 +232,20 @@ async def ask_connected(record: dict, credentials: dict, method: str, path: str,
             response.status_code == 422
             and method == "POST"
             and path == "/api/v1/projects/"
-            and kwargs.get("json", {}).get("operation_mode") == "unattended"
+            and kwargs.get("json", {}).get("operation_mode") in (
+                "unattended", "continuous_research",
+            )
             and isinstance(detail, list)
             and any(
                 isinstance(item, dict) and item.get("loc") == ["body", "operation_mode"]
                 and item.get("type") == "enum" for item in detail
             )
         ):
+            if kwargs["json"]["operation_mode"] == "continuous_research":
+                raise ThereIsNoSuchHomeError(
+                    "请先更新远程后端再使用「持续科研」。",
+                    en="Update the server to use Continuous research.", status=422,
+                )
             raise ThereIsNoSuchHomeError(
                 "远程后端不支持「无人值守」。请更新后端，或选择「自主」或「协作」。",
                 en="Unattended is unavailable. Update the server or choose Autonomous or Assisted.",

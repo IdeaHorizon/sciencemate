@@ -70,7 +70,9 @@ async def test_recover_across_independent_truncations_and_finish_all_edits(
     target.write_text(original)
     entries = [f"Revision {i:05d}. Evaluate the stated evidence.\n" for i in range(3800)]
     for i, old in enumerate(pending):
-        entries[300 * (i + 1)] = f"Replace {old} with {revised[i]}.\n"
+        # Leave more than a full 150k-window page before the first change,
+        # even if no prompt pressure further reduces the page budget.
+        entries[1000 + 240 * i] = f"Replace {old} with {revised[i]}.\n"
     source.write_text("".join(entries))
     assert 170000 < source.stat().st_size < 180000
     state.hook_state["node_inputs"]["revision_items"] = [

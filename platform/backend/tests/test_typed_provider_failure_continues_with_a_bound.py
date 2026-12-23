@@ -203,3 +203,34 @@ async def test_chat_continuation_and_unattended_retry_share_a_single_successor(
     else:
         assert await restart_resume._claim_continuation(db_session, target, session, user)
         assert (await manual()).route == "unused"
+
+
+async def test_research_retries_outages_until_stopped(db_session, monkeypatch):
+    from sqlalchemy import update
+
+    from app.models.project import OperationMode, ProjectConfig
+    from app.models.user import User
+
+    rid = await _seed(db_session, status="failed")
+    await db_session.execute(
+        update(ProjectConfig).values(operation_mode=OperationMode.CONTINUOUS_RESEARCH)
+    )
+    run = await db_session.get(Run, rid)
+    run.summary = {"failure": classified(503)}
+    await db_session.commit()
+    await db_session.refresh(run)
+
+    async def exhausted(*_):
+        return restart_resume.MAX_RECOVERY_ATTEMPTS
+
+    monkeypatch.setattr(restart_resume, "_recovery_depth", exhausted)
+    after = run.updated_at + restart_resume.RESEARCH_RETRY_INTERVAL
+    find = restart_resume.find_resumable_continuous_runs
+    assert not await find(db_session, now=after - timedelta(seconds=1))
+    target, = await find(db_session, now=after)
+    session = await db_session.get(SessionProjection, run.session_id)
+    user = await db_session.get(User, session.created_by_user_id)
+    assert await restart_resume._claim_continuation(db_session, target, session, user)
+    run.summary = {**run.summary, "interruptionRequestedAt": after.isoformat()}
+    await db_session.commit()
+    assert not await find(db_session, now=after + timedelta(days=1))

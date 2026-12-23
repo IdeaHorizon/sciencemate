@@ -14,7 +14,7 @@ from urllib.parse import quote
 import httpx
 
 from core import paths as _paths
-from shared.contrib.literature_identity import normalize_doi, normalize_title
+from shared.contrib.literature_identity import arxiv_reference, normalize_doi, normalize_title
 
 logger = logging.getLogger(__name__)
 
@@ -1098,7 +1098,7 @@ def _valid_pdf_cache(path: str) -> bool:
 
 def fetch_arxiv_pdf(arxiv_id: str, output_dir: str | None = None) -> str:
     """下载 arXiv PDF"""
-    if not arxiv_id:
+    if not arxiv_id or arxiv_reference({"arxiv_id": arxiv_id}).identifier != arxiv_id:
         return ""
     
     output_dir = paper_cache_dir(output_dir)
@@ -1296,28 +1296,7 @@ def _run_strategy(strategy_name: str, doi: str, paper, output_dir: str) -> tuple
 
 def _try_arxiv(paper, output_dir: str) -> tuple:
     """尝试从 arXiv 下载 PDF."""
-    arxiv_id = ""
-    # 从 source 判断
-    if hasattr(paper, 'source') and (paper.source or "").lower() == "arxiv":
-        url = getattr(paper, 'url', "") or ""
-        m = re.search(r'arxiv\.org/abs/(\d{4}\.\d{4,5})', url)
-        if m:
-            arxiv_id = m.group(1)
-    if not arxiv_id:
-        doi = (getattr(paper, 'doi', "") or "")
-        m = re.search(r'10\.48550/[Aa][Rr][Xx][Ii][Vv]\.(\d{4}\.\d{4,5})', doi)
-        if m:
-            arxiv_id = m.group(1)
-    if not arxiv_id:
-        pdf_url = getattr(paper, 'pdf_url', "") or ""
-        m = re.search(r'arxiv\.org/pdf/(\d{4}\.\d{4,5})', pdf_url)
-        if m:
-            arxiv_id = m.group(1)
-    if not arxiv_id:
-        url = getattr(paper, 'url', "") or ""
-        m = re.search(r'arxiv\.org/abs/(\d{4}\.\d{4,5})', url)
-        if m:
-            arxiv_id = m.group(1)
+    arxiv_id = arxiv_reference(paper).identifier
     if arxiv_id:
         pdf_path = fetch_arxiv_pdf(arxiv_id, output_dir)
         if pdf_path:
@@ -1398,6 +1377,10 @@ def get_full_text(paper, output_dir: str | None = None, *, deadline: float | Non
     """先走缓存和已配置的常规渠道。仅在缺少可用全文时跟进已有的公开链接。"""
     from .public_copy import MAX_BYTES, cached_verified_copy, evidence_url, find_public_copy, verified_text
 
+    ref = arxiv_reference(paper)
+    if ref.error:
+        return {"source": "none", "text": "", "pdf_path": "", "attempted_strategies": [],
+                "fulltext_reason": ref.error, "identifier_fields": list(ref.fields)}
     output_dir = paper_cache_dir(output_dir)
     cached = cached_verified_copy(paper, output_dir)
     if cached:
@@ -1421,14 +1404,13 @@ def get_full_text(paper, output_dir: str | None = None, *, deadline: float | Non
         result = _standard_full_text(paper, output_dir)
     if result.get("pdf_path") and result.get("source"):
         result.setdefault("attempted_strategies", [result["source"]])
-    if not any(urls) or not getattr(paper, "title", ""):
-        return result
-
     # The standard chain can return a JSON index in pdf_path. It cannot
     # substitute for the paper, even if it contains a long abstract.
     path = Path(result.get("pdf_path") or "")
     if path.suffix.lower() == ".pdf":
         try:
+            if not (getattr(paper, "title", "") or "").strip():
+                raise ValueError("missing_target_title")
             if path.stat().st_size > MAX_BYTES:
                 raise ValueError("document_too_large")
             doi = normalize_doi(getattr(paper, "doi", ""))
@@ -1440,15 +1422,19 @@ def get_full_text(paper, output_dir: str | None = None, *, deadline: float | Non
                           and normalize_title(result.get("oa_title")) == normalize_title(paper.title)
                           and evidence_url(result.get("oa_url") or ""))
             data = path.read_bytes()
-            result["text"] = verified_text(data, paper.title, doi, linked_doi=linked)
+            result["text"] = verified_text(data, paper.title, doi, linked_doi=linked,
+                                           arxiv_id=ref.identifier, observed=result)
+            result["pdf_sha256"] = hashlib.sha256(data).hexdigest()
             if linked:
                 result.update(fulltext_url=evidence_url(result["oa_url"]),
-                              doi_source="https://api.unpaywall.org/v2/" + doi,
-                              pdf_sha256=hashlib.sha256(data).hexdigest())
+                              doi_source="https://api.unpaywall.org/v2/" + doi)
             return result
         except (ImportError, ValueError, RuntimeError, OSError) as exc:
-            result.setdefault("failure_reasons", {})[result["source"]] = str(exc)[:120]
+            reason = "pdf_parser_unavailable" if isinstance(exc, ImportError) else str(exc)[:120]
+            result.setdefault("failure_reasons", {})[result["source"]] = reason
             result.update(pdf_path="", text="", source="none", model_figures=[])
+    if not any(urls) or not getattr(paper, "title", ""):
+        return result
     public = find_public_copy(paper, urls, output_dir, deadline=deadline)
     strategies = result.setdefault("attempted_strategies", [])
     if "public_copy" not in strategies:
@@ -1464,12 +1450,12 @@ def _standard_full_text(paper, output_dir):
     publisher, _ = _classify_publisher(doi)
     article_is_oa, article_oa_url = _check_article_oa(paper)
     # arXiv 本身是开放存档；其 DOI 形式通常为 10.48550/arXiv.*。
-    paper_url = str(getattr(paper, "url", "") or "").lower()
-    arxiv_known_oa = "arxiv.org" in paper_url or doi.lower().startswith("10.48550/arxiv.")
+    ref = arxiv_reference(paper)
+    arxiv_known_oa = bool(ref.number)
 
     # 0. 手动缓存检查（所有论文都先检查）
-    if doi:
-        # 新命名
+    if doi and not ref.version:
+        # An older DOI-only file name cannot identify a requested revision.
         safe_name = _cache_filename(doi)
         cache_path = os.path.join(output_dir, safe_name)
         # 兼容旧命名（无出版商前缀），但同样必须通过 PDF 魔数校验。
@@ -1558,6 +1544,8 @@ def _standard_full_text(paper, output_dir):
 
     for strategy in strategy_chain:
         if not doi and strategy not in {"arxiv", "pdf_url"}:
+            continue
+        if strategy == "arxiv" and not ref.number:
             continue
         result["attempted_strategies"].append(strategy)
         if strategy == "arxiv":

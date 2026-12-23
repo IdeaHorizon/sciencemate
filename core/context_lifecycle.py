@@ -84,25 +84,43 @@ class CompactionResult:
         return self.tokens_after <= self.target_tokens
 
 
+@dataclass(frozen=True)
+class InputBudget:
+    tokens: int
+    margin: int
+    constraint: str
+
+    @classmethod
+    def measure(cls, harness, state, output_tokens=None):
+        from . import summarizer as sm
+
+        hard = sm.hard_cap_window(harness, state)
+        effective = sm.effective_context_window(harness, state)
+        output = (
+            getattr(harness, "max_output_tokens", 0) if output_tokens is None else output_tokens
+        )
+        margin = sm.presend_margin(hard)
+        # A degradation observation already measures prompt alone. Never
+        # subtract the reply from that prompt-only observation a second time.
+        threshold = int(effective * sm.compression_ratio(harness.summarizer))
+        safe = max(0, hard - int(output or 0) - margin)
+        if safe < threshold:
+            return cls(safe, margin, "reply_reserve")
+        if effective < hard:
+            return cls(threshold, margin, "observed_prompt")
+        if hard < sm.configured_context_window(harness, state):
+            return cls(threshold, margin, "provider_limit")
+        return cls(threshold, margin, "configured_ratio")
+
+
 def target_tokens(harness, state, output_tokens=None):
     """Raw message allowance after schemas, response reserve and safety margin."""
     from . import summarizer as sm
 
-    window = sm.hard_cap_window(harness, state)
-    output = int(
-        output_tokens
-        if output_tokens is not None
-        else getattr(harness, "max_output_tokens", 0) or 0
-    )
-    threshold = float(harness.summarizer.trigger_threshold or 0.7)
-    # A decode-degradation observation measures the prompt alone. Reserving
-    # output against it a second time can turn a small transient failure into
-    # an impossible (zero-token) context budget.
-    desired = min(int(sm.effective_context_window(harness, state) * threshold),
-                  window - output - sm.presend_margin(window))
+    budget = InputBudget.measure(harness, state, output_tokens)
     return max(
         0,
-        int(desired / sm.effective_calibration(state))
+        int(budget.tokens / sm.effective_calibration(state))
         - sm._state_int(state, sm._TOOL_SCHEMA_TOKENS_KEY),
     )
 
@@ -428,6 +446,10 @@ def _with_history_reference(state, messages, reference):
 def _timed_request(state):
     deadline = getattr(state, "research_deadline", None)
     if not isinstance(deadline, dict) or not deadline.get("accepted_at"):
+        from .work_progress import REVISION_KEY
+        ledger = getattr(state, "hook_state", {}).get(REVISION_KEY) or {}
+        if ledger.get("identity"):
+            return [ledger["identity"], ledger.get("changed_at"), ledger.get("last_receipt")]
         return None
     return [deadline["accepted_at"], getattr(state, "platform_attempt_id", None),
             getattr(state, "parent_dispatch_id", None)]
@@ -469,7 +491,9 @@ def _finish_compaction(harness, state, messages, candidate, strategy, reason, re
         reason = reason or "protected_context_exceeds_budget"
     result = CompactionResult(strategy, status, before, after, target, reason, reference)
     if state:
-        data = {**asdict(result), "target_met": result.target_met}
+        from . import summary_policy
+        coverage = summary_policy.commit(state, messages, candidate, turn, reason, reference)
+        data = {**asdict(result), "target_met": result.target_met, "summary_coverage": coverage}
         state.hook_state["_context_compaction"] = {**data, "turn": turn}
         if status == "ready" and strategy == "archive" and reason in {"truncated", "empty", "oversized_ledger", "invalid_ledger"}:
             state.hook_state["_context_compaction"]["fallback_request"] = _timed_request(state)

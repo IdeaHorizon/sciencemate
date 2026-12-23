@@ -7,6 +7,7 @@ import base64
 import binascii
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
@@ -320,6 +321,25 @@ def _decision_response(decision: Decision) -> DecisionResponse:
     )
 
 
+def _observe_workspace(project_id, session_id, obs, ledger, contracts, run_start_by_run, run_ids):
+    """Resolve Git and read task bindings together on the repository thread."""
+    from app.services.project_repository import ProjectRepositoryError, get_project_repository
+
+    workspace = get_project_repository().session_status(str(project_id), session_id)
+    path = getattr(workspace, "path", None)
+    if not isinstance(path, (str, Path)) or not str(path).strip():
+        raise ProjectRepositoryError("Missing session workspace path")
+    root = Path(path)
+    if not root.is_absolute() or not root.is_dir():
+        raise ProjectRepositoryError("Invalid session workspace directory")
+    outputs = obs.deliverables_view(ledger, root)
+    bindings = {
+        rid: obs.task_binding_view(contracts, root / "tasks", run_start_by_run.get(rid))
+        for rid in run_ids
+    }
+    return outputs, bindings
+
+
 async def _session_authorized(
     db: AsyncSession, *, tenant_id: str, session_id: str, user: User
 ) -> SessionProjection | None:
@@ -621,7 +641,7 @@ async def get_session_observation(
     if project_id:
         from app.services.harness_contract import HarnessContractUnavailable
         from app.services.project_repository import (
-            ProjectRepositoryError, get_project_repository, run_in_repository_thread,
+            ProjectRepositoryError, run_in_repository_thread,
         )
 
         try:
@@ -633,20 +653,17 @@ async def get_session_observation(
             return _error(503, "harness_unavailable", said_of(exc, lang, otherwise={
                 "zh": "无法加载成果：执行环境不可用。",
                 "en": "Could not load outputs: the execution environment is unavailable."}))
+
+        run_ids = [run.id for run in runs]
         try:
-            workspace = await run_in_repository_thread(
-                get_project_repository().session_status, str(project_id), session_id)
-            root = workspace.path
-        except ProjectRepositoryError as exc:
+            deliverables, task_bindings = await run_in_repository_thread(
+                _observe_workspace, project_id, session_id, obs, ledger, contracts,
+                run_start_by_run, run_ids,
+            )
+        except (ProjectRepositoryError, OSError, ValueError) as exc:
             # **显式报错，不降成空**：空列表会被读成"这次什么都没产出"。
             return _error(503, "workspace_unavailable", said_of(exc, lang, otherwise={
                 "zh": "无法读取这个会话的工作区。", "en": "Could not read this session's workspace."}))
-        deliverables = await run_in_repository_thread(
-            obs.deliverables_view, ledger, root)
-        tasks_dir = root / "tasks"
-        for run in runs:
-            task_bindings[run.id] = obs.task_binding_view(
-                contracts, tasks_dir, run_start_by_run.get(run.id))
 
     return {
         "schemaVersion": obs.SCHEMA_VERSION,

@@ -584,8 +584,9 @@ def test_local_gpu_request_is_refused_before_the_confirmation_card(
     assert state.list_artifacts("job_submission") == []
 
 
+@pytest.mark.parametrize(("visible_count", "requested_gpus"), [(1, 1), (2, 2), (4, 2)])
 def test_schedulable_gpu_is_asked_for_by_the_framework_then_submitted(
-    tmp_path, trusted_sandbox, monkeypatch,
+    tmp_path, trusted_sandbox, monkeypatch, visible_count, requested_gpus,
 ):
     """#893 阶段 1（框架侧代改）：卡分得出来、本 run 还没批 → submit_job 自己交回那张
     GPU 授权卡（框架替模型问，RFC_CAPABILITY_GRANTS_LAYERING §3.2），零副作用；人批了，
@@ -594,9 +595,9 @@ def test_schedulable_gpu_is_asked_for_by_the_framework_then_submitted(
     from core import gpu, sandbox
 
     monkeypatch.setenv("HARNESS_JOBS_ROOT", str(tmp_path / "jobs"))
-    monkeypatch.setattr(gpu, "visible_indices", lambda: [0, 1, 2, 3])
+    monkeypatch.setattr(gpu, "visible_indices", lambda: list(range(visible_count)))
     monkeypatch.setattr(gpu, "site_devices", lambda: {
-        i: gpu.Device(i, f"GPU-{i}", i + 3) for i in range(4)})
+        i: gpu.Device(i, f"GPU-{i}", i + 3) for i in range(visible_count)})
     monkeypatch.setattr(sandbox, "_gpu_backend", lambda: ("linux", ""))
     submitted: list[object] = []
 
@@ -609,23 +610,37 @@ def test_schedulable_gpu_is_asked_for_by_the_framework_then_submitted(
     monkeypatch.setattr(rm, "_submit_sync", fake_submit)
     state = _planned_state(tmp_path)
 
-    def submit():
+    def submit(owner, count=requested_gpus):
         return asyncio.run(_submit_job(
-            state=state, command="python train.py", scheduler="local", gpus=2,
+            state=owner, command="python train.py", scheduler="local", gpus=count,
             dry_run=False, execution_params={"case": "test"},
         ))
 
-    asked = submit()
+    asked = submit(state)
     assert asked["status"] == "pause", asked
     meta = asked["pause_event"]["metadata"]
-    assert meta["capability"] == cg.GPU_CAPABILITY and meta["gpus"] == 2
+    assert meta["capability"] == cg.GPU_CAPABILITY and meta["gpus"] == requested_gpus
     assert submitted == [] and state.list_artifacts("job_submission") == []
 
     assert cg.grant_gpu_from_answer(state, meta["gpus"], "允许") is True
-    result = submit()
-    assert result["status"] == "success", result
-    assert len(submitted) == 1 and submitted[0].indices == (0, 1)
-    cg.release_gpu(state)
+    try:
+        if visible_count == requested_gpus:
+            assert gpu.free_indices(list(range(visible_count))) == []
+            other_run = _planned_state(tmp_path / "other-run")
+            for owner, count in ((other_run, requested_gpus), (state, requested_gpus + 1)):
+                refused = submit(owner, count)
+                assert refused["error_code"] == "local_gpu_execution_unsupported", refused
+                assert refused["side_effects"] == "none"
+            assert submitted == []
+
+        result = submit(state)
+        assert result["status"] == "success", result
+        assert len(submitted) == 1
+        assert submitted[0] is cg.gpu_lease(state)
+        assert submitted[0].indices == tuple(range(requested_gpus))
+    finally:
+        cg.release_gpu(state)
+    assert gpu.free_indices(list(range(visible_count))) == list(range(visible_count))
 
 
 def test_the_local_job_carries_the_runs_cards_to_the_launch(tmp_path, monkeypatch):

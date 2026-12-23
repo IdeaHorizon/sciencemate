@@ -83,8 +83,16 @@ class TurnOutcome:
     reply: str
 
 
+def can_continue_with_background(state) -> bool:
+    """Only the outer research loop owns work beyond an internal RPC turn."""
+    import chat
+    from core import continuous_research
+    return bool(getattr(state, "unattended_submission_id", "") and
+                continuous_research.enabled(state) and chat._continuous_running(state))
+
+
 async def wait_for_background(frontend: SessionFrontend, state) -> None:
-    """等所有后台子节点落地（机械等，不轮询超时）。"""
+    """Join owned background work at a terminal boundary."""
     import asyncio
 
     from core.cancellation import execution_for, run
@@ -154,7 +162,7 @@ async def auto_resume_pauses() -> tuple[str, str] | None:
 
 
 # continuous is the legacy, explicit full-grant CLI preset.
-AUTONOMY_MODES: tuple[str, ...] = ("assisted", "autonomous", "unattended", "continuous")
+AUTONOMY_MODES: tuple[str, ...] = ("assisted", "autonomous", "unattended", "continuous_research", "continuous")
 
 
 def autonomy_mode(state) -> str:
@@ -234,7 +242,8 @@ async def run_turn(
                         blocked = state.hook_state.get("_unattended_stop")
                         status = "incomplete" if blocked else "completed"
                 if frontend.waits_for_background:
-                    await wait_for_background(frontend, state)
+                    if owns_execution or not can_continue_with_background(state):
+                        await wait_for_background(frontend, state)
                     if get_deepest_paused() is not None:
                         status, reply = "paused", ""
                 cancellation.check("session.settle")
@@ -327,6 +336,68 @@ class SessionAction:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
+async def _wait_research_children(state) -> dict | None:
+    """Offer independent work immediately. When idle, wait only on live handles.
+
+    Never cancel or recreate a child on timeout. The ordinary dispatch checkpoint
+    and the original execution continue to own its results and cancellation.
+    """
+    import asyncio
+    import chat
+    from core import continuous_research
+    from core.cancellation import execution_for
+    from core.pause import active_children, list_paused
+    from core.research_deadline import remaining
+
+    execution = execution_for(state)
+    tasks = execution.pending_tasks
+    if not tasks:
+        state._research_background_watch = None
+        return None
+    # This is purely a local pacing hint. A restored process always gets a turn
+    # to inspect its work before waiting, even if an old transcript looks active.
+    key = (execution.id, frozenset(t.get_name() for t in tasks),
+           chat._continuous_progress_fingerprint(state, include_children=False))
+    unchanged = getattr(state, "_research_background_watch", None) == key
+    state._research_background_watch = key
+    clock = asyncio.get_running_loop().time
+    start = clock()
+    budget = chat._CHILD_WAIT_DEFAULT_S if unchanged else 0.0
+    if unchanged:
+        # An unchanged child is not a reason to spend two minutes on each
+        # attempt at an independent test. Keep a short, interruptible throttle.
+        limit = (chat._FOLLOWUP_BACKOFF_MAX_S if continuous_research.needs_action(state)
+                 else chat._CHILD_CHECK_IN_MIN_S)
+        budget = min(budget, limit)
+    previous_pending = set(state.hook_state.get("_unconfirmed_tool_calls") or ())
+    while budget and not (execution.signal or list_paused() or state.hook_state.get("injected_messages")
+                          or set(state.hook_state.get("_unconfirmed_tool_calls") or ()) != previous_pending):
+        if not chat._continuous_running(state) or not continuous_research.enabled(state):
+            break
+        goal = getattr(state, "science_goal", None)
+        if goal and (goal.halted or goal.needs_refresh):
+            break
+        timeout = min(chat._CHILD_POLL_S, budget - (clock() - start))
+        left = remaining(state)
+        if left is not None:
+            timeout = min(timeout, left)
+        if timeout <= 0:
+            break
+        done, _ = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if done or execution.pending_tasks != tasks:
+            break
+    pending = execution.pending_tasks
+    woke = "children_finished" if not pending else (
+        "run_state_changed" if not unchanged or pending != tasks else "check_in_elapsed")
+    children = [f"{r.node_type}[{r.run_id}]" for r in active_children(state)]
+    if pending and not children:
+        children = [f"{len(pending)} 项后台任务"]
+    summary = dict(waited_seconds=round(clock() - start, 1), budget_seconds=budget, woke_on=woke,
+                   children=children, task_count=len(pending), check_in_set_by_agent=False)
+    state.append_transcript("continuous_child_wait", **summary)
+    return summary
+
+
 async def next_action(
     state,
     reply: str,
@@ -344,8 +415,7 @@ async def next_action(
        和"一字不差重复"检测拿到的是等待**之后**的世界。反过来的话，那两个
        症状层检测会咬到忙等自己的尾巴（E2E-4：writing 其实 5 分钟就跑完了，
        项目却空转 21.9 小时）。
-    3. **check-in 是 agent 自己声明的**，本轮声明本轮生效 —— 放到下一轮解析
-       会晚一拍（它说"一小时后叫我"，这一轮还是按默认等）。
+    3. 持续科研只在没有独立进展时短等在途任务；其他档沿用本轮声明的复查间隔。
     """
     import chat as _chat        # 策略实现暂借 chat 的既有实现，逐步搬空
 
@@ -354,9 +424,10 @@ async def next_action(
         return SessionAction(kind="stop", reason="research_deadline")
     if not _chat._continuous_running(state):
         return SessionAction(kind="stop", reason="continuous_not_running")
-    if state.hook_state.get("_unconfirmed_tool_calls"):
+    from core import continuous_research
+    if state.hook_state.get("_unconfirmed_tool_calls") and not continuous_research.enabled(state):
         return SessionAction(kind="stop", reason="unconfirmed_tool_outcome")
-    if detail := state.hook_state.get("_unattended_stop"):
+    if not continuous_research.enabled(state) and (detail := state.hook_state.get("_unattended_stop")):
         return SessionAction(kind="stop", reason="unattended_blocker", extra={"detail": detail})
     goal = getattr(state, "science_goal", None)
     if goal and goal.halted:
@@ -387,17 +458,26 @@ async def next_action(
     # 3) 先等，后算
     waited = None
     if allow_child_wait:
-        waited = await _chat._wait_for_child_progress(state)
+        if continuous_research.enabled(state):
+            waited = await _wait_research_children(state)
+        else:
+            waited = await _chat._wait_for_child_progress(state)
         if closing(state):
             return SessionAction(kind="stop", reason="research_deadline")
         if not _chat._continuous_running(state):
             return SessionAction(kind="stop", reason="stopped_while_waiting")
+        if waited and continuous_research.enabled(state):
+            if state.execution.signal:
+                return SessionAction(kind="stop", reason="stopped_while_waiting")
+            if list_paused():
+                # A child may have raised a decision while we waited.
+                return await next_action(state, reply, reason=reason, allow_child_wait=False)
 
     if goal and goal.halted:
         return SessionAction(kind="stop", reason="science_goal_inactive")
-    if goal and goal.running and state.hook_state.get("_routed_science_revision") != goal.context_version:
+    if goal and goal.needs_refresh:
         return SessionAction(kind="prompt", reason="science_goal_amended",
-                             prompt="原委托有修订，核对用户最新限制后再行动。")
+                             prompt="有新的用户输入，核对最新要求后再行动。")
     prompt, delay = _chat._continuous_followup(state, reply, reason=reason)
     if prompt is None:
         # 原来这里只回一个 `followup_declined` —— 一个**不含任何内容**的标签。
@@ -421,7 +501,13 @@ async def next_action(
     # 要加新装饰随意，**别让哨兵从文本里消失**。
     skip_delay = False
     if prompt != _chat._VOID_RETRY_PROMPT:
-        if waited:
+        if continuous_research.enabled(state) and state.hook_state.get("_unconfirmed_tool_calls"):
+            from core.research_isolation import NOTICE
+            prompt += "\n" + NOTICE
+        if waited and continuous_research.enabled(state):
+            prompt = f"{_chat._child_wait_note(waited, ongoing=True)}\n\n{prompt}"
+            skip_delay = True  # no second idle backoff after a real child wait
+        elif waited:
             prompt = f"{_chat._child_wait_note(waited)}\n\n{prompt}"
         pending_note = state.hook_state.pop("continuous_check_in_note", None)
         if pending_note:

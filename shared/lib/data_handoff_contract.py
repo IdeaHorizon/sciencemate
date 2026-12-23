@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Mapping, Sequence
+import re
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 HANDOFF_SCHEMA = "data_handoff.v1"
+_FILE_REQUESTS = {"formal_input_preparation", "preprocessing_service_request"}
 
 MATERIALIZATION_OWNERS = frozenset({
     "data",
@@ -92,10 +96,77 @@ def is_structured_caller_data_request(node_inputs: Any) -> bool:
         return False
     if extract_request_envelope(node_inputs) is not None:
         return True
-    return str(node_inputs.get("request_kind") or "").strip() in {
-        "formal_input_preparation",
-        "preprocessing_service_request",
-    }
+    return str(node_inputs.get("request_kind") or "").strip() in _FILE_REQUESTS
+
+
+def _data_assets(envelope: Mapping[str, Any] | None) -> list[str]:
+    return [
+        str(asset.get("name") or "").strip()
+        for asset in (envelope or {}).get("required_assets") or []
+        if isinstance(asset, Mapping)
+        and normalize_materialization_owner(asset.get("materialization_owner")) == "data"
+    ]
+
+
+def _asset_coverage(names: list[str], files: Sequence[Mapping[str, Any]]) -> list[dict]:
+    """Bind requested path components to the writer's inventory, never by count.
+
+    The delivery directory prefixes names with a digest. Use the source name
+    for matching, and the delivered path for uniqueness. Keep host paths out
+    of the receipt. file_index refers to the co-published manifest files.
+    """
+    candidates = []
+    for index, item in enumerate(files):
+        path = str(item.get("path") or "").replace("\\", "/")
+        source = str(item.get("source_path") or path).replace("\\", "/")
+        digest = str(item.get("sha256") or "").lower()
+        if path and re.fullmatch("[0-9a-f]{64}", digest):
+            candidates.append((index, path, source.split("/"), digest))
+
+    coverage = []
+    used = Counter()
+    for name in names:
+        parts = name.replace("\\", "/").split("/")
+        row = {"name": name, "materialization_owner": "data", "status": "missing"}
+        coverage.append(row)
+        if any(part in {"", ".", ".."} for part in parts):
+            continue
+        matches = [(i, path, digest) for i, path, source, digest in candidates
+                   if source[-len(parts):] == parts]
+        if len(matches) != 1:
+            if matches:
+                row["status"] = "ambiguous"
+            continue
+        index, path, digest = matches[0]
+        used[path] += 1
+        row.update(status="matched", file_index=index, sha256=digest)
+
+    for row in coverage:
+        if row["status"] == "matched":
+            path = str(files[row["file_index"]]["path"]).replace("\\", "/")
+            if used[path] > 1:
+                row["status"] = "ambiguous"
+    return coverage
+
+
+def _covers_request(names: list[str], receipt: Mapping[str, Any]) -> bool:
+    rows = receipt.get("asset_coverage")
+    count = receipt.get("materialized_file_count")
+    if (not isinstance(rows, list) or len(rows) != len(names)
+            or type(count) is not int or count < len(names)
+            or receipt.get("missing_file_count") != 0):
+        return False
+    used = set()
+    for name, row in zip(names, rows, strict=True):
+        if (not isinstance(row, Mapping) or row.get("name") != name
+                or row.get("materialization_owner") != "data" or row.get("status") != "matched"
+                or not re.fullmatch("[0-9a-f]{64}", str(row.get("sha256") or ""))):
+            return False
+        index = row.get("file_index")
+        if type(index) is not int or not 0 <= index < count or index in used:
+            return False
+        used.add(index)
+    return True
 
 
 def build_delivery_receipt(
@@ -110,18 +181,20 @@ def build_delivery_receipt(
 ) -> dict[str, Any]:
     """Mechanically compute delivery_kind & satisfies_formal_spec from observed bytes."""
     has_files = bool(files)
-    has_missing = bool(missing_files)
+    names = _data_assets(envelope)
+    coverage = _asset_coverage(names, files) if names else []
+    gaps = sum(row["status"] != "matched" for row in coverage)
+    # The same absent asset can also appear in the writer's failed attempts.
+    missing_count = max(gaps, len(missing_files))
+    has_missing = bool(missing_count)
     req_kind = str(requested_delivery_kind or "").strip()
     if req_kind not in DELIVERY_KINDS:
         req_kind = ""
 
-    data_owned_assets = []
-    if isinstance(envelope, Mapping):
-        data_owned_assets = [
-            a for a in (envelope.get("required_assets") or [])
-            if isinstance(a, Mapping)
-            and normalize_materialization_owner(a.get("materialization_owner")) == "data"
-        ]
+    explicit_kind = bool(req_kind)
+    if (envelope and envelope.get("request_kind") not in _FILE_REQUESTS
+            and req_kind in {"", "dataset_materialized"}):
+        req_kind = "schema_only"
 
     if req_kind == "dataset_materialized":
         if has_files and not has_missing and outcome == "success":
@@ -153,18 +226,19 @@ def build_delivery_receipt(
         and outcome == "success"
         and has_files
         and not has_missing
-        and (not data_owned_assets or len(files) >= 1)
     )
 
     receipt: dict[str, Any] = {
         "schema_version": HANDOFF_SCHEMA,
         "child_run_id": str(child_run_id or "").strip(),
         "delivery_kind": delivery_kind,
-        "explicit_delivery_kind": bool(req_kind),
+        "explicit_delivery_kind": explicit_kind,
         "satisfies_formal_spec": satisfies_formal_spec,
         "materialized_file_count": len(files),
-        "missing_file_count": len(missing_files),
+        "missing_file_count": missing_count,
     }
+    if names:
+        receipt["asset_coverage"] = coverage
     if isinstance(envelope, Mapping):
         for key in (
             "spec_id",
@@ -205,6 +279,12 @@ def verify_delivery_receipt(
                 errors.append(f"data_handoff_{key}_mismatch")
         if envelope.get("purpose") and str(receipt.get("purpose") or "").strip() != str(envelope.get("purpose")).strip():
             errors.append("data_handoff_purpose_mismatch")
+        names = _data_assets(envelope)
+        if receipt.get("satisfies_formal_spec") is True and (
+            (names and not _covers_request(names, receipt))
+            or envelope.get("request_kind") not in _FILE_REQUESTS
+        ):
+            errors.append("data_handoff_asset_coverage_unverified")
     if receipt.get("delivery_kind") != "dataset_materialized":
         errors.append(f"data_handoff_not_materialized:{receipt.get('delivery_kind')}")
     if receipt.get("satisfies_formal_spec") is not True:

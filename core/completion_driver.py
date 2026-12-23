@@ -36,6 +36,8 @@ class Continuation:
     suspended: bool = False
     persisted: bool = False
     live: bool = False
+    observed: bool = False
+    checkpoint_retry_s: float = 0.25
 
 
 def owned(state) -> bool:
@@ -117,6 +119,18 @@ def publish_finished(state, candidate) -> None:
     )
 
 
+def _research_parent_owns(frame):
+    """Only a parent with the exact, persisted dispatch can reattach this run."""
+    from core.research_isolation import active
+    state = frame.state
+    if not active(state) or not getattr(state, "parent_dispatch_id", None):
+        return False
+    parent = getattr(getattr(state.execution, "parent", None), "owner_state", None)
+    dispatch = getattr(parent, "_child_dispatches", {}).get(state.parent_dispatch_id)
+    return bool(dispatch and dispatch.get("child_run_id") == state.run_id
+                and dispatch.get("call_id") and parent.run_id == state.parent_run_id)
+
+
 async def _wait_for_owner(frame, decision) -> bool:
     """Wake on the original owner's evidence or an explicit UI resume. Only the latter grants reentry."""
     from core.job_wait import cancellable, poll
@@ -124,9 +138,6 @@ async def _wait_for_owner(frame, decision) -> bool:
 
     hook = get_loop_hook(frame.harness.completion_provider)
     observe = hook.observe_completion_change if hook else None
-    if not observe:
-        await cancellable(frame.state, frame.wake.wait())
-        return True
 
     async def read_owner():
         try:
@@ -135,6 +146,36 @@ async def _wait_for_owner(frame, decision) -> bool:
             # A failed read does not release the owner or disable future reads.
             log.debug("Could not observe completion for %s: %s", frame.state.run_id, exc)
             return False
+
+    if _research_parent_owns(frame):
+        if not frame.persisted:
+            # The only safe copy is still in memory. Retry admission of that
+            # very candidate, without granting reentry or starting a new job.
+            try:
+                await cancellable(frame.state, asyncio.wait_for(frame.wake.wait(), frame.checkpoint_retry_s))
+            except TimeoutError:
+                frame.checkpoint_retry_s = min(30.0, frame.checkpoint_retry_s * 2)
+                return False
+            return True
+        from core.conversation_store import UnconfirmedToolOutcome
+        from core.job_wait import read_observation
+
+        if observe and not frame.observed:
+            frame.observed = True
+            try:
+                if await read_observation(frame.state, read_owner()):
+                    return False  # Re-evaluate the saved candidate, never replay the operation.
+            except TimeoutError:
+                pass
+        if frame.wake.is_set():
+            return True
+        frame.state.append_transcript("research_completion_deferred",
+                                      dispatch_id=frame.state.parent_dispatch_id,
+                                      code=decision.code, fact_revision=decision.fact_revision)
+        raise UnconfirmedToolOutcome("The original completion owner must be rechecked")
+    if not observe:
+        await cancellable(frame.state, frame.wake.wait())
+        return True
 
     manual = asyncio.create_task(frame.wake.wait())
     physical = asyncio.create_task(
@@ -360,9 +401,11 @@ async def drive(harness, state, messages, llm, runner, *, candidate=None):
             if explicit_cycle:
                 frame.used = 0
             frame.suspended = False
+            if not explicit_cycle and not frame.persisted:
+                continue  # The transcript itself may still be unwritable.
             state.append_transcript("completion_resumed", run_id=state.run_id,
                                     source="explicit_resume" if explicit_cycle else "owner_observation")
-    except cancellation.RunCancelled:
+    except (cancellation.RunCancelled, UnconfirmedToolOutcome):
         accepted = True
         raise
     finally:

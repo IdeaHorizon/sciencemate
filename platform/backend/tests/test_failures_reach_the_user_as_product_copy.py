@@ -618,3 +618,23 @@ def test_an_exit_code_we_cannot_read_still_falls_back_instead_of_guessing():
     assert describe(_NoExitCode("gone")).code == "harness_process_exited"
     # 正的非零 = 进程自己以错误码退出，答案在它的 stderr 里，不归退出码判。
     assert describe(_ExitedProcess(2)).code == "harness_process_exited"
+
+
+def test_session_names_the_actual_model_failure_instead_of_just_saying_unavailable():
+    from app.services.run_failures import describe
+
+    for status, expected in [
+        (401, "密钥"), (402, "额度"), (403, "权限"), (404, "地址"),
+        (429, "限流"), (500, "服务端"), (507, "服务端"),
+    ]:
+        failure = describe(RuntimeError(f"LLM API HTTP {status}: hidden body"), reference="run1")
+        assert f"HTTP {status}" in failure.body and expected in failure.body
+        assert failure.reference == "run1" and "hidden body" not in failure.body
+        assert failure.retryable is (status >= 500 or status == 429)
+
+    class Upstream(Exception):
+        code = "provider_unavailable"
+        cause = "LLM API HTTP 429: hidden body"
+
+    assert "rate-limited" in describe(Upstream("provider failed"), lang="en").body
+    assert "超时" in describe(RuntimeError("ReadTimeout"), known_cause="upstream_unavailable").body

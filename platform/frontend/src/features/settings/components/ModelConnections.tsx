@@ -15,12 +15,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, LockKeyhole, Plus, X } from "lucide-react";
 import {
   type ModelBackend,
+  type ModelProbe,
   type ModelConcurrency,
   type ModelRole,
   type SaveModelBackendRequest,
 } from "@/lib/api";
 import { modelBackendScopeLabel } from "@/features/settings/lib/model-actions";
-import { probeFreshness, probeSummary } from "@/features/settings/lib/probe-freshness";
+import { inferenceSummary, probeFreshness, probeSummary } from "@/features/settings/lib/probe-freshness";
 import { deduplicateModelBackends, modelBackendDisplayName, modelBackendModelLabel , modelBackendStatusLabel } from "@/features/settings/lib/model-backend-presentation";
 import { credentialIsOptional, providerNeedsBaseUrl, providerOptions } from "@/features/settings/lib/model-providers";
 import { backendsForRole, hasEditableBackend, roleAssignmentHint } from "@/features/settings/lib/model-roles";
@@ -118,30 +119,26 @@ function ConnectionDialog({
                 {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
               </select>
             </label>
-            <label><span>{t({ zh: "模型", en: "Model" })}</span><input required value={form.model} onChange={(event) => onChange({ ...form, model: event.target.value })} /></label>
+            <label><span>{t({ zh: "模型", en: "Model" })}</span><input required value={form.model} onChange={(event) => onChange({ ...form, model: event.target.value, context_window_tokens: "" })} /></label>
             <label>
               <span>{t({ zh: "接口地址", en: "Base URL" })}</span>
               <input
                 required={needsBaseUrl}
                 value={form.base_url}
-                onChange={(event) => onChange({ ...form, base_url: event.target.value })}
+                onChange={(event) => onChange({ ...form, base_url: event.target.value, context_window_tokens: "" })}
                 placeholder={needsBaseUrl ? "https://host/v1" : t({ zh: "使用厂商官方地址时可不填", en: "Optional when using the provider's official address" })}
               />
               {needsBaseUrl && <small>{t({ zh: "OpenAI 兼容接口，以 /v1 结尾。", en: "An OpenAI-compatible endpoint, ending in /v1." })}</small>}
             </label>
-            {/* 上下文窗口是**模型的属性**。此前只有一个全局 env，且后端建
-                worker 环境时根本没传下去 —— 不管选哪个模型，harness 一律吃
-                120000 的兜底默认值。摘要器按窗口的 70% 触发压缩，于是百万
-                窗口的模型也在 84k 处开始反复压（实测一个会话压了 15 次）。 */}
             <label>
               <span>{t({ zh: "上下文窗口（tokens）", en: "Context window (tokens)" })}</span>
               <input
-                type="number" min={8000} max={2000000} step={1000}
+                type="number" min={8000} max={2000000} step={1}
                 value={form.context_window_tokens}
                 onChange={(event) => onChange({ ...form, context_window_tokens: event.target.value })}
-                placeholder={t({ zh: "留空则使用默认值 256000", en: "Leave blank to use the default (256000)" })}
+                placeholder={t({ zh: "留空自动识别，默认目标 1000000", en: "Auto-detect (target 1000000)" })}
               />
-              <small>{t({ zh: "填这个模型实际的上下文长度。对话超过它的 70% 时会自动压缩。", en: "Enter this model's actual context length. The conversation is compacted automatically once it passes 70% of it." })}</small>
+              <small>{t({ zh: "自动识别失败时，未知模型按 256000 处理。可填写实际部署的上限，服务端报告的更小上限优先。", en: "Unknown models fall back to 256000 tokens. Enter the deployment limit to override it. A lower server limit takes precedence." })}</small>
             </label>
             {/* 角色授权。没有这一段，一条连接永远只能当主模型 —— 审图 VLM
                 在界面上就是不存在的（2026-08-22 的实际状态）。 */}
@@ -219,7 +216,7 @@ export type ModelsClient = {
   list: () => Promise<ModelBackend[]>;
   save: (data: SaveModelBackendRequest, id?: string) => Promise<unknown>;
   remove: (id: string) => Promise<unknown>;
-  probe: (id: string) => Promise<unknown>;
+  probe: (id: string) => Promise<ModelProbe>;
   setEnabled: (id: string, isEnabled: boolean) => Promise<unknown>;
   setConcurrency?: (id: string, capacity: number | null) => Promise<ModelConcurrency>;
   roles: () => Promise<ModelRole[]>;
@@ -287,13 +284,11 @@ export function ModelConnections({ client, keys, canSelect, canAdd, newConnectio
   // 手动探活。看得见就能点 —— 研究员改不了机构那条连接，但"它现在还能不能
   // 用"正是他要判断的事。后端有 60 秒冷却，`probed_now=false` 就说明这次拿的
   // 是冷却期内的旧观测，得如实说，不能假装刚测过。
+  const [results, setResults] = useState<Record<string, ModelProbe>>({});
   const probe = useMutation({
     mutationFn: (backend: ModelBackend) => client.probe(backend.id),
-    // 冷却期内拿的是旧观测，这里**不弹提示**：屏幕上已经写着了。冷却是 60 秒，
-    // 所以这种情况下那一格显示的必然是"刚刚检测"——它说的就是真话，没有需要
-    // 补充解释的地方。（仓库规矩：成功提示要能通过"屏幕上看不出来吗？"这一问；
-    // 而且它也不是错误，不该走 pushError。）
-    onSuccess: async () => {
+    onSuccess: async (result) => {
+      setResults((previous) => ({ ...previous, [result.id]: result }));
       await queryClient.invalidateQueries({ queryKey: keys.backends });
     },
     onError: (error) => pushError(error instanceof Error ? error.message : t({ zh: "连接测试失败", en: "Connection could not be tested" })),
@@ -335,7 +330,8 @@ export function ModelConnections({ client, keys, canSelect, canAdd, newConnectio
     display_name: backend.display_name,
     model: backend.model,
     base_url: backend.base_url ?? "",
-    context_window_tokens: backend.context_window_tokens != null ? String(backend.context_window_tokens) : "",
+    context_window_tokens: String(("registered_window_tokens" in backend
+      ? backend.registered_window_tokens : backend.context_window_tokens) ?? ""),
     // 编辑时按**服务器上现在的样子**回填。缺字段（老后端）回退成 reasoning，
     // 而不是回退成空 —— 空会在保存时把这条连接的角色全撤掉，而人什么都没点。
     roles: backend.roles ?? ["reasoning"],
@@ -445,11 +441,20 @@ export function ModelConnections({ client, keys, canSelect, canAdd, newConnectio
           {visibleBackends.map((backend) => {
             // 能不能改由后端答（`editable` = 这条连接的 scope 是不是你管得着的那个）。
             const actions = { canEdit: backend.editable };
+            const result = results[backend.id];
+            const current = result && result.model === backend.model &&
+              result.last_probe_at === backend.last_probe_at ? result : undefined;
             return (
               <div className="settings-row model-connection-row" key={backend.id}>
                 <span className={cn("model-status-dot", `status-${backend.status}`)} title={modelBackendStatusLabel(backend.status, lang)} aria-label={modelBackendStatusLabel(backend.status, lang)} />
                 <span className="model-connection-identity">
                   <strong>{modelBackendDisplayName(backend, lang)}</strong>
+                  {backend.effective_window_tokens != null && <small>
+                    {t({ zh: "连接窗口", en: "Window" })} {backend.effective_window_tokens.toLocaleString()}
+                    {" · "}{t({ zh: "登记", en: "Registered" })} {backend.registered_window_tokens?.toLocaleString() ?? "—"}
+                    {" · "}{t({ zh: "目录", en: "Catalog" })} {backend.catalog_window_tokens?.toLocaleString() ?? "—"}
+                    {backend.context_window_tokens == null && t({ zh: "（估计）", en: " (estimate)" })}
+                  </small>}
                   <small>
                     {modelBackendModelLabel(backend, lang)} · {managementLabel(backend, lang)} · <KeyRound size={11} /> {backend.has_api_key ? t({ zh: "已保存", en: "Key saved" }) : t({ zh: "未保存", en: "No key" })}
                   </small>
@@ -458,7 +463,13 @@ export function ModelConnections({ client, keys, canSelect, canAdd, newConnectio
                     校验状态获得充裕空间，不再被硬截断。 */}
                 <span className={cn("model-connection-fact", probeFreshness(backend, Date.now(), lang).kind === "stale" && "is-stale")}>
                   <small>{modelBackendStatusLabel(backend.status, lang)}</small>
-                  <strong title={backend.last_probe_detail ?? undefined}>{probeSummary(backend, Date.now(), lang)}</strong>
+                  <strong title={backend.last_probe_detail ?? undefined}>
+                    {backend.has_api_key ? t({ zh: "凭据", en: "Credential" }) : t({ zh: "连接", en: "Connection" })}
+                    {" · "}{probeSummary(backend, Date.now(), lang)}
+                  </strong>
+                  <span className="model-inference-result" role="status">
+                    {inferenceSummary(current, lang)}
+                  </span>
                 </span>
                 {/* 能建就得能删 —— 否则一条填错的连接（provider 选错、地址
                     打错）会永远留在列表里。侧栏那边删除藏在右键里，因为误点
@@ -470,9 +481,10 @@ export function ModelConnections({ client, keys, canSelect, canAdd, newConnectio
                   <button
                     type="button"
                     disabled={probe.isPending}
+                    title={t({ zh: "连接通过后发送一次最小推理请求，可能产生少量费用。", en: "After the connection check, send a minimal inference request. A small charge may apply." })}
                     onClick={() => probe.mutate(backend)}
                   >
-                    {t({ zh: "测试", en: "Test" })}
+                    {t({ zh: "测试推理", en: "Test model" })}
                   </button>
                   {actions.canEdit && (
                     <button

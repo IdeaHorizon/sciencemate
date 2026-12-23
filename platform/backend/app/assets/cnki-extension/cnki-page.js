@@ -84,18 +84,21 @@ export async function cnkiPage(action, args = {}) {
     globalThis.__sciencemateCnkiPending?.cancel();
     const before = fingerprint(), beforeRow = document.querySelector(".result-table-list tbody tr"),
       beforeEmpty = snapshot().emptyConfirmed;
-    let received = false, failure = "";
+    let received = false, failure;
     const original = XMLHttpRequest.prototype.open;
     const observe = function(method, url, ...rest) {
-      if (/\/brief\//i.test(String(url))) this.addEventListener("loadend", () => {
+      const path = String(url).split(/[?#]/, 1)[0];
+      if (/^(?:(?:https:)?\/\/kns\.cnki\.net(?::443)?)?\/?(?:[\w.-]+\/)*brief\//i.test(path)) this.addEventListener("loadend", () => {
         received = this.status >= 200 && this.status < 300;
-        if (this.status === 403) failure = "access_denied";
-        // CNKI's own search handler opens its human-verification dialog on
-        // 417. Pause immediately, even before the dialog finishes rendering.
-        if (this.status === 417) failure = "waiting_for_verification";
-        if (this.status === 429) failure = "rate_limited";
-        if (this.status >= 500) failure = "results_unavailable";
-        if (this.status >= 400 && !failure) failure = `search_http_${this.status}`;
+        if (this.status < 400 || failure) return;
+        // Preserve the actual response through the separate prepare/wait calls.
+        // Never return the URL, query or request body from the browser.
+        const code = {403:"access_denied", 417:"waiting_for_verification", 429:"rate_limited"}[this.status]
+          || (this.status >= 500 ? "results_unavailable" : `search_http_${this.status}`);
+        failure = Object.assign(new Error(code), {
+          httpStatus: this.status,
+          endpoint: /\/kns8s\/brief\/grid$/i.test(path) ? "/kns8s/brief/grid" : "/brief/",
+        });
       }, {once:true});
       return original.call(this, method, url, ...rest);
     };
@@ -108,7 +111,7 @@ export async function cnkiPage(action, args = {}) {
     const finish = async () => {
       try {await wait(() => {
         if (activationMissed) throw new Error("browser_activation_moved");
-        if (failure) throw new Error(failure);
+        if (failure) throw failure;
         const current = snapshot();
         if (expectedResource !== null && current.resource !== expectedResource) return false;
         if (received && !current.rows.length && /暂无数据[，,]?\s*请(?:稍后重试|重新检索)/.test(document.body.innerText)) {
@@ -123,7 +126,13 @@ export async function cnkiPage(action, args = {}) {
         return current.rows.length ? (fingerprint() !== before || received ||
           document.querySelector(".result-table-list tbody tr") !== beforeRow)
           : current.emptyConfirmed && (!beforeEmpty || received);
-      }); return snapshot();} finally {cancel();}
+      }); return snapshot();} catch (error) {
+        // The verification dialog can become visible before the wait predicate runs.
+        if (failure && error.message === "waiting_for_verification") {
+          throw Object.assign(error, {httpStatus: failure.httpStatus, endpoint: failure.endpoint});
+        }
+        throw error;
+      } finally {cancel();}
     };
     try {
       const control = click();
@@ -221,11 +230,12 @@ export async function cnkiPage(action, args = {}) {
         body: new URLSearchParams({filename: args.exportId, displaymode: "GBTREFER,elearning,EndNote", uniplatform: "NZKPT"}),
         signal: AbortSignal.timeout(20000),
       });
-      guard();
-      if (!response.ok) return {error: response.status === 403 ? "access_denied" :
+      if (!response.ok) return {error: challenged() ? "waiting_for_verification" :
+        response.status === 403 ? "access_denied" :
         response.status === 417 ? "waiting_for_verification" :
         response.status === 429 ? "rate_limited" : "metadata_unavailable",
         httpStatus:response.status, endpoint:"/dm8/API/GetExport"};
+      guard();
       const text = await response.text();
       let payload; try {payload = JSON.parse(text);} catch {throw new Error(/验证/.test(text) ? "waiting_for_verification" : "metadata_unavailable");}
       if (payload.code !== 1) throw new Error("metadata_unavailable");
@@ -260,6 +270,7 @@ export async function cnkiPage(action, args = {}) {
     }
     throw new Error("unknown_action");
   } catch (error) {
-    return {error: error.message || "cnki_error"};
+    return {error: error.message || "cnki_error",
+      ...(error.httpStatus ? {httpStatus: error.httpStatus, endpoint: error.endpoint} : {})};
   }
 }

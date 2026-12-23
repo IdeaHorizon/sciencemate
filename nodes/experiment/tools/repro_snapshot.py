@@ -66,7 +66,16 @@ _REPRO_MAX_COPY_BYTES = 10 * 1024 * 1024
 _REPRO_MAX_CANDIDATES = 200
 _PATH_PROBE_PREVIEW_CHARS = 160
 _PATH_PROBE_DIAGNOSTICS_MAX = 64
-_PATH_RE = re.compile(r"(?:~|/)[^\s\"'`;,)]+")
+# Only infer *local* paths from free text. Consume a whole URI/network
+# reference, including its query, before looking for path-like substrings.
+# Never pass //host/... from https://host/... to Windows filesystem APIs.
+_LOCAL_ROOT = r"(?:[A-Za-z]:[\\/]|/(?![/\\])|~(?=/))" if os.name == "nt" else r"(?:/(?!/)|~(?=/))"
+_PATH_RE = re.compile(
+    r"""(?P<remote>[/\\]{2}[^\s"'`)]*)"""
+    r"""|(?<![^\s=\[({,'"`])"""
+    rf"""(?:(?P<quote>['"`])(?P<quoted>{_LOCAL_ROOT}[^\r\n'"`]+)(?P=quote)"""
+    rf"""|(?P<bare>{_LOCAL_ROOT}[^\s"'`;,)]+))"""
+)
 _CONFIG_NAMES = {
     "input.nml", "namelist.input",
     "streams.ocean", "env_mach_specific.xml", "env_build.xml",
@@ -184,7 +193,8 @@ def _run(cmd: str | list[str], timeout: int = 10, *, env_path: str | None = None
         cmd = [bash_shell(), "-o", "pipefail", "-c", cmd]
     try:
         r = subprocess.run(cmd, shell=False, capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         return ""
     if r.returncode != 0:
@@ -350,12 +360,16 @@ def _artifact_content_text(state: Any) -> str:
 
 
 def _path_tokens(text: str) -> list[str]:
-    out: list[str] = []
+    out: dict[str, None] = {}
     for m in _PATH_RE.finditer(text or ""):
-        tok = _clean_path_token(m.group(0))
-        if tok and tok not in out:
-            out.append(tok)
-    return out[:_REPRO_MAX_CANDIDATES]
+        if m.group("remote"):
+            continue
+        tok = _clean_path_token(m.group("quoted") or m.group("bare"))
+        if tok and not tok.replace("\\", "/").startswith("//"):
+            out[tok] = None
+            if len(out) == _REPRO_MAX_CANDIDATES:
+                break
+    return list(out)
 
 
 def _transcript_commands_from_text(text: str) -> list[dict[str, Any]]:
@@ -739,13 +753,20 @@ def _git_source_state(repo: str, dest: Path) -> dict[str, Any]:
     return info
 
 
-def _tool_info(tool: str) -> dict[str, str] | None:
-    """探测单个工具：路径 + 版本首行。不存在返回 None。"""
-    path = _run(f"command -v {tool} 2>/dev/null")
-    if not path:
-        return None
-    ver = _run(f"{tool} --version 2>&1 | head -1") or _run(f"{tool} -V 2>&1 | head -1")
-    return {"path": path, "version": ver[:200]}
+def _tool_paths() -> dict[str, str]:
+    """One shell for presence checks. Only installed tools need a version probe."""
+    names = [name for tools in _PROBE_TOOLS.values() for name in tools]
+    query = (
+        f"for tool in {shlex.join(names)}; do "
+        'if path=$(command -v "$tool" 2>/dev/null); then '
+        r"""printf '%s\0%s\0' "$tool" "$path"; fi; done; printf 'done'"""
+    )
+    fields = _run(query).split("\0")
+    if fields[-1] != "done" or len(fields) % 2 == 0:
+        # A failed batch is not evidence that no compiler exists.
+        return {name: path for name in names
+                if (path := _run(f"command -v {name} 2>/dev/null"))}
+    return dict(zip(fields[:-1:2], fields[1::2]))
 
 
 def collect_snapshot(repo_paths: list[str] | None = None,
@@ -762,11 +783,12 @@ def collect_snapshot(repo_paths: list[str] | None = None,
 
     # ① 工具链版本
     toolchain: dict[str, dict] = {}
+    paths = _tool_paths()
     for category, names in _PROBE_TOOLS.items():
         for t in names:
-            info = _tool_info(t)
-            if info:
-                toolchain[t] = {**info, "category": category}
+            if t in paths:
+                ver = _run(f"{t} --version 2>&1 | head -1") or _run(f"{t} -V 2>&1 | head -1")
+                toolchain[t] = {"path": paths[t], "version": ver[:200], "category": category}
     snap["toolchain"] = toolchain
 
     # ② 可复现相关环境变量（只记非空的）

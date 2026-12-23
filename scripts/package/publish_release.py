@@ -304,7 +304,12 @@ def bake_the_release_url(filename: str, script: str, base: str) -> str:
             out.append(line)
     if hit != 1:
         raise SystemExit(f"{filename} 里默认地址的赋值行有 {hit} 处，应恰好 1 处")
-    return "".join(out)
+    baked = "".join(out)
+    # GitHub 可能按 application/octet-stream 返回脚本。PowerShell 5.1 在 iex
+    # 之前就会误读 UTF-8 字节，包括 BOM。检查写入最终下载地址之后的整个脚本。
+    if filename == "install.ps1" and not baked.isascii():
+        raise SystemExit("install.ps1 必须是无 BOM 的纯 ASCII 文件，请检查模板和发布地址的 URL 编码")
+    return baked
 
 
 def ensure_release(api: Forgejo, tag: str, name: str, notes: str) -> dict:
@@ -579,10 +584,15 @@ def publish(release_dir: Path, api: Forgejo, host: str, repo: str) -> dict:
     refuse_if_the_wire_broke(api, release_dir, manifest, tag)
     require_release_ci(api, manifest)
     base = download_base(host, repo, tag)
+    # 先验证所有安装脚本，避免发现编码错误时已经创建版本或替换了一部分文件。
+    baked = {
+        name: bake_the_release_url(name, (release_dir / name).read_text(encoding="utf-8"), base)
+        for name in INSTALL_SCRIPTS if (release_dir / name).is_file()
+    }
     print(f"  版本 {version} → tag {tag}\n  下载地址 {base}/")
     release = ensure_release(api, tag, f"ScienceMate {version}", manifest.get("notes") or "")
 
-    uploaded, baked = {}, {}
+    uploaded = {}
     for path in sorted(release_dir.iterdir()):
         # `._x` / `.DS_Store`：发布目录经手过 U 盘或 Finder 就会长出来，
         # 2026-09-18 它们真的被当成资产传上去了。点开头的一律不是发布件。
@@ -590,10 +600,7 @@ def publish(release_dir: Path, api: Forgejo, host: str, repo: str) -> dict:
             continue
         if path.name in (WINDOWS_ACCEPTANCE, WINDOWS_REHEARSAL):
             continue            # 两张收据都是过程证据，不是发布件（也不在 SHA256SUMS 里）
-        data = path.read_bytes()
-        if path.name in INSTALL_SCRIPTS:
-            data = bake_the_release_url(path.name, data.decode("utf-8"), base).encode("utf-8")
-            baked[path.name] = data.decode("utf-8")
+        data = baked[path.name].encode("utf-8") if path.name in INSTALL_SCRIPTS else path.read_bytes()
         asset = replace_asset(api, release, path.name, data)
         uploaded[path.name] = asset.get("browser_download_url")
         print(f"  ↑ {path.name}（{len(data) // 1024} KB）")

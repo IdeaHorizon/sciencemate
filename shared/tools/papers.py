@@ -251,7 +251,8 @@ async def _arxiv_search(
     papers = []
     for entry in root.findall("atom:entry", ns):
         title = (entry.findtext("atom:title", "", ns) or "").strip().replace("\n", " ")
-        abstract = (entry.findtext("atom:summary", "", ns) or "").strip()[:600]
+        # RecordView handles previews. Keep the source intact for details and cache hits.
+        abstract = (entry.findtext("atom:summary", "", ns) or "").strip()
         arxiv_id_full = entry.findtext("atom:id", "", ns) or ""
         arxiv_id = (arxiv_id_full.split("/abs/")[-1]
                     if "/abs/" in arxiv_id_full else arxiv_id_full)
@@ -259,7 +260,7 @@ async def _arxiv_search(
         authors = [
             (a.findtext("atom:name", "", ns) or "").strip()
             for a in entry.findall("atom:author", ns)
-        ][:5]
+        ]
         categories = [c.get("term", "") for c in entry.findall("atom:category", ns)]
         papers.append({
             "arxiv_id": arxiv_id,

@@ -33,25 +33,15 @@ from .harness import (
 NODES_DIR = Path(__file__).parent.parent / "nodes"
 
 
-def _default_context_window() -> int:
-    """yaml 缺省时的 max_context_tokens 默认值。
+def default_context_window() -> int:
+    """Initial sizing only. Bound requests follow the current role after a switch."""
+    from . import model_roles
+    from .harness import model_window
 
-    窗口是**这个模型**的属性，所以跟着 reasoning 角色的绑定走。角色没绑或
-    平台没填窗口 → 回退到 harness.py 那个唯一的兜底常量。yaml 显式写
-    max_context_tokens 仍然优先。
-
-    `LLM_CONTEXT_WINDOW` 保留为 CLI/开发入口的输入（它会被合成进 reasoning
-    绑定），但不再在这里单独读一次 —— 那会让"窗口多大"变成第二个真相源。
-    """
-    try:
-        from . import model_roles
-
-        binding = model_roles.resolve(model_roles.REASONING_ROLE)
-    except Exception:  # 目录残缺不该让节点加载崩掉；兜底常量照旧可用
-        binding = None
-    if binding is not None and binding.context_window_tokens:
-        return int(binding.context_window_tokens)
-    return DEFAULT_MAX_CONTEXT_TOKENS
+    binding = model_roles.resolve(model_roles.REASONING_ROLE)
+    if binding is None:
+        return DEFAULT_MAX_CONTEXT_TOKENS
+    return model_window(binding.model, binding.context_window_tokens)
 
 
 def node_dir(node_type: str, nodes_dir: Path | None = None) -> Path:
@@ -264,7 +254,7 @@ def load_harness(node_type: str, nodes_dir: Path | None = None) -> NodeHarness:
         summarizer = SummarizerConfig(
             enabled=summ_raw.get("enabled", True),
             trigger_type=trigger.get("type", "token_threshold"),
-            trigger_threshold=float(trigger.get("threshold", 0.7)),
+            trigger_threshold=float(trigger.get("threshold", SummarizerConfig.trigger_threshold)),
             keep_system=bool(keep.get("system", True)) if isinstance(keep, dict) else True,
             keep_last_n_turns=int(keep.get("last_n_turns", 3)) if isinstance(keep, dict) else 3,
             keep_tool_calls=list((keep.get("tool_calls") or []) if isinstance(keep, dict) else []),
@@ -287,10 +277,11 @@ def load_harness(node_type: str, nodes_dir: Path | None = None) -> NodeHarness:
         tools=_with_always_on_tools(
             raw.get("tools") or [], node_type, raw.get("skills") or []
         ),
+        tool_groups=raw.get("tool_groups") or {},
         memory_query=(raw.get("context_config") or {}).get("memory_query", "") or "",
         kb_query=(raw.get("context_config") or {}).get("kb_query", "") or "",
         max_context_tokens=(raw.get("context_config") or {}).get(
-            "max_context_tokens", _default_context_window()
+            "max_context_tokens", default_context_window()
         ),
         context_window_from_model="max_context_tokens" not in (raw.get("context_config") or {}),
         max_output_tokens=(raw.get("context_config") or {}).get("max_output_tokens", 16384),

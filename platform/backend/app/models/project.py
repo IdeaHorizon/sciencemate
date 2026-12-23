@@ -65,9 +65,11 @@ class OperationMode(str, enum.Enum):
     ASSISTED = "assisted"
     AUTONOMOUS = "autonomous"
     UNATTENDED = "unattended"
+    CONTINUOUS_RESEARCH = "continuous_research"
 
 
-AUTOMATIC_MODES = frozenset({OperationMode.AUTONOMOUS, OperationMode.UNATTENDED})
+UNATTENDED_MODES = frozenset({OperationMode.UNATTENDED, OperationMode.CONTINUOUS_RESEARCH})
+AUTOMATIC_MODES = UNATTENDED_MODES | {OperationMode.AUTONOMOUS}
 
 
 class EntryType(str, enum.Enum):

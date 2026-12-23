@@ -218,7 +218,12 @@ async def test_editor_request_contains_source_table_and_can_publish_without_reop
     class Editor:
         model = "test-editor"
         async def chat(self, messages, *, tools, **kwargs):
-            assert ([t["function"]["name"] for t in tools or []] == (["publish_reader_copy"] if calls else []))
+            from core.summarizer import estimate_text_tokens
+
+            names = [tool["function"]["name"] for tool in tools or []]
+            assert names == (["publish_reader_copy"] if calls else [])
+            actual = estimate_text_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0
+            assert state.hook_state["_tool_schema_tokens"] == actual
             assert any("10,9" in (m.content or "") for m in messages)
             calls.append(any("named baseline" in (m.content or "") and "Recompute each" in (m.content or "") for m in messages))
             # A fluent first draft loses the comparator. Only the source check

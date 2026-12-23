@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -19,10 +21,14 @@ from uuid import UUID
 
 import httpx
 import websockets
+from websockets.exceptions import ConnectionClosed
 
+from app import assembly
 from app.config import settings, the_data_root
 from shared.lib import process_control
 from shared.lib.private_files import make_private, mkdir_private
+
+logger = logging.getLogger(__name__)
 
 HOME_URL = "https://www.cnki.net/"
 SEARCH_URL = "https://kns.cnki.net/kns8s/search"
@@ -32,8 +38,12 @@ SCRIPT = (Path(__file__).resolve().parents[1] / "assets/cnki-extension/cnki-page
 class CollectionError(RuntimeError):
     def __init__(self, code, *, endpoint=None, http_status=None):
         super().__init__(code)
-        self.endpoint = endpoint
-        self.http_status = http_status
+        # These values reach the log and the job API. Never pass through a
+        # document URL, signed query, or an arbitrary string from the page.
+        self.endpoint = endpoint if endpoint in (
+            "/", "/kns8s/search", "/kns8s/AdvSearch", "/kns8s/brief/grid", "/brief/", "/dm8/API/GetExport",
+        ) else None
+        self.http_status = http_status if type(http_status) is int and 400 <= http_status <= 599 else None
 
 
 def executable() -> str | None:
@@ -109,6 +119,7 @@ class Browser:
     def __init__(self, root: Path | None = None):
         self.root = root or the_data_root() / "cnki/browser"
         self.process = None
+        self._startup_failure = None
         self.user_id = None
         self.client = None
         self.ws = None
@@ -125,6 +136,12 @@ class Browser:
         self.denied = False
         self.denied_at = None
         self.complete_result = None
+
+    @property
+    def can_wait_for_retry(self) -> bool:
+        return bool(assembly.can_keep_local_browser_for_retry() and self.process and self.process.returncode is None
+                    and self.ws and self.tab and not self._startup_failure and not headless()
+                    and not (settings.cnki_browser_virtual_display and sys.platform == "linux"))
 
     async def request_turn(self):
         """Pace active browser operations across both lanes, never DOM reads.
@@ -143,13 +160,39 @@ class Browser:
                 raise CollectionError("session_paused")
             self.next_request_at = time.monotonic() + settings.cnki_request_interval_seconds
 
+    async def _control_info(self, path: str):
+        """Retry only read-only requests to the private loopback endpoint."""
+        for attempt in range(1, 4):
+            if not self.client:
+                raise CollectionError("browser_connect_failed")
+            try:
+                response = await self.client.get(path)
+                if not response.is_success:
+                    logger.info("CNKI browser control path=%s local_status=%s", path, response.status_code)
+                    raise CollectionError("browser_connect_failed")
+                data = response.json()
+                if path == "/json/list":
+                    if not isinstance(data, list) or not all(isinstance(t, dict) and t.get("id") for t in data):
+                        raise ValueError("invalid browser target list")
+                elif not isinstance(data, dict) or not data.get("webSocketDebuggerUrl"):
+                    raise ValueError("missing browser control endpoint")
+                return data
+            except (httpx.TransportError, ValueError) as exc:
+                logger.info("CNKI browser control path=%s attempt=%d error=%s",
+                            path, attempt, type(exc).__name__)
+                if attempt == 3 or isinstance(exc, httpx.TimeoutException):
+                    raise CollectionError("browser_connect_failed") from exc
+                await asyncio.sleep(.2 * attempt)
+
     async def ensure(self, user_id: str):
         async with self.ensure_lock:
             user_id = str(UUID(user_id))
-            if self.user_id == user_id and self.process and self.process.returncode is None:
+            if self.user_id == user_id and self._startup_failure:
+                raise CollectionError(self._startup_failure)
+            if self.user_id == user_id and self.process and self.process.returncode is None and self.client:
                 # A live Chrome process does not imply our collection tab survived.
                 # Recreate closed tabs in the SAME private, verified session.
-                tabs = (await self.client.get("/json/list")).json()
+                tabs = await self._control_info("/json/list")
                 if not self.tab or not any(t.get("id") == self.tab.get("id") for t in tabs):
                     self.tab = await self.new_tab()
                     if not self.denied:
@@ -170,7 +213,6 @@ class Browser:
             if not binary:
                 raise CollectionError("browser_not_installed")
             port_file = profile / "DevToolsActivePort"
-            port_file.unlink(missing_ok=True)
             args = [binary, f"--user-data-dir={profile}", "--remote-debugging-port=0",
                     "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
                     "--disable-dev-shm-usage", "--disable-background-timer-throttling",
@@ -186,45 +228,73 @@ class Browser:
                 args.append("--headless=new")
             else:
                 args.append("--start-minimized")
-            self.process = await asyncio.create_subprocess_exec(*args, "about:blank",
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             self.user_id = user_id
-            for _ in range(80):
-                if self.process.returncode is not None:
+            try:
+                # Retry only an early process exit, before sending any command.
+                for attempt in (1, 2):
+                    try:
+                        port_file.unlink(missing_ok=True)
+                        self.process = await asyncio.create_subprocess_exec(
+                            *args, "about:blank", stdin=asyncio.subprocess.DEVNULL,
+                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                    except OSError as exc:
+                        logger.info("CNKI browser launch failed error=%s", type(exc).__name__)
+                        raise CollectionError("browser_start_failed") from exc
+                    port = await self._wait_for_port(port_file)
+                    if port is not None:
+                        break
+                    logger.info("CNKI browser exited before ready attempt=%d returncode=%s",
+                                attempt, self.process.returncode)
+                    if attempt == 1:
+                        await asyncio.sleep(.4)
+                else:
                     raise CollectionError("browser_start_failed")
-                if port_file.exists():
-                    lines = port_file.read_text().splitlines()
-                    if len(lines) >= 2 and lines[0].isdigit():
-                        self.client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{lines[0]}", timeout=5, trust_env=False)
-                        version = (await self.client.get("/json/version")).json()
-                        self.ws = version["webSocketDebuggerUrl"]
-                        # The private Chrome already owns a launch tab. Reuse it:
-                        # a never-activated extra target can discard native input
-                        # while hidden, although its DOM reports a valid hit target.
-                        tabs = (await self.client.get("/json/list")).json()
-                        self.tab = next((t for t in tabs if t.get("type") == "page"
-                                         and t.get("url") == "about:blank"), None)
-                        if self.tab is None:
-                            self.tab = await self.new_tab()
-                        # Keep collection unobtrusive; verification is surfaced in the platform.
-                        if not virtual_display and not headless():
-                            try:
-                                window = await command(self.ws, "Browser.getWindowForTarget", targetId=self.tab["id"])
-                                await command(self.ws, "Browser.setWindowBounds", windowId=window["windowId"],
-                                              bounds={"windowState": "minimized"})
-                            except (CollectionError, KeyError):
-                                pass  # Some window managers only support the launch flag.
-                        # Start at the public home page to establish a normal browser session.
-                        if not self.denied:
-                            await self.navigate(self.tab, HOME_URL)
-                        return
-                await asyncio.sleep(.15)
-            raise CollectionError("browser_start_timeout")
+                self.client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False)
+                version = await self._control_info("/json/version")
+                self.ws = version["webSocketDebuggerUrl"]
+                tabs = await self._control_info("/json/list")
+            except CollectionError as exc:
+                # Don't let every queued category start another Chrome. The
+                # collector clears this failure on close, before a new search.
+                self._startup_failure = str(exc)
+                raise
+            # The private Chrome already owns a launch tab. Reuse it:
+            # a never-activated extra target can discard native input
+            # while hidden, although its DOM reports a valid hit target.
+            self.tab = next((t for t in tabs if t.get("type") == "page"
+                             and t.get("url") == "about:blank"), None)
+            if self.tab is None:
+                self.tab = await self.new_tab()
+            # Keep collection unobtrusive; verification is surfaced in the platform.
+            if not virtual_display and not headless():
+                try:
+                    window = await command(self.ws, "Browser.getWindowForTarget", targetId=self.tab["id"])
+                    await command(self.ws, "Browser.setWindowBounds", windowId=window["windowId"],
+                                  bounds={"windowState": "minimized"})
+                except (CollectionError, KeyError):
+                    pass  # Some window managers only support the launch flag.
+            # Start at the public home page to establish a normal browser session.
+            if not self.denied:
+                await self.navigate(self.tab, HOME_URL)
+
+    async def _wait_for_port(self, port_file: Path) -> int | None:
+        """Only a confirmed process exit allows another launch. A timeout does not."""
+        for _ in range(80):
+            if self.process.returncode is not None:
+                return None
+            try:
+                lines = port_file.read_text().splitlines()
+            except (FileNotFoundError, PermissionError):
+                lines = []
+            if len(lines) >= 2 and lines[0].isdigit() and 0 < int(lines[0]) < 65536:
+                return int(lines[0])
+            await asyncio.sleep(.15)
+        raise CollectionError("browser_start_timeout")
 
     async def new_tab(self) -> dict:
         target = await command(self.ws, "Target.createTarget", url="about:blank", background=True)
         for _ in range(20):
-            tabs = (await self.client.get("/json/list")).json()
+            tabs = await self._control_info("/json/list")
             if tab := next((t for t in tabs if t["id"] == target["targetId"]), None):
                 # Chrome can discard native input on a target which has never
                 # been activated. Activate once, then keep the window minimized.
@@ -290,15 +360,21 @@ class Browser:
             raise CollectionError("browser_navigation_failed")
         for _ in range(100):
             value = await command(tab["webSocketDebuggerUrl"], "Runtime.evaluate",
-                expression="({host:location.hostname,path:location.pathname,ready:document.readyState,origin:performance.timeOrigin,error:document.querySelector('.error-code')?.innerText})", returnByValue=True)
+                expression="({host:location.hostname,path:location.pathname,ready:document.readyState,origin:performance.timeOrigin,status:performance.getEntriesByType('navigation')[0]?.responseStatus,error:document.querySelector('.error-code')?.innerText})", returnByValue=True)
             page = value.get("result", {}).get("value", {})
-            if page.get("host") == "chromewebdata" and "403" in (page.get("error") or ""):
+            # Page.navigate may return while the previous error document is
+            # still on screen. Its status belongs to the previous request.
+            changed = page.get("origin") is not None and page["origin"] != origin
+            error_page = changed and page.get("host") == "chromewebdata"
+            new_document = changed and page.get("host") == p.hostname
+            if ((error_page and re.search(r"\b403\b", page.get("error") or ""))
+                    or (new_document and page.get("status") == 403)):
                 self.denied = True
                 self.denied_at = time.monotonic()
                 raise CollectionError("access_denied", endpoint=p.path, http_status=403)
-            if page.get("host") == "chromewebdata" and page.get("error") and page.get("ready") == "complete":
+            if error_page and page.get("error") and page.get("ready") == "complete":
                 raise CollectionError("browser_navigation_failed")
-            if page.get("origin") != origin and page.get("host") == p.hostname:
+            if new_document:
                 if "/verify/" in page.get("path", ""):
                     raise CollectionError("waiting_for_verification")
                 if page.get("ready") == "complete":
@@ -312,15 +388,25 @@ class Browser:
         if action == "export":
             await self.request_turn()
         expression = "(async()=>{" + SCRIPT + ";return await cnkiPage(" + json.dumps(action) + "," + json.dumps(args or {}, ensure_ascii=False) + ");})()"
-        response = await command((tab or self.tab)["webSocketDebuggerUrl"], "Runtime.evaluate",
-                                 expression=expression, awaitPromise=True, returnByValue=True)
+        # Each command opens a new local socket. A read can be repeated, but
+        # resending a click or an export after a lost reply would duplicate it.
+        for attempt in range(2):
+            try:
+                response = await command((tab or self.tab)["webSocketDebuggerUrl"], "Runtime.evaluate",
+                                         expression=expression, awaitPromise=True, returnByValue=True)
+                break
+            except (ConnectionClosed, ConnectionError) as exc:
+                if action != "state" or attempt:
+                    raise
+                logger.info("CNKI browser reconnect action=state error=%s", type(exc).__name__)
+                await asyncio.sleep(.2)
         if response.get("exceptionDetails"):
             raise CollectionError("browser_script_failed")
         value = response.get("result", {}).get("value")
         if not isinstance(value, dict):
             raise CollectionError("browser_script_failed")
         if value.get("error"):
-            if value["error"] == "access_denied":
+            if value["error"] == "access_denied" and value.get("httpStatus") == 403:
                 self.denied = True
                 self.denied_at = time.monotonic()
             raise CollectionError(value["error"], endpoint=value.get("endpoint"), http_status=value.get("httpStatus"))
@@ -489,16 +575,16 @@ class Browser:
         if self.client:
             await self.client.aclose()
         self.process = self.client = self.ws = self.user_id = self.tab = self.detail_tab = None
+        self._startup_failure = None
         self.lanes.clear()
 
     async def check_recovery_verification(self, user_id):
         """Keep any active challenge available instead of resetting it away."""
         if self.user_id != user_id or not self.process or self.process.returncode is not None:
             return
-        try:
-            live = {tab['id'] for tab in (await self.client.get('/json/list')).json()}
-        except httpx.HTTPError:
-            return  # The managed browser is already disconnected.
+        # A temporary inability to read the tabs is not proof that the
+        # verification page disappeared. Leave the profile intact on failure.
+        live = {tab['id'] for tab in await self._control_info('/json/list')}
         for tab in (self.tab, self.detail_tab, *self.lanes.values()):
             if tab and tab['id'] in live and (await self.execute("state", tab=tab)).get("captcha"):
                 raise CollectionError("waiting_for_verification")
@@ -576,13 +662,15 @@ class BrowserLane:
         if self.slot == 0:
             self.tab = self.browser.tab
         else:
-            tabs = (await self.browser.client.get("/json/list")).json()
+            tabs = await self.browser._control_info("/json/list")
             tab = self.browser.lanes.get(self.slot)
             if not tab or not any(t.get("id")==tab.get("id") for t in tabs):
+                # The first tab already established the shared home session.
+                # Respect its challenge before creating a second search tab.
+                if (await self.browser.execute("state", tab=self.browser.tab)).get("captcha"):
+                    raise CollectionError("waiting_for_verification")
                 tab = await self.browser.new_tab()
                 self.browser.lanes[self.slot] = tab
-                if not self.browser.denied:
-                    await self.browser.navigate(tab, HOME_URL)
             self.tab = tab
 
     async def execute(self, action, args=None):

@@ -21,7 +21,8 @@ from shared.contrib.paper_image_policy import image_record_needs_replacement, im
 from .literature_catalog import retry_asset_records, upsert_paper, upsert_papers
 from shared.contrib.literature_provenance import selected_metadata_provenance
 from shared.contrib.literature_status import abstract_processing_status
-from shared.contrib.literature_identity import PublicationIdentityIndex, normalize_doi, normalize_title
+from shared.contrib.literature_identity import (PublicationIdentityIndex, arxiv_reference,
+                                                content_key, normalize_title, publication_id)
 
 # 全文获取涉及多个来源和浏览器回退；90 秒通常只够处理少量论文。
 # 默认放宽到 10 分钟，仍可用 HARNESS_FULLTEXT_BUDGET_SECONDS 覆盖。
@@ -49,18 +50,6 @@ def _parse_papers_json(value: str) -> list[dict[str, Any]]:
     return parsed
 
 
-def _arxiv_id(paper: dict[str, Any]) -> str:
-    for value in (paper.get("url", ""), paper.get("pdf_url", ""), paper.get("doi", "")):
-        match = re.search(
-            r"(?:arxiv\.org/(?:abs|pdf)/|10\.48550/arxiv\.)(\d{4}\.\d{4,5})(?:v\d+)?",
-            str(value),
-            flags=re.IGNORECASE,
-        )
-        if match:
-            return match.group(1)
-    return ""
-
-
 def _restore_original_metadata(paper: dict[str, Any]) -> bool:
     """Restore a source abstract by DOI; never archive a model-written summary.
 
@@ -77,11 +66,14 @@ def _restore_original_metadata(paper: dict[str, Any]) -> bool:
     provenance = dict(original_provenance) if isinstance(original_provenance, dict) else {}
     provenance.pop("abstract", None)
     paper["metadata_provenance"] = provenance
-    doi = normalize_doi(paper.get("doi"))
+    doi = publication_id(paper)
     if not doi:
         return False
+    original = content_key(paper)
 
     def accept(candidate: Paper) -> bool:
+        if content_key(candidate) != original:
+            return False
         abstract = candidate.abstract
         if not isinstance(abstract, str) or not abstract.strip():
             return False
@@ -113,7 +105,7 @@ def _restore_original_metadata(paper: dict[str, Any]) -> bool:
     try:
         for path in literature_cache_dir().glob("*.json"):
             for candidate in read_search_cache(path) or []:
-                if normalize_doi(candidate.doi) != doi:
+                if content_key(candidate) != original:
                     continue
                 abstract = candidate.abstract
                 if isinstance(abstract, str) and abstract.strip():
@@ -133,7 +125,7 @@ def _text_sidecar(pdf_path: str, text: str) -> str:
 
 
 def _paper_key(paper: dict[str, Any]) -> tuple[str, str]:
-    doi = str(paper.get("doi") or "").strip().lower()
+    doi = content_key(paper)
     title = re.sub(r"\W+", "", str(paper.get("title") or "").lower())
     return doi, title
 
@@ -154,9 +146,7 @@ def _reconcile_classification(classification: Any, indexed: list[dict[str, Any]]
             for paper in cluster["papers"]:
                 if isinstance(paper, dict):
                     key = _paper_key(paper)
-                    matches = ((key[0] and key[0] in allowed_dois)
-                               or (key[1] and key[1] in allowed_titles)
-                               or key in allowed)
+                    matches = (key[0] in allowed_dois if key[0] else key[1] in allowed_titles)
                     if matches:
                         kept.append(paper)
             cluster["papers"] = kept
@@ -168,8 +158,7 @@ def _reconcile_classification(classification: Any, indexed: list[dict[str, Any]]
 def _article_dir_name(paper: dict[str, Any]) -> str:
     """Return a stable, human-readable directory name for one paper."""
     import hashlib
-    doi = str(paper.get("doi") or "").strip()
-    doi = re.sub(r"^https?://doi.org/", "", doi, flags=re.I).strip().lower()
+    doi = content_key(paper)
     if doi:
         name = doi.replace("/", "__")
         name = re.sub(r"[^a-z0-9._-]+", "_", name).strip("._")
@@ -210,7 +199,7 @@ def _write_article_index(record: dict[str, Any], index_dir: Path) -> str:
             },
             "figure": {
                 "status": figure_status,
-                "retry_eligible": figure_status in {"not_requested", "failed", "unavailable"}
+                "retry_eligible": figure_status in {"not_requested", "failed", "unavailable", "deferred"}
                 or image.get("fallback") == "title_card",
             },
         },
@@ -229,11 +218,73 @@ def _write_article_index(record: dict[str, Any], index_dir: Path) -> str:
     return str(path.resolve())
 
 
+def _has_figure(record):
+    image = record.get("image") or {}
+    return (isinstance(image, dict) and image.get("status") in {"available", "extracted"}
+            and image.get("fallback") != "title_card" and image.get("method") != "title_card"
+            and "_title_card" not in Path(str(image.get("path") or "")).name
+            and Path(str(image.get("path") or "")).is_file()
+            and not image_record_rejection_reason(image, paper_doi=record.get("doi") or ""))
+
+
+def _defer_figure(record, reason="image_budget_exhausted"):
+    record.update(figure_status="deferred", figure_failure_reason=reason,
+                  image={"status": "deferred", "reason": reason})
+
+
+def _complete_figure(record, deadline):
+    def expired():
+        return deadline is not None and time.monotonic() >= deadline
+
+    if expired():
+        return _defer_figure(record)
+    article_dir = record["article_dir"]
+    remote = fetch_paper_image_url(record, record["index_dir"], deadline=deadline)
+    if expired() or remote.get("status") == "deferred":
+        return _defer_figure(record)
+    local_remote = (materialize_image_url(remote, article_dir, record, image_subdir="figure", deadline=deadline)
+                    if remote.get("status") == "available" else remote)
+    if expired() and local_remote.get("status") != "available":
+        return _defer_figure(record)
+    pdf_image = (extract_paper_image(record, article_dir, deadline=deadline, image_subdir="figure")
+                 if not expired() else {"status": "deferred", "reason": "image_budget_exhausted"})
+    if local_remote.get("status") == "available":
+        record["image"] = {
+            "schema_version": 1, "status": "available", "path": local_remote.get("path", ""), "url": local_remote.get("url", ""),
+            "source": local_remote.get("source", "remote"), "method": local_remote.get("method", ""),
+            "page": None, "figure_label": "", "score": None, "width": None, "height": None,
+            "sha256": local_remote.get("sha256", ""), "reason": "", "pdf_fallback": pdf_image,
+        }
+    else:
+        record["image"] = pdf_image
+        record["image"]["remote_attempt"] = local_remote
+        if expired():
+            return _defer_figure(record)
+        if pdf_image.get("status") == "unavailable":
+            # Always leave a visible, explicitly labelled card when neither
+            # remote nor PDF extraction produced a real paper image.
+            record["image"] = generate_title_card(record, str(article_dir), image_subdir="figure")
+            record["image"]["remote_attempt"] = local_remote
+            record["image"]["pdf_attempt"] = pdf_image
+    record["figure_status"] = record["image"].get("status", "unavailable")
+    record["figure_failure_reason"] = record["image"].get("reason", "")
+
+
+def _try_figure(record, deadline):
+    try:
+        _complete_figure(record, deadline)
+    except Exception as exc:
+        logger.warning("Optional literature figure failed: %s", type(exc).__name__)
+        record.update(figure_status="failed", figure_failure_reason="image_processing_failed",
+                      image={"status": "failed", "reason": "image_processing_failed"})
+
+
 def _archive_one(
     paper: dict[str, Any],
     output_dir: str,
     deadline: float | None = None,
     *,
+    defer_figure: bool = False,
     restore_original_metadata: bool = True,
     previous: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -241,11 +292,10 @@ def _archive_one(
     record = dict(paper)
     # Computed fields never come from the caller's summary or a previous review.
     for key in ("reading_state", "claim_checks", "fulltext_url", "doi_source", "pdf_sha256",
-                "public_copy_attempts", "fulltext_reason", "fetch_failure_reasons"):
+                "public_copy_attempts", "fulltext_reason", "fetch_failure_reasons", "verified_arxiv_id",
+                "article_dir", "index_dir", "index_path", "figure_dir", "paper_dir", "identifier_fields"):
         record.pop(key, None)
     public_sources = record.pop("public_sources", None)
-    layout = _article_layout(output_dir, record)
-    article_dir, index_dir, paper_dir, figure_dir = (layout["article"], layout["index"], layout["paper"], layout["figure"])
     if restore_original_metadata:
         abstract_restored = _restore_original_metadata(record)
         record["abstract_provenance"] = "source_cache" if abstract_restored else "unavailable"
@@ -268,10 +318,29 @@ def _archive_one(
             "sha256": "", "reason": "not_processed",
         },
     })
+    ref = arxiv_reference(record)
+    if ref.error or (not ref.number and str(record.get("source")).lower() == "arxiv"
+                     and not any(record.get(k) for k in ("doi", "url", "pdf_url")) and not public_sources):
+        record.update(fulltext_reason=ref.error or "missing_arxiv_id", identifier_fields=list(ref.fields))
+        record["reading_state"] = reading_state(record)
+        return record
+    if ref.number:
+        record["arxiv_id"] = ref.identifier
+    layout = _article_layout(output_dir, record)
+    article_dir, index_dir, paper_dir, figure_dir = (layout["article"], layout["index"], layout["paper"], layout["figure"])
+    # Reuse the real figure from disk even across runs. A model-supplied
+    # path is not an archive record and must not mark the figure complete.
+    try:
+        saved = json.loads((index_dir / "index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    if isinstance(saved, dict) and _has_figure(saved) and _article_dir_name(saved) == article_dir.name:
+        _retain_archived_figure(record, saved)
     if deadline is not None and time.monotonic() >= deadline:
         record["fulltext_status"] = "deferred"
         record["fulltext_reason"] = "fulltext_budget_exhausted"
-        record["image"]["reason"] = "fulltext_budget_exhausted"
+        if not _has_figure(record):
+            _defer_figure(record)
         record.update({"article_dir": str(article_dir.resolve()), "index_dir": str(index_dir.resolve()),
                        "paper_dir": str(paper_dir.resolve()), "figure_dir": str(figure_dir.resolve())})
         record["reading_state"] = reading_state(record)
@@ -299,34 +368,14 @@ def _archive_one(
         record["doi_source"] = result["doi_source"]
     if result.get("pdf_sha256"):
         record["pdf_sha256"] = result["pdf_sha256"]
+    if result.get("verified_arxiv_id"):
+        record["verified_arxiv_id"] = result["verified_arxiv_id"]
     record["fetch_attempted"] = list(result.get("attempted_strategies", []))
     record["fetch_failure_reasons"] = dict(result.get("failure_reasons", {}))
     # A PDF may exist even when text extraction is incomplete; image enrichment
     # can still use it without changing fulltext semantics.
     if pdf_path.lower().endswith(".pdf") and Path(pdf_path).exists():
         record["pdf_path"] = str(Path(pdf_path).resolve())
-    if deadline is not None and time.monotonic() >= deadline:
-        remote_image = {"status": "unavailable", "reason": "fulltext_budget_exhausted"}
-    else:
-        remote_image = fetch_paper_image_url(record, str(index_dir))
-    local_remote = materialize_image_url(remote_image, str(article_dir), record, image_subdir="figure") if remote_image.get("status") == "available" else remote_image
-    pdf_image = extract_paper_image(record, str(article_dir), deadline=deadline, image_subdir="figure")
-    if local_remote.get("status") == "available":
-        record["image"] = {
-            "schema_version": 1, "status": "available", "path": local_remote.get("path", ""), "url": local_remote.get("url", ""),
-            "source": local_remote.get("source", "remote"), "method": local_remote.get("method", ""),
-            "page": None, "figure_label": "", "score": None, "width": None, "height": None,
-            "sha256": local_remote.get("sha256", ""), "reason": "", "pdf_fallback": pdf_image,
-        }
-    else:
-        record["image"] = pdf_image
-        record["image"]["remote_attempt"] = local_remote
-        if pdf_image.get("status") == "unavailable":
-            # Always leave a visible, explicitly labelled card when neither
-            # remote nor PDF extraction produced a real paper image.
-            record["image"] = generate_title_card(record, str(article_dir), image_subdir="figure")
-            record["image"]["remote_attempt"] = local_remote
-            record["image"]["pdf_attempt"] = pdf_image
     record.update({"article_dir": str(article_dir.resolve()), "index_dir": str(index_dir.resolve()),
                    "paper_dir": str(paper_dir.resolve()), "figure_dir": str(figure_dir.resolve())})
     if result.get("source") == "not_oa":
@@ -345,10 +394,14 @@ def _archive_one(
                 "text_path": str(Path(text_path).resolve()),
                 "fulltext_chars": len(text),
             })
-    elif paper.get("url") or paper.get("pdf_url") or paper.get("doi") or attempts:
+    elif paper.get("url") or paper.get("pdf_url") or paper.get("doi") or attempts or record["fetch_attempted"]:
         record["fulltext_status"] = "fetch_failed"
-    # Set the path before writing so the SQLite catalog receives the complete
-    # index location in the same operation (rather than an empty placeholder).
+    if not _has_figure(record):
+        if defer_figure:
+            _defer_figure(record, "awaiting_image_stage")
+        else:
+            _try_figure(record, deadline)
+    # Save the full-text result before the next paper starts.
     record["reading_state"] = reading_state(record)
     record["index_path"] = str((index_dir / "index.json").resolve())
     _write_article_index(record, index_dir)
@@ -756,7 +809,7 @@ async def _archive_papers(
     deadline = time.monotonic() + budget if budget > 0 else None
     # One run may archive batches for the same survey. Cited paper_index values
     # are positions in that survey, so follow-up batches must not reorder it.
-    from .reading import _check, _manifest, public_attempts, reading_state, standard_attempts, synchronize_review
+    from .reading import _check, _manifest, _pdf_path, public_attempts, reading_state, standard_attempts, synchronize_review
     from .candidate_review import CandidatePool
 
     index_id = "literature_index__" + _slug(canonical_artifact_name("literature_index", name))
@@ -777,6 +830,18 @@ async def _archive_papers(
         record["reading_state"] = reading_state(record)
         identities.remember(record)
     pool = None
+    figures = {}
+    attempted = set()
+
+    def queue_figure(row):
+        if not row.get("article_dir") or not row.get("index_dir") or _has_figure(row):
+            return
+        # Only revisit this batch and its canonical archive, never write
+        # through a legacy location or a caller-supplied directory.
+        article = Path(output_dir).resolve() / _article_dir_name(row)
+        if Path(row["index_dir"]) == article / "index" and Path(row["article_dir"]) == article:
+            figures[article] = row
+
     for paper in papers:
         if not isinstance(paper, dict):
             continue
@@ -784,37 +849,48 @@ async def _archive_papers(
         if not paper.get("doi") and paper.get("authors") and paper.get("year"):
             pool = pool or CandidatePool(state)
             pool.restore_identifier(paper)
+        attempt = (_article_dir_name(paper), str(paper.get("year")), str(paper.get("url")), str(paper.get("pdf_url")),
+                   str(paper.get("oa_url")), str(paper.get("public_sources")))
+        if attempt in attempted and not arxiv_reference(paper).error:
+            continue
+        attempted.add(attempt)
         existing = identities.find(paper)
         if (existing is None and paper.get("public_sources") and paper.get("title")
-                and not paper.get("year") and not normalize_doi(paper.get("doi"))):
+                and not paper.get("year") and not publication_id(paper) and not arxiv_reference(paper).error):
             # A follow-up may supply only a title and URL. Retain the original
             # identifier only when the title is unambiguous in this survey.
             title = normalize_title(paper["title"])
             matches = [row for row in indexed if normalize_title(row.get("title")) == title]
             if len(matches) == 1:
                 existing = matches[0]
-        if (existing and existing.get("fulltext_status") == "downloaded"
-                and existing.get("pdf_path") and Path(existing["pdf_path"]).is_file()):
-            continue
+        if existing and existing.get("fulltext_status") == "downloaded":
+            try:
+                if _pdf_path(existing).is_file():
+                    queue_figure(existing)
+                    continue
+            except (OSError, ValueError):
+                pass  # Unverified or replaced file. Reacquire and recheck citations below.
         if existing is None:
-            fresh = _archive_one(dict(paper), output_dir, deadline)
+            fresh = _archive_one(dict(paper), output_dir, deadline, defer_figure=True)
             indexed.append(fresh)
             identities.remember(fresh)
         else:
             # A follow-up can supply just a new URL. A missing field must not
             # discard the known DOI and silently turn off the identity check.
             retry = dict(paper)
-            for key in ("title", "doi", "year", "authors", "venue", "url", "source", "is_oa", "oa_url", "pdf_url"):
+            for key in ("title", "doi", "year", "authors", "venue", "url", "source", "is_oa", "oa_url",
+                        "pdf_url", "arxiv_id", "arxiv_url"):
                 if not retry.get(key) and existing.get(key):
                     retry[key] = existing[key]
-            fresh = _archive_one(retry, output_dir, deadline, previous=existing)
+            fresh = _archive_one(retry, output_dir, deadline, previous=existing, defer_figure=True)
             notes = existing.get("claim_checks") or []
-            for key in ("fulltext_reason", "fulltext_url", "doi_source", "pdf_sha256", "public_sources"):
+            for key in ("fulltext_reason", "fulltext_url", "doi_source", "pdf_sha256", "public_sources", "verified_arxiv_id"):
                 existing.pop(key, None)
             existing.update(fresh)
             existing["claim_checks"] = [_check(existing, note) for note in notes]
             existing["reading_state"] = reading_state(existing)
             identities.remember(existing)
+        queue_figure(existing if existing is not None else fresh)
     downloaded_count = sum(p["fulltext_status"] == "downloaded" for p in indexed)
     deferred_count = sum(p["fulltext_status"] == "deferred" for p in indexed)
     classification = _reconcile_classification(
@@ -834,18 +910,39 @@ async def _archive_papers(
         "fulltext_budget_seconds": budget,
         "fulltext_capabilities": fulltext_capabilities(),
     }
-    artifact = state.save_artifact(
-        artifact_type="literature_index",
-        name=name,
-        content=json.dumps(manifest, ensure_ascii=False, indent=2),
-        metadata={
-            **review_meta,
-            "paper_count": len(indexed),
-            "downloaded_count": downloaded_count,
-            "deferred_count": deferred_count,
-            "classified": classification is not None,
-        },
-    )
+    def checkpoint():
+        manifest["figure_deferred_count"] = sum(row.get("figure_status") == "deferred" for row in indexed)
+        return state.save_artifact(
+            artifact_type="literature_index",
+            name=name,
+            content=json.dumps(manifest, ensure_ascii=False, indent=2),
+            metadata={
+                **review_meta,
+                "paper_count": len(indexed),
+                "downloaded_count": downloaded_count,
+                "deferred_count": deferred_count,
+                "classified": classification is not None,
+            },
+        )
+
+    if figures:
+        # A cancelled figure pass must not lose the survey, positions or
+        # reading notes. Each completed figure also has its per-paper index.
+        checkpoint()
+        try:
+            for article, row in figures.items():
+                _try_figure(row, deadline)
+                try:
+                    _write_article_index(row, article / "index")
+                except OSError as exc:
+                    # The text and its index were already saved. Keep them
+                    # usable and let a later pass retry just this figure.
+                    logger.warning("Optional figure index update failed: %s", type(exc).__name__)
+                    _defer_figure(row, "image_index_update_failed")
+        finally:
+            artifact = checkpoint()
+    else:
+        artifact = checkpoint()
     if review_meta.get("managed_review"):
         if not synchronize_review(state, artifact["id"], manifest):
             from .finalize_evidence_package import refresh_bound_packages
@@ -854,6 +951,7 @@ async def _archive_papers(
         "status": "success", "artifact_id": artifact["id"], "reading": [
             {"paper_index": i, "title": p.get("title"), "state": p["reading_state"],
              "standard_attempts": standard_attempts(p),
+             **{k: p[k] for k in ("arxiv_id", "verified_arxiv_id", "identifier_fields") if p.get(k)},
              "text_path": p.get("text_path"), "attempts": public_attempts(p)}
             for i, p in enumerate(indexed)
         ],
@@ -863,6 +961,7 @@ async def _archive_papers(
         "not_oa_count": sum(p["fulltext_status"] == "not_oa" for p in indexed),
         "oa_unknown_count": sum(p["fulltext_status"] == "oa_unknown" for p in indexed),
         "deferred_count": deferred_count,
+        "figure_deferred_count": manifest["figure_deferred_count"],
         "paper_cache_dir": str(Path(output_dir).resolve()),
         "fulltext_capabilities": fulltext_capabilities(),
     }

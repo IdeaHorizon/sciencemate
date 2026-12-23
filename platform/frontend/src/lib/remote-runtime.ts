@@ -71,6 +71,7 @@ export type RuntimeVersion = {
   update_available: boolean;
   update_idle?: boolean | null;
   supports_unattended: boolean | null;
+  supports_continuous_research?: boolean;
 };
 
 /** A tunnel can be cold on startup. Only an explicit disconnect opts out of checks. */

@@ -51,7 +51,7 @@ test("surfaces active child node goal, live tool, and progress count while runni
   if (banner?.kind === "running") {
     assert.equal(banner.nodeLabel, "分析");
     assert.equal(banner.headline, "正在独立复算原始实验数据并核对主表差异。");
-    assert.match(banner.progressMeta ?? "", /第 3 步/);
+    assert.match(banner.progressMeta ?? "", /上次说明在第 3 步 · 1 个操作/);
     assert.equal(banner.targetNode?.nodeType, "analysis");
   }
 });

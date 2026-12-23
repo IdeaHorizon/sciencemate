@@ -1,4 +1,4 @@
-import type { ModelBackend } from "@/lib/api";
+import type { ModelBackend, ModelProbe } from "@/lib/api";
 import { say, type Language } from "../../../shared/i18n/language.ts";
 
 /**
@@ -76,4 +76,21 @@ function relativeAge(ageMs: number, lang: Language): string {
   if (hours < 24) return say({ zh: "{hours} 小时前", en: "{hours}h ago" }, lang, { hours });
   const days = Math.floor(hours / 24);
   return say({ zh: "{days} 天前", en: "{days}d ago" }, lang, { days });
+}
+
+export function inferenceSummary(
+  response: Pick<ModelProbe, "probed_now" | "inference_probe"> | undefined,
+  lang: Language,
+): string {
+  const result = response?.inference_probe;
+  if (response?.probed_now === false) {
+    return say({ zh: "冷却中，本次未请求推理", en: "Cooling down. No new inference request." }, lang);
+  }
+  if (!result) return say({ zh: "推理未测试", en: "Inference untested" }, lang);
+  if (result.ok) return say({ zh: "推理通过", en: "Inference passed" }, lang);
+  if (result.result === "busy") return say({ zh: "模型繁忙，未发出请求", en: "Model busy. No request sent." }, lang);
+  if (result.result === "timeout") return say({ zh: "推理超时，请检查服务和网络", en: "Inference timed out. Check the service and network." }, lang);
+  if (result.result === "network") return say({ zh: "无法连接推理服务", en: "Could not reach inference service" }, lang);
+  if (result.result === "invalid_response") return say({ zh: "未返回有效推理结果", en: "No valid inference result" }, lang);
+  return [say({ zh: "推理失败", en: "Inference failed" }, lang), result.result, result.guidance[lang]].filter(Boolean).join(" · ");
 }

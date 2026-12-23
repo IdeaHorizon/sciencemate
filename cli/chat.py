@@ -67,10 +67,10 @@ async def _run_repl() -> int:
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument(
         "--autonomy",
-        choices=("assisted", "autonomous", "unattended", "continuous"),
+        choices=tuple(runtime.AUTONOMY_SCOPES),
         default=None,
         help="审批模式。assisted=关键决策询问；autonomous=独立审核，必要时询问；"
-        "unattended=不等待人工答复，不新增授权；continuous=旧版全类别预授权。"
+        "unattended=不等待人工答复，不新增授权；continuous_research=持续科研，交付后自动迭代；continuous=旧版全类别预授权。"
         "REPL 中可用 /autonomy 切换。"
         "不给则沿用这个会话上次的声明。",
     )
@@ -99,6 +99,8 @@ async def _run_repl() -> int:
         help="非交互模式下以结构化 JSON 输出最终结果到 stdout。",
     )
     args = parser.parse_args()
+    if args.autonomy == "continuous_research":
+        args.continuous = True
 
     # 抓终端快照（在任何 input()/readline 动 TTY 之前）+ 注册 atexit 复原：
     # 保证 /exit / Ctrl-C / 异常退出后终端都能回到 canon+echo（见文件顶部注释）。
@@ -764,8 +766,13 @@ async def _run_non_interactive_task(
         terminal._restore_terminal_state(saved_term)
         return _emit({"status": "failed", "error": "--task-file is empty"}, 1)
 
+    from core import continuous_research
+    from core.llm import is_transient_provider_error
+
     chat_state.non_interactive = True
     state.hook_state["_non_interactive"] = True
+    ongoing = args.continuous and continuous_research.enabled(state)
+    state._active_research_task_file = ongoing
     chat_state.input_queue.put_nowait(task_text)
     last_reply = ""
     exit_code = 0
@@ -788,6 +795,12 @@ async def _run_non_interactive_task(
                 }
                 break
             except Exception as exc:
+                if (ongoing and runtime._continuous_running(state)
+                        and is_transient_provider_error(exc)
+                        and (state.execution.signal or {}).get("requested_by") in (None, "runtime_failure")):
+                    state.append_transcript("research_task_retry", error=type(exc).__name__)
+                    if await runtime._queue_continuous_followup(state, chat_state, "", reason="turn_error"):
+                        continue
                 final_status = "failed"
                 exit_code = 1
                 extra = {"error": f"{type(exc).__name__}: {exc}"}
@@ -797,7 +810,7 @@ async def _run_non_interactive_task(
             last_reply = reply
             runtime._save_conversation(state, messages)
 
-            if driver_status == "blocked":
+            if driver_status == "blocked" and state.hook_state.get("autonomy_mode") != "continuous_research":
                 final_status = "blocked"
                 exit_code = 3
                 break
@@ -810,19 +823,17 @@ async def _run_non_interactive_task(
                 final_status = "complete" if result_status == "completed" else (result_status or "incomplete")
                 exit_code = 0 if final_status == "complete" else 1
                 break
+            void = ongoing and state.hook_state.pop("_void_turn_final", None)
             queued = await runtime._queue_continuous_followup(
-                state, chat_state, reply, reason="turn_finished"
+                state, chat_state, reply, reason="void_turn" if void else "turn_finished"
             )
             phase = state.hook_state.get("continuous_phase")
-            if phase == "blocked":
-                final_status = "blocked"
-                exit_code = 3
-                break
             if not queued and (phase == "complete" or driver_status == "complete"):
                 final_status = "complete"
                 exit_code = 0
                 break
     finally:
+        state._active_research_task_file = False
         terminal._restore_terminal_state(saved_term)
         await stop_mcp_servers(mcp_clients)
         runtime._save_conversation(state, messages)

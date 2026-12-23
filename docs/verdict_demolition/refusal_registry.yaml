@@ -324,6 +324,13 @@ entries:
   - file: nodes/literature/tools/search_papers.py
     class: C
     why: _dispatch_search_papers 的 query_mode 只接受 question 或 keywords，未知模式没有对应的调用协议。
+  # 显式限定文献来源（#1676）
+  - file: nodes/literature/tools/search_papers.py
+    class: C
+    why: only_sources 必须是非空的已知来源列表，空列表或未知名称无法映射到检索服务，不能按默认来源发送请求。
+  - file: nodes/literature/tools/search_papers.py
+    class: C
+    why: only_sources 与显式 include_* 开关互相矛盾时无法确定允许的检索范围，需先消除参数冲突再发出请求。
   # 文献候选补筛和原文核对（#1586、#1588）
   - file: nodes/literature/tools/academic_tool.py
     class: B
@@ -767,6 +774,11 @@ entries:
       _require_allowlisted：目标域名不在生效 egress 白名单内。源地址、每一跳重定向、
       每个子模块 URL 共用这一处判定（同一道约束，没有拆成多处计数）。拒绝给出生效名单、
       取值来源和让部署方加域名的现成操作。
+  - file: nodes/experiment/tools/resource_fetch.py
+    class: A
+    why: >-
+      显式指定 max_http_attempts 时，文件下载在本次尝试额度用尽后不得再发起重试或跳转。
+      Git 自行管理内部请求，无法执行该额度，须在启动前拒绝这个参数组合。未指定额度时沿用原策略。
   - file: nodes/experiment/tools/resource_fetch.py
     class: A
     why: >-
@@ -2512,6 +2524,12 @@ entries:
   - file: nodes/data/tools/scientific_mesh.py
     class: C
     why: _resolve_unfinished_geometry_state：必需几何既未落盘又没有可执行生产者时返回具体缺失 producer 的计划修订要求，不以外部相似几何替代。
+  - file: nodes/data/tools/scientific_mesh.py
+    class: B
+    why: prepare_scientific_mesh 无法唯一定位指定的本地几何或坐标文件时，返回原路径和修订原因，防止误用同名文件或自动替换输入。
+  - file: nodes/data/tools/scientific_mesh.py
+    class: C
+    why: build_profile 需要 XY 坐标，收到 CAD 或网格文件时指出不兼容的输入，避免将几何文件按坐标表解析。
   - file: nodes/data/tools/scientific_preprocessor.py
     class: B
     why: 包组装时输入或资产绑定与当前请求不一致，返回原契约问题，不能把另一个输入的证据用于当前交付。
@@ -3012,6 +3030,9 @@ entries:
   - file: shared/tools/library/runtime_control.py
     class: B
     why: "Forward human text only from the current authenticated session interjection."
+  - file: shared/tools/library/runtime_control.py
+    class: C
+    why: runtime_control 只接受已声明的动作，未知动作不得被解释为取消子任务。
   - file: core/managed_command.py
     class: A
     why: "A read-only shell has no writable root or persistent job authority."
@@ -3240,3 +3261,33 @@ entries:
   - file: shared/tools/library/memory_tools.py
     class: C
     why: 运行白板只保存临时文本，长期交接的原因、下一步、科学引用与修订号只能提交到项目交接。
+  - file: core/continuous_research.py
+    class: C
+    why: research_blocked 只在持续科研运行中记录换方向的请求，其他模式不能提交该事件。
+  - file: core/continuous_research.py
+    class: B
+    why: 当前方向受阻时需要说明具体依据，供新一轮文献调研和设计使用。
+  - file: core/manuscript_evidence.py
+    class: B
+    why: 研究整稿须能追溯到当前研究委托和取证记录对应的分析意见及其原始材料，科学判断由分析者作出。
+  - file: nodes/analysis/tools/research_state.py
+    class: C
+    why: 持续科研专用的缺口和方向更新只能写入对应的运行模式。
+  - file: nodes/analysis/tools/research_state.py
+    class: B
+    why: 研究状态保存失败时返回实际父版本，避免把旧版覆盖或写入失败记为成功。
+  - file: nodes/analysis/tools/scientific_assessment.py
+    class: B
+    why: 对具体问题的复核结论须能绑定到对应的证据记录或已返回派单。
+  - file: core/tool_catalog.py
+    class: C
+    why: 只能请求当前节点已授权工具目录中的分组，未知分组返回当前可选组名。
+  - file: nodes/writing/revision_evidence.py
+    class: C
+    why: 返修观察按当前意见编号、处置类型和原因记账，缺少这些字段不能定位对应事项。
+  - file: nodes/writing/revision_evidence.py
+    class: B
+    why: 作者自查不能覆盖已绑定独立审读者的处置记录。
+  - file: nodes/writing/revision_evidence.py
+    class: B
+    why: 引文或页码无法和当前原件匹配时保留未核验状态，仍可写稿和记录阻塞。

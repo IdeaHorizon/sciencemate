@@ -401,9 +401,6 @@ max_turns: 0          # 0 = 无限制（开发模式）
 callable_nodes: []                        # curator 不调起其它节点
 
 summarizer:
-  trigger:
-    type: token_threshold
-    threshold: 0.7
   keep_verbatim:
     system: true
     last_n_turns: 4

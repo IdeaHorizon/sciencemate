@@ -2,8 +2,44 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
+
 _handler = None
 _bindings = None
+
+
+TERMINAL_STATES = frozenset({"succeeded", "completed", "failed", "cancelled", "timed_out"})
+ACTIVE_STATES = frozenset({"launching", "running"})
+
+
+def submission_id(resource_id, params):
+    # The authenticated SSH bridge uses the original (untrimmed) key.
+    key = params.get("idempotency_key")
+    if not isinstance(key, str) or not key.strip() or len(key) > 200:
+        return None
+    return hashlib.sha256(f"{resource_id}:{key}".encode()).hexdigest()[:32]
+
+
+def matches_submission(state, resource_id, params, result, *, cancel=False):
+    # The SSH supervisor verifies the full request digest against the original
+    # record during lookup, including cwd resolved on the remote account.
+    digest = result.get("request_digest")
+    job_id = params.get("job_id") if cancel else submission_id(resource_id, params)
+    return (
+        result.get("status") == "success"
+        and isinstance(job_id, str)
+        and re.fullmatch("[0-9a-f]{32}", job_id) is not None
+        and result.get("project_id") == str(state.project_id)
+        and result.get("resource_id") == resource_id
+        and result.get("job_id") == job_id
+        and isinstance(digest, str)
+        and re.fullmatch("[0-9a-f]{64}", digest) is not None
+        and (cancel or result.get("input_manifest_sha256") == params.get("input_manifest_sha256"))
+        and isinstance(result.get("state"), str)
+        and result["state"] in ACTIVE_STATES | TERMINAL_STATES
+        and (result["state"] != "succeeded" or result.get("exit_code") == 0)
+    )
 
 
 def install(handler, bindings=None):
@@ -15,7 +51,8 @@ async def bound_resources(state):
     if _bindings is None:
         return ()
     try:
-        return tuple(await _bindings(state))
+        from core.job_wait import read_observation
+        return tuple(await read_observation(state, _bindings(state)))
     except Exception as exc:
         state.append_transcript("resource_visibility_unavailable", error=type(exc).__name__)
         return ()
@@ -28,7 +65,12 @@ async def call(state, action, **params):
             error="Project Resources execution bridge is not installed in this runtime",
         )
     try:
-        result = await _handler(state, action, params)
+        if action in {"list", "status", "jobs", "lookup"}:
+            from core.job_wait import read_observation
+            identity = {k: params[k] for k in ("resource_id", "job_id") if k in params}
+            result = await read_observation(state, _handler(state, action, params), identity=identity)
+        else:
+            result = await _handler(state, action, params)
     except Exception as exc:
         return dict(
             status="error",

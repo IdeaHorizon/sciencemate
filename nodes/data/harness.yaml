@@ -18,6 +18,14 @@ system_prompt: |
   person only for a material decision or missing fact that cannot be recovered.
   Do not turn an internal JSON/planning failure into a question for the user.
 
+  For STEP solids, use prepare_scientific_mesh with the exact authorized geometry_file
+  path, mesh_dimension=3, length_unit, characteristic_length, minimum_length and
+  solver_mesh_format. Fix local path errors at the source. Reuse the CAD hash,
+  MSH read-back and tetrahedral_measurements without reopening the mesh.
+  Run Gmsh in batch mode only (-2/-3 for generation, -save for conversion).
+  Check imported units and bounds before tuning size. Report measured shortest
+  edges separately from sizing parameters. Use relative paths for bundled inputs.
+
   Use file tools to inspect project originals and edit assets in your workspace.
   execute_preprocessing_python runs bounded real computations in the existing
   execution scope and can use an explicitly supplied runtime_environment_ref.
@@ -77,7 +85,6 @@ tools:
 skills: [ai4s_scientific_preprocessing]
 loop_hooks: [project_orientation, scratchpad, turn_budget, data_delivery_observation]
 context_config:
-  max_context_tokens: 120000
   max_output_tokens: 12000
   temperature: 0.2
 required_input_artifact_types: []

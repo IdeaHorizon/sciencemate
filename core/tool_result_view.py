@@ -22,7 +22,9 @@ from .structured_results import (
 )
 from .tool_registry import HandoffView, RecordView
 
-MAX_PAGE_BYTES = 4096
+MAX_PAGE_BYTES = 256 * 1024
+# Diagnostics are navigation, not primary evidence. The full log remains addressable.
+LOG_PREVIEW_BYTES = 16 * 1024
 # A minimum tool message still needs space for its receipt and pagination fields.
 MIN_PAGE_BYTES = 512
 _CONTENT_FIELDS = (
@@ -114,6 +116,23 @@ def page_result(payload, text, reference, budget, *, historical=False, compactor
     return _encode(response)
 
 
+def page_byte_limit(harness, state):
+    """Allow 16 KiB per 64k context, up to 256 KiB on a million-token model."""
+    from .summarizer import effective_context_window
+
+    window = effective_context_window(harness, state)
+    if window >= 1_000_000:
+        return MAX_PAGE_BYTES
+    return max(MIN_PAGE_BYTES, window * 256 // 1000)
+
+
+def _fits(text, byte_limit, token_limit):
+    from .summarizer import estimate_text_tokens
+
+    size = _size(text)
+    return size <= byte_limit and (size <= token_limit or estimate_text_tokens(text) <= token_limit)
+
+
 def project_tool_results(harness, state, messages, *, output_tokens):
     """Share a single tool page budget across the results of an assistant turn."""
     from .tool_call_cache import is_cacheable
@@ -122,7 +141,6 @@ def project_tool_results(harness, state, messages, *, output_tokens):
     if view is None:
         return messages
     view.adopt(messages, replayable_of=is_cacheable)
-    allowance = target_tokens(harness, state, output_tokens) // 4
     counts = {}
     batch = -1
     batches = {}
@@ -132,15 +150,28 @@ def project_tool_results(harness, state, messages, *, output_tokens):
         elif message.role == "tool" and not is_primary_input(message):
             counts[batch] = counts.get(batch, 0) + 1
             batches[index] = batch
+    if not batches:
+        return messages
+
+    # Size the live batch against the non-evictable prompt. The working set
+    # owner evicts old receipts across batches, preserving the newest exchange.
+    from .summarizer import estimate_tokens
+
+    target = target_tokens(harness, state, output_tokens)
+    fixed = estimate_tokens([m for i, m in enumerate(messages) if i not in batches])
+    available = max(0, min(target // 4, target - fixed))
+    byte_limit = page_byte_limit(harness, state)
     updated = messages
     for index, batch in batches.items():
         message = messages[index]
         body = message.content
         if not isinstance(body, str) or body.startswith(TOMBSTONE_PREFIX):
             continue
-        share = max(MIN_PAGE_BYTES, allowance // counts[batch])
-        budget = min(MAX_PAGE_BYTES, share)
-        if _size(body) <= budget:
+        share = max(MIN_PAGE_BYTES, available // counts[batch])
+        budget = max(MIN_PAGE_BYTES, byte_limit // counts[batch])
+        policy = policy_for(message.name)
+        structured_budget = min(budget, share)
+        if _size(body) <= min(structured_budget, LOG_PREVIEW_BYTES):
             continue
         try:
             payload = json.loads(body)
@@ -148,6 +179,12 @@ def project_tool_results(harness, state, messages, *, output_tokens):
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
+        if policy is not None or "record_page" in payload:
+            budget = structured_budget
+        elif "stdout_tail" in payload or "stderr_tail" in payload:
+            budget = min(budget, LOG_PREVIEW_BYTES)
+        if _fits(body, budget, share):
+            continue
         slot = message.context_slot or ""
         if slot.startswith(RESULT_SLOT):
             entry = view.entries.get(message.tool_call_id) or {}
@@ -164,32 +201,35 @@ def project_tool_results(harness, state, messages, *, output_tokens):
                     payload = {}
         else:
             reference = view.archive_tool_message(message)
-        policy = policy_for(message.name)
         historical = message.name == "read_tool_result" and payload.get("historical") is True
         structured = None
+        # Structured decisions and records are indivisible. Bound their JSON
+        # by the token allowance even with the fallback byte estimator.
         if reference and isinstance(policy, HandoffView):
-            # Only declared decision fields can use the rest of this tool's
-            # share. A large opaque log still gets the ordinary page limit.
-            structured = handoff_view(payload, policy, reference, share)
+            structured = handoff_view(payload, policy, reference, structured_budget)
         elif (reference and isinstance(policy, RecordView) and payload.get("status") == "success"
               and isinstance(payload.get(policy.field), list)):
             try:
-                structured = record_view(payload, policy, reference, budget)
+                structured = record_view(payload, policy, reference, structured_budget)
             except ValueError:
                 pass  # Nonconforming receipts retain the ordinary text reader.
         elif historical and isinstance(payload.get("record_page"), dict):
             page = payload["record_page"]
             try:
-                structured = read_records(view, page["result_ref"], page["record_offset"], budget)
+                structured = read_records(
+                    view, page["result_ref"], page["record_offset"], structured_budget
+                )
             except (ValueError, KeyError):
                 structured = {"status": "error", "error": "Cannot recover this record page"}
         if structured is not None:
             presented = _encode(structured)
         else:
-            presented = page_result(
-                payload, body, reference, budget,
-                historical=historical, compactor=_compactor_for(message.name or ""),
-            )
+            compactor = _compactor_for(message.name or "")
+            presented = page_result(payload, body, reference, budget,
+                                    historical=historical, compactor=compactor)
+            if not _fits(presented, budget, share):
+                presented = page_result(payload, body, reference, min(budget, share),
+                                        historical=historical, compactor=compactor)
         if updated is messages:
             updated = list(messages)
         updated[index] = replace(message, content=presented,

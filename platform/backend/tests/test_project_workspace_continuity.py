@@ -716,3 +716,88 @@ def test_divergent_legacy_heads_keep_both_histories_out_of_shared_git(
     assert not (current / ".research/knowledge/.kb_history/kb_claims").exists()
     conflicts = repository.workspace_catalogue("p").read()["migration"]["conflicts"]
     assert any(c["reason"] == "divergent legacy knowledge" for c in conflicts)
+
+
+def test_fork_keeps_large_ledger_outside_git_and_copies_safe_link_target(repository, monkeypatch):
+    from app.config import settings
+
+    root = Path(attach(repository, "large").path)
+    ledger = root / ".research/ledger/records.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    history = b'{"event":"save"}\n' * 5000
+    ledger.write_bytes(history)
+    monkeypatch.setattr(settings, "project_git_max_blob_bytes", 65536)
+    target = root / "experiments/config.gcc"
+    target.parent.mkdir(exist_ok=True)
+    target.write_text("original")
+    link = target.with_name("config")
+    link.symlink_to(target.name)
+    fork = repository.workspace_catalogue("p").create(source_id="primary", title="copy")
+    dest = Path(fork["path"])
+    copy = dest / ledger.relative_to(root)
+    assert copy.read_bytes() == history
+    assert fork["ledger_snapshot"]["sha256"] == hashlib.sha256(history).hexdigest()
+    assert not repository._git(dest, "ls-files", "--", ".research/ledger/records.jsonl")
+    copy.write_text("branch")
+    assert ledger.read_bytes() == history
+    copied_link = dest / link.relative_to(root)
+    assert not copied_link.is_symlink() and copied_link.read_text() == "original"
+    copied_link.write_text("new")
+    assert link.is_symlink() and target.read_text() == "original"
+
+
+def test_fork_lists_restrictions_without_exposing_targets(repository, tmp_path, monkeypatch):
+    from app.config import settings
+    from app.services.research_workspaces import SnapshotBlockedError
+
+    root = Path(attach(repository, "restricted").path)
+    monkeypatch.setattr(settings, "project_git_max_blob_bytes", 65536)
+    for name in ("big.bin", "bigger.bin"):
+        (root / name).write_bytes(b"x" * 65537)
+    outside = tmp_path / "private.txt"
+    outside.write_text("outside")
+    (root / "absolute").symlink_to(outside)
+    (root / "escape").symlink_to("../../private.txt")
+    (root / "ignored.tmp").write_text("not in Git")
+    (root / "ignored-link").symlink_to("ignored.tmp")
+    (root / "key").write_text("-----BEGIN PRIVATE KEY-----")
+    catalogue = repository.workspace_catalogue("p")
+    before = repository._git(root, "branch", "--list")
+    with pytest.raises(SnapshotBlockedError) as caught:
+        catalogue.create(source_id="primary", title="blocked")
+    message = caught.value.said_in("en")
+    assert "2 files exceed" in message and "3 unsafe links" in message and "credentials" in message
+    assert "big.bin" in message and "absolute" in message and "sources/" in message
+    assert str(tmp_path) not in message and "private.txt" not in message
+    assert "写入" not in caught.value.said_in("zh")
+    assert repository._git(root, "branch", "--list") == before
+
+
+def test_fork_busy_gate_is_distinct_and_post_checkout_failure_cleans_up(repository, monkeypatch):
+    from app.services.harness_imports import harness_module
+    from app.services.project_repository import _the_file_lock
+    from app.services.research_workspaces import SnapshotBusyError
+
+    root = Path(attach(repository, "busy").path)
+    catalogue = repository.workspace_catalogue("p")
+    before = repository._git(root, "worktree", "list", "--porcelain")
+    branches = repository._git(root, "branch", "--list")
+    locks = harness_module("core.workspace_runtime").locks_for(root)
+    locks.mkdir(exist_ok=True, parents=True)
+    filelock = _the_file_lock()
+    with (locks / ".workspace-gate").open("a+") as gate:
+        filelock.acquire(gate, blocking=False)
+        try:
+            with pytest.raises(SnapshotBusyError, match="写入"):
+                catalogue.create(source_id="primary", title="busy")
+        finally:
+            filelock.release(gate)
+
+    def fail(*args):
+        raise OSError("failed after checkout")
+
+    monkeypatch.setattr(catalogue, "_isolate_review_queue", fail)
+    with pytest.raises(OSError, match="after checkout"):
+        catalogue.create(source_id="primary", title="broken")
+    assert repository._git(root, "worktree", "list", "--porcelain") == before
+    assert repository._git(root, "branch", "--list") == branches

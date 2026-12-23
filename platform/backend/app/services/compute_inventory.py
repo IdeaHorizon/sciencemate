@@ -7,9 +7,10 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.config import DataRootError, data_root, settings
+from app.config import DataRootError, data_root
 from app.services.harness_imports import HarnessNotImportable, harness_module
 from app.services.harness_sessions import harness_session_manager
+from app.services.local_storage import windows_drives
 
 
 def _cpu_inventory() -> dict:
@@ -105,6 +106,7 @@ def local_compute_inventory() -> dict:
     cpu = _cpu_inventory()
     memory = _memory_inventory()
     storage = _storage_inventory()
+    storage["drives"] = windows_drives()
     gpu = _gpu_inventory()
     checks = [
         {

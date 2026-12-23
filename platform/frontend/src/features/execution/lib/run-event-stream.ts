@@ -115,9 +115,8 @@ async function apiError(response: Response): Promise<ExecutionReadApiError> {
     message: typeof value.message === "string"
       ? value.message
       : `Run event stream failed with status ${response.status}`,
-    requestId: typeof value.requestId === "string" || value.requestId === null
-      ? value.requestId
-      : undefined,
+    requestId: typeof value.requestId === "string" ? value.requestId
+      : response.headers.get("X-Request-ID") ?? undefined,
   });
 }
 

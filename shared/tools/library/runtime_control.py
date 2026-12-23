@@ -143,8 +143,10 @@ async def _cancel_node(
     child_state = find_child_state(child_run_id)
     if child_state is None:
         return _missing_child_error(state, child_run_id)
-    if child_state is not state and not belongs_to(state, child_state):
-        return dict(status="error", error="Requested child is outside this execution.")
+    # Cancellation propagates down the entire execution tree. Even a recorded
+    # child must not be able to interrupt its caller via a shared execution.
+    if not belongs_to(state, child_state) or child_state.execution.contains(state.execution):
+        return dict(status="error", error="Only a separate child execution can be cancelled.")
 
     from core import cancellation
     cancellation.request(child_state, reason=reason.strip(),
@@ -189,15 +191,23 @@ def _tail_transcript_events(transcript_path, n: int) -> list[dict]:
     """读 transcript.jsonl 最后 n 条有效 JSON 行。文件不存在/为空返回 []。"""
     if not transcript_path.exists():
         return []
-    lines = transcript_path.read_text(encoding="utf-8").splitlines()
+    # A live transcript can be hundreds of MB. Read the tail only, dropping
+    # any partial first line before decoding (it can start mid-character).
+    with transcript_path.open("rb") as stream:
+        size = stream.seek(0, 2)
+        start = max(0, size - 2 * 1024 * 1024)
+        stream.seek(start)
+        lines = stream.read(size - start).splitlines()
+    if start:
+        lines = lines[1:]
     events = []
-    for line in lines[-max(n, 1) * 3:]:   # 多读几行防个别行解析失败仍凑够 n 条
+    for line in lines[-max(n, 1) * 3:]:
         line = line.strip()
         if not line:
             continue
         try:
             events.append(json.loads(line))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             continue
     return events[-n:]
 
@@ -279,12 +289,10 @@ async def _peek_child_progress(*, state, child_run_id: str, n: int = 12, **_) ->
 
     if waiting:
         hint = (
-            f"最后一条是 `llm_request` —— child **已经把请求发给模型、正在等回复**，"
-            f"这不是卡死，是正常等待。已等 {since}s"
-            + (f"，该 run 事件间隔中位数 {typical}s、最长 {pace.get('max_gap_seconds')}s。"
-               if typical is not None else "。")
-            + " 判断依据用这些数字，不要凭感觉。集群繁忙 / 长上下文 / LaTeX 编译时"
-              "单轮几分钟很常见。"
+            f"最近记录为 `llm_request`，正在等待模型回复，已等 {since}s。"
+            + (f"近期事件间隔中位数 {typical}s、最长 {pace.get('max_gap_seconds')}s。"
+               if typical is not None else "")
+            + "单次等待不能判定卡死，也不能证明任务取得进展。结合产物变化、阶段回执和重复读取判断。"
         )
     elif since is not None:
         hint = (
@@ -295,6 +303,7 @@ async def _peek_child_progress(*, state, child_run_id: str, n: int = 12, **_) ->
         hint = ""
 
     from core import work_progress
+    revision = work_progress.revision_report(child_state)
     ws_files = _workspace_activity(child_state)
     ws_note = ""
     if pace.get("last_event") in ("tool_call", "tool_long_running", "job_wait_started", "work_progress"):
@@ -306,6 +315,7 @@ async def _peek_child_progress(*, state, child_run_id: str, n: int = 12, **_) ->
         "status": "success",
         "child_run_id": child_run_id,
         "node_type": child_state.node_type,
+        **({"revision_progress": revision} if revision else {}),
         "n_events_returned": len(events),
         "recent_progress": [_format_progress_event(e) for e in events],
         # v3.9：时间维度。没有它，调度器只能凭"最后一条是 llm_request"猜卡死，
@@ -377,7 +387,7 @@ def _workspace_activity(child_state, top: int = 8) -> list[dict]:
 
 
 
-_RC_ACTIONS = ("inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later", "resolve_research")
+_RC_ACTIONS = ("inject", "cancel", "list_active", "progress", "jobs", "answer", "observe_later", "resolve_research", "research_blocked")
 
 
 async def _runtime_control(
@@ -391,6 +401,7 @@ async def _runtime_control(
     n: int = 12,
     include_done: bool = False,
     check_in_seconds: float | None = None,
+    attempted_routes: list[str] | None = None,
     external: bool = False,
     offer_id: str = "",
     choice_id: str = "",
@@ -412,15 +423,36 @@ async def _runtime_control(
     这里查**一次**——内层 _inject_into_node / _cancel_node / _peek_child_progress
     不再各自重查。
     """
+    if action == "research_blocked":
+        from core.continuous_research import report_blocker
+        return report_blocker(state, reasoning, attempted_routes, content)
     if action == "resolve_research":
         from core.research_followup import resolve
         return resolve(state, child_run_id, reasoning)
     if action == "observe_later":
+        from core import continuous_research
+
         observation = {"external": external, "reason": reasoning}
         if check_in_seconds is not None:
-            seconds = max(30, min(float(check_in_seconds), 21600))
-            state.hook_state["continuous_check_in_s"] = seconds
-            observation["check_in_seconds"] = seconds
+            observation["check_in_seconds"] = max(30, min(float(check_in_seconds), 21600))
+        if continuous_research.enabled(state):
+            # A model report is not proof of an external job. It may request a
+            # reminder, never park the entire loop or waive evidence follow-up.
+            from core.coordinator_turn import identity
+            from core.secrets import redact
+
+            owner = identity(state)
+            due = time.time() + observation.get("check_in_seconds", 1800)
+            pending = state.hook_state.get("_research_observation")
+            if not pending or pending["owner"] != owner or due < pending["due"]:
+                pending = dict(owner=owner, due=due, reason=redact((reasoning or "").strip())[:240])
+                state.hook_state["_research_observation"] = pending
+            observation.update(remind_at_epoch=pending["due"], reminder_only=True)
+            return dict(status="success", observation=observation, research_followup=(
+                "已记下复查提醒，重复请求合并到最早时间。继续独立研究，先查实作业和依赖，"
+                "不要重复提交。现在就推进不依赖等待结果的文献、推导或对照检验。"))
+        if check_in_seconds is not None:
+            state.hook_state["continuous_check_in_s"] = observation["check_in_seconds"]
         state.hook_state["scheduled_observation"] = observation
         return dict(status="success", observation=observation)
     if action not in ("list_active", "jobs") and not child_run_id:
@@ -458,10 +490,11 @@ async def _runtime_control(
             content=content, source=source,
         )
 
-    # action == "cancel"
-    return await _cancel_node(
-        state=state, child_run_id=child_run_id, reason=reasoning,
-    )
+    if action == "cancel":
+        return await _cancel_node(
+            state=state, child_run_id=child_run_id, reason=reasoning,
+        )
+    return {"status": "error", "error": f"Unknown runtime_control action: {action!r}"}
 
 
 register_tool(
@@ -471,7 +504,10 @@ register_tool(
         workspace_access="none",
         description=(
             "**控制正在跑 / paused 的 child run 的统一入口**。`action` 决定操作：\n\n"
-            "  - `observe_later`：记录已授权作业或外部依赖的下一次检查时间。\n"
+            "  - `observe_later`：记录作业或外部依赖的复查时间。持续科研中仅设置提醒，"
+            "到期后的续轮核查，期间继续独立工作。\n"
+            "  - `research_blocked`：持续科研中记录当前方向的失败依据 reasoning，随即启动新一轮文献调研与选题。"
+            "可附 attempted_routes（尝试过的方法）和 content（重启旧路线的条件）。此操作不会停止项目。\n"
             "  - `resolve_research`：仅对待处理的研究取舍用 child_run_id、reasoning 记录已做的替代行动或停止依据。不会批准科研结论。\n"
             "  - `inject`：注入 system message 到 child 的 message 流。child 下轮\n"
             "    LLM 看到，自调整方向。必填 child_run_id + content。\n"
@@ -504,6 +540,10 @@ register_tool(
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": list(_RC_ACTIONS)},
+                "attempted_routes": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "research_blocked：已尝试的方法及失败证据，供新方案避开已知问题。",
+                },
                 "check_in_seconds": {"type": "number", "description": "observe_later: requested check-in interval in seconds (30 to 21600). An event can wake you earlier."},
                 "external": {"type": "boolean", "description": "observe_later: waiting on an external dependency. Describe it in reasoning."},
                 "offer_id": {"type": "string", "description": "answer：当前待答问题的 offer_id。"},

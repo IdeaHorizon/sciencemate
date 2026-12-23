@@ -74,6 +74,19 @@ def test_install_sh_is_baked_with_the_url_and_the_dmg_name(packager, tmp_path) -
     assert (release / "install.sh").stat().st_mode & 0o111, "install.sh 不可执行"
 
 
+def test_windows_bootstrap_survives_both_file_and_http_decoding(packager, tmp_path) -> None:
+    """Windows PowerShell 5.1 can decode an octet-stream as Latin-1 before iex sees it."""
+    dmg = tmp_path / "x.dmg"
+    dmg.write_bytes(b"x")
+    base = "https://github.com/IdeaHorizon/sciencemate/releases/download/v9.9.9"
+    release = packager.assemble_the_release_dir(dmg, base + "/")
+    script = (release / "install.ps1").read_bytes()
+    assert script.decode("latin-1") == script.decode("utf-8-sig")
+    assert script.isascii()
+    assert script.count(f"$DefaultUrl = '{base}'".encode()) == 1
+    assert b"__RELEASE_URL__" not in script
+
+
 def test_install_sh_without_a_url_refuses_to_guess(packager, tmp_path) -> None:
     """没传 --release-url：脚本里留空，跑起来得明说要 export 什么，不能默默拉一个猜的地址。"""
     dmg = tmp_path / "x.dmg"; dmg.write_bytes(b"x")

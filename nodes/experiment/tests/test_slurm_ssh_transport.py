@@ -27,6 +27,19 @@ bash, log, mode = sys.argv[1:4]
 args = sys.argv[4:]
 with open(log, 'a', encoding='utf-8') as file:
     file.write(json.dumps(args) + '\n')
+if mode.startswith('descendant-'):
+    marker = str(pathlib.Path(log).with_suffix('.descendant-finished'))
+    child = "import pathlib,sys,time; time.sleep(2.5); pathlib.Path(sys.argv[1]).write_text('finished')"
+    subprocess.Popen([sys.executable, '-c', child, marker],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    pathlib.Path(log).with_suffix('.descendant-started').write_text('started')
+    if mode in ('descendant-timeout', 'descendant-error'):
+        time.sleep(4)
+    elif mode == 'descendant-output-limit':
+        sys.stderr.write('x' * 10000)
+        sys.stderr.flush()
+        time.sleep(4)
 if mode == 'timeout':
     time.sleep(3)
     raise SystemExit(0)
@@ -65,7 +78,41 @@ raise SystemExit(0 if mode == 'wrong-rc' else result)
         return [sys.executable, str(fake), bash, str(log), config["mode"], *args[1:]]
     monkeypatch.setattr(ssh, "_ssh_argv", launch)
     config["calls"] = lambda: [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    config["descendant_started"] = log.with_suffix(".descendant-started")
+    config["descendant_finished"] = log.with_suffix(".descendant-finished")
     return config
+
+
+@pytest.mark.parametrize("mode,error", [
+    ("descendant-timeout", "timeout"),
+    ("descendant-output-limit", "output_limit"),
+    ("descendant-error", "ssh_error"),
+    ("descendant-completed", None),
+])
+def test_transport_reaps_local_descendants_on_every_exit(fake_ssh, monkeypatch, mode, error):
+    fake_ssh["mode"] = mode
+    with monkeypatch.context() as during_transport:
+        if error == "output_limit":
+            during_transport.setattr(ssh, "MAX_OUTPUT_BYTES", 256)
+        if error == "ssh_error":
+            original_fstat = ssh.os.fstat
+
+            def failed_output_stat(fd):
+                if fake_ssh["descendant_started"].exists():
+                    raise OSError("injected output observation failure")
+                return original_fstat(fd)
+
+            during_transport.setattr(ssh.os, "fstat", failed_output_stat)
+        result = ssh.run({"host": "cluster"}, ["printf", "payload"],
+                         timeout=1.5 if error == "timeout" else 3.0)
+    assert fake_ssh["descendant_started"].is_file(), "the test must launch an actual descendant"
+    if error is None:
+        assert result["ok"] and result["stdout"] == "payload", result
+    else:
+        assert not result["ok"] and result["transport_error"] == error, result
+        assert result["remote_effects"] == "unknown"
+    time.sleep(2.8)
+    assert not fake_ssh["descendant_finished"].exists(), "local SSH descendant survived transport cleanup"
 
 
 def test_shell_quoting_and_ssh_controls_do_not_execute_argument_text(fake_ssh, tmp_path):

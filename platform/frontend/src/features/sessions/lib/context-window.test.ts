@@ -157,3 +157,16 @@ test("旧版退化水位不能冒充模型的物理窗口", () => {
     providerWindow: 64000, promptTokens: 40000, at: "2026-11-13T08:00:00Z" });
   assert.equal(contextWindowPercent(observed!), 63);
 });
+
+test("preserves the effective budget and the distinct summary and archive turns", () => {
+  const state = readContextWindow({
+    ...payload, at: "2026-12-23T07:00:00Z", compressAt: .9, safetyMargin: 4500,
+    budgetConstraint: "reply_reserve", inputLimit: 133500, summaryTurn: 465, summaryFallbackTurn: 759,
+  });
+  assert.equal(state?.budgetConstraint, "reply_reserve");
+  assert.equal(state?.inputLimit, 133500);
+  assert.equal(state?.compressAt, .9);
+  assert.equal(state?.summaryTurn, 465);
+  assert.equal(state?.summaryFallbackTurn, 759);
+  assert.equal(readContextWindow({ ...payload, at: "2026-12-22T07:00:00Z" })?.inputLimit, null);
+});

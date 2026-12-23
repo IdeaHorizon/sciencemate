@@ -8,8 +8,12 @@ the complete argument/assets; an empty target template is not a converted paper.
 Use list_manuscript_formats and prepare_manuscript_format for new supported TeX
 projects. The latter installs actual versioned class/style/bibliography resources
 and selects one real entry shared by reading, compilation, review and export.
-For a supplied project use configure_manuscript_project; do not migrate it into
-a generic tree. The format's initial section_ids can follow the chosen argument.
+Write to the returned section_paths, even for a partial paper. Pass columns
+for the requested body layout and journal_option for the class variant.
+For elsarticle use 5p or 3p with columns=2 for double columns. Preprint and
+review are single-column. Resolve needs_selection before building. For existing
+sources use configure_manuscript_project. A standalone .tex import copies only
+that file; use the full directory or ZIP for a paper with dependencies.
 
 A named venue/URL needs the exact journal or conference, article type, applicable
 year/track, stage and anonymity. Read official instructions with web_fetch;
@@ -30,8 +34,9 @@ paper-local path without execution. Import a source ZIP with
 configure_manuscript_project and inspect ambiguous entries.
 record_manuscript_target retains applicable sourced rules without replacing an
 existing project. A published PDF is a visual reference, not the current author
-template. The
-bibliography backend/style/citation commands must match the actual project.
+template. Match the bibliography and citation commands to the class. In
+natbib author–year mode, use \citet{key} as the subject or \citep{key} for a
+parenthetical citation. Check the rendered sentence for a repeated author name.
 Inspect current target rules before formal delivery; keep one resource version
 within a run. A fetched template or clean compilation is not certification.
 Sample authors, affiliations, references, results and declarations are examples,

@@ -609,6 +609,15 @@ async def execute_node(
                 elif node_inputs.get("revision_action"):
                     node_inputs = {**node_inputs, "selected_input_ids": forwarded_input_ids}
             if node_type == "analysis":
+                # The scientific journal belongs to the current research mode.
+                # Never derive this capability from model-supplied node_inputs.
+                from .continuous_research import enabled as ongoing_research
+                if parent_state is not None and (
+                    ongoing_research(parent_state) or parent_state.hook_state.get("continuous_research_context")
+                ):
+                    state.hook_state["continuous_research_context"] = True
+                else:
+                    state.hook_state.pop("continuous_research_context", None)
                 # Persistent project configuration can carry over. A request to choose a research direction
                 # belongs to the dispatch that made it. Mechanical recovery keeps that dispatch's markers.
                 previous = state.hook_state.get("_analysis_dispatch_assignment") or {}
@@ -2007,7 +2016,7 @@ async def _prepare_final_summary(
                     "artifact_id": assessment_id, "version": record["version"], "content_hash": record["content_hash"],
                     "disposition": meta.get("disposition"),
                     **{key: meta[key] for key in ("finding", "responds_to_message_id", "manuscript_implications",
-                                                 "study_action", "reassesses_project_replan")
+                                                 "study_action", "reassesses_project_replan", "article_hold")
                        if meta.get(key)},
                     **({"author_declared_provisional": True} if meta.get("author_declared_provisional") is True else {}),
                     **({"direction_choice": meta["direction_choice"]} if meta.get("direction_choice") else {}),

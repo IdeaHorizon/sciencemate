@@ -81,7 +81,7 @@ async def test_accepted_rows_only_across_batched_calls_and_recovery(tmp_path):
     assert sibling["papers"][0]["doi"] == "doi/25"
     assert not state.hook_state.get(academic_tool.SEEN_KEY)
     messages = _archive(state, name, raw, args=args)
-    projected = _project(state, messages)
+    projected = _project(state, messages, window=24000)
     first = json.loads(projected[-1].content)
     assert first["source_next_offset"] == 25
     assert first["translation_request_status"] == "fallback_no_credentials"
@@ -89,7 +89,7 @@ async def test_accepted_rows_only_across_batched_calls_and_recovery(tmp_path):
     assert 0 < page["next_record_offset"] < 25
     assert len(projected[-1].content.encode()) <= MAX_PAGE_BYTES
     # Rendering and an abandoned request cannot change accounting.
-    assert _project(state, messages) == projected
+    assert _project(state, messages, window=24000) == projected
     assert not state.hook_state.get(academic_tool.SEEN_KEY)
     damaged = json.loads(projected[-1].content)
     damaged["record_page"]["rows"][0][1] = "edited title"
@@ -313,7 +313,7 @@ async def test_shared_read_pages_reach_the_last_row_without_rerunning(
     rows = [dict.fromkeys(columns, f"{i} {'测' * 55}") for i in range(40)]
     raw = {"status": "success", field: rows, "content_is_untrusted_data": True}
     messages = _archive(state, name, raw)
-    first = _project(state, messages)
+    first = _project(state, messages, window=18000)
     result = json.loads(first[-1].content)
     observed = []
     while True:

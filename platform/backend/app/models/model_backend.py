@@ -41,15 +41,20 @@ class ModelBackendConfig(Base):
     base_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     credential_source: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
     encrypted_api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 上下文窗口是**模型的属性**，不是平台的（2026-08-18）。
-    #
-    # 在此之前它只有一个全局 env `LLM_CONTEXT_WINDOW`，而后端建 worker 环境时
-    # 压根没传它 —— 于是不管选哪个模型，harness 一律吃 120000 的兜底默认值。
-    # 实测后果：DeepSeek V4 有百万级窗口，摘要器却按 120k 的 70% 去压，一个
-    # 会话压了 15 次，最后逼得它自己要求换 session。
-    #
-    # nullable：留空 = 用平台默认，别逼着老配置去填一个它不知道的数。
-    context_window_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The old SQL column remains readable across upgrades. A directory
+    # observation must never rewrite the operator's registration.
+    registered_window_tokens: Mapped[int | None] = mapped_column("context_window_tokens", Integer)
+    catalog_window_tokens: Mapped[int | None] = mapped_column(Integer)
+
+    @property
+    def context_window_tokens(self) -> int | None:
+        values = (self.registered_window_tokens, self.catalog_window_tokens)
+        return min((limit for limit in values if limit is not None), default=None)
+
+    @context_window_tokens.setter
+    def context_window_tokens(self, limit: int | None) -> None:
+        self.registered_window_tokens = limit
+
     # 这条连接被授权服务哪些**模型角色**（能力槽），以及它是哪些角色的
     # scope 默认。角色目录在 harness 的 shared/model_roles.yaml —— 平台读那
     # 一份，不在这里再枚举一次。

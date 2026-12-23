@@ -11,8 +11,11 @@ import os
 from dataclasses import replace
 from typing import Any
 
+from core import read_progress
 from core.context_view import get as context_view
 from core.llm import framework_notice, framework_notice_body
+from core.summarizer import estimate_text_tokens
+from core.work_progress import REVISION_KEY
 from core.tool_call_recovery import parse_tool_arguments
 from shared.lib.external_content import frame_payload
 
@@ -199,10 +202,15 @@ def _priority_rows(state, rows):
             pass
     # Current working-source reads outrank their earlier byte revisions. Other
     # research sources retain their historic observations and provenance.
+    # The same text may have been read in the upload before the editable copy
+    # existed. A second path does not turn the draft into independent evidence.
+    draft_hashes = {r["source_sha256"] for r in rows if r["role"] == "manuscript_read"}
     manuscript = {r["path"]: r["source_sha256"] for r in rows if r["role"] == "manuscript_read"}
     rows = [r for r in rows if r["role"] != "manuscript_read" or r["source_sha256"] == manuscript[r["path"]]]
     anchors, streams = [], set()
     for row in rows:
+        if row["source_sha256"] in draft_hashes:
+            continue  # Select working text by explicit focus or recency, not first read.
         stream = (row["path"], row["role"])
         if stream not in streams:
             streams.add(stream)
@@ -218,7 +226,25 @@ def _priority_rows(state, rows):
     count = min(8, len(argument))
     indices = [round(i * (len(argument) - 1) / (count - 1)) for i in range(count)] if count > 1 else [0] if count else []
     spread = [argument[i] for i in dict.fromkeys(indices[:1] + indices[-1:] + indices[1:-1])]
-    candidates = [*anchors, *[row for row in reversed(rows) if row["path"] in selected], *spread, *reversed(rows)]
+    focused = [row for row in reversed(rows) if row["path"] in selected]
+    ledger = state.hook_state.get(REVISION_KEY) or {}
+    pointers = ledger.get("focus_paths") or []
+    recent = list(ledger.get("changes", {}))
+    def applies(path, names):
+        return any(path == name or path.endswith("/" + name)
+                   or (len(os.path.basename(path)) > 0 and os.path.basename(path) in name)
+                   for name in names)
+
+    related = [row for row in reversed(rows) if applies(row["path"], pointers)]
+    # For a cited file prefer the latest bytes and any undelivered interval.
+    # Previously delivered passages remain reachable for independent checks.
+    latest_sources = {row["path"]: row["source_sha256"] for row in rows}
+    related.sort(key=lambda row: (
+        row["source_sha256"] != latest_sources[row["path"]],
+        read_progress.source_gap(state, row) == [],
+    ))
+    changed = [row for row in reversed(rows) if applies(row["path"], recent)]
+    candidates = [*focused, *related, *changed, *anchors, *spread, *reversed(rows)]
     seen, chosen = set(), []
     for row in candidates:
         key = (row["path"], row["source_sha256"], row["role"], row.get("extraction"), row.get("position_unit", "characters"), row["offset"], row["read_chars"])
@@ -332,6 +358,14 @@ def project_source_context(ctx):
     excerpts, errors, origins = [], [], {}
     current_byte_budget = 16 * 1024 * 1024
     ordered = _priority_rows(state, rows)
+    active = state.hook_state.get(REVISION_KEY, {}).get("focus")
+    if active:
+        # The recovery catalog retains older reads. Spend the active excerpt
+        # budget on the named source, current manuscript and most recent evidence.
+        from core.context_lifecycle import target_tokens
+        token_budget = min(ctx.harness.summarizer.target_tokens * 2,
+                           target_tokens(ctx.harness, state) // 4)
+        display_limit = min(display_limit, max(2, token_budget // 512))
     for row in ordered:
         if len(excerpts) >= display_limit:
             break
@@ -386,6 +420,10 @@ def project_source_context(ctx):
                              "read_end_offset": end if row.get("position_unit", "characters") == "characters" else None,
                              "result_ref": reference,
                              "content": text[begin - start:end - start], "read_turn": row.get("turn")}
+            if active and revision == "current_exact_bytes":
+                gap = read_progress.source_gap(state, row)
+                if gap is not None:
+                    excerpt["first_undelivered_range"] = gap
             excerpts.append(excerpt)
             origins[id(excerpt)] = (id(row), start, len(text))
     # Fair character allocation across observed spans, donating unused room to
@@ -427,13 +465,30 @@ def project_source_context(ctx):
         snapshot["not_fully_visible_reads"] = len(rows) - len(complete)
         return json.dumps(frame_payload(snapshot, via="resources", source="previous actual Writing source reads"), ensure_ascii=False)
     rendered = render()
-    while len(rendered) > budget - 300:
+    if active:
+        snapshot["focus"] = active
+        snapshot["delivery"] = (
+            "first_undelivered_range is [start,end) in position_unit for the current version. "
+            "An empty range means already delivered, not verified. Check changed sources first."
+        )
+        snapshot["context_budget_tokens"] = token_budget
+        # Recalculate against the actual JSON, including provenance and the
+        # active tokenizer. Never truncate the JSON or fabricate offsets.
+        cost = estimate_text_tokens(rendered)
+        if cost > token_budget:
+            budget = min(budget, max(1000, len(rendered) * token_budget // cost))
+        rendered = render()
+    while len(rendered) > budget - 300 or (
+        active and estimate_text_tokens(rendered) > token_budget
+    ):
         longest = max(excerpts, key=lambda row: len(row["content"]), default=None)
         if longest is not None and longest["content"]:
             # Final JSON/coordinate overhead can exceed the earlier quote
             # estimate. Reduce long quotes gradually and fairly; do not erase
             # the first whole span while another still keeps thousands of chars.
-            shrink = min(len(rendered) - budget + 400, max(1, len(longest["content"]) // 4))
+            excess = len(rendered) - budget + 400
+            portion = max(1, len(longest["content"]) // 4)
+            shrink = min(excess, portion) if excess > 0 else portion
             keep = max(0, len(longest["content"]) - shrink)
             longest["content"] = longest["content"][:keep]
             longest["excerpt_truncated"] = True
@@ -448,7 +503,7 @@ def project_source_context(ctx):
             output = python_results[-1]
             stdout = output["stdout_excerpt"]
             if stdout:
-                keep = max(0, len(stdout) - (len(rendered) - budget + 400))
+                keep = max(0, len(stdout) - max(len(stdout) // 2 + 1, len(rendered) - budget + 400))
                 output["stdout_excerpt"] = stdout[-keep:] if keep else ""
                 output["excerpt_truncated"] = True
             else:
@@ -465,10 +520,16 @@ def project_source_context(ctx):
         encoded = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
         if len(encoded) < len(rendered):
             rendered = encoded
-    state.append_transcript("writing_source_context_refreshed", turn=ctx.turn,
-                            indexed_reads=len(rows), excerpts=len(excerpts),
-                            python_outputs=len(python_results), chars=len(rendered),
-                            context_sha256=hashlib.sha256(rendered.encode()).hexdigest())
+    state.append_transcript(
+        "writing_source_context_refreshed",
+        turn=ctx.turn,
+        indexed_reads=len(rows),
+        excerpts=len(excerpts),
+        tokens=estimate_text_tokens(rendered),
+        python_outputs=len(python_results),
+        chars=len(rendered),
+        context_sha256=hashlib.sha256(rendered.encode()).hexdigest(),
+    )
     return framework_notice("Previously consulted scientific source data (verbatim excerpts):\n" + rendered)
 
 

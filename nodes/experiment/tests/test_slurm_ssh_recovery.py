@@ -180,6 +180,57 @@ def test_missing_optional_remote_receipt_metadata_can_be_restored_from_intent(mo
     assert result["scheduler_cluster"] == "alpha"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["submission_outcome_unknown", "accepted_identity_unresolved"])
+@pytest.mark.parametrize("legacy_route", [False, True])
+async def test_continuous_recovery_requires_exact_dispatch_and_unique_slurm_job(
+    tmp_path, monkeypatch, status, legacy_route,
+):
+    from core import approvals, tool_registry
+    from nodes.experiment.tools import ledger, resource_manager as rm
+
+    state = State.new("experiment", tmp_path / "runs", session_id="owner")
+    state.hook_state.update(autonomy_mode="continuous_research", continuous_loop=True)
+    state._tool_dispatches = {"submit": "first-dispatch"}
+    args = dict(scheduler="slurm", dry_run=False, command="printf once", slurm_target=TARGET)
+
+    @rm._route_project_ssh
+    async def submit(state, command, scheduler="auto", dry_run=True, slurm_target=None):
+        intent = _intent()
+        if legacy_route:
+            state.append_transcript("route_step_bound", attempt_id=NONCE, tool="submit_job",
+                                    applied_policy="managed_external_job")
+            state.append_transcript("route_step_outcome", attempt_id=NONCE, outcome="unknown",
+                                    failure_class="external_identity_reconciliation_required")
+        else:
+            ledger.open_ledger(state, write=True, bootstrap=True)
+            ledger.mark_bootstrap_ready(state)
+            ledger.record(state, "intent", nonce=NONCE, **{
+                key: intent[key] for key in ("scheduler", "slurm_target", "remote_user",
+                                             "scheduler_cluster", "launch_host")})
+        saved = rm._persist_submission_intent(state, intent, route_attempt_id=NONCE if legacy_route else None)
+        assert saved["status"] == "success"
+        return dict(status=status, scheduler=scheduler, submission_nonce=NONCE)
+
+    with approvals.invocation(state, "submit_job", args, call_id="submit"):
+        pending = await submit(state, **args)
+    assert pending["outcome"] == "unknown" and pending["do_not_resubmit"]
+    recover = rm._recover_submission
+    assert tool_registry.get_tool("submit_job").interrupted_recovery.__name__ == recover.__name__
+    calls = _ssh(monkeypatch, accounting=f"43|ai4s:{NONCE}|alpha")
+    assert await recover(args, state=state, tool_call_id="another-call") is None
+    assert await recover({**args, "command": "other"}, state=state, tool_call_id="submit") is None
+    assert not calls
+    assert await recover(args, state=state, tool_call_id="submit") is None
+    assert calls and all(argv[0] not in {"sbatch", "scancel"} for _, argv, _ in calls)
+    calls = _ssh(monkeypatch)
+    recovered = await recover(args, state=state, tool_call_id="submit")
+    result = recovered["result"]
+    assert result["status"] == "submitted" and result["job_id"] == "42"
+    assert result["submission_nonce"] == NONCE and result["do_not_resubmit"]
+    assert all(argv[0] not in {"sbatch", "scancel"} for _, argv, _ in calls)
+
+
 def test_formal_recovery_after_timeout_adopts_existing_job_and_is_idempotent(tmp_path, monkeypatch):
     state, intent = _state_with_intent(tmp_path)
     first_calls = _ssh(monkeypatch, fail="squeue")

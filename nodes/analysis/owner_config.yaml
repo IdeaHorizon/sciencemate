@@ -18,7 +18,7 @@ budget:
 
 # ── Context 压缩触发参数 ──────────────────────────────────────────────────
 summarizer:
-  # trigger_threshold: 0.6            # 在 max_context * threshold 触发压缩（默认 0.7）
+  # trigger_threshold: 0.6            # 可提前触发压缩，留空继承框架默认比例
   # keep_last_n_turns: 5              # 压缩时保留的最近 N 轮（默认 3）
   # target_tokens: 3000               # 压缩后叙述目标长度（默认 2000）
 

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -81,6 +83,26 @@ def test_missing_requested_original_name_is_a_real_asset_gap(tmp_path):
     checked = inspect_dataset_package(record, required_assets=[{"name": "other.dat"}])
     assert checked["passed"] is False
     assert checked["missing_requested_assets"] == ["other.dat"]
+
+
+@pytest.mark.parametrize("correct", [False, True])
+def test_request_pin_is_independent_of_data_publisher_hash(tmp_path, correct):
+    state, _, delivered = _delivered(tmp_path)
+    spec = json.loads(_service_spec("input.dat"))
+    digest = hashlib.sha256(Path(delivered["files"][0]["path"]).read_bytes()).hexdigest()
+    spec["required_assets"][0]["acquisition_reference"] = {
+        "expected_sha256": digest if correct else "a" * 64,
+    }
+    request = asyncio.run(contract_audit._validate_data_request_spec(state, json.dumps(spec)))
+    assert request["status"] == "success", request
+    checked = asyncio.run(contract_audit._verify_dataset_consumption(
+        state, delivered["artifact"]["id"], request["spec_id"]))
+    assert checked["files"][0]["hash_matches"]
+    assert checked["passed"] is correct
+    if not correct:
+        assert "input.dat" not in checked["file_bindings"]
+        assert checked["conflicting_requested_assets"] == ["input.dat"]
+        assert "requested_sha256_mismatch:input.dat" in checked["missing_dataset_fields"]
 
 
 def test_manifest_is_supplementary_to_the_immutable_artifact_file_inventory(tmp_path):

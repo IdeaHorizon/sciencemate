@@ -1,6 +1,7 @@
 """Pure dataset-package inspection shared by current and parent inputs."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -60,6 +61,37 @@ def test_valid_dataset_package_reports_structure_and_exact_artifact_identity(
     }
     assert "file_content_hashes_not_recomputed" in result["limitations"]
     assert "scientific_applicability_not_evaluated" in result["limitations"]
+
+
+@pytest.mark.parametrize("case", ["correct", "wrong", "ambiguous", "outside"])
+def test_legacy_staged_package_checks_a_pinned_request(tmp_path: Path, case: str) -> None:
+    package = tmp_path / "package"
+    stage = package / "stage"
+    stage.mkdir(parents=True)
+    payload = b"expected"
+    name = "input.dat"
+    (stage / name).write_bytes(b"other" if case == "wrong" else payload)
+    if case == "ambiguous":
+        other = package / "other"
+        other.mkdir()
+        (other / name).write_bytes(payload)
+    if case == "outside":
+        (tmp_path / name).write_bytes(payload)
+        name = "../input.dat"
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    record = _record(package, manifest)
+    record["metadata"]["downstream_contract"] = {"files": [name]}
+    checked = inspect_dataset_package(record, required_assets=[{
+        "name": name, "acquisition_reference": {"expected_sha256": hashlib.sha256(payload).hexdigest()},
+    }])
+    assert checked["passed"] is (case == "correct")
+    if case == "wrong":
+        assert checked["conflicting_requested_assets"] == [name]
+    if case == "ambiguous":
+        assert checked["ambiguous_requested_assets"] == [name]
+    if case == "outside":
+        assert "requested_file_outside_package:" + name in checked["missing_dataset_fields"]
 
 
 def test_supplied_artifact_id_is_preserved_without_inventing_id(

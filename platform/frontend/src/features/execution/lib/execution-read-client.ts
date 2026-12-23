@@ -341,7 +341,9 @@ export function parseCurrentDecisionListResponse(value: unknown): DecisionListRe
 async function responseJson(response: Response): Promise<unknown> {
   try {
     return await response.json() as unknown;
-  } catch {
+  } catch (error) {
+    // A response can be interrupted after the headers arrived.
+    if (!(error instanceof SyntaxError)) throw error;
     throw new ExecutionReadContractError("API response was not valid JSON");
   }
 }
@@ -361,9 +363,8 @@ async function assertOk(response: Response) {
     message: typeof error.message === "string"
       ? error.message
       : `Execution read failed with status ${response.status}`,
-    requestId: typeof error.requestId === "string" || error.requestId === null
-      ? error.requestId
-      : undefined,
+    requestId: typeof error.requestId === "string" ? error.requestId
+      : response.headers.get("X-Request-ID") ?? undefined,
   });
 }
 
@@ -401,9 +402,12 @@ export function createExecutionReadClient({
       });
       if (runId) query.set("runId", runId);
       if (includeChildren) query.set("includeChildren", "true");
+      // Bound each page independently, never the lifetime of a live stream.
+      const pageSignal = signal && typeof AbortSignal.any === "function" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : signal;
       const payload = await get(
         `/sessions/${encodeURIComponent(sessionId)}/events?${query.toString()}`,
-        signal,
+        pageSignal,
       );
       const page = parseEventPage(payload);
       if (page.afterSequence !== afterSequence) {

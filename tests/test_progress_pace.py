@@ -48,7 +48,7 @@ def test_empty_or_unparsable_events_do_not_crash():
 
 
 def test_waiting_on_model_is_called_out_explicitly(tmp_path, monkeypatch):
-    """最后一条是 llm_request → 必须**明说**这是在等模型、不是卡死。
+    """模型等待和返修进展是两项独立的观测。
 
     只测 _pace_summary 的话，把 _peek_child_progress 里那段接线摘掉测试照样全绿。
     所以这里走真正的工具入口。
@@ -59,7 +59,12 @@ def test_waiting_on_model_is_called_out_explicitly(tmp_path, monkeypatch):
     from core.state import State
 
     st = State.new(node_type="writing", base_dir=tmp_path, project_id="p_pace")
+    st.hook_state["writing_revision_progress"] = dict(
+        rounds=284, changed_at=304, intervened=True, window=[True] * 6 + [False] * 3,
+        sources=["private.tex"], seen=["private-digest"],
+    )
     with st.transcript_path.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"old": "x" * 2_200_000}) + "\n")
         for e in _events((200, "tool_call"), (150, "tool_result"),
                          (100, "llm_response"), (30, "llm_request")):
             fh.write(json.dumps(e, ensure_ascii=False) + "\n")
@@ -69,10 +74,16 @@ def test_waiting_on_model_is_called_out_explicitly(tmp_path, monkeypatch):
     st.execution.attach(parent.execution)
     res = asyncio.run(rc._peek_child_progress(state=parent, child_run_id=st.run_id))
     assert res["status"] == "success"
+    progress = res["revision_progress"]
+    assert progress["read_rounds_since_change"] == 284
+    assert progress["last_source_change_turn"] == 304
+    assert progress["mostly_repeated_rounds"] == 6
+    assert "private" not in json.dumps(progress)
     assert res["waiting_on_model"] is True, "这个状态必须机械标出，不能让它自己推断"
     assert res["pace"]["seconds_since_last_event"] > 0
     note = res["note"]
-    assert "不是卡死" in note, "必须直说，否则它还是会猜"
+    assert "等待模型" in note and "不是卡死" not in note
+    assert "不能证明任务取得进展" in note
     assert "typical_gap" in json.dumps(res, ensure_ascii=False) or "中位数" in note
 
 

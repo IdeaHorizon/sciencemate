@@ -123,6 +123,24 @@ def next_unread_position(state, reference, field, offset, total, *, unit="receip
     return offset
 
 
+def source_gap(state, row):
+    """First undelivered interval for these exact bytes in the reader's own unit."""
+    unit = row.get("position_unit", "characters")
+    end = row.get("total_lines" if unit == "numbered_lines" else "total_chars")
+    if type(end) is not int or end <= 0:
+        return None
+    key = _key("source", row["path"], row["source_sha256"], unit)
+    known = state.hook_state.get(_STATE, {}).get("coverage", {}).get(key, ())
+    start = 0
+    for left, right in known:
+        if start < left:
+            return [start, min(left, end)]
+        start = max(start, right)
+        if start >= end:
+            return []
+    return [start, end]
+
+
 def source_cursor(state, reference):
     """Report only ranges acknowledged on the wire, even after compaction."""
     pages = state.hook_state.get(_STATE, {}).get("paged_sources", {})
@@ -237,7 +255,7 @@ def _record(view, messages, ledger, *, manifests=None):
             receipts[reference] = True
 
 
-def _covered_queries(ledger, records, workspace_changed):
+def _covered_queries(ledger, records, workspace_changed, *, include_archived=False):
     coverage = ledger.get("coverage", {})
     receipts = ledger.get("receipts", {})
     previews = ledger.get("previews", {})
@@ -262,7 +280,7 @@ def _covered_queries(ledger, records, workspace_changed):
             visible = (
                 result.get("first_page_visible") or result.get("already_in_context") is not False
             )
-            reads.append(visible and result["result_ref"] in receipts)
+            reads.append((visible or include_archived) and result["result_ref"] in receipts)
         elif name != "read_tool_result" and _observation_key(name, result, query_key) in previews:
             reads.append(True)
         else:
@@ -274,11 +292,12 @@ def _covered_queries(ledger, records, workspace_changed):
     return None
 
 
-def read_counts(state, records, delivered):
-    """Return (read calls, already visible reads), including mixed tool batches.
+def read_counts(state, records, delivered, *, include_archived=False):
+    """Count reads and repeats, including mixed tool batches.
 
-    Reading the next page or retrieving evidence lost to compaction must not
-    count as a repeated observation. Do not mutate the consecutive guard.
+    The default is immediate visibility. A long-running assignment may also
+    ask whether a read covers evidence acknowledged before compaction.
+    Neither view counts a new page or a new source revision as a repeat.
     """
     ledger = state.hook_state.get(_STATE, {})
     visible = None
@@ -287,7 +306,12 @@ def read_counts(state, records, delivered):
         if not is_cacheable(record["name"]):
             continue
         reads += 1
-        if not delivered or not _covered_queries(ledger, [record], False):
+        if not _covered_queries(ledger, [record], False, include_archived=include_archived):
+            continue
+        if include_archived:
+            repeats += 1
+            continue
+        if not delivered:
             continue
         if visible is None:
             visible = {}

@@ -2684,7 +2684,8 @@ async def test_failed_formal_turn_survives_reload_and_can_retry(
     # 这条断言以前是 `in failure["message"]`，那正是 2026-08-11 会话页上整条
     # SQL 转储的来源：`message` 装的就是 `str(exc)`。
     assert "HTTP 402 Payment Required" in failure["detail"]
-    assert "HTTP 402" not in failure["message"]
+    # The status is product copy. Only the technical detail carries the upstream text.
+    assert "HTTP 402" in failure["message"] and "Payment Required" not in failure["message"]
     assert "sk-super-secret" not in failed_response.text
     assert "/Users/researcher" not in failed_response.text
 
@@ -3646,7 +3647,8 @@ async def test_answering_a_pause_always_leaves_a_terminal_run(
     assert "resumable" not in run.summary, "resumable 是关于未来的判决，不该落盘"
     assert run.summary["failure"]["title"], "只标终态不留原因 = 把排查推回人工翻日志"
     assert run.summary["failure"]["reference"] == run.id
-    assert "HTTP 503" not in run.summary["failure"]["message"], "正文不该带异常原文"
+    message = run.summary["failure"]["message"]
+    assert "HTTP 503" in message and "nope" not in message and "LLM API" not in message
     assert "HTTP 503" in run.summary["failure"]["detail"], "细节该留的没留"
 
     # 进程真没了 → stale_unknown（可恢复），不是 failed（不可恢复）

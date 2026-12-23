@@ -1295,7 +1295,7 @@ def build_orientation_snapshot(state) -> str | None:
     try:
         from core import research_state_reader as _rs
 
-        best = _rs.latest_located(root)
+        best = _rs.latest_located(root, state=state)
         if best is not None:
             version, record, source = best
             meta = _rs.metadata_of(record)
@@ -1305,6 +1305,7 @@ def build_orientation_snapshot(state) -> str | None:
                 shown = source.relative_to(root)
             except ValueError:
                 shown = source
+            shown = _rs.scoped_read_hint(state, version) or shown
             lines += ["", f"**研究状态**（research_state v{version}，"
                           f"verdict=`{meta.get('verdict')}`）：未裁决假说 "
                           f"{', '.join(unresolved) if unresolved else '（无）'}；"
@@ -1486,7 +1487,7 @@ _SITUATION_MARKER = "📍 **局面**"
 
 
 def _latest_research_state(state) -> tuple[str | None, dict | None]:
-    """返回 (最新 research_state 的绝对路径, 同一版本记录)；没有则 (None, None)。
+    """返回 (最新 research_state 的读取方式, 同一版本记录)；没有则 (None, None)。
 
     worktree 是权威（v2.1 产物落节点 Git 目录）；未绑 Project 的 run 退回
     本 run artifacts。路径给**绝对路径** —— 地图必须给能直接粘进工具的坐标
@@ -1500,11 +1501,11 @@ def _latest_research_state(state) -> tuple[str | None, dict | None]:
         # 与那边按版本号挑是两条会分叉的"最新"规则。
         from core import research_state_reader as _rs
 
-        found = _rs.latest_located(worktree)
+        found = _rs.latest_located(worktree, state=state)
         if found is None:
             return None, None
         _version, record, path = found
-        return str(Path(path).resolve()), record
+        return _rs.scoped_read_hint(state, _version) or str(Path(path).resolve()), record
     # 未绑 Project 的 run（CLI / fixture）：退回本 run artifacts 查存在性
     try:
         for a in state.list_artifacts():
@@ -1601,12 +1602,16 @@ def _research_facts(state, *, rs_path: str | None = None,
 def _situation_overlays(state) -> list[str]:
     """跨局面的附加事实（后台子节点 / continuous），都便宜、都机械。"""
     out: list[str] = []
+    from core import continuous_research
     from core.session_driver import autonomy_mode
 
-    out.append("- 派单与验收回到本会话用户原话。只要求明确交付物和确保其正确可用的必要条件。"
-               "允许合理默认值时尊重承办者的有效选择。自拟阈值、额外求解、收敛分析和报告"
-               "若非必需，只列为可选建议。已有可靠验证就复用，返修须指出未满足的原要求"
-               "或会影响可用性的具体缺陷及证据。")
+    if continuous_research.enabled(state):
+        out.append("- " + continuous_research.GUIDANCE)
+    else:
+        out.append("- 派单与验收回到本会话用户原话。只要求明确交付物和确保其正确可用的必要条件。"
+                   "允许合理默认值时尊重承办者的有效选择。自拟阈值、额外求解、收敛分析和报告"
+                   "若非必需，只列为可选建议。已有可靠验证就复用，返修须指出未满足的原要求"
+                   "或会影响可用性的具体缺陷及证据。")
     mode = autonomy_mode(state)
     guidance = {
         "assisted": "协作。已授权的工作直接做。尚未确定的关键研究方向、重要方案取舍和核心结论，"

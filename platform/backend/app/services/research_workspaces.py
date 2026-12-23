@@ -16,11 +16,28 @@ import shutil
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from app.services.project_repository import ResearchWorkspaceConflictError, WorkspaceCatalogueError
+from app.services.say import SaidToAPerson, readable_size
+
+
+class SnapshotBusyError(SaidToAPerson, ResearchWorkspaceConflictError):
+    def __init__(self):
+        super().__init__(
+            "工作区正在写入，请等待当前工具完成后重试。",
+            en="The workspace is being written. Retry after the current tool finishes.",
+        )
+
+
+class SnapshotBlockedError(SaidToAPerson, ValueError):
+    """A snapshot restriction with an actionable, localised explanation."""
+
+
+_LEDGER = ".research/ledger/records.jsonl"
+
 
 if TYPE_CHECKING:
     from app.services.project_repository import GitProjectRepository
@@ -307,23 +324,26 @@ class WorkspaceCatalogue:
                 if path.is_symlink():
                     files[relative] = {"symlink": os.readlink(path)}
                 elif path.is_file():
-                    digest = _hash_file(path)
-                    blob = self.directory / "archive" / "blobs" / digest[:2] / digest[2:]
-                    if not blob.exists():
-                        blob.parent.mkdir(parents=True, exist_ok=True)
-                        temporary = blob.with_name(f".{digest}.{uuid4().hex}.tmp")
-                        try:
-                            shutil.copyfile(path, temporary)
-                            temporary.chmod(0o600)
-                            if _hash_file(temporary) != digest or _hash_file(path) != digest:
-                                raise ValueError(
-                                    f"Legacy workspace changed while snapshotting: {path}"
-                                )
-                            temporary.replace(blob)
-                        finally:
-                            temporary.unlink(missing_ok=True)
-                    files[relative] = {"sha256": digest, "mode": path.stat().st_mode & 0o777}
+                    files[relative] = self._archive_file(path)
         return files
+
+    def _archive_file(self, path: Path) -> dict:
+        digest = _hash_file(path)
+        blob = self.directory / "archive" / "blobs" / digest[:2] / digest[2:]
+        if not blob.exists():
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            temporary = blob.with_name(f".{digest}.{uuid4().hex}.tmp")
+            try:
+                shutil.copyfile(path, temporary)
+                temporary.chmod(0o600)
+                if _hash_file(temporary) != digest or _hash_file(path) != digest:
+                    raise ValueError(
+                        f"Legacy workspace changed while snapshotting: {path}"
+                    )
+                temporary.replace(blob)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return {"sha256": digest, "mode": path.stat().st_mode & 0o777}
 
     def _adopt_legacy(self, data: dict) -> None:
         candidates: dict[str, list[dict]] = {}
@@ -1333,19 +1353,22 @@ class WorkspaceCatalogue:
             data = self.read()
             source = data["workspaces"][source_id]
             source_path = Path(source["path"])
-            self._assert_snapshot_safe(source_path)
+            links, ledger = self._assert_snapshot_safe(source_path)
             versions = source_path / ".research/runtime/record-versions"
             if versions.is_dir():
                 self._snapshot(versions)
             base = self.repository._git(source_path, "rev-parse", "HEAD")
-            if self.repository._worktree_has_blocking_changes(source_path):
+            if links or ledger or self.repository._worktree_has_blocking_changes(source_path):
                 # Capture the actual working files with a private index. The
                 # source HEAD, index, staged edits and dirty files stay intact.
                 index = self.directory / f"branch-index-{uuid4().hex}"
                 env = {"GIT_INDEX_FILE": str(index)}
                 try:
                     self.repository._git(source_path, "read-tree", "HEAD", env=env)
-                    self.repository._git(source_path, "add", "--all", "--", ".", env=env)
+                    excludes = [f":(exclude){_LEDGER}"] if ledger else []
+                    self.repository._git(source_path, "add", "--all", "--", ".", *excludes, env=env)
+                    if links:
+                        self._copy_link_targets(source_path, env, links)
                     tree = self.repository._git(source_path, "write-tree", env=env)
                     base = self.repository._git(
                         source_path,
@@ -1362,33 +1385,45 @@ class WorkspaceCatalogue:
             branch = f"workspace/{key}"
             path = self.repository._project_worktrees(self.project_id) / "workspaces" / key
             path.parent.mkdir(parents=True, exist_ok=True)
-            self.repository._git(self.root, "worktree", "add", "-b", branch, str(path), base)
-            self.repository._configure_identity(path)
-            workspace = {
-                "id": key,
-                "title": title,
-                "path": str(path),
-                "branch": branch,
-                "base_commit": base,
-                "source_workspace_id": source_id,
-            }
-            data["workspaces"][key] = workspace
-            source_descriptor = source_path / WORKSPACE_FILE
-            if not (
-                source_descriptor.exists()
-                and json.loads(source_descriptor.read_text()).get("layout_version") == 2
-            ):
-                self._normalize_layout(data, root=path, workspace_id=key)
-            if source_id.startswith("legacy-"):
-                self._seed_legacy_knowledge(source_path, path, key)
-            self._isolate_review_queue(path, key)
-            self.descriptor(workspace)
-            from app.services.project_repository import _materials_if_available
+            try:
+                self.repository._git(self.root, "worktree", "add", "-b", branch, str(path), base)
+                self.repository._configure_identity(path)
+                workspace = {
+                    "id": key,
+                    "title": title,
+                    "path": str(path),
+                    "branch": branch,
+                    "base_commit": base,
+                    "source_workspace_id": source_id,
+                }
+                if ledger:
+                    # Keep large history in the existing verified archive, outside Git's blob limit.
+                    self._materialize(_LEDGER, ledger, root=path)
+                    workspace["ledger_snapshot"] = ledger
+                data["workspaces"][key] = workspace
+                source_descriptor = source_path / WORKSPACE_FILE
+                if not (
+                    source_descriptor.exists()
+                    and json.loads(source_descriptor.read_text()).get("layout_version") == 2
+                ):
+                    self._normalize_layout(data, root=path, workspace_id=key)
+                if source_id.startswith("legacy-"):
+                    self._seed_legacy_knowledge(source_path, path, key)
+                self._isolate_review_queue(path, key)
+                self.descriptor(workspace)
+                from app.services.project_repository import _materials_if_available
 
-            materials = _materials_if_available()
-            if materials is not None:
-                materials.materialize(path)
-            _atomic_json(self.path, data)
+                materials = _materials_if_available()
+                if materials is not None:
+                    materials.materialize(path)
+                _atomic_json(self.path, data)
+            except Exception:
+                # This random branch is private until the catalogue write succeeds.
+                self.repository._git(
+                    self.root, "worktree", "remove", "--force", str(path), check=False,
+                )
+                self.repository._git(self.root, "branch", "-D", branch, check=False)
+                raise
             return workspace
 
     def _isolate_review_queue(self, root: Path, workspace_id: str) -> None:
@@ -1422,28 +1457,103 @@ class WorkspaceCatalogue:
             f"Workspace-ID: {workspace_id}",
         )
 
-    def _assert_snapshot_safe(self, source: Path) -> None:
+    def _contains_credentials(self, path: Path, *, scan_all: bool) -> bool:
+        with path.open("rb") as stream:
+            if not scan_all:
+                return self.repository._secret_like(stream.read(1_000_000))
+            overlap = b""
+            while chunk := stream.read(999_936):
+                if self.repository._secret_like(overlap + chunk):
+                    return True
+                overlap = chunk[-64:]
+        return False
+
+    def _copy_link_targets(self, source: Path, env: dict, links: dict[str, str]) -> None:
+        """Copy already reviewed Git blobs, never follow a link into the host filesystem."""
+        staged = {}
+        for entry in self.repository._git(source, "ls-files", "--stage", "-z", env=env).split("\0"):
+            if entry:
+                meta, name = entry.split("\t", 1)
+                mode, oid, _ = meta.split()
+                if mode in {"100644", "100755"}:
+                    staged[name] = (mode, oid)
+        for name, target in links.items():
+            mode, oid = staged[target]
+            self.repository._git(
+                source, "update-index", "--add", "--cacheinfo", mode, oid, name, env=env,
+            )
+
+    def _assert_snapshot_safe(self, source: Path) -> tuple[dict[str, str], dict | None]:
         from app.config import settings
 
-        for relative in self.repository._git(
+        limit = settings.project_git_max_blob_bytes
+        regular = set()
+        links = {}
+        oversized, unsafe, private = [], [], []
+        ledger = None
+        files = self.repository._git(
             source, "ls-files", "--cached", "--others", "--exclude-standard", "-z"
-        ).split("\0"):
-            if not relative:
-                continue
+        )
+        for relative in sorted(set(files.split("\0")) - {""}):
             path = source / relative
+            # A tracked directory may have been replaced by a link since the last commit.
+            if any((source / parent).is_symlink() for parent in reversed(Path(relative).parents)):
+                unsafe.append(relative)
+                continue
             if path.is_symlink():
-                raise ValueError(f"Register or remove symbolic links before branching: {relative}")
-            if path.is_file():
-                if path.stat().st_size > settings.project_git_max_blob_bytes:
-                    raise ValueError(
-                        f"Register large files in external storage before branching: {relative}"
-                    )
-                with path.open("rb") as stream:
-                    if self.repository._secret_like(stream.read(1_000_000)):
-                        raise ValueError(
-                            f"Remove private credentials from research files before branching: "
-                            f"{relative}"
-                        )
+                raw = os.readlink(path)
+                if Path(raw).is_absolute() or PureWindowsPath(raw).anchor:
+                    unsafe.append(relative)
+                    continue
+                target = Path(os.path.normpath(Path(relative).parent / raw))
+                links[relative] = target.as_posix()
+                continue
+            if not path.is_file():
+                continue
+            large = path.stat().st_size > limit
+            if large and relative != _LEDGER:
+                oversized.append(relative)
+                continue
+            if self._contains_credentials(path, scan_all=large):
+                private.append(relative)
+                continue
+            if large:
+                ledger = self._archive_file(path)
+            else:
+                regular.add(relative)
+
+        for name, target in links.items():
+            if target not in regular or target.startswith(".research/"):
+                unsafe.append(name)
+                continue
+            try:
+                if (source / name).resolve(strict=True) == (source / target).resolve(strict=True):
+                    continue
+            except (OSError, RuntimeError):
+                pass
+            unsafe.append(name)
+
+        def examples(paths):
+            return ", ".join(repr(name[:160]) for name in paths[:3])
+
+        zh, en = [], []
+        if oversized:
+            size = readable_size(limit)
+            zh.append(f"{len(oversized)} 个文件超过 {size}（{examples(oversized)}）。"
+                      "请将大文件移至工作区外，作为项目材料上传后通过 sources/ 引用。")
+            en.append(f"{len(oversized)} files exceed {size} ({examples(oversized)}). "
+                      "Move them outside the workspace, upload as materials and refer to sources/.")
+        if unsafe:
+            zh.append(f"{len(unsafe)} 个链接无法安全复制（{examples(unsafe)}）。"
+                      "请改用指向工作区内已纳入快照的普通文件的相对链接，或移走链接。")
+            en.append(f"{len(unsafe)} unsafe links ({examples(unsafe)}). "
+                      "Use relative links to files included in the snapshot or remove them.")
+        if private:
+            zh.append(f"请移除 {len(private)} 个文件中的疑似私密凭据（{examples(private)}）。")
+            en.append(f"Remove credentials from {len(private)} files ({examples(private)}).")
+        if zh:
+            raise SnapshotBlockedError(" ".join(zh), en=" ".join(en))
+        return links, ledger
 
     @contextmanager
     def quiescent(self, workspace_id: str):
@@ -1469,9 +1579,7 @@ class WorkspaceCatalogue:
             try:
                 filelock.acquire(gate, blocking=False)
             except OSError as exc:
-                raise ResearchWorkspaceConflictError(
-                    "Research is changing; retry the workspace snapshot"
-                ) from exc
+                raise SnapshotBusyError() from exc
             stack.callback(filelock.release, gate)
             paths = (
                 set(locks.glob("*.lock"))
@@ -1486,10 +1594,7 @@ class WorkspaceCatalogue:
                 try:
                     filelock.acquire(handle, blocking=False)
                 except OSError as exc:
-                    raise ValueError(
-                        "Research files are being written; retry this workspace operation "
-                        "after the current tool finishes"
-                    ) from exc
+                    raise SnapshotBusyError() from exc
                 stack.callback(filelock.release, handle)
             yield
 

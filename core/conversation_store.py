@@ -50,19 +50,21 @@ def tool_result_is_unconfirmed(value) -> bool:
         or value.get("paused_jobs"))
 
 
-def unresolved_tool_calls(messages) -> dict[str, str]:
+def unresolved_tool_calls(messages, *, include_unconfirmed=True) -> dict[str, str]:
     pending = {}
     for message in messages:
         if message.role == "assistant":
             for call in message.tool_calls or []:
                 pending[str(call.get("id"))] = (call.get("function") or {}).get("name", "unknown")
         elif message.role == "tool" and message.tool_call_id:
-            try:
-                value = json.loads(message.content or "null")
-            except (ValueError, TypeError):
-                value = None
-            if not tool_result_is_unconfirmed(value):
-                pending.pop(message.tool_call_id, None)
+            if include_unconfirmed:
+                try:
+                    value = json.loads(message.content or "null")
+                except (ValueError, TypeError):
+                    value = None
+                if tool_result_is_unconfirmed(value):
+                    continue
+            pending.pop(message.tool_call_id, None)
     return pending
 
 
@@ -78,16 +80,45 @@ def dispatch_anchors(checkpoint: dict | None) -> dict[str, str]:
 
 def _place_tool_receipt(messages, actual):
     call_id = actual.tool_call_id
-    index = next((i for i, m in enumerate(messages)
-                  if m.role == "tool" and m.tool_call_id == call_id), None)
-    if index is None:
-        index = next(i + 1 for i, m in enumerate(messages)
-                     if any(c.get("id") == call_id for c in (m.tool_calls or [])))
-        while index < len(messages) and messages[index].role == "tool":
-            index += 1
-        messages.insert(index, actual)
-    else:
-        messages[index] = actual
+    # A provider can reuse a previously settled ID. Only touch the latest call.
+    index = next(i + 1 for i in reversed(range(len(messages)))
+                 if any(c.get("id") == call_id for c in (messages[i].tool_calls or [])))
+    while index < len(messages) and messages[index].role == "tool":
+        if messages[index].tool_call_id == call_id:
+            messages[index] = actual
+            return
+        index += 1
+    messages.insert(index, actual)
+
+
+def project_live_calls(state, messages, active):
+    """Render a suspended call only in the standby view, never in recovery.
+
+    A live child and the parent's dispatch must agree on the exact edge.
+    A same-type sibling cannot establish what happened to an older call.
+    """
+    pending = unresolved_tool_calls(messages, include_unconfirmed=False)
+    records = getattr(state, "_child_dispatches", {})
+    unconfirmed = state.hook_state.get("_unconfirmed_tool_calls") or {}
+    for run in active:
+        child = run.state
+        record = records.get(child.parent_dispatch_id)
+        if (not record or child.parent_run_id != state.run_id
+                or record.get("child_run_id") != run.run_id
+                or record.get("finished") is not None or record.get("unconfirmed")):
+            continue
+        call_id = record.get("call_id")
+        if call_id not in pending or call_id in unconfirmed:
+            continue
+        observation = {
+            "status": "running",
+            "child_run_id": run.run_id,
+            "do_not_resubmit": True,
+            "note": "接话时原任务仍在执行，最新状态见运行快照。",
+        }
+        _place_tool_receipt(messages, LLMMessage(
+            role="tool", name=pending[call_id], tool_call_id=call_id,
+            content=json.dumps(observation, ensure_ascii=False)))
 
 
 def restore_recorded_tool_results(state, messages, *, turn: int,
@@ -149,6 +180,7 @@ def retire_undispatched_calls(state, messages, *, checkpoint: dict | None,
             ids = [c.get("id") for c in (message.tool_calls or [])]
             if wait_id in ids:
                 planned.update(set(ids[ids.index(wait_id) + 1:]) & set(pending))
+    planned.difference_update(getattr(state, "_research_holds", {}))
     if not planned:
         return False
     updated = list(messages)
@@ -266,13 +298,24 @@ async def reconcile_reentrant_calls(state, messages, *, turn: int):
     lock = getattr(state, "_tool_recovery_lock", None)
     if lock is None:
         lock = state._tool_recovery_lock = asyncio.Lock()
+    from core import child_dispatch, research_isolation
     async with lock:
-        state.hook_state.pop("_unconfirmed_tool_calls", None)
+        isolate = research_isolation.active(state) or bool(getattr(state, "_research_holds", None))
+        if not isolate:
+            state.hook_state.pop("_unconfirmed_tool_calls", None)
         try:
+            if isolate:
+                research_isolation.restore_pending(state, messages, turn=turn)
             restore_recorded_tool_results(state, messages, turn=turn, checkpoint=saved)
+            if isolate:
+                research_isolation.track_pending(state, messages)
             return await _reconcile_reentrant_calls(state, messages, turn=turn)
         finally:
-            state.hook_state["_unconfirmed_tool_calls"] = unresolved_tool_calls(messages)
+            pending = unresolved_tool_calls(messages)
+            if isolate:
+                pending.update(research_isolation.held_names(state))
+                pending.update(child_dispatch.unconfirmed_background(state))
+            state.hook_state["_unconfirmed_tool_calls"] = pending
 
 
 async def _reconcile_reentrant_calls(state, messages, *, turn: int):
@@ -280,11 +323,13 @@ async def _reconcile_reentrant_calls(state, messages, *, turn: int):
     from core import tool_registry
     from core.agent_loop import _persist_messages_checkpoint
 
+    from core import research_isolation
     pending = unresolved_tool_calls(messages)
+    latest = {call.get("id"): call for message in messages for call in message.tool_calls or ()}
     for message in list(messages):
         for call in message.tool_calls or []:
             call_id = call.get("id")
-            if call_id not in pending:
+            if call_id not in pending or call is not latest[call_id]:
                 continue
             function = call.get("function") or {}
             definition = tool_registry.get_tool(function.get("name"))
@@ -329,15 +374,9 @@ async def _reconcile_reentrant_calls(state, messages, *, turn: int):
             actual = LLMMessage(role="tool", tool_call_id=call_id, name=function["name"],
                                 content=json.dumps(result, ensure_ascii=False))
             updated = list(messages)
-            index = next((i for i, m in enumerate(updated)
-                          if m.role == "tool" and m.tool_call_id == call_id), None)
-            if index is None:
-                index = updated.index(message) + 1
-                while index < len(updated) and updated[index].role == "tool":
-                    index += 1
-                updated.insert(index, actual)
-            else:
-                updated[index] = actual
+            _place_tool_receipt(updated, actual)
+            if not tool_result_is_unconfirmed(result):
+                research_isolation.release(state, call_id)
             state.append_transcript("tool_result_recovered", turn=turn, name=function["name"],
                                     tool_call_id=call_id, content=actual.content, recovered=True)
             render_context_change(state, messages, updated, turn=turn,
@@ -624,6 +663,7 @@ def state_snapshot(state: State) -> dict:
         "scratchpad": state.scratchpad,
         "scratchpad_revision": state.scratchpad_revision,
         "scratchpad_revised_turn": state.scratchpad_revised_turn,
+        **({"research_holds": state._research_holds} if getattr(state, "_research_holds", None) else {}),
         "hook_state": {key: value for key, value in _drop_unjsonable(state.hook_state).items()
                        if key != "_current_tool_call_id_being_executed"},
     }
@@ -637,6 +677,7 @@ def restore_snapshot(state, data: dict) -> None:
         state.scratchpad = data["scratchpad"] if isinstance(data["scratchpad"], str) else ""
     from core.naming import canonical_node_fields
 
+    state._research_holds = data.get("research_holds") or {}
     state.hook_state.update(canonical_node_fields(data.get("hook_state") or {}))
 
 

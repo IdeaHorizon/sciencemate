@@ -9,9 +9,9 @@ from typing import Any
 from core.state import State
 from core.tool_registry import RecordView, ToolDefinition, register_tool
 
-from .academic_tool import PER_CALL, SEEN_KEY, delivery_key, first_page
+from .academic_tool import PER_CALL, SEEN_KEY, SOURCE_FLAGS, delivery_key, first_page
 from .filter import compute_quality_score, compute_relevance_score, quality_score_breakdown
-from .search_engines import Paper, SearchManager
+from .search_engines import Paper, SearchManager, filter_papers_by_sources
 from shared.contrib.literature_identity import paper_identity
 
 # The receipt owns local row numbers. candidate_index always points into the
@@ -20,7 +20,7 @@ _PAPER_VIEW = RecordView(
     field="papers", columns=("title", "year", "candidate_index"),
     metadata=("search_id", "candidate_count", "screening", "/strategy_diagnostics/translation_request_status",
               "/strategy_diagnostics/planner_status", "unavailable_sources", "coverage",
-              "previously_delivered", "topic", "delivery_status", "review_update", "topic_budget"),
+              "previously_delivered", "topic", "delivery_status", "review_update", "topic_budget", "survey_guidance"),
     seen_key=SEEN_KEY, identity=delivery_key,
 )
 
@@ -149,6 +149,7 @@ async def _search_papers(
     include_cnki: bool | None = None,
     crossref_query_mode: str = "full",
     topic: str | None = None,
+    only_sources: list[str] | None = None,
     **_: Any,
 ) -> dict:
     """从多源检索论文（arXiv + bioRxiv + medRxiv + S2 + OpenAlex + PubMed + Crossref + CNKI）。
@@ -169,7 +170,9 @@ async def _search_papers(
         "crossref": include_crossref,
         "cnki": include_cnki,
     }
-    if any(value is not None for value in source_switches.values()):
+    if only_sources is not None:
+        enabled_sources = set(source_switches).intersection(only_sources)
+    elif any(value is not None for value in source_switches.values()):
         # 兼容新增来源之前的调用：原有来源的省略项沿用历史默认开启；调用方
         # 不可能声明当时尚不存在的新来源，因此新增来源省略时不自动混入。
         legacy_sources = {"arxiv", "semantic_scholar", "openalex", "crossref", "cnki"}
@@ -216,6 +219,8 @@ async def _search_papers(
         retrieval_seconds = round(time.monotonic() - retrieval_started, 4)
         # 审计信息要在排序/切片**之前**取：切片会退化成普通 list，属性就丢了
         audit = papers.audit_dict() if hasattr(papers, "audit_dict") else {}
+        if only_sources:
+            papers, _ = filter_papers_by_sources(papers, enabled_sources)
         if year_from is not None:
             papers = [p for p in papers if not p.year or _year_int(p.year) is None
                       or _year_int(p.year) >= int(year_from)]
@@ -306,7 +311,7 @@ async def _search_papers(
         for p in candidate_papers:
             result.append({
                 "title": p.title or "",
-                "authors": ", ".join(p.authors[:5]) if p.authors else "",
+                "authors": ", ".join(p.authors) if p.authors else "",
                 "year": p.year or "",
                 "doi": p.doi or "",
                 "url": p.url or "",
@@ -347,6 +352,10 @@ async def _search_papers(
             "local_catalog_added_candidates": False,
         }
 
+        if only_sources:
+            diagnostics.update(only_sources=only_sources, requested_sources=only_sources)
+            if "school_library" in only_sources:
+                result = await _with_school(query, year_from, result, diagnostics)
         return first_page(state, query, result, diagnostics, min(max_results, PER_CALL), topic=topic)
 
     except Exception as e:
@@ -387,8 +396,35 @@ def _topic_budget(state, topic, limit):
     return dict(limit=limits[key], search_ids=ids, remaining=max(0, limits[key] - len(ids)))
 
 
+async def _with_school(query, year_from, papers, diagnostics):
+    """Merge private hits after public index persistence, using the current user's permissions."""
+    from .platform_sources import collect_sources
+    from shared.contrib.literature_federation import merge_school_papers
+    extra = await collect_sources(query, [], cnki=False, school=True)
+    diagnostics["platform_sources"] = extra["sources"]
+    diagnostics.setdefault("warnings", []).extend(extra["warnings"])
+    if extra["sources"].get("school", {}).get("state") == "completed":
+        diagnostics["attempted_sources"].append("school_library")
+    else:
+        diagnostics["unavailable_sources"].append("school_library")
+    private = [p for p in extra.get("school_papers", [])
+               if year_from is None or (_year_int(p.get("year")) or year_from) >= year_from]
+    return merge_school_papers({"papers": papers}, private, limit=200)["papers"]
+
+
 async def _dispatch_search_papers(state, query: str, query_mode: str = "question",
-                                  topic_search_limit: int | None = None, **kwargs):
+                                  topic_search_limit: int | None = None, only_sources=None, **kwargs):
+    if only_sources is not None:
+        flags = {**SOURCE_FLAGS, "school_library": "include_school"}
+        if (not isinstance(only_sources, list) or not only_sources
+                or any(not isinstance(s, str) or s not in flags for s in only_sources)):
+            return {"status": "error", "code": "invalid_sources", "error": "请明确指定允许检索的来源。"}
+        only_sources = sorted(set(only_sources))
+        for source, flag in flags.items():
+            if kwargs.get(flag) is not None and kwargs[flag] != (source in only_sources):
+                return {"status": "error", "code": "invalid_sources", "error": f"only_sources 与 {flag} 冲突。"}
+            kwargs[flag] = source in only_sources
+        kwargs["only_sources"] = only_sources
     topic = kwargs.get("topic")
     if topic_search_limit is not None and (not topic or not topic.strip()
                                            or type(topic_search_limit) is not int or topic_search_limit < 1):
@@ -400,7 +436,12 @@ async def _dispatch_search_papers(state, query: str, query_mode: str = "question
                 "guidance": "已达到本专题指定的检索次数。没有发送新请求，请回读已有检索，继续逐篇筛选。"}
     # Existing programmatic keyword callers retain their explicit contract. The
     # agent-facing default now uses the same question pipeline as the search UI.
-    if query_mode == "keywords" or kwargs.get("crossref_query_mode") == "title":
+    if only_sources == ["school_library"] and query_mode in ("question", "keywords"):
+        diagnostics = dict(only_sources=only_sources, requested_sources=only_sources, attempted_sources=[],
+                           unavailable_sources=[], requested_query_mode=query_mode)
+        papers = await _with_school(query, kwargs.get("year_from"), [], diagnostics)
+        result = first_page(state, query, papers, diagnostics, kwargs.get("max_results", 20), topic=topic)
+    elif query_mode == "keywords" or kwargs.get("crossref_query_mode") == "title":
         result = await _search_papers(state, query, **kwargs)
     elif query_mode == "question":
         from .academic_tool import search
@@ -429,9 +470,8 @@ register_tool(
             "**Use when**：\n"
             "  - 探索新课题，想看多源结果\n"
             "  - 需要完整元数据（标题/作者/DOI/摘要/期刊）\n\n"
-            "**Do NOT use when**：\n"
-            "  - 只想要单一来源 → 还是用本工具，把其它 include_* 设 false"
-            "（关掉的源不会混进结果，见返回里的 returned_sources）\n\n"
+            "只有用户明确限制检索来源时才设置 only_sources，后续补查保持同一限制。"
+            "排版、体裁和来源偏好不限制检索。保留用户提出的各个问题，分别说明证据与缺口。\n\n"
             "**语言**：默认 question 模式直接传原始自然语言问题，与学术搜索共用"
             "中英文规划、同义词、AND/OR、相关性准入、排序和索引缓存。平台运行时"
             "复用当前用户的知网浏览器任务与学校库权限。不要预先翻译或反复拆词。"
@@ -479,6 +519,11 @@ register_tool(
                 "year_from": {
                     "type": "integer",
                     "description": "可选：只取这一年及以后发表的；年份缺失的条目保留。",
+                },
+                "only_sources": {
+                    "type": "array", "minItems": 1,
+                    "items": {"type": "string", "enum": [*SOURCE_FLAGS, "school_library"]},
+                    "description": "明确限定候选来源，如只检索 arXiv 时填 [\"arxiv\"]。来源不可用时保留缺口。",
                 },
                 "include_arxiv": {"type": "boolean", "description": "含 arXiv"},
                 "include_biorxiv": {

@@ -29,13 +29,24 @@ def versioned_reference(version, content):
             "read": f'read_artifact(artifact_id="{HEAD_STEM}"); check the returned version against this reference.'}
 
 
-def workspace_state_view(version, record):
+def scoped_read_hint(state, version):
+    """The workspace head can now belong to a different session."""
+    from core import research_issues
+
+    if research_issues.enabled(state):
+        return f"由 Analysis 用 read_research_state(version={version}) 查本次研究"
+    return None
+
+
+def workspace_state_view(version, record, *, state=None):
     """Expose the native state or its resolvable identity without duplicating lengthy appendices."""
     content = str(record.get("content") or "")
     inline = {"version": version, "content": content, "metadata": record.get("metadata")}
     if len(json.dumps(inline, ensure_ascii=False)) <= 6000:
         return inline
     view = versioned_reference(version, content)
+    if hint := scoped_read_hint(state, version):
+        view["read"] = hint
     meta = metadata_of(record)
     for key in ("verdict", "next_action"):
         if isinstance(meta.get(key), str) and len(meta[key]) <= 400:
@@ -93,18 +104,24 @@ def iter_records(worktree: Path | str | None) -> Iterator[dict[str, Any]]:
         yield record
 
 
-def latest(worktree: Path | str | None) -> tuple[int, dict[str, Any]] | None:
+def latest(worktree: Path | str | None, *, state=None) -> tuple[int, dict[str, Any]] | None:
     """(version, record) 或 None。"""
-    found = latest_located(worktree)
+    found = latest_located(worktree, state=state)
     return (found[0], found[1]) if found else None
 
 
 def latest_located(
-    worktree: Path | str | None,
+    worktree: Path | str | None, *, state=None,
 ) -> tuple[int, dict[str, Any], Path] | None:
     """(version, record, head 路径) 或 None。"""
+    from core import research_issues
+    from core.study_history import working_study_scope
+
+    scope = working_study_scope(state) if research_issues.enabled(state) else None
     best: tuple[int, dict[str, Any], Path] | None = None
     for record, path in iter_located(worktree):
+        if scope and metadata_of(record).get("working_study_scope") != scope:
+            continue
         version = version_of(record)
         if version >= 1 and (best is None or version >= best[0]):
             best = (version, record, path)
@@ -121,7 +138,12 @@ def versions_for_state(state: Any) -> list[tuple[int, dict[str, Any]]]:
 
 def read_for_state(state: Any, version: int | None = None) -> dict[str, Any]:
     """Read-only projection shared by the node tool and context renderer."""
+    from core import research_issues
+
     versions = versions_for_state(state)
+    ongoing = research_issues.enabled(state)
+    if ongoing:
+        versions = research_issues.scoped_versions(state, versions)
     if not versions:
         return {"status":"success", "exists":False, "message":(
             "本项目尚无已保存的 research_state。"
@@ -135,7 +157,15 @@ def read_for_state(state: Any, version: int | None = None) -> dict[str, Any]:
                     "available":[item[0] for item in versions]}
         picked_version, record = matches[0]
     meta = metadata_of(record)
+    tracking = {}
+    if ongoing:
+        records = research_issues.current(
+            state, versions=[item for item in versions if item[0] <= picked_version])
+        if records["version"] is not None:
+            tracking.update(
+                research_issues=records["issues"], research_directions=records["directions"])
     return {
+        **tracking,
         "status":"success", "exists":True, "version":picked_version,
         "available_versions":[item[0] for item in versions],
         "verdict":meta.get("verdict"), "hypotheses":meta.get("hypotheses") or [],

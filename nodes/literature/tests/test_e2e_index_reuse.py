@@ -172,6 +172,7 @@ async def test_keyword_page_restores_complete_ranked_record_after_restart(monkey
     candidates = [complete_paper(f"Topic {i}", f"10.1234/{i}") for i in range(6)]
     for candidate in candidates:
         candidate.abstract = "Detailed abstract. " * 100
+        candidate.authors = [f"Author {i}" for i in range(8)]
     manager = FakeManager(candidates, {})
     monkeypatch.setattr(search_papers, "SearchManager", lambda: manager)
     first = await search_papers._dispatch_search_papers(
@@ -183,5 +184,6 @@ async def test_keyword_page_restores_complete_ranked_record_after_restart(monkey
     exact = await academic_tool.read_candidates(state, first["search_id"], offset=4, detail=True)
     assert exact["papers"] == [second["papers"][2]]
     assert exact["papers"][0]["abstract"] == "Detailed abstract. " * 100
+    assert exact["papers"][0]["authors"] == ", ".join(candidates[4].authors)
     assert exact["papers"][0]["score_breakdown"]
     assert exact["previously_delivered"] == [4]

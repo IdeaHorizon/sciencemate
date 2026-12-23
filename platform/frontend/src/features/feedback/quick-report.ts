@@ -1,4 +1,5 @@
 import type { ResearchSession, SessionMessage } from "../sessions/types";
+import type { EventReadFailure } from "../execution/lib/run-event-recovery.ts";
 import { newId, platformName, resultCode, versionNumber } from "./report.ts";
 
 type Scope = "summary" | "detailed";
@@ -34,12 +35,17 @@ function count(value?: number) {
 // file names or user text. The work is bounded even for very long conversations.
 export function quickReport(input: {
   project?: string; session?: string; detail?: ResearchSession; messages?: SessionMessage[];
+  reader?: {
+    runId: string; history?: string; stream?: string; cursor?: number; updated?: number;
+    failures: (EventReadFailure | undefined)[];
+  };
   attempts: ExportAttempt[]; version?: string | null; build?: string; agent: string; online: boolean;
 }) {
   const detail = input.detail && input.detail.id === input.session && input.detail.projectId === input.project
     ? input.detail : undefined;
   const run = detail?.execution;
   const observation = run?.observation;
+  const reader = run?.runId && input.reader?.runId === run.runId ? input.reader : undefined;
   const messages = input.session && Array.isArray(input.messages)
     ? input.messages.slice(-12).filter(m => m?.sessionId === input.session) : undefined;
   const exports = input.attempts.slice(-6).map(item => ({
@@ -60,6 +66,18 @@ export function quickReport(input: {
         outcome: member(run.outcome, ["ok", "ok_with_warning", "incomplete", "failed", "cancelled"]), since: timestamp(run.since),
         has_error: !!run.error, observer: member(observation?.observer, ["connected", "recovering", "unknown"]), disconnects: count(observation?.disconnectCount),
         last_heartbeat: timestamp(observation?.heartbeatAt), last_progress: timestamp(observation?.lastProgressAt),
+        event_reader: reader && {
+          history: member(reader.history, ["pending", "success", "error"]),
+          stream: member(reader.stream, ["connecting", "live", "reconnecting", "polling", "terminal", "error"]),
+          cursor: count(reader.cursor), updated_at: timestamp(reader.updated),
+          last_failures: reader.failures.slice(0, 3).flatMap(item => item ? [{
+            stage: member(item.stage, ["history", "stream", "backfill"]),
+            kind: member(item.kind, ["http", "network", "timeout", "contract", "interrupted"]),
+            at: timestamp(item.at),
+            http_status: item.http && item.http >= 400 && item.http <= 599 ? count(item.http) : undefined,
+            request_id: item.requestId && /^[0-9a-f]{8}$/i.test(item.requestId) ? item.requestId : undefined,
+          }] : []),
+        },
       },
       cached_message_count: messages ? input.messages?.length : undefined,
       recent_messages: messages?.map(m => ({

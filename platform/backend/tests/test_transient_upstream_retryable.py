@@ -54,7 +54,7 @@ def test_node20_concurrency_limit_is_retryable():
     assert "429" in failure["detail"]
 
 
-@pytest.mark.parametrize("status", [400, 404, 422])
+@pytest.mark.parametrize("status", [400, 422])
 def test_unclassified_client_errors_stay_unmarked(status):
     """认不出这是哪一类 4xx 就不表态（fail-closed）——不能给用户假希望。
 
@@ -65,9 +65,9 @@ def test_unclassified_client_errors_stay_unmarked(status):
     assert "retryable" not in failure
 
 
-@pytest.mark.parametrize("status", [401, 402, 403])
+@pytest.mark.parametrize("status", [401, 402, 403, 404])
 def test_upstream_rejection_is_a_real_no_not_an_unknown(status):
-    """上游**明确拒绝**（额度/凭据）：这次我们真的知道，而且知道的是 False。
+    """上游**明确拒绝**（额度、凭据、模型或接口地址）：这次我们真的知道，而且知道的是 False。
 
     「不知道」和「知道重发没用」在界面上是两种完全不同的东西：
     前者渲染成一行灰字「发下一条消息接着跑」，后者才会摆出"现在能做什么"

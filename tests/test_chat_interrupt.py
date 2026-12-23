@@ -719,3 +719,59 @@ async def test_failed_work_remains_visible_to_the_main_loop(tmp_path, monkeypatc
     assert notice["tool_results"][0]["result"]["status"] == "error"
     assert "network_access=False" in notice["content"]
     assert "这件事已经处理过" not in notice["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", [False, True])
+async def test_goal_change_while_standby_model_is_in_flight(tmp_path, pause):
+    from tests.test_science_goal import legacy_worker, policy
+
+    parent = State.new("_orchestrator", tmp_path, session_id="s")
+    goal = legacy_worker(parent, tmp_path)
+    goal.declare(policy())
+    goal.begin(policy(), "run_unattended")
+    child = State.new("writing", tmp_path, session_id="s")
+    child.execution.attach(parent.execution)
+    register_active(ActiveRunInfo(child.run_id, child.node_type, child))
+    requests = []
+
+    class Coordinator:
+        async def chat(self, messages, **kwargs):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                goal.declare(policy(2, enabled=not pause, amendments=[{"text": "只读核对"}]))
+                call = dict(id="check", type="function", function=dict(
+                    name="runtime_control", arguments='{"action":"list_active"}'))
+                return LLMResponse("", [call], "tool_calls", {})
+            return LLMResponse("已核对", [], "stop", {})
+
+    harness = NodeHarness(node_type="_orchestrator", tools=["runtime_control"], max_turns=2)
+    await _load_chat_module()._handle_interrupt(parent, harness, Coordinator(), "进度如何？")
+    result = json.loads(requests[1][-1].content)
+    assert not result["executed"]
+    assert result["error_code"] == ("science_goal_paused" if pause else "science_goal_amended")
+    if not pause:
+        assert any("只读核对" in (m.content or "") for m in requests[1])
+
+
+@pytest.mark.parametrize("outcome", ["success", "unknown"])
+def test_standby_never_relabels_an_unrelated_or_recorded_call(tmp_path, outcome):
+    from core.conversation_store import project_live_calls
+    from core.llm import LLMMessage
+
+    parent = State.new("_orchestrator", tmp_path)
+    child = State.new("writing", tmp_path, parent_dispatch_id="new")
+    child.parent_run_id = parent.run_id
+    active = [ActiveRunInfo(child.run_id, child.node_type, child)]
+    parent._child_dispatches = {
+        "old": dict(call_id="lost", child_run_id="other"),
+        "new": dict(call_id="done", child_run_id=child.run_id),
+    }
+    calls = [dict(id=k, function=dict(name="run_node")) for k in ("lost", "done")]
+    receipt = LLMMessage(role="tool", tool_call_id="done", name="run_node",
+                         content=json.dumps({"outcome": outcome, "do_not_resubmit": True}))
+    messages = [LLMMessage(role="assistant", tool_calls=calls), receipt]
+    project_live_calls(parent, messages, active)
+    assert len(messages) == 2 and messages[-1] is receipt
+    assert _load_chat_module()._repair_message_tool_protocol(messages) == 1
+    assert json.loads(messages[-1].content)["outcome"] == "unknown"

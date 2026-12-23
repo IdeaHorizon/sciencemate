@@ -636,6 +636,9 @@ def test_runtime_offer_uses_live_releases_only(remote, desktop, offer, unattende
     assert result["update_available"] is offer
     assert result["supports_unattended"] is unattended
     info["operation_modes"] = ["unattended"]
+    assert not store.runtime_versions(record, info, desktop)["supports_continuous_research"]
+    info["operation_modes"].append("continuous_research")
+    assert store.runtime_versions(record, info, desktop)["supports_continuous_research"]
     assert store.runtime_versions(record, info, desktop)["supports_unattended"] is True
 
 

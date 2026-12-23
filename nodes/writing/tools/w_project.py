@@ -147,14 +147,19 @@ def author_project_navigation(state: Any) -> dict:
     main_exists = (root / spec["main_tex"]).is_file()
     if spec["mode"] == "native" or main_exists:
         return {**spec, "main_exists": main_exists,
+                "entry_path": _display(state, root / spec["main_tex"]),
                 "edit_hint": "Edit main_tex and its chapters under working_root. "
                              "manuscript__*.tex is generated. Its % === source: markers "
                              "name the originals."}
     nav = ({"mode": "scaffold", "working_root": spec["working_root"]} if root.is_dir()
            else {"mode": "unselected"})
     nav["if_user_selected_tex_project"] = (
-        "Pass the original directory or ZIP to configure_manuscript_project(source_path=...). "
-        "It returns the editable copy and real main_tex; no text read or unpack script is needed."
+        "Open the original ZIP, project folder or standalone .tex directly with "
+        "configure_manuscript_project. Edit entry_path or its included files."
+    )
+    nav["if_new_tex_manuscript"] = (
+        "Use prepare_manuscript_format(section_ids=...) before writing, even for a partial paper. "
+        "Write to section_paths. Files placed directly under paper/ are not in the source ZIP."
     )
     return nav
 
@@ -474,6 +479,85 @@ def _archive_project_root(staging: Path) -> Path:
         root = children[0]
 
 
+def _table_opening(raw: str) -> str:
+    """Keep labels next to values in a simple booktabs excerpt; never guess merged headers."""
+    _, top, body = raw.partition(r"\toprule")
+    header, middle, body = body.partition(r"\midrule")
+    data, bottom, _ = body.partition(r"\bottomrule")
+    if not (top and middle and bottom) or re.search(
+        r"\\(?:begin|end|multicolumn|multirow|midrule|cmidrule|hline)\b", header + data,
+    ):
+        return raw
+    if header.count(r"\\") != 1 or not header.rstrip().endswith(r"\\"):
+        return raw
+
+    def cells(line):
+        return [cell.strip() for cell in re.split(r"(?<!\\)&", line)]
+
+    labels = cells(header.rstrip()[:-2])
+    if len(labels) < 2 or not all(labels) or len(set(labels)) != len(labels):
+        return raw
+    lines = []
+    for row in data.strip().removesuffix(r"\\").split(r"\\"):
+        values = cells(row)
+        if len(values) != len(labels) or not all(values):
+            return raw
+        lines.append(" | ".join(f"{k} → {v}" for k, v in zip(labels, values, strict=True)))
+    paired = "\n".join(lines)
+    return paired if len(paired) <= 360 else raw
+
+
+def manuscript_openings(spec):
+    """Brief orientation in the selected manuscript, not an inferred term dictionary."""
+    from .w_structure import _literal_document
+
+    try:
+        text, _, missing, dynamic, cycles, _ = _literal_document(spec, preview=True, tex_only=True)
+    except (OSError, ValueError):
+        return {"incomplete": True, "note": "Read the actual sources; no preview available."}
+    body = text.partition(r"\begin{document}")[2].partition(r"\end{document}")[0]
+    headings = list(re.finditer(
+        r"\\((?:sub)*section)\*?(?:\[[^]]*\])?\s*\{([^{}]+)\}", body,
+    ))
+    excerpts = {}
+    for i, heading in enumerate(headings):
+        label = heading[2]
+        if re.search(
+            r"\b(?:methods?|methodology|definitions?|notation)\b|方法|术语|定义", label, re.I,
+        ):
+            role = "definition"
+        elif re.search(r"\b(?:results?|findings)\b|结果", label, re.I):
+            role = "result"
+        else:
+            continue
+        start = heading.start()
+        if role in excerpts:
+            continue
+        end = next((h.start() for h in headings[i + 1:] if len(h[1]) <= len(heading[1])), len(body))
+        section = body[start:end].strip()
+        if len(section) > 720:
+            excerpts[role + "_truncated"] = True
+            # In long results sections show headers together with rows, not just
+            # the author's summary. Keep the same excerpt budget, not a second copy.
+            if role == "result":
+                tables = []
+                for tab in re.finditer(r"\\begin\{(tabular\*?|tabularx|longtable)\}", section):
+                    stop = section.find(r"\end{" + tab[1] + "}", tab.end(), tab.start() + 360)
+                    raw = section[tab.start():stop if stop >= 0 else tab.start() + 360]
+                    tables.append(_table_opening(raw))
+                    if len(tables) == 2:
+                        break
+                if tables:
+                    excerpts[role] = {"table_openings": tables}
+                    continue
+        excerpts[role] = section[:720]
+    return {
+        "openings": excerpts, "incomplete": bool(missing or dynamic or cycles),
+        "note": "Current manuscript; literal TeX includes only. Read the relevant full definition, "
+                "comparison and limitations in the current files before drawing conclusions.",
+    }
+
+
 async def _configure_manuscript_project(state: Any, source_path: str = "", main_tex: str | None = None,
                                         engine: str = "auto", destination: str = "native-project",
                                         source_dir: str = "", project_cwd: str = "root",
@@ -502,9 +586,15 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
         # allocating staging or touching an existing directory.
         checked_write_path(state, paper / _DESCRIPTOR)
         is_archive = source.is_file() and source.suffix.lower() == ".zip"
-        if not is_archive and not source.is_dir():
-            raise ValueError("source_path must be an existing source directory or ZIP")
-        imported = is_archive or not source.is_relative_to(paper)
+        single_tex = source.is_file() and source.suffix.lower() == ".tex"
+        if not (is_archive or single_tex or source.is_dir()):
+            raise ValueError("source_path must be an existing directory, ZIP or standalone .tex")
+        if single_tex:
+            if source.stat().st_size > _MAX_ARCHIVE_BYTES:
+                raise ValueError("Standalone TeX exceeds the import limit")
+            if main_tex and _relative(main_tex, tex=True) != source.name:
+                raise ValueError("main_tex must match the file or select its directory")
+        imported = is_archive or single_tex or not source.is_relative_to(paper)
         target = _import_destination(state, destination) if imported else source
         _validate_working_root(state, target)
         target = checked_write_path(state, target)
@@ -512,7 +602,7 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
             raise ValueError("Import destination must not be inside the source directory")
         if imported and target.exists() and any(target.iterdir()):
             raise ValueError("Destination already contains files; existing author edits are preserved. Choose another destination or configure that existing directory.")
-        origin_sha = _sha(source) if is_archive else None
+        origin_sha = _sha(source) if is_archive or single_tex else None
         previous = read_json(paper / _DESCRIPTOR) or {}
         skipped_paths = []
         ensure_directory(state, paper)
@@ -533,12 +623,28 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
                                     shutil.copyfileobj(reader, writer, length=1024 * 1024)
                     finally:
                         archive.close()
+                elif single_tex:
+                    # Never import an implicit parent: it may include unrelated author files.
+                    shutil.copyfile(source, staging / source.name)
                 else:
                     skipped_paths = _copy_source_directory(source, staging)
                 working = _archive_project_root(staging) if is_archive else staging
             else:
                 working = target
             candidates = _main_candidates(working)
+            if single_tex:
+                from .w_claims import _mask_comments
+
+                if not candidates:
+                    raise ValueError("Use the full project, or place this fragment in a new "
+                                     "manuscript's section_paths.")
+                tex = _mask_comments((working / source.name).read_text("utf-8", errors="replace"))
+                if re.search(
+                    r"\\(?:input|include|subfile|includegraphics|bibliography|addbibresource)\b",
+                    tex,
+                ):
+                    raise ValueError("The TeX entry references other files. Select the complete "
+                                     "project directory or ZIP to keep its dependencies.")
             if is_archive and main_tex:
                 wrapper = working.relative_to(staging)
                 supplied = Path(_relative(main_tex, tex=True))
@@ -553,8 +659,8 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
                 return {"status": "error", "main_candidates": candidates, "original_source_preserved": True,
                         "error": "The selected main_tex is not a file inside the supplied project; choose its actual entry."}
             if imported:
-                if is_archive and _sha(source) != origin_sha:
-                    raise ValueError("Original source ZIP changed during import; author files remain unchanged")
+                if origin_sha and _sha(source) != origin_sha:
+                    raise ValueError("Source changed during import; original files preserved")
                 target = checked_write_path(state, target)
                 if target.exists():
                     target.rmdir()  # only an empty directory is permitted above
@@ -564,7 +670,8 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
         config = {"schema_version": 1, "working_root": _display(state, target), "main_tex": selected,
                   "engine": engine, "project_cwd": project_cwd,
                   "imported_from": _display(state, source) if imported else None,
-                  "imported_source_sha256": origin_sha, "import_kind": "zip" if is_archive else "directory",
+                  "imported_source_sha256": origin_sha,
+                  "import_kind": "zip" if is_archive else "tex" if single_tex else "directory",
                   "original_source_preserved": True, "skipped_symlink_paths": skipped_paths}
         same_project = not imported and (config["working_root"], selected) == (
             previous.get("working_root"), previous.get("main_tex"))
@@ -581,21 +688,50 @@ async def _configure_manuscript_project(state: Any, source_path: str = "", main_
         write_json(state, paper / _DESCRIPTOR, config)
         state.hook_state.pop("writing_generated_main_sha256", None)
         state.append_transcript("writing_project_selected", **config)
-        return {"status": "success", **config, "source_root": _display(state, source),
+        editing = {}
+        if config["source_role"] == "manuscript":
+            from shared.lib.external_content import frame_payload
+
+            editing["editing_sources"] = frame_payload(
+                manuscript_openings(project_spec(state)),
+                via="resources", source="selected manuscript excerpts",
+            )
+            editing["editing_guidance"] = (
+                "仅排版或校对时勿重写。获准改写时，先按方法定义和结果写出发现，"
+                "再对照旧稿查漏。写清问题本身，不让编号代替结论。若原句和表头矛盾，"
+                "保留原始数据，按定义纠正表述并向作者说明，不沿用错误算式。"
+                "例如，30 人中有 24 人完成随访，其中 18 人康复、6 人未康复。"
+                "24/30 是随访率；康复与未康复人数之比为 18:6；"
+                "随访者中康复的比例是 18/24，不是 18/6。示例数字不属于稿件。"
+            )
+        return {"status": "success", **config, "entry_path": _display(state, target / selected),
+                **editing, "source_root": _display(state, source),
                 "working_root": _display(state, target), "copied": imported, "preserved_tree": True,
                 "main_candidates": candidates, "build_route": _build_route(engine),
-                "next": "Edit the paper in working_root. render_manuscript selects and runs the compiler in the actual build environment; no Analysis job or shell toolchain probe is needed."}
+                "next": ("Write in entry_path or its sections. working_root is the source ZIP "
+                         "tree; keep calculations and drafts in write_scratchpad, not in that "
+                         "tree. A saved script is not a result. Distinguish what theory predicts "
+                         "from what was measured, including exceptions in the summary. "
+                         "Use standard LaTeX for requested placeholders. submit_manuscript("
+                         "source_only=true) builds a ZIP; render_manuscript handles PDF.")}
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, RuntimeError) as exc:
         return {"status": "error", "error": str(exc), "original_source_preserved": True}
 
 
 register_tool(ToolDefinition(
     name="configure_manuscript_project",
-    description="Select an existing LaTeX project directory or safely import its original source ZIP. Supply source_path or its source_dir alias; if both are supplied they must identify the same input. Preserve its tree/macros/figures and compile its real main_tex; no migration into sections or template regeneration. Imports preserve the original and never overwrite existing author edits.",
+    description=(
+        "Select a LaTeX project directory, its original ZIP, or one self-contained .tex file. "
+        "A single-file import excludes siblings; use the full project for dependencies. "
+        "Supply source_path or its source_dir alias. If both are supplied they must match. "
+        "Keep the real entry, macros and figures. Never regenerate or overwrite existing edits."),
     parameters_schema={"type": "object", "properties": {
-        "source_path": {"type": "string", "description": "Existing project-relative or absolute directory/ZIP path. Supply this or source_dir."},
+        "source_path": {"type": "string", "description": (
+            "Project-relative or absolute directory/ZIP/standalone TeX path. Or use source_dir.")},
         "source_dir": {"type": "string", "description": "Alias of source_path; valid without source_path, including for a source ZIP."},
-        "main_tex": {"type": "string"},
+        "main_tex": {"type": "string", "description": (
+            "Omit to select a unique entry. If several exist, use its path relative to "
+            "the supplied project root, not its path in the surrounding materials.")},
         "source_role": {"type": "string", "enum": ["template", "manuscript"], "description": "An imported template is a starting layout, not a draft. Select manuscript for a supplied paper whose text should be reused or typeset unchanged."},
         "engine": {"type": "string", "enum": sorted(_ENGINES)},
         "destination": {"type": "string", "description": "Import subdirectory relative to paper, or its absolute path strictly inside paper. Existing edits are never overwritten."}, "project_cwd": {"type": "string", "enum": ["root", "main"]}}},

@@ -1,4 +1,4 @@
-"""界面上那条「当前上下文 xx / 窗口 · 到 70% 自动压缩」读的是 harness 自己报的事实。
+"""界面上那条「当前上下文用量和压缩线」读的是 harness 自己报的事实。
 
 窗口占用有两把尺：服务端实收的 prompt_tokens（事实）和框架用来判"该不该压"的
 effective（本地估算 × 校准，含工具 schema）。界面若拿前者配后者的压缩线，就会
@@ -177,3 +177,35 @@ async def test_after_a_compaction_the_report_carries_its_before_and_after(
     assert first["turn"] == compactions[0]["turn"]
     assert first["tokens_before"] == compactions[0]["tokens_before"]
     assert first["tokens_after"] == compactions[0]["tokens_after"]
+
+
+@pytest.mark.parametrize("node", ["writing", "data", "_orchestrator", "_curator"])
+def test_default_trigger_matches_the_report_and_request_budget(tmp_path, monkeypatch, node):
+    from core.context_lifecycle import target_tokens
+    from core.loader import load_harness
+    from core.state import State
+
+    harness = load_harness(node)
+    state = State.new(node_type=node, base_dir=tmp_path)
+    state.hook_state.update(_ctx_window=1_000_000, _tool_schema_tokens=16_000)
+    monkeypatch.setattr(sm, "effective_calibration", lambda state: 1.0)
+    messages = [LLMMessage(role="user", content="continue")]
+
+    assert sm.context_window_report(harness, state, messages)["compress_at"] == 0.9
+    assert target_tokens(harness, state) == 884_000
+    for estimate, expected in ((700_001, False), (884_000, False), (884_001, True)):
+        monkeypatch.setattr(sm, "estimate_tokens", lambda messages: estimate)
+        assert sm.should_compress(harness, messages, 1, state=state)[0] is expected
+
+
+def test_small_deployment_keeps_output_and_margin_before_the_default_trigger(tmp_path):
+    from core.context_lifecycle import target_tokens
+    from core.loader import load_harness
+    from core.state import State
+
+    state = State.new(node_type="writing", base_dir=tmp_path)
+    state.hook_state.update(_ctx_window=1_000_000, _ctx_prompt_samples=[1.0] * 16)
+    state.hook_state[sm.PROVIDER_HARD_CAP_KEY] = 150_000
+    harness = load_harness("writing")
+    assert harness.max_output_tokens == 12_000
+    assert target_tokens(harness, state) == int(133_500 / sm.effective_calibration(state))
