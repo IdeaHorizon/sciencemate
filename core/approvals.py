@@ -965,6 +965,12 @@ async def _run_approved(state, operation_id):
         )
         if inspect.isawaitable(recovery):
             recovery = await recovery
+        from core import research_isolation
+        if research_isolation.active(state) and not (isinstance(recovery, dict) and "result" in recovery):
+            # The approval has already been consumed. Store uncertainty under
+            # that claim, allowing only the owner to correct its receipt later.
+            recovery = {"result": dict(status="unknown", outcome="unknown", do_not_resubmit=True,
+                                       safe_to_retry=False, error_code="unconfirmed_tool_outcome")}
         if isinstance(recovery, dict) and "result" in recovery:
             result = recovery["result"]
             if _is_permission(result):

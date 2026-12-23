@@ -390,7 +390,8 @@ async def test_managed_queue_without_pairing_paginates_and_reuses_private_cache(
     assert browser.exports==46 and browser.owner==users[1].id
 
 
-async def test_metadata_403_stops_after_inflight_pair_and_does_not_cache_missing_abstracts(rig):
+@pytest.mark.parametrize('first_paused', [False, True])
+async def test_metadata_403_stops_after_inflight_pair_and_does_not_cache_missing_abstracts(rig, first_paused):
     from app.services.cnki_worker import Collector
     from app.services.cnki_browser import CollectionError
     client, sessions, users = rig
@@ -398,6 +399,8 @@ async def test_metadata_403_stops_after_inflight_pair_and_does_not_cache_missing
         async def execute(self, action, args=None):
             if action == "export":
                 self.exports += 1
+                if first_paused and self.exports == 1:
+                    raise CollectionError("session_paused")
                 raise CollectionError("access_denied", endpoint="/dm8/API/GetExport", http_status=403)
             return await super().execute(action,args)
     browser = DeniedBrowser();worker = Collector(sessions,browser)
@@ -406,6 +409,7 @@ async def test_metadata_403_stops_after_inflight_pair_and_does_not_cache_missing
     await worker.process(*(await worker.claim()))
     result = (await client.get('/cnki/jobs/'+created['id'],headers=owner(users[0]))).json()
     assert result['state']=='paused' and result['count']==23
+    assert (result['http_status'], result['endpoint']) == (403, '/dm8/API/GetExport')
     assert browser.exports==2 and await worker.claim() is None
     async with sessions() as db:
         papers=(await db.scalars(select(CnkiPaper))).all()
@@ -630,12 +634,13 @@ async def test_access_denied_pauses_without_restarting_or_auto_retry(rig):
     client,sessions,users=rig
     class Denied(ManagedBrowser):
         async def search(self, query, field, *, resume_verification=False):
-            raise CollectionError('access_denied')
+            raise CollectionError('access_denied', endpoint='/kns8s/brief/grid', http_status=403)
     browser=Denied(); worker=Collector(sessions,browser)
     created=await managed_job(client,users[0],limit=2)
     await drain_managed(worker)
     result=(await client.get('/cnki/jobs/'+created['id'],headers=owner(users[0]))).json()
     assert result['state']=='paused' and '403' in result['detail']
+    assert (result['http_status'], result['endpoint']) == (403, '/kns8s/brief/grid')
     assert result['result']['unavailable_sources'] == ['cnki']
     assert result['result']['warnings'][0]['reason'] == 'paused'
     assert result['result']['strategy_diagnostics']['cnki']['state'] == 'paused'
@@ -722,7 +727,7 @@ async def test_repeated_403_and_late_categories_share_the_persisted_attempt(rig)
     class Denied(ManagedBrowser):
         resets = 0
         async def search(self, *args, **kwargs):
-            raise CollectionError('access_denied')
+            raise CollectionError('access_denied', http_status=403)
         async def check_recovery_verification(self, user_id):
             pass
         async def reset_session(self, *args):
@@ -750,12 +755,13 @@ async def test_repeated_403_and_late_categories_share_the_persisted_attempt(rig)
         assert not (await db.get(CnkiJob, other)).checkpoint.get('auto_recovery_used')
 
 
-@pytest.mark.parametrize('code', ['waiting_for_verification', 'rate_limited', 'search_http_417'])
-async def test_verification_and_rate_limits_never_trigger_profile_replacement(rig, code):
+@pytest.mark.parametrize('code', ['waiting_for_verification', 'rate_limited', 'search_http_417',
+                                  'session_paused', 'access_denied'])
+async def test_no_confirmed_denial_never_triggers_profile_replacement(rig, code):
     from app.services.cnki_browser import CollectionError
     from app.services.cnki_worker import Collector
     client, sessions, users = rig
-    await client.post('/cnki/jobs', headers=owner(users[0]), json={
+    created = await client.post('/cnki/jobs', headers=owner(users[0]), json={
         'query': '需要验证', 'search_id': str(uuid4())})
     class Restricted(ManagedBrowser):
         async def search(self, *args, **kwargs):
@@ -763,6 +769,8 @@ async def test_verification_and_rate_limits_never_trigger_profile_replacement(ri
     worker = Collector(sessions, Restricted())
     await worker.process(*(await worker.claim()))
     assert not await worker.reset_requested_session({})
+    result = (await client.get('/cnki/jobs/'+created.json()['id'], headers=owner(users[0]))).json()
+    assert result['http_status'] is None and '403' not in result['detail']
 
 
 async def test_challenge_arriving_during_recovery_is_preserved_until_verified(rig):
@@ -776,7 +784,7 @@ async def test_challenge_arriving_during_recovery_is_preserved_until_verified(ri
         verified = False
         resets = 0
         async def search(self, *args, **kwargs):
-            raise CollectionError('access_denied')
+            raise CollectionError('access_denied', http_status=403)
         async def check_recovery_verification(self, user_id):
             if not self.verified:
                 raise CollectionError('waiting_for_verification')
@@ -809,7 +817,7 @@ async def test_cancelled_search_is_not_reopened_by_pending_automatic_recovery(ri
     identifier = response.json()['id']
     class Denied(ManagedBrowser):
         async def search(self, *args, **kwargs):
-            raise CollectionError('access_denied')
+            raise CollectionError('access_denied', http_status=403)
     worker = Collector(sessions, Denied())
     await worker.process(*(await worker.claim()))
     assert (await client.delete('/cnki/jobs/'+identifier, headers=owner(users[0]))).status_code == 200
@@ -861,6 +869,7 @@ async def test_session_pause_during_metadata_does_not_cache_a_missing_abstract(r
     await drain_managed(worker)
     result = (await client.get('/cnki/jobs/'+created['id'], headers=owner(users[0]))).json()
     assert result['state'] == 'paused' and result['count'] == 2
+    assert result.get('http_status') is None and '403' not in result['detail']
     async with sessions() as db:
         rows = (await db.scalars(select(CnkiPaper))).all()
         assert not any(row.metadata_json.get('metadata_attempted') for row in rows)
@@ -891,6 +900,27 @@ async def test_browser_navigation_reports_http_403(monkeypatch,tmp_path):
     monkeypatch.setattr(cnki_browser,'command',command)
     with pytest.raises(cnki_browser.CollectionError,match='access_denied'):
         await cnki_browser.Browser(tmp_path).navigate({'webSocketDebuggerUrl':'unused'},cnki_browser.SEARCH_URL)
+
+
+@pytest.mark.parametrize("status", [200, 403])
+async def test_navigation_only_attributes_403_to_new_document(monkeypatch, tmp_path, status):
+    from app.services import cnki_browser
+    replies = [{'result':{'value':1}}, {},
+               {'result':{'value':{'host':'chromewebdata','error':'HTTP ERROR 403','ready':'complete','origin':1}}},
+               {'result':{'value':{'host':'kns.cnki.net','status':status,'ready':'complete','origin':2}}}]
+    async def command(*args, **kwargs):
+        return replies.pop(0)
+    monkeypatch.setattr(cnki_browser, 'command', command)
+    browser = cnki_browser.Browser(tmp_path)
+    navigate = browser.navigate({'webSocketDebuggerUrl':'unused'},cnki_browser.SEARCH_URL)
+    if status == 403:
+        with pytest.raises(cnki_browser.CollectionError, match='access_denied') as caught:
+            await navigate
+        assert (caught.value.http_status, caught.value.endpoint) == (403, '/kns8s/search')
+    else:
+        await navigate
+        assert not browser.denied
+    assert not replies
 
 
 def test_thesis_subtitle_requires_same_author_and_year():
@@ -1057,6 +1087,146 @@ async def test_closed_denied_tab_can_be_reopened_without_network_until_explicit_
     assert browser.tab['id'] == 'replacement' and browser.denied and not calls
     await browser.recover_session()
     assert calls == [(browser.tab, HOME_URL)] and not browser.denied
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_exited_browser_retries_startup_once_for_both_lanes(monkeypatch, tmp_path, recovers):
+    from types import SimpleNamespace
+    from app.services import cnki_browser
+
+    user = str(uuid4())
+    launches, visits = [], []
+    async def launch(*args, **kwargs):
+        launches.append(args)
+        if len(launches) == 1 or not recovers:
+            return SimpleNamespace(returncode=0)
+        (tmp_path/user/'DevToolsActivePort').write_text('12345\n/devtools/browser/fake\n')
+        return SimpleNamespace(returncode=None)
+    class LocalClient:
+        async def get(self, path):
+            if path == '/json/version':
+                return httpx.Response(200, json={'webSocketDebuggerUrl': 'ws://127.0.0.1:12345/browser'})
+            return httpx.Response(200, json=[{'id':'initial', 'url':'about:blank', 'type':'page'}])
+    async def visit(tab, url):
+        visits.append(url)
+    browser = cnki_browser.Browser(tmp_path)
+    monkeypatch.setattr(browser, 'navigate', visit)
+    monkeypatch.setattr(cnki_browser, 'executable', lambda: 'test-browser')
+    monkeypatch.setattr(cnki_browser, 'headless', lambda: True)
+    monkeypatch.setattr(cnki_browser.settings, 'cnki_browser_virtual_display', False)
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', launch)
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: LocalClient())
+    if recovers:
+        await browser.lane(0).ensure(user)
+        assert visits == [cnki_browser.HOME_URL]
+    else:
+        for slot in (0,1,0):
+            with pytest.raises(cnki_browser.CollectionError, match='browser_start_failed'):
+                await browser.lane(slot).ensure(user)
+        assert not visits
+    assert len(launches) == 2 and launches[0] == launches[1]
+
+
+@pytest.mark.parametrize('captcha', [True, False])
+async def test_second_tab_shares_home_session_and_respects_first_challenge(monkeypatch, tmp_path, captcha):
+    from types import SimpleNamespace
+    from app.services import cnki_browser
+    browser = cnki_browser.Browser(tmp_path)
+    browser.user_id = str(uuid4())
+    browser.process = SimpleNamespace(returncode=None)
+    browser.tab = {'id':'first'}
+    calls = []
+    class Client:
+        async def get(self, path):
+            return httpx.Response(200, json=[browser.tab])
+    browser.client = Client()
+    async def state(action, *, tab):
+        assert action == 'state' and tab == browser.tab
+        return {'captcha':captcha}
+    async def new_tab():
+        calls.append('created')
+        return {'id':'second'}
+    async def navigate(tab, url):
+        calls.append(url)
+    monkeypatch.setattr(browser, 'execute', state)
+    monkeypatch.setattr(browser, 'new_tab', new_tab)
+    monkeypatch.setattr(browser, 'navigate', navigate)
+    second = browser.lane(1)
+    if captcha:
+        with pytest.raises(cnki_browser.CollectionError, match='waiting_for_verification'):
+            await second.ensure(browser.user_id)
+        assert not calls
+    else:
+        await second.ensure(browser.user_id)
+        assert second.tab['id'] == 'second' and calls == ['created']
+
+
+@pytest.mark.parametrize('slot', [0, 1])
+async def test_browser_retries_transient_local_disconnect_without_replacing_tabs(monkeypatch, tmp_path, slot):
+    from types import SimpleNamespace
+    from app.services import cnki_browser
+
+    calls = []
+    class Client:
+        async def get(self, path):
+            calls.append(path)
+            if len(calls) == 1 + slot:
+                raise httpx.ConnectError('local endpoint not ready')
+            return httpx.Response(200, json=[{'id': 'first'}, {'id': 'second'}])
+
+    browser = cnki_browser.Browser(tmp_path)
+    browser.user_id = str(uuid4())
+    browser.process = SimpleNamespace(returncode=None)
+    browser.client = Client()
+    browser.tab = {'id': 'first'}
+    browser.lanes[1] = {'id': 'second'}
+    lane = browser.lane(slot)
+    await lane.ensure(browser.user_id)
+    assert lane.tab['id'] == ('first', 'second')[slot]
+    assert calls == ['/json/list'] * (2 + slot)
+
+
+@pytest.mark.parametrize('status', [200, 403])
+async def test_local_control_failure_is_not_cnki_denial(tmp_path, caplog, status):
+    from types import SimpleNamespace
+    from app.services import cnki_browser
+    class Client:
+        async def get(self, path):
+            return httpx.Response(status, json={'error':'do not log private response'})
+    caplog.set_level('INFO', logger=cnki_browser.__name__)
+    browser = cnki_browser.Browser(tmp_path)
+    browser.user_id = str(uuid4())
+    browser.process = SimpleNamespace(returncode=None)
+    browser.client = Client()
+    browser.tab = {'id':'first'}
+    with pytest.raises(cnki_browser.CollectionError, match='browser_connect_failed') as caught:
+        await browser.ensure(browser.user_id)
+    assert caught.value.http_status is None and not browser.denied
+    assert '/json/list' in caplog.text and 'private response' not in caplog.text
+    if status == 403:
+        assert 'local_status=403' in caplog.text
+
+
+async def test_dropped_status_read_reconnects_but_dropped_click_is_never_replayed(monkeypatch, tmp_path):
+    from app.services import cnki_browser
+    from websockets.exceptions import ConnectionClosedError
+    reads, clicks = [], []
+    async def command(*args, **kwargs):
+        reads.append(kwargs['expression'])
+        if len(reads) == 1:
+            raise ConnectionClosedError(None, None)
+        return {'result': {'value': {'captcha': False, 'activation': {'x':1,'y':1}}}}
+    async def activate(*args):
+        clicks.append(True)
+        raise ConnectionClosedError(None, None)
+    monkeypatch.setattr(cnki_browser, 'command', command)
+    monkeypatch.setattr(cnki_browser, 'activate_control', activate)
+    browser = cnki_browser.Browser(tmp_path)
+    browser.tab = {'webSocketDebuggerUrl':'unused'}
+    assert not (await browser.execute('state'))['captcha']
+    with pytest.raises(ConnectionClosedError):
+        await browser.execute('search', {'query':'模拟课题'})
+    assert len(clicks) == 1
 
 
 async def test_closed_tab_recovers_without_restarting_verified_browser(monkeypatch, tmp_path):
@@ -1496,6 +1666,138 @@ async def test_collector_runs_two_lanes_together_and_cleans_up_on_stop(rig,monke
     finally:
         await worker.stop()
     assert closed==[True]
+
+
+@pytest.mark.parametrize("profile,remote,hidden,expected", [
+    ("personal", False, False, True),
+    ("personal", False, True, False),
+    ("personal", True, False, False),
+    ("org", False, False, False),
+])
+def test_only_an_interactive_local_browser_can_wait_for_retry(
+    tmp_path, monkeypatch, profile, remote, hidden, expected,
+):
+    from types import SimpleNamespace
+    from app.config import settings
+    from app.services.cnki_browser import Browser
+
+    monkeypatch.setattr(settings, "profile", profile)
+    monkeypatch.setattr(settings, "remote_runtime_token", "test" if remote else "")
+    monkeypatch.setattr(settings, "cnki_browser_headless", hidden)
+    monkeypatch.setattr(settings, "cnki_browser_virtual_display", False)
+    browser = Browser(tmp_path)
+    browser.process = SimpleNamespace(returncode=None)
+    browser.ws = "ws://127.0.0.1:1234"
+    browser.tab = {"id": "active"}
+    assert browser.can_wait_for_retry is expected
+    browser.process.returncode = 0
+    assert not browser.can_wait_for_retry
+
+
+@pytest.mark.parametrize("retry", [True, False])
+async def test_desktop_connection_loss_keeps_partial_results_and_allows_short_retry(rig, monkeypatch, tmp_path, retry):
+    from app.services import cnki_worker
+    client, sessions, users = rig
+    monkeypatch.setattr(cnki_worker, 'the_data_root', lambda: tmp_path)
+    monkeypatch.setattr(cnki_worker, 'RETRY_WINDOW_SECONDS', 5 if retry else .08)
+    jobs = {}
+    for kind in ('journal', 'thesis'):
+        r = await client.post('/cnki/jobs', headers=owner(users[0]), json={
+            'query':'测试课题', 'limit':200, 'document_kind':kind})
+        jobs[kind] = r.json()['id']
+    calls, closed = [], []
+    idle = asyncio.Event()
+    class Browser(ManagedBrowser):
+        @property
+        def can_wait_for_retry(self):
+            idle.set()
+            return True
+        def lane(self, slot):
+            return self
+        async def close(self):
+            closed.append(True)
+        async def search(self, *args, document_kind, **kwargs):
+            calls.append(document_kind)
+            if document_kind == 'journal' and calls.count('journal') == 1:
+                raise httpx.ConnectError('disconnected from browser')
+            rows = [paper(title=f'中文研究 {document_kind} {i}', metadata_attempted=True, abstract='摘要',
+                          document_type='硕士' if document_kind=='thesis' else '期刊')
+                    for i in range(11 if document_kind=='thesis' else 1)]
+            return dict(page=1, rows=rows, total=len(rows), hasNext=False)
+    async def status(kind):
+        return (await client.get('/cnki/jobs/'+jobs[kind], headers=owner(users[0]))).json()
+    worker = cnki_worker.Collector(sessions, Browser())
+    monkeypatch.setattr(cnki_worker.cnki_collector, "start", worker.start)
+    worker.start(*jobs.values())
+    try:
+        # Either category can finish first. Observe the decision to retain
+        # the window only after both independent reports have been committed.
+        await asyncio.wait_for(idle.wait(), 4)
+        assert (await status('thesis'))['state'] == 'completed'
+        assert (await status('thesis'))['count'] == 11
+        journal = await status('journal')
+        assert journal['state'] == 'error' and '浏览器' in journal['detail']
+        assert '403' not in journal['detail'] and journal['http_status'] is None
+        if retry:
+            assert not closed
+            await client.post('/cnki/jobs/'+jobs['journal']+'/retry', headers=owner(users[0]))
+        if worker.task:
+            await asyncio.wait_for(worker.task, 4)
+        assert closed == [True]
+        assert calls.count('thesis') == 1 and calls.count('journal') == 1 + int(retry)
+        assert (await status('journal'))['count'] == int(retry)
+    finally:
+        await worker.stop()
+
+
+async def test_retry_of_one_kind_cannot_close_sibling_verification_window(rig, monkeypatch, tmp_path):
+    from app.services import cnki_worker
+    from app.services.cnki_browser import CollectionError
+    from websockets.exceptions import ConnectionClosedError
+    client, sessions, users = rig
+    monkeypatch.setattr(cnki_worker, 'the_data_root', lambda: tmp_path)
+    monkeypatch.setattr(cnki_worker, 'RETRY_WINDOW_SECONDS', .05)
+    jobs = {}
+    search_id = str(uuid4())
+    for kind in ('journal', 'thesis', 'conference', 'other', 'book'):
+        response = await client.post('/cnki/jobs', headers=owner(users[0]), json={
+            'query':'测试课题', 'search_id':search_id, 'document_kind':kind})
+        jobs[kind] = response.json()['id']
+    calls = []
+    class Browser(ManagedBrowser):
+        can_wait_for_retry = True
+        def lane(self, slot):
+            return self
+        async def recover_session(self):
+            pass
+        async def search(self, *args, document_kind, **kwargs):
+            calls.append(document_kind)
+            if document_kind == 'journal':
+                if calls.count('journal') == 1:
+                    raise CollectionError('browser_start_failed')
+                raise httpx.ConnectError('lost local socket')
+            if document_kind == 'thesis':
+                raise ConnectionClosedError(None, None)
+            raise CollectionError('waiting_for_verification')
+    browser = Browser()
+    worker = cnki_worker.Collector(sessions, browser)
+    monkeypatch.setattr(cnki_worker.cnki_collector, 'start', worker.start)
+    try:
+        worker.start(*jobs.values())
+        await asyncio.wait_for(worker.task, 5)
+        assert browser.closes == 0
+        for kind, identifier in jobs.items():
+            view = (await client.get('/cnki/jobs/'+identifier, headers=owner(users[0]))).json()
+            assert view['error_code'] == {'journal':'browser_start_failed','thesis':'browser_disconnected'}.get(
+                kind, 'waiting_for_verification')
+            assert view['http_status'] is None and '403' not in view['detail']
+        await client.post('/cnki/jobs/'+jobs['journal']+'/retry', headers=owner(users[0]))
+        await asyncio.wait_for(worker.task, 5)
+        assert len(calls) == 6 and calls[-1] == 'journal'
+        assert browser.closes == 0
+    finally:
+        await worker.stop()
+    assert browser.closes == 1
 
 
 async def test_manual_session_reset_is_owned_coalesced_and_preserves_indexes(rig, tmp_path):

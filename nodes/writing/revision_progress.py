@@ -9,18 +9,19 @@ import hashlib
 import json
 from pathlib import Path
 
-from core import read_progress, supervision
+from core import read_progress, supervision, work_progress
 from core.llm import framework_notice
 from core.secrets import is_sensitive_path
 from core.side_effect_contract import promised_read_only
 from core.tool_call_cache import cached_receipt
 from shared.lib.external_content import frame_payload
 
+from . import revision_evidence as evidence
 from .tools.w_claims import _mask_comments
 from .tools.w_common import paper_dir, worktree_root
 from .tools.w_project import project_spec, project_tex_sources
 
-_KEY = "writing_revision_progress"
+_KEY = work_progress.REVISION_KEY
 # Two separate windows allow a changed strategy after the first intervention.
 _WINDOW = 9
 _REPEAT_THRESHOLD = 6
@@ -45,18 +46,20 @@ def _assignment(state):
     items = [r for r in current.get("revision_items") or [] if isinstance(r, dict)]
     action = current.get("revision_action") or {}
     if not items and isinstance(action, dict):
-        items = [{"location": k, "check": "核对原意见与对应证据，修订或说明反驳依据"}
-                 for k in action.get("concern_ids") or [] if isinstance(k, str)]
+        items = [
+            {"location": k, "concern_ids": [k], "check": "核对原意见与对应证据，修订或说明反驳依据"}
+            for k in action.get("concern_ids") or []
+            if isinstance(k, str)
+        ]
     target = current.get("edit_target") or plan.get("edit_target")
     if not (items or target or action or delta or current.get("rewrite_spec")
             or current.get("mode") == "revise" or scope == "focused_edit"
             or stage in {"author_revision", "final_repair", "layout_revision"}):
         return None
-    # Each stage, new delegation or intervening human direction gets its own
-    # observation window. Re-entering an existing checkpoint does not.
-    identity = [state.run_id, segment, current, state.hook_state.get("_supervision_user_version"),
-                state.hook_state.get("_user_utterances")]
-    return _digest(json.dumps(identity, sort_keys=True, default=str)), items, target
+    # Only a new assignment or stage changes the identity of its evidence.
+    # Separate user directions reset observation windows, not file history.
+    identity = [state.run_id, segment, current]
+    return identity, items, target
 
 
 def _target(state, spec, name):
@@ -151,32 +154,58 @@ def begin(ctx):
         state.hook_state.pop(_KEY, None)
         state.hook_state.pop("_refocus_after_stall", None)
         return
-    identity, items, target = assignment
+    scope, items, target = assignment
+    identity = _digest(json.dumps(scope, sort_keys=True, default=str))
+    direction = [state.hook_state.get("_supervision_user_version"),
+                 state.hook_state.get("_user_utterances")]
     ledger = state.hook_state.get(_KEY, {})
+    if ledger and "direction" not in ledger:
+        # Before separate direction tracking, the checkpoint used a combined digest.
+        legacy = _digest(json.dumps([*scope, *direction], sort_keys=True, default=str))
+        if ledger.get("identity") == legacy:
+            ledger["identity"] = identity
     if ledger.get("identity") != identity:
         state.hook_state.pop("_refocus_after_stall", None)
         ledger = {"identity": identity, "anchors": {}, "window": [], "rounds": 0,
                   "intervened": False, "matched": [], "seen": [], "best_matches": 0}
         current, _ = _observe(state, ledger, items, target)
         ledger["seen"] = list(current.values())
+        ledger["versions"] = current
         state.hook_state[_KEY] = ledger
     elif ledger["matched"]:
         # Revalidate after external changes and checkpoint restore.
         _, ledger["matched"] = _observe(state, ledger, items, target, recheck=True)
-    if not items and not ledger["rounds"]:
+    direction = _digest(json.dumps(direction, sort_keys=True, default=str))
+    if ledger.get("direction", direction) != direction:
+        ledger.update(rounds=0, window=[], intervened=False)
+        state.hook_state.pop("_refocus_after_stall", None)
+    ledger["direction"] = direction
+    evidence.initialise(ledger, items)
+    evidence.revalidate(state, ledger)
+    if not items and not ledger["rounds"] and not ledger.get("changes"):
         return
-    pending = [i for i in range(1, len(items) + 1) if i not in ledger["matched"]]
+    key, pending, active = evidence.navigation(ledger)
+    ledger["focus"] = key
+    ledger["focus_paths"] = [
+        item[field] for i in (ledger["issues"][key]["groups"] if key else [])
+        for item in [items[i-1]] for field in ("source", "path")
+        if isinstance(item.get(field), str)
+    ]
     focus = [{"index": i, **{k: items[i-1][k][:240] for k in ("location", "path", "source", "check")
-                              if isinstance(items[i-1].get(k), str)}} for i in pending[:3]]
+                              if isinstance(items[i-1].get(k), str)}} for i in active[:3]]
     # Preserve the way back to large checklists, not a copy of their text.
     # A named snapshot remains visible when earlier tool calls are archived.
     cursors = [{"file": name, **cursor} for name, ref in ledger.get("source_pages", [])
                if (cursor := read_progress.source_cursor(state, ref))]
-    data = {"item_count": len(items), "literal_matches": ledger["matched"],
+    data = {"revision": evidence.snapshot(ledger, key),
+            "summary": state.hook_state.get("_summary_coverage"),
+            "item_count": len(items), "literal_matches": ledger["matched"],
             "unverified_count": len(pending), "unverified_examples": focus,
             "last_source_change_turn": ledger.get("changed_at"),
             "last_receipt": ledger.get("last_receipt")}
-    message = ("返修定位。逐字匹配只代表当前源码的局部变化。"
+    message = ("返修定位。依照 focus 逐项核实，记录证据时用 record_revision_check。"
+               "作者核对与独立审稿分别记录。"
+               "逐字匹配只代表当前源码的局部变化。"
                "其余项需独立核实，已反驳或已处理的意见无需重复修改。")
     if cursors:
         data["historical_source_pages"] = cursors
@@ -197,6 +226,14 @@ def _milestones(records):
         value = record.get("result")
         if not isinstance(value, dict) or value.get("status") != "success":
             continue
+        if record["name"] == "record_revision_check" and value.get("outcome") in evidence.CLOSED:
+            yield "author_check", json.dumps([value["issue"], value["proof"]], sort_keys=True)
+        if (
+            record["name"] == "render_manuscript"
+            and value.get("pdf_sha256")
+            and value.get("source_revision")
+        ):
+            yield "compiled_revision", value["source_revision"]
         if record["name"] == "submit_manuscript":
             artifact = value.get("artifact") or {}
             revision = value.get("content_revision")
@@ -218,7 +255,9 @@ async def observe(ctx):
     if not ledger:
         return
     assignment = _assignment(state)
-    if not assignment or ledger["identity"] != assignment[0]:
+    if not assignment or ledger["identity"] != _digest(
+        json.dumps(assignment[0], sort_keys=True, default=str)
+    ):
         return
     _, items, target = assignment
     records = ctx.tool_call_records
@@ -234,6 +273,7 @@ async def observe(ctx):
             pages[:] = [p for p in pages if p[1] != ref]
             pages.insert(0, [Path(value["path"]).name[:160], ref])
             del pages[3:]
+    evidence.observe_receipts(state, ledger, records, ctx.turn)
     received = []
     for kind, identifier in _milestones(records):
         key = _digest(f"{kind}:{identifier}")
@@ -252,9 +292,17 @@ async def observe(ctx):
                  and r["result"].get("replacements_made") != 0}
         changed = any(path in paths and digest not in ledger["seen"]
                       for path, digest in current.items())
-        exact_task = bool(items) and all(_literal(item) for item in items)
+        literal_groups = {i for i, item in enumerate(items, 1) if _literal(item)}
+        exact_task = bool(items) and len(literal_groups) == len(items)
         advanced = changed and (not exact_task or len(matched) > ledger["best_matches"])
         ledger["matched"] = matched
+        changed_paths = {p for p in paths if p in current and
+                         current[p] != ledger.get("versions", {}).get(p)}
+        ledger["versions"] = current
+        evidence.revalidate(state, ledger)
+        evidence.observe_changes(
+            state, ledger, items, current, changed_paths, ctx.turn, literal_groups=literal_groups
+        )
         if changed:
             ledger["seen"].extend(d for d in current.values() if d not in ledger["seen"])
         if advanced:
@@ -267,9 +315,24 @@ async def observe(ctx):
             return
     if received:
         return
-    reads, repeats = read_progress.read_counts(state, records, ctx.delivered_reads)
+    # Reopening archived evidence is normal after a change or a refocus.
+    # Once a full review interval has passed, measure novelty over the
+    # assignment instead of treating each compaction as a fresh start.
+    since_review = ledger["rounds"]
+    if ledger["intervened"]:
+        since_review -= ledger.get("refocused_at", 0)
+    reads, repeats = read_progress.read_counts(
+        state, records, ctx.delivered_reads, include_archived=since_review >= _REVIEW_AFTER,
+    )
     if not reads:
         return
+    ledger["read_stats"] = {"reads": reads, "repeats": repeats, "turn": ctx.turn}
+    state.append_transcript(
+        "revision_reads",
+        **ledger["read_stats"],
+        new_reads=reads - repeats,
+        include_archived=since_review >= _REVIEW_AFTER,
+    )
     ledger["rounds"] += 1
     window = ledger["window"]
     window.append(repeats * 2 > reads)
@@ -277,28 +340,27 @@ async def observe(ctx):
     repeated = len(window) == _WINDOW and sum(window) >= _REPEAT_THRESHOLD
     if not repeated and (ledger["rounds"] != _REVIEW_AFTER or ledger["intervened"]):
         return
-    pending = [i for i in range(1, len(items) + 1) if i not in ledger["matched"]]
-    fact = {"read_rounds_since_change": ledger["rounds"], "recent_read_rounds": len(window),
-            "mostly_repeated_rounds": sum(window), "literal_matches": ledger["matched"],
+    key, pending, _ = evidence.navigation(ledger)
+    fact = {**work_progress.revision_report(state), "literal_matches": ledger["matched"],
             "unverified_count": len(pending), "unverified_indices": pending[:12],
-            "items": len(items), "last_source_change_turn": ledger.get("changed_at"),
-            "last_receipt": ledger.get("last_receipt")}
+            "items": len(items)}
     state.append_transcript("revision_progress_review", turn=ctx.turn, **fact)
     if not repeated:
         # New evidence can be necessary for a rebuttal. Keep it in view.
         return
+    objective = f"优先核对 {key}。" if key else ""
     if ledger["intervened"]:
         detail = (f"共 {len(items)} 项，逐字匹配 {len(ledger['matched'])} 项。"
                   f"需另行核实的序号（最多列出 12 项）为 {pending[:12]}。" if items else "")
         text = ("返修未完成。收窄范围后仍反复读取同一批材料，未观察到新的返修进展。"
-                + detail + "已保留现有修改。请核对未决意见，"
+                + objective + detail + "已保留现有修改。请核对未决意见，"
                 "补充具体证据位置或收窄为一项可核验的修改。")
         state.hook_state.setdefault("_loop_terminal", dict(
             status="failed", requested_by=_KEY, reason=text, final_text=text))
         return
-    ledger["intervened"] = True
+    ledger.update(intervened=True, refocused_at=ledger["rounds"])
     window.clear()
     state.hook_state["_refocus_after_stall"] = True
     await supervision.notify(state, source="revision_progress", deliver_notice=True, fact={
-        **fact, "question": ("反复读取已见材料，未观察到新的返修进展。"
+        **fact, "question": (objective + "反复读取已见材料，未观察到新的返修进展。"
                               "请指明优先核对的一条意见及依据，或判断是否缺失证据。")})

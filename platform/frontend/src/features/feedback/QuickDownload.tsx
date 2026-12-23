@@ -10,6 +10,9 @@ import { useT } from "@/shared/i18n";
 import type { MessageWindow } from "../sessions/lib/message-window";
 import type { ResearchSession } from "../sessions/types";
 import { quickReport, type ExportAttempt } from "./quick-report";
+import { canonicalRunEventRegistry } from "../execution/lib/run-event-registry";
+import type { EventReadFailure } from "../execution/lib/run-event-recovery";
+import type { ExecutionEvent } from "../execution/lib/execution-event";
 
 type Document = { text: string; name: string };
 const useReport = create<{ file?: Document }>(() => ({}));
@@ -31,11 +34,21 @@ function snapshot(cache: QueryClient, project?: string, session?: string, versio
       elapsed: failure?.elapsed ?? success?.elapsed ?? Math.max(0, now - state.submittedAt),
     });
   }
+  const detail = project && session ? cache.getQueryData<ResearchSession>(qk.session(project, session)) : undefined;
+  const runId = detail?.execution?.runId;
+  const events = session && runId ? cache.getQueryState<ExecutionEvent[]>(qk.runEvents(session, runId)) : undefined;
+  const stream = session && runId ? canonicalRunEventRegistry.snapshot(`${session}:${runId}`) : undefined;
   const report = quickReport({
     project, session, attempts, build: process.env.SCIENCEMATE_BUILD_VERSION,
     agent: navigator.userAgent, online: navigator.onLine,
     version: version || cache.getQueryData<{ version?: string }>(qk.installedVersion())?.version,
-    detail: project && session ? cache.getQueryData<ResearchSession>(qk.session(project, session)) : undefined,
+    detail,
+    reader: session && runId && (events || stream) ? {
+      runId, history: events?.status, stream: stream?.phase,
+      cursor: events?.data?.at(-1)?.sequence, updated: events?.dataUpdatedAt,
+      failures: [cache.getQueryData<EventReadFailure>(qk.runEventFailure(session, runId)),
+        stream?.lastStreamFailure, stream?.lastBackfillFailure],
+    } : undefined,
     messages: project && session ? cache.getQueryData<MessageWindow>(qk.sessionMessages(project, session))?.items : undefined,
   });
   return { text: JSON.stringify(report, null, 2), name: PRODUCT_NAME + "-diagnostics-" + report.report_id.slice(0, 12) + ".json" };

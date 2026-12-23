@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+from app.services.local_storage import windows_drives
 from app.services.say import SaidToAPerson
 
 
@@ -168,6 +169,7 @@ def list_project_folders(default_parent: Path, path: str | None = None) -> dict:
             "parent": str(current.parent) if current.parent != current else None,
             "directories": directories,
             "roots": roots,
+            "drives": windows_drives(),
             "empty": not entries,
         }
     except (OSError, ValueError) as exc:

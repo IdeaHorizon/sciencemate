@@ -25,8 +25,8 @@ export type ChildStepSummary = {
   headline?: string;
   /** Secondary live action cue while running (distinct from headline), e.g. active tool. */
   liveAction?: string;
-  /** Highest narration turn observed inside this child dispatch (0 if none). */
-  turnCount: number;
+  /** Turn of the latest narrated update, independent of later tool activity. */
+  lastNarrationTurn: number;
   /** Total tool actions recorded on this child dispatch. */
   actionCount: number;
   /** Distinct non-internal files touched during this child dispatch. */
@@ -38,6 +38,23 @@ export type ChildStepSummary = {
   /** Total child narrations belonging to this dispatch. */
   narrationCount: number;
 };
+
+/** 「N 个操作」：英文按单复数，中文用量词。 */
+export function actionCount(count: number, lang: Language) {
+  return say({ zh: "{count} 个操作", en: "{count} action{s}" }, lang, { count, s: count === 1 ? "" : "s" });
+}
+
+export function childProgressMeta(summary: ChildStepSummary, lang: Language) {
+  const parts: string[] = [];
+  if (summary.lastNarrationTurn > 0) {
+    parts.push(say(
+      { zh: "上次说明在第 {turn} 步", en: "Last update at step {turn}" },
+      lang, { turn: summary.lastNarrationTurn },
+    ));
+  }
+  if (summary.actionCount > 0) parts.push(actionCount(summary.actionCount, lang));
+  return parts;
+}
 
 const CHANGE_VERBS: Record<string, Phrase> = {
   added: { zh: "新建", en: "Created" },
@@ -213,7 +230,7 @@ export function summarizeChildStep(
 ): ChildStepSummary {
   if (!step) {
     return {
-      turnCount: 0,
+      lastNarrationTurn: 0,
       actionCount: 0,
       changedFileCount: 0,
       meaningfulFiles: [],
@@ -226,7 +243,7 @@ export function summarizeChildStep(
     .filter((item) => belongsToChildDispatch(step, item))
     .sort((a, b) => a.sequence - b.sequence);
 
-  const turnCount = childNarrations.reduce((max, item) => (item.turn > max ? item.turn : max), 0);
+  const lastNarrationTurn = childNarrations.at(-1)?.turn ?? 0;
   const { total: changedFileCount, meaningful: meaningfulFiles } = collectChildFiles(step, workspaceChanges);
 
   const milestones: ChildStepMilestone[] = [];
@@ -252,7 +269,7 @@ export function summarizeChildStep(
     return {
       headline,
       liveAction,
-      turnCount,
+      lastNarrationTurn,
       actionCount: step.tools.length,
       changedFileCount,
       meaningfulFiles,
@@ -276,7 +293,7 @@ export function summarizeChildStep(
 
   return {
     headline,
-    turnCount,
+    lastNarrationTurn,
     actionCount: step.tools.length,
     changedFileCount,
     meaningfulFiles,

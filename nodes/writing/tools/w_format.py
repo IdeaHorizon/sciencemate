@@ -69,6 +69,13 @@ def format_context(state, source_manifest=None):
     profile = read_json(paper_dir(state) / "manuscript_format.json")
     if not isinstance(profile, dict):
         profile = {}
+    # Do not present another entry's layout as this paper's. A target recorded
+    # before any project was selected remains a request, not a previous layout.
+    bound = profile.get("manuscript_project")
+    if isinstance(bound, dict) and bound.get("mode") == "native":
+        current = project_spec(state)
+        if any(bound.get(k) != current[k] for k in ("working_root", "main_tex")):
+            profile = {}
     profile.pop("resource_comparison", None)  # A previous observation cannot describe new inputs.
     if source_manifest is None:
         return profile
@@ -76,7 +83,7 @@ def format_context(state, source_manifest=None):
     family = profile.get("format_id")
     basis = "selected_format"
     if not family or family == "generic":
-        family = _target_family(venue if isinstance(venue, str) else "")
+        family = _target_family(venue if isinstance(venue, str) else "") or "generic"
         basis = "recorded_venue"
     if family == "generic":
         # An imported project can use a publisher's files without installing a
@@ -128,24 +135,32 @@ def is_verified_format_asset(state, path, raw=None):
         path.read_bytes() if raw is None else raw).hexdigest() == installed
 
 
-def _target_family(venue):
-    """Navigation for explicit target names/URLs only, never paper-title similarity."""
-    value = venue.strip().lower()
-    if re.search(r"\btmlr\b", value) or "transactions on machine learning research" in value:
+def _target_family(venue: str) -> str | None:
+    """Recognize explicit names and official hosts, never paper-title fragments."""
+    value = venue.strip().casefold()
+    if value in CATALOG:
+        return value
+    aliases = {
+        "transactions on machine learning research": "tmlr", "elsarticle": "elsevier",
+        "ieeetran": "ieee", "revtex4-2": "revtex", "acmart": "acm",
+        "springer nature": "springer_nature", "plos one": "plos",
+    }
+    if value in aliases:
+        return aliases[value]
+    link = urlparse(value if "://" in value else "//" + value)
+    host = link.hostname or ""
+    section = link.path.strip("/").partition("/")[0]
+    if host in {"www.jmlr.org", "jmlr.org"} and section == "tmlr":
         return "tmlr"
-    if "journals.aps.org" in value:
-        return "revtex"
-    if "ieeeauthorcenter.ieee.org" in value:
-        return "ieee"
-    if "authors.acm.org" in value or "acm.org/publications" in value:
+    domains = {
+        "journals.aps.org": "revtex", "ieeeauthorcenter.ieee.org": "ieee",
+        "authors.acm.org": "acm", "journals.plos.org": "plos",
+        "springernature.com": "springer_nature", "elsevier.com": "elsevier",
+    }
+    if host in {"acm.org", "www.acm.org"} and section == "publications":
         return "acm"
-    if "journals.plos.org" in value:
-        return "plos"
-    if "springernature.com" in value:
-        return "springer_nature"
-    if "elsevier.com" in value:
-        return "elsevier"
-    return "generic"
+    return next((name for domain, name in domains.items()
+                 if host == domain or host.endswith("." + domain)), None)
 
 
 def _rules(rules):
@@ -281,34 +296,99 @@ def _install_assets(family, target):
     return {"source": record, "installed_files": copied}
 
 
-def _entry(family, language, title, authors, stage, anonymous, style, journal_option, section_ids):
-    abstract = r"\input{sections/abstract.tex}"
+def _layout(family, stage, option, columns, article_type):
+    """Resolve explicit requests before creating files. A submission stage isn't a column count."""
+    if columns is not None and (type(columns) is not int or columns not in (1, 2)):
+        raise ValueError("columns must be 1 or 2")
+    if family == "elsevier":
+        if stage == "accepted" and option not in {"1p", "3p", "5p"}:
+            raise ValueError("Confirm the accepted elsarticle layout: 1p, 3p or 5p.")
+        option = option or ("5p" if columns == 2 else "preprint")
+        allowed = {"preprint": (1,), "review": (1,), "1p": (1,), "3p": (1, 2), "5p": (2,)}
+        if option not in allowed:
+            raise ValueError("Select an elsarticle layout: preprint, review, 1p, 3p or 5p. "
+                             "For a different class, supply the actual template.")
+        choices = allowed[option]
+    elif family == "revtex":
+        option = option or "physrev"
+        if stage == "accepted" and columns is None:
+            raise ValueError("Specify the requested REVTeX body columns for the accepted paper.")
+        choices = (1, 2)
+    elif family == "ieee":
+        kind = article_type.strip().casefold()
+        if kind in {"journal", "conference"}:
+            if option and option != kind:
+                raise ValueError("IEEE article type conflicts with the selected class option.")
+            option = kind
+        option = option or "journal"
+        choices = (2, 1)
+    elif family == "acm":
+        if stage == "accepted" and option not in {"sigconf", "acmsmall", "acmlarge", "acmtog"}:
+            raise ValueError("Confirm the ACM layout: sigconf, acmsmall, acmlarge or acmtog.")
+        if stage != "accepted" and option not in {"", "manuscript"}:
+            raise ValueError("For ACM review use manuscript; select final layout at acceptance.")
+        choices = (2,) if option in {"sigconf", "acmtog"} else (1,)
+    else:
+        if option:
+            raise ValueError(f"{family} does not use journal_option; check the selected template.")
+        choices = (1, 2) if family in {"generic", "springer_nature"} else (1,)
+    if columns is not None and columns not in choices:
+        raise ValueError(f"{family} {option} does not support columns={columns}. "
+                         "Check the requested layout or supply the target template.")
+    return option, columns or choices[0]
+
+
+def _entry(
+    family, language, title, authors, stage, anonymous, style, journal_option, section_ids, columns,
+):
+    abstract = ""
+    if "abstract" in section_ids:
+        source = r"\input{sections/abstract.tex}"
+        if family == "springer_nature":
+            abstract = r"\abstract{" + source + "}\n"
+        else:
+            abstract = "\\begin{abstract}\n" + source + "\n\\end{abstract}\n"
     body = "\n".join(r"\input{sections/" + part + ".tex}" for part in section_ids if part != "abstract")
     title_cmd = r"\title{" + _escape(title) + "}\n"
-    author_cmd = "" if not authors else r"\author{" + r" \and ".join(_escape(a) for a in authors) + "}\n"
+    names = [_escape(a) for a in authors]
+    if family in {"revtex", "elsevier", "springer_nature", "acm"}:
+        author_cmd = "".join(r"\author{" + name + "}\n" for name in names)
+    else:
+        separator = ", " if family == "ieee" and journal_option == "journal" else r" \and "
+        author_cmd = r"\author{" + separator.join(names) + "}\n" if names else ""
     common = "\\usepackage{amsmath,amssymb,graphicx,booktabs}\n"
     bib = r"\bibliographystyle{" + style + "}\n\\bibliography{refs}\n"
-    start = title_cmd + author_cmd + "\\begin{document}\n\\maketitle\n\\begin{abstract}\n" + abstract + "\n\\end{abstract}\n\\suppressfloats[t]\n"
+    metadata = title_cmd + author_cmd
+    begin = "\\begin{document}\n"
+    make = "\\maketitle\n"
+    floats = "\\suppressfloats[t]\n"
+    start = metadata + begin + make + abstract + floats
     end = body + "\n" + bib + "\\end{document}\n"
     if family == "generic":
-        cls = r"\documentclass[11pt,a4paper]{article}" if language == "en" else r"\documentclass[scheme=chinese,11pt,a4paper]{ctexart}"
+        opts = "11pt,a4paper" + (",twocolumn" if columns == 2 else "")
+        cls = (r"\documentclass[" + opts + "]{article}" if language == "en" else
+               r"\documentclass[scheme=chinese," + opts + "]{ctexart}")
         pre = cls + "\n\\usepackage[margin=25mm]{geometry}\n\\usepackage{fontspec}\n\\usepackage[numbers,sort&compress]{natbib}\n" + common + "\\usepackage[hidelinks]{hyperref}\n"
-        return pre + title_cmd + author_cmd + "\\date{}\n" + start[len(title_cmd + author_cmd):] + end
+        return pre + metadata + "\\date{}\n" + begin + make + abstract + floats + end
     if family == "revtex":
         if journal_option not in {"prb", "pra", "prc", "prd", "pre", "prl", "prx", "prr", "rmp", "physrev"}:
             raise ValueError("Choose a supported explicit APS journal option")
         # REVTeX initializes front matter at begin{document}; a title declared
         # before that point silently disappears despite successful compilation.
-        front = "\\begin{document}\n" + title_cmd + author_cmd + "\\begin{abstract}\n" + abstract + "\n\\end{abstract}\n\\maketitle\n\\suppressfloats[t]\n"
-        return r"\documentclass[aps," + journal_option + ",preprint]{revtex4-2}\n" + common + "\\usepackage[hidelinks]{hyperref}\n" + front + end
+        front = begin + metadata + abstract + make + floats
+        layout = "reprint,twocolumn" if columns == 2 else "preprint"
+        if stage == "accepted" and columns == 1:
+            layout = "reprint,onecolumn"
+        cls = r"\documentclass[aps," + journal_option + "," + layout + "]{revtex4-2}\n"
+        return cls + common + "\\usepackage[hidelinks]{hyperref}\n" + front + end
     if family == "ieee":
         if journal_option not in {"journal", "conference"}:
             raise ValueError("IEEE option must be journal or conference")
-        return r"\documentclass[" + journal_option + "]{IEEEtran}\n" + common + "\\usepackage{cite}\n\\usepackage[hidelinks]{hyperref}\n" + start + end
+        opts = journal_option + (",onecolumn" if columns == 1 else "")
+        return (r"\documentclass[" + opts + "]{IEEEtran}\n" + common
+                + "\\usepackage{cite}\n\\usepackage[hidelinks]{hyperref}\n" + start + end)
     if family == "acm":
         if stage == "accepted":
-            if journal_option not in {"sigconf", "acmsmall", "acmlarge", "acmtog"}:
-                raise ValueError("ACM accepted layout needs its actual journal_option: sigconf/acmsmall/acmlarge/acmtog")
             opts = journal_option
         else:
             opts = "manuscript,review" if stage in {"initial", "revision"} else "manuscript"
@@ -316,33 +396,49 @@ def _entry(family, language, title, authors, stage, anonymous, style, journal_op
             opts += ",anonymous"
         # acmart owns its math fonts; amssymb after newtxmath redefines Bbbk.
         acm_packages = "\\usepackage{amsmath,graphicx,booktabs}\n"
-        return r"\documentclass[" + opts + "]{acmart}\n\\setcopyright{none}\n\\settopmatter{printacmref=false}\n" + acm_packages + start.replace("\\maketitle\n", "").replace("\\end{abstract}\n", "\\end{abstract}\n\\maketitle\n") + end
+        cls = (r"\documentclass[" + opts + "]{acmart}\n\\setcopyright{none}\n"
+               "\\settopmatter{printacmref=false}\n")
+        return cls + acm_packages + metadata + begin + abstract + make + floats + end
     if family == "springer_nature":
-        pre = r"\documentclass[pdflatex," + style + "]{sn-jnl}\n" + common
+        opts = "pdflatex,iicol," if columns == 2 else "pdflatex,"
+        pre = r"\documentclass[" + opts + style + "]{sn-jnl}\n" + common
         # sn-jnl owns bibstyle through its class option; a second command makes
         # BibTeX fail even if both names are identical.
-        return pre + title_cmd + author_cmd + r"\abstract{" + abstract + "}\n\\begin{document}\n\\maketitle\n" + end.replace(r"\bibliographystyle{" + style + "}\n", "")
+        return pre + metadata + abstract + begin + make + end.replace(
+            r"\bibliographystyle{" + style + "}\n", "")
     if family == "elsevier":
-        # elsarticle selects T1. Use scalable Latin Modern in our preprint,
-        # so text remains searchable even on TeX installs without CM-Super.
-        pre = "\\documentclass[preprint,12pt]{elsarticle}\n\\usepackage{lmodern}\n" + common
-        return pre + "\\begin{document}\n\\begin{frontmatter}\n" + title_cmd + author_cmd + "\\begin{abstract}\n" + abstract + "\n\\end{abstract}\n\\end{frontmatter}\n\\suppressfloats[t]\n" + end
+        if journal_option in {"preprint", "review"}:
+            opts = journal_option + ",12pt"
+        else:
+            opts = "final," + journal_option + (",twocolumn" if columns == 2 else "")
+        if style == "elsarticle-harv":
+            opts += ",authoryear"
+        pre = r"\documentclass[" + opts + "]{elsarticle}\n\\usepackage{lmodern}\n" + common
+        front = "\\begin{frontmatter}\n" + metadata + abstract + "\\end{frontmatter}\n"
+        return pre + begin + front + floats + end
     if family == "plos":
         source = next((ASSETS / family).rglob("plos_latex_template.tex")).read_text()
         # Reuse the official preamble, not the sample research/authors/references.
         pre = source[source.index(r"\documentclass"):source.index(r"\begin{document}")]
-        return pre + common + title_cmd + author_cmd + "\\date{}\n" + start[len(title_cmd + author_cmd):] + end.replace(r"\bibliographystyle{" + style + "}\n", "")
+        front = metadata + "\\date{}\n" + begin + make + abstract + floats
+        return pre + common + front + end.replace(r"\bibliographystyle{" + style + "}\n", "")
     if family == "tmlr":
         option = "[accepted]" if stage == "accepted" else ""
-        return "\\documentclass[10pt]{article}\n\\usepackage" + option + "{tmlr}\n" + common + start.replace("\\maketitle\n", "\\maketitle\n") + end
+        cls = "\\documentclass[10pt]{article}\n\\usepackage" + option + "{tmlr}\n"
+        return cls + common + start + end
     raise ValueError("Unsupported bundled format")
 
 
 async def _prepare_manuscript_format(state, format_id="", title="", language="en", stage="working",
         venue="", article_type="", anonymous=None, journal_option="", reference_style="", section_ids=None,
-        destination="formatted-manuscript", conversion=False, authors=None, requirements=None, **_):
+        destination="formatted-manuscript", conversion=False, authors=None, requirements=None,
+        columns=None, **_):
     try:
-        format_id = format_id or _target_family(venue)
+        target_family = _target_family(venue)
+        # An unknown venue is not an explicit choice of the neutral template.
+        requested = format_id or target_family
+        neutral_draft = stage == "working" and requested == "generic"
+        format_id = requested or "generic"
         if format_id not in CATALOG or language not in CATALOG[format_id]["languages"]:
             raise ValueError("Unknown format or unsupported language; inspect list_manuscript_formats")
         if stage not in {"working", "initial", "revision", "accepted"}:
@@ -371,8 +467,21 @@ async def _prepare_manuscript_format(state, format_id="", title="", language="en
         if old_root.exists() and any(p.stat().st_size for p in old_root.rglob("*.tex")) and not conversion:
             return {"status": "existing_project", "manuscript_project": previous,
                     "next": "Keep the existing author source. Select its native entry, or explicitly request a separate conversion destination. Nothing was overwritten."}
-        if _target_family(venue) == "tmlr" and stage in {"initial", "revision", "accepted"} and format_id != "tmlr":
-            return {"status": "needs_selection", "error": "TMLR requires its actual style for submission. Use format_id=tmlr, or retain an explicitly working generic draft without claiming TMLR compliance."}
+        # Resolve the whole selection before creating a directory or installing assets.
+        try:
+            if venue.strip() and not neutral_draft:
+                if target_family and format_id != target_family:
+                    raise ValueError(f"Venue suggests {target_family}, not {format_id}.")
+                if format_id == "generic":
+                    raise ValueError(
+                        "No journal template selected. Check the official instructions or "
+                        "choose a neutral working draft explicitly."
+                    )
+            journal_option, columns = _layout(
+                format_id, stage, journal_option, columns, article_type,
+            )
+        except ValueError as exc:
+            return {"status": "needs_selection", "error": str(exc)}
         target = _import_destination(state, destination)
         if target.exists() and any(target.iterdir()):
             raise ValueError("Destination contains files; author edits are never overwritten")
@@ -382,8 +491,11 @@ async def _prepare_manuscript_format(state, format_id="", title="", language="en
             if anonymous is False or authors:
                 raise ValueError("TMLR submissions require anonymity; accepted mode is separate")
             anonymous = True
-        journal_option = journal_option or ("physrev" if format_id == "revtex" else "journal" if format_id == "ieee" else "")
-        main = _entry(format_id, language, title, authors or [], stage, anonymous, style, journal_option, parts)
+
+        main = _entry(
+            format_id, language, title, authors or [], stage, anonymous, style,
+            journal_option, parts, columns,
+        )
         # Validate upstream resources before creating an author destination.
         if format_id != "generic":
             _asset_rows(format_id)
@@ -391,7 +503,7 @@ async def _prepare_manuscript_format(state, format_id="", title="", language="en
         resource = _install_assets(format_id, target)
         (target / "main.tex").write_text(main)
         sections = ensure_directory(state, target / "sections")
-        for part in set(parts) | {"abstract"}:
+        for part in parts:
             (sections / (part + ".tex")).write_text("")
         (target / "refs.bib").write_text("")
         selected = await _configure_manuscript_project(state, source_path=str(target), main_tex="main.tex",
@@ -400,7 +512,8 @@ async def _prepare_manuscript_format(state, format_id="", title="", language="en
             return selected
         profile = {"schema_version": 1, "format_id": format_id, "venue": venue, "article_type": article_type,
                    "stage": stage, "language": language, "anonymous": anonymous, "journal_option": journal_option,
-                   "reference_style": style, "official_guidance_url": CATALOG[format_id]["source_url"],
+                   "columns": columns, "reference_style": style,
+                   "official_guidance_url": CATALOG[format_id]["source_url"],
                    "resources": resource, "requirements": rules, "manuscript_project": project_spec(state),
                    "previous_project": previous if conversion else None, "compliance": "not_certified",
                    "note": "Actual template resources, not scientific content or journal approval. Confirm target-specific rules and inspect the real final PDF."}
@@ -408,7 +521,11 @@ async def _prepare_manuscript_format(state, format_id="", title="", language="en
         state.append_transcript("writing_format_prepared", format_id=format_id, stage=stage, working_root=selected["working_root"])
         return {"status": "success", "format": profile, "main_path": str(target / "main.tex"),
                 "section_paths": {p: str(sections / (p + ".tex")) for p in parts},
-                "next": "Write a complete argument in these real files. Empty fragments are not a manuscript. Add headings where appropriate; update main.tex when the argument order changes. Use the installed reference style and citation commands, render_manuscript, then inspect the actual final pages. No sample authors/results/references were installed."}
+                "next": (
+                    "直接写入 section_paths，核实一节就保存一节。"
+                    "从回答原问题的比较写起。哪些量由定义和现有数据就能算出，哪些才缺材料？"
+                    "讨论解释差异；结论给出原条件下的判断，不再逐项报数；最后提炼摘要。"
+                    "只交源码用 submit_manuscript(source_only=true)；要 PDF 则核对实页。")}
     except (ValueError, OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
         return {"status": "error", "error": str(exc)}
 
@@ -430,14 +547,23 @@ register_tool(ToolDefinition(name="fetch_manuscript_resource",
     allowed_node_types=["writing"], risk_level="low"), _fetch_manuscript_resource)
 
 register_tool(ToolDefinition(name="prepare_manuscript_format",
-    description="Create and select a fresh native LaTeX working project with complete bundled official class/style/bibliography resources, or preserve existing source. No sample scientific text. Use only for new papers or explicitly requested venue conversion; never for routine polish. Read the exact venue/type/stage requirements with web_fetch. Generic is neutral; Nature-level alone does not select a journal. Existing files are never overwritten.",
+    description=(
+        "For a new paper (even a few sections or source only), call before writing. "
+        "Creates a LaTeX project with bundled class and bibliography resources. Write to "
+        "section_paths, not the paper/ root. For an existing paper or supplied template use "
+        "configure_manuscript_project unless converting to a new venue. Never overwrites edits. "
+        "Check the venue, article type and stage. Generic is neutral; quality is not a venue."),
     parameters_schema={"type": "object", "properties": {
         "format_id": {"type": "string", "enum": list(CATALOG)}, "title": {"type": "string"},
         "language": {"type": "string", "enum": ["en", "zh"]}, "venue": {"type": "string"}, "article_type": {"type": "string"},
         "stage": {"type": "string", "enum": ["working", "initial", "revision", "accepted"]}, "anonymous": {"type": "boolean"},
         "authors": {"type": "array", "items": {"type": "string"},
                     "description": "Author names supplied by the user or identified in the study. Omit unknown names. Use anonymous for blinded review. Missing affiliations and contact details belong in delivery notes unless the user requests a placeholder template."},
-        "journal_option": {"type": "string"},
+        "columns": {"type": "integer", "enum": [1, 2], "description": "Requested body columns."},
+        "journal_option": {"type": "string", "description": (
+            "Elsevier: preprint, review, 1p, 3p or 5p; for double-column use columns=2 "
+            "(5p unless 3p specified). REVTeX: APS journal code; IEEE: journal or conference; "
+            "ACM: final publication option only at acceptance.")},
         "reference_style": {"type": "string"}, "section_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional actual source-fragment order, independent of format. Omit for abstract plus one freely organized body; no mandatory IMRAD chapters."},
         "destination": {"type": "string"}, "conversion": {"type": "boolean"},
         "requirements": {"type": "array", "items": {"type": "object"}, "description": "Optional actual sourced rules: text, kind, source_url, applies_to. Unknowns remain unknown; no mandatory form."}}},

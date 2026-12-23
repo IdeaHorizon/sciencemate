@@ -86,37 +86,38 @@ class DeliveryReconciler:
         except asyncio.CancelledError:
             return
 
-        while True:
-            try:
-                factory = get_session_factory()
-                async with factory() as db:
-                    outcomes = await reconcile_pending_deliveries(db)
-                for outcome in outcomes:
-                    log_outcome(outcome)
-            except asyncio.CancelledError:
-                return
-            except Exception:  # noqa: BLE001 - 一轮失败不终结循环
-                logger.exception("delivery reconciler pass failed")
+        async def deliveries():
+            async with get_session_factory()() as db:
+                outcomes = await reconcile_pending_deliveries(db)
+            for outcome in outcomes:
+                log_outcome(outcome)
 
-            # 被重启打断的 continuous 研究：自动从断点续跑（Layer B）。与交付对账
-            # 同一个节拍、同一个后台任务 —— 都是"DB 里出现了某个终态/僵态，去补做
-            # 那件本该自动发生的事"。判据与幂等全在 restart_resume；这里只点火。
-            try:
-                await recover_stops(get_session_factory())
-                await recover(get_session_factory())
-                resumed = await resume_interrupted_continuous_runs(get_session_factory())
-                if resumed:
-                    logger.info("scheduled recovery reconciliation for %d continuous run(s): %s",
-                                len(resumed), ", ".join(resumed))
-            except asyncio.CancelledError:
-                return
-            except Exception:  # noqa: BLE001 - 一轮失败不终结循环
-                logger.exception("continuous-run auto-resume pass failed")
+        async def recovery():
+            # Process stop/turn intent first. Both persist their reservations
+            # before delivery, and recovery rechecks them at admission. One bad
+            # worker cannot prevent unrelated sessions from being reconciled.
+            for reconcile in (recover_stops, recover, resume_interrupted_continuous_runs):
+                try:
+                    resumed = await reconcile(get_session_factory())
+                    if reconcile is resume_interrupted_continuous_runs and resumed:
+                        logger.info("scheduled recovery for %d continuous run(s): %s",
+                                    len(resumed), ", ".join(resumed))
+                except Exception:
+                    logger.exception("execution reconciliation failed at %s", reconcile)
 
-            try:
+        async def repeat(action):
+            while True:
+                try:
+                    await action()
+                except Exception:
+                    logger.exception("reconciler pass failed at %s", action)
                 await asyncio.sleep(RECONCILE_INTERVAL_SECONDS)
-            except asyncio.CancelledError:
-                return
+
+        # Publishing may wait on a slow repository. Recovery must keep its own
+        # cadence. Only one pass of either kind may be in flight at a time.
+        async with asyncio.TaskGroup() as group:
+            group.create_task(repeat(deliveries))
+            group.create_task(repeat(recovery))
 
 
 delivery_reconciler = DeliveryReconciler()

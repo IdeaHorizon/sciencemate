@@ -729,7 +729,7 @@ _BY_TYPE: tuple[tuple[str, str], ...] = (
 #: 改文案而失效。去猜 provider 的措辞（"concurrency limit exceeded"…）等于给每一家
 #: 上游各维护一份名单，换一家就默认漏过。
 _UPSTREAM_HTTP_RE = re.compile(r"HTTP (\d{3})")
-_RETRYABLE_UPSTREAM_STATUS = {429, 500, 502, 503, 504}
+_RETRYABLE_UPSTREAM_STATUS = {429, *range(500, 600)}
 
 #: 上游**明确拒绝**。和上面那组是两件事，不能并进同一个集合：那组说"上游此刻
 #: 不行，等等再来"，这组说"上游看懂了并且不给"，重发不会改变任何东西。
@@ -737,7 +737,7 @@ _RETRYABLE_UPSTREAM_STATUS = {429, 500, 502, 503, 504}
 #: 2026-08-22 之前这一类**在整条判据链上没有任何归属** —— `_is_transient_upstream`
 #: 返 False，于是 403 和一条 SQLAlchemy 崩溃走同一个兜底。「上游拒绝」和
 #: 「我们认不出这是什么」被当成了一件事，代价是给用户一句反向的行动建议。
-_REJECTED_UPSTREAM_STATUS = {401, 402, 403}
+_REJECTED_UPSTREAM_STATUS = {401, 402, 403, 404}
 
 #: **按内容认**的那条产出路径，写在一处。
 #:
@@ -750,6 +750,28 @@ _BY_UPSTREAM_STATUS: tuple[tuple[frozenset[int], str], ...] = (
     (frozenset(_RETRYABLE_UPSTREAM_STATUS), "upstream_unavailable"),
     (frozenset(_REJECTED_UPSTREAM_STATUS), "upstream_rejected"),
 )
+
+
+# Shared by manual inference tests and failed runs. Never quote the provider body here.
+_MODEL_HTTP_GUIDANCE = {
+    401: {"zh": "API 密钥无效或已过期，请更新密钥。",
+          "en": "Update the invalid or expired API key."},
+    402: {"zh": "模型服务额度不足，请检查账户余额。",
+          "en": "Check the account balance and remaining quota."},
+    403: {"zh": "模型服务拒绝访问，请检查账号权限和模型授权。",
+          "en": "Access denied. Check the account and model permissions."},
+    404: {"zh": "找不到模型或接口，请检查模型名称和服务地址。",
+          "en": "Model or endpoint not found. Check the model name and server URL."},
+    429: {"zh": "模型服务触发限流，请稍后重试或切换模型。",
+          "en": "The model service is rate-limited. Try again later or switch models."},
+}
+
+
+def model_http_guidance(status: int) -> dict[str, str]:
+    if 500 <= status < 600:
+        return {"zh": "模型服务端异常，请稍后重试或切换模型。",
+                "en": "Model server error. Try again later or switch models."}
+    return _MODEL_HTTP_GUIDANCE.get(status, {})
 
 
 def _upstream_status_codes(detail: str) -> tuple[int, ...]:
@@ -963,6 +985,23 @@ def describe(
     if isinstance(getattr(exc, "retryable", None), bool):
         # 异常自己说了能不能重试就听它的 —— 它比文案表更懂这一次发生了什么。
         retryable = bool(exc.retryable)
+    body, recovery = _say(copy.body, lang), _say(copy.recovery, lang)
+    if code in {"upstream_unavailable", "provider_unavailable", "upstream_rejected"}:
+        evidence = raw + " " + _cause_text(exc)
+        status = next((s for s in _upstream_status_codes(evidence) if model_http_guidance(s)), None)
+        if status:
+            body = f"HTTP {status} · {_say(model_http_guidance(status), lang)}"
+            recovery = _say({
+                "zh": "已记录的内容仍在。技术细节中可查看运行编号和脱敏错误。",
+                "en": "Work saved. See technical details for the run ID and redacted error.",
+            }, lang)
+            if not isinstance(getattr(exc, "retryable", None), bool):
+                retryable = status in _RETRYABLE_UPSTREAM_STATUS
+        elif re.search(r"timeout|timed out|超时", evidence, re.IGNORECASE):
+            body = _say({
+                "zh": "等待模型服务商响应超时，请检查网络连接和服务状态。",
+                "en": "Model request timed out. Check your connection and the provider status.",
+            }, lang)
     return UserFacingFailure(
         # `code` 记异常自己声明的那个（哪怕还没有专属文案），这样日志和文案
         # 可以各自演化，不互相绑架。但 `known_cause` 优先 —— 调用方说得出
@@ -973,8 +1012,8 @@ def describe(
             else code
         ),
         title=_say(copy.title, lang),
-        body=_say(copy.body, lang),
-        recovery=_say(copy.recovery, lang),
+        body=body,
+        recovery=recovery,
         retryable=retryable,
         reference=reference,
         detail=detail,

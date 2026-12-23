@@ -8,7 +8,7 @@ import { usePaperSaves } from "../hooks/usePaperSaves";
 import { SaveFolderAction } from "@/features/feed/components/SaveFolderAction";
 import { AC, SORT_OPTIONS, SORT_PHRASES } from "../lib/copy";
 import {sourceNotices} from "../lib/source-warning";
-import {cnkiProgressLabel} from "../lib/bilingual-search";
+import {cnkiNotice, cnkiProgressLabel} from "../lib/bilingual-search";
 import { compareAcademicPapers, type AcademicSortMode as SortMode } from "../lib/academic-search-order";
 import {
   CATEGORIES,
@@ -335,10 +335,8 @@ export function AcademicSearch({ active = true }: { active?: boolean }) {
     .filter(() => !search.isError)
     .map(([key, channel]) => ({
       key,
-      detail: (key==="cnki" && (channel.count || 0)>0
-        ? t({zh:"已获取 {count} 篇；{categories}暂未完成。",en:"Collected {count} papers; {categories} remain incomplete."},
-            {count:channel.count || 0,categories:channel.groups?.filter(group=>blockedStates.includes(group.state)).map(group=>group.label).join(t({zh:"、",en:", "})) || t({zh:"部分分类",en:"some categories"})})
-        : "") + (channel.groups?.find(group => blockedStates.includes(group.state))?.detail || channel.detail),
+      detail: key==="cnki" ? cnkiNotice(channel,t)
+        : channel.groups?.find(group => blockedStates.includes(group.state))?.detail || channel.detail,
     }));
   const coveredSources=channelAlerts.map(alert=>alert.key);
   const unavailableSources=(result?.unavailable_sources || []).filter(source=>
@@ -494,7 +492,7 @@ export function AcademicSearch({ active = true }: { active?: boolean }) {
           {search.channels.cnki?.resettable && <Button disabled={search.resettingCnki} onClick={search.resetChineseSession}>{t({zh:"重建知网会话",en:"Reset CNKI session"})}</Button>}
           <Button onClick={search.stopWaiting}>{t({zh:"停止检索（保留已获取结果）",en:"Stop search (keep collected results)"})}</Button>
         </div>}
-        {search.channels.cnki?.resettable && <p>{t({zh:"若重试后仍为 403，可重建采集会话。旧会话会备份，已获取的文献保留；可能需要重新登录或验证知网。",en:"If retrying still returns 403, reset the collection session. The old session is backed up and collected papers are kept. CNKI may require a new login or verification."})}</p>}
+        {search.channels.cnki?.resettable && <p>{t({zh:"重建会话会备份旧会话并保留已获取的文献。知网可能要求重新登录或验证。",en:"Resetting backs up the old session and keeps collected papers. CNKI may require a new login or verification."})}</p>}
         {unavailableSources.length > 0 && <p>{t({zh:"本次暂不可用的来源",en:"Sources unavailable in this search"})}：{unavailableSources.join("、")}</p>}
         {visibleWarnings.map(detail=><p key={detail}>{detail}</p>)}
       </CardBody></Card>}

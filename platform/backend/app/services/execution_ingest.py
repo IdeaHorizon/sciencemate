@@ -691,6 +691,29 @@ class TranscriptAdapter:
                 },
                 at,
             )
+        if raw_event == "research_direction_reopened":
+            content = in_either_language({
+                "zh": "继续科研。保留已有结果，重新调研文献，寻找可检验的新问题。",
+                "en": "Research continues. Revisit the literature for a new testable question.",
+            })
+            return EventDraft(
+                "session.message", EventVisibility.SUMMARY,
+                {"role": "system", "content": content}, at,
+            )
+        if raw_event == "manuscript_waiting_for_evidence":
+            if raw.get("active"):
+                message = {"zh": "取证或分析仍在进行，暂缓整稿。待结果返回后核对核心结论。",
+                           "en": "Drafting is on hold until pending results are checked."}
+            elif raw.get("gaps"):
+                message = {"zh": "暂缓整稿。先补齐未完成的研究，或验证调整后的研究方向。",
+                           "en": "Drafting is on hold. Finish the study or test a new direction."}
+            else:
+                message = {"zh": "暂缓整稿。还需核对关键证据和相对已有工作的研究贡献。",
+                           "en": "Drafting is on hold for an evidence and contribution review."}
+            return EventDraft(
+                "session.message", EventVisibility.SUMMARY,
+                {"role": "system", "content": in_either_language(message)}, at,
+            )
         if raw_event == "unattended_loop_stopped":
             # 自主循环停了 —— 这是用户最需要知道的一条，偏偏此前**没有消费方**：
             # worker 老老实实写了这个事件，平台一路不认，于是循环停机后界面上
@@ -707,6 +730,11 @@ class TranscriptAdapter:
             code = str(raw.get("reason") or "")
             if code == "current_request_complete":
                 content = in_either_language({"zh": "本轮委托已交付。", "en": "The current request has been delivered."})
+            elif code == "research_blocked":  # Historical stop receipts from older workers.
+                content = in_either_language({
+                    "zh": "持续科研已复核阻碍，暂时无法推进。",
+                    "en": "Continuous research confirmed a blocker.",
+                })
             elif code == "research_complete":
                 content = in_either_language({"zh": "✅ 自主研究已完成。",
                                               "en": "✅ Autonomous research is complete."})
@@ -1302,7 +1330,7 @@ class TranscriptAdapter:
             )
         if raw_event == "context_window":
             # 这一次请求把窗口占到了哪里（harness 每次 LLM 响应后自报）。
-            # 界面上"当前上下文 xx / 窗口 · 到 70% 自动压缩"读的就是它。
+            # 界面从这条事件读取上下文用量和压缩阈值。
             # 一条 raw 出一条事件：它与 `llm_response` 是同一时刻的两件事
             # （那条记花费，这条记占用），harness 侧就分成了两行。
             payload = self._context_window_payload(raw)
@@ -1371,6 +1399,13 @@ class TranscriptAdapter:
             "window": window,
             "configuredWindow": _int(raw.get("configured_window")) or window,
             "compressAt": _ratio(raw.get("compress_at")),
+            **({
+                "inputLimit": _int(raw["input_limit"]) if raw["input_limit"] is not None else None,
+                "safetyMargin": _int(raw.get("safety_margin")) or None,
+                "budgetConstraint": raw.get("budget_constraint"),
+                "summaryTurn": _int(raw.get("summary_turn")) or None,
+                "summaryFallbackTurn": _int(raw.get("summary_fallback_turn")) or None,
+            } if "input_limit" in raw else {}),
             "emergencyAt": _ratio(raw.get("emergency_at")),
             "breakdown": breakdown,
             "messageCount": _int(raw.get("n_messages")),
@@ -2720,8 +2755,11 @@ class ExecutionIngestService:
         # 旧事件没有 owningRun 字段 → 默认 True，保持历史行为。
         owning_run = bool(event.payload.get("owningRun", True))
         if owning_run and event.kind == "run.interrupt_requested":
-            run.summary = {**(run.summary or {}),
-                           "interruptionRequestedAt": event.payload.get("requestedAt")}
+            # A disconnected observer triggers the worker's own stop signal.
+            # Preserve any actual user stop separately, in either arrival order.
+            stamp = ("workerDisconnectedAt" if event.payload.get("requestedBy") == "no_watcher"
+                     else "interruptionRequestedAt")
+            run.summary = {**(run.summary or {}), stamp: event.payload.get("requestedAt")}
 
         lifecycle_kinds = {
             "run.queued", "run.started", "run.resumed", "run.retrying",

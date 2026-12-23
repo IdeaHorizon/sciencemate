@@ -9,6 +9,8 @@ from pathlib import Path
 from core import secrets
 from shared.lib.json_file import read_object, write_object
 
+REVISION_KEY = "writing_revision_progress"
+
 
 def _key(state):
     return [str(getattr(state, key, None) or "") for key in
@@ -113,3 +115,25 @@ def report(data):
     if not data or not data.get("latest"):
         return {}
     return {"work_progress": {k: data[k] for k in ("source", "observed_at", "latest", "missing", "issue")}}
+
+
+def revision_report(state):
+    """Share only measured revision facts, never paths, drafts or cached receipts."""
+    ledger = state.hook_state.get(REVISION_KEY)
+    if not ledger:
+        return {}
+    from collections import Counter
+    window = ledger["window"]
+    counts = Counter(row["status"] for row in ledger.get("issues", {}).values())
+    return {
+        "issue_counts": dict(counts),
+        "last_build_turn": (ledger.get("build") or {}).get("turn"),
+        "build_current": (ledger.get("build") or {}).get("current"),
+        "summary_turn": (state.hook_state.get("_summary_coverage") or {}).get("accepted_turn"),
+        "read_rounds_since_change": ledger["rounds"],
+        "recent_read_rounds": len(window),
+        "mostly_repeated_rounds": sum(window),
+        "last_source_change_turn": ledger.get("changed_at"),
+        "last_receipt": ledger.get("last_receipt"),
+        "refocused": ledger["intervened"],
+    }

@@ -351,6 +351,72 @@ def test_unknown_backend_cannot_inherit_local_isolation():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["drop_ack", "drop_before_launch"])
+async def test_continuous_submission_recovery_only_observes_original_call(state, supervisor, fault, monkeypatch):
+    import json
+
+    from core.agent_loop import _persist_messages_checkpoint
+    from core.conversation_store import reconcile_reentrant_calls, unresolved_tool_calls
+    from core.llm import LLMMessage
+
+    calls, faults = supervisor
+    faults.add(fault)
+    state.hook_state.update(autonomy_mode="continuous_research", continuous_loop=True,
+                            _current_tool_call_id_being_executed="submit-1")
+    args = dict(scheduler="ssh", resource_id=RESOURCE_ID, dry_run=False,
+                walltime_minutes=1, command="printf once")
+    messages = [LLMMessage(role="assistant", tool_calls=[
+        {"id": "submit-1", "type": "function",
+         "function": {"name": "submit_job", "arguments": json.dumps(args)}},
+    ])]
+    _persist_messages_checkpoint(state, messages, turn=1)
+    result = await tool_registry.execute("submit_job", state, **args)
+    state.hook_state.pop("_current_tool_call_id_being_executed")
+    assert result["outcome"] == "unknown" and result["do_not_resubmit"] is True
+    assert not result["safe_retry_same_request"] and "retry_note" not in result
+    messages.append(LLMMessage(role="tool", name="submit_job", tool_call_id="submit-1",
+                               content=json.dumps(result)))
+    _persist_messages_checkpoint(state, messages, turn=1)
+    recover = tool_registry.get_tool("submit_job").interrupted_recovery
+    anchor = state._tool_dispatches["submit-1"]
+    state._tool_dispatches["submit-1"] = "other-dispatch"
+    assert await recover(args, state=state, tool_call_id="submit-1") is None
+    state._tool_dispatches["submit-1"] = anchor
+    assert await recover({**args, "command": "printf other"}, state=state, tool_call_id="submit-1") is None
+    assert not any(action == "lookup" for action, _ in calls)
+    if fault == "drop_before_launch":
+        # A fresh call with the same SSH key cannot bypass the no-replay policy.
+        repeated = await tool_registry.execute("submit_job", state, **args)
+        assert repeated["outcome"] == "unknown"
+    else:
+        bridge = remote_resources._handler
+
+        async def wrong_job(owner, action, params):
+            observed = await bridge(owner, action, params)
+            return {**observed, "job_id": "0" * 32} if action == "lookup" else observed
+
+        with monkeypatch.context() as patch:
+            patch.setattr(remote_resources, "_handler", wrong_job)
+            assert await recover(args, state=state, tool_call_id="submit-1") is None
+        job = ledger.project_jobs(ledger.open_ledger(state).records())[result["submission_nonce"]]
+        assert not job.get("external_id")
+    await reconcile_reentrant_calls(state, messages, turn=2)
+    assert sum(action == "submit" for action, _ in calls) == 1
+    assert sum(action == "lookup" for action, _ in calls) >= 1
+    pending = unresolved_tool_calls(messages)
+    if fault == "drop_before_launch":
+        assert pending == {"submit-1": "submit_job"}
+    else:
+        assert pending == {}
+        receipt = json.loads(messages[-1].content)
+        assert receipt["status"] == "submitted" and receipt["do_not_resubmit"]
+        assert receipt["submission_nonce"] == result["submission_nonce"]
+        job = ledger.project_jobs(ledger.open_ledger(state).records())[receipt["submission_nonce"]]
+        assert receipt["job_id"] == job["external_id"] and receipt["job_id"]
+        await _status(state, receipt["job_id"])
+
+
+@pytest.mark.asyncio
 async def test_lost_request_can_replay_same_key_after_status_stays_unknown(state, supervisor):
     calls, faults = supervisor
     faults.add("drop_before_launch")

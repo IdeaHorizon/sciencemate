@@ -76,12 +76,31 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._+-]+")
 _HEX_DIGEST_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
+_SOURCE_CHECK = (
+    "单一入口失败不能证明数据不存在。原要求和权限允许时，查同一产品和版本的官方分发渠道，"
+    "按原请求核验来源和内容。若指定了唯一渠道或证据不足，将缺口和备选方案交回调度器。"
+)
+
+
 class AcquisitionError(RuntimeError):
-    """A requested acquisition violates the fixed adapter contract."""
+    """Adapter refusal or failure, optionally with a recovery route."""
+
+    def __init__(self, message: str, code: str = "", recovery: str = "", http_code: int = 0) -> None:
+        super().__init__(message)
+        self.fields: dict[str, Any] = {}
+        if code:
+            self.fields.update(error_code=code, recovery=recovery,
+                               retryable=False, retryable_after_change=True)
+        if http_code:
+            self.fields["http_code"] = http_code
 
 
 class AcquisitionTimeout(AcquisitionError):
     """The requested transfer did not finish within its shared wall budget."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, "acquisition_timeout",
+                         "传输超时。先核对进度及剩余时间预算，勿原样重试。" + _SOURCE_CHECK)
 
 
 class NetworkAccessRequired(AcquisitionError):
@@ -438,9 +457,13 @@ def _url_for_human(url: str) -> str:
 
 
 def _redact_current_url(text: str, url: str) -> str:
-    """Redact the current signed request URL before subprocess text reaches node output."""
-    raw_url = str(url or "")
-    return str(text or "").replace(raw_url, _url_for_human(raw_url))
+    """Only the validated current URL may be shown, without query credentials."""
+    public_url = _url_for_human(url)
+    return re.sub(
+        r"https?://\S+",
+        lambda m: public_url if m[0].startswith(url) else "[URL]",
+        str(text or ""), flags=re.IGNORECASE,
+    )
 
 
 def _deployment_allowlist_with(policy: dict[str, Any], host: str) -> str:
@@ -607,33 +630,65 @@ def _require_egress_access(
     return decision
 
 
-def _network_failure_guidance(
-    returncode: int | None, detail: str, url: str, state: State,
-) -> str:
-    """请求发出之后的失败：域名已在联网前核过，这里按错误形状说真实原因。
+def _http_error_code(stdout: bytes, detail: str) -> int:
+    """Prefer curl's write-out over stderr, which can also contain proxy chatter."""
+    meta = _curl_metadata(stdout)
+    code = _int_or_zero(meta.get("http_code")) or _int_or_zero(meta.get("response_code"))
+    if not code:
+        # Older curl and Git may only return a standard error diagnostic.
+        match = re.search(
+            r"(?:requested URL returned error:\s*|HTTP(?:/\d(?:\.\d)?)?\s+|curl: \(22\) )([45]\d{2})\b",
+            detail, re.IGNORECASE,
+        )
+        if match:
+            code = int(match[1])
+    return code if 400 <= code < 600 else 0
 
-    旧文案对名单外域名一律说"不在白名单"，DNS 解析失败（curl rc=6）也被这样归因。
-    """
+
+def _network_failure_details(
+    returncode: int | None, detail: str, url: str, state: State,
+    *, kind: str, status: str, http_code: int,
+) -> tuple[str, str, str]:
+    """Separate server responses from local egress admission and transport errors."""
     host = str(urlsplit(url).hostname or "").rstrip(".").lower()
     text = detail.lower()
-    if returncode == 6 or "could not resolve host" in text:
-        cause = f"域名 {host} 解析失败（DNS）：检查 URL 拼写，或本机/部署的 DNS 与代理配置；"
+    if http_code == 429:
+        code, cause = "http_rate_limited", "服务端限流"
+        recovery = "停止本轮请求，遵守站点限流和 Retry-After，勿换渠道规避限流。"
+    elif http_code in (401, 403, 407) or (
+        not http_code and ("authentication failed" in text or "authorization failed" in text)
+    ):
+        code, cause = "http_access_denied", "源站或代理要求认证或拒绝访问"
+        recovery = "先核实访问条件，权限问题交由用户或部署方处理。勿绕过认证或在 URL 中传递凭据。"
+    elif http_code in (404, 410):
+        code, cause = "http_not_found", "当前地址未提供请求资源"
+        recovery = "核对产品、版本、日期、路径与归档目录。" + _SOURCE_CHECK
+    elif http_code or returncode == 22 or "returned error" in text:
+        code, cause = "http_error", "HTTP 请求失败"
+        recovery = "核对请求参数和服务状态，遵守站点重试条件。"
+    elif returncode in (5, 6) or "could not resolve host" in text:
+        code, cause = "dns_error", "域名解析失败（DNS）"
+        recovery = "检查域名、DNS 和代理配置。" + _SOURCE_CHECK
     elif returncode == 7 or "failed to connect" in text or "connection refused" in text:
-        cause = "连不上目标主机（网络、代理或防火墙）：先原样重试一次，持续失败再按 detail 找部署方；"
-    elif returncode == 28 or "timed out" in text:
-        cause = "请求超时，核对传输进度与剩余时间；"
+        code, cause = "connection_error", "无法建立连接"
+        recovery = "核对网络连接、代理及服务状态。" + _SOURCE_CHECK
     elif returncode in (35, 51, 58, 60) or "ssl" in text or "certificate" in text:
-        cause = "TLS/证书错误：检查 URL 与部署的 CA 配置，不要关闭证书校验；"
-    elif returncode == 22 or "returned error" in text:
-        cause = "源站返回 HTTP 错误（状态码见 detail），多为 URL、权限或限流问题：先原样重试一次，再按状态码处置；"
+        code, cause = "tls_error", "TLS 或证书错误"
+        recovery = "核对域名与证书配置，不要关闭证书校验。" + _SOURCE_CHECK
     else:
-        cause = "具体原因见 detail：先原样重试一次，再失败时按 detail 处置；"
+        code, cause = "transfer_failed", "取件失败"
+        recovery = "检查下载器、源地址和传输日志，保留已尝试的渠道和具体错误。"
     decision = _egress_access_decision(state, url)
-    policy = decision["policy"]
+    response = f", HTTP {http_code}" if http_code else ""
+    if http_code:
+        # HTTP status is authoritative. Do not echo conflicting proxy diagnostics
+        # or other signed URLs supplied in an error body.
+        detail = _url_for_human(url)
     return (
-        f"目标域名 {host} 已在当前出网授权范围内（方式={decision['authorized_by']}；"
-        f"部署来源={policy['source']}）={policy['raw']}，"
-        f"联网前已核对，这次失败不是白名单问题。{cause}不要申请修改白名单。"
+        f"受控 {kind} 下载失败（status={status}, rc={returncode}{response}）：{cause}。"
+        f"目标域名 {host} 已在出网授权范围内（方式={decision['authorized_by']}），"
+        f"这次失败不是白名单问题。不要申请修改白名单。勿原样重试。{detail}",
+        code, recovery,
     )
 
 
@@ -642,7 +697,7 @@ def _curl_argv(url: str, payload: Path, timeout_seconds: int, max_bytes: int) ->
     # -q 必须紧跟 curl、放在第一个：不读 ~/.curlrc，那里面可以写代理或凭据选项
     # （第三会话复审 0915 沙箱 git 配置 P3-1，与 git 不读宿主全局配置同理）。
     return [
-        "curl", "-q", "--fail", "--silent", "--show-error",
+        "curl", "-q", "--globoff", "--fail", "--silent", "--show-error",
         # Python 侧按 rc 选择性重试；curl --retry-all-errors 会把 rc=63 的确定性超限
         # 也重放三次，既浪费带宽又把“改参数后再试”伪装成瞬时失败。
         "--connect-timeout", "20", "--max-time", str(timeout_seconds),
@@ -762,6 +817,7 @@ async def _fetch_resource(
     expected_commit: str | None = None,
     max_bytes: int | None = None,
     timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
+    max_http_attempts: int | None = None,
     **_: Any,
 ) -> dict[str, Any]:
     """Fetch one file or public Git repository through the controlled adapter."""
@@ -774,6 +830,28 @@ async def _fetch_resource(
         from tools.action_boundary import (begin as _v3_begin, settle as _v3_settle_action,  # type: ignore
                                            SUPPORT as _v3_SUPPORT, BoundaryRefusal as _V3Refusal)
     _v3_handle = None
+    # Count calls into the controlled downloader, not inferred packets or
+    # project-wide quota. A dispatch of unknown outcome is never a free retry.
+    http_attempts = 0
+
+    def attempt_facts() -> dict[str, Any]:
+        if kind != "file":
+            return {}
+        facts: dict[str, Any] = {"http_attempts": http_attempts}
+        if max_http_attempts is not None:
+            facts.update(max_http_attempts=max_http_attempts,
+                         attempt_limit_reached=http_attempts >= max_http_attempts)
+        return facts
+
+    def allowance_used() -> bool:
+        return max_http_attempts is not None and http_attempts >= max_http_attempts
+
+    def exhausted() -> AcquisitionError:
+        return AcquisitionError(
+            "本次文件获取的尝试次数已用完，未发起下一次请求。",
+            "http_attempt_limit_reached",
+            "保留进展，核对全任务剩余额度。额度不足时交回缺口，不换工具继续请求。")
+
     try:
         from .action_boundary import v3_ready as _v3_ready
     except ImportError:  # pragma: no cover
@@ -810,6 +888,13 @@ async def _fetch_resource(
         # 的 kind 枚举、max_bytes/timeout_seconds 区间、sha256/commit pattern 全部由
         # fetch_resource schema 在派发口核，这里不再手写。
         source_url = _validated_https_url(url)
+        if max_http_attempts is not None:
+            if kind != "file":
+                raise AcquisitionError("Git 内部请求次数不可核实，未联网。",
+                                       "http_attempt_limit_unsupported",
+                                       "有请求上限时优先使用可计量的原始文件入口，或交回缺口。")
+            if allowance_used():
+                raise exhausted()
         try:
             if v3:
                 # Downloading acquires inputs; it does not consume a scientific
@@ -925,6 +1010,7 @@ async def _fetch_resource(
                 network: bool = True, ok_codes: tuple[int, ...] = (0,),
                 readonly_roots: tuple[Path, ...] = (),
             ) -> bytes:
+                nonlocal http_attempts
                 is_curl = network and argv[:1] == ["curl"]
                 attempts = _MAX_CURL_ATTEMPTS if is_curl else 1
                 for attempt in range(attempts):
@@ -940,6 +1026,10 @@ async def _fetch_resource(
                     # authority even though curl's argv still names the
                     # original hop budget.
                     remaining = max(1, math.ceil(remaining_seconds))
+                    if is_curl:
+                        if allowance_used():
+                            raise exhausted()
+                        http_attempts += 1
                     status, returncode, out, err = await spawn_and_wait(
                         *argv,
                         state=state,
@@ -954,11 +1044,18 @@ async def _fetch_resource(
                             if argv[:1] == ["git"] else None
                         ),
                     )
-                    if status == "done" and returncode in ok_codes:
-                        return out
+                    succeeded = status == "done" and returncode in ok_codes
                     raw_detail = err.decode("utf-8", errors="replace")
+                    http_code = 0
+                    if network and (is_curl or not succeeded):
+                        http_code = _http_error_code(out if is_curl else b"", "" if succeeded else raw_detail)
+                    if succeeded and not http_code:
+                        return out
                     detail = _redact_current_url(raw_detail, url)[-1600:]
-                    if is_curl and returncode == 63:
+                    # A client refusal is final even if reading the error body
+                    # also ran into a timeout or size limit.
+                    client_refusal = 400 <= http_code < 500
+                    if not client_refusal and is_curl and returncode == 63:
                         raise MaxBytesExceeded(
                             max_bytes,
                             max_bytes_source,
@@ -966,6 +1063,8 @@ async def _fetch_resource(
                         )
                     should_retry = (
                         is_curl
+                        and not allowance_used()
+                        and not client_refusal
                         and status == "done"
                         and returncode in _CURL_RETRYABLE_RETURN_CODES
                         and attempt + 1 < attempts
@@ -979,15 +1078,17 @@ async def _fetch_resource(
                             await _sleep_for_curl_retry(state, delay, deadline)
                             if deadline - monotonic() > 0:
                                 continue
-                    if status == "timeout" or (is_curl and status == "done" and returncode == 28):
+                    timed_out = status == "timeout" or (is_curl and status == "done" and returncode == 28)
+                    if not client_refusal and timed_out:
                         raise AcquisitionTimeout(f"Transfer timed out (status={status}, rc={returncode}): {detail}")
-                    raise AcquisitionError(
-                        (f"受控 {kind} 下载失败（status={status}, rc={returncode}）：{detail}\n"
-                         + _network_failure_guidance(returncode, raw_detail, url, state))
-                        if network else
-                        (f"受控 {kind} 取回之后的本地验证失败（未联网，status={status}, "
-                         f"rc={returncode}）：{detail}")
-                    )
+                    if network:
+                        message, code, recovery = _network_failure_details(
+                            returncode, detail, url, state, kind=kind, status=status, http_code=http_code)
+                    else:
+                        message = (f"受控 {kind} 取回之后的本地验证失败（未联网，status={status}, "
+                                   f"rc={returncode}）：{detail}")
+                        code = recovery = ""
+                    raise AcquisitionError(message, code, recovery, http_code)
                 raise AssertionError("curl retry loop exhausted without a result")
 
             if kind == "file":
@@ -1002,6 +1103,8 @@ async def _fetch_resource(
                     redirect_url = str(hop.get("redirect_url") or "").strip()
                     if not (300 <= code < 400 and redirect_url):
                         break
+                    if allowance_used():
+                        raise exhausted()
                     next_url = _validated_https_url(redirect_url)
                     origin = _egress_access_decision(state, hop_url)
                     redirect_reason = "继续获取源地址返回的 HTTPS 重定向资源"
@@ -1055,7 +1158,8 @@ async def _fetch_resource(
                     )
                 if expected_hash and digest != expected_hash:
                     raise AcquisitionError(
-                        f"SHA-256 不匹配：expected={expected_hash}, actual={digest}；已丢弃"
+                        f"SHA-256 不匹配：expected={expected_hash}, actual={digest}；已丢弃",
+                        "checksum_mismatch", "核对原请求的产品版本和发布校验值，不得用实收哈希改写预期值。",
                     )
                 metadata = _curl_metadata(stdout)
                 _copy_into_destination(payload, target, is_tree=False)
@@ -1093,7 +1197,8 @@ async def _fetch_resource(
                     commit = _git_head(payload)
                 if expected_git and commit != expected_git:
                     raise AcquisitionError(
-                        f"Git commit 不匹配：expected={expected_git}, actual={commit}；已丢弃"
+                        f"Git commit 不匹配：expected={expected_git}, actual={commit}；已丢弃",
+                        "commit_mismatch", "核对原请求固定的提交及分支或标签，勿按实收提交修改预期版本。",
                     )
                 if wsl_checkout:
                     inventory_script = Path(resource_tree_inventory.__file__).resolve()
@@ -1127,6 +1232,7 @@ async def _fetch_resource(
                 }
 
         _v3_recorded = _v3_settle_action(state, _v3_handle, outcome="settled", exit_code=0)
+        result.update(attempt_facts())
         state.append_transcript("resource_acquisition_completed", **result)
         if _v3_recorded.get("status") == "effect_recording_uncertain":
             return {**result, **_v3_recorded}
@@ -1134,9 +1240,11 @@ async def _fetch_resource(
     except MaxBytesExceeded as exc:
         _v3_settle_action(state, _v3_handle, outcome="failed", stderr_text=str(exc)[:400])
         result = exc.as_result(kind=kind)
+        result.update(attempt_facts())
         try:
             state.append_transcript(
                 "resource_acquisition_failed",
+                **attempt_facts(),
                 kind=kind,
                 url=_url_for_human(str(url))[:4096],
                 destination=str(destination or ""),
@@ -1152,8 +1260,14 @@ async def _fetch_resource(
     except NetworkAccessRequired as exc:
         _v3_settle_action(state, _v3_handle, outcome="failed", stderr_text=str(exc)[:400])
         result = exc.as_result(kind=kind)
+        result.update(attempt_facts())
+        if http_attempts:
+            # request_sent=False describes the blocked host only, not the
+            # redirecting server(s) that already responded to this call.
+            result["request_sent_scope"] = "blocked_host_only"
         try:
             event = {
+                **attempt_facts(),
                 "kind": kind,
                 "url": _url_for_human(str(url))[:4096],
                 "destination": str(destination or ""),
@@ -1171,6 +1285,11 @@ async def _fetch_resource(
         return result
     except AcquisitionError as exc:
         _v3_settle_action(state, _v3_handle, outcome="failed", stderr_text=str(exc)[:400])
+        fields = {**exc.fields, **attempt_facts()}
+        if fields.get("error_code") in {"http_attempt_limit_reached", "http_attempt_limit_unsupported"}:
+            fields["request_sent"] = http_attempts > 0
+        elif fields.get("attempt_limit_reached") and fields.get("recovery"):
+            fields["recovery"] = "本次尝试额度已用完。无余量就交回缺口。有余量时再考虑以下建议。" + fields["recovery"]
         from core.blockers import record_blocker, unattended_experiment
         if isinstance(exc, AcquisitionTimeout) and unattended_experiment(state):
             record_blocker(state, category="missing_input", reported_by="framework:fetch_resource",
@@ -1183,10 +1302,11 @@ async def _fetch_resource(
                 url=_url_for_human(str(url))[:4096],
                 destination=str(destination or ""),
                 error=str(exc),
+                **fields,
             )
         except Exception:
             pass
-        return {"status": "error", "error": str(exc), "kind": kind}
+        return {"status": "error", "error": str(exc), "kind": kind, **fields}
     except Exception as exc:
         _v3_settle_action(state, _v3_handle, outcome="failed", stderr_text=str(exc)[:400])
         try:
@@ -1196,12 +1316,14 @@ async def _fetch_resource(
                 url=_url_for_human(str(url))[:4096],
                 destination=str(destination or ""),
                 error=f"{type(exc).__name__}: {exc}",
+                **attempt_facts(),
             )
         except Exception:
             pass
         return {
             "status": "error",
             "error": f"受控下载内部失败：{type(exc).__name__}: {exc}",
+            **attempt_facts(),
             "kind": kind,
         }
 
@@ -1256,6 +1378,10 @@ register_tool(
                     "type": "string",
                     "pattern": "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$",
                     "description": "kind=git 的可选完整 commit id；不匹配则不导入。",
+                },
+                "max_http_attempts": {
+                    "type": "integer", "minimum": 0,
+                    "description": "仅 file。本次最多发起几次下载尝试，含跳转与重试。有全任务请求上限时填剩余可用次数，0 不联网。不能约束其他工具或证明底层请求数。",
                 },
                 "max_bytes": {
                     "type": "integer",

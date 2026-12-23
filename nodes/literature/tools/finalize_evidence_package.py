@@ -11,18 +11,18 @@ import httpx
 
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
-from shared.contrib.literature_identity import normalize_doi, normalize_title
+from shared.contrib.literature_identity import arxiv_reference, normalize_doi, normalize_title
 from .reference_metadata import compare_reference_metadata
 
 
 def _preprint_key(paper):
     """Versioned arXiv links often lose the version suffix in the handoff."""
-    for field in ("url", "arxiv_url", "source_url"):
-        match = re.fullmatch(r"https?://arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5})(v\d+)?(?:\.pdf)?",
-                             str(paper.get(field) or ""), re.I)
-        if match:
-            return match.groups()
-    return None, None
+    ref = arxiv_reference(paper)
+    if ref.number and not ref.version and paper.get("verified_arxiv_id"):
+        printed = arxiv_reference({"arxiv_id": paper["verified_arxiv_id"]})
+        if printed.number == ref.number:
+            return printed.number, printed.version
+    return ref.number, ref.version
 
 
 def _reading_match(paper, indexed, sources):
@@ -37,7 +37,7 @@ def _reading_match(paper, indexed, sources):
     matches = []
     for row in sources:
         identifier, other_version = _preprint_key(row)
-        if identifier != arxiv or (version and other_version and version != other_version):
+        if identifier != arxiv or (version and version != other_version):
             continue
         if paper.get("doi") and row.get("doi") and normalize_doi(paper["doi"]) != normalize_doi(row["doi"]):
             continue

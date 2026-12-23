@@ -85,7 +85,9 @@ async def _convert_svg(state: Any, src: Path, dst_pdf: Path) -> dict:
             continue
         status, rc, stdout, stderr = await spawn_and_wait(
             program, *arguments, state=state, timeout=60, cwd=str(destination.parent),
-            writable_roots=[destination.parent], readonly_roots=[Path(state.root).resolve()],
+            # The isolated process may not see host temporary paths unless declared.
+            writable_roots=[destination.parent],
+            readonly_roots=[Path(state.root).resolve(), source],
             network_access=False, sandbox_home="own",
             sandbox_limits=SandboxLimits(memory_bytes=1024**3, cpus=1, pids=32,
                 walltime_seconds=60, storage_bytes=256*1024**2, output_bytes=1024**2))

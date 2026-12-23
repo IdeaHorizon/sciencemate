@@ -755,7 +755,9 @@ async def _submit_source_only(state: Any, brief: dict, render: dict, notes: Path
                         quality_status: str | None, reason: str, force: bool, *, scientific_responses=None) -> dict:
     tex_files = list(manuscript_dir(state).rglob("*.tex"))
     if not any(p.read_text(encoding="utf-8").strip() for p in tex_files):
-        return {"status": "error", "error": "No actual nonempty LaTeX source to export"}
+        return {"status": "error", "error": "No actual nonempty LaTeX source to export. "
+                "Select the existing project or standalone .tex via configure_manuscript_project. "
+                "For a new manuscript, write to prepare_manuscript_format's section_paths."}
     from .w_project import review_source_manifest
     manifest = review_source_manifest(state)
     notes_text = notes.read_text(encoding="utf-8") if notes.is_file() else ""
@@ -1161,7 +1163,18 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bund
     def visible_path(value):
         return str((root / value).resolve()) if value is not None else None
     note = ("沿用同一作者已登记的稿件版本，本次提交理由已记入运行记录。" if rec.get("reused") else "已导出实际文件。")
-    return {"status": "success", "artifact": rec, "submission_reason": reason,
+    if rec.get("deliverable_projected_to"):
+        note += (
+            "deliverable_projected_to 是派单指定的纯文本副本，"
+            "即使扩展名是 .zip 或 .pdf 也一样。"
+            "请交付 source_bundle_path 的真实 ZIP，有 PDF 时用 pdf_path。"
+        )
+    return {"status": "success", "artifact": rec, "delivery_format": metadata["delivery_format"],
+            "source_bundle_path": visible_path(metadata["source_bundle_path"]),
+            "note": (note + "reader_package.members 是已核对的 ZIP 目录，少于 member_count 时"
+                     "按 full_list 查完整清单。不要用 read_file 读取二进制 ZIP。"
+                     "质量阶段是作者标记；检查、未核实与科学缺口另列，不决定任务成功或结束。"),
+            "reader_package": receipt["reader_package"], "submission_reason": reason,
             **({"scientific_assignment_responses": responses} if responses else {}),
             **({"unmatched_scientific_responses": unmatched,
                 "response_note": "Some replies had no unique matching assigned version and were not attributed."} if unmatched else {}),
@@ -1173,12 +1186,10 @@ def _register_delivery(state: Any, metadata: dict, *, reason: str, verified_bund
             "revision_observation": revision_observation,
             "author_stage_reference": declaration, "author_stage_applies_to_export": bool(explicit or same),
             "review_status": metadata.get("review_status"), "review_summary": review_summary,
-            "delivery_format": metadata["delivery_format"], "known_gaps": metadata["known_gaps"],
+            "known_gaps": metadata["known_gaps"],
             "cited_identity_discrepancies": (metadata.get("cited_identity_discrepancies") or [])[:8],
             "pdf_path": visible_path(metadata.get("pdf_path")), "source_path": str(manuscript_dir(state)), "author_notes": visible_path(metadata["author_notes_path"]),
-            "source_bundle_path": visible_path(metadata["source_bundle_path"]), "reader_package": receipt["reader_package"],
-            "snapshot_root": metadata["delivery_snapshot"]["root"],
-            "note": note + "质量阶段是作者标记；检查、未核实与科学缺口另列，不据此决定任务成功或结束。"}
+            "snapshot_root": metadata["delivery_snapshot"]["root"]}
 
 
 register_tool(ToolDefinition(
@@ -1196,7 +1207,10 @@ register_tool(ToolDefinition(
     parameters_schema={"type": "object", "properties": {
         "quality_status": {"type": "string", "description": "Optional author stage label, commonly draft/needs_research/ready; not scientific approval."},
         "scientific_responses": RESPONSE_SCHEMA,
-        "reason": {"type": "string"}, "force": {"type": "boolean"}, "source_only": {"type": "boolean"},
+        "reason": {"type": "string"}, "force": {"type": "boolean"},
+        "source_only": {"type": "boolean", "description": (
+            "直接生成并登记当前工程的可编辑 ZIP；无需手动打包或写脚本。"
+            "只交源码、不编译 PDF 时用 true。")},
         "verified_pdf": {"type": "boolean", "description": "用户要正式 PDF 和可重编源码时选 true。复用当前匹配的 PDF（没有才编），从交付 ZIP 独立编译核对页面后正式登记；失败不降级为源码交付。"},
         "finish_author_segment": {"type": "boolean", "description": "Optional handoff after actually completing the current requested revision: saves the real files, then returns to the complete owner's next work phase. Ordinary exports remain checkpoints. This is not a paper-quality claim or a requirement for obtaining files."}}}, allowed_node_types=["writing"]), _author_submit_manuscript)
 

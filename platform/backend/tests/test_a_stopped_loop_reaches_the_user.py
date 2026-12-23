@@ -64,3 +64,29 @@ def test_a_stop_code_nobody_knows_is_still_named():
     """认不出的码原样说出来，不编一句理由。"""
     draft = _draft({"event": "unattended_loop_stopped", "reason": "something_new"})
     assert "something_new" in _said(draft, "zh") and "something_new" in _said(draft, "en")
+
+
+@pytest.mark.parametrize(("record", "reason"), [
+    ({"active": ["experiment"]}, "仍在进行"),
+    ({"gaps": [{"node": "derivation"}]}, "未完成的研究"),
+    ({"gaps": []}, "研究贡献"),
+])
+def test_withholding_a_paper_explains_the_next_step(record, reason):
+    draft = _draft({"event": "manuscript_waiting_for_evidence", **record})
+    assert draft.kind == "session.message"
+    assert "暂缓整稿" in _said(draft, "zh") and reason in _said(draft, "zh")
+    assert "on hold" in _said(draft, "en")
+
+
+def test_reopening_research_is_a_progress_message():
+    draft = _draft({"event": "research_direction_reopened", "source": "analysis"})
+    assert draft.kind == "session.message"
+    assert "重新调研文献" in _said(draft, "zh") and "停止" not in _said(draft, "zh")
+    assert "Research continues" in _said(draft, "en")
+
+
+def test_old_continuous_research_stop_receipts_still_show_the_obstacle():
+    draft = _draft({"event": "unattended_loop_stopped", "reason": "research_blocked",
+                    "detail": "原始样本已毁且没有备份。"})
+    assert "原始样本" in _said(draft, "zh")
+    assert "confirmed a blocker" in _said(draft, "en")

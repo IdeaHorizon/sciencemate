@@ -190,3 +190,13 @@ def test_request_measurements_and_compaction_outcomes_keep_their_separate_units(
     assert payload["reservedOutputTokens"] == 4096
     assert payload["requestDigest"] == "request-4"
     assert payload["compaction"]["strategy"] == "archive"
+
+
+def test_input_limit_and_summary_coverage_reach_the_event():
+    raw = _report(turn=762, effective=100000, prompt=97000, window=150000)
+    raw.update(compress_at=.9, input_limit=133500, safety_margin=4500,
+               budget_constraint="reply_reserve", summary_turn=465, summary_fallback_turn=759)
+    payload = TranscriptAdapter._context_window_payload(raw)
+    assert payload["inputLimit"] == 133500 and payload["safetyMargin"] == 4500
+    assert payload["budgetConstraint"] == "reply_reserve"
+    assert payload["summaryTurn"] == 465 and payload["summaryFallbackTurn"] == 759

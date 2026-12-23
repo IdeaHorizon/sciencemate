@@ -86,6 +86,7 @@ async def world(db_engine):
     async def override():
         async with factory() as session:
             yield session
+            await session.commit()
 
     app.dependency_overrides[get_db] = override
     transport = ASGITransport(app=app)
@@ -236,3 +237,74 @@ async def test_probing_something_you_cannot_see_is_a_404_not_a_probe(world, monk
         headers=headers,
     )
     assert response.status_code in (403, 404)
+
+
+@pytest.mark.asyncio
+async def test_model_list_works_but_manual_generation_is_limited(world, monkeypatch, tmp_path):
+    import json
+
+    import httpx
+
+    from app.services import model_backends
+    from app.services.harness_imports import harness_module
+
+    client, _factory, backend_id = world
+    headers = await _headers(client, "researcher@atrium.local")
+    admission = harness_module("core.llm_admission")
+    monkeypatch.setattr(admission, "_slots_dir", lambda _endpoint: tmp_path)
+    monkeypatch.setattr(model_backends, "resolved_api_key", lambda _: "test-key")
+    requests = []
+
+    async def send(_client, request, **kwargs):
+        if request.url.host == "test":
+            return await original(_client, request, **kwargs)
+        requests.append(request)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "some-model"}]})
+        return httpx.Response(429, json={"error": {"message": "do not expose test-key"}})
+
+    original = httpx.AsyncClient.send
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    url = f"/api/v1/settings/model-backends/{backend_id}/probe?inference=true"
+    response = await client.post(url, headers=headers)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["last_probe_ok"] is True
+    assert result["inference_probe"]["ok"] is False
+    assert result["inference_probe"]["result"] == "HTTP 429"
+    assert "限流" in result["inference_probe"]["guidance"]["zh"]
+    assert "test-key" not in response.text
+    cached = (await client.post(url, headers=headers)).json()
+    assert not cached["probed_now"] and cached["inference_probe"] is None
+    assert [(r.method, r.url.path) for r in requests] == [
+        ("GET", "/v1/models"), ("POST", "/v1/chat/completions"),
+    ]
+    payload = json.loads(requests[1].content)
+    assert payload["model"] == "some-model" and payload["max_tokens"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [({"choices": [{"message": {"content": "OK"}}]}, True),
+     ({"choices": [{"message": {"reasoning_content": "OK"}}]}, True),
+     ({"choices": []}, None), ({"error": "proxy"}, None)],
+)
+async def test_inference_checks_the_completion_body(monkeypatch, tmp_path, payload, expected):
+    import httpx
+
+    from app.services import model_backends
+    from app.services.harness_imports import harness_module
+
+    admission = harness_module("core.llm_admission")
+    monkeypatch.setattr(admission, "_slots_dir", lambda _endpoint: tmp_path)
+    monkeypatch.setattr(model_backends, "resolved_api_key", lambda _: "test-key")
+
+    async def post(_client, url, **kwargs):
+        assert url == "https://test.invalid/v1/chat/completions"
+        return httpx.Response(200, json=payload)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    config = ModelBackendConfig(model="model", base_url="https://test.invalid/v1")
+    result = await model_backends.inference_probe(config)
+    assert result["ok"] is expected

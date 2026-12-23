@@ -1014,3 +1014,204 @@ async def test_clearly_exhausted_review_cannot_silently_restart_on_synthesis_onl
     assert result["screening_progress"]["unscreened"] == 2 and not calls
     continued = await save(review, screening_stop="in_progress")
     assert continued["screening_progress"]["screened"] == 2
+
+
+@pytest.mark.asyncio
+async def test_writing_roles_supplement_screening_without_changing_relevance(review, monkeypatch):
+    state, idx, _ = review
+    page(state, "river", ["Flood depth", "Flow equations", "Sensor calibration", "Coastal analogy",
+                          "Unrelated geology", "Uncertain link", "Legacy paper", "Invalid role"])
+
+    async def model(*args, **kwargs):
+        return reply([[0, "inspect", "Flood depth", "Tests flood depth directly.", "core"],
+                      [1, "adjacent", "Flow equations", "Explains the underlying flow model.", "background"],
+                      [2, "adjacent", "Sensor calibration", "Describes calibration for shallow water.", "method"],
+                      [3, "adjacent", "Coastal analogy", "Compares coastal flooding outside rivers.", "related"],
+                      [4, "exclude", "Unrelated geology", "Studies fault structure.", "background"],
+                      [5, "adjacent", "Uncertain link", "Only mentions river banks.", "core"],
+                      [6, "direct", "Legacy paper", "Measures river discharge."],
+                      [7, "adjacent", "Invalid role", "Discusses flood damage.", "invented"]])
+
+    monkeypatch.setattr(strategy_transport, "request_completion", model)
+    saved = await save(review, screening_scope="all")
+    assert saved["screening_progress"]["screened"] == 8
+    records = json.loads(state.read_artifact(idx)["content"])["screening"]
+    assert [r.get("writing_role") for r in records] == [
+        "core", "background", "method", "related", None, None, None, None]
+    assert [r["relevance"] for r in records[:6]] == [
+        "direct", "adjacent", "adjacent", "adjacent", "outside", "adjacent"]
+    assert saved["model_review"]["inspect"][0]["title"] == "Flood depth"
+
+
+@pytest.mark.asyncio
+async def test_large_review_keeps_writing_leads_beyond_the_first_adjacent_example(review, monkeypatch):
+    state, idx, _ = review
+    studies = {
+        "Meniscus overshoot": ("inspect", "core", "Compares height curves."),
+        "Inertial capillarity": ("adjacent", "background", "Explains the inertial term."),
+        "Optical height tracking": ("adjacent", "method", "Describes how to measure the interface."),
+        "Oscillations in U tubes": ("adjacent", "related", "Uses a different tube geometry."),
+    }
+    page(state, "rise", [*studies, *(f"Coastal survey {i}" for i in range(50))])
+
+    async def model(url, headers, body, diagnostics, **kwargs):
+        batch = json.loads(body["messages"][1]["content"])["papers"]
+        rows = []
+        for p in batch:
+            title = p["title"]
+            decision, role, reason = studies.get(title, ("exclude", None, "Maps a beach in " + title))
+            rows.append([p["id"], decision, title, reason, role])
+        return reply(rows)
+
+    monkeypatch.setattr(strategy_transport, "request_completion", model)
+    result = await save(review, screening_scope="all")
+    data = json.loads(state.read_artifact(idx)["content"])
+    assert len(data["screening"]) == 54 and data["papers"] == []
+    report = state.read_artifact(result["report"])["content"]
+    assert "各专题取舍" in report
+    guide = report.split("## 写作参考", 1)[1]
+    for title, (_, role, reason) in studies.items():
+        entry, = data["writing_guide"][role]
+        row = data["screening"][entry["screening_index"]]
+        assert row["candidate"] == title and row["reason"] == reason
+        assert title in guide and reason in guide
+    assert "10.2345/optical-height-tracking" in guide and "Coastal survey" not in guide
+    assert "先核对原文" in guide and "引言" in guide and "讨论" in guide
+    assert (await save(review))["screening_progress"]["screened"] == 54
+    assert state.read_artifact(result["report"])["content"] == report
+
+
+@pytest.mark.asyncio
+async def test_writing_guide_links_only_the_matching_original_and_drops_overruled_leads(review, tmp_path, monkeypatch):
+    import fitz
+    from nodes.literature.tools import scihub_fetcher
+    from nodes.literature.tools.archive_papers import _article_dir_name
+
+    state, idx, _ = review
+    monkeypatch.setattr(scihub_fetcher, "paper_cache_dir", lambda: str(tmp_path))
+    title = "Measuring water height"
+    first = dict(title=title, doi="10.1234/first")
+    second = dict(title=title, doi="10.1234/second", abstract="Optical tracking of waves.")
+    result = academic_tool.first_page(state, "waves", [first, second], {}, 2, topic="water")
+    path = tmp_path / _article_dir_name(second) / "paper" / "paper.pdf"
+    path.parent.mkdir(parents=True)
+    quote = "We used optical tracking to measure the position."
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((50, 50), quote)
+        pdf.save(path)
+    archived = dict(second, pdf_path=str(path), fulltext_status="downloaded")
+    state.save_artifact(artifact_type="literature_index", name="survey",
+                        content=json.dumps({"papers": [archived]}))
+
+    async def model(*args, **kwargs):
+        return reply([[0, "adjacent", title, "Title mentions measuring water.", "method"],
+                      [1, "adjacent", "Optical tracking", "Uses optical wave tracking.", "method"]])
+
+    monkeypatch.setattr(strategy_transport, "request_completion", model)
+    _, _, request = review
+    args = dict(index_id=idx, name="survey", screening_scope="all",
+                checks=[dict(paper_index=0, question="Which method?", page=1, scope="passage",
+                             location="Methods", quote=quote)])
+    receipt = await request.execute("save_literature_reading", state, args)
+    data = json.loads(state.read_artifact(idx)["content"])
+    leads = {lead["doi"]: lead for lead in data["writing_guide"]["method"]}
+    assert "paper_index" not in leads[first["doi"]]
+    assert leads[second["doi"]]["paper_index"] == 0
+    guide = state.read_artifact(receipt["report"])["content"].split("## 写作参考")[1]
+    assert "仅题名" in guide and "第 1 页" in guide
+    changed = await save(review, screening=[dict(topic="water", search_id=result["search_id"],
+                         candidate_index=1, decision="exclude", reason="Different wave regime.")])
+    guide = state.read_artifact(changed["report"])["content"].split("## 写作参考")[1]
+    assert first["doi"] in guide and second["doi"] not in guide and "第 1 页" not in guide
+
+
+@pytest.mark.asyncio
+async def test_writing_guide_updates_one_publication_across_topics_and_new_abstracts(review, monkeypatch):
+    state, idx, _ = review
+    paper = dict(title="Sediment profiles", doi="10.1234/profile")
+    for topic in ("tides", "waves"):
+        academic_tool.first_page(state, topic, [paper], {}, 1, topic=topic)
+
+    async def model(url, headers, body, diagnostics, **kwargs):
+        data = json.loads(body["messages"][1]["content"])
+        if data["papers"][0]["abstract"]:
+            return reply([[0, "adjacent", "Acoustic sampling", "Describes the acoustic method.", "method"]])
+        return reply([[0, "adjacent", paper["title"], "Explains transport for " + data["topic"], "background"]])
+
+    monkeypatch.setattr(strategy_transport, "request_completion", model)
+    before = await save(review)
+    assert before["screening_progress"]["screened"] == 1
+    assert len(json.loads(state.read_artifact(idx)["content"])["writing_guide"]["background"]) == 1
+    academic_tool.first_page(state, "wave probes", [dict(paper, abstract="Acoustic sampling.")], {}, 1, topic="waves")
+    await save(review)
+    data = json.loads(state.read_artifact(idx)["content"])
+    assert set(data["writing_guide"]) == {"background", "method"}
+    assert len(data["screening"]) == 2
+    assert data["screening"][data["writing_guide"]["method"][0]["screening_index"]]["topic"] == "waves"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepts_options", [True, False])
+async def test_deepseek_alias_returns_screening_rows_even_on_a_strict_gateway(review, monkeypatch, accepts_options):
+    import httpx
+
+    state, idx, _ = review
+    request = ToolRequest(binding=ModelRequestBinding("reasoning", "", "compatible", "deepseek",
+                                                      "https://model.example", 32000, ""))
+    page(state, "rise", ["Wetting benchmark"])
+    attempts = []
+
+    async def model(url, headers, body, diagnostics, **kwargs):
+        assert body["model"] == "deepseek"
+        short = body.get("thinking") == {"type": "disabled"} and body.get("reasoning_effort") == "none"
+        attempts.append(short)
+        if not accepts_options and short:
+            httpx.Response(400, request=httpx.Request("POST", url),
+                           text="unsupported parameter: thinking").raise_for_status()
+        if accepts_options and not short:
+            return {"choices": [{"finish_reason": "length", "message": {"content": ""}}],
+                    "usage": {"completion_tokens": 3072}}
+        return reply([[0, "adjacent", "Wetting benchmark", "Compares simulation methods.", "method"]])
+
+    monkeypatch.setattr(strategy_transport, "request_completion", model)
+    out = await save((state, idx, request), screening_scope="all")
+    assert out["screening_progress"]["screened"] == 1
+    assert attempts == ([True] if accepts_options else [True, False])
+
+
+@pytest.mark.asyncio
+async def test_writing_guide_retains_all_leads_and_prefers_records_with_abstracts(review, monkeypatch):
+    state, idx, _ = review
+    records = [dict(title=f"Water level station {i}", year=2025, doi=f"10.1234/station{i}") for i in range(55)]
+    records[-1]["abstract"] = "Optical tracking of surface elevation."
+    academic_tool.first_page(state, "river", records, {}, 1, topic="rivers")
+
+    async def model(url, headers, body, diagnostics, **kwargs):
+        batch = json.loads(body["messages"][1]["content"])["papers"]
+        return reply([[p["id"], "adjacent", p["title"], "Calibration at " + p["title"], "method"]
+                      for p in batch])
+
+    monkeypatch.setattr(strategy_transport, "request_completion", model)
+    result = await save(review, screening_scope="all")
+    entries = json.loads(state.read_artifact(idx)["content"])["writing_guide"]["method"]
+    assert len(entries) == 55
+    guide = state.read_artifact(result["report"])["content"].split("## 写作参考")[1]
+    assert "10.1234/station54" in guide
+    assert len(guide) < 2500
+
+
+@pytest.mark.asyncio
+async def test_writing_guide_preserves_a_preprint_version_without_assuming_full_text(review, monkeypatch):
+    state, idx, _ = review
+    paper = dict(title="Capillary rise benchmark", arxiv_id="1907.05054v1")
+    academic_tool.first_page(state, "capillary rise", [paper], {}, 1, topic="rise")
+
+    async def model(*args, **kwargs):
+        return reply([[0, "adjacent", paper["title"], "Benchmark for wetting models.", "method"]])
+
+    monkeypatch.setattr(strategy_transport, "request_completion", model)
+    result = await save(review, screening_scope="all")
+    entry, = json.loads(state.read_artifact(idx)["content"])["writing_guide"]["method"]
+    assert entry["arxiv_id"] == paper["arxiv_id"] and "paper_index" not in entry
+    guide = state.read_artifact(result["report"])["content"].split("## 写作参考")[1]
+    assert "arXiv:1907.05054v1" in guide and "仅题名" in guide

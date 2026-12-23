@@ -2525,7 +2525,7 @@ def _index_run_logs(state: Any) -> list[dict[str, Any]]:
     for path in sorted(logs_dir.glob("*.log")):
         try:
             records.append({
-                "path": str(path.relative_to(root)),
+                "path": path.relative_to(root).as_posix(),
                 "size_bytes": path.stat().st_size,
                 "sha256": sha256_file(path),
             })
@@ -2657,7 +2657,7 @@ def create_run_manifest(
 
     transcript_path = Path(getattr(state, "transcript_path", root / "transcript.jsonl"))
     try:
-        transcript_rel = str(transcript_path.relative_to(root))
+        transcript_rel = transcript_path.relative_to(root).as_posix()
     except ValueError:
         transcript_rel = str(transcript_path)
     transcript = {"path": transcript_rel}
@@ -2744,7 +2744,7 @@ def create_run_manifest(
         try:
             exp_path = Path(experiment_log_path)
             manifest["experiment_log"] = {
-                "path": str(exp_path.relative_to(root)),
+                "path": exp_path.relative_to(root).as_posix(),
                 "size_bytes": exp_path.stat().st_size,
                 "sha256": sha256_file(exp_path),
             }
@@ -2754,14 +2754,18 @@ def create_run_manifest(
         manifest["contract_warning"] = contract["contract_warning"]
 
     path = experiment_output_dir(state, "repro", create=True) / "run_manifest.json"
-    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    # The artifact store hashes UTF-8 bytes. Text-mode output on Windows
+    # would otherwise change the bytes of the run-local copy to CRLF.
+    content = json.dumps(manifest, ensure_ascii=False, indent=2)
+    payload = content.encode("utf-8")
+    path.write_bytes(payload)
     try:
         # 每个 run 一份身份：此前所有 run 覆盖同一个 `run_manifest__run_manifest`，
         # 历史 run 的 manifest 只活在版本快照里，读者得翻历史。
         state.save_artifact(
             artifact_type="run_manifest",
             name=f"run_manifest_{manifest['run_id']}",
-            content=json.dumps(manifest, ensure_ascii=False, indent=2),
+            content=content,
             metadata={
                 "run_id": manifest["run_id"],
                 "run_role": manifest["run_role"],
@@ -2772,7 +2776,7 @@ def create_run_manifest(
                 "caller_run_id": (manifest.get("invocation") or {}).get("caller_run_id"),
                 "analysis_eligible": manifest["analysis_eligible"],
                 "manifest_path": str(path),
-                "manifest_sha256": sha256_file(path),
+                "manifest_sha256": hashlib.sha256(payload).hexdigest(),
             },
         )
     except Exception:

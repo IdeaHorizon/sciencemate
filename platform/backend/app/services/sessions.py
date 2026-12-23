@@ -433,15 +433,15 @@ async def fork_session(
             target_workspace_id = workspace["id"]
         else:
             target_workspace_id = source_ws_id
-    except (KeyError, ValueError, ProjectRepositoryError) as exc:
+    except (KeyError, ValueError, OSError, ProjectRepositoryError) as exc:
         raise HTTPException(
             status_code=409,
             detail=said_of(
                 exc,
                 _language_for(user),
                 otherwise={
-                    "zh": "无法为该会话创建独立分叉分支，请先完成当前写入后重试。",
-                    "en": "Could not fork this session workspace. Finish active writes and try again.",
+                    "zh": "无法分叉会话，请检查工作区目录、权限和 Git 状态。",
+                    "en": "Could not fork this session. Check the workspace, permissions and Git status.",
                 },
             ),
         ) from exc

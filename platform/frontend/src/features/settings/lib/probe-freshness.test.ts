@@ -56,3 +56,15 @@ test("相对时间的分档", () => {
   assert.equal(label(3 * 3600_000), "3 小时前");
   assert.equal(label(50 * 3600_000), "2 天前");
 });
+
+test("credential success alone never counts as a successful inference", async () => {
+  const { inferenceSummary } = await import("./probe-freshness.ts");
+  assert.match(inferenceSummary(undefined, "zh"), /未测试/);
+  assert.match(inferenceSummary({ probed_now: false }, "zh"), /冷却/);
+  assert.match(inferenceSummary({ probed_now: true, inference_probe: {
+    ok: false, result: "HTTP 429", guidance: { zh: "限流" },
+  } }, "zh"), /HTTP 429.*限流/);
+  assert.match(inferenceSummary({ probed_now: true, inference_probe: {
+    ok: true, result: "passed", guidance: {},
+  } }, "en"), /passed/);
+});

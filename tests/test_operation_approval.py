@@ -205,6 +205,36 @@ async def test_claim_without_receipt_is_never_resubmitted(operation):
 
 
 @pytest.mark.asyncio
+async def test_continuous_unknown_approval_keeps_original_claim_and_reconciles(operation, monkeypatch):
+    from core.conversation_store import reconcile_reentrant_calls, unresolved_tool_calls
+
+    state, effects = operation
+    state.hook_state.update(autonomy_mode="continuous_research", continuous_loop=True)
+    state._tool_dispatches = {"original": "anchor"}
+    record = approve(state, await pending(state))
+    with approvals._record(state, record["operation_id"]) as (saved, path):
+        saved.update(phase="executing", claim="previous-worker")
+        approvals._write(path, saved)
+    receipt = await approvals.run_approved(state, record["operation_id"])
+    assert receipt["do_not_resubmit"] and receipt["outcome"] == "unknown"
+    assert not effects
+    recovered = {"status": "success", "receipt": "original"}
+    monkeypatch.setattr(tool_registry.get_tool("approval_probe"), "interrupted_recovery",
+                        lambda arguments, **kw: {"result": recovered})
+    messages = [
+        LLMMessage(role="assistant", tool_calls=[{
+            "id": "original", "type": "function",
+            "function": {"name": "approval_probe", "arguments": json.dumps({"value": "frozen"})}
+        }]),
+        LLMMessage(role="tool", tool_call_id="original", name="approval_probe", content=json.dumps(receipt)),
+    ]
+    await reconcile_reentrant_calls(state, messages, turn=2)
+    assert not unresolved_tool_calls(messages)
+    assert await approvals.run_approved(state, record["operation_id"]) == recovered
+    assert not effects
+
+
+@pytest.mark.asyncio
 async def test_real_loop_resumes_operation_without_model_resubmission(operation):
     state, effects = operation
     payload = await pending(state)

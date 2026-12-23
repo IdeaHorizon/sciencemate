@@ -200,7 +200,7 @@ export function SessionComposerBar({
       <div className="composer-chip-wrap">
         <button
           type="button"
-          className={`composer-chip composer-chip--mode${mode === "autonomous" || mode === "unattended" ? " is-on" : ""}`}
+          className={`composer-chip composer-chip--mode${mode && mode !== "assisted" ? " is-on" : ""}`}
           onClick={() => setOpenMenu(openMenu === "mode" ? null : "mode")}
           aria-haspopup="dialog"
           aria-expanded={openMenu === "mode"}
@@ -243,10 +243,12 @@ export function SessionComposerBar({
                 disabled={!canChangeMode || modeBusy}
                 onClick={() => {
                   setOpenMenu(null);
-                  onModeChange("unattended");
+                  onModeChange(mode === "continuous_research" ? mode : "unattended");
                 }}
               >
-                {t({ zh: "撤销统一预授权，保留无人值守", en: "Revoke blanket approval and stay unattended" })}
+                {t(mode === "continuous_research"
+                  ? { zh: "撤销统一预授权，保留持续科研", en: "Revoke blanket approval and keep researching" }
+                  : { zh: "撤销统一预授权，保留无人值守", en: "Revoke blanket approval and stay unattended" })}
               </button>
             </div>
           )}

@@ -37,8 +37,9 @@ def bridge(tmp_path, monkeypatch):
 
     async def handler(state, action, params):
         request = {**params, "action": action, "project_id": state.project_id, "resource_id": "r"}
-        if action in ("submit", "exec"):
+        if action in ("submit", "exec", "lookup"):
             request["job_id"] = job_id(request.pop("idempotency_key"))
+        if action in ("submit", "exec"):
             request["agent_source"] = AGENT.read_text()
         requests.append((state.run_id, action, request.get("job_id")))
         process = await asyncio.create_subprocess_exec(

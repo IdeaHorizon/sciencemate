@@ -710,15 +710,14 @@ def assemble_the_release_dir(dmg: Path, release_url: str,
     (release / "install.sh").write_text(script, encoding="utf-8")
     (release / "install.sh").chmod(0o755)
 
-    # Windows 那条同一个道理、同一个形状：`irm …/install.ps1 | iex` 不经浏览器，
-    # 于是文件不带网络来源标记，SmartScreen 不会去问它签没签名。
-    # 它只需要烧一个地址 —— 安装器叫什么由发布目录的 SHA256SUMS 说了算（一个真相源）。
+    # 直接分发和发布时改写 URL 的两条路径共用 PowerShell 5.1 编码检查。
     ps1 = (Path(__file__).resolve().parent / "install.ps1").read_text(encoding="utf-8")
-    ps1_baked = ps1.replace("$DefaultUrl = '__RELEASE_URL__'",
-                            f"$DefaultUrl = '{release_url.strip().rstrip('/')}'")
-    if "__RELEASE_URL__" in ps1_baked.replace("('__RELEASE' + '_URL__')", ""):
+    ps1_baked = _sibling("publish_release").bake_the_release_url(
+        "install.ps1", ps1, release_url.strip().rstrip("/")
+    )
+    if "__RELEASE_URL__" in ps1_baked:
         raise SystemExit("install.ps1 模板里 __RELEASE_URL__ 出现在赋值行之外 —— 替换后会留下残留")
-    (release / "install.ps1").write_text(ps1_baked, encoding="utf-8")
+    (release / "install.ps1").write_text(ps1_baked, encoding="ascii")
 
     lines = []
     for path in sorted(release.iterdir()):

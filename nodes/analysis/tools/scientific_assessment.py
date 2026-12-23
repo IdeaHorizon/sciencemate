@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 
 from core.artifact_provenance import true_producer
+from core import issue_review, research_claims, research_issues
 from core.project_workspace import ProjectWorkspaceError, resolve_tool_path
 from core.secrets import is_sensitive_path
 from core.tool_registry import HandoffView, ToolDefinition, register_tool
@@ -165,7 +166,7 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         basis="insufficient_evidence", manuscript_implications=None,
         evidence_paths=None, artifact_ids=None, project_replan=None, study_dispatch_id=None,
         study_dispatch_ids=None, study_action=None, direction_choice=None, provisional=False, finding=None,
-        responds_to_message_id=None, **_):
+        responds_to_message_id=None, manuscript_case=None, issue_reviews=None, **_):
     if assessment is None:
         assessment = finding
     if not isinstance(assessment, str) or not assessment.strip():
@@ -214,6 +215,14 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         "manuscript_implications": manuscript_implications or [], "evidence_observations": evidence,
         "scientific_approval_implied": False,
         "note": "An Analysis opinion for its actual task. Existing evidence can suffice; new research is not required. Available bytes do not certify the scientific reasoning."}
+    if isinstance(manuscript_case, dict):
+        metadata["manuscript_case"] = manuscript_case
+        if research_issues.enabled(state):
+            binding, hold = research_claims.check(state, metadata)
+            metadata["question_binding"] = binding
+            if hold:
+                # Preserve even a negative opinion, but do not make it a writing credential.
+                metadata["article_hold"] = hold
     if isinstance(finding, str) and finding.strip():
         metadata["finding"] = finding.strip()
     delivered = state.hook_state.get("delivered_research_messages", {})
@@ -272,6 +281,12 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         metadata["study_comparison_result"] = receipts[0]
     if len(receipts) > 1:
         metadata["study_comparison_results"] = receipts
+    if issue_reviews and research_issues.enabled(state):
+        try:
+            metadata["issue_reviews"] = issue_review.bind_reviews(
+                state, issue_reviews, metadata, receipts, evidence_paths)
+        except (ValueError, TypeError, OSError, KeyError) as exc:
+            return {"status": "error", "error": str(exc)}
     if escalation:
         metadata["project_replan"] = escalation
         metadata["review_critique_id"] = inputs.get("review_critique_id")
@@ -319,6 +334,7 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
         parent_run_id=state.parent_run_id, disposition=disposition, declared_basis=basis,
         scientific_approval_implied=False)
     return {"status": "success", **saved, "assessment_available": True, "task_completion_implied": False,
+        **({"article_hold": metadata["article_hold"]} if metadata.get("article_hold") else {}),
         **({"author_declared_provisional": True} if provisional is True else {}), "disposition": disposition,
         "declared_basis": basis, "evidence_observations": evidence,
         **({"direction_choice": metadata["direction_choice"]} if direction_choice is not None else {}),
@@ -328,7 +344,7 @@ async def _report_scientific_assessment(state, assessment=None, disposition="unr
 register_tool(ToolDefinition(
     name="report_scientific_assessment",
     result_view=HandoffView(
-        fields=("status", "error", "id", "version", "path", "assessment_available",
+        fields=("status", "error", "article_hold", "id", "version", "path", "assessment_available",
                 "task_completion_implied", "scientific_approval_implied", "author_declared_provisional",
                 "disposition", "declared_basis", "direction_choice", "evidence_observations"),
         priority_paths=("/direction_choice/action", "/direction_choice/selected_course",
@@ -347,6 +363,22 @@ register_tool(ToolDefinition(
             "Explain how a competing interpretation changes the result. Use separate fields for sources and IDs.")},
         "disposition": {"type": "string", "description": "retain, revise or unresolved; an unknown label remains unverified without discarding the reasoning."},
         "basis": {"type": "string", "description": "existing_evidence, supplemented_evidence or insufficient_evidence. Reading archived results or deriving their implications uses existing evidence. Disclose any newly generated synthetic observations as such, even for seeded code; separate them from new empirical measurements. A label alone does not verify execution."},
+        "issue_reviews": issue_review.SCHEMA,
+        "manuscript_case": {
+            "type": "object",
+            "description": "Only for a proposed research article backed by inspected evidence. If the "
+                "contribution is weak or a material gap remains, omit this and recommend investigation or a pivot.",
+            "properties": {
+                **research_claims.PROPERTIES,
+                "claim": {"type": "string", "description": "Precise claim the evidence supports."},
+                "contribution": {"type": "string", "description": "What changes relative to the closest work?"},
+                "critical_tests": {"type": "string", "description": "Decisive tests, controls, failed alternatives and actual outcomes."},
+                "remaining_limits": {"type": "string", "description": "Why do remaining boundaries leave the claim and contribution intact?"},
+                "resolved_runs": {"type": "array", "items": {"type": "object", "properties": {
+                    "run_id": {"type": "string"}, "resolution": {"type": "string", "enum": ["replaced", "irrelevant"]},
+                    "basis": {"type": "string", "description": "Cite replacement evidence or show why the changed claim is independent."}},
+                    "required": ["run_id", "resolution", "basis"]}},
+            }, "required": ["claim", "contribution", "critical_tests", "remaining_limits"]},
         "manuscript_implications": {"type": "array", "items": {"type": "string"}},
         "evidence_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
         "study_action": {"type": "string", "enum": ["continue", "retry", "revise", "exploratory", "stop"],

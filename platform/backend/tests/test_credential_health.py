@@ -316,3 +316,41 @@ def test_connection_failure_chain_is_bounded_even_with_a_cycle():
     error.__cause__ = error
     assert mb._probe_connection_failure(error, vision=True) == (
         'vision probe could not reach provider: ConnectionRefusedError(os_error=111)')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual, advertised, expected", [
+    (None, 131072, 131072),
+    (64000, 131072, 64000),
+    (1000000, 131072, 131072),
+    (None, None, None),
+    (None, True, None),
+    (None, "128k", None),
+])
+async def test_model_capacity_uses_only_the_matching_catalog_entry(
+    monkeypatch, manual, advertised, expected
+):
+    backend = _backend(context_window_tokens=manual)
+    _patch_http(monkeypatch, response=_Response(200, body={"data": [
+        {"id": "another-model", "context_length": 16000},
+        {"id": "m", "max_model_len": advertised, "max_output_tokens": 8192},
+    ]}))
+    ok, _ = await mb.probe_backend_credential(backend)
+    assert ok
+    assert backend.context_window_tokens == expected
+
+
+@pytest.mark.asyncio
+async def test_catalog_updates_can_grow_without_erasing_a_manual_limit(monkeypatch):
+    backend = _backend(context_window_tokens=1_000_000)
+    for limit, effective in [(128000, 128000), (1500000, 1000000)]:
+        _patch_http(monkeypatch, response=_Response(200, body={"data": [
+            {"id": "m", "context_length": limit},
+        ]}))
+        ok, _ = await mb.probe_backend_credential(backend)
+        assert ok
+        assert backend.registered_window_tokens == 1_000_000
+        assert backend.catalog_window_tokens == limit
+        assert backend.context_window_tokens == effective
+    backend.context_window_tokens = None
+    assert backend.context_window_tokens == 1500000

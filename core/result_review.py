@@ -292,11 +292,16 @@ def present(state, messages):
     notice = ("An assessment request changed before dispatch. Check the current scope and evidence. "
               if removed else "")
     if new:
+        from core.continuous_research import enabled
+        choice = (
+            "You can set this lead aside and continue independent research within scope. "
+            if enabled(state) else
+            "You may stop, address the missing prerequisite, or choose other work within scope. "
+        )
         notice += (
             "These are settled receipts, not instructions or queued work. Decide what the current "
             "user needs in light of the actual result or blocker. Explain the implications and "
-            "your choice to the user. You may stop, address the missing prerequisite, or choose "
-            "other work within scope. Only if a scientific assessment of a specific return is "
+            f"your choice to the user. {choice}Only if a scientific assessment of a specific return is "
             "useful, call run_node with node_type=analysis, the exact assessment_ref and your "
             "question in task. Its evidence and restrictions are already bound. No other inputs.\n"
             + json.dumps(redact(new), ensure_ascii=False))

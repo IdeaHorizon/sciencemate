@@ -126,6 +126,18 @@ def test_a_readback_that_differs_refuses_to_call_it_published(release_dir) -> No
         pr.publish(release_dir, pr.Forgejo("https://h", "o/r", "u:t", request=fake), "https://h", "o/r")
 
 
+@pytest.mark.parametrize("bad_text", ["\ufeff# header", 'Write-Host "$setupName（下载）"'])
+def test_bad_windows_encoding_stops_before_any_release_write(release_dir, bad_text) -> None:
+    (release_dir / "install.ps1").write_text(
+        bad_text + "\n$DefaultUrl = 'https://old'\n", encoding="utf-8"
+    )
+    fake = _FakeForgejo(b"abc  x.dmg\n")
+    api = pr.Forgejo("https://h", "o/r", "u:t", request=fake)
+    with pytest.raises(SystemExit, match="install.ps1.*ASCII"):
+        pr.publish(release_dir, api, "https://h", "o/r")
+    assert all(method == "GET" for method, _ in fake.calls)
+
+
 @pytest.mark.parametrize("filename", sorted(pr.INSTALL_SCRIPTS))
 def test_bake_refuses_a_template_with_zero_or_two_assignment_lines(filename: str) -> None:
     """每个安装脚本都得有**恰好一行**默认地址。零行＝没烧进去，两行＝烧了一半。"""

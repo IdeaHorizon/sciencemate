@@ -105,6 +105,7 @@ async def recover_stops(factory):
                     Run.summary["interruptionDeliveredAt"].as_string().is_(None),
                     ExecutionEvent.kind == "run.interrupt_requested",
                     ExecutionEvent.payload["requestedBy"].as_string().is_not(None),
+                    ExecutionEvent.payload["requestedBy"].as_string() != "no_watcher",
                 )
             )
         ).all()

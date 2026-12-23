@@ -9,22 +9,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-DEFAULT_MAX_CONTEXT_TOKENS = 256000
-"""没有任何人说话时的上下文窗口 —— summarizer 在它的 70% 处开始压缩。
+DEFAULT_MAX_CONTEXT_TOKENS = 1_000_000
+UNKNOWN_MODEL_CONTEXT_TOKENS = 256_000
 
-**它只是兜底**：真实窗口是模型的属性，平台在建 worker 环境时按所选连接的
-`context_window_tokens` 注入 `LLM_CONTEXT_WINDOW`，节点 yaml 显式写了更优先。
-兜底值只在"谁都没填"的时候生效。
+# Only stable, unambiguous API model identifiers qualify. A custom gateway
+# may expose a smaller window, which always takes precedence over this prior.
+_MILLION_TOKEN_MODELS = frozenset({
+    "deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro",
+    "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214",
+})
 
-2026-08-20 从 120000 提到 256000（wangd）。原值是照 128K 一代模型定的，而在跑
-的连接（DeepSeek V4 系列）是 1M 窗口 —— 84k 处就开始反复压缩，等于把大半个
-可用上下文扔了。⚠️ 反过来的代价：真是 128K 窗口的模型如果**也没填**
-context_window_tokens，压缩会晚到 179k 才触发，那时早已撞穿 provider 硬上限。
-所以每条连接都该把真实窗口填上，别靠这个数。
 
-改这个值时记得：`core/loader.py`、`chat.py` 从这里导入，前端占位文案由
-`platform/frontend/src/features/settings/lib/model-defaults.test.ts` 钉住。
-"""
+def model_window(model: str, declared: int | None) -> int:
+    """Prefer the selected deployment's capacity. Never infer it from a UI label."""
+    if declared and declared > 0:
+        return declared
+    if not model or model.casefold().rsplit("/", 1)[-1] in _MILLION_TOKEN_MODELS:
+        return DEFAULT_MAX_CONTEXT_TOKENS
+    return UNKNOWN_MODEL_CONTEXT_TOKENS
+
 
 @dataclass
 class HandoffPolicy:
@@ -38,13 +41,13 @@ class HandoffPolicy:
 class SummarizerConfig:
     """节点 context 压缩配置。
 
-    触发：当 messages 估算 token 数 > trigger_threshold * max_context_tokens。
+    按校准后的输入和工具定义计量，始终给回复和安全余量留出空间。
     原始指令与未确认动作保留；近期轮次与关键调用是活跃视图的优先保留偏好。
     摘要候选由 lifecycle 验收，预算不足时已确认历史可逐字归档并按引用恢复。
     """
     enabled: bool = True
     trigger_type: str = "token_threshold"   # "token_threshold" | "turn_count" | "never"
-    trigger_threshold: float = 0.7          # 占 max_context_tokens 的比例
+    trigger_threshold: float = 0.9          # 默认按有效窗口的 90% 计算
     keep_system: bool = True                # 永远保留所有 system 消息（含 initial 和 hook-injected）
     keep_last_n_turns: int = 3              # 预算允许时保留最近 N 个完整消息组
     # Summary candidates retain these exchanges verbatim. Confirmed history
@@ -81,6 +84,7 @@ class NodeHarness:
 
     skills: list[str] = field(default_factory=list)  # 已注册的 skill 名
     tools: list[str] = field(default_factory=list)   # 已注册的工具名
+    tool_groups: dict = field(default_factory=dict)
 
     # 检索 / 上下文预算
     memory_query: str = ""

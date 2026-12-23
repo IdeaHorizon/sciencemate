@@ -1,7 +1,7 @@
 import { say, type Language } from "../../../shared/i18n/language.ts";
 import type { ExecutionEvent } from "../../execution/lib/execution-event.ts";
 import { activityForSnapshot } from "../../execution/lib/run-activity-detail.ts";
-import { summarizeChildStep } from "../../execution/lib/child-step-summary.ts";
+import { childProgressMeta, summarizeChildStep } from "../../execution/lib/child-step-summary.ts";
 import { nodeDisplayName } from "../../execution/lib/display-names.ts";
 import { parseRunLineage } from "../../execution/lib/research-map.ts";
 import type { ChatPause } from "../../chat/types.ts";
@@ -73,23 +73,12 @@ export function projectSessionLiveBanner(input: {
       || activeChild.title
       || "research";
     const summary = summarizeChildStep(activeChild, activity.narration, activity.workspaceChanges, lang);
-    const meta: string[] = [];
-    if (summary.turnCount > 0) {
-      meta.push(say({ zh: "第 {turn} 步", en: "Step {turn}" }, lang, { turn: summary.turnCount }));
-    }
-    if (summary.actionCount > 0) {
-      meta.push(say(
-        { zh: "{count} 项操作", en: "{count} action{s}" },
-        lang,
-        { count: summary.actionCount, s: summary.actionCount === 1 ? "" : "s" },
-      ));
-    }
     return {
       kind: "running",
       nodeLabel: nodeDisplayName(nodeType, lang),
       headline: summary.headline ?? say({ zh: "正在推进研究步骤", en: "Working on this step" }, lang),
       liveAction: summary.liveAction,
-      progressMeta: meta.join(" · ") || undefined,
+      progressMeta: childProgressMeta(summary, lang).join(" · ") || undefined,
       targetNode: { nodeType, stepId: activeChild.id },
     };
   }

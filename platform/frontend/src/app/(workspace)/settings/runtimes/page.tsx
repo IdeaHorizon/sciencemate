@@ -15,14 +15,7 @@ import { ModelConnections, type ModelsClient } from "@/features/settings/compone
 import { Button } from "@/shared/ui";
 import { useT } from "@/shared/i18n";
 
-function formatBytes(value: number | null) {
-  if (value === null) return "—";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let size = value;
-  let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
-  return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
-}
+import { formatCapacity as formatBytes } from "@/features/compute/storage";
 
 function LocalComputeStrip() {
   const t = useT();
@@ -30,12 +23,18 @@ function LocalComputeStrip() {
   const data = compute.data;
   if (!data?.capacity) return null;
   const capacity = data.capacity;
+  const drives = data.nodes[0]?.storage.drives;
   const activeSessions = data.schedulers.reduce((sum, s) => sum + s.active_sessions, 0);
   return (
     <dl className="runtime-compute-strip" aria-label={t({ zh: "本机实时算力", en: "Local compute capacity" })}>
       <div><dt>CPU</dt><dd>{capacity.cpu_logical_cores === null ? "—" : t({ zh: "{n} 核", en: "{n} cores" }, { n: capacity.cpu_logical_cores })}</dd></div>
       <div><dt>{t({ zh: "可用内存", en: "Memory" })}</dt><dd>{formatBytes(capacity.memory_available_bytes)}</dd></div>
-      <div><dt>{t({ zh: "可用存储", en: "Storage" })}</dt><dd>{formatBytes(capacity.storage_free_bytes)}</dd></div>
+      {drives?.length ? drives.map((d) => (
+        <div key={d.drive}>
+          <dt>{d.drive} {d.app_data ? t({ zh: "可用 · 应用数据", en: "free · app data" }) : t({ zh: "可用", en: "free" })}</dt>
+          <dd>{formatBytes(d.free_bytes)}</dd>
+        </div>
+      )) : <div><dt>{t({ zh: "可用存储", en: "Storage" })}</dt><dd>{formatBytes(capacity.storage_free_bytes)}</dd></div>}
       <div><dt>GPU</dt><dd>{capacity.gpu_count === null ? "—" : capacity.gpu_count}</dd></div>
       <div><dt>{t({ zh: "运行中", en: "Active" })}</dt><dd>{activeSessions}</dd></div>
     </dl>

@@ -246,6 +246,7 @@ def _inject_notice(state, messages: list, *, turn: int, source: str,
         "truncation_recovery": "truncation_recovery",
         "delegation_adjusted": "delegation_direction",
         "delegation_guidance": "delegation_direction",
+        "research_iteration": "research_iteration",
     }
     message.context_slot = slots.get(source)
     messages.append(message)
@@ -600,6 +601,13 @@ async def restore_pause(harness, state, messages, llm):
         messages[index] = LLMMessage(role="tool", name=message.name, tool_call_id=call_id,
                                      content=json.dumps(result, ensure_ascii=False))
         if result.get("status") != "pause":
+            from core import research_isolation
+            from core.conversation_store import tool_result_is_unconfirmed
+            if research_isolation.active(state) and tool_result_is_unconfirmed(result):
+                research_isolation.remember(state, call)
+                state.append_transcript("tool_result", turn=saved["paused_at_turn"], name=message.name,
+                                        tool_call_id=call_id, content=messages[index].content,
+                                        approval_resumed=True)
             await _finish_approved_tool_turn(harness, state, messages, call, result,
                                               turn=saved["paused_at_turn"], execution_id=record["operation_id"])
         _persist_messages_checkpoint(state, messages, turn=saved["paused_at_turn"])
@@ -778,7 +786,9 @@ async def run_loop(
             _persist_messages_checkpoint(state, result.messages, turn=result.turns)
         if harness.node_type == "_orchestrator":
             from core.coordinator_turn import record
+            from core.continuous_research import note_turn
             record(state, result)
+            note_turn(state, result)
         if result.terminal_cause != "node_work_yield" and (not configured(harness) or (not owned(state) and result.status != "suspended")):
             publish_finished(state, result)
         return result
@@ -808,7 +818,7 @@ async def _run_loop_body(
         if consult:
             tools_for_node = [*tools_for_node, consult]
             allowed_tools.add(consult.name)
-    from core import callee_policy, coordinator_tools
+    from core import callee_policy, coordinator_tools, research_progress
 
     callee_policy.bind(state, harness)
     tool_schemas = [tool_registry.to_openai_schema(t) for t in tools_for_node]
@@ -849,11 +859,8 @@ async def _run_loop_body(
             n_tools=len(tool_schemas),
         )
 
-    # v3.4 context 真校准（其一）：tool schemas 每轮全量随请求发送但不在 messages
-    # 里 —— 此前 summarizer 估算完全没数它（orchestrator 几十个工具是 E2E#2 本地
-    # 132k vs 服务端 245.8k 差距的一大来源）。算一次落 hook_state 给 should_compress。
-    state.hook_state["_tool_schema_tokens"] = _summarizer.estimate_text_tokens(
-        json.dumps(tool_schemas, ensure_ascii=False)) if tool_schemas else 0
+    from core import tool_catalog
+    measured_tools = None
 
     all_tool_calls: list[dict] = []
     # issue #184：provider tool-call 协议故障的两个 per-run 簿记器。
@@ -939,7 +946,10 @@ async def _run_loop_body(
                               terminal_cause="delegation_recalled")
         return None
 
-    for turn in range(max(turn_offset(state), start_turn or 0) + 1, _max_turns + 1):
+    from core import research_isolation
+    child_idle_batches = 0
+    first_turn = max(turn_offset(state), start_turn or 0) + 1
+    for turn in range(first_turn, _max_turns + 1):
         # Resuming an approved tool finishes its owner hooks before the next
         # model turn. Honor a terminal owner result through this same exit.
         final_result = _hook_terminal_result(
@@ -1008,7 +1018,9 @@ async def _run_loop_body(
 
         recovery_checkpoint = None
         selected_wait = None
-        if turn == 1:
+        reconcile = turn == 1 or (turn == first_turn and bool(getattr(state, "_research_holds", None)))
+        if reconcile:
+            research_isolation.restore_pending(state, messages, turn=turn)
             try:
                 recovery_checkpoint = json.loads(_checkpoint_path(state).read_text())
             except (OSError, ValueError):
@@ -1019,7 +1031,7 @@ async def _run_loop_body(
             from core import child_dispatch
             await child_dispatch.resume_background(state)
         await job_wait.resume(state, messages, turn=turn)
-        if turn == 1:
+        if reconcile:
             from core.conversation_store import (
                 UnconfirmedToolOutcome,
                 reconcile_reentrant_calls,
@@ -1041,17 +1053,21 @@ async def _run_loop_body(
                     turn=turn, all_tool_calls=all_tool_calls, max_turns=_max_turns,
                 )
             unresolved = unresolved_tool_calls(messages)
+            unresolved.update(research_isolation.held_names(state))
             unresolved.update(child_dispatch.unconfirmed_background(state))
             state.hook_state["_unconfirmed_tool_calls"] = unresolved
             if unresolved:
                 state.append_transcript("tool_outcome_unconfirmed", calls=unresolved,
                                         do_not_resubmit=True)
                 if harness.node_type != "_orchestrator":
+                    if research_isolation.active(state):
+                        _persist_messages_checkpoint(state, messages, turn=turn)
                     raise UnconfirmedToolOutcome("Original child action still needs reconciliation")
                 _inject_notice(state, messages, turn=turn, source="tool_outcome_unconfirmed",
                     text="以下原动作的结果尚未确认：" + json.dumps(unresolved, ensure_ascii=False)
-                    + "。可以回答用户和调用只读工具核查；执行入口会阻止新的副作用动作，"
-                      "不要重新提交或宣称原动作已经失败。")
+                    + ("。" + research_isolation.NOTICE if research_isolation.active(state) else
+                       "。可以回答用户和调用只读工具核查；执行入口会阻止新的副作用动作，"
+                       "不要重新提交或宣称原动作已经失败。"))
             if retired:
                 _persist_messages_checkpoint(state, messages, turn=turn)
 
@@ -1146,23 +1162,10 @@ async def _run_loop_body(
         _turn_rollback_messages = list(messages)
         _turn_rollback_len = len(messages)
 
-        # Evict older tool views. Their receipts remain available by range.
-        from .tool_result_view import MAX_PAGE_BYTES, project_tool_results
-        if (_wv := _ctx_view.get(state)) is not None:
-            tool_view = project_tool_results(harness, state, messages, output_tokens=_output_budget)
-            _ws_budget = _summarizer.derived_tool_budget_bytes(
-                harness, state, tool_view, output_tokens=_output_budget)
-            _dropped = _wv.enforce_budget(messages, max_bytes=_ws_budget,
-                                          protect_turn_ge=turn - 1, rendered=tool_view)
-            if _dropped:
-                render_context_change(state, messages, _wv.apply(messages),
-                                      turn=turn, source="working_set_eviction")
-                state.append_transcript(
-                    "working_set_evicted", turn=turn, count=_dropped,
-                    budget_bytes=_ws_budget, **_wv.stats(),
-                )
-
         # ── (1) on_turn_start hooks 注入 ─────────────────────────────
+        if state.node_type in {"_orchestrator", "analysis"}:
+            from core.research_iteration import present as present_research
+            present_research(state, messages, turn=turn, first=turn == first_turn)
         pre_msgs = await loop_hooks.run_on_turn_start(hooks, ctx)
         if pre_msgs:
             for m in pre_msgs:
@@ -1180,6 +1183,53 @@ async def _run_loop_body(
         final_result = _hook_terminal_result(harness, state, messages, turn, all_tool_calls)
         if final_result is not None:
             break
+
+        # A turn-start hook can change the editing phase and the available tools.
+        # Freeze one request view before budgeting, paging and provider dispatch.
+        if coordinator:
+            if state.hook_state.pop("_refresh_resource_bindings", False):
+                bound_resources = await remote_resources.bound_resources(state)
+            refreshed = coordinator_tools.mounted(
+                all_schemas, state.hook_state.get("_coordinator_tool_groups", ()), bound_resources
+            )
+            if refreshed != tool_schemas:
+                tool_schemas = refreshed
+        request_tools = tool_schemas
+        if harness.node_type in {"analysis", "writing"}:
+            request_tools = [
+                t for t in tool_schemas if t["function"]["name"] != "publish_reader_copy"
+            ]
+        editor = state.hook_state.get("reader_edit_target") or {}
+        if editor.get("started") and editor.get("response_is_document"):
+            request_tools = [
+                t for t in tool_schemas if t["function"]["name"] in editor["editor_tools"]
+            ]
+        intervention = False
+        if turn == first_turn and harness.node_type == "_orchestrator":
+            selected = research_progress.recovery_tools(state, request_tools)
+            intervention = selected is not request_tools
+            request_tools = selected
+        request_tools = tool_catalog.project(harness, state, request_tools)
+        if request_tools != measured_tools:
+            tool_catalog.measure(state, request_tools)
+            measured_tools = request_tools
+
+        # Evict older tool views. Their receipts remain available by range.
+        from .tool_result_view import page_byte_limit, project_tool_results
+        if (_wv := _ctx_view.get(state)) is not None:
+            tool_view = project_tool_results(harness, state, messages, output_tokens=_output_budget)
+            _ws_budget = _summarizer.derived_tool_budget_bytes(
+                harness, state, tool_view, output_tokens=_output_budget)
+            _dropped = _wv.enforce_budget(messages, max_bytes=_ws_budget,
+                                          protect_turn_ge=turn - 1, rendered=tool_view)
+            if _dropped:
+                render_context_change(state, messages, _wv.apply(messages),
+                                      turn=turn, source="working_set_eviction")
+                state.append_transcript(
+                    "working_set_evicted", turn=turn, count=_dropped,
+                    budget_bytes=_ws_budget, **_wv.stats(),
+                )
+
         from .context_lifecycle import prepare_request_client, refocus_history
         if state.hook_state.pop("_refocus_after_stall", False):
             refocus_history(harness, state, messages, turn=turn, reason="stalled_revision",
@@ -1196,8 +1246,8 @@ async def _run_loop_body(
 
         # ── (1.5) 发送前不变量：这份请求必须装得下 ──────────────────────
         # 渲染出的 context ≤ 窗口是本框架的可证性质，不是撞上 400 再救的火。
-        # hook 注入发生在 (0.5) 驱逐之后，所以这里必须再量一次；超了就带着
-        # 注入后的现场重新驱逐，还超就收缩本轮输出预算，仍然不够 = 非工具
+        # 压缩和模型绑定都可能改变实际预算。发送前重新度量，还超就收缩
+        # 本轮输出预算，仍然不够 = 非工具
         # 部分独自超窗（真实数据里极罕见）——那是结构性放不下，明确失败，
         # 绝不发出一个注定 400 的请求（issue #710）。
         _send_output_budget = _output_budget
@@ -1275,19 +1325,6 @@ async def _run_loop_body(
                                                   output_tokens=_send_output_budget)
         _local_prompt_est = _request_context.message_tokens
         # ── (2) LLM 调用 ────────────────────────────────────────────
-        if coordinator:
-            if state.hook_state.pop("_refresh_resource_bindings", False):
-                bound_resources = await remote_resources.bound_resources(state)
-            refreshed = coordinator_tools.mounted(all_schemas, state.hook_state.get("_coordinator_tool_groups", ()), bound_resources)
-            if refreshed != tool_schemas:
-                tool_schemas = refreshed
-                state.hook_state["_tool_schema_tokens"] = _summarizer.estimate_text_tokens(json.dumps(tool_schemas, ensure_ascii=False))
-        request_tools = tool_schemas
-        if harness.node_type in {"analysis", "writing"}:
-            request_tools = [t for t in tool_schemas if t["function"]["name"] != "publish_reader_copy"]
-        editor = state.hook_state.get("reader_edit_target") or {}
-        if editor.get("started") and editor.get("response_is_document"):
-            request_tools = [t for t in tool_schemas if t["function"]["name"] in editor["editor_tools"]]
         _req_bytes, _req_digest = digest_messages(_request_messages)
         state.append_transcript(
             "llm_request", turn=turn, n_messages=len(_request_messages),
@@ -1297,6 +1334,7 @@ async def _run_loop_body(
             response = await request_llm.chat(
                 _request_messages,
                 tools=request_tools or None,
+                **({"require_action": True} if intervention and type(request_llm) is LLMClient else {}),
                 max_tokens=_send_output_budget,
                 temperature=harness.temperature,
                 timeout=harness.llm_timeout_s,        # v1.4: owner_config 可 override（None = 用 LLMClient default）
@@ -1353,7 +1391,7 @@ async def _run_loop_body(
 
         from core.conversation_store import unresolved_tool_calls
         delivered = read_progress.acknowledge(state, _request_messages, turn=turn)
-        occupied_ids = set(unresolved_tool_calls(messages))
+        occupied_ids = set(unresolved_tool_calls(messages)) | set(research_isolation.held_names(state))
         for call in response.tool_calls or []:
             original_id = call.get("id")
             if original_id in occupied_ids:
@@ -1441,7 +1479,7 @@ async def _run_loop_body(
                     )
 
         # ── 这一次请求把窗口占到了哪里（给人看的那份）──────────────────────
-        # 界面上"当前上下文 xx / 窗口 · 到 70% 自动压缩"读的就是这条。放在
+        # 界面从这条事件读取上下文用量和压缩阈值。放在
         # 校准更新**之后**：服务端刚报的 prompt_tokens 已经喂进观测比，报告里
         # 的 effective 与下一轮 should_compress 用的是同一个系数。
         # 量实际发送视图；canonical messages 保留完整来源槽供恢复与下轮压缩。
@@ -1703,8 +1741,19 @@ async def _run_loop_body(
                 terminal_cause="hook_terminal_completed" if success else "hook_terminal_failed")
             break
 
+        # A provider can ignore required tool choice. Keep its actual response
+        # intact and record any independent check as a separate host action.
+        batch_calls = response.tool_calls
+        scheduled = None
+        if (coordinator and research_progress.needs_action(state)
+                and not editor.get("started") and not state.hook_state.get("injected_messages")
+                and (not batch_calls or intervention) and research_progress.idle_response(response)):
+            scheduled = research_progress.independent_check(state, tool_schemas)
+            if scheduled:
+                batch_calls = [*(batch_calls or ()), scheduled]
+
         # LLM 不再调工具 → loop 结束
-        if not response.tool_calls:
+        if not batch_calls:
             final_text = response.content or ""
 
             # A supported JSON contract is checked against the actual result,
@@ -1927,11 +1976,24 @@ async def _run_loop_body(
         from .tool_request import ToolRequest
         binding_for_tools = getattr(type(request_llm), "tool_request_binding", None)
         tool_request = ToolRequest(binding_for_tools(request_llm) if binding_for_tools else None)
-        _pre_executed = await _pre_execute_safe_prefix(
-            state, harness, response.tool_calls, turn=turn, tool_request=tool_request)
-        dispatch_introduced = len((response.content or "").strip()) >= 4
-        for call in response.tool_calls:
+        # On a recovery request do not pre-execute a disallowed polling call.
+        _pre_executed = {} if intervention else await _pre_execute_safe_prefix(
+            state, harness, batch_calls, turn=turn, tool_request=tool_request)
+        dispatch_introduced = scheduled is not None or len((response.content or "").strip()) >= 4
+        for call in batch_calls:
             from core.naming import canonical_tool_name
+
+            if call is scheduled:
+                check("research.independent_check")
+                if closing(state):
+                    raise ResearchTimeExpired()
+                # Only append the framework call after closing all genuine
+                # provider tool messages. Recovery can now bind to its own ID.
+                _inject_notice(state, messages, turn=turn, source="research_independent_check",
+                               text="多轮未获得新材料，调度器在原授权范围内安排一次独立的本地复核。")
+                messages.append(LLMMessage(role="assistant", origin="framework", content=None,
+                                           tool_calls=[scheduled]))
+                state.append_transcript("research_independent_check", turn=turn, call=scheduled)
 
             tool_name = canonical_tool_name(call["function"]["name"])
             raw_args = call["function"].get("arguments")
@@ -1961,6 +2023,10 @@ async def _run_loop_body(
                     _executed_for_real = False
                     result = {"status": "deferred", "executed": False,
                               "note": "Caller changed this assignment. Reassess before further work."}
+                elif intervention and research_progress.defer_poll(tool_name, args):
+                    _executed_for_real = False
+                    result = dict(status="deferred", executed=False, reason="research_action_required",
+                                  note="重复等待没有产生新材料。改做一次独立核查、检索或推导，原作业继续受管。")
                 elif tool_name not in allowed_tools:
                     _executed_for_real = False
                     result = {
@@ -1989,8 +2055,9 @@ async def _run_loop_body(
                         if (_cached.get("already_in_context") and _view is not None
                                 and tool_name != "read_tool_result"):
                             reused_read_content = _view.live_read_content(tool_name, args, messages, call["id"])
+                            page_limit = page_byte_limit(harness, state)
                             if (reused_read_content is not None
-                                    and len(reused_read_content.encode()) > MAX_PAGE_BYTES):
+                                    and len(reused_read_content.encode()) > page_limit):
                                 reused_read_content = None
                             if reused_read_content is not None:
                                 result = json.loads(reused_read_content)
@@ -2017,7 +2084,16 @@ async def _run_loop_body(
                             try:
                                 read_revision = _tool_cache.read_revision(state, tool_name, args)
                                 _persist_messages_checkpoint(state, messages, turn=turn)
-                                result = await tool_request.execute(tool_name, state, args)
+                                from core.conversation_store import UnconfirmedToolOutcome
+                                try:
+                                    result = await tool_request.execute(tool_name, state, args)
+                                except UnconfirmedToolOutcome:
+                                    if not research_isolation.active(state):
+                                        raise
+                                    from core import cancellation
+                                    cancellation.check("tool.reconciliation")
+                                    result = dict(status="unknown", outcome="unknown", do_not_resubmit=True,
+                                                  safe_to_retry=False, error_code="unconfirmed_tool_outcome")
                             finally:
                                 state.hook_state.pop("_current_tool_call_id_being_executed", None)
                         state.tool_calls_made += 1
@@ -2078,9 +2154,20 @@ async def _run_loop_body(
                 _tool_cache.attach_receipt(
                     state, tool_name, args, _view.entries[call["id"]].get("result_ref"))
                 messages[:] = _view.apply(messages)
+            # Fence the next call in this same response, before the next checkpoint or dispatch.
+            from core.conversation_store import tool_result_is_unconfirmed, UnconfirmedToolOutcome
+            unknown = research_isolation.active(state) and tool_result_is_unconfirmed(result)
+            if unknown:
+                research_isolation.remember(state, call)
+            if getattr(state, "_research_holds", None):
+                # A duplicate request can evict the prior receipt from the working set.
+                research_isolation.restore_pending(state, messages, turn=turn)
             # The receipt and its lookup must survive the same checkpoint.
             _persist_messages_checkpoint(state, messages, turn=turn)
             job_wait.acknowledge(state)
+            if unknown and harness.node_type != "_orchestrator":
+                # The parent retains this exact child and can schedule unrelated work.
+                raise UnconfirmedToolOutcome("Child action needs reconciliation")
 
             # ── pause 检测 ────────────────────────────────────────────
             # 任何工具返回 status=="pause" → 中断本 turn 剩余 tool_calls，unwind
@@ -2095,7 +2182,7 @@ async def _run_loop_body(
             # 的 tool_calls 与 tool 消息不配对，resume 后 API 必撞 400。
             _paused_id = paused_at_call["call"]["id"]
             _seen_paused = False
-            for _c in response.tool_calls:
+            for _c in batch_calls:
                 if _c["id"] == _paused_id:
                     _seen_paused = True
                     continue
@@ -2186,7 +2273,7 @@ async def _run_loop_body(
         # 1482 轮从三道中间穿过去了：协议全程正常、每次 write_scratchpad 参数
         # 都不同、read_file 压根不在那张白名单里。信号改成"有没有变化"之后，
         # 白名单漏项这类缺陷在结构上不存在。
-        calculation = completed_calculation(state, response.tool_calls, messages)
+        calculation = completed_calculation(state, batch_calls, messages)
         # A repeat of an authenticated calculation is handled below, where
         # the author can resume from its console receipt instead of re-running it.
         unchanged_reads = read_progress.unchanged_batch(
@@ -2220,12 +2307,37 @@ async def _run_loop_body(
             state.append_transcript("read_progress_unchanged", turn=turn,
                                     unchanged_batches=unchanged_reads)
         render_context_change(state, messages, progress_view, turn=turn, source="read_progress")
-        action = progress_response_signature(response.content, response.tool_calls)
+        action = progress_response_signature(response.content, batch_calls)
         if calculation:
             # Repetitions and seeded controls may deliberately have the same code.
             # Different observed results constitute different scientific observations.
             action += ":" + calculation["console_sha256"]
         _progress = progress.record(state, action, turn=turn, records=ctx.tool_call_records)
+        if harness.node_type == "_orchestrator" and research_progress.note_batch(
+                state, ctx.tool_call_records, calculation=calculation):
+            _persist_messages_checkpoint(state, messages, turn=turn)
+            final_result = LoopResult(
+                max_turns=_max_turns, turns=turn, tool_calls=all_tool_calls, messages=messages,
+                final_text="已保存执行记录。接下来独立检查现有材料，换一种方法验证关键结论。",
+                status="incomplete", terminal_cause="research_unresolved")
+            break
+        # Rewording whiteboard entries counts as a durable change for
+        # ordinary work. On its own it cannot monopolize an entire project.
+        if harness.node_type != "_orchestrator" and research_isolation.active(state):
+            idle = all(row["name"] == "write_scratchpad"
+                       or research_progress.defer_poll(row["name"], row["args"])
+                       or (isinstance(row["result"], dict)
+                           and row["result"].get("status") in {"error", "deferred"})
+                       for row in ctx.tool_call_records)
+            child_idle_batches = child_idle_batches + 1 if idle else 0
+        if child_idle_batches >= research_progress.BATCH_LIMIT:
+            state.append_transcript("research_child_stalled", stalled_batches=child_idle_batches)
+            _persist_messages_checkpoint(state, messages, turn=turn)
+            final_result = LoopResult(
+                max_turns=_max_turns, turns=turn, tool_calls=all_tool_calls, messages=messages,
+                final_text="当前子问题持续无新进展。保留已有材料，交回调度器改用其他方法。",
+                status="incomplete", terminal_cause="research_unresolved")
+            break
         if _progress.should_abort:
             if calculation:
                 state.hook_state["interrupted_calculation_receipt"] = calculation
@@ -2276,7 +2388,7 @@ async def _run_loop_body(
         # 翻消息正文猜 —— [[右判决错路径]] 的机械解。
         state.append_transcript(
             "turn_transition", turn=turn, reason="tool_calls_executed",
-            n_tool_calls=len(response.tool_calls or []))
+            n_tool_calls=len(batch_calls or []))
         if editor.get("checking_sources") and not unresolved_tool_calls(messages):
             submitted = next((row for row in reversed(ctx.tool_call_records)
                               if _work_yield_matches(row, ("publish_reader_copy",), "")), None)
@@ -2377,10 +2489,11 @@ def _persist_messages_checkpoint(state, messages: list[LLMMessage],
     }
     from core.conversation_store import unresolved_tool_calls
     pending = unresolved_tool_calls(messages)
+    from core.research_isolation import held_names
+    pending.update(held_names(state))
     anchors = {key: at for key, at in getattr(state, "_tool_dispatches", {}).items() if key in pending}
     if payload["tool_dispatch"] in pending:
         anchors.setdefault(payload["tool_dispatch"], payload["written_at"])
-    payload["tool_dispatches"] = anchors
     paused_calls = set()
     for message in messages:
         if message.role == "tool" and message.tool_call_id:
@@ -2390,6 +2503,12 @@ def _persist_messages_checkpoint(state, messages: list[LLMMessage],
                 continue
             if isinstance(result, dict) and result.get("status") == "pause":
                 paused_calls.add(message.tool_call_id)
+    # An approval may return an unknown effect. Keep the original dispatch
+    # anchor through the pause so its owner can look up that exact request.
+    if paused_calls:
+        anchors.update({key: at for key, at in getattr(state, "_tool_dispatches", {}).items()
+                        if key in paused_calls})
+    payload["tool_dispatches"] = anchors
     payload["child_dispatches"] = {
         key: record for key, record in getattr(state, "_child_dispatches", {}).items()
         if record.get("call_id") == payload["tool_dispatch"] or record.get("background")
@@ -2625,7 +2744,7 @@ async def _finish_approved_tool_turn(harness, state, messages, call, result, *, 
                                 approval_resumed=True)
 
 
-def _repeated_blocker(ctx: PausedRunContext) -> LoopResult | None:
+def _repeated_blocker(ctx: PausedRunContext, *, yield_unanswered: bool = False) -> LoopResult | None:
     """Give an alternative a chance, but never re-ask the same unavailable person forever."""
     from hashlib import sha256
 
@@ -2638,22 +2757,32 @@ def _repeated_blocker(ctx: PausedRunContext) -> LoopResult | None:
            meta.get("authorization_key"), meta.get("producing_run_id")]
     fingerprint = sha256(json.dumps(key, default=str).encode()).hexdigest()
     seen = ctx.state.hook_state.setdefault("_unattended_blockers", [])
-    if fingerprint not in seen:
+    if fingerprint not in seen and not yield_unanswered:
         seen.append(fingerprint)
         return None
 
     question = redact(event.question or "")[:240]
-    reason = f"无人值守时再次遇到同一项未获答复的请求「{question}」。已停止重试，相关工作尚未完成。"
+    reason = (f"连续请求决策，当前事项「{question}」未获答复或授权。保留原约束，改做独立检验。"
+              if yield_unanswered else
+              f"无人值守时再次遇到同一项未获答复的请求「{question}」。已停止重试，相关工作尚未完成。")
     ctx.state.hook_state["_unattended_stop"] = reason
     ctx.state.append_transcript("unattended_blocker", question=question, offer_id=event.offer_id)
-    return LoopResult(
+    result = LoopResult(
         final_text=reason, turns=0, max_turns=ctx.harness.max_turns,
         messages=ctx.messages, status="incomplete", terminal_cause="unattended_blocker",
     )
+    # This boundary bypasses run_loop; a sequence of unanswered offers must
+    # still advance the same no-progress counter as any other stalled turn.
+    from core import continuous_research
+    if ctx.state.node_type == "_orchestrator" and continuous_research.enabled(ctx.state):
+        from core.coordinator_turn import record
+        record(ctx.state, result)
+        continuous_research.note_turn(ctx.state, result)
+    return result
 
 
 async def resume_loop(ctx: PausedRunContext, response_text: str,
-                      *, recorded_decision: str | None = None) -> LoopResult:
+                      *, recorded_decision: str | None = None, yield_unanswered: bool = False) -> LoopResult:
     """用 user 回答 resume 一个 paused 节点 run。
 
     流程：
@@ -2680,7 +2809,14 @@ async def resume_loop(ctx: PausedRunContext, response_text: str,
         return await resume_parent_answer(ctx, response_text)
     from core import approvals
     if (ctx.pause_event.metadata or {}).get("type") in approvals.PERMISSION_TYPES:
-        result = await approvals.resume(ctx, response_text)
+        from core import research_isolation
+        from core.conversation_store import UnconfirmedToolOutcome, tool_result_is_unconfirmed
+        try:
+            result = await approvals.resume(ctx, response_text)
+        except UnconfirmedToolOutcome:
+            if not research_isolation.active(ctx.state):
+                raise
+            result = dict(status="unknown", outcome="unknown", do_not_resubmit=True, safe_to_retry=False)
         name = None
         for index in range(len(ctx.messages) - 1, -1, -1):
             message = ctx.messages[index]
@@ -2697,6 +2833,8 @@ async def resume_loop(ctx: PausedRunContext, response_text: str,
         if result.get("status") != "pause":
             call = next(c for m in reversed(ctx.messages) for c in m.tool_calls or []
                         if c.get("id") == ctx.pending_tool_call_id)
+            if research_isolation.active(ctx.state) and tool_result_is_unconfirmed(result):
+                research_isolation.remember(ctx.state, call)
             await _finish_approved_tool_turn(ctx.harness, ctx.state, ctx.messages, call, result,
                 turn=ctx.state.hook_state.get("_current_turn", 0),
                 execution_id=ctx.pause_event.metadata["approval_operation_id"])
@@ -2710,7 +2848,7 @@ async def resume_loop(ctx: PausedRunContext, response_text: str,
                 turn=1, all_tool_calls=[], max_turns=ctx.harness.max_turns)
         end_pause(ctx, response_preview="Operation approval accepted")
         if unattended() and isinstance(response_text, AutomaticAnswer) and response_text == "deny":
-            if stopped := _repeated_blocker(ctx):
+            if stopped := _repeated_blocker(ctx, yield_unanswered=yield_unanswered):
                 return stopped
         return await continue_node(ctx.harness, ctx.state, ctx.messages, ctx.llm)
 
@@ -2770,7 +2908,7 @@ async def resume_loop(ctx: PausedRunContext, response_text: str,
     # 2. pause 的终点记账（已在答复受理时记过的，这里是空操作）
     end_pause(ctx, response_preview=response_text, recorded_decision=recorded_decision)
     if isinstance(response_text, Unanswered):
-        if stopped := _repeated_blocker(ctx):
+        if stopped := _repeated_blocker(ctx, yield_unanswered=yield_unanswered):
             return stopped
 
     # An alternative may finish the assignment. An open formal decision tied

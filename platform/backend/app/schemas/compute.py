@@ -30,7 +30,14 @@ class MemoryInventoryOut(BaseModel):
     available_bytes: int | None
 
 
+class StorageDriveOut(BaseModel):
+    drive: str
+    free_bytes: int | None
+    app_data: bool
+
+
 class StorageInventoryOut(BaseModel):
+    drives: list[StorageDriveOut] = []
     status: HealthStatus
     total_bytes: int | None
     free_bytes: int | None

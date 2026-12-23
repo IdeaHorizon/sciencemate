@@ -38,7 +38,7 @@ def _latest_result(messages, name):
 
 @pytest.mark.asyncio
 async def test_large_reply_and_history_pages_share_the_same_cursor(tmp_path, monkeypatch):
-    text = ''.join(f"第 {number:04d} 行，数值 {number}.\n" for number in range(900))
+    text = ''.join(f"第 {number:04d} 行，数值 {number}.\n" for number in range(2400))
     raw = {"status": "success", "metadata": {"large": "备" * 20000}, "content": text}
     executed = []
 
@@ -48,7 +48,7 @@ async def test_large_reply_and_history_pages_share_the_same_cursor(tmp_path, mon
 
     _register(monkeypatch, "sample_read", read)
     state = State.new("literature", tmp_path)
-    harness = NodeHarness(node_type="literature", max_turns=12,
+    harness = NodeHarness(node_type="literature", max_turns=12, max_context_tokens=64000,
                           tools=["sample_read", "read_tool_result"])
     pages = []
 
@@ -280,3 +280,62 @@ async def test_overfull_protected_input_still_delivers_the_requested_page(tmp_pa
     raw = json.loads(_latest_result(seen[-1], "read_file").content)
     assert raw["status"] == "success"
     assert "x.x.x." in raw.get("result_page", raw)["content"]
+
+
+@pytest.mark.parametrize("window,kib", [
+    (64000, 16), (128000, 32), (256000, 64), (512000, 128), (1000000, 256),
+])
+def test_read_pages_share_the_model_budget_and_preserve_source(tmp_path, window, kib):
+    from core.tool_result_view import page_byte_limit
+
+    state = State.new("writing", tmp_path)
+    harness = NodeHarness(node_type="writing", context_window_from_model=True)
+    state.hook_state.update(_ctx_model=["local", "writer"], _ctx_window=window)
+    assert page_byte_limit(harness, state) == kib * 1024
+    text = "证据📄" * 40000
+    messages = [
+        LLMMessage(
+            role="assistant",
+            tool_calls=[
+                _reply("read_file", {"path": cid}, call_id=cid).tool_calls[0] for cid in ("a", "b")
+            ],
+        )
+    ]
+    for cid in ("a", "b"):
+        payload = json.dumps({"status": "success", "content": text}, ensure_ascii=False)
+        messages.append(
+            LLMMessage(role="tool", name="read_file", tool_call_id=cid, content=payload)
+        )
+    projected = project_tool_results(harness, state, messages, output_tokens=1000)
+    assert sum(len(m.content.encode()) for m in projected[1:]) <= kib * 1024
+    for msg in projected[1:]:
+        page = json.loads(msg.content)["result_page"]
+        assert page["content"] == text[: page["next_offset"]]
+        assert len(msg.content.encode()) > 4096
+        assert json.loads(
+            context_view.get(state).read_receipt(page["result_ref"])["content"]
+        ) == json.loads(payload)
+
+
+def test_full_section_is_delivered_until_prompt_or_provider_limits_it(tmp_path):
+    from core import summarizer
+
+    state = State.new("writing", tmp_path)
+    harness = NodeHarness(node_type="writing", context_window_from_model=True)
+    state.hook_state.update(_ctx_model=["local", "writer"], _ctx_window=1000000)
+    text = "x." * 10000
+    body = json.dumps({"status": "success", "content": text})
+    messages = [
+        LLMMessage(role="assistant", tool_calls=_reply("read_file").tool_calls),
+        LLMMessage(role="tool", name="read_file", tool_call_id="read", content=body),
+    ]
+    original = project_tool_results(harness, state, messages, output_tokens=12000)
+    assert original[-1].content == body
+    state.hook_state[summarizer.PROVIDER_HARD_CAP_KEY] = 64_000
+    narrowed = project_tool_results(harness, state, messages, output_tokens=1000)
+    assert len(narrowed[-1].content.encode()) <= 16 * 1024
+    crowded = [LLMMessage(role="user", content="context " * 40000), *messages]
+    small = project_tool_results(harness, state, crowded, output_tokens=1000)
+    assert len(small[-1].content.encode()) < len(narrowed[-1].content.encode())
+    assert json.loads(small[-1].content)["result_page"]["content"]
+    assert messages[-1].content == body

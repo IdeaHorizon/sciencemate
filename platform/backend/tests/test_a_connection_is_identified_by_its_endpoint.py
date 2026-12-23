@@ -540,3 +540,17 @@ async def test_endpoint_limit_validates_and_only_applies_to_personal_runtime(cli
     monkeypatch.setattr(settings, "profile", "org")
     assert (await client.put(uri, json={"capacity": 4})).status_code == 403
     assert all("concurrency" not in m for m in (await client.get("/api/v1/settings/model-backends")).json())
+
+
+@pytest.mark.asyncio
+async def test_model_window_can_be_cleared_and_does_not_follow_a_new_endpoint(client):
+    created = await _create(client, display_name="Gateway", context_window_tokens=131072)
+    url = f"/api/v1/settings/model-backends/{created.json()['id']}"
+    renamed = await client.put(url, json={"display_name": "Gateway 2"})
+    assert renamed.json()["context_window_tokens"] == 131072
+    auto = await client.put(url, json={"context_window_tokens": None})
+    assert auto.json()["context_window_tokens"] is None
+    explicit = await client.put(url, json={"context_window_tokens": 1000000})
+    assert explicit.json()["context_window_tokens"] == 1000000
+    moved = await client.put(url, json={"base_url": SELF_HOSTED})
+    assert moved.json()["context_window_tokens"] is None

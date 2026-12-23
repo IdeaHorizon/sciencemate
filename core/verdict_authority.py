@@ -48,7 +48,7 @@ def _load_latest_research_state(state: Any) -> dict[str, Any] | None:
     from core import research_state_reader as _rs
 
     worktree = getattr(state, "project_worktree", None)
-    found = _rs.latest(worktree)
+    found = _rs.latest(worktree, state=state)
     return found[1] if found else None
 
 

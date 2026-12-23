@@ -62,13 +62,16 @@ def public_attempts(paper):
 
 def standard_attempts(paper):
     """Keep failed ordinary sources even when no alternate URL was found."""
+    if paper.get("fulltext_reason") in {"invalid_arxiv_id", "conflicting_arxiv_id", "missing_arxiv_id"}:
+        return [{"source": "arxiv", "outcome": paper["fulltext_reason"]}]
     if paper.get("fulltext_status") == "downloaded":
         return []
     failures = paper.get("fetch_failure_reasons") or {}
     sources = {"arxiv", "unpaywall", "publisher_direct", "edge_cdp", "browser", "pdf_url", "scihub"}
     reasons = {"unpaywall_reports_not_oa", "unpaywall_unavailable_or_unconfigured",
                "oa_status_unavailable", "empty_pdf", "title_mismatch", "document_too_large",
-               "doi_not_confirmed_on_first_page", "insufficient_body_text"}
+               "doi_not_confirmed_on_first_page", "insufficient_body_text", "pdf_parser_unavailable",
+               "missing_target_title", "arxiv_id_mismatch", "invalid_pdf"}
     attempts = []
     for source in paper.get("fetch_attempted") or []:
         if source not in sources:
@@ -97,13 +100,36 @@ def _manifest(state, index_id):
 def _pdf_path(paper):
     from .archive_papers import _article_dir_name
     from .scihub_fetcher import paper_cache_dir
+    from shared.contrib.literature_identity import arxiv_reference, publication_id
 
     if paper.get("fulltext_status") != "downloaded" or not paper.get("pdf_path"):
         raise ValueError("full text unavailable")
-    folder = Path(paper_cache_dir()).resolve() / _article_dir_name(paper) / "paper"
+    root = Path(paper_cache_dir()).resolve()
+    folder = root / _article_dir_name(paper) / "paper"
     path = Path(paper["pdf_path"]).resolve()
+    ref = arxiv_reference(paper)
+    if ref.error:
+        raise ValueError(ref.error)
+    if ref.number and not path.is_relative_to(folder):
+        # Old runs used a title or unversioned DOI. Never move those files
+        # or let a title collision expose another preprint's evidence.
+        legacy = root / _article_dir_name({"title": paper.get("title"), "doi": paper.get("doi")})
+        folder = legacy / "paper"
+        if path.is_relative_to(folder):
+            try:
+                saved = json.loads((legacy / "index" / "index.json").read_text(encoding="utf-8"))
+                if (not isinstance(saved, dict) or publication_id(saved) != publication_id(paper)
+                        or arxiv_reference(saved).identifier != ref.identifier
+                        or Path(saved.get("pdf_path") or "").resolve() != path):
+                    raise ValueError
+            except (TypeError, OSError, ValueError) as exc:
+                raise ValueError("legacy PDF identity not confirmed") from exc
     if not path.is_relative_to(folder) or path.suffix.lower() != ".pdf":
         raise ValueError("PDF outside the archived paper directory")
+    if paper.get("pdf_sha256"):
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != paper["pdf_sha256"]:
+                raise ValueError("archived PDF digest changed")
     return path
 
 
@@ -410,6 +436,7 @@ def _screening_examples(rows, lines):
 
 
 def _render(report_name, manifest):
+    from .survey_writing import render_guide
     lines = [f"# {report_name}", ""]
     if manifest.get("synthesis"):
         lines.extend([manifest["synthesis"], ""])
@@ -465,7 +492,7 @@ def _render(report_name, manifest):
             if check["status"] == "unknown":
                 lines.append("  待核实：" + check["reason"])
         lines.append("")
-    return "\n".join(lines)
+    return "\n".join(lines + render_guide(manifest))
 
 
 def _managed_revision(state, artifact_id, record):
@@ -506,8 +533,7 @@ def _update_coverage(state, manifest, stop=None, pool=None):
     if stop is None:
         stop = manifest.get("screening_coverage", {}).get("reported_stop")
     pool = pool or CandidatePool(state)
-    if "screening" in manifest:
-        manifest["screening"] = [r for r in manifest["screening"] if pool.current_review(r)]
+    pool.refresh_screening(manifest)
     coverage = pool.coverage(manifest.get("screening", ()), stop)
     if coverage:
         manifest["screening_coverage"] = coverage

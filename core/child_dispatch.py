@@ -85,6 +85,7 @@ def finished(state, dispatch_id: str, result: dict | None = None):
         return saved
     if result is not None:
         record["finished"] = result
+        record.pop("unconfirmed", None)
         _save(state, value)
     return record.get("finished")
 
@@ -216,7 +217,10 @@ def load(state, call_id: str) -> list[dict]:
     paused = isinstance(receipt, dict) and receipt.get("status") == "pause" and receipt.get("child_run_id") and any(
         record.get("call_id") == call_id and record.get("child_run_id") == receipt.get("child_run_id")
         for record in value.get("child_dispatches", {}).values())
-    if value.get("tool_dispatch") != call_id and call_id not in pending and not paused:
+    # Compaction can evict the old model exchange before the next checkpoint.
+    # The host's retained operation still owns the exact child handles.
+    held = call_id in (value.get("research_holds") or {})
+    if value.get("tool_dispatch") != call_id and call_id not in pending and not paused and not held:
         return []
     return [
         record
@@ -244,21 +248,20 @@ async def resume_background(state) -> None:
             )
 
 
-def release_background(state, run_id: str) -> None:
+def release_background(state, run_id: str | None, *, dispatch_id: str | None = None) -> None:
+    """A refusal before child binding can only settle its own exact dispatch."""
     value = checkpoint(state)
     if value:
         records = value.get("child_dispatches", {})
-        released = [
-            key
-            for key, record in records.items()
-            if record.get("background") and record.get("child_run_id") == run_id
-        ]
-        value["child_dispatches"] = {
-            key: record
-            for key, record in records.items()
-            if not (record.get("background") and record.get("child_run_id") == run_id)
-        }
-        for key in released:
+        for key, record in list(records.items()):
+            if not record.get("background"):
+                continue
+            if dispatch_id:
+                if key != dispatch_id or record.get("child_run_id") not in (None, run_id):
+                    continue
+            elif not run_id or record.get("child_run_id") != run_id:
+                continue
+            del records[key]
             state.hook_state.get("_unconfirmed_tool_calls", {}).pop("background:" + key, None)
         _save(state, value)
 
@@ -272,15 +275,21 @@ def unconfirmed_background(state) -> dict[str, str]:
     }
 
 
-def mark_background_unconfirmed(state, dispatch_id: str) -> None:
+def mark_unconfirmed(state, dispatch_id: str) -> None:
+    """Keep a suspended handle even when the child never supplied a usable ID."""
     value = checkpoint(state)
     record = (value or {}).get("child_dispatches", {}).get(dispatch_id)
     if record is not None:
         record["unconfirmed"] = True
-        state.hook_state.setdefault("_unconfirmed_tool_calls", {})["background:" + dispatch_id] = (
-            record["node_type"]
-        )
+        if record.get("background"):
+            state.hook_state.setdefault("_unconfirmed_tool_calls", {})["background:" + dispatch_id] = (
+                record["node_type"]
+            )
         _save(state, value)
+
+
+# Keep the existing entry point for background-only adapter integrations.
+mark_background_unconfirmed = mark_unconfirmed
 
 
 class ChildReceiptUnavailable(ValueError):

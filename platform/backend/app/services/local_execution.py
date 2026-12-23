@@ -25,7 +25,9 @@ from app.models.execution import (
     RunStatus,
     SessionProjection,
 )
-from app.models.project import AUTOMATIC_MODES, OperationMode, Project, ProjectConfig, ProjectStatus
+from app.models.project import (
+    AUTOMATIC_MODES, UNATTENDED_MODES, OperationMode, Project, ProjectConfig, ProjectStatus,
+)
 from app.models.resource import ProjectResource
 from app.models.user import User
 from app.services import run_failures
@@ -44,6 +46,7 @@ from app.services.app_events import record_app_event
 from app.services.harness_runtime import harness_bridge_supported
 from app.services.harness_sessions import (
     AppRunBinding,
+    HarnessSessionError,
     HarnessStartupExited,
     HarnessSessionStaleError,
     PendingReview,
@@ -650,7 +653,7 @@ class AutonomyPolicy:
 
     @property
     def resume_after_restart(self) -> bool:
-        return self.unattended and self.mode == OperationMode.UNATTENDED
+        return self.unattended and self.mode in UNATTENDED_MODES
 
 
 async def project_autonomy_policy(
@@ -753,7 +756,7 @@ async def _review_pause(project_id: str, target: PendingReview) -> None:
         if not run or run.project_id != project_id or run.session_id != binding.session_id:
             return
         if run.status != RunStatus.WAITING_HUMAN.value and not (
-            run.status == RunStatus.WAITING_PERMISSION.value and target.mode == "unattended"
+            run.status == RunStatus.WAITING_PERMISSION.value and target.mode in UNATTENDED_MODES
         ):
             return
         user = await db.get(User, binding.user_id)
@@ -875,10 +878,22 @@ async def _collect_worker_turn(session: "_ProjectHarnessSession") -> bool:
         if not request_id:
             request_id = disk_request_id
             if disk_result is None:
-                # 既没有在飞的一轮，盘上也没有这条 run 的终止 result：那它就是
-                # 真的没收到派发（上一个后端在建行之后、发 RPC 之前退场了）。
-                # 留给启动对账按既有判据处理，这里不编一个结局、也不认主。
-                return False
+                # An idle worker drops its turn id before emitting the RPC
+                # terminal. A provider error is a terminal too. Claim only
+                # a deterministic id of an open unattended command, never a
+                # management error or an answer from the same session.
+                command = await _open_command_for_run(db, run_id=run.id)
+                if not command or command.kind not in {"run.start", "run.continue"}:
+                    return False
+                request_id = f"unattended-{run.id}"
+                terminal = await asyncio.to_thread(
+                    terminal_event_on_disk, run, request_id=request_id,
+                )
+                if (not terminal or not session.alive or session.conversation_in_flight
+                        or session.binding is not binding or session.inflight_request_id
+                        or session.paused):
+                    return False
+                session.inflight_request_id = request_id
         if disk_result is not None:
             disk_result = {**disk_result, "_session_resumable": session.paused}
         if binding is None:
@@ -1042,6 +1057,9 @@ def _sanitized_platform_failure(exc: Exception, *, run_id: str = "", lang: str =
 
     if isinstance(exc, (HarnessSessionStaleError, HarnessSessionProcessError)):
         failure["runtimeInterrupted"] = True
+    if (isinstance(exc, HarnessSessionError) and exc.code == "harness_message_not_sent"
+            and exc.details.get("request_dispatched") is False):
+        failure["requestDispatched"] = False
     exit_code = getattr(exc, "exit_code", None)
     if isinstance(exit_code, int):
         failure["exitCode"] = exit_code
@@ -1891,9 +1909,13 @@ async def execute_local_turn(
             current_policy = await project_autonomy_policy(db, project, lang=language)
             if (latest is None or latest.id != run_id
                     or latest.status not in {s.value for s in ASSERTS_ACTIVE_WORK}
+                    or (latest.summary or {}).get("interruptionRequestedAt")
+                    or (continuation.payload.get("continuousResearch")
+                        and current_policy.mode != OperationMode.CONTINUOUS_RESEARCH)
                     or conversation.archived_at is not None
                     or conversation.lifecycle_status != "active"
                     or project.status == ProjectStatus.ARCHIVED
+                    or project.deletion_requested_at is not None
                     or (not current_policy.unattended
                         if continuation.payload.get("scienceGoalResume")
                         else not current_policy.resume_after_restart)
@@ -1908,11 +1930,15 @@ async def execute_local_turn(
             from app.database import get_session_factory
 
             async with get_session_factory()() as facts:
-                cancelled_run_ids = tuple(await facts.scalars(select(Run.id).where(
+                from app.services.restart_resume import _disconnected_research
+                cancelled = await facts.scalars(select(Run).where(
                     Run.tenant_id == context.tenant_id, Run.project_id == project_id,
                     Run.session_id == session_id, Run.parent_run_id.is_(None),
                     Run.status == RunStatus.CANCELLED.value, Run.id != run_id,
-                )))
+                ))
+                # Retiring an observer's interrupted operation here would discard
+                # the exact child identity needed to verify a pending side effect.
+                cancelled_run_ids = tuple(r.id for r in cancelled if not _disconnected_research(r))
         if research_deadline:
             await on_progress({"event": "research.deadline", "research_deadline": research_deadline})
         from app.services.science_goals import matches_revision, wire_control
@@ -1923,7 +1949,7 @@ async def execute_local_turn(
         continuing = (payload.get("target") or {}).get("mode") == "continue"
         saved_goal = continuing and bool(payload.get("originRunId"))
         science_continuation = bool(continuation and payload.get("scienceGoalId"))
-        if rejoin is None and (continuing or science_continuation) and deadline_expired(research_deadline):
+        if rejoin is None and (continuing or continuation is not None) and deadline_expired(research_deadline):
             return await cancel_superseded()
         if rejoin is None and (payload.get("scienceGoalId") or saved_goal):
             await db.refresh(conversation, ["science_goal"])
@@ -2226,6 +2252,11 @@ async def execute_local_turn(
                 "modelBackendId": ((run.summary or {}).get("modelBackendId")
                                    if (run.summary or {}).get("modelBackendIds") else backend.id),
                 "returnedHarnessStatus": returned_harness_status if harness_result else None,
+                **({"workerStopReason": "no_watcher"}
+                   if harness_result and harness_result.get("stop_reason") == "no_watcher"
+                   and autonomy.mode == OperationMode.CONTINUOUS_RESEARCH and autonomy.unattended
+                   and returned_harness_status in {"cancelled", "incomplete"}
+                   else {}),
                 "executionKernel": "local_demo" if backend.provider == "demo" else "formal_harness",
                 # worker 起来时哪些持久化前提没成立（降级是会话级事实，成功的轮也记）：
                 # 条幅、诊断包、后端重启后的读者都从这里读（RFC_WORKER_START_IS_NOT_A_GATE §3.3）。
@@ -2451,7 +2482,8 @@ async def execute_local_turn(
         # An existing worker does not own a new message that never reached
         # the transport. Settle that command via the normal failure projection.
         details = getattr(exc, "details", {})
-        unsent_turn = (rejoin is None and not is_answer and not system_continuation
+        unsent_turn = (rejoin is None and not is_answer
+                       and (not system_continuation or continuation is not None)
                        and details.get("request_dispatched") is False
                        and getattr(exc, "code", "") == "harness_message_not_sent")
         if (details.get("worker_alive") and not unsent_turn) or owns_rejoined_request:

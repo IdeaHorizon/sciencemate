@@ -19,6 +19,8 @@ import {
 } from "@/features/file-preview/components/WorkspaceFileOpener";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
 import { useRunEvents } from "@/features/execution/hooks/useRuns";
+import { ExecutionReadApiError } from "@/features/execution/lib/execution-read-client";
+import { ContractViolation } from "@/shared/contract-violation";
 import {
   activityForSnapshot,
   type RunActivityDetail,
@@ -37,18 +39,17 @@ import {
   saidsAnchoredTo,
   withoutMessageAnchoredSaids,
   conversationOnly,
-  withoutReplyEcho,
 } from "@/features/execution/lib/run-activity-timeline";
 import { parseRunLineage } from "@/features/execution/lib/research-map";
 import { shouldShowFailureDrawer, unrecoveredFailedTools } from "@/features/execution/lib/failure-surface";
-import { childQuickFiles, summarizeChildStep } from "@/features/execution/lib/child-step-summary";
+import { actionCount, childProgressMeta, childQuickFiles, summarizeChildStep } from "@/features/execution/lib/child-step-summary";
 import { GitDiffViewer, type GitDiffStat } from "@/shared/ui";
 import { RichText } from "./RichText";
-import { canonicalRunAttention, canonicalRunPause, showRunProgress, timelineDraft } from "../lib/canonical-run-activity";
+import { activityWindow, canonicalRunAttention, canonicalRunPause, showRunProgress, timelineDraft } from "../lib/canonical-run-activity";
 import { PausedRecord } from "./PausedRecord";
 import { nodeDisplayName } from "@/features/execution/lib/display-names";
 import { ARTIFACT_KIND_LABEL } from "@/features/catalog/lib/kind-label";
-import { useT, useLanguage, say, type Language, type Phrase } from "@/shared/i18n";
+import { useT, useLanguage, type Language, type Phrase } from "@/shared/i18n";
 
 const NODE_STATUS_LABELS: Record<RunActivityStep["status"], Phrase> = {
   running: { zh: "进行中", en: "In progress" },
@@ -68,11 +69,6 @@ function toolStatusLabel(tool: RunActivityTool): Phrase {
   if (tool.status === "interrupted") return { zh: "已中断", en: "Interrupted" };
   if (tool.status === "retrying") return { zh: "正在重试", en: "Retrying" };
   return { zh: "运行中", en: "Running" };
-}
-
-/** 「N 个操作」：英文按单复数，中文用量词。 */
-function actionCount(count: number, lang: Language) {
-  return say({ zh: "{count} 个操作", en: "{count} action{s}" }, lang, { count, s: count === 1 ? "" : "s" });
 }
 
 /** 步骤卡的标题：子节点那一类记的是节点 id（`literature`），换成节点的显示名；别的标题原样。 */
@@ -553,14 +549,7 @@ function NodeStatusCard({
   ];
   if (step?.deliveryOutcomeLabel) metaParts.push(step.deliveryOutcomeLabel);
   if (step?.resumed) metaParts.push(t({ zh: "续跑", en: "Resumed" }));
-  if (summary.turnCount > 0) {
-    metaParts.push(
-      status === "running"
-        ? t({ zh: "第 {turn} 步", en: "Step {turn}" }, { turn: summary.turnCount })
-        : t({ zh: "{turn} 步", en: "{turn} steps" }, { turn: summary.turnCount }),
-    );
-  }
-  if (summary.actionCount > 0) metaParts.push(actionCount(summary.actionCount, lang));
+  metaParts.push(...childProgressMeta(summary, lang));
   if (summary.changedFileCount > 0 && (status === "completed" || expanded)) {
     metaParts.push(
       t(
@@ -742,11 +731,10 @@ function NodeStatusCard({
 // per immutable projection, then let each message read its own interval.
 function buildConversation(activity: RunActivityDetail, runId?: string) {
   const timeline = withoutMessageAnchoredSaids(conversationOnly(buildRunTimeline(activity, runId)));
-  const activeNodes = timeline.flatMap((item) => {
-    const step = item.kind === "said" ? item.child : item.kind === "child" ? item.step : undefined;
-    return step?.status === "running" ? [{ step, sequence: item.sequence }] : [];
-  });
-  return { runId, timeline, activeNodes };
+  const hasRunningChild = timeline.some(item =>
+    (item.kind === "said" && item.child?.status === "running")
+    || (item.kind === "child" && item.step.status === "running"));
+  return { runId, timeline, hasRunningChild };
 }
 
 const conversations = new WeakMap<RunActivityDetail, ReturnType<typeof buildConversation>>();
@@ -904,17 +892,12 @@ export function CanonicalRunActivity({
   const runId = detail?.run.id;
   const start = sequenceWindow?.start;
   const end = sequenceWindow?.end;
-  const { windowedSteps, windowedTimeline, activeNodes, inWindow } = useMemo(() => {
-    const inWindow = (sequence: number) =>
-      start === undefined || (sequence > start && (end == null || sequence < end));
-    const windowedSteps = (activity?.steps ?? []).filter((step) => inWindow(step.sequence));
-    const { timeline, activeNodes } = activity ? conversationForRun(activity, runId) : { timeline: [], activeNodes: [] };
-    // Echo removal only filters narration. Apply it to this message's rows,
-    // before grouping adjacent tools, so other windows never rescan the prose.
-    const windowedTimeline = collapseFinishedToolRuns(
-      withoutReplyEcho(timeline.filter(item => inWindow(item.sequence)), turnReplyText),
-    );
-    return { windowedSteps, windowedTimeline, activeNodes, inWindow };
+  const { windowedSteps, windowedTimeline, hasRunningChild } = useMemo(() => {
+    const conversation = activity && conversationForRun(activity, runId);
+    return {
+      ...activityWindow(activity?.steps ?? [], conversation?.timeline ?? [], start, end, turnReplyText),
+      hasRunningChild: conversation?.hasRunningChild,
+    };
   }, [activity, runId, turnReplyText, start, end]);
 
   // 锚到这条消息的回执/答复（插话槽位）。判据在 saidsAnchoredTo（纯函数，
@@ -991,9 +974,12 @@ export function CanonicalRunActivity({
   // 奇怪它为什么停了。联网等环境提示只在运行期间显示。
   const autonomyNotice = activity?.autonomyNotice
     && (activity.autonomyNotice.kind === "downgraded" || runActive) ? activity.autonomyNotice : undefined;
-  if (completed && activity && !hasTools && !hasResults && !anchoredBlock && !autonomyNotice
+  if (!eventsQuery.isError && completed && activity && !hasTools && !hasResults && !anchoredBlock && !autonomyNotice
       && windowedTimeline.length === 0) return null;
 
+  const readError = eventsQuery.error;
+  const refreshing = eventsQuery.autoRetry || eventsQuery.reconnecting;
+  const showReadError = isTailWindow && (eventsQuery.isError || eventsQuery.reconnecting);
   return (
     <div className="chat-transcript-run">
       {anchoredBlock}
@@ -1003,8 +989,28 @@ export function CanonicalRunActivity({
       {isTailWindow && eventsQuery.isLoading && (
         <div className="chat-run-detail-state"><Loader2 className="spin" size={11} /> {t({ zh: "正在加载执行活动…", en: "Loading activity…" })}</div>
       )}
-      {isTailWindow && eventsQuery.isError && (
-        <div className="chat-run-detail-state failed" role="alert"><AlertCircle size={11} />{t({ zh: "无法加载执行详情", en: "Could not load execution details" })}</div>
+      {showReadError && (
+        <div className={refreshing ? "chat-run-detail-state" : "chat-run-detail-state failed"}
+          role={refreshing ? "status" : "alert"}>
+          <AlertCircle size={11} />
+          {refreshing
+            ? t({ zh: "暂时读不到执行进度，正在自动重试。", en: "Progress is temporarily unavailable. Retrying automatically." })
+            : readError instanceof ContractViolation
+              ? t({ zh: "执行记录格式异常，无法显示详情。", en: "The execution record has an unexpected format." })
+              : readError instanceof ExecutionReadApiError && [401, 403].includes(readError.status)
+                ? t({ zh: "没有权限读取执行详情，请检查登录状态和项目权限。", en: "Check your sign-in and project permissions to view execution details." })
+                : t({ zh: "无法加载执行详情。", en: "Could not load execution details." })}
+          <button type="button" className="chat-history-action" disabled={eventsQuery.isFetching}
+            onClick={eventsQuery.retryRead}>{t({ zh: "重新读取", en: "Retry loading" })}</button>
+        </div>
+      )}
+      {isTailWindow && eventsQuery.polling && !showReadError && (
+        <div className="chat-run-detail-state" role="status">
+          {t({ zh: "实时连接暂时中断，已改为定时刷新进度。", en: "Live connection interrupted. Checking for progress periodically." })}
+          <button type="button" className="chat-history-action" onClick={eventsQuery.retryRead}>
+            {t({ zh: "立即重连", en: "Reconnect now" })}
+          </button>
+        </div>
       )}
       {/* 等人做决定时，被等的那个东西必须排在最前面。
           原来它跟在全部活动记录之后 —— E2E 实测一次 run 有 75~105 条记录，
@@ -1081,19 +1087,7 @@ export function CanonicalRunActivity({
       {isTailWindow && autonomyNotice && (
         <p className="chat-run-continue-note" role="status">{autonomyNotice.reason}</p>
       )}
-      {liveProgress && activeNodes
-        .filter(({ sequence }) => !inWindow(sequence))
-        .map(({ step }) => (
-          <NodeStatusCard
-            key={step.id}
-            step={step}
-            onOpen={onOpenNodeDetail}
-            narration={activity?.narration}
-            workspaceChanges={activity?.workspaceChanges}
-            trace={settings.execution_detail === "trace"}
-          />
-        ))}
-      {liveProgress && activeNodes.length === 0 && (
+      {liveProgress && !hasRunningChild && (
         <div className="chat-transcript-status is-live" role="status" aria-live="polite">
           <Loader2 className="spin" size={12} aria-hidden />
           <span>{activity?.currentStatus ?? t({ zh: "正在处理你的请求", en: "Working on your request" })}</span>

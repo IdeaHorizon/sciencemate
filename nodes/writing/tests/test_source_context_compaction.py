@@ -404,6 +404,20 @@ async def test_actual_pdf_source_reader_observation_survives_generic_compaction(
     assert row["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
 
 
+def test_imported_draft_is_not_a_second_evidence_anchor(tmp_path):
+    from nodes.writing.source_context import _priority_rows
+
+    source = {"path": "sources/upload.tex", "source_sha256": "a" * 64,
+              "role": "consulted_source", "offset": 0, "read_chars": 100}
+    working = {**source, "path": "paper/edit.tex", "role": "manuscript_read"}
+    evidence = {**source, "path": "results.csv", "source_sha256": "b" * 64}
+    rows = [source, evidence, working]
+    state, *_ = _fixture(tmp_path)
+    assert _priority_rows(state, rows) == [evidence, working, source]
+    state.hook_state["writing_active_claim_context"] = {"files": [{"path": source["path"]}]}
+    assert _priority_rows(state, rows) == [source, evidence, working]
+
+
 def test_equal_numeric_ranges_with_different_units_are_distinct_source_observations():
     from types import SimpleNamespace
     from nodes.writing.source_context import _priority_rows

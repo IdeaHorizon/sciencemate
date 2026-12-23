@@ -38,6 +38,11 @@ export interface ContextWindowState {
   configuredWindow: number;
   /** 自动压缩线（占窗口比例）；summarizer 关着时为 null，那就没有线可画。 */
   compressAt: number | null;
+  inputLimit?: number | null;
+  safetyMargin?: number | null;
+  budgetConstraint?: string | null;
+  summaryTurn?: number | null;
+  summaryFallbackTurn?: number | null;
   emergencyAt: number | null;
   breakdown: ContextWindowBreakdown;
   messageCount: number;
@@ -111,6 +116,11 @@ export function readContextWindow(
     window,
     configuredWindow: count(raw.configuredWindow) || window,
     compressAt: ratio(raw.compressAt),
+    inputLimit: typeof raw.inputLimit === "number" ? count(raw.inputLimit) : null,
+    safetyMargin: count(raw.safetyMargin) || null,
+    budgetConstraint: typeof raw.budgetConstraint === "string" ? raw.budgetConstraint : null,
+    summaryTurn: count(raw.summaryTurn) || null,
+    summaryFallbackTurn: count(raw.summaryFallbackTurn) || null,
     emergencyAt: ratio(raw.emergencyAt),
     breakdown,
     messageCount: count(raw.messageCount),

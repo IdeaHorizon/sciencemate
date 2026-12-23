@@ -21,7 +21,8 @@ import {
   readCanonicalRunEventStreamViaWs,
   WebSocketTransportUnavailableError,
 } from "../lib/run-event-ws";
-import { canonicalRunEventRegistry } from "../lib/run-event-registry";
+import { canonicalRunEventRegistry, type RunEventRegistrySnapshot } from "../lib/run-event-registry";
+import { eventReadFailure, eventReadPolicy, historyRefreshInterval } from "../lib/run-event-recovery";
 
 const DETAIL_REFRESH_EVENT_KINDS = new Set([
   "decision.required",
@@ -79,34 +80,43 @@ export function useRunEvents(
 ) {
   const queryClient = useQueryClient();
   const lang = useLanguage();
-  const [streamError, setStreamError] = useState<unknown>();
-  const [assistantDraft, setAssistantDraft] = useState("");
+  const streamKey = `${sessionId}:${runId}`;
+  const [stream, setStream] = useState<{
+    key: string; phase: RunEventRegistrySnapshot["phase"]; error?: unknown; draft: string;
+  }>();
   const key = useMemo(() => qk.runEvents(sessionId, runId), [runId, sessionId]);
   const client = useMemo(() => createExecutionReadClient({
     baseUrl: API_BASE_URL,
-    fetchImpl: (input, init) => api.fetchWithAuth(input, init),
-  }), []);
+    fetchImpl: (input, init) => api.fetchWithAuth(input, init, { "X-Project": projectId }),
+  }), [projectId]);
   const query = useQuery({
     queryKey: key,
     queryFn: async ({ signal }) => {
       const cached = queryClient.getQueryData<ExecutionEvent[]>(key) ?? [];
-      const incoming = await readCanonicalRunEventsAfter(
-        client, sessionId, runId, cached.at(-1)?.sequence ?? 0, signal, 1000,
-      );
-      return mergeCanonicalRunEvents(
-        queryClient.getQueryData<ExecutionEvent[]>(key) ?? [], incoming, sessionId, runId,
-      );
+      try {
+        const incoming = await readCanonicalRunEventsAfter(
+          client, sessionId, runId, cached.at(-1)?.sequence ?? 0, signal, 1000,
+        );
+        return mergeCanonicalRunEvents(
+          queryClient.getQueryData<ExecutionEvent[]>(key) ?? [], incoming, sessionId, runId,
+        );
+      } catch (error) {
+        if (!signal.aborted) queryClient.setQueryData(qk.runEventFailure(sessionId, runId), eventReadFailure("history", error));
+        throw error;
+      }
     },
-    enabled: enabled && !!sessionId && !!runId,
+    ...eventReadPolicy(enabled && !!sessionId && !!runId, follow),
     staleTime: Number.POSITIVE_INFINITY,
     structuralSharing: false,
   });
 
+  // A failed manual refresh must not disconnect an already healthy stream.
+  const hasSnapshot = query.data !== undefined;
   useEffect(() => {
     // Seed the observer with the completed paginated snapshot. Starting at zero
     // concurrently replayed thousands of old events one at a time, repeatedly
     // rebuilding history and invalidating session state for old lifecycle events.
-    if (!enabled || !follow || !query.isSuccess || !sessionId || !projectId || !runId) return;
+    if (!enabled || !follow || !hasSnapshot || !sessionId || !projectId || !runId) return;
 
     const storeEvents = (incoming: ExecutionEvent[], previous?: ExecutionEvent[], added?: ExecutionEvent[]) => {
       if (queryClient.getQueryData(key) === incoming) return;
@@ -157,9 +167,8 @@ export function useRunEvents(
       return merged.at(-1)?.sequence ?? 0;
     };
 
-    setStreamError(undefined);
     return canonicalRunEventRegistry.acquire({
-      key: `${sessionId}:${runId}`,
+      key: streamKey,
       sessionId,
       runId,
       initialEvents: queryClient.getQueryData<ExecutionEvent[]>(key) ?? [],
@@ -186,7 +195,7 @@ export function useRunEvents(
         }
         return readCanonicalRunEventStream({
           baseUrl: API_BASE_URL,
-          fetchImpl: (input, init) => api.fetchWithAuth(input, init),
+          fetchImpl: (input, init) => api.fetchWithAuth(input, init, { "X-Project": projectId }),
           sessionId,
           runId,
           afterSequence,
@@ -218,15 +227,25 @@ export function useRunEvents(
           await queryClient.invalidateQueries({ queryKey: qk.sessionRunsPrefix(sessionId) });
       },
     }, (snapshot) => {
-      setAssistantDraft(snapshot.assistantDraft);
-      setStreamError(snapshot.phase === "error" ? snapshot.error : undefined);
+      const { phase, error, assistantDraft: draft } = snapshot;
+      setStream(prev => prev?.key === streamKey && prev.phase === phase && prev.error === error && prev.draft === draft
+        ? prev : { key: streamKey, phase, error, draft });
     });
-  }, [client, enabled, follow, key, lang, projectId, queryClient, query.isSuccess, runId, sessionId]);
+  }, [client, enabled, follow, hasSnapshot, key, lang, projectId, queryClient, runId, sessionId, streamKey]);
 
+  const current = enabled && follow && stream?.key === streamKey ? stream : undefined;
+  const error = query.error ?? current?.error;
   return {
     ...query,
-    error: query.error ?? streamError ?? null,
-    isError: query.isError || streamError !== undefined,
-    assistantDraft,
+    error,
+    isError: query.isError || current?.phase === "error",
+    autoRetry: Boolean(historyRefreshInterval(follow, error)),
+    polling: current?.phase === "polling",
+    reconnecting: current?.phase === "reconnecting" && Boolean(current.error),
+    retryRead: () => {
+      if (query.isError || !current) void query.refetch({ cancelRefetch: false });
+      else canonicalRunEventRegistry.retry(streamKey);
+    },
+    assistantDraft: current?.draft ?? "",
   };
 }

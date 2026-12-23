@@ -27,6 +27,11 @@ def work_root(state: Any) -> Path:
     return require_writable_output(state, root)
 
 
+def generated_root(state: Any) -> Path:
+    """Default directory shared by Python writers and consumers of their files."""
+    return work_root(state) / "generated"
+
+
 def readable_work_roots(state: Any) -> tuple[Path, ...]:
     """Old run-local material remains readable; new work never rewrites it."""
     current = work_root(state)

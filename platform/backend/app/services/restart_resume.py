@@ -20,9 +20,12 @@ from app.models.execution import ASSERTS_ACTIVE_WORK, Command, Run, RunStatus
 from app.services.run_liveness import ACTIVITY_LEASE_SECONDS
 
 logger = logging.getLogger(__name__)
-MAX_CONCURRENT_RESUMES = 5
+MAX_RESUMES_PER_PASS = 5
 MAX_RECOVERY_ATTEMPTS = 3
+RESEARCH_RETRY_INTERVAL = timedelta(minutes=15)
 _resuming: set[str] = set()
+# Fair admission only. Source of truth remains the latest durable intent.
+_waiting: dict[tuple[str, str], None] = {}
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,7 @@ class ResumeTarget:
     run_id: str
     project_id: str
     session_id: str
+    continuous_research: bool = False
 
 
 def worker_presence(project_id: str, session_id: str) -> str:
@@ -70,117 +74,178 @@ def _retryable_provider_failure(run: Run) -> bool:
     return failure.get("code") == "upstream_unavailable" and failure.get("retryable") is True
 
 
+def _disconnected_research(run: Run) -> bool:
+    summary = run.summary if isinstance(run.summary, dict) else {}
+    return (
+        run.status in {RunStatus.CANCELLED.value, RunStatus.INCOMPLETE.value}
+        and summary.get("workerStopReason") == "no_watcher"
+        and summary.get("approvalMode") == "continuous_research"
+        and not summary.get("interruptionRequestedAt")
+        and not summary.get("interruptionDeliveredAt")
+    )
+
+
+def _unsent_research_continuation(run: Run) -> bool:
+    """Only an automatic continuation with host evidence that no write was attempted."""
+    summary = run.summary or {}
+    failure = summary.get("failure") or {}
+    return (
+        run.status == RunStatus.FAILED.value
+        and summary.get("approvalMode") == "continuous_research"
+        and bool(summary.get("continuationOf"))
+        and failure.get("code") == "harness_message_not_sent"
+        and failure.get("requestDispatched") is False
+        and failure.get("retryable") is True
+    )
+
+
 async def find_resumable_continuous_runs(
     db,
     *,
     now: datetime | None = None,
     own_reservation: str | None = None,
 ) -> list[ResumeTarget]:
+    targets = []
+    # Select the latest root across all statuses before trying any recovery.
+    # A later user action supersedes the entire older command lineage.
+    for run in await _latest_runs(db):
+        try:
+            target = await _resumable(db, run, now or datetime.now(UTC), own_reservation)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+            # One corrupt command or inaccessible worker directory cannot
+            # authorize this run or prevent every other session from resuming.
+            logger.exception("Cannot verify recovery eligibility for run %s", run.id)
+            continue
+        if target:
+            targets.append(target)
+    return targets
+
+
+async def _resumable(db, run: Run, at: datetime, own_reservation: str | None):
     from app.models.execution import RunAttempt, SessionProjection
-    from app.models.project import Project, ProjectStatus
+    from app.models.project import OperationMode, Project, ProjectStatus
     from app.services import run_liveness
     from app.services.harness_sessions import harness_session_manager
     from app.services.local_execution import project_autonomy_policy
 
-    at = now or datetime.now(UTC)
     active = {s.value for s in ASSERTS_ACTIVE_WORK}
-    targets = []
-    # Pick latest across ALL statuses before eligibility: a later stop or human
-    # pause supersedes interrupted work, even when the old command is unfinished.
-    for run in await _latest_runs(db):
-        summary = run.summary or {}
-        interrupted = bool((summary.get("failure") or {}).get("runtimeInterrupted"))
-        provider_retryable = _retryable_provider_failure(run)
-        recoverable = interrupted or provider_retryable
-        if run.status not in active and not (
-            run.status == RunStatus.STALE_UNKNOWN.value
-            or (run.status == RunStatus.FAILED.value and recoverable)
-        ):
-            continue
-        if (run.summary or {}).get("interruptionRequestedAt"):
-            continue
-        session = await db.get(SessionProjection, run.session_id)
-        project = await db.get(Project, run.project_id)
-        if (
-            session is None
-            or session.archived_at is not None
-            or session.lifecycle_status != "active"
-            or project is None
-            or project.status == ProjectStatus.ARCHIVED
-            or project.deletion_requested_at is not None
-        ):
-            continue
-        policy = await project_autonomy_policy(db, project)
-        if not policy.resume_after_restart:
-            continue
-        live = harness_session_manager.has_live_runtime(run.project_id, run.session_id)
-        idle_provider = False
-        if provider_retryable and live:
-            from app.services.harness_sessions import read_worker_activity
+    summary = run.summary or {}
+    interrupted = bool((summary.get("failure") or {}).get("runtimeInterrupted"))
+    unsent = _unsent_research_continuation(run)
+    disconnected = _disconnected_research(run)
+    can_reuse_idle = _retryable_provider_failure(run) or unsent or disconnected
+    recoverable = interrupted or can_reuse_idle
+    if run.status not in active and not (
+        run.status == RunStatus.STALE_UNKNOWN.value or disconnected
+        or (run.status == RunStatus.FAILED.value and recoverable)
+    ):
+        return None
+    if summary.get("interruptionRequestedAt") or summary.get("interruptionDeliveredAt"):
+        return None
+    session = await db.get(SessionProjection, run.session_id)
+    project = await db.get(Project, run.project_id)
+    if (
+        session is None
+        or session.project_id != run.project_id
+        or session.tenant_id != run.tenant_id
+        or session.archived_at is not None
+        or session.lifecycle_status != "active"
+        or project is None
+        or project.status == ProjectStatus.ARCHIVED
+        or project.deletion_requested_at is not None
+    ):
+        return None
+    policy = await project_autonomy_policy(db, project)
+    ongoing = policy.mode == OperationMode.CONTINUOUS_RESEARCH
+    if not policy.resume_after_restart or ((unsent or disconnected) and not ongoing):
+        return None
+    live = harness_session_manager.has_live_runtime(run.project_id, run.session_id)
+    idle = False
+    if live and (can_reuse_idle or ongoing):
+        from app.services.harness_sessions import read_worker_activity
 
-            activity = read_worker_activity(run.project_id, run.session_id)
-            idle_provider = bool(
-                activity is not None
-                and activity.declared == "idle"
-                and not harness_session_manager.is_occupied(run.project_id, run.session_id)
-                and harness_session_manager.paused_binding(run.project_id, run.session_id) is None
-            )
-        if live and not idle_provider:
-            continue
-        presence = worker_presence(run.project_id, run.session_id)
-        if presence == "live" and not idle_provider:
-            continue
-        attempt = await db.scalar(
-            select(RunAttempt)
-            .where(
-                RunAttempt.run_id == run.id,
-            )
-            .order_by(RunAttempt.attempt_no.desc())
-            .limit(1)
+        activity = read_worker_activity(run.project_id, run.session_id)
+        idle = bool(
+            activity is not None
+            and activity.declared == "idle"
+            and not harness_session_manager.is_occupied(run.project_id, run.session_id)
+            and harness_session_manager.paused_binding(run.project_id, run.session_id) is None
         )
-        command = await db.scalar(
-            select(Command)
-            .where(
-                Command.run_id == run.id,
-                Command.tenant_id == run.tenant_id,
-                Command.kind.like("run.%"),
-            )
-            .order_by(Command.created_at.desc())
-            .limit(1)
+    if live and not idle:
+        return None
+    presence = worker_presence(run.project_id, run.session_id)
+    if presence == "live" and not idle:
+        return None
+    attempt = await db.scalar(
+        select(RunAttempt)
+        .where(
+            RunAttempt.run_id == run.id,
         )
-        if command is None:
-            continue  # no durable execution intent; an old status alone is not work
-        if command.payload.get("scienceGoalId"):
-            from app.services.science_goals import matches_revision, read_goal
+        .order_by(RunAttempt.attempt_no.desc())
+        .limit(1)
+    )
+    command = await db.scalar(
+        select(Command)
+        .where(
+            Command.run_id == run.id,
+            Command.session_id == run.session_id,
+            Command.project_id == run.project_id,
+            Command.tenant_id == run.tenant_id,
+            Command.kind.like("run.%"),
+        )
+        .order_by(Command.created_at.desc())
+        .limit(1)
+    )
+    if command is None:
+        return None  # no durable execution intent; an old status alone is not work
+    if command.payload.get("continuousResearch") and not ongoing:
+        return None
+    if unsent and (
+        command.kind != "run.continue"
+        or command.idempotency_key != f"continuation:{summary['continuationOf']}"
+        or command.payload.get("predecessorRunId") != summary["continuationOf"]
+    ):
+        return None
+    if command.payload.get("scienceGoalId"):
+        from app.services.science_goals import matches_revision, read_goal
 
-            if (not matches_revision(session.science_goal, command.payload)
-                    or (await read_goal(session)).status != "running"):
-                continue
-        pending = command.result is None and command.error is None
-        if not pending and not recoverable:
-            continue
-        # No arbitrary task expiry: a silent model heartbeat cannot revoke a
-        # continuous task. Unknown liveness still uses the existing activity lease.
-        if presence != "dead" and not recoverable and attempt is not None:
-            if (
-                run_liveness.activity(run, attempt=attempt, now=at, has_live_binding=False)
-                != "unknown"
-            ):
-                continue
-        target_id = run.id
+        if (not matches_revision(session.science_goal, command.payload)
+                or (await read_goal(session)).status != "running"):
+            return None
+    pending = command.result is None and command.error is None
+    if not pending and not recoverable:
+        return None
+    reserved_only = (pending and command.kind == "run.continue"
+                     and (attempt is None or not attempt.sandbox_manifest))
+    if idle and not (can_reuse_idle or reserved_only):
+        # A live worker may be handing its terminal to the original observer.
+        # Only the unstarted reservation (no frozen execution) is reclaimable.
+        return None
+    # No arbitrary task expiry: a silent model heartbeat cannot revoke a
+    # continuous task. Unknown liveness still uses the existing activity lease.
+    if presence != "dead" and not recoverable and attempt is not None:
         if (
-            pending
-            and command.kind == "run.continue"
-            and (attempt is None or not attempt.sandbox_manifest)
+            run_liveness.activity(run, attempt=attempt, now=at, has_live_binding=False)
+            != "unknown"
         ):
-            # The same durable dispatch can outlive the process which reserved
-            # it, including Run-created/attempt-not-created. No worker could have
-            # received an execution without the frozen attempt manifest.
-            target_id = command.payload["predecessorRunId"]
-        if target_id in _resuming and target_id != own_reservation:
-            continue
-        targets.append(ResumeTarget(target_id, run.project_id, run.session_id))
-    return targets
+            return None
+    target_id = run.id
+    if reserved_only:
+        # The same durable dispatch can outlive the process which reserved
+        # it, including Run-created/attempt-not-created. No worker could have
+        # received an execution without the frozen attempt manifest.
+        target_id = command.payload["predecessorRunId"]
+    if target_id in _resuming and target_id != own_reservation:
+        return None
+    if ongoing and recoverable:
+        from app.services.turn_inputs import deadline_expired
+        deadline = summary.get("researchDeadline") or command.payload.get("researchDeadline")
+        if deadline_expired(deadline):
+            return None
+        if (run.updated_at + RESEARCH_RETRY_INTERVAL > at
+                and await _recovery_depth(db, run.id) >= MAX_RECOVERY_ATTEMPTS):
+            return None
+    return ResumeTarget(target_id, run.project_id, run.session_id, ongoing)
 
 
 _CONTINUATION_MESSAGE = (
@@ -234,6 +299,16 @@ async def _claim_continuation(db, target, session, user):
     # A manual Continue and an unattended retry must not both claim a turn,
     # including the interval between recording intent and creating the Run.
     await lock_inputs(db, session)
+    predecessor = await db.get(Run, target.run_id, populate_existing=True)
+    if (predecessor is None or predecessor.session_id != target.session_id
+            or predecessor.project_id != target.project_id
+            or predecessor.tenant_id != session.tenant_id
+            or (predecessor.summary or {}).get("interruptionRequestedAt")
+            or (predecessor.summary or {}).get("interruptionDeliveredAt")
+            or (predecessor.status == RunStatus.CANCELLED.value and not (
+                target.continuous_research and _disconnected_research(predecessor)
+            ))):
+        return None
     key = f"continuation:{target.run_id}"
     command = await db.scalar(
         select(Command).where(
@@ -243,25 +318,41 @@ async def _claim_continuation(db, target, session, user):
         )
     )
     now = datetime.now(UTC)
+    # Recheck the latest decision under the input lock, including reclaims
+    # of an old command. A later user stop must win the admission race.
+    latest = await db.scalar(select(Run).where(
+        Run.session_id == target.session_id, Run.project_id == target.project_id,
+        Run.parent_run_id.is_(None), Run.tenant_id == session.tenant_id,
+    ).order_by(Run.created_at.desc(), Run.id.desc()).limit(1)
+        .execution_options(populate_existing=True))
+    if latest is None:
+        return None
+    if latest.id != target.run_id and (
+        command is None or latest.id != command.run_id
+        or latest.status not in {s.value for s in ASSERTS_ACTIVE_WORK}
+        or (latest.summary or {}).get("interruptionRequestedAt")
+        or (latest.summary or {}).get("interruptionDeliveredAt")
+    ):
+        return None
     if command is not None:
+        if (command.project_id != target.project_id or command.session_id != target.session_id
+                or command.kind != "run.continue"
+                or command.payload.get("predecessorRunId") != target.run_id):
+            return None
         if command.result is not None or command.error is not None:
             return None
         # Compare-and-swap the existing command's dispatch claim. Concurrent
         # consumers cannot both acquire it, including when no Run was created yet.
         return command if await _claim_open_command(db, command, now=now) else None
-    latest_id = await db.scalar(select(Run.id).where(
-        Run.session_id == target.session_id, Run.project_id == target.project_id,
-        Run.parent_run_id.is_(None),
-    ).order_by(Run.created_at.desc(), Run.id.desc()).limit(1))
     manual = await db.scalar(select(Command.id).where(
         Command.session_id == target.session_id, Command.kind == PENDING,
         Command.payload["target"]["mode"].as_string() == "continue",
         Command.payload["predecessor"].as_string() == target.run_id,
     ).limit(1))
-    if latest_id != target.run_id or manual:
+    if manual:
         return None
     depth = await _recovery_depth(db, target.run_id)
-    if depth >= MAX_RECOVERY_ATTEMPTS:
+    if depth >= MAX_RECOVERY_ATTEMPTS and not target.continuous_research:
         from app.services.app_events import record_app_event
 
         await record_app_event(
@@ -274,8 +365,7 @@ async def _claim_continuation(db, target, session, user):
         )
         await db.commit()
         return None
-    predecessor = await db.get(Run, target.run_id)
-    deadline = (predecessor.summary or {}).get("researchDeadline") if predecessor else None
+    deadline = (predecessor.summary or {}).get("researchDeadline")
     source = await db.scalar(select(Command).where(
         Command.run_id == target.run_id, Command.session_id == session.session_id,
         Command.kind.like("run.%"),
@@ -295,6 +385,7 @@ async def _claim_continuation(db, target, session, user):
         idempotency_key=key,
         run_id="run_" + uuid5(NAMESPACE_URL, key).hex,
         payload={"predecessorRunId": target.run_id, **goal,
+                 **({"continuousResearch": True} if target.continuous_research else {}),
                  **({"researchDeadline": deadline} if deadline else {})},
         updated_at=now,
     )
@@ -322,7 +413,7 @@ async def _resume_one(factory, target: ResumeTarget) -> None:
             driver = session.initiating_user_id or session.created_by_user_id
             user = await db.get(User, driver) if driver else None
             project = await db.get(Project, target.project_id)
-            if user is None or project is None:
+            if user is None or not user.is_active or project is None:
                 return
             run = await db.get(Run, target.run_id)
             if run is not None and run.status in {s.value for s in ASSERTS_ACTIVE_WORK}:
@@ -375,8 +466,6 @@ async def _resume_one(factory, target: ResumeTarget) -> None:
         raise
     except Exception:
         logger.exception("automatic continuation failed for run %s", target.run_id)
-    finally:
-        _resuming.discard(target.run_id)
 
 
 async def resume_interrupted_continuous_runs(factory) -> list[str]:
@@ -386,30 +475,51 @@ async def resume_interrupted_continuous_runs(factory) -> list[str]:
 
     async with factory() as db:
         for run in await _latest_runs(db):
-            if run.status not in {
-                s.value for s in ASSERTS_ACTIVE_WORK
-            } and not _retryable_provider_failure(run):
-                continue
-            session = await db.get(SessionProjection, run.session_id)
-            owner = (session.initiating_user_id or session.created_by_user_id) if session else None
-            if owner:
-                await db.commit()
-                await harness_session_manager.adopt_live_worker(
-                    run.project_id,
-                    run.session_id,
-                    owner_user_id=owner,
-                )
+            try:
+                if run.status not in {
+                    s.value for s in ASSERTS_ACTIVE_WORK
+                } and not (_retryable_provider_failure(run) or _unsent_research_continuation(run)
+                           or _disconnected_research(run)):
+                    continue
+                session = await db.get(SessionProjection, run.session_id)
+                if (session is None or session.project_id != run.project_id
+                        or session.tenant_id != run.tenant_id):
+                    continue
+                owner = session.initiating_user_id or session.created_by_user_id
+                if owner:
+                    await db.commit()
+                    await harness_session_manager.adopt_live_worker(
+                        run.project_id,
+                        run.session_id,
+                        owner_user_id=owner,
+                    )
+            except Exception:
+                logger.exception("Cannot attach to worker for run %s", run.id)
         targets = await find_resumable_continuous_runs(db)
+    # Rotate by session, not successor id. A failed admission can return
+    # immediately and remain at the head of the newest-first list forever.
+    eligible = {(t.project_id, t.session_id): t for t in targets}
+    for key in list(_waiting):
+        if key not in eligible:
+            del _waiting[key]
+    for key in eligible:
+        _waiting.setdefault(key, None)
     started = []
-    for target in targets:
-        if len(_resuming) >= MAX_CONCURRENT_RESUMES:
+    for key in list(_waiting):
+        target = eligible[key]
+        # A resumed study can run indefinitely. Limit new launches in each
+        # reconciliation pass, keeping the per-run reservation until it returns.
+        if len(started) >= MAX_RESUMES_PER_PASS:
             break
         if target.run_id in _resuming:
             continue
+        del _waiting[key]
         _resuming.add(target.run_id)
         task = asyncio.create_task(
             _resume_one(factory, target), name=f"resume-{target.run_id[:12]}"
         )
+        # Cancellation before the coroutine's first line skips its finally.
+        task.add_done_callback(lambda _, rid=target.run_id: _resuming.discard(rid))
         retain_detached_execution(task, kind=REJOIN_KIND, project_id=target.project_id)
         started.append(target.run_id)
     return started

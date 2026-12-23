@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from app.config import settings
 
@@ -83,7 +84,13 @@ def test_existing_cnki_records_survive_head_merge(tmp_path, monkeypatch, install
         # Other tables already exist at these historical revisions. Keep their
         # minimal pre-upgrade shape while exercising CNKI's data preservation.
         connection.execute("CREATE TABLE projects (id TEXT PRIMARY KEY)")
-        connection.execute("CREATE TABLE model_backend_configs (id TEXT PRIMARY KEY)")
+        connection.execute(
+            "CREATE TABLE model_backend_configs "
+            "(id TEXT PRIMARY KEY, context_window_tokens INTEGER)"
+        )
+        connection.execute(
+            "INSERT INTO model_backend_configs VALUES ('registered', 150000), ('unknown', NULL)"
+        )
         connection.execute(
             "CREATE TABLE feed_engagements (id TEXT PRIMARY KEY, user_id TEXT, "
             "item_id TEXT, action TEXT, created_at DATETIME)"
@@ -99,11 +106,18 @@ def test_existing_cnki_records_survive_head_merge(tmp_path, monkeypatch, install
     monkeypatch.setattr(settings, "database_url", f"sqlite+aiosqlite:///{database}")
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
+    # Readiness pins the reviewed release head. Here, prove each historical
+    # installation converges on that single head while preserving its rows.
+    head = ScriptDirectory.from_config(config).get_current_head()
+    assert head
     command.stamp(config, installed)
     command.upgrade(config, "head")
     with sqlite3.connect(database) as connection:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("061_session_science_goal",)
-        ]
+        versions = connection.execute("SELECT version_num FROM alembic_version").fetchall()
+        assert versions == [(head,)]
+        assert connection.execute(
+            "SELECT id, context_window_tokens, catalog_window_tokens "
+            "FROM model_backend_configs ORDER BY id"
+        ).fetchall() == [("registered", 150000, None), ("unknown", None, None)]
         assert connection.execute("SELECT metadata_json, updated_at FROM cnki_papers").fetchone() == (
             metadata, "2026-11-09 10:00:00")

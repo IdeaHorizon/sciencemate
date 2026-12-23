@@ -65,10 +65,10 @@ async def test_cancelled_parent_waits_only_for_its_active_children(runtime_clien
     assert result[0][1]["status"] == "cancelled"
 
 
-async def _closed_before_write(payload):
+async def _closed_before_write(payload, *, mode="assisted"):
     error = hs.HarnessSessionError("lost control", code="harness_worker_unreachable",
                                    details={"worker_alive": True, "safe_to_resubmit": False})
-    session = SimpleNamespace(alive=True, channel=SimpleNamespace(usable=False),
+    session = SimpleNamespace(alive=True, autonomy_mode=mode, channel=SimpleNamespace(usable=False),
                               _closed_control_error=AsyncMock(return_value=error))
     await hs._ProjectHarnessSession._rpc_locked(
         session, payload, terminal_types={"result"}, on_progress=None, on_protocol_event=None,
@@ -78,6 +78,7 @@ async def _closed_before_write(payload):
 @pytest.mark.parametrize("payload", [
     {"op": "answer", "message": "yes"},
     {"op": "turn", "message": "continue", "system_continuation": True},
+    {"op": "run_unattended", "message": "continue", "system_continuation": True},
     {"op": "turn", "message": ""},
 ])
 async def test_no_new_message_keeps_the_existing_recovery_path(payload):
@@ -120,10 +121,13 @@ async def test_unsent_turn_gets_one_durable_failed_command(runtime_client, monke
         assert command.error["code"] == "harness_message_not_sent"
         run = await db.get(Run, failure["runId"])
         assert run.status == "failed"
+        from app.services.restart_resume import find_resumable_continuous_runs
+        assert not await find_resumable_continuous_runs(db)
 
 
 @pytest.mark.parametrize("during_send", [True, False])
-async def test_an_attempted_send_never_promises_non_delivery(during_send):
+@pytest.mark.parametrize("recovery", [True, False])
+async def test_an_attempted_send_never_promises_non_delivery(during_send, recovery):
     @asynccontextmanager
     async def waiting(*args, **kwargs):
         yield asyncio.Queue()
@@ -134,12 +138,14 @@ async def test_an_attempted_send_never_promises_non_delivery(during_send):
         alive=True, channel=SimpleNamespace(usable=True, send_line=send),
         _closed_control_error=AsyncMock(return_value=error), _awaiting=waiting,
         _await_terminal=AsyncMock(side_effect=error), authorized_risk_classes=[],
-        autonomy_mode="assisted", science_goal=None, execution_target=None,
+        autonomy_mode="continuous_research" if recovery else "assisted", science_goal=None,
+        execution_target=None,
         deliverable_target=None, binding=None, inflight_request_id="",
     )
     with pytest.raises(hs.HarnessSessionError) as caught:
         await hs._ProjectHarnessSession._rpc_locked(
-            session, {"op": "turn", "message": "run", "request_id": "turn-1"},
+            session, {"op": "run_unattended" if recovery else "turn", "message": "run",
+                      "request_id": "turn-1", "system_continuation": recovery},
             terminal_types={"result"}, on_progress=None, on_protocol_event=None, timeout_seconds=None)
     assert caught.value is error
     assert "request_dispatched" not in error.details

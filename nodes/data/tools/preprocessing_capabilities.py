@@ -1,6 +1,6 @@
 """Approved-plan artifact writing and isolated Python execution."""
 from __future__ import annotations
-from nodes.data.workspace import work_root, require_writable_output
+from nodes.data.workspace import generated_root, require_writable_output
 
 
 import json
@@ -385,6 +385,30 @@ def _runtime_environment_binding(state: State) -> tuple[dict, dict, dict]:
     }
 
 
+# Installed only in the short-lived Python worker. Inspect the final argument
+# vector, including commands assembled from variables and inside loops.
+_GMSH_BATCH_CHECK = """
+def _data_gmsh_batch(event, args):
+    if event != "subprocess.Popen":
+        return
+    import os
+    executable, argv = args[:2]
+    if isinstance(argv, str):
+        if "gmsh" not in argv.lower():
+            return
+        import shlex
+        argv = shlex.split(argv, posix=False)
+    if not argv or os.path.basename(os.fsdecode(executable or argv[0]).strip('"')).lower() not in {"gmsh", "gmsh.exe"}:
+        return
+    actions = {"-0", "-1", "-2", "-3", "-save", "-check", "-refine", "-reclassify", "-run",
+               "-parse_and_exit", "-help", "--help", "-version", "--version", "-info", "--info"}
+    if not any(os.fsdecode(arg) in actions for arg in argv[1:]):
+        raise ValueError("Gmsh needs a batch action. Reuse prepare_scientific_mesh measurements, "
+                         "use -save for an existing mesh, or -2/-3 for generation. -o alone opens the GUI.")
+sys.addaudithook(_data_gmsh_batch)
+"""
+
+
 async def execute_preprocessing_python(
     state: State,
     code: str = "",
@@ -505,7 +529,7 @@ async def execute_preprocessing_python(
             "        raise RuntimeError('Unsatisfied runtime requirement: ' + _text + '; installed=' + _version)\n"
         )
     execution_code = (
-        runtime_probe + "_data_phase = 'runtime_validation'\ntry:\n"
+        runtime_probe + _GMSH_BATCH_CHECK + "_data_phase = 'runtime_validation'\ntry:\n"
         + "".join("    " + line + "\n" for line in runtime_setup.splitlines())
         + "    _data_phase = 'processing'\n    import linecache\n"
         + f"    linecache.cache[{virtual_file!r}] = ({len(code)}, None, {code.splitlines(keepends=True)!r}, {virtual_file!r})\n"
@@ -698,8 +722,7 @@ def _artifact_output_directory(state: State, cwd: str | None) -> Path:
     """Default to generated work; authorize the resolved directory, not its spelling."""
     from core.project_workspace import prepare_execution_directory
 
-    requested = Path(str(cwd or "."))
-    candidate = (work_root(state) / "generated" / requested).resolve()
+    candidate = (generated_root(state) / (cwd or ".")).resolve()
     return prepare_execution_directory(state, candidate)
 
 

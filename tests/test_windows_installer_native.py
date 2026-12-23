@@ -6,15 +6,52 @@ the user's installed application. Run this on native Windows, not WSL Python.
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Native Windows installer")
 ROOT = Path(__file__).resolve().parents[1]
 LONG_REPORT = Path(*(["nested-research-data-" * 2] * 6), "result.txt")
+
+
+def test_windows_powershell_reads_installer_from_octet_stream():
+    """Exercise the documented pipeline on Windows PowerShell 5.1 with no external downloads."""
+    script = (ROOT / "scripts/package/install.ps1").read_bytes()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/install.ps1":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(script)))
+            self.end_headers()
+            self.wfile.write(script)
+
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        base = f"http://127.0.0.1:{server.server_port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = subprocess.run(
+                [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+                 f"$ErrorActionPreference = 'Stop'; irm {base}/install.ps1 | iex"],
+                env={**os.environ, "AFS_RELEASE_URL": base, "AFS_DRY_RUN": "1", "AFS_AUTH": ""},
+                capture_output=True, timeout=30,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert f"{base}/ScienceMate-Setup.exe".encode() in result.stdout
+    assert b"[4/4]" in result.stdout
 
 
 @pytest.fixture

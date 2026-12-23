@@ -21,6 +21,8 @@ import time
 import uuid
 from typing import Any, BinaryIO
 
+from shared.lib import process_control
+
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 _TARGET_FIELDS = {"host", "user", "port", "login_shell"}
@@ -190,10 +192,12 @@ def _execute(target: dict[str, Any], argv: list[str], *, timeout: float,
             framed.seek(0)
             proc = subprocess.Popen(_native_argv(args), stdin=framed,
                                     stdout=out, stderr=err, shell=False,
-                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-            deadline = time.monotonic() + timeout
+                                    **process_control.group_spawn_kwargs())
+            group = None
             stopped: str | None = None
             try:
+                group = process_control.Group.of(proc.pid)
+                deadline = time.monotonic() + timeout
                 while proc.poll() is None:
                     if time.monotonic() >= deadline:
                         stopped = "timeout"
@@ -204,9 +208,19 @@ def _execute(target: dict[str, Any], argv: list[str], *, timeout: float,
                         break
                     time.sleep(min(0.02, max(0.001, deadline - time.monotonic())))
             finally:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
+                # ProxyJump and ProxyCommand may outlive the SSH process.
+                # This group owns only the local transport processes.
+                try:
+                    if group is not None:
+                        group.kill()
+                finally:
+                    try:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.wait()
+                    finally:
+                        if group is not None:
+                            group.close()
             result["returncode"] = None if stopped else proc.returncode
             err_size = os.fstat(err.fileno()).st_size
             err.seek(0)

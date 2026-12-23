@@ -561,3 +561,26 @@ def open_work(state: Any, scope: ClosureScope) -> OpenWork:
         obligations=all_obl,
         blocking_obligations=blocking_obl,
     )
+
+
+def session_evidence(state):
+    """Latest evidence attempts in this coordinator, across user continuations.
+
+    A new "continue" has a fresh submission id. Do not let it erase an interrupted
+    calculation, or let another session's calculation clear it.
+    """
+    kinds = frozenset({"derivation", "experiment", "observation"})
+    latest, _, _ = _scan_child_run_events(state, kinds)
+    records = {}
+    if any(not attempt.resolved for attempt in latest.values()):
+        records = {r.run_id: r for r in run_history.load_runs(
+            state.root.parent, project_id=state.project_id, session_id=state.session_id,
+            exclude_run_id=state.run_id, limit=0,
+        )}
+    result = []
+    for attempt in latest.values():
+        rec = records.get(attempt.run_id)
+        result.append(dict(node=attempt.node_type, run_id=attempt.run_id,
+                           status=rec.status if rec and rec.status else attempt.status,
+                           failure=rec.failure_subcategory if rec else None, at=attempt.at))
+    return result

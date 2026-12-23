@@ -35,6 +35,7 @@ from app.models.execution import (
     SessionProjection,
 )
 from app.models.model_backend import ModelBackendConfig
+from app.models.project import AUTOMATIC_MODES
 from app.models.user import User
 from app.services import run_liveness as _liveness
 from app.services.harness_progress import protocol_user_progress
@@ -890,6 +891,7 @@ async def reattach_session(
     # Busy and paused workers reattach from their activity without a status
     # handshake. Older registry rows have no approval capability declaration.
     session.legacy_approval_worker = row.get("supports_review_pending") is not True
+    session.legacy_research_worker = row.get("supports_continuous_research") is not True
     session.supports_science_goal = row.get("supports_science_goal") is True
     activity = read_worker_activity(project_id, session_id)
     if activity is None:
@@ -1091,6 +1093,7 @@ async def _probe_worker_status(session: _ProjectHarnessSession) -> dict | None:
         if int(status.get("sandbox_protocol_version") or 0) != SANDBOX_PROTOCOL_VERSION:
             return None
         session.legacy_approval_worker = status.get("supports_review_pending") is not True
+        session.legacy_research_worker = status.get("supports_continuous_research") is not True
         session.supports_science_goal = status.get("supports_science_goal") is True
         return status
     except (HarnessSessionError, OSError, asyncio.IncompleteReadError):
@@ -1385,6 +1388,7 @@ class _ProjectHarnessSession:
         self.autonomy_mode: str = "assisted"
         self.supports_review_pending = False
         self.legacy_approval_worker = False
+        self.legacy_research_worker = False
         self.supports_science_goal = False
         self.science_goal: dict | None = None
         #: 模型命令在哪里跑（`project_configs.execution_target`），随每条请求送到 worker。
@@ -1420,7 +1424,9 @@ class _ProjectHarnessSession:
             getattr(autonomy, "authorized_risk_classes", ()) or ()
         )
         self.autonomy_mode = str(getattr(autonomy, "mode", "") or "assisted")
-        if self.autonomy_mode in {"autonomous", "unattended"} and self.legacy_approval_worker:
+        if (
+            self.autonomy_mode in AUTOMATIC_MODES and self.legacy_approval_worker
+        ) or (self.autonomy_mode == "continuous_research" and self.legacy_research_worker):
             # The old worker rejects the whole scope update on an unknown mode,
             # leaving even revoked grants in effect. Send the new, frozen scope
             # under its conservative policy until this worker is restarted.
@@ -1550,6 +1556,7 @@ class _ProjectHarnessSession:
     # —— 那是产品语义（一个 session 一条对话），不是这层的限制。
 
     _EOF = object()
+    _QUIET_CHECK_SECONDS = 60.0
 
     def _ensure_reader(self) -> None:
         if self._reader is None or self._reader.done():
@@ -1655,9 +1662,12 @@ class _ProjectHarnessSession:
             error = await self._closed_control_error()
             # This is the only boundary where we know no write was attempted.
             # A send error or a lost reply may follow a successful delivery.
-            if (error.details.get("worker_alive") and conversation
-                    and payload.get("op") in {"turn", "run_unattended"}
-                    and not payload.get("system_continuation")
+            research_resume = (payload.get("system_continuation")
+                               and payload.get("op") == "run_unattended"
+                               and self.autonomy_mode == "continuous_research")
+            if ((error.details.get("worker_alive") or (research_resume and self.alive))
+                    and conversation and payload.get("op") in {"turn", "run_unattended"}
+                    and (not payload.get("system_continuation") or research_resume)
                     and str(payload.get("message") or "").strip()):
                 raise HarnessSessionError(
                     "The control connection closed before this message could be sent",
@@ -1761,8 +1771,34 @@ class _ProjectHarnessSession:
 
         async def read_terminal() -> dict:
             reconnects = 0
+            # A control socket can stay open after losing one line. Unlike a
+            # turn deadline, silence only triggers a read of the original RPC.
+            poll = (conversation and timeout_seconds is None and self.spawn_token
+                    and (self.autonomy_mode == "continuous_research"
+                         or conversation_id.startswith("unattended-")))
+            loop = asyncio.get_running_loop()
+            check_at = loop.time() + self._QUIET_CHECK_SECONDS
+            cursor = 0
             while True:
-                event = await queue.get()
+                if poll and loop.time() >= check_at:
+                    try:
+                        cursor = await self._check_quiet_conversation(
+                            queue, conversation_id, cursor,
+                        )
+                    except OSError:
+                        logger.warning("Cannot check the durable receipt of %s", conversation_id,
+                                       exc_info=True)
+                    if queue.empty() and not self.alive:
+                        queue.put_nowait(self._EOF)
+                    check_at = loop.time() + self._QUIET_CHECK_SECONDS
+                if poll and queue.empty():
+                    try:
+                        async with asyncio.timeout_at(check_at):
+                            event = await queue.get()
+                    except TimeoutError:
+                        continue
+                else:
+                    event = await queue.get()
                 if event is self._EOF:
                     if conversation and timeout_seconds is None and self.alive and reconnects < 3:
                         reconnects += 1
@@ -1874,19 +1910,63 @@ class _ProjectHarnessSession:
         self.channel = channel
         return row
 
+    async def _check_quiet_conversation(
+        self, queue: asyncio.Queue, request_id: str, offset: int,
+    ) -> int:
+        """Look for a dropped terminal in this worker's journal, without resending the RPC."""
+        from app.services.session_event_log import read_events, registry_row
+
+        if self.closed or not self.binding or self._conversation_request_id != request_id:
+            return offset
+        lock = _session_lock_path(self.project_id, self.session_id)
+        if not lock:
+            return offset
+        row = registry_row(lock)
+        pid = self.process.pid if self.process is not None else self.worker.pid
+        path = row.get("events_path")
+        if (not isinstance(path, str) or not path or row.get("pid") != pid
+                or row.get("spawn_token") != self.spawn_token):
+            return offset
+        # The activity snapshot can still say "working" after the terminal
+        # was committed. Only the exact terminal in this journal can settle it.
+        # Do not chase an actively growing journal indefinitely.
+        journal = Path(path)
+        end = (await asyncio.to_thread(journal.stat)).st_size
+        if offset > end:
+            offset = 0
+        while offset < end:
+            batch = await asyncio.to_thread(read_events, journal, offset=offset)
+            if batch.offset <= offset:
+                return batch.offset
+            offset = batch.offset
+            if any(
+                event.get("request_id") == request_id and event.get("type") in {"result", "error"}
+                for event in batch.events
+            ):
+                if registry_row(lock).get("spawn_token") == self.spawn_token:
+                    await self._replay_conversation(queue, journal, terminal_only=True)
+                return offset
+        return offset
+
     async def _reconnect_conversation(self, queue: asyncio.Queue) -> bool:
         """Repair an in-flight RPC without ever sending its command again."""
-        from app.services.session_event_log import read_events
-
         row = await self._repair_channel()
         if not row:
             return False
         self._ensure_reader()
-        events_path = str(row.get("events_path") or "")
+        if row.get("events_path"):
+            await self._replay_conversation(queue, Path(row["events_path"]))
+        return True
+
+    async def _replay_conversation(
+        self, queue: asyncio.Queue, path: Path, *, terminal_only: bool = False,
+    ) -> None:
+        from app.services.session_event_log import read_events
+
         offset = 0
-        while events_path:
-            batch = read_events(Path(events_path), offset=offset)
-            if not batch.events:
+        while True:
+            batch = await asyncio.to_thread(read_events, path, offset=offset)
+            if batch.offset <= offset:
                 break
             offset = batch.offset
             for event in batch.events:
@@ -1894,12 +1974,12 @@ class _ProjectHarnessSession:
                     continue
                 kind = event.get("type")
                 if kind in {"result", "error"}:
-                    queue.put_nowait(event)
-                elif kind != "token_delta":
-                    # Replay in the conversation consumer before it accepts
-                    # further live records from the new socket.
+                    queue.put_nowait(_materialize_event_blobs(event))
+                    return
+                if kind == "transcript" or (not terminal_only and kind != "token_delta"):
+                    # Replay source records through the existing idempotent
+                    # writer. Do not duplicate live token/progress callbacks.
                     await self._observe_conversation_event(event)
-        return True
 
     async def rejoin(
         self,
@@ -1988,6 +2068,7 @@ class _ProjectHarnessSession:
             )
             self.model_binding_scope = str(ready.get("model_binding_scope") or "worker")
             self.legacy_approval_worker = ready.get("supports_review_pending") is not True
+            self.legacy_research_worker = ready.get("supports_continuous_research") is not True
             self.supports_science_goal = ready.get("supports_science_goal") is True
             if int(ready.get("sandbox_protocol_version") or 0) != SANDBOX_PROTOCOL_VERSION:
                 await self._kill()
@@ -2033,7 +2114,7 @@ class _ProjectHarnessSession:
         on_protocol_event: ProtocolCallback,
         unattended: bool = False,
         system_continuation: bool = False,
-        max_turns: int = 200,
+        max_turns: int | None = None,
         background_curation: bool = False,
         science_goal: dict | None = None,
         cancelled_run_ids: tuple[str, ...] = (),
@@ -2055,7 +2136,7 @@ class _ProjectHarnessSession:
                 "op": "run_unattended",
                 "request_id": f"unattended-{binding.run_id}",
                 "message": message,
-                "max_turns": max_turns,
+                **({"max_turns": max_turns} if max_turns is not None else {}),
             }
             if unattended
             else {"op": "turn", "request_id": f"turn-{binding.run_id}", "message": message}
@@ -2186,7 +2267,7 @@ class _ProjectHarnessSession:
 
     def pending_review(self) -> PendingReview | None:
         if (not self.supports_review_pending or not self.paused or not self.binding
-                or not self.pause_id or self.autonomy_mode not in {"autonomous", "unattended"}):
+                or not self.pause_id or self.autonomy_mode not in AUTOMATIC_MODES):
             return None
         return PendingReview(
             self.binding, self.pause_id, self.offer_id, self.autonomy_mode,
@@ -2202,6 +2283,7 @@ class _ProjectHarnessSession:
         text_offer_id: str | None = None,
         interface_language: str = "zh",
         review_pending: PendingReview | None = None,
+        allow_continuation: bool = False,
         on_progress: ProtocolCallback,
         on_protocol_event: ProtocolCallback,
     ) -> dict:
@@ -2241,6 +2323,7 @@ class _ProjectHarnessSession:
                     "request_id": f"answer-{uuid4().hex}",
                     "pause_id": consumed[0],
                     "answer": answer,
+                    **({"allow_continuation": True} if allow_continuation else {}),
                     "interface_language": interface_language,
                     **({"review_pending": True} if review_pending is not None else {}),
                     # 人点的那个按钮的**身份**。带上它，harness 侧判定答复是一次
@@ -3264,6 +3347,7 @@ class HarnessSessionManager:
                 ),
                 answer=answer,
                 choice=choice,
+                allow_continuation=bool(getattr(autonomy, "unattended", False)),
                 interface_language=interface_language,
                 **({"text_offer_id": text_offer_id} if text_offer_id else {}),
                 **({"review_pending": review_pending} if review_pending is not None else {}),

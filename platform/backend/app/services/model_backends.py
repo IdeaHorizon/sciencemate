@@ -472,6 +472,23 @@ def _probe_connection_failure(exc: Exception, *, vision: bool = False) -> str:
     return detail
 
 
+def _advertised_window(response, model: str) -> int | None:
+    """Read only this deployment's input+output capacity from the existing catalog probe."""
+    try:
+        body = response.json()
+    except (ValueError, AttributeError):
+        return None
+    rows = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        return None
+    capacities = (
+        row.get(field)
+        for row in rows if isinstance(row, dict) and row.get("id") == model
+        for field in ("context_window_tokens", "context_length", "context_window", "max_model_len")
+    )
+    return min((n for n in capacities if type(n) is int and 8000 <= n <= 2_000_000), default=None)
+
+
 async def probe_backend_credential(config: ModelBackendConfig) -> tuple[bool | None, str]:
     """拿真 key 问 provider 一句，返回 (ok, detail)。
 
@@ -513,6 +530,9 @@ async def probe_backend_credential(config: ModelBackendConfig) -> tuple[bool | N
     if response.status_code >= 500:
         return None, f"provider error (HTTP {response.status_code})"
     if response.is_success:
+        advertised = _advertised_window(response, config.model)
+        if advertised is not None:
+            config.catalog_window_tokens = advertised
         return True, (
             "provider accepted the credential" if key
             else "endpoint served an unauthenticated request"
@@ -564,6 +584,11 @@ async def probe_vision_capability(config: ModelBackendConfig) -> tuple[bool | No
     只有端点**明确说不支持图像**才判 False。超时、5xx、看不懂的 400 一律
     None：临时抽风和"我不认图"是两件事，混在一起会把一个好后端永久标坏。
     """
+    return await _probe_completion(config, vision=True)
+
+
+async def _probe_completion(config: ModelBackendConfig, *, vision: bool) -> tuple[bool | None, str]:
+    """Use the same endpoint and shared request slots as generation. No retries."""
     base = (config.base_url or "").rstrip("/")
     if not base:
         return None, "no base_url to probe"
@@ -587,7 +612,7 @@ async def probe_vision_capability(config: ModelBackendConfig) -> tuple[bool | No
                 "content": [
                     {"type": "text", "text": "ok?"},
                     {"type": "image_url", "image_url": {"url": _ONE_PIXEL_PNG_DATA_URL}},
-                ],
+                ] if vision else "Reply OK",
             }
         ],
     }
@@ -608,10 +633,26 @@ async def probe_vision_capability(config: ModelBackendConfig) -> tuple[bool | No
             )
     except TimeoutError as exc:
         if not admitted:
-            return None, "vision probe timed out waiting for a model request slot"
-        return None, _probe_connection_failure(exc, vision=True)
+            reason = "vision probe timed out waiting for a model request slot" if vision else "busy"
+            return None, reason
+        return None, _probe_connection_failure(exc, vision=True) if vision else "timeout"
     except Exception as exc:
+        if not vision:
+            return None, "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
         return None, _probe_connection_failure(exc, vision=True)
+
+    if not vision:
+        if not response.is_success:
+            return False, f"HTTP {response.status_code}"
+        try:
+            message = response.json()["choices"][0]["message"]
+            # Reasoning models may spend their single token before visible text.
+            if any(isinstance(message.get(k), str) and message[k].strip()
+                   for k in ("content", "reasoning_content")):
+                return True, "passed"
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            pass
+        return None, "invalid_response"
 
     if response.is_success:
         return True, "provider accepted an image message"
@@ -622,6 +663,15 @@ async def probe_vision_capability(config: ModelBackendConfig) -> tuple[bool | No
             return False, f"provider rejected an image message (HTTP {response.status_code})"
         return None, f"inconclusive rejection (HTTP {response.status_code})"
     return None, f"inconclusive (HTTP {response.status_code})"
+
+
+async def inference_probe(config: ModelBackendConfig) -> dict:
+    """Return only a fixed diagnosis. Provider bodies may contain credentials."""
+    from app.services.run_failures import model_http_guidance
+
+    ok, result = await _probe_completion(config, vision=False)
+    guidance = model_http_guidance(int(result[5:])) if result.startswith("HTTP ") else {}
+    return {"ok": ok, "result": result, "guidance": guidance}
 
 
 async def record_backend_probe(db: AsyncSession, config: ModelBackendConfig) -> bool | None:

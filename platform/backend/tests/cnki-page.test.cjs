@@ -11,6 +11,15 @@ const script=fs.readFileSync(require('node:path').resolve(__dirname,'../app/asse
 })();
 
 (async()=>{
+ const context={document:{querySelectorAll:()=>[]},location:{pathname:'/kns8s/search'},URLSearchParams,AbortSignal,
+  fetch:async()=>{context.location.pathname='/verify/dialog';return {ok:false,status:403};}};
+ const result=await vm.runInNewContext(script+';cnkiPage("export",{exportId:"fixture-id"})',context);
+ assert.equal(result.error,'waiting_for_verification');
+ assert.equal(result.httpStatus,403);
+ assert.equal(result.endpoint,'/dm8/API/GetExport');
+})();
+
+(async()=>{
  for(const [resource,expected] of [['BOOK','图书'],['DISSERTATION','学位论文'],['CONFERENCE','会议'],['JOURNAL','期刊'],['CROSSDB','其他']]){
   const row={querySelector:q=>q==='td.name a.fz14'?{innerText:'研究资料',href:'https://kns.cnki.net/abstract'}:null,querySelectorAll:()=>[]};
   const context={location:{pathname:'/kns8s/search'},document:{body:{innerText:''},
@@ -26,11 +35,14 @@ const script=fs.readFileSync(require('node:path').resolve(__dirname,'../app/asse
   let handler;
   class XHR{open(){} addEventListener(_,cb){handler=cb;}}
   const input={value:'',dispatchEvent(){}},field={click(){},getAttribute(){return 'SU'},querySelector(){return null}};
-  const button={click(){const x=new XHR();x.open('POST','/kns8s/brief/grid');x.status=status;handler.call(x);}};
+  const button={click(){const x=new XHR();x.open('POST','/kns8s/brief/grid?query=private');x.status=status;handler.call(x);}};
   const document={body:{innerText:'暂无数据，请重新检索'},querySelector(q){if(q==='input.search-input')return input;if(q==='input.search-btn')return button;if(q.includes('li.cur')||q.includes('li[data-val='))return field;return null;},querySelectorAll(){return []}};
   const context={document,location:{pathname:'/kns8s/search'},XMLHttpRequest:XHR,Date,setTimeout,Event:class{}};
   const result=await vm.runInNewContext(script+';cnkiPage("search",{query:"LBM",field:"SU"})',context);
   assert.equal(result.error,expected);
+  assert.equal(result.httpStatus,status);
+  assert.equal(result.endpoint,'/kns8s/brief/grid');
+  assert.ok(!JSON.stringify(result).includes('private'));
  }
  console.log('4 CNKI HTTP response cases passed');
 })();
@@ -106,6 +118,7 @@ const script=fs.readFileSync(require('node:path').resolve(__dirname,'../app/asse
  const x=new XHR();x.open('POST','/kns8s/brief/grid');x.status=417;handler.call(x);
  const result=await vm.runInNewContext(script+';cnkiPage("wait")',context);
  assert.equal(result.error,'waiting_for_verification');assert.equal(input.value,'LBM');
+ assert.equal(result.httpStatus,417);assert.equal(result.endpoint,'/kns8s/brief/grid');
  assert.equal(context.__sciencemateCnkiPending,undefined);
  console.log('background submit hit-tests and activates the native button');
 })();

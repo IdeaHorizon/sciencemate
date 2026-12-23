@@ -35,7 +35,9 @@ import json
 import re
 from typing import Any
 
-from core.scientific_questions import QUESTION_SCHEMA, problems as observation_problems
+from core import research_issues
+from core.scientific_questions import QUESTION_SCHEMA
+from core.scientific_questions import problems as observation_problems
 from core.state import State
 from core.tool_registry import ToolDefinition, register_tool
 
@@ -79,6 +81,8 @@ def load_versions(state: State) -> list[tuple[int, dict[str, Any]]]:
 
 def current_state(state: State) -> dict[str, Any] | None:
     versions = load_versions(state)
+    if research_issues.enabled(state):
+        versions = research_issues.scoped_versions(state, versions)
     return versions[-1][1] if versions else None
 
 
@@ -242,6 +246,8 @@ def render_markdown(
     completed_experiments: list[dict[str, Any]],
     gaps: list[str],
     next_steps: list[str],
+    research_issues: list[dict] | None = None,
+    research_directions: list[dict] | None = None,
 ) -> str:
     lines = [f"# {research_question.strip() or 'Research state'}", ""]
     if change_reason.strip():
@@ -262,6 +268,19 @@ def render_markdown(
             )
     if gaps:
         lines += ["", "## Open questions", ""] + [f"- {item}" for item in gaps]
+    if research_issues:
+        lines += ["", "## Questions behind claims", ""]
+        for issue in research_issues:
+            link = f" · {issue['question_id']}" if issue.get("question_id") else ""
+            lines.append(f"- [{issue['id']}{link} · {issue['role']}] {issue['question']}")
+            lines.append(f"  {issue['claim']}")
+            if reason := issue.get("why_it_matters"):
+                lines.append(f"  {reason}")
+    if research_directions:
+        lines += ["", "## Research directions", ""]
+        for direction in research_directions:
+            lines.append(f"- [{direction['id']} · {direction['status']}] {direction['question']}")
+            lines.extend(f"  {direction[k]}" for k in ("reason", "next_test") if direction.get(k))
     if next_steps:
         lines += ["", "## Next steps", ""] + [f"- {item}" for item in next_steps]
     references = [f"Research State v{version}", verdict]
@@ -287,12 +306,20 @@ async def _update_research_state(
     gaps: list[str] | None = None,
     next_steps: list[str] | None = None,
     protocol_version: dict | None = None,
+    issue_updates: list[dict] | None = None,
+    direction_updates: list[dict] | None = None,
     **_: Any,
 ) -> dict[str, Any]:
     from core.study_history import assigned_protocol, pinned_protocol
+    ongoing = research_issues.enabled(state)
+    if not ongoing and (issue_updates is not None or direction_updates is not None):
+        return {"status": "error", "error": "更新研究缺口与探索方向仅适用于持续科研。"}
     versions = load_versions(state)
-    parent_version, parent_record = versions[-1] if versions else (None, None)
-    parent_meta = _meta(parent_record) if parent_record else None
+    # One global revision sequence, with a separate scientific lineage per study.
+    version = versions[-1][0] + 1 if versions else 1
+    prior = research_issues.scoped_versions(state, versions) if ongoing else versions
+    parent_version = prior[-1][0] if prior else None
+    parent_meta = _meta(prior[-1][1]) if prior else None
     rows = (parent_meta or {}).get("hypotheses", []) if hypotheses is None else hypotheses
     selected = assigned_protocol(state)
     if protocol_version:
@@ -325,7 +352,19 @@ async def _update_research_state(
             "frozen_prereg_hypotheses": sorted(frozen_ids),
         }
 
-    version = (parent_version or 0) + 1
+    records = {}
+    if ongoing:
+        try:
+            records = research_issues.updated_records(
+                state, prior, selector, rows, issue_updates, direction_updates)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc), "parent_version": parent_version}
+
+    if ongoing and parent_meta and selector == parent_meta.get("protocol_version"):
+        if gaps is None:
+            gaps = parent_meta.get("gaps")
+        if not research_question:
+            research_question = parent_meta.get("research_question") or ""
     experiments = [r for r in (completed_experiments or []) if isinstance(r, dict)]
     gap_list = [str(x) for x in (gaps or []) if str(x).strip()]
     step_list = [str(x) for x in (next_steps or []) if str(x).strip()]
@@ -341,9 +380,11 @@ async def _update_research_state(
         completed_experiments=experiments,
         gaps=gap_list,
         next_steps=step_list,
+        **records,
     )
     from core.study_history import working_study_scope
     metadata = {
+        **records,
         "version": version,
         "parent_version": parent_version,
         "protocol_version": selector,
@@ -429,6 +470,9 @@ async def _update_research_state(
         "n_hypotheses": len(rows),
         "n_resolved": resolved,
     }
+    if records:
+        result["issue_ids"] = [r["id"] for r in records["research_issues"]]
+        result["direction_ids"] = [r["id"] for r in records["research_directions"]]
     if advisories:
         result["advisories"] = advisories
     return result
@@ -490,13 +534,14 @@ register_tool(
         parameters_schema={
             "type": "object",
             "properties": {
+                **research_issues.UPDATE_SCHEMA,
                 "verdict": {
                     "type": "string",
                     "enum": list(VERDICTS),
                     "description": (
                         "continue=按计划继续；pivot=改方向（须在 change_reason 说明）；"
-                        "ready_candidate=证据够了可以进 writing"
-                        "（要求 prereg 假说全部已裁决）；abort=终止"
+                        "ready_candidate=建议复核成文条件；abort=结束当前路线。"
+                        "持续科研会继续探索，成文仍须复核。"
                     ),
                 },
                 "hypotheses": {

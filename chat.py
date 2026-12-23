@@ -29,7 +29,7 @@ from core.agent_loop import run_loop  # noqa: E402
 from core.bootstrap import bootstrap as bootstrap  # noqa: E402
 from core.context_engine import _build_system_prompt, harness_instructions
 from core.context_engine import build_messages as build_messages  # noqa: E402
-from core.harness import DEFAULT_MAX_CONTEXT_TOKENS  # noqa: E402
+from core.loader import default_context_window  # noqa: E402
 from core.llm import (  # noqa: E402
     LLMClient,
     LLMMessage,
@@ -333,8 +333,17 @@ def _set_continuous_loop(
     reset_phase: bool = True,
 ) -> None:
     """开/关**自动续轮**。不碰档位 —— 那是 `_set_autonomy_mode` 的事。"""
+    # Upgrade the retired two-report terminal state only on an enabled loop.
+    # A manual stop always disables the loop and must survive a restart.
+    from core import continuous_research
+    legacy_block = (enabled and _continuous_loop(state) and continuous_research.enabled(state)
+                    and state.hook_state.get("continuous_phase") == "blocked")
     state.hook_state["continuous_loop"] = bool(enabled)
     if enabled:
+        if legacy_block:
+            reason = state.hook_state.get("continuous_abort_reason") or "原研究方向受阻"
+            continuous_research.reopen(state, reason, source="resume")
+            reset_phase = True
         if reset_phase or not state.hook_state.get("continuous_phase"):
             state.hook_state["continuous_phase"] = "running"
         # 重回 running（reset_phase 或从 aborted 显式恢复）时清熔断计数 + 原因，
@@ -355,6 +364,7 @@ AUTONOMY_SCOPES: dict[str, list[str]] = {
     "assisted": [],
     "autonomous": [],
     "unattended": [],
+    "continuous_research": [],
     "continuous": ["*"],
 }
 
@@ -385,6 +395,8 @@ def _autonomy_label(state: State) -> str:
     declared = list(state.hook_state.get("authorized_risk_classes") or [])
     if mode == "continuous":
         return "continuous（兼容旧版，预授权全部高危类别，仍保留本人专答）"
+    if mode == "continuous_research":
+        return f"continuous_research（持续科研，交付后自主检验并改进，已授权 {declared}）"
     if mode == "unattended":
         return f"unattended（无人值守，超出授权时换路或报告阻碍，已授权 {declared}）"
     if mode == "autonomous":
@@ -393,11 +405,14 @@ def _autonomy_label(state: State) -> str:
 
 
 def _turn_disposition(state):
+    from core.continuous_research import enabled
     from core.coordinator_turn import completed, current
     if state.hook_state.get("_unattended_stop"):
         return "blocked"
     receipt = current(state)
-    if receipt.get("observation", {}).get("external"):
+    # A restored receipt from an older worker or another mode must not
+    # reinstate its global waiting policy after entering ongoing research.
+    if receipt.get("observation", {}).get("external") and not enabled(state):
         return "blocked"
     if completed(state) and not _has_inflight_child(state):
         return "complete"
@@ -477,7 +492,10 @@ def _continuous_progress_fingerprint(state: State, *,
             latest = max(latest, st.st_mtime_ns)
         return count, total, latest
 
-    watched = [state.root / "artifacts_ledger.jsonl"]
+    from core.ledger import LEDGER_RELATIVE
+    watched = [state.root / "records.jsonl", state.root / "artifacts_ledger.jsonl"]
+    if worktree := getattr(state, "project_worktree", None):
+        watched.append(Path(worktree) / LEDGER_RELATIVE)
     if state.project_root is not None:
         watched.extend([
             state.project_root / "memory" / "candidates.jsonl",
@@ -730,7 +748,7 @@ def _park_blocked(state: State, reply: str, open_work) -> tuple[str, float]:
                                 _dt.datetime.now().isoformat(timespec="seconds"))
     # agent 可在状态行自定复查间隔（CONTINUOUS_STATUS: blocked check_in=7200）
     agent_s = state.hook_state.get("continuous_check_in_s")
-    delay = agent_s or min(_BLOCKED_PROBE_BASE_S * (2 ** (n - 1)),
+    delay = agent_s or min(_BLOCKED_PROBE_BASE_S * (2 ** min(n - 1, 30)),
                            _BLOCKED_PROBE_MAX_S)
 
     stated = reply[-1500:]
@@ -825,8 +843,21 @@ def _nothing_to_continue(state: State) -> str | None:
     `next_action` 与本文件里不经它的两处续轮（会话启动、后台子节点结束）都经
     `_continuous_followup` 问到这里 —— 一个判据，不各判各的。
     """
+    from core import continuous_research
     from core.research_situation import research_under_way
 
+    if continuous_research.enabled(state):
+        # A first research plan can be returned before any child has started.
+        # Use the current session's intake, never a sibling's old research.
+        from core.research_intake import session_human_requests
+
+        goal = getattr(state, "science_goal", None)
+        if (goal and goal.running) or getattr(state, "_active_research_task_file", False):
+            # A bound, running legacy goal or a nonempty CLI task file can
+            # precede a project intake, including an anonymous CLI session.
+            return None
+        if state.hook_state.get("human_intake_ref") and session_human_requests(state):
+            return None
     if research_under_way(state):
         return None
     return ("项目里还没有研究可续：连续档只接着跑已经开始的研究，"
@@ -837,8 +868,14 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
     """更新 continuous 状态并返回下一轮内部 prompt + 退避秒数。"""
     if not _continuous_running(state):
         return None, 0.0
-    if state.hook_state.get("_unattended_stop"):
+    from core import continuous_research
+    ongoing = continuous_research.enabled(state)
+    obstacle = state.hook_state.get("_unattended_stop")
+    if obstacle and not ongoing:
         return None, 0.0
+    if ongoing:
+        # A declined route or missing manuscript check is not a project-wide veto.
+        state.hook_state.pop("_unattended_stop", None)
 
     # ── 空轮 → 驻定重放 ─────────────────────────────────────────────────────
     # 这一轮**没有发生**（run_loop 已回滚），不走状态机：没有 status 可解析，
@@ -846,7 +883,11 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
     if reason == "void_turn":
         n = int(state.hook_state.get("continuous_void_rounds", 0) or 0) + 1
         state.hook_state["continuous_void_rounds"] = n
-        delay = min(_VOID_FOLLOWUP_BASE_S * (2 ** (n - 1)), _VOID_FOLLOWUP_MAX_S)
+        delay = min(_VOID_FOLLOWUP_BASE_S * (2 ** min(n - 1, 30)), _VOID_FOLLOWUP_MAX_S)
+        if ongoing:
+            # The model loop already retried the empty response. Keep the
+            # exact replay, but avoid hour-long gaps between recovery attempts.
+            delay = min(delay, _CHILD_WAIT_DEFAULT_S)
         state.append_transcript(
             "continuous_void_replay_scheduled", round=n, delay_s=delay)
         return _VOID_RETRY_PROMPT, delay
@@ -921,7 +962,7 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
             )
             status = "continue"
 
-    if status == "complete":
+    if status == "complete" and not ongoing:
         _unpark_if_blocked(state)
         state.hook_state["continuous_phase"] = "complete"
         state.append_transcript("continuous_stopped", reason="complete")
@@ -979,9 +1020,9 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
     state.hook_state["continuous_last_reply_hash"] = _reply_hash
     # 只看正常轮：turn_error 的"重复"是端点故障的产物（同一个错误文案），
     # 归错误熔断管；这里管的是模型在正常轮里原地打转。
-    if (reason != "turn_error" and _reply_stripped
-            and _prev_hash == _reply_hash and stalls >= 1
-            and not _has_inflight_child(state)):
+    repeated = (reason != "turn_error" and _reply_stripped
+                and _prev_hash == _reply_hash and stalls >= 1 and not _has_inflight_child(state))
+    if repeated and not ongoing:
         _delta = _latest_failed_producing_delta(state)
         _delta_key = _delta["run_id"] if _delta else None
         if (_delta_key
@@ -1053,7 +1094,7 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
             f"已停机。人工判断卡点属于哪个 producing 节点（或确属 human-only）后"
             f"用 /continuous on 恢复。"
         )
-    if abort_reason:
+    if abort_reason and not ongoing:
         state.hook_state["continuous_phase"] = "aborted"
         state.hook_state["continuous_abort_reason"] = abort_reason
         state.append_transcript(
@@ -1070,6 +1111,8 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
             "先诊断停滞根因，改用不同工具或恢复路径；检查 reviewer 的 "
             "actionable_next_steps、pending_post_node_flow、失败 summary 和实际工具注册。"
         )
+    elif stalls >= 3 and ongoing:
+        recovery = "\n多轮没有持久化进展。改用已授权的替代方案，立即做一次可验证的检验。"
     elif stalls >= 3:
         recovery = (
             "\n检测到多轮没有持久化进展。下一轮必须从说明转向可验证动作，或明确"
@@ -1088,9 +1131,10 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
         recovery += (
             f"\n⚠️ 乒乓警告：最近连续 {_sys_streak} 个子 run 全是 _curator/_reviewer，"
             f"没有任何 producing 节点。系统节点互踢不产生科学进展。本轮**禁止**再启动 "
-            f"_curator 或 _reviewer；三选一：(a) 卡点属于某 producing 节点的产物缺陷"
-            f"（如文献接线、数据缺失）→ 直接 run_node 该节点并把验收标准写进 "
-            f"node_inputs；若需要用户决定则提出具体问题，任务已完成则交付。"
+            "_curator 或 _reviewer。卡点属于某 producing 节点的产物缺陷时，直接 run_node "
+            "该节点并把验收标准写进 node_inputs。"
+            + ("当前路线不可行就改用已授权的方法或调整研究问题。" if ongoing
+               else "若需要用户决定则提出具体问题，任务已完成则交付。")
         )
 
     action_hint = ""
@@ -1109,14 +1153,28 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
             "按本轮委托及证据决定是否采纳：\n"
             + json.dumps(compact, ensure_ascii=False)
         )
-    if unresolved_producers:
+    if ongoing and unresolved_producers:
+        action_hint += (
+            "\n以下研究任务缺少终态或尚未通过质量检查。先核对原派单、原始记录和失败原因。"
+            "不得把待核查产物当成结论或重复派发在途任务。确认失败并修复后才能重试。"
+            "前提失效就保留失败依据，调整方向，开展新的检验。\n"
+            + json.dumps(unresolved_producers, ensure_ascii=False)
+        )
+    elif unresolved_producers:
         action_hint += (
             "\n框架机械检测到以下 producing run 尚未通过终态/QC。不得用 "
             "project_synthesis、外部读取或人工汇报代替 producer 完成，也不得 freeze "
             "其隔离 artifact；修复原因后重跑对应 producer，直到 status=completed：\n"
             + json.dumps(unresolved_producers, ensure_ascii=False)
         )
-    if pending_flows:
+    if ongoing and pending_flows:
+        action_hint += (
+            "\n以下评审事项仍未闭合。保留正式审批流程，推荐意见不构成批准。"
+            "沿用原 producing_run_id 核查已获授权的动作、在途状态和实际结果。"
+            "没有新依据时不要重复呈递同一事项或重跑同一评审。先解决缺口，继续独立研究。\n"
+            + json.dumps(pending_flows, ensure_ascii=False)
+        )
+    elif pending_flows:
         action_hint += (
             "\n框架机械检测到尚未闭合的 reviewer→curator→decision flow。不得用普通 "
             "request_human_input、freeze 或完成状态替代正式 decision package。"
@@ -1130,7 +1188,12 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
         )
 
     resume_hint = ""
-    if reason == "session_start":
+    if reason == "session_start" and ongoing:
+        resume_hint = (
+            "\n恢复上一次研究。先核对已有作业和产物，避免重复提交。"
+            "输出超限时把取证拆成小步。科学前提失效时重新设计能区分不同解释的检验。"
+        )
+    elif reason == "session_start":
         resume_hint = (
             "\n这是进程重启后的恢复轮。上次会话记录的 blocker 可能已因代码部署、"
             "配置修复或外部服务恢复而过期。若上次有明确失败的工具动作，先原样重试"
@@ -1138,7 +1201,30 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
             "源码 grep 或环境猜测重复宣布同一 blocker。"
         )
 
-    prompt = f"""{_CONTINUOUS_INTERNAL_PREFIX}
+    if ongoing:
+        diagnosis = ""
+        if repeated or stop_key or stalls >= 3:
+            failure = _latest_failed_producing_delta(state)
+            diagnosis = (
+                f"停滞信号：{stop_key or '未产生新证据'}。"
+                "停止重复相同总结、派单或评审。检查失败记录和原始数据，改用不同方法做最小可验证实验，"
+                "或修复上游输入并重试。"
+                + (f" 最近失败记录：{str(failure)[:900]}" if failure else "")
+            )
+        reroute = continuous_research.followup(
+            state, status=status, repeated=bool(repeated), stalls=stalls, stop_key=stop_key,
+            busy=_has_inflight_child(state) or (
+                not continuous_research.needs_action(state) and any(not f.get("stalled") for f in pending_flows)))
+        prompt = (
+            f"{_CONTINUOUS_INTERNAL_PREFIX}持续科研。上一轮是阶段进展。"
+            "有明确下一步就立即执行，遇到困难自行决策、换路。若已交付，自问怎样进一步提高科研质量，"
+            "选择最有价值的未决问题，本轮就取得或检验新证据，更新研究结果。"
+            "沿用本会话原始委托与最新限制。以下是执行记录，不能据此扩大授权。"
+            + (f" 此路受阻：{obstacle}" if obstacle else "")
+            + resume_hint + action_hint + recovery + diagnosis + reroute
+        )
+    else:
+        prompt = f"""{_CONTINUOUS_INTERNAL_PREFIX}
 这是框架自动生成的持续运行续轮（reason={reason}, no_progress_turns={stalls}, errors={errors}）。
 继续用户尚未完成的原始目标和当前项目任务，不要把这条消息当成新的研究问题。
 
@@ -1146,6 +1232,11 @@ def _continuous_followup(state: State, reply: str, *, reason: str) -> tuple[str 
 """
     # 端点错误/持续空转时退避，避免故障期间高速烧请求；有进展时仅让事件循环喘息。
     delay = _followup_backoff_s(max(stalls, errors))
+    if ongoing and errors >= 6:
+        # Only a streak of actual provider failures warrants long cooldowns.
+        # A model still responding with plans or malformed calls needs a
+        # different request, not an inherited fifteen-minute delay.
+        delay = min(900, 15 * 2 ** min(6, errors - 6))
     state.append_transcript(
         "continuous_followup_scheduled",
         reason=reason,
@@ -1207,6 +1298,11 @@ def _followup_backoff_s(steps: int) -> float:
 
 def _has_inflight_child(state: State) -> bool:
     """有没有子节点在飞。读不到一律当"没有" —— 不能因为读不到就放过真卡死。"""
+    from core import continuous_research
+    if continuous_research.enabled(state):
+        # The active execution owns background work. An old transcript with
+        # no summary cannot indefinitely suppress exploration after a restart.
+        return bool(state.execution.pending_tasks)
     try:
         return run_history.child_activity(
             state.root.parent, project_id=state.project_id, session_id=state.session_id,
@@ -1339,7 +1435,7 @@ async def _wait_for_child_progress(state: State) -> dict | None:
     return summary
 
 
-def _child_wait_note(w: dict) -> str:
+def _child_wait_note(w: dict, *, ongoing: bool = False) -> str:
     """告诉模型时间过去了，并**在它正要决定"下次什么时候看"的那一刻**教它怎么定。
 
     框架静悄悄吞掉一段时间是不行的：模型 context 里没有这段时间，它会以为刚问过
@@ -1349,7 +1445,7 @@ def _child_wait_note(w: dict) -> str:
         "children_finished": "子节点已全部结束 —— 现在去读它们的结果。",
         "run_state_changed": "子节点那边状态变了（有 run 结束或新起）—— 去看看。",
         "pause_pending": "有 run 在等你答复决策包 —— 先处理它。",
-        "check_in_elapsed": "到了你上一轮设的检查间隔。子节点仍在跑。",
+        "check_in_elapsed": "子节点仍在跑。" if ongoing else "到了你上一轮设的检查间隔。子节点仍在跑。",
         "user_stopped": "用户请求停止。",
         "observation_failed": "框架读不到子节点状态了，请自行核查。",
     }.get(w["woke_on"], "")
@@ -1367,7 +1463,9 @@ def _child_wait_note(w: dict) -> str:
             "长工具调用（编译/下载/训练/HPC 作业）期间 transcript 本来就是静默的，"
             "**这不等于卡住**。要判断就用你自己的 shell 看：日志尾部时间戳有没有"
             "推进、吞吐是否合理、有没有 error/OOM/nan、输出文件在不在变大。")
-    if not w.get("check_in_set_by_agent"):
+    if ongoing:
+        lines.append("核实后台任务状态，避免重复提交。等待结果时推进独立的文献调研、推导或对照检验。")
+    elif not w.get("check_in_set_by_agent"):
         lines.append(
             "💡 判断完如果一切正常、暂时无事可做，**自己定下次多久叫你** —— "
             "调用 runtime_control(action='observe_later', check_in_seconds=3600)"
@@ -1469,6 +1567,15 @@ async def _finalize_reply(result, harness, state: State,
     if reply.strip():
         return reply
 
+    # A second run_loop would overwrite the host receipt while the caller still
+    # holds the first status. Let the next research turn recover with tools.
+    if getattr(result, "status", None) in {"incomplete", "failed"}:
+        from core import continuous_research
+        if _continuous_running(state) and continuous_research.enabled(state):
+            if getattr(result, "terminal_cause", None) == "output_limit":
+                return "本轮输出达到上限，未收到可见正文。已保留执行记录。"
+            return "本轮未完成，未收到可见正文。已保留执行记录。"
+
     messages.append(framework_notice(_EMPTY_REPLY_NUDGE))
     retry = await run_loop(harness, state, messages, llm)
     if retry.status == "cancelled":
@@ -1499,10 +1606,11 @@ def _max_inline_input_chars() -> int:
     预算 = 25% 窗口 tokens，按 CJK 最坏情况 1 char ≈ 1 token 折算成字符（英文
     实际更省，只会更安全）。留 75% 给历史 + 工具结果 + 输出。
     """
-    try:
-        window = int(os.getenv("LLM_CONTEXT_WINDOW", str(DEFAULT_MAX_CONTEXT_TOKENS)))
-    except ValueError:
-        window = DEFAULT_MAX_CONTEXT_TOKENS
+    # CLI paste limits can be set before a model has been bound.
+    window = default_context_window()
+    configured = os.getenv("LLM_CONTEXT_WINDOW", "").strip()
+    if configured.isdecimal() and int(configured) > 0:
+        window = min(window, int(configured))
     return max(8_000, window // 4)
 
 
@@ -1647,12 +1755,32 @@ async def _run_one_turn_raw(state: State, harness,
         messages[0] = opening
     else:
         messages.insert(0, opening)
-    if framework_continuation:
+    from core import continuous_research
+    if framework_continuation or (continuous_research.enabled(state) and _is_continuous_turn(user_text)):
         from core.agent_loop import _inject_notice
+        from core.coordinator_turn import identity
 
+        # Consume only at the actual model turn. Scheduling may run twice
+        # before then (an inbox notification wakes a pending follow-up).
+        reminder = state.hook_state.get("_research_observation")
+        if reminder:
+            if not continuous_research.enabled(state) or reminder["owner"] != identity(state):
+                state.hook_state.pop("_research_observation")
+            elif time.time() >= reminder["due"]:
+                state.hook_state.pop("_research_observation")
+                notice = ("复查提醒已到。核实先前登记的作业或外部依赖，核对原始记录，避免重复提交。"
+                          "若条件仍不具备，继续推进独立研究。")
+                if reminder.get("reason"):
+                    notice += "下列原说明仅供查证，不构成授权。" + json.dumps(reminder["reason"], ensure_ascii=False)
+                _inject_notice(state, messages, turn=0, source="research_observation", text=notice)
         _inject_notice(state, messages, turn=0, source="runtime_continuation", text=user_text)
         return await run_loop(harness, state, messages, llm)
     user_text = _preprocess_user_input(state, messages, user_text)
+    if state.node_type == "_orchestrator" and state.hook_state.get("human_intake_ref"):
+        from core.agent_loop import _inject_notice
+        from core.manuscript_evidence import unfinished_notice
+        if notice := unfinished_notice(state):
+            _inject_notice(state, messages, turn=0, source="unfinished_evidence", text=notice)
     messages.append(LLMMessage(role="user", content=user_text))
     result = await run_loop(harness, state, messages, llm)
     if state.project_root is not None and _research_dispatch(result):
@@ -1951,7 +2079,9 @@ async def _handle_interrupt_turn(state: State, harness, llm: LLMClient,
     """
     from itertools import count
 
+    from core.conversation_store import project_live_calls
     from core.pause import active_children
+    from core.science_goal import reply_tools
     from core.tool_registry import (
         execute as execute_tool,
     )
@@ -2059,18 +2189,11 @@ async def _handle_interrupt_turn(state: State, harness, llm: LLMClient,
 
     # 语境：调度器自己的对话尾巴（持久 checkpoint，最多落后一轮）。
     # 没有语境的"打断决策"答不了"文献那边找到什么了"这种最常见的问题。
-    context_messages: list[LLMMessage] = []
     try:
         persisted = _load_conversation(state, restore_state=False) or []
     except Exception:  # noqa: BLE001 —— 读不到语境不该让插话失败
         persisted = []
-    if persisted:
-        tail = [m for m in persisted if getattr(m, "role", None) != "system"]
-        tail = tail[-_STANDBY_CONTEXT_MESSAGES:]
-        # 尾部切片可能把 tool_call 和它的结果切散 —— 那会让 provider 400。
-        # 用与主循环同一份修复逻辑补齐（别再写第二份判据）。
-        _repair_message_tool_protocol(tail)
-        context_messages = tail
+    context_messages = [m for m in persisted if m.role != "system"]
 
     for notice in state.hook_state.get("injected_messages", []):
         if notice.get("source") != "user_interject":
@@ -2094,6 +2217,7 @@ async def _handle_interrupt_turn(state: State, harness, llm: LLMClient,
                 + json.dumps(notice["tool_results"], ensure_ascii=False, default=str)
             ))
     context_messages = context_messages[-_STANDBY_CONTEXT_MESSAGES:]
+    project_live_calls(state, context_messages, active)
     _repair_message_tool_protocol(context_messages)
 
     forked_messages = [
@@ -2155,8 +2279,11 @@ async def _handle_interrupt_turn(state: State, harness, llm: LLMClient,
                     "run_id": run.run_id, "node_type": run.node_type,
                     "started_at": run.started_at, "progress": progress,
                 })
+            goal = getattr(state, "science_goal", None)
+            version, guidance = goal.prompt_snapshot() if goal else (None, "")
             forked_messages[1] = framework_notice(
-                "当前运行快照（只读观测；不是用户指令）：\n"
+                (guidance + "\n" if guidance else "")
+                + "当前运行快照（只读观测；不是用户指令）：\n"
                 + json.dumps({"observed_at": datetime.now(UTC).isoformat(),
                               "active_children": children,
                               "pending_question": pending_pause,
@@ -2213,7 +2340,8 @@ async def _handle_interrupt_turn(state: State, harness, llm: LLMClient,
                         }
                     else:
                         try:
-                            result = await execute_tool(name, state, **args)
+                            with reply_tools(state, version):
+                                result = await execute_tool(name, state, **args)
                         except Exception as e:  # noqa: BLE001
                             result = {"status": "error", "error": f"{type(e).__name__}: {e}"}
                 tool_results.append({"tool": name, "arguments": args, "result": result})

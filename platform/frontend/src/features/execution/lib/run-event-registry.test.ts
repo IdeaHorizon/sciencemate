@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { ExecutionEvent } from "./execution-event.ts";
+import { ExecutionReadApiError, ExecutionReadContractError } from "./execution-read-client.ts";
 import {
   CanonicalRunEventRegistry,
   type RunEventRegistryOptions,
@@ -175,10 +176,13 @@ test("long-history tokens notify drafts without republishing durable history", a
   registry.stopAll();
 });
 
-test("after the reconnect limit, re-acquiring on a re-render does not reopen the stream", async () => {
+test("after the reconnect limit, re-rendering shares one poller without reopening the stream", async () => {
   // 2026-09-09 node20：一条永远契约失败的流，五次失败进 error 后，每次重渲染的
   // acquire 又起一次 follow、又数五次 —— 以渲染的节奏无限重开，每次一条连接。
-  const registry = new CanonicalRunEventRegistry();
+  const registry = new CanonicalRunEventRegistry({ idleGraceMs: 0 });
+  const sleeping = deferred<void>();
+  let polls = 0;
+  let pollSignal: AbortSignal | undefined;
   let streamCalls = 0;
   const options: RunEventRegistryOptions = {
     key: "session-a:run-a",
@@ -187,7 +191,7 @@ test("after the reconnect limit, re-acquiring on a re-render does not reopen the
     initialEvents: [event(1)],
     async readStream() {
       streamCalls += 1;
-      throw new Error("contract violation");
+      throw new Error("transport unavailable");
     },
     async readFallback() {
       return [];
@@ -196,17 +200,99 @@ test("after the reconnect limit, re-acquiring on a re-render does not reopen the
     onTerminal() {},
     maxReconnectAttempts: 2,
     waitBeforeReconnect: async () => undefined,
+    waitBeforePoll: signal => {
+      polls++;
+      pollSignal = signal;
+      return sleeping.promise;
+    },
   };
   let phase = "";
   const release = registry.acquire(options, (snapshot) => { phase = snapshot.phase; });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(streamCalls, 2);
-  assert.equal(phase, "error");
+  assert.equal(phase, "polling");
+  const detach = registry.acquire(options, () => undefined);
+  assert.equal(polls, 1);
+  detach();
   release();
+  assert.equal(pollSignal?.aborted, true);
   // 重渲染：再 acquire 一次
   registry.acquire(options, () => undefined);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(streamCalls, 2, "超过上限后重渲染不许再开流");
+  assert.equal(polls, 2);
+  registry.stopAll();
+  sleeping.resolve();
+});
+
+test("durable pages keep advancing through a stream outage and a failed poll, then resume live once", async () => {
+  const registry = new CanonicalRunEventRegistry();
+  const key = "session-a:run-a";
+  const streamCursors: number[] = [];
+  const reads: number[] = [];
+  const finished = deferred<void>();
+  let terminal = 0;
+  registry.acquire({
+    key, sessionId: "session-a", runId: "run-a", initialEvents: [event(1)],
+    async readStream(after, _signal, onEvent) {
+      streamCursors.push(after);
+      if (streamCursors.length <= 5) throw new Error("disconnected");
+      onEvent(event(after + 1));
+      return { runId: "run-a", status: "completed", nextAfterSequence: after + 1 };
+    },
+    async readFallback(after) {
+      reads.push(after);
+      if (reads.length === 6) throw new ExecutionReadApiError({ status: 503, code: "database_busy", message: "test" });
+      if (reads.length < 5) return [];
+      return [event(after + 2)];
+    },
+    onEvents() {},
+    onTerminal() { terminal++; finished.resolve(); },
+    waitBeforeReconnect: async () => {},
+    waitBeforePoll: async () => { assert.ok(reads.length <= 10); },
+  }, () => {});
+  await finished.promise;
+  assert.equal(terminal, 1);
+  assert.deepEqual(streamCursors, [1, 1, 1, 1, 1, 13]);
+  assert.deepEqual(reads, [1, 1, 1, 1, 1, 3, 3, 5, 7, 9, 11]);
+  const result = registry.snapshot(key)!;
+  assert.deepEqual(result.events.map(e => e.sequence), [1, 3, 5, 7, 9, 11, 13, 14]);
+  assert.equal(result.lastBackfillFailure?.http, 503);
+  assert.equal(result.lastStreamFailure?.stage, "stream");
+  assert.equal(result.phase, "terminal");
+  assert.equal(result.error, undefined);
+  registry.stopAll();
+});
+
+test("an invalid fallback page stops automatic reads, explicit retry keeps the last valid cursor", async () => {
+  const registry = new CanonicalRunEventRegistry();
+  const key = "session-a:run-a";
+  const cursors: number[] = [];
+  const ended = deferred<void>();
+  const options: RunEventRegistryOptions = {
+    key, sessionId: "session-a", runId: "run-a", initialEvents: [event(1)],
+    async readStream(after, _signal, onEvent) {
+      cursors.push(after);
+      if (cursors.length === 1) {
+        onEvent(event(2));
+        throw new Error("network");
+      }
+      return { runId: "run-a", status: "completed", nextAfterSequence: after };
+    },
+    async readFallback() { return [{ ...event(3), sessionId: "other" }]; },
+    onEvents() {}, onTerminal() { ended.resolve(); },
+  };
+  registry.acquire(options, () => {});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(registry.snapshot(key)?.phase, "error");
+  assert.ok(registry.snapshot(key)?.error instanceof ExecutionReadContractError);
+  registry.acquire(options, () => {});
+  assert.deepEqual(cursors, [1]);
+  registry.retry(key);
+  registry.retry(key);
+  await ended.promise;
+  assert.deepEqual(cursors, [1, 2]);
+  registry.stopAll();
 });
 
 test("leaving a session aborts idle streams after grace window and switching frees them immediately", async () => {

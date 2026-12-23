@@ -19,7 +19,7 @@ import httpx
 from anyio.from_thread import start_blocking_portal
 
 from core.kb_history import atomic_write
-from shared.contrib.literature_identity import normalize_doi
+from shared.contrib.literature_identity import ARXIV_DOI, arxiv_reference, content_key, normalize_doi
 from .reference_metadata import _ArticleMeta
 
 
@@ -181,9 +181,13 @@ def fetch_public(url, *, routes=None, deadline=None):
         return portal.call(fetch)
 
 
-def verified_text(data, title, doi, *, linked_doi=False):
+def verified_text(data, title, doi, *, linked_doi=False, arxiv_id="", observed=None):
     import fitz
-    with fitz.open(stream=data, filetype="pdf") as pdf:
+    try:
+        document = fitz.open(stream=data, filetype="pdf")
+    except (RuntimeError, ValueError) as exc:
+        raise ValueError("invalid_pdf") from exc
+    with document as pdf:
         if not len(pdf):
             raise ValueError("empty_pdf")
         first = pdf[0].get_text()
@@ -194,18 +198,33 @@ def verified_text(data, title, doi, *, linked_doi=False):
             raise ValueError("title_mismatch")
         identifiers = {normalize_doi(m.rstrip(".,;")) for m in
                        re.findall(r"10\.\d{4,9}/[^\s<>\x22]+", first, re.I)}
-        identifiers.update("10.48550/arxiv." + match.casefold() for match in
-                           re.findall(r"\barxiv\s*:\s*(\d{4}\.\d{4,5})(?:v\d+)?\b", first, re.I))
+        # An arXiv stamp normally sits in the left margin. Inline citations
+        # in the body cannot establish the identity of the downloaded file.
+        stamps = re.findall(r"(?im)^\s*arxiv\s*:\s*([\w./-]+)", first)
+        refs = [arxiv_reference({"arxiv_id": stamp.rstrip(".")}) for stamp in stamps]
+        refs.extend(arxiv_reference({"doi": item}) for item in identifiers if item.startswith(ARXIV_DOI))
+        expected = arxiv_reference({"arxiv_id": arxiv_id, "doi": doi})
+        for ref in refs:
+            if not ref.number:
+                continue
+            if expected.number and (ref.number != expected.number or
+                                    (ref.version and expected.version and ref.version != expected.version)):
+                raise ValueError("arxiv_id_mismatch")
+            identifiers.update({ARXIV_DOI + ref.number, ARXIV_DOI + ref.identifier})
         if doi and normalize_doi(doi) not in identifiers and (identifiers or not linked_doi):
             raise ValueError("doi_not_confirmed_on_first_page")
         text = "\n".join(page.get_text() for page in pdf)
         if len(pdf) < 2 or len(text.strip()) <= 500:
             raise ValueError("insufficient_body_text")
+        if observed is not None and expected.number:
+            stamped = {r.identifier for r in refs if r.number == expected.number and r.version}
+            if len(stamped) == 1:
+                observed["verified_arxiv_id"] = stamped.pop()
     return text
 
 
-def verify_copy(data, title, doi, output_dir, *, linked_doi=False):
-    text = verified_text(data, title, doi, linked_doi=linked_doi)
+def verify_copy(data, title, doi, output_dir, *, linked_doi=False, arxiv_id="", observed=None):
+    text = verified_text(data, title, doi, linked_doi=linked_doi, arxiv_id=arxiv_id, observed=observed)
     path = Path(output_dir) / ("public-" + hashlib.sha256(data).hexdigest() + ".pdf")
     atomic_write(path, data)
     return str(path), text
@@ -220,6 +239,8 @@ def cached_verified_copy(paper, output_dir):
         record = json.loads((folder.parent / "index" / "index.json").read_text(encoding="utf-8"))
         if not isinstance(record, dict) or record.get("fulltext_status") != "downloaded":
             return None
+        if content_key(record) != content_key(paper) or arxiv_reference(record).error:
+            return None
         path = folder / Path(record.get("pdf_path") or "").name
         digest = record.get("pdf_sha256") or path.stem.removeprefix("public-")
         if (not re.fullmatch(r"[0-9a-f]{64}", digest) or path.suffix.lower() != ".pdf"
@@ -232,8 +253,10 @@ def cached_verified_copy(paper, output_dir):
         doi_source = evidence_url(record.get("doi_source") or "")
         url = evidence_url(record.get("fulltext_url") or "")
         linked = bool(doi_source and url and doi_source != url and doi == normalize_doi(record.get("doi")))
-        text = verified_text(data, getattr(paper, "title", ""), doi, linked_doi=linked)
-        return {"pdf_path": str(path), "text": text, "source": "cache", "attempted_strategies": ["cache"],
+        observed = {}
+        text = verified_text(data, getattr(paper, "title", ""), doi, linked_doi=linked,
+                             arxiv_id=arxiv_reference(paper).identifier, observed=observed)
+        return {**observed, "pdf_path": str(path), "text": text, "source": "cache", "attempted_strategies": ["cache"],
                 "fulltext_url": url, "doi_source": doi_source, "pdf_sha256": digest}
     except (ImportError, ValueError, RuntimeError, OSError, TypeError):
         return None
@@ -281,13 +304,16 @@ def find_public_copy(paper, urls, output_dir, *, deadline=None):
                 pending = None
             doi_page = doi_pages.get(resolved)
             try:
-                path, text = verify_copy(data, paper.title, doi, output_dir, linked_doi=bool(doi_page))
+                observed = {}
+                path, text = verify_copy(data, paper.title, doi, output_dir, linked_doi=bool(doi_page),
+                                         arxiv_id=arxiv_reference(paper).identifier, observed=observed)
             except ValueError as exc:
                 if str(exc) == "doi_not_confirmed_on_first_page" and not doi_page:
                     pending = (resolved, data, attempt)
                 raise
             attempt["outcome"] = "identity_matched"
-            return {"pdf_path": path, "text": text, "source": "public_copy",
+            return {**observed, "pdf_path": path, "text": text, "source": "public_copy",
+                    "pdf_sha256": hashlib.sha256(data).hexdigest(),
                     "fulltext_url": attempt["resolved_url"], "public_copy_attempts": attempts,
                     "doi_source": doi_page or (attempt["resolved_url"] if doi else "")}
         except (ImportError, ValueError, RuntimeError, OSError, httpx.HTTPError, httpx.InvalidURL, KeyError) as exc:

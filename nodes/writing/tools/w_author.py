@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from core.tool_catalog import load_group
 from core.tool_registry import ToolDefinition, register_tool
 from .w_common import craft, load_genre, paper_dir
 from .w_claims import build_final_claim_targets as build_final_claim_targets
@@ -13,7 +14,8 @@ _GUIDES = {
     "author": "author_workflow", "evidence": "claim_verification",
     "editing": "scientific_editing", "abstract": "abstract_title",
     "introduction": "introduction", "methods": "methods", "results": "results",
-    "discussion": "discussion_conclusion", "figures": "figures",
+    "discussion": "discussion_conclusion", "conclusion": "discussion_conclusion",
+    "figures": "figures",
     "latex": "latex_conventions", "bibliography": "bibliography",
     "structure": "structure_selection", "theory": "research_theory",
     "numerical": "research_numerical", "systems": "research_systems",
@@ -66,10 +68,12 @@ async def _read_writing_source(state: Any, path: str, offset: int = 0,
 
 
 async def _load_writing_guidance(state: Any, topic: str = "author", refresh_context: bool = False,
-                                 **_: Any) -> dict:
-    from .w_brief import load_brief, load_outline
+                                 language_body: str = "", **_: Any) -> dict:
     from .w_argument import argument_context
+    from .w_brief import _lang_code, load_brief, load_outline
+    from .w_common import list_genres
     from .w_project import project_spec
+
     if topic not in _GUIDES:
         return {"status": "error", "topics": list(_GUIDES), "error": "Choose a listed craft topic"}
     brief = load_brief(state) or {}
@@ -80,8 +84,20 @@ async def _load_writing_guidance(state: Any, topic: str = "author", refresh_cont
         selected = state.hook_state.setdefault("writing_research_guidance", [])
         if topic not in selected:
             selected.append(topic)
-    language = (brief.get("language") or {}).get("body") or profile.get("language") or inputs.get("language_body") or "en"
-    genre = load_genre(brief.get("genre") or ("sci_article_zh" if language == "zh" else "sci_article_en"))
+    # Before a brief or template exists the author may only have the user's request.
+    # Never guess the manuscript language from the conversation or the venue.
+    language = _lang_code(
+        language_body or (brief.get("language") or {}).get("body")
+        or profile.get("language") or inputs.get("language_body"), "",
+    )
+    genre_id = brief.get("genre") or inputs.get("genre")
+    if language in ("zh", "en") and genre_id in (None, "", "sci_article_zh", "sci_article_en"):
+        genre_id = "sci_article_" + language
+    genre = load_genre(genre_id) if genre_id in list_genres() else {
+        "reader": "Follow the intended readership in the assignment.",
+        "style": "Use the manuscript's requested language. State the finding in the terms "
+                 "used to measure it. Distinguish observation, interpretation and limitations.",
+    }
     result = {"status": "success", "topic": topic, "guidance": craft(_GUIDES[topic]),
             "reader": genre["reader"], "style": genre["style"], "brief": brief,
             "original_request": inputs.get("research_question", ""),
@@ -133,7 +149,11 @@ async def _recover_scientific_evidence(arguments, *, state, tool_call_id):
 
 register_tool(ToolDefinition(
     name="consult_scientific_evidence",
-    description="Ask Analysis about a specific unresolved scientific question using the actual evidence_path or artifact_id. Use an existing check on the same evidence. For a follow-up, name the missing comparison or discrepancy and why it matters. Not for installing software, probing TeX, moving files, or drawing figures.",
+    description=(
+        "Check counts and ratios yourself. Ask Analysis for key calculations requiring code "
+        "or a requested independent check. In authorized research, ask which comparison could "
+        "change the conclusion or contribution. Supply evidence_path or artifact_id. Reuse "
+        "prior checks; explain what is still disputed and why. Not for TeX, files or figures."),
     parameters_schema={"type": "object", "properties": {
         "question": {"type": "string"}, "evidence_path": {"type": "string"}, "artifact_id": {"type": "string"}},
         "required": ["question"]}, allowed_node_types=["writing"], risk_level="medium",
@@ -150,8 +170,14 @@ register_tool(ToolDefinition(
 
 register_tool(ToolDefinition(
     name="load_writing_guidance", replayable_read=True,
-    description="Load one scientific writing craft guide alongside the actual task, brief and whole-paper argument. This does not draft text or call another model.",
+    description=(
+        "Read a craft guide with the current assignment and argument. Use discussion "
+        "once for both discussion and conclusion; conclusion opens that same guide. "
+        "This does not draft text or call another model."),
     parameters_schema={"type": "object", "properties": {"topic": {"type": "string", "enum": list(_GUIDES)},
+        "language_body": {"type": "string", "enum": ["zh", "en"],
+            "description": "Language of the requested manuscript, not of the chat. "
+                           "Specify it if calling before the brief or format exists."},
         "refresh_context": {"type": "boolean", "description": "Re-read current claim/evidence/calculation files from the last active editing context."}}},
     allowed_node_types=["writing"], risk_level="low"), _load_writing_guidance)
 
@@ -174,3 +200,12 @@ register_tool(ToolDefinition(
         "calculations": {"type": "array", "items": _SELECTOR, "description": "Previously saved analysis script/output files, not independent research evidence."},
         "include_argument": {"type": "boolean"}}},
     allowed_node_types=["writing", "_reviewer"], risk_level="low"), _read_claim_context)
+
+
+register_tool(ToolDefinition(
+    name="load_tool_group", allowed_node_types=["writing"], workspace_access="none",
+    description="Expose one group of available tools on subsequent requests. Loading a different "
+                "group replaces the previous selection. Common editing tools stay available.",
+    parameters_schema={"type": "object", "properties": {"group": {"type": "string"}},
+                       "required": ["group"]},
+), load_group)

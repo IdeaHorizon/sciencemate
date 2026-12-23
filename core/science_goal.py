@@ -6,6 +6,8 @@ Old control revisions still protect pauses, amendments, cards and budgets.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +15,19 @@ from core import resource_budget
 from core.kb_history import atomic_write
 from core.research_deadline import closing, remaining
 from core.secrets import redact
+
+# The main loop's routed revision is checkpointed. A concurrent reply sees
+# its own prompt and must never acknowledge new constraints for the main loop.
+_reply_context = ContextVar("science_reply_context", default=None)
+
+
+@contextmanager
+def reply_tools(state, version):
+    token = _reply_context.set((state, version))
+    try:
+        yield
+    finally:
+        _reply_context.reset(token)
 
 
 def _now():
@@ -168,6 +183,17 @@ class ScienceGoal:
     def context_version(self):
         return (self.data["revision"], len(self.data.get("followups", ())))
 
+    def prompt_snapshot(self):
+        """Capture instructions and their version together before awaiting the model."""
+        return self.context_version, self.guidance()
+
+    @property
+    def needs_refresh(self):
+        reply = _reply_context.get()
+        version = (reply[1] if reply and reply[0] is self.state
+                   else self.state.hook_state.get("_routed_science_revision"))
+        return self.running and version != self.context_version
+
     def note_input(self, text):
         """Keep subsequent human constraints separate from design and automated turns."""
         if self.running and text.strip():
@@ -180,7 +206,7 @@ class ScienceGoal:
         if not self.running:
             return ""
         instructions = {key: self.data.get(key) for key in ("goal", "amendments", "followups")}
-        return ("接续的用户原委托及历次限制，以最新用户要求为准。"
+        return ("用户原委托、修订与后续对话。按最新要求执行，进度询问不改变委托。"
                 + json.dumps(instructions, ensure_ascii=False))
 
     def stop_turn(self):

@@ -32,7 +32,7 @@ def _front_matter(text, relative):
     return result
 
 
-def _literal_document(spec, *, preview=False):
+def _literal_document(spec, *, preview=False, tex_only=False):
     root = Path(spec["root"])
     entry = root / spec["main_tex"]
     files, missing, dynamic, cycles = {}, [], [], []
@@ -44,6 +44,9 @@ def _literal_document(spec, *, preview=False):
         path = path.resolve()
         if not path.is_relative_to(root.resolve()):
             dynamic.append({"path": str(path), "reason": "include is outside selected project"})
+            return ""
+        if tex_only and path.suffix.casefold() != ".tex":
+            dynamic.append({"reason": "non-TeX attachment omitted from excerpts"})
             return ""
         if path in chain:
             cycles.append(str(path.relative_to(root)))

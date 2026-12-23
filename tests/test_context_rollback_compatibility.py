@@ -102,7 +102,8 @@ def test_prompt_degradation_ceiling_does_not_reserve_output_twice(tmp_path):
     state = State.new(node_type="literature", base_dir=tmp_path)
     state.hook_state[sm.OBSERVED_CEILING_KEY] = 5000
     h = harness(window=120000)
-    assert target_tokens(h, state) == int(3500 / sm.effective_calibration(state))
+    expected = 5000 * h.summarizer.trigger_threshold
+    assert target_tokens(h, state) == int(expected / sm.effective_calibration(state))
 
 
 @pytest.mark.asyncio

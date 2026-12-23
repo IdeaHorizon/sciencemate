@@ -5,7 +5,8 @@ from collections import defaultdict
 from pathlib import Path
 import re
 
-from shared.contrib.literature_identity import normalize_doi, normalize_title, paper_identity
+from shared.contrib.literature_identity import (ARXIV_DOI, arxiv_reference, content_key,
+                                                normalize_doi, normalize_title, paper_identity)
 
 from .academic_tool import POOL_KEY, SEEN_KEY, _coverage, _load, delivery_key
 
@@ -62,41 +63,47 @@ def _abstract_size(paper):
     return len((paper.get("abstract") or "").strip())
 
 
-def _preprint_id(token):
-    if token.startswith("arxiv:"):
-        return "10.48550/arxiv." + token.removeprefix("arxiv:")
-
-
 class CandidateIdentities:
     """Resolve title-only aliases after inspecting the complete set of explicit IDs."""
 
-    def __init__(self, papers):
+    def __init__(self, papers, *, coverage=False):
         self.dois = defaultdict(set)
         self.preprints = defaultdict(set)
-        self.registered = set()
+        self.coverage = coverage
+        self.versions = defaultdict(set)
+        self.title_only = set()
         for paper in papers:
-            if doi := normalize_doi(paper.get("doi")):
-                self.registered.add(doi)
-                if paper.get("title"):
-                    self.dois[_title_year(paper)].add(doi)
-            elif paper.get("title") and (preprint := _preprint_id(delivery_key(paper))):
-                self.preprints[_title_year(paper)].add(preprint)
+            key = content_key(paper)
+            ref = arxiv_reference(paper)
+            if ref.error:
+                continue
+            if key.startswith(ARXIV_DOI):
+                self.preprints[_title_year(paper)].add(key)
+                if ref.version:
+                    self.versions[ref.number].add(key)
+            elif key:
+                self.dois[_title_year(paper)].add(key)
+            else:
+                self.title_only.add(_title_year(paper))
 
     def key(self, paper):
-        if doi := normalize_doi(paper.get("doi")):
-            return doi
-        preprint = _preprint_id(delivery_key(paper))
-        if preprint in self.registered:
-            return preprint
-        title, year = _title_year(paper)
-        aliases = self.dois[title, year]
-        versions = self.preprints[title, year]
-        if len(aliases) == 1 and len(versions) <= 1:
-            return next(iter(aliases))
-        if preprint:
-            return preprint
-        if not aliases and len(versions) == 1:
-            return next(iter(versions))
+        ref = arxiv_reference(paper)
+        if ref.error:
+            return None
+        key = content_key(paper)
+        title, year = group = _title_year(paper)
+        aliases, versions = self.dois[group], self.preprints[group]
+        if key:
+            # Coverage can recognise a unique alias from another search.
+            # Never use that looser match to combine abstracts or file versions.
+            if self.coverage and ref.number and not ref.version and key.startswith(ARXIV_DOI):
+                if len(self.versions[ref.number]) == 1:
+                    return next(iter(self.versions[ref.number]))
+                if group in self.title_only and len(aliases) == len(versions) == 1:
+                    return next(iter(aliases))
+            return key
+        if len(aliases | versions) == 1 or (self.coverage and len(aliases) == len(versions) == 1):
+            return next(iter(aliases or versions))
         return ("title", title, year) if title else None
 
 
@@ -115,7 +122,7 @@ class CandidatePool:
         self.by_topic = defaultdict(set)
         self.by_delivery = defaultdict(set)
         self.delivered = set()
-        identities = CandidateIdentities(p for search in self.searches for p in search["papers"])
+        identities = CandidateIdentities((p for search in self.searches for p in search["papers"]), coverage=True)
         for search in self.searches:
             topic = (search.get("topic") or search["query"]).strip()
             sid = search["search_id"]
@@ -295,6 +302,13 @@ class CandidatePool:
             return False
         return (row.get("topic") == self.rows[sid, index][0] and not self._has_richer_source(sid, index)
                 and confirmed(self.state, row, self._papers[sid][index], self._batch_cache))
+
+    def refresh_screening(self, manifest):
+        """Drop stale judgements before building references to the surviving rows."""
+        from .survey_writing import update_guide
+        if "screening" in manifest:
+            manifest["screening"] = [r for r in manifest["screening"] if self.current_review(r)]
+        update_guide(self, manifest)
 
     def _assessment(self, screening):
         decisions = defaultdict(set)

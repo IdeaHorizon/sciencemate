@@ -148,13 +148,8 @@ _LAST_COMPRESS_RESULT_KEY = "_summarizer_last_result"
 
 # ── context 溢出安全（v3.3，atomic-agents E2E 事故）──────────────────────────
 # 本地 tiktoken(cl100k) 对 DeepSeek V4 等非 OpenAI 后端**系统性低估**：实测服务端
-# 真实计数比本地估算高 ~28%（事故现场 192k 本地 vs 245.8k 服务端），造成"本地以为
-# 没超、服务端已拒收"的永久 HTTP 400 死锁。两道保护：
-#   1. 校准系数：触发判定用 est*CALIBRATION 作有效 token（放大以补低估）；
-#      不改 estimate_tokens 原始返回（那仍是给人看的估算）。
-#   2. emergency 高水位：eff ≥ window*EMERGENCY_RATIO 时无视 thrash 冷却强制压缩
-#      —— 冷却本防"压不动反复重跑"，但逼近上限不压 = 下一轮 100% 撞 400。
-# 两者均可 env 覆盖；CALIBRATION≤1 等于回到旧的乐观行为。
+# 真实计数比本地估算高约 28%。冷启动时先使用静态校准，取得反馈后跟随实测。
+# EMERGENCY_RATIO 保留给旧版事件读者。实际压缩由请求预算和服务端上限决定。
 _CONTEXT_CALIBRATION = float(os.getenv("HARNESS_CONTEXT_CALIBRATION", "1.3") or 1.3)
 _CONTEXT_EMERGENCY_RATIO = float(
     os.getenv("HARNESS_CONTEXT_EMERGENCY_RATIO", "0.9") or 0.9)
@@ -203,8 +198,12 @@ def configured_context_window(harness, state) -> int:
     window = int(harness.max_context_tokens)
     physical = _state_int(state, "_ctx_window")
     if getattr(harness, "context_window_from_model", False):
-        from .harness import DEFAULT_MAX_CONTEXT_TOKENS
-        return physical or DEFAULT_MAX_CONTEXT_TOKENS
+        from .harness import model_window
+
+        binding = state.hook_state.get("_ctx_model") if state else None
+        if not physical and (not binding or not binding[1]):
+            return window
+        return model_window(binding[1] if binding else "", physical)
     return min(window, physical) if physical > 0 else window
 
 
@@ -262,6 +261,7 @@ def bind_context_model(state, llm) -> None:
                "_ctx_model" in state.hook_state and state.hook_state["_ctx_model"] != identity)
     if changed:
         for key in ("_ctx_prompt_samples", _OBSERVED_RATIO_KEY, OBSERVED_CEILING_KEY,
+                    "_summary_reasoning_tokens", "_failed_summary_input",
                     PROVIDER_HARD_CAP_KEY, "_context_projection_signature", "_context_compaction"):
             state.hook_state.pop(key, None)
     state.hook_state["_ctx_binding"] = fingerprint
@@ -401,6 +401,11 @@ def presend_overflow(harness: NodeHarness, state, messages: list[LLMMessage],
     return eff, window, over, cap > 0
 
 
+def compression_ratio(config: SummarizerConfig) -> float:
+    """Use the same configured ratio for scheduling, escalation and reporting."""
+    return float(config.trigger_threshold or SummarizerConfig.trigger_threshold)
+
+
 def should_compress(harness: NodeHarness, messages: list[LLMMessage],
                     turn: int, state=None, *, output_tokens=None) -> tuple[bool, int]:
     """Schedule from the rendered request and its last verified projection.
@@ -453,12 +458,8 @@ def context_window_report(harness: NodeHarness, state,
                           request=None) -> dict:
     """这一次请求把窗口占到了哪里 —— **与触发判据同一把尺**。
 
-    界面上那条"当前上下文 xx / 窗口（xx%）· 到 70% 自动压缩"要回答的是
-    "离压缩还有多远"。压缩看的是 `effective_prompt_tokens`（本地估算 ×
-    校准系数，含工具 schema），不是服务端的 prompt_tokens：静态校准下限 1.3
-    意味着服务端计数 54% 时框架已经在 70% 线上了。所以百分比、分段条、
-    压缩线三样全按 effective 报；服务端的实收数字另给一列（`prompt_tokens`），
-    是事实，不是量尺。
+    服务端实收计数与调度预算分别报告。后者含工具定义和估算校准。
+    compress_at 是节点配置的触发比例，回复预留和安全余量可能让压缩提前发生。
 
     分段（全部换算到 effective 单位，加起来 ≈ effective_tokens）：
       system        开篇 system prompt
@@ -481,7 +482,7 @@ def context_window_report(harness: NodeHarness, state,
     window = request.provider_window or request.configured_window
     cfg = harness.summarizer
     thresholded = bool(cfg.enabled and cfg.trigger_type == "token_threshold")
-    compress_at = float(cfg.trigger_threshold) if thresholded else None
+    compress_at = compression_ratio(cfg) if thresholded else None
     emergency_at = _CONTEXT_EMERGENCY_RATIO if thresholded else None
 
     buckets = {"system": 0, "summary": 0, "framework": 0,
@@ -518,8 +519,16 @@ def context_window_report(harness: NodeHarness, state,
         prompt_tokens = int(server_prompt_tokens or 0) or None
     except (TypeError, ValueError):
         prompt_tokens = None
+    from .context_lifecycle import InputBudget
+    active_budget = InputBudget.measure(harness, state, request.output_tokens)
+    coverage = (state.hook_state.get("_summary_coverage") or {}) if state else {}
     return {
         **request.report(),
+        "input_limit": active_budget.tokens if thresholded else None,
+        "budget_constraint": active_budget.constraint if thresholded else None,
+        "safety_margin": active_budget.margin,
+        "summary_turn": coverage.get("accepted_turn"),
+        "summary_fallback_turn": coverage.get("last_fallback_turn"),
         "node_type": harness.node_type,
         "compaction": state.hook_state.get("_context_compaction") if state else None,
         "prompt_tokens": prompt_tokens,
@@ -926,13 +935,15 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
     current.extend(m for name, m in snapshots.items() if name != CONTINUATION_SLOT)
     prior_summary = _extract_prior_summary(ctx.messages)
     raw_text = _render_messages_for_compression([
-        m for m in middle if not is_primary_input(m)
+        m for m in middle if not is_primary_input(m) and not _is_compression_notice(m)
         and not (is_framework_notice(m) and m.context_slot)
     ])
     instruction = _DEFAULT_LLM_INSTRUCTION
     if cfg.instruction.strip():
         instruction += "\n节点专属要求（沿用上面的四节账本格式）：\n" + cfg.instruction.strip()
-    target_tokens = max(500, cfg.target_tokens)
+    from . import summary_policy
+    plan = summary_policy.SummaryPlan.measure(ctx, raw_text, prior_summary)
+    target_tokens = plan.target
 
     # v1.6 H: running summary —— 检测上次压缩留下的摘要，prepend 给 LLM 作 baseline
     if prior_summary:
@@ -970,6 +981,14 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
     # 个挂了显示回调的实例 —— 压缩摘要会顶着 `🔬 Orchestrator` header 流到用户屏
     # 幕上，还把每轮只打一次的 header_shown 消耗掉，导致真正的回复反而没了 header。
     # 假 llm（测试 / 其它调用方）没有 spawn_silent → 原样用 ctx.llm，行为不变。
+    hooks = getattr(ctx.state, "hook_state", {})
+    signature = summary_policy.fingerprint(ctx.state, [instruction, user_content], plan)
+    failed = hooks.get("_failed_summary_input") or {}
+    if failed.get("signature") == signature:
+        ctx.summary_failure = failed["reason"]
+        ctx.state.append_transcript("context_summary_retry_skipped", turn=ctx.turn,
+                                    reason="identical_failed_input")
+        return ctx.messages
     compress_llm = ctx.llm
     _spawn = getattr(ctx.llm, "spawn_silent", None)
     if callable(_spawn):
@@ -980,20 +999,16 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
 
     # Two bounded attempts. Reasoning consumes output tokens too; a truncated
     # or reasoning-only response needs more budget, not a successful label.
-    minimum_budget = max(4096, min(16384, target_tokens + 2000))
-    # The validity check allows up to two target lengths of visible text.
-    # Reasoning shares the provider's output allowance with that visible text.
-    known_reasoning = (getattr(ctx.state, "hook_state", {}) or {}).get("_summary_reasoning_tokens", 0)
-    if type(known_reasoning) is not int or known_reasoning < 0:
-        known_reasoning = 0
-    budget = min(16384, max(minimum_budget, 2 * target_tokens + 2000, known_reasoning + target_tokens + 1200))
+    minimum_budget, budget = plan.minimum, plan.budget
     attempt_messages = compression_messages
     summary_text = ""
     failure = None
     for attempt in range(2):
         # This request has no tool schemas. Check its own prompt and output,
         # rather than borrowing the main loop's schema-inclusive allowance.
-        cap = _state_int(ctx.state, PROVIDER_HARD_CAP_KEY) if getattr(ctx.state, "hook_state", None) else 0
+        cap = hard_cap_window(ctx.harness, ctx.state) if (
+            hooks.get("_ctx_binding") or hooks.get(PROVIDER_HARD_CAP_KEY)
+        ) else 0
         prompt = int(estimate_tokens(attempt_messages) * effective_calibration(ctx.state)) if cap else 0
         if cap:
             # Optional reasoning headroom must not displace a feasible request.
@@ -1039,9 +1054,18 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
             provider_status = getattr(exc, "status", None)
         elapsed = monotonic() - started
         if callable(getattr(ctx.state, "append_transcript", None)):
-            ctx.state.append_transcript("context_summary_attempt", turn=ctx.turn,
-                attempt=attempt + 1, status=failure or "ready", finish_reason=finish,
-                output_budget=budget, usage=usage, provider_status=provider_status, duration_seconds=elapsed)
+            ctx.state.append_transcript(
+                "context_summary_attempt",
+                turn=ctx.turn,
+                attempt=attempt + 1,
+                status=failure or "ready",
+                finish_reason=finish,
+                target_tokens=target_tokens,
+                output_budget=budget,
+                usage=usage,
+                provider_status=provider_status,
+                duration_seconds=elapsed,
+            )
         if not failure:
             summary_text = text
             break
@@ -1071,7 +1095,12 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
                           and isinstance(getattr(ctx.state, "research_deadline", None), dict))
         if failure in {"empty", "truncated"} and not printed_target:
             reasoning = int(reported_reasoning or usage.get("reasoning_tokens") or 0)
-            budget = min(16384, max(budget * 2, reasoning + target_tokens + 2000))
+            enlarged = min(plan.limit, max(budget * 2, reasoning + target_tokens + 2000))
+            if cap:
+                enlarged = min(enlarged, cap - prompt - presend_margin(cap))
+            if enlarged <= budget:
+                break
+            budget = enlarged
         retry_reason = {
             "oversized_ledger": "上次账本超出长度；合并指向同一证据的已完成条目。",
             "invalid_ledger": "上次账本缺少指定标题；补齐四节。",
@@ -1093,6 +1122,8 @@ async def _strategy_llm(ctx: SummarizerContext) -> list[LLMMessage]:
             f"{retry_reason} 输出完整四节账本，目标约 {target_tokens} tokens。"
             "保留当前工作所需的证据指针、精确数值和适用条件。"))]
     if not summary_text:
+        if failure in {"truncated", "oversized_ledger", "empty", "invalid_ledger"}:
+            hooks["_failed_summary_input"] = {"signature": signature, "reason": failure}
         ctx.summary_failure = failure
         return ctx.messages
 
@@ -1267,7 +1298,7 @@ async def _strategy_escalate(ctx: SummarizerContext) -> list[LLMMessage]:
     cleared = await _strategy_clear_tool_results(ctx)
     window = effective_context_window(ctx.harness, ctx.state)
     est = effective_prompt_tokens(estimate_tokens(cleared), ctx.state)
-    threshold = int(window * float(ctx.harness.summarizer.trigger_threshold or 0.7))
+    threshold = int(window * compression_ratio(ctx.harness.summarizer))
     if est <= threshold:
         return cleared
     ctx2 = SummarizerContext(

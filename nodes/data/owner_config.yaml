@@ -13,12 +13,12 @@ llm:
 # ── 节点资源上限 ──────────────────────────────────────────────────────────
 budget:
   # max_turns: 50                     # 0 = 无限制（开发模式）；生产推荐 ≥ 20
-  # max_context_tokens: 200000        # 默认 120000（LLM_CONTEXT_WINDOW env）
+  # max_context_tokens: 200000        # 默认跟随模型，填写后额外限制本节点
   # max_output_tokens: 32768          # 默认 16384（writing 类节点可 24576+）
 
 # ── Context 压缩触发参数 ──────────────────────────────────────────────────
 summarizer:
-  # trigger_threshold: 0.6            # 在 max_context * threshold 触发压缩（默认 0.7）
+  # trigger_threshold: 0.6            # 可提前触发压缩，留空继承框架默认比例
   # keep_last_n_turns: 5              # 压缩时保留的最近 N 轮（默认 3）
   # target_tokens: 3000               # 压缩后叙述目标长度（默认 2000）
 

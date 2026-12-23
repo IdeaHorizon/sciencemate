@@ -11,7 +11,7 @@ from app.services import harness_sessions
 from app.services.local_execution import AutonomyPolicy
 
 
-@pytest.mark.parametrize("mode", ["assisted", "autonomous", "unattended"])
+@pytest.mark.parametrize("mode", ["assisted", "autonomous", "unattended", "continuous_research"])
 @pytest.mark.parametrize("can_continue", [True, False])
 async def test_forward_continuation_and_approval_as_independent_inputs(
     monkeypatch, mode, can_continue,
@@ -41,8 +41,8 @@ async def test_forward_continuation_and_approval_as_independent_inputs(
     assert not session.authorized_risk_classes
     assert len(calls) == 1
     assert calls[0]["op"] == ("run_unattended" if can_continue else "turn")
-    if can_continue:
-        assert calls[0]["max_turns"] == 200
+    # The worker owns the live mode's default limit, including mid-turn changes.
+    assert "max_turns" not in calls[0]
     assert "background_curation" not in calls[0]
     for setting in (True, False, "true"):
         await manager.turn(

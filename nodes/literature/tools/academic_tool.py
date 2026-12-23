@@ -11,25 +11,25 @@ from typing import Any
 
 from core.kb_history import atomic_write
 from core.tool_request import reserve_keys, reserved_keys
-from shared.contrib.literature_identity import PublicationIdentityIndex, normalize_doi, paper_identity
+from shared.contrib.literature_identity import (ARXIV_DOI, PublicationIdentityIndex, arxiv_reference,
+                                                content_key, paper_identity)
 from shared.contrib.literature_provenance import selected_metadata_provenance
 
 from . import academic_search
+from .survey_writing import survey_guidance
 
 PER_CALL = 30
 SEEN_KEY = "_literature_model_paper_keys"
 POOL_KEY = "_literature_academic_candidates"
+SOURCE_FLAGS = {"arxiv": "include_arxiv", "biorxiv": "include_biorxiv", "medrxiv": "include_medrxiv",
+                "semantic_scholar": "include_s2", "openalex": "include_openalex", "pubmed": "include_pubmed",
+                "crossref": "include_crossref", "cnki": "include_cnki"}
 
 
 def delivery_key(paper):
     """Charge the exact record delivered; identical titles alone can span years."""
-    if doi := normalize_doi(paper.get("doi")):
-        return doi
-    for field in ("url", "arxiv_url", "pdf_url"):
-        match = re.fullmatch(r"https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?",
-                             str(paper.get(field) or ""), re.I)
-        if match:
-            return "arxiv:" + match[1]
+    if key := content_key(paper):
+        return "arxiv:" + key[len(ARXIV_DOI):] if key.startswith(ARXIV_DOI) else key
     if identity := paper_identity(paper):
         return f"{identity}|year:{paper.get('year') or ''}"
     return paper.get("candidate_ref") or ""
@@ -124,7 +124,13 @@ def _page(state, snapshot: dict, *, offset: int | None = 0, limit: int = 20, det
         item["score_status"] = "scored" if item["quality_score"] is not None else "not_scored"
         projected.append(item)
     reserve_keys(state, SEEN_KEY, seen)
-    counts = Counter(str(p.get("source") or "<empty>").split("/", 1)[0].lower() for p in projected)
+    def source_name(paper):
+        label = paper.get("source") or "<empty>"
+        if diagnostics.get("only_sources") and (paper.get("metadata_provenance") or {}).get("school_library") == label:
+            return "school_library"
+        return str(label).split("/", 1)[0].lower()
+
+    counts = Counter(source_name(p) for p in projected)
     return {
         **diagnostics,
         **({"topic": snapshot["topic"]} if snapshot.get("topic") else {}),
@@ -146,6 +152,15 @@ def _merge_candidate(previous, incoming, *, refresh=False):
         merged.update(incoming)
     if doi := previous.get("doi") or incoming.get("doi"):
         merged["doi"] = doi
+    for key in ("arxiv_id", "arxiv_url"):
+        if incoming.get(key) and not merged.get(key):
+            merged[key] = incoming[key]
+    if (ref := arxiv_reference(incoming)).number:
+        merged.setdefault("arxiv_id", ref.identifier)
+        titles = [*(previous.get("title_aliases") or []), previous.get("title"), incoming.get("title")]
+        alternatives = [t for t in dict.fromkeys(titles) if t and t != merged.get("title")]
+        if alternatives:
+            merged["title_aliases"] = alternatives
     before, after = previous.get("abstract") or "", incoming.get("abstract") or ""
     if before != after:
         old_size, new_size = len(before.strip()), len(after.strip())
@@ -167,6 +182,8 @@ def first_page(state, query, papers, diagnostics, limit, **extra):
     unique = []
     positions = {}
     for paper in papers:
+        if (ref := arxiv_reference(paper)).error:
+            paper = dict(paper, identifier_error=ref.error, identifier_fields=list(ref.fields))
         key = identities.key(paper)
         if key is None or key not in positions:
             positions[key] = len(unique)
@@ -186,13 +203,15 @@ def first_page(state, query, papers, diagnostics, limit, **extra):
 async def search(state, query: str, max_results: int = 20, year_from: int | None = None, **options: Any) -> dict:
     """Question-mode default for the registered search_papers tool."""
     from .platform_sources import collect_sources
-    switches = {"arxiv": "include_arxiv", "biorxiv": "include_biorxiv", "medrxiv": "include_medrxiv",
-                "semantic_scholar": "include_s2", "openalex": "include_openalex", "pubmed": "include_pubmed",
-                "crossref": "include_crossref", "cnki": "include_cnki"}
+    switches = SOURCE_FLAGS
+    allowed = options.get("only_sources")
     explicit = any(options.get(flag) is not None for flag in switches.values())
     legacy = {"arxiv", "semantic_scholar", "openalex", "crossref", "cnki"}
     sources = {name for name, flag in switches.items() if options.get(flag) is True or
                (options.get(flag) is None and (not explicit or name in legacy))}
+    if allowed is not None:
+        sources = set(switches).intersection(allowed)
+        explicit = True
     if not sources:
         return {"status": "error", "error": "至少要启用一个检索来源", "code": "invalid_sources"}
     # Same default public sources as the search page; S2 remains available when
@@ -200,12 +219,14 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
     if not explicit:
         sources.discard("semantic_scholar")
     include_school = options.get("include_school") if options.get("include_school") is not None else not explicit
+    if allowed is not None:
+        include_school = "school_library" in allowed
     private_task = None
     screening = {}
 
     def progress(event):
         nonlocal private_task
-        if event.get("stage") == "search_plan" and private_task is None:
+        if event.get("stage") == "search_plan" and private_task is None and ("cnki" in sources or include_school):
             private_task = asyncio.create_task(collect_sources(
                 query, event.get("search_plan", []), cnki="cnki" in sources,
                 school=include_school,
@@ -231,6 +252,9 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
     # Platform-owned records stay in their user/institution stores. Never write
     # private CNKI/school records to the shared public literature index.
     from shared.contrib.literature_federation import merge_channels, merge_school_papers
+    if allowed:
+        from .search_engines import is_source_allowed
+        result = dict(result, papers=[p for p in result.get("papers", []) if is_source_allowed(p.get("source"), sources)])
     public_and_school = merge_school_papers(result, extra.get("school_papers", []), limit=200)
     papers = merge_channels(public_and_school["papers"], extra.get("cnki_papers", []))
     if year_from is not None:
@@ -258,6 +282,9 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
         if warning.get("code", "").endswith("unavailable"):
             unavailable.update(warning.get("sources", []))
     diagnostics["unavailable_sources"] = sorted(unavailable)
+    if allowed:
+        diagnostics["only_sources"] = allowed
+        diagnostics["unavailable_sources"] = sorted({"school_library" if s == "school" else s for s in unavailable})
     diagnostics["source_counts"] = {}
     for paper in papers:
         source = str(paper.get("source") or "")
@@ -275,9 +302,12 @@ async def search(state, query: str, max_results: int = 20, year_from: int | None
             "adjacent": sum(r["decision"] == "adjacent" for r in screening["records"]),
             "follow_up": "read_literature_screening(search_id, adjacent_only=true)",
         }
-    return first_page(state, query, papers, diagnostics, max(1, max_results),
+    page = first_page(state, query, papers, diagnostics, max(1, max_results),
                       public_and_school=public_and_school["papers"], year_from=year_from, screening=screening,
                       topic=options.get("topic"))
+    if guidance := survey_guidance(state, options.get("topic")):
+        page["survey_guidance"] = guidance
+    return page
 
 
 async def read_screening(state, search_id: str, offset: int = 0, limit: int = 10,

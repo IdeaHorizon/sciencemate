@@ -19,14 +19,16 @@ from nodes.data.pipeline_contract import revision_contract
 from nodes.data.planning.store import witness_plan_approval
 
 from .discipline_identifier import identify_discipline
+from .coordinate_profile import _parse_jsonish_list
 from .geometry_assets import (
+    COORDINATE_PROFILE_KEYS, GEOMETRY_FILE_KEYS, GEOMETRY_ASSET_SUFFIXES,
     COORDINATE_PROFILE_SUFFIXES as _COORDINATE_PROFILE_SUFFIXES,
     apply_downloaded_geometry_assets_to_params as _apply_downloaded_geometry_assets_to_params,
     canonical_parameter_bindings,
     flatten_parameter_groups,
     geometry_file_from_params as _geometry_file,
 )
-from .human_input_utils import caller_request_text
+from .human_input_utils import caller_request_text, is_placeholder_value
 
 
 _CONTINUUM_DISCIPLINES = {"cfd", "csm", "cem", "heat_transfer", "multiphysics"}
@@ -88,21 +90,25 @@ def _mesh_flag(value: Any, default: bool) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _resolve_mesh_path(state: State, value: Any) -> Path | None:
-    candidate = Path(str(value or "")).expanduser()
-    if candidate.is_file():
-        return candidate.resolve()
-    if not candidate.is_absolute():
-        from nodes.data.workspace import work_root
-        roots = [work_root(state), Path(str(state.root))]
-        workspace_root = getattr(state, "workspace_root", None)
-        if workspace_root is not None:
-            roots.insert(0, Path(str(workspace_root)))
-        for root in roots:
-            local = (root / candidate).resolve()
-            if local.is_file():
-                return local
-    return None
+def _resolve_mesh_path(state: State, value: str | Path) -> Path:
+    """Bind an explicit input before geometry discovery can substitute another asset."""
+    from core.project_workspace import resolve_tool_path
+    from nodes.data.workspace import generated_root
+
+    path = Path(str(value).strip()).expanduser()
+    candidates = {resolve_tool_path(state, str(path))}
+    if not path.is_absolute():
+        generated = generated_root(state)
+        for root in (generated, generated.parent, Path(state.root)):
+            local = (root / path).resolve()
+            if local.is_relative_to(root):
+                candidates.add(local)
+    matches = [p for p in candidates if p.is_file()]
+    if len(matches) == 1:
+        return matches[0]
+    reason = "Ambiguous" if matches else "Missing"
+    raise ValueError(f"{reason} local mesh input {value!r}. Use the exact file path returned by the "
+                     "producer or the original authorized path. Do not search for replacement geometry.")
 
 
 def _canonical_mesh_discipline(
@@ -184,10 +190,12 @@ def _is_reference_computational_mesh(params: dict[str, Any]) -> bool:
     }
 
 
-def _generic_review(
+async def _generic_review(
     result: dict[str, Any],
     discipline: str,
     requested: dict[str, Any] | None = None,
+    *,
+    state: State,
 ) -> dict[str, Any]:
     existing = result.get("mesh_review")
     if isinstance(existing, dict) and existing.get("status"):
@@ -197,9 +205,10 @@ def _generic_review(
     if result.get("mesh_file") and quality:
         from .mesh_generator import _review_gmsh_mesh
 
-        return _review_gmsh_mesh(
+        return await _review_gmsh_mesh(
             result,
             {**dict(requested or {}), "discipline": discipline},
+            state=state,
         )
 
     written = [Path(str(item)).expanduser() for item in result.get("written_files") or []]
@@ -469,6 +478,24 @@ async def prepare_scientific_mesh(
     # present. Analyst bindings add structured implementation detail below;
     # they must not erase explicit dimensions from the original request.
     params = {**params, **caller_controls}
+    operation = normalize_mesh_operation(operation)
+    try:
+        coordinate_paths = [_resolve_mesh_path(state, item) for item in _parse_jsonish_list(coordinate_files)]
+        inputs = flatten_parameter_groups(params)
+        for key in (*GEOMETRY_FILE_KEYS, *COORDINATE_PROFILE_KEYS):
+            value = inputs.get(key)
+            if isinstance(value, (str, Path)) and not is_placeholder_value(value) and "://" not in str(value):
+                params[key] = str(_resolve_mesh_path(state, value))
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"status": "needs_revision", "error": str(exc)}
+    # A plan may list the mesher input and its supporting coordinate table
+    # together. A .geo/CAD/mesh file is already a geometry source.
+    mesh_suffixes = GEOMETRY_ASSET_SUFFIXES - _COORDINATE_PROFILE_SUFFIXES
+    source = next((path for path in coordinate_paths if path.suffix.lower() in mesh_suffixes), None)
+    if source is not None and operation == "build_profile":
+        return {"status": "error", "error": f"Expected XY coordinate data, got geometry asset: {source}"}
+    if source is not None and Path(_geometry_file(params)).suffix.lower() not in mesh_suffixes:
+        params["geometry_file"] = str(source)
     if reference_notes:
         params.setdefault("reference_notes", reference_notes)
     if review_issues:
@@ -588,10 +615,6 @@ async def prepare_scientific_mesh(
                 [item for item in calculation_stages if isinstance(item, dict)],
             )
 
-    # 判决拆除三波（sm:461 → schema，2026-09-02）：合法 operation 只在注册
-    # schema 的 enum 里声明一次，派发口核一次；这里只做别名归一，不再二审。
-    operation = normalize_mesh_operation(operation)
-
     detected = identify_discipline(
         file_path=_geometry_file(params) or None,
         text_sample=spec,
@@ -647,23 +670,17 @@ async def prepare_scientific_mesh(
         or params.get("airfoil_dat_path")
         or ""
     )
-    coordinate_file_inputs = coordinate_files
-    if coordinate_file_inputs in (None, "") and requested_profile_mesh and existing_profile_path:
-        coordinate_file_inputs = [str(existing_profile_path)]
-    should_build_profile = (
-        coordinate_file_inputs not in (None, "")
-        or operation == "build_profile"
-        or (
-            inline_profile_supplied
-            and requested_profile_mesh
-        )
-    )
-    if should_build_profile:
+    if not coordinate_paths and requested_profile_mesh and existing_profile_path:
+        coordinate_paths = [Path(existing_profile_path)]
+    if operation == "build_profile" or (
+        operation != "convert" and Path(_geometry_file(params)).suffix.lower() not in mesh_suffixes
+        and (coordinate_paths or (requested_profile_mesh and inline_profile_supplied))
+    ):
         from .coordinate_profile import build_coordinate_profile
 
         profile_result = await build_coordinate_profile(
             state=state,
-            coordinate_files=coordinate_file_inputs,
+            coordinate_files=coordinate_paths,
             coordinate_text=coordinate_text,
             coordinate_arrays=coordinate_arrays,
             output_name=str(params.get("profile_output_name") or "closed_profile.dat"),
@@ -705,11 +722,7 @@ async def prepare_scientific_mesh(
         return _normalize_public_result(result)
 
     if operation == "convert":
-        source = _resolve_mesh_path(
-            state,
-            _geometry_file(params)
-            or (coordinate_files[0] if isinstance(coordinate_files, (list, tuple)) and coordinate_files else coordinate_files),
-        )
+        source = _geometry_file(params) or (coordinate_paths[0] if coordinate_paths else None)
         if source is None:
             return _normalize_public_result({
                 "status": "needs_input",
@@ -725,11 +738,12 @@ async def prepare_scientific_mesh(
             default_name="mesh_conversion",
         )
         reserved = {
-            "geometry_file", "case_dir", "convert_to_openfoam", "write_tecplot",
+            "state", "geometry_file", "case_dir", "convert_to_openfoam", "write_tecplot",
             "mesh_dimension", "characteristic_length", "gmsh_binary", "gmsh_to_foam_cmd",
             "timeout",
         }
-        result = generate_geometry_file_gmsh_mesh(
+        result = await generate_geometry_file_gmsh_mesh(
+            state=state,
             geometry_file=str(source),
             case_dir=case_root,
             convert_to_openfoam=_mesh_flag(params.get("convert_to_openfoam"), True),
@@ -744,11 +758,13 @@ async def prepare_scientific_mesh(
         result["discipline"] = selected
         result["workflow_tool"] = "prepare_scientific_mesh"
         if result.get("status") != "error" and generate_mesh:
-            review = _generic_review(result, selected, params)
+            review = await _generic_review(result, selected, params, state=state)
             result["mesh_review"] = review
             if review.get("status") != "pass":
                 result["status"] = "error"
                 result["error"] = "Converted mesh failed universal readiness review."
+            else:
+                result.setdefault("status", "success")
         return _normalize_public_result(_invalidate_failed_delivery(result))
 
     if operation == "prepare" and selected == "cfd" and not reference_mesh:
@@ -840,7 +856,7 @@ async def prepare_scientific_mesh(
             )
             result["revision_contract"] = revision_contract(issues, scope="asset")
     if result.get("status") == "success" and generate_mesh:
-        review = _generic_review(result, selected, params)
+        review = await _generic_review(result, selected, params, state=state)
         result["mesh_review"] = review
         if review.get("status") != "pass":
             result["status"] = "needs_revision"

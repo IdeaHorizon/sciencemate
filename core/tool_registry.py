@@ -625,15 +625,17 @@ async def _execute_with_witness(tool_name: str, state, /, **kwargs: Any) -> dict
     if science and science.halted:
         return {"status": "blocked", "error_code": "science_goal_paused",
                 "error": "Research was paused before dispatch.", "executed": False}
-    if science and science.running and (
-            state.hook_state.get("_routed_science_revision") != science.context_version):
+    if science and science.needs_refresh:
         return {"status": "blocked", "error_code": "science_goal_amended",
-                "error": "The user revised the goal. Read the latest constraints before acting.",
+                "error": "New user input arrived. Refresh the context before acting.",
                 "executed": False}
-    pending = getattr(state, "hook_state", {}).get("_unconfirmed_tool_calls")
-    if pending and not is_read_only(tool_name, kwargs):
+    from core import research_isolation
+    if (research_isolation.blocked(state, tool_name, kwargs)
+            or await research_isolation.remote_alias_conflict(state, tool_name, kwargs)):
+        pending = getattr(state, "hook_state", {}).get("_unconfirmed_tool_calls")
         return {"status": "error", "error_code": "unconfirmed_tool_outcome",
-                "error": "An earlier action has an unconfirmed outcome. Only observation is allowed until it is reconciled.",
+                "error": (research_isolation.NOTICE if research_isolation.active(state) else
+                          "An earlier action has an unconfirmed outcome. Only observation is allowed until it is reconciled."),
                 "unconfirmed_calls": pending, "executed": False}
     # 写边界的墙在 spawn 那一刻（core/sandbox.py）；这里只是事后见证的「调用前
     # 拍照」。拍照崩了（gitdir 指针坏、git 超时……）不构成拒绝派发的理由 ——

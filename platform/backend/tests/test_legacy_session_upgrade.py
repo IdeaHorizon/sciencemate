@@ -227,3 +227,13 @@ async def test_unverified_preserved_checkout_does_not_take_other_projects_offlin
     assert repo.session_path("p", "first") == catalogue.root
     assert rows["first"].git_worktree_path == str(source)
     assert edited.read_text() == "uncommitted edits"
+
+
+@pytest.mark.parametrize("recorded", [
+    r"C:\Users\old\data\project-worktrees\project-name\session-hash",
+    "/old/data/project-worktrees/project-name/session-hash",
+])
+def test_relocation_uses_the_recorded_path_dialect(tmp_path, recorded):
+    assert relocate_project_data._relocated(tmp_path, recorded) == (
+        tmp_path / "project-worktrees" / "project-name" / "session-hash"
+    )

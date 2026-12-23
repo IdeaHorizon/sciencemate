@@ -5,7 +5,7 @@ import asyncio
 import subprocess
 import time
 
-from core import cancellation, job_wait, jobs, resource_budget, sandbox, secrets
+from core import cancellation, job_wait, jobs, research_isolation, resource_budget, sandbox, secrets
 from shared.lib.json_file import read_object, write_object
 
 
@@ -33,10 +33,11 @@ def _tail(path, limit):
         return stream.read(limit).decode("utf-8", "replace")
 
 
-def _release(state, identity, status, binding):
+def _release(state, identity, status, binding, *, ended_at=None):
     jobs.update(state, identity["ledger"], status=status)
     if status != "unknown":
-        elapsed = max(0.0, time.time() - binding["started"])
+        _forget(state, identity)
+        elapsed = max(0.0, (ended_at or time.time()) - binding["started"])
         resource_budget.release(state, job_key=identity["name"],
                                 actual_core_hours=binding["cores"] * elapsed / 3600)
 
@@ -50,11 +51,133 @@ async def _stop(state, identity, binding):
         raise cancellation.ExecutionCleanupError("Managed job stop not confirmed")
 
 
+_OBSERVATIONS = "_managed_command_observations"
+
+
+def _forget(state, identity):
+    pending = state.hook_state.get(_OBSERVATIONS, {})
+    call_id = identity.get("tool_call_id")
+    if pending.get(call_id) == identity:
+        del pending[call_id]
+        if not pending:
+            state.hook_state.pop(_OBSERVATIONS, None)
+
+
+def _unknown(state, name):
+    receipt = dict(status="unknown", job_id=name, do_not_resubmit=True,
+                   safe_to_retry=False, execution_outcome="unconfirmed")
+    if research_isolation.active(state):
+        receipt["outcome"] = "unknown"
+    return receipt
+
+
+def _exit_receipt(folder, record, identity, binding, rc):
+    timed_out = record.get("walltime_exceeded")
+    status = "done" if rc == 0 and not timed_out else "failed"
+    result = dict(status="timeout" if timed_out else "error" if rc else "success",
+                  job_id=identity["name"], returncode=rc,
+                  stdout_tail=_tail(folder / "stdout", 3000),
+                  stderr_tail=_tail(folder / "stderr", 1500))
+    if timed_out:
+        result.update(timeout_s=binding["limit"], safe_to_retry=False)
+    return status, result
+
+
+def _read_exit(state, identity):
+    # One snapshot from the original supervisor. No polling, command launcher,
+    # cancellation, or access to the run's possibly unrelated current wait.
+    found = _binding(state, identity)
+    if not found:
+        return None
+    folder, record, binding = found
+    rc = record.get("exit_code")
+    if record.get("status") != "exited" or type(rc) is not int:
+        return None
+    status, result = _exit_receipt(folder, record, identity, binding, rc)
+    return binding, record.get("ended_at"), status, result
+
+
+def _retain_running(state, identity):
+    """Keep Stop and the wall deadline attached to a yielded native supervisor.
+
+    The original dispatch still owns result delivery and budget reconciliation.
+    A worker reattaches this guard only after checking the exact same binding.
+    """
+    owner = research_isolation.root(state)
+    execution = cancellation.execution_for(owner)
+    key = f"managed-observation:{identity['id']}"
+    if any(t.get_name() == key and not t.done() for t in execution.tasks):
+        return
+    found = _binding(state, identity)
+    if not found:
+        return
+    _, record, binding = found
+    if record.get("status") not in {"starting", "running"} or not record.get("pid"):
+        return
+
+    async def inspect():
+        fact = await asyncio.to_thread(sandbox.inspect_container, identity["name"])
+        return fact if fact.get("id") == identity["id"] else {}
+
+    async def watch():
+        try:
+            fact = await job_wait.poll(owner, inspect, lambda row: not row.get("running"),
+                                       steady_interval=2.0)
+            if not fact.get("observation_cutoff"):
+                return
+        except (cancellation.RunCancelled, asyncio.CancelledError):
+            if not execution.signal:
+                raise  # Worker teardown is not permission to terminate the process.
+        await _stop(state, identity, binding)
+
+    execution.create_task(watch(), name=key)
+
+
+async def check_original(state, identity, call_id):
+    """Reconcile one held job with a single read, never by re-executing its shell."""
+    anchor = getattr(state, "_tool_dispatches", {}).get(call_id)
+    if not (call_id and anchor and isinstance(identity, dict)
+            and identity.get("tool_call_id") == call_id and identity.get("dispatch_anchor") == anchor
+            and all(identity.get(key) for key in ("name", "id", "ledger"))):
+        return None
+    job_wait.check_cancelled(state)
+    if state.hook_state.setdefault(_OBSERVATIONS, {}).setdefault(call_id, identity) != identity:
+        return None
+    try:
+        async with asyncio.timeout(3):
+            observed = await asyncio.to_thread(_read_exit, state, identity)
+            if observed is None and research_isolation.active(state):
+                _retain_running(state, identity)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if observed is None:
+        return None
+    job_wait.check_cancelled(state)
+    binding, ended_at, status, result = observed
+    _release(state, identity, status, binding, ended_at=ended_at)
+    state.append_transcript("managed_command_reconciled", identity=identity, status=result["status"])
+    return secrets.redact(job_wait.explain_interruption(result))
+
+
+async def recover(arguments, *, state, tool_call_id):
+    if arguments.get("managed") is not True or not (
+            research_isolation.active(state) or tool_call_id in research_isolation.held_names(state)):
+        return None
+    identity = state.hook_state.get(_OBSERVATIONS, {}).get(tool_call_id)
+    result = await check_original(state, identity, tool_call_id)
+    if result is not None:
+        return {"result": result}
+
+
 async def observe(state, identity):
     """Resume only by identity. Neither a missing record nor a lost reply allows submission."""
-    found = _binding(state, identity)
-    unknown = dict(status="unknown", job_id=identity["name"], do_not_resubmit=True,
-                   safe_to_retry=False, execution_outcome="unconfirmed")
+    unknown = _unknown(state, identity["name"])
+    try:
+        found = _binding(state, identity)
+    except (OSError, ValueError, KeyError):
+        if not research_isolation.active(state):
+            raise
+        return unknown
     if not found:
         return unknown
     from core import work_progress
@@ -72,7 +195,9 @@ async def observe(state, identity):
         return result
 
     try:
-        fact = await job_wait.poll(state, inspect, lambda item: not item.get("running"))
+        limit = (job_wait._RESEARCH_OBSERVATION_S
+                 if identity.get("dispatch_anchor") and research_isolation.active(state) else None)
+        fact = await job_wait.poll(state, inspect, lambda item: not item.get("running"), max_wait_s=limit)
         if fact.get("observation_cutoff"):
             await _stop(state, identity, binding)
             return dict(unknown, status="incomplete", observation_cutoff=fact["observation_cutoff"])
@@ -82,17 +207,16 @@ async def observe(state, identity):
 
     result = unknown
     status = "unknown"
+    if fact.get("running") and limit is not None:
+        _retain_running(state, identity)
+        state.append_transcript("research_job_still_running", job_id=identity["name"])
+        job_wait.finish(state)
+        return dict(unknown, wait_outcome="wait_elapsed_running",
+                    research_followup="本地受管命令仍在执行。保留原作业，继续独立核查，不重投。")
     if fact.get("status") == "exited" and isinstance(fact.get("exit_code"), int):
         rc = fact["exit_code"]
         record = read_object(folder / "record.json")
-        timed_out = record.get("walltime_exceeded")
-        status = "done" if rc == 0 and not timed_out else "failed"
-        result = dict(status="timeout" if timed_out else "error" if rc else "success",
-                      job_id=identity["name"], returncode=rc,
-                      stdout_tail=_tail(folder / "stdout", 3000),
-                      stderr_tail=_tail(folder / "stderr", 1500))
-        if timed_out:
-            result.update(timeout_s=binding["limit"], safe_to_retry=False)
+        status, result = _exit_receipt(folder, record, identity, binding, rc)
     _release(state, identity, status, binding)
     state.append_transcript("job_wait_observed", identity=identity, wait_outcome=result["status"])
     job_wait.finish(state)
@@ -113,6 +237,8 @@ async def run(state, cmd, cwd, wall, profile, timeout):
     for entry in jobs.load(state, only_open=True):
         if entry.run_id == state.run_id and entry.purpose == "run_bash" and entry.scheduler_job_id:
             # Never replay an ambiguous side effect. Only the bound supervisor can settle it.
+            if research_isolation.active(state):
+                return _unknown(state, entry.scheduler_job_id)
             return dict(status="unknown", job_id=entry.scheduler_job_id,
                         do_not_resubmit=True, safe_to_retry=False)
     limit = timeout
@@ -136,11 +262,17 @@ async def run(state, cmd, cwd, wall, profile, timeout):
                           resources=f"{limits.cpus} CPU")
     identity = dict(name=name, id=read_object(folder / "record.json")["runtime_id"],
                     ledger=ledger.job_id)
+    call_id = state.hook_state.get("_current_tool_call_id_being_executed")
+    anchor = getattr(state, "_tool_dispatches", {}).get(call_id)
+    if call_id and anchor and research_isolation.active(state):
+        identity.update(tool_call_id=call_id, dispatch_anchor=anchor)
     binding = dict(owner=_owner(state), identity=identity, started=time.time(),
                    cores=limits.cpus, limit=limit)
     try:
         write_object(folder / "command.json", binding)
         job_wait.register(state, "run_bash", {}, identity)
+        if "dispatch_anchor" in identity:
+            state.hook_state.setdefault(_OBSERVATIONS, {})[call_id] = identity
     except BaseException:
         jobs.update(state, ledger.job_id, status="failed")
         resource_budget.release(state, job_key=name, aborted=True)

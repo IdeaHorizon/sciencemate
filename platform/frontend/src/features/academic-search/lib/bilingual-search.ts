@@ -6,7 +6,48 @@ type CollectionProgress = {state: string; phase?: "index" | "metadata" | "mixed"
 const stoppedJobStates = ["waiting_for_verification", "paused", "error", "browser_closed"];
 export const cnkiNeedsRetry = (state:string) => stoppedJobStates.includes(state);
 export type SearchChannel = CollectionProgress & {detail: string; count?: number; resettable?: boolean;
-  groups?: (CollectionProgress & {label: string; count: number; detail: string})[]};
+  groups?: (CollectionProgress & {label: string; count: number; detail: string; code?: string | null})[]};
+
+const blocked = (item:CollectionProgress) => cnkiNeedsRetry(item.state) || item.state==="unavailable";
+const awaitingVerification = (item:CollectionProgress) => item.state==="waiting_for_verification";
+const firstBlocked = <T extends CollectionProgress>(items:T[])=>items.find(awaitingVerification) || items.find(blocked);
+
+const browserNotices = new Map<string,Phrase>([
+  ["waiting_for_verification",{zh:"{categories}需要人工验证。",en:"{categories} require manual verification."}],
+  ["browser_start_failed",{zh:"检索{categories}时浏览器启动失败。",en:"The browser failed to start for {categories}."}],
+  ["browser_start_timeout",{zh:"检索{categories}时浏览器启动超时。",en:"Browser startup timed out for {categories}."}],
+  ["browser_connect_failed",{zh:"检索{categories}时未能连接到浏览器。",en:"Could not connect to the browser for {categories}."}],
+  ["browser_disconnected",{zh:"检索{categories}时浏览器连接中断。",en:"The browser disconnected while searching {categories}."}],
+  ["browser_command_failed",{zh:"检索{categories}时浏览器操作中断。",en:"The browser interrupted the search for {categories}."}],
+]);
+
+// Several categories can stop for different reasons in the same browser.
+// Keep the verification request visible and show each distinct cause once.
+export function cnkiNotice(channel:SearchChannel,t:(phrase:Phrase,fields?:Record<string,string|number>)=>string) {
+  const groups=(channel.groups || []).filter(blocked)
+    .sort((a,b)=>Number(awaitingVerification(b))-Number(awaitingVerification(a)));
+  const reasons=new Map<Phrase|string,string[]>();
+  for (const group of groups) {
+    const reason=browserNotices.get(group.code || "") || group.detail || channel.detail;
+    const labels=reasons.get(reason) || [];
+    labels.push(group.label);
+    reasons.set(reason,labels);
+  }
+  const messages=channel.count ? [t({zh:"已获取 {count} 篇。",en:"Collected {count} papers."},{count:channel.count})] : [];
+  if (!groups.length) messages.push(channel.detail);
+  for (const [reason,labels] of reasons) {
+    const categories=labels.join(t({zh:"、",en:", "}));
+    messages.push(typeof reason==="string"
+      ? t({zh:"{categories}暂未完成。{reason}",en:"Pending categories include {categories}. {reason}"},{categories,reason})
+      : t(reason,{categories}));
+  }
+  if (groups.some(group=>group.code==="waiting_for_verification")) {
+    messages.push(t({zh:"请在采集窗口完成验证，再点击“重试知网”。",en:"Complete verification in the collection window, then select Retry CNKI."}));
+  } else if (groups.some(group=>browserNotices.has(group.code || ""))) {
+    messages.push(t({zh:"请确认浏览器可以打开，再点击“重试知网”。",en:"Check that the browser can open, then select Retry CNKI."}));
+  }
+  return messages.join(" ");
+}
 
 // Use the persisted job phase: a batch can temporarily clear the detail message.
 function collectionPhase(items:CollectionProgress[]):CollectionProgress["phase"] {
@@ -123,19 +164,22 @@ export async function collectChineseCategories(plan:LiteratureQueryGroup[], io:C
   const results=new Map<string,LiteratureSearchResponse>();
   const status=io.status();
   let creation:Promise<unknown>=Promise.resolve();
-  const blockedStates=[...stoppedJobStates,"unavailable"];
-  const channelDetail=(channel?:SearchChannel)=>channel?.groups?.find(group=>blockedStates.includes(group.state))?.detail || channel?.detail || "";
+  const channelDetail=(channel?:SearchChannel)=>firstBlocked(channel?.groups || [])?.detail || channel?.detail || "";
   const publish=()=>{
     if (!io.active()) return;
     const all=kinds.map(([kind])=>channels.get(kind) || {state:"queued",detail:""});
-    const blocked=all.find(c=>blockedStates.includes(c.state));
+    const blocked=firstBlocked(all);
     const pending=all.filter(c=>c.state!=="completed");
     io.update({state:blocked?.state || (!pending.length?"completed":pending.every(c=>c.state==="queued")?"queued":"searching"),
-      resettable:all.some(c=>c.resettable),
+      resettable:!all.some(awaitingVerification) && all.some(c=>c.resettable),
       phase:collectionPhase(all),
       count:[...results.values()].reduce((sum,result)=>sum+result.total,0),
       detail:channelDetail(blocked) || t({zh:"按类别采集中，每类最多 200 篇",en:"Collecting by category, up to 200 papers each"}),
-      groups:kinds.map(([kind,label])=>({label:t(label),state:channels.get(kind)?.state || "queued",phase:channels.get(kind)?.phase,count:results.get(kind)?.total || 0,detail:channelDetail(channels.get(kind))}))},[...results.values()]);
+      groups:kinds.map(([kind,label])=>{
+        const channel=channels.get(kind);
+        return {label:t(label),state:channel?.state || "queued",phase:channel?.phase,
+          count:results.get(kind)?.total || 0,detail:channelDetail(channel),code:firstBlocked(channel?.groups || [])?.code};
+      })},[...results.values()]);
   };
   await Promise.all(kinds.map(async([kind,label])=>{
     let completed:LiteratureSearchResponse|undefined;
@@ -204,14 +248,14 @@ export async function collectChinese(plan: LiteratureQueryGroup[], limit: number
       const completed = jobs.filter(j => j.state === "completed").length;
       const groups = jobs.map((j, index) => ({
         label: t({zh:"第 {index} 组 · {label}",en:"Group {index} \u00b7 {label}"},{index:index+1,label:plan.find(p=>p.zh===j.query)?.label || j.query}),
-        state: j.state, phase:j.phase, count: j.result?.total || 0,
+        state: j.state, phase:j.phase, count: j.result?.total || 0, code:j.error_code,
         detail: j.state === "completed" ? t({zh:"检索完成",en:"Search complete"}) : j.detail || cnkiProgressLabel(j,t),
       }));
       if (jobs.every(j => ["completed", "cancelled"].includes(j.state) && !j.has_more)) {
         const cancelled = jobs.length - completed;
         update({state:"completed", detail:t({zh:"已获取 {count} 篇（去重）；{completed}/{total} 组完成，{cancelled} 组已取消",en:"Collected {count} unique papers; {completed}/{total} groups complete, {cancelled} cancelled"},{count,completed,total:jobs.length,cancelled}), count, groups}); return;
       }
-      const stopped = jobs.find(j => cnkiNeedsRetry(j.state));
+      const stopped = firstBlocked(jobs);
       const state = stopped?.state || (jobs.some(j => j.state === "working") ? "searching" : "queued");
       const blocked = jobs.filter(j => cnkiNeedsRetry(j.state)).length;
       const queued = jobs.filter(j => j.state === "queued").length;
@@ -222,7 +266,10 @@ export async function collectChinese(plan: LiteratureQueryGroup[], limit: number
         + (blocked ? t({zh:"，{count} 组暂未完成（展开查看原因）",en:", {count} pending (expand for details)"},{count:blocked}) : "")
         + (count && blocked ? t({zh:"。已取得的内容可正常查看",en:". Collected results remain available."}) : "");
       update({state, phase:collectionPhase(jobs), detail, count, groups,
-        resettable:jobs.some(j=>["access_denied","session_paused","browser_profile_in_use","browser_profile_backup_failed"].includes(j.error_code || ""))});
+        resettable:!jobs.some(awaitingVerification) && jobs.some(j=>
+          ["browser_profile_in_use","browser_profile_backup_failed"].includes(j.error_code || "") ||
+          (j.error_code==="access_denied" && (j.http_status===403 ||
+            (j.http_status===undefined && j.detail?.includes("HTTP 403")))))});
       // A blocked worker needs an explicit retry. Only drain result pages
       // already persisted; a backend recovery in progress reports "queued".
       if (!jobs.some(mayRead)) return;

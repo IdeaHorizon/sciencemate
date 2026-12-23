@@ -7,6 +7,7 @@ import { qk } from "@/lib/query/keys";
 import { useInterfaceSettings } from "@/features/settings/InterfaceSettingsProvider";
 import { createExecutionReadClient } from "@/features/execution/lib/execution-read-client";
 import type { ExecutionEvent } from "@/features/execution/lib/execution-event";
+import { eventReadPolicy } from "@/features/execution/lib/run-event-recovery";
 import {
   mergeCanonicalRunEvents,
   readCanonicalRunEventsAfter,
@@ -69,6 +70,7 @@ export function SessionInspectorPanel({
   const { histories, loading } = useQueries({
     queries: rootRunIds.map((runId) => ({
       queryKey: qk.runEvents(sessionId, runId),
+      ...eventReadPolicy(true, false),
       queryFn: ({ signal }: { signal: AbortSignal }) => readHistory(signal, async () => mergeCanonicalRunEvents(
         [],
         await readCanonicalRunEventsAfter(client, sessionId, runId, 0, signal, 1000),

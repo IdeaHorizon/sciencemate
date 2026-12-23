@@ -2368,14 +2368,10 @@ register_loop_hook(data_source_reachability_preflight)
 
 
 # ─────────────────────────────────────────────
-# foreign_owner_blocker_ask_nudge —— 把 blocker 判给别人前先问一句
+# foreign_owner_blocker_ask_nudge —— 外部受阻时提示保留可接管的证据
 # ─────────────────────────────────────────────
-# 设计动机：「`suggested_owner` 非 experiment 的阻塞先问一句再 report_blocker」本来
-# 是条硬约束，写进 rules 要花 ~35 token 且每个 run 都付（AGENTS.md：硬约束落确定性
-# 机制，提示词只做操作指引）。做成 hook 后**不触发就零字**：观测到本 run 调了
-# `report_blocker` 且显式判给了别人、而此前从未发起普通人工提问或能力授权时，才注入
-# 一条 ≤3 行提醒。egress 白名单缺域名、宿主缺隔离后端（bwrap/Landlock）这类问题 owner 几秒
-# 就能解，不该默默停车。
+# 调度器可安排已注册节点接手。只有外部 owner 且之前未提问或申请权限时才提醒，
+# 不要求在服务交接前找用户确认。
 #
 # 三条边界：
 #   1. **绝不阻断** —— 只在 on_turn_end 注入，不拦 report_blocker、不改其返回值。
@@ -2398,10 +2394,11 @@ def _foreign_blocker_owner(record: Any) -> str:
     owner = str(args.get("suggested_owner") or "").strip()
     if not owner or "experiment" in owner.lower():
         return ""                      # 空串 / 判给自己 → 不触发
-    if args.get("category") == "missing_capability":
-        from core.loader import list_harnesses
-        if owner in list_harnesses():
-            return ""                  # 父调度器可以重派给已注册节点
+    # A registered node is a handoff to the scheduler, even for missing input.
+    # The blocker category does not turn that node into a human approver.
+    from core.loader import list_harnesses
+    if owner in list_harnesses():
+        return ""
     return owner
 
 
@@ -2460,11 +2457,8 @@ def _foreign_owner_blocker_nudge_on_turn_end(ctx: HookContext) -> list | None:
         pass
 
     return [_sys(
-        f"❓ 这条阻塞你判给了 **{owner}**，但本 run 还没问过 owner。\n"
-        "很多这类问题 owner 几秒就能解（宿主缺隔离后端、"
-        "egress 白名单缺域名）。\n"
-        "确属对方职责且你已无法推进 → 保持 blocker；否则先用 `request_human_input` "
-        "问一句（带 options + 推荐项 + 无应答默认）。"
+        f"阻塞已交给 **{owner}**。保留证据、可选路线、影响和恢复条件，交回调度器。\n"
+        "仅在确需用户决定时用 `request_human_input` 给出选项和建议；不重复申请已拒权限。"
     )]
 
 
@@ -3825,6 +3819,14 @@ def _repro_snapshot_on_turn_start(ctx: HookContext) -> None:
 
 def _repro_snapshot_on_end(ctx: HookContext, loop_result: Any) -> None:
     state = ctx.state
+    timings = {}
+    since = time.monotonic()
+
+    def mark(stage: str) -> None:
+        nonlocal since
+        now = time.monotonic()
+        timings[stage] = round(now - since, 4)
+        since = now
     # 1. 读取 transcript，交给 repro_snapshot 的通用路径识别器推断真实源码 repo。
     transcript_text = ""
     try:
@@ -3861,6 +3863,7 @@ def _repro_snapshot_on_end(ctx: HookContext, loop_result: Any) -> None:
     snap: dict[str, Any] = {}
     md = ""
     snapshot_error = None
+    mark("load_evidence")
     if not bench_disabled:
         try:
             path_probe_diagnostics: list[dict[str, Any]] = []
@@ -3869,7 +3872,9 @@ def _repro_snapshot_on_end(ctx: HookContext, loop_result: Any) -> None:
                 transcript_text=transcript_text,
                 diagnostics=path_probe_diagnostics,
             )
+            mark("discover_repos")
             snap = collect_snapshot(repo_paths=repo_paths, extra_libs=_REPRO_LIBS)
+            mark("collect_environment")
             if path_probe_diagnostics:
                 snap["path_probe_diagnostics"] = path_probe_diagnostics
             md = render_markdown(snap)
@@ -3911,6 +3916,7 @@ def _repro_snapshot_on_end(ctx: HookContext, loop_result: Any) -> None:
         except Exception as e:
             log.warning("repro_bundle 生成失败: %s", e)
 
+    mark("archive_snapshot_and_bundle")
     bundle_info = {
         "created": bool(repro_bundle),
         "reason": (
@@ -3936,8 +3942,9 @@ def _repro_snapshot_on_end(ctx: HookContext, loop_result: Any) -> None:
         log.warning("run_manifest 结束记录失败: %s", e)
 
     try:
+        mark("manifest")
         state.append_transcript(
-            "repro_snapshot_saved", run_id=state.run_id,
+            "repro_snapshot_saved", run_id=state.run_id, stage_seconds=timings,
             tool_count=len(snap.get("toolchain", {})),
             repos=list(snap.get("source_versions", {}).keys()),
             credibility=result_info.get("credibility"),

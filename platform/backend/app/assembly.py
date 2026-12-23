@@ -260,6 +260,11 @@ def can_choose_project_folders() -> bool:
     return settings.profile == "personal"
 
 
+def can_keep_local_browser_for_retry() -> bool:
+    """只有本机个人用户能在桌面上直接操作采集窗口。"""
+    return settings.profile == "personal" and not settings.remote_runtime_token
+
+
 def owns_personal_model_settings() -> bool:
     """This installation belongs to one person and may share their defaults."""
     return settings.profile == "personal"

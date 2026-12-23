@@ -1,4 +1,6 @@
 import test from "node:test";
+import { activityWindow } from "../../chat/lib/canonical-run-activity.ts";
+import { messageRunSegments } from "../../chat/lib/message-run.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { projectRunActivity as projectRunActivityRaw } from "./run-activity-detail.ts";
@@ -117,4 +119,29 @@ test("只带提交号的纯答复文字仍然让位给消息侧（它就是这�
   };
   const kept = withoutMessageAnchoredSaids([plainReply, dispatch]);
   assert.deepEqual(kept.map((item) => item.sequence), [6], "纯答复让位、派发线留下");
+});
+
+test("连续插话和后续工具事件只更新原派发窗口的卡片", () => {
+  const segments = messageRunSegments([1400, 1691, 1700].map(sequence => ({
+    id: String(sequence), sequence, runId: ROOT, role: "user", text: "进度怎么样？",
+  })));
+  const events = realEvents();
+  function cards() {
+    const { activity, shown } = timelineAsTheChatSeesIt(events);
+    return segments.flatMap(({ window, messageId }) => {
+      const rows = activityWindow(activity.steps, shown, window.start, window.end);
+      return rows.windowedTimeline.flatMap(item => {
+        const child = item.kind === "said" ? item.child : item.kind === "child" ? item.step : undefined;
+        return child?.runId === EXPERIMENT ? [{ messageId, child }] : [];
+      });
+    });
+  }
+  const before = cards();
+  assert.deepEqual(before.map(c => c.messageId), ["1400"]);
+  const { id: stepId, tools } = before[0].child;
+  events.push({ ...events.at(-1)!, sequence: 1701, id: "next", kind: "tool.started",
+    runId: EXPERIMENT, parentRunId: ROOT, payload: { stepId, toolCallId: "next", toolName: "read_file" } });
+  const after = cards();
+  assert.deepEqual(after.map(c => c.messageId), ["1400"]);
+  assert.equal(after[0].child.tools.length, tools.length + 1);
 });

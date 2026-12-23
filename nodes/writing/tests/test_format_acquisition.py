@@ -74,3 +74,75 @@ def test_explicit_wrong_submission_style_is_not_relabelled_as_tmlr(tmp_path):
     result = asyncio.run(execute("prepare_manuscript_format", state, venue="TMLR", format_id="generic", stage="initial"))
     assert result["status"] == "needs_selection"
     assert not (paper_dir(state) / "manuscript_project.json").exists()
+
+
+def test_single_tex_import_exports_just_the_selected_paper(tmp_path):
+    from pathlib import Path
+
+    from nodes.writing.tools.w_deliver import _submit_manuscript
+
+    bootstrap()
+    state = _state(tmp_path)
+    paper = paper_dir(state)
+    paper.mkdir(parents=True, exist_ok=True)
+    source = paper / "draft.tex"
+    raw = rb"\documentclass{article}\begin{document}A focused edit.\end{document}"
+    source.write_bytes(raw)
+    (paper / "unrelated.tex").write_bytes(raw)
+    opened = asyncio.run(execute(
+        "configure_manuscript_project", state, source_path=str(source), source_role="manuscript",
+    ))
+    assert opened["status"] == "success", opened
+    assert opened["main_tex"] == source.name
+    assert opened["copied"] and opened["import_kind"] == "tex"
+    delivery = asyncio.run(_submit_manuscript(state, source_only=True))
+    assert delivery["status"] == "success", delivery
+    with zipfile.ZipFile(Path(delivery["source_bundle_path"])) as bundle:
+        assert bundle.read(source.name) == raw
+        assert "unrelated.tex" not in bundle.namelist()
+    assert source.read_bytes() == raw
+
+
+@pytest.mark.parametrize("body", [
+    rb"\section{A fragment}",
+    rb"\documentclass{article}\begin{document}\input{part}\end{document}",
+])
+def test_standalone_import_does_not_silently_drop_required_sources(tmp_path, body):
+    bootstrap()
+    state = _state(tmp_path)
+    source = paper_dir(state) / "draft.tex"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(body)
+    result = asyncio.run(execute(
+        "configure_manuscript_project", state, source_path=str(source), main_tex="draft.tex",
+    ))
+    assert result["status"] == "error"
+    assert not (paper_dir(state) / "native-project").exists()
+    assert source.read_bytes() == body
+
+
+def test_template_edit_path_is_the_entry_that_gets_delivered(tmp_path):
+    from core.project_workspace import resolve_tool_path
+    from nodes.writing.tools.w_deliver import _submit_manuscript
+    from nodes.writing.tools.w_project import manuscript_main
+
+    bootstrap()
+    state = _state(tmp_path)
+    source = paper_dir(state) / "journal.zip"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    raw = rb"\documentclass{article}\begin{document}Example.\end{document}"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("format/article.tex", raw)
+    opened = asyncio.run(execute(
+        "configure_manuscript_project", state, source_path=str(source), source_role="template",
+    ))
+    entry = resolve_tool_path(state, opened["entry_path"])
+    assert entry == manuscript_main(state)
+    draft = raw.replace(b"Example.", b"Study.")
+    entry.write_bytes(draft)
+    delivery = asyncio.run(_submit_manuscript(state, source_only=True))
+    with zipfile.ZipFile(delivery["source_bundle_path"]) as archive:
+        assert archive.read(opened["main_tex"]) == draft
+        assert "main.tex" not in archive.namelist()
+    with zipfile.ZipFile(source) as archive:
+        assert archive.read("format/article.tex") == raw

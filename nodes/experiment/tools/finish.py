@@ -39,6 +39,7 @@ try:
     from . import comparison_attribution as _comparison_attribution
     from . import delivery_transaction as _delivery_transaction
     from . import ledger as _ledger
+    from . import finish_findings
     from . import obligations as _obligations
     from . import run_bootstrap as _run_bootstrap
     from .run_contract import run_manifest_reference
@@ -49,6 +50,7 @@ except ImportError:  # pragma: no cover - standalone node bootstrap
     from tools import comparison_attribution as _comparison_attribution  # type: ignore
     from tools import delivery_transaction as _delivery_transaction  # type: ignore
     from tools import ledger as _ledger  # type: ignore
+    from tools import finish_findings  # type: ignore
     from tools import obligations as _obligations  # type: ignore
     from tools import run_bootstrap as _run_bootstrap  # type: ignore
     from tools.run_contract import run_manifest_reference  # type: ignore
@@ -788,6 +790,16 @@ def _job_contradictions(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     jobs = _ledger.project_jobs(records)
     out: list[dict[str, Any]] = []
+    for row in records:
+        if row.get("kind") != "job_terminal":
+            continue
+        measurement = row.get("study_measurement") or {}
+        if issue := measurement.get("input_integrity"):
+            problem = "内容已变化" if issue["status"] == "changed" else "无法核实"
+            out.append({"name": "study_input_integrity", "job": row["nonce"],
+                        "input_integrity": issue,
+                        "reason": f"本轮登记的实验输入 {issue['path']!r} {problem}。"
+                                  "请核对原始版本，本次测量不能用于确认结论。"})
     for nonce, job in jobs.items():
         if job["state"] in {"intent", "submitted"}:
             out.append({"name": "jobs_open", "job": nonce, "external_id": job.get("external_id"),
@@ -910,18 +922,23 @@ async def evaluate(state: Any, led: _ledger.Ledger, verification: Any = None,
     # A glob is a candidate/min_count predicate, not a declaration that every
     # matching old file is a required deliverable. Its own evaluator retains
     # selected member identities and lineage; explicit objects remain required.
-    for item in object_items:
+    declared_paths = set()
+    for position, item in enumerate(object_items):
         if not item.get("path"):
             continue
         try:
             path = _obligations.resolve_path(state, item["path"])
             reference = _obligations.input_reference(state, path)
-            objects[str(path)] = {"path": str(path), "input_reference": reference,
-                                  "before_check": _capture.identity(path)}
-            if objects[str(path)]["before_check"].get("kind") == "dir":
-                objects[str(path)]["before_members"] = _capture.snapshot([], [path], include_directories=True)
+            key = str(path)
+            objects[key] = {"path": key, "input_reference": reference,
+                            "before_check": _capture.identity(path)}
+            if objects[key]["before_check"].get("kind") == "dir":
+                objects[key]["before_members"] = _capture.snapshot([], [path], include_directories=True)
         except (ValueError, OSError, RuntimeError) as exc:
-            objects[str(item["path"])] = {"path": str(item["path"]), "error": str(exc)}
+            key = str(item["path"])
+            objects[key] = {"path": key, "error": str(exc)}
+        if position < len(deliverables or []):
+            declared_paths.add(key)
     # Select necessary witnesses before ANY check executes. A check appearing
     # before a glob must not turn its post-check identity into a fake baseline.
     initial_globs = {}
@@ -997,6 +1014,7 @@ async def evaluate(state: Any, led: _ledger.Ledger, verification: Any = None,
             row = _file_evidence(state, records, {"path": str(path), "non_empty": False},
                                  allow_input_reference=True, before_check=obj.get("before_check"), view=view)
         checks.append({"name": name, "required": True, "assessment_kind": "delivery_object",
+                       "model_declared": obj["path"] in declared_paths,
                        "passed": row["passed"], "evidence": row["evidence"]})
         if not row["passed"]:
             gaps.append({"obligation": name, "kind": "delivery_object", "gap": row.get("gap"), "evidence": row["evidence"]})
@@ -1051,7 +1069,7 @@ def _reachable_outcomes(evaluation: dict[str, Any]) -> list[dict[str, str]]:
     if evaluation["required_satisfied"] > 0:
         out.append({"outcome": "partial", "when": "部分 required 已有正面证据，缺口逐条披露"})
     failure_like = [c for c in evaluation["contradictions"] if c["name"] in {
-        "job_failed_unsuperseded", "action_failed_unsuperseded", "fatal_signal"}] \
+        "job_failed_unsuperseded", "action_failed_unsuperseded", "fatal_signal", "study_input_integrity"}] \
         or [g for g in evaluation["gaps"] if g.get("gap") == "check_failed"]
     if failure_like:
         out.append({"outcome": "failed", "when": "有失败证据（作业 / action / 检查命令）"})
@@ -1479,6 +1497,10 @@ def _delivery_and_evaluation(
             "their scheduler states or exit facts, establish successful retry, or prove those "
             "failures unrelated or repaired. Current required checks and output provenance "
             "decide the delivered task claim; natural-language coverage remains model interpretation.")
+    # The small receipt only displays the first few limitations. Put the
+    # specific affected input ahead of the generic failed-job history.
+    input_limitations = [item["reason"] for item in merged["contradictions"]
+                         if item["name"] == "study_input_integrity"]
     execution_status = _execution_status(records, evaluation)
     delivery = {
         "schema": _delivery_transaction.DELIVERY_SCHEMA,
@@ -1494,7 +1516,8 @@ def _delivery_and_evaluation(
         "contradictions": merged["contradictions"],
         "formal_input": formal_input,
         "limitations": list(dict.fromkeys([
-            *relevance_limitations, *limitations, *authority_limitations, *lineage_limitations,
+            *input_limitations, *relevance_limitations, *limitations,
+            *authority_limitations, *lineage_limitations,
             *([_task_verification.LIMITATION]
               if (evaluation.get("task_verification") or {}).get("checks") else []),
         ])),
@@ -2080,7 +2103,7 @@ def _model_finish_receipt(result: dict[str, Any], *, state: Any | None = None) -
     """Return a bounded receipt for the actual sealed C, not the latest request."""
     delivery = result.get("delivery")
     if result.get("status") != "success" or not isinstance(delivery, dict):
-        return result
+        return finish_findings.failure_receipt(state, result)
     summary = str(delivery.get("summary") or "")
     limitations = [str(item) for item in (delivery.get("limitations") or [])]
     next_step = str(delivery.get("next_step") or "")

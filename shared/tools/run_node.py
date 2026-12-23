@@ -39,7 +39,8 @@ from pathlib import Path
 from uuid import uuid4
 from typing import Any
 
-from core import run_history
+from core import research_isolation, run_history
+from core.conversation_store import UnconfirmedToolOutcome
 from core.harness import NodeHarness
 from core.naming import (
     canonical_artifact_type,
@@ -1090,6 +1091,25 @@ def _assessment_call(state: State, ref: str, task: str | None) -> bool:
     return False
 
 
+def _active_background(state, owner, replan, task_id, child_args):
+    """A repeated assignment during a live check-in already has an executor."""
+    active = {task.get_name() for task in state.execution.tasks if not task.done()}
+    for key, record in getattr(state, "_child_dispatches", {}).items():
+        original = record.get("background_owner") or {}
+        # A host recovery may change the RPC id while retaining this exact intake.
+        same_intake = (owner["intake"] and original.get("session") == owner["session"]
+                       and original.get("intake") == owner["intake"])
+        if (f"child-dispatch:{key}" in active and record.get("background")
+                and (original == owner or same_intake) and record.get("replan_stage") == replan
+                and record.get("task_id") == task_id
+                and record.get("execution") == dict(child_args, parent_dispatch_id=key)):
+            state.append_transcript("background_dispatch_reused", dispatch_id=key,
+                                    child_run_id=record.get("child_run_id"))
+            return dict(status="started_background", child_node_type=record["node_type"],
+                        child_run_id=record.get("child_run_id"), dispatch_id=key, new_child_started=False,
+                        note="该任务仍在后台执行，未重复提交。先推进独立的研究，返回后核对原任务结果。")
+
+
 async def _run_node_tool(
     state: State,
     node_type: str,
@@ -1166,6 +1186,14 @@ async def _run_node_tool(
     from core.research_deadline import closing
     if closing(state):
         return {"status": "incomplete", "reason": "research_deadline", "new_child_started": False}
+    # Nested calls (including typed tools) do not all pass through the public
+    # registry. Only a saved dispatch above may rejoin its own interrupted work.
+    if research_isolation.active(state) and research_isolation.blocked(state, "run_node", {
+            "node_type": node_type, "node_inputs": node_inputs, "task": task,
+            "node_inputs_file": node_inputs_file, "resume_run_id": resume_run_id,
+            "forward_artifact_ids": forward_artifact_ids, "task_id": task_id,
+            "task_instance_uuid": task_instance_uuid, "read_only": read_only}):
+        return _deferred_child()
 
     # Only the coordinator's explicit handoff can select evidence. Never
     # discover candidates in an input file, task prose or inferred defaults.
@@ -1292,10 +1320,20 @@ async def _run_node_tool(
         except ValueError as exc:
             return {"status": "error", "error_code": "invalid_study_comparison", "error": str(exc)}
 
-    if (node_type == "writing" and state.node_type == "_orchestrator" and not read_only
-            and not recovering_call):
-        from nodes.writing.work_owner import direct_session_assignment
-        node_inputs = direct_session_assignment(state, node_inputs, resumed=resume_run_id not in (None, "", "fresh"))
+    evidence_attempts = None
+    if state.node_type == "_orchestrator":
+        from core import manuscript_evidence
+        fresh_assignment = not read_only and not recovering_call
+        if node_type == "writing" and (fresh_assignment or manuscript_evidence.enabled(state)):
+            node_inputs = node_inputs or {}
+            if fresh_assignment:
+                from nodes.writing.work_owner import direct_session_assignment
+                node_inputs = direct_session_assignment(state, node_inputs, resumed=resume_run_id not in (None, "", "fresh"))
+            if hold := manuscript_evidence.before_manuscript(
+                    state, node_inputs, resume_run_id=resume_run_id, read_only=read_only):
+                return hold
+        elif fresh_assignment and node_type == "analysis" and (node_inputs or {}).get("reconsider_direction") is True:
+            node_inputs, evidence_attempts = manuscript_evidence.review_assignment(state, node_inputs)
 
     if (not recovering_call and _LEGACY_DECISION.get() is None
             and node_type != "_reviewer"
@@ -1319,6 +1357,12 @@ async def _run_node_tool(
             if selection_error:
                 return selection_error
             if selected and not resume_run_id:
+                # An edit_target can identify a complete author even when the
+                # incoming dispatch is scoped to a single change.
+                if manuscript_evidence.enabled(state):
+                    if hold := manuscript_evidence.before_manuscript(
+                            state, node_inputs, resume_run_id=selected):
+                        return hold
                 state.append_transcript("writing_author_project_resolved", child_run_id=selected)
                 resume_run_id = selected
 
@@ -1745,6 +1789,46 @@ async def _run_node_tool(
                     "child_run_id": _resume_run_id, "child_turns": stopped["last_author_turn"],
                     "new_child_dispatched": False, "stopped_author": stopped}
 
+    child_args = dict(
+        node_type=node_type,
+        project_id=state.project_id,
+        node_inputs=node_inputs or {},
+        upstream_artifacts=upstream_artifacts,
+        selected_input_ids=selected_input_ids,
+        depth=new_depth,
+        sub_run_id=sub_run_id,
+        resume_run_id=_resume_run_id,
+        deliverable=deliverable,
+        # 「这个任务允许中途停下作业吗」只能由派发方回答（#1084 第二节）。
+        planned_stop_authorized=bool(planned_stop_authorized),
+        planned_stop_note=str(planned_stop_note or ""),
+        # 「不要修改文件」（#973）：只能由派发方给出；executor 开工前冻住。
+        read_only=bool(read_only),
+        # 任务与派发身份进 child State 与 run_start（#1080 第 4 条）。
+        task_instance_uuid=(_identity or {}).get("task_instance_uuid"),
+        task_contract_revision=(_identity or {}).get("task_contract_revision"),
+        task_contract_digest=(_identity or {}).get("task_contract_digest"),
+        **({"resource_budget": dict(resource_budget)} if isinstance(resource_budget, dict) and resource_budget else {}),
+        **({"human_intake_ref": state.hook_state["human_intake_ref"]} if state.hook_state.get("human_intake_ref") else {}),
+        **({"research_deadline": state.research_deadline} if getattr(state, "research_deadline", None) else {}),
+    )
+
+    # Recheck the actual inputs after resolving task aliases, input files and
+    # implicit author resumes. The raw model request need not spell them out.
+    if research_isolation.active(state) and research_isolation.blocked(
+            state, "run_node", dict(child_args, task_id=task_id)):
+        return _deferred_child()
+
+    from core import continuous_research
+    from core.coordinator_turn import identity
+    replan = continuous_research.dispatch_stage(state) if state.node_type == "_orchestrator" else None
+    owner = None
+    if (state.node_type == "_orchestrator" and state.hook_state.get("continuous_loop")
+            and continuous_research.enabled(state) and not _resume_run_id and authorized_flow_entry is None):
+        owner = identity(state)
+        if existing := _active_background(state, owner, replan, task_id, child_args):
+            return existing
+
     if authorized_flow_entry is not None:
         authorized_flow_entry["action_prior_state"] = authorized_flow_entry.get("decision_state")
         authorized_flow_entry[_ACTION_TARGET_KEY] = node_type
@@ -1786,33 +1870,8 @@ async def _run_node_tool(
         background=bool(background),
     )
 
-    exec_kwargs = dict(
-        node_type=node_type,
-        state_dir=base_dir,
-        project_id=state.project_id,
-        node_inputs=node_inputs or {},
-        upstream_artifacts=upstream_artifacts,
-        selected_input_ids=selected_input_ids,
-        parent_state=state,
-        depth=new_depth,
-        sub_run_id=sub_run_id,
-        llm=LLMClient(),
-        resume_run_id=_resume_run_id,
-        deliverable=deliverable,
-        # 「这个任务允许中途停下作业吗」只能由派发方回答（#1084 第二节）。
-        planned_stop_authorized=bool(planned_stop_authorized),
-        planned_stop_note=str(planned_stop_note or ""),
-        # 「不要修改文件」（#973）：只能由派发方给出；executor 开工前冻住。
-        read_only=bool(read_only),
-        # 任务与派发身份进 child State 与 run_start（#1080 第 4 条）。
-        task_instance_uuid=(_identity or {}).get("task_instance_uuid"),
-        task_contract_revision=(_identity or {}).get("task_contract_revision"),
-        task_contract_digest=(_identity or {}).get("task_contract_digest"),
-        parent_dispatch_id=_dispatch_id,
-        **({"resource_budget": dict(resource_budget)} if isinstance(resource_budget, dict) and resource_budget else {}),
-        **({"human_intake_ref": state.hook_state["human_intake_ref"]} if state.hook_state.get("human_intake_ref") else {}),
-        **({"research_deadline": state.research_deadline} if getattr(state, "research_deadline", None) else {}),
-    )
+    exec_kwargs = dict(child_args, state_dir=base_dir, parent_state=state,
+                       llm=LLMClient(), parent_dispatch_id=_dispatch_id)
 
     # #143 gap 3：绑定的 task 随 run 一起进 in_progress（best-effort）。
     _task_start_best_effort(state, task_id, node_type)
@@ -1831,10 +1890,14 @@ async def _run_node_tool(
     child_dispatch.prepare(state, {
         "dispatch_id": _dispatch_id,
         "node_type": node_type,
+        **({"replan_stage": replan} if replan else {}),
         **({"study_goal_digest": study_goal_digest} if study_goal_digest else {}),
+        **({"issue_review_epoch": state.hook_state.get("_issue_review_epoch", 0)}
+           if node_type == "analysis" and continuous_research.enabled(state) else {}),
+        **({"manuscript_evidence": evidence_attempts} if evidence_attempts is not None else {}),
         **({"assessment_subject": assessment_subject} if assessment_subject is not None else {}),
-        "execution": {key: value for key, value in exec_kwargs.items()
-                      if key not in {"llm", "parent_state", "state_dir"}},
+        "execution": dict(child_args, parent_dispatch_id=_dispatch_id),
+        **({"background_owner": owner} if owner and background else {}),
         "task_id": task_id,
         "autoresolved_note": autoresolved_note,
         "dispatch_deviations": _dispatch_deviations,
@@ -1891,6 +1954,7 @@ async def _run_node_tool(
         if _service_pending:
             _pending = {
                 "node_type": node_type,
+                "dispatch_id": _dispatch_id,
                 "sub_run_id": sub_run_id,
                 "requested_by_run_id": state.run_id,
                 "started_at": datetime.now(UTC).isoformat(),
@@ -1916,11 +1980,33 @@ async def _run_node_tool(
     return result
 
 
+def _deferred_child():
+    return {"status": "deferred", "executed": False, "child_started": False,
+            "reason": "unconfirmed_tool_outcome",
+            "note": "未派发。先核对原动作的结果，或开展不依赖该动作的研究。"}
+
+
+def _unknown_child(state, node_type, dispatch_id, *, run_id=None):
+    """A suspended child retains its original ownership, including across restarts."""
+    from core import child_dispatch
+    record = getattr(state, "_child_dispatches", {}).get(dispatch_id) or {}
+    if record and not record.get("background") and not record.get("unconfirmed"):
+        child_dispatch.mark_unconfirmed(state, dispatch_id)
+    return {"status": "interrupted", "child_status": "interrupted", "child_node_type": node_type,
+            "dispatch_id": dispatch_id, "child_run_id": run_id or record.get("child_run_id"),
+            "outcome": "unknown", "do_not_resubmit": True,
+            "note": "该子任务的操作结果尚未确认，请核查原派单，避免重复提交。"}
+
+
+def _unknown_effect(receipt):
+    return (isinstance(receipt, dict) and receipt.get("do_not_resubmit") and not receipt.get("local_continuation_cancelled")
+            and (receipt.get("outcome") == "unknown" or receipt.get("physical_outcome") == "unconfirmed"))
+
+
 async def _run_child_dispatch(state, node_type, node_inputs, child_harness,
                               autoresolved_note, exec_kwargs, task_id, dispatch_id,
                               dispatch_deviations=None, *, summary=None):
     """Normal execution and recovery share execution, pause and parent bookkeeping."""
-    from core.conversation_store import UnconfirmedToolOutcome
     from shared.lib.study_comparison import is_comparison
 
     formal = node_type == "experiment" and (node_inputs or {}).get("formal_test")
@@ -1944,12 +2030,17 @@ async def _run_child_dispatch(state, node_type, node_inputs, child_harness,
         if summary is None:
             summary = await _execute_with_infra_retry(state, node_type, exec_kwargs)
     except UnconfirmedToolOutcome:
+        if research_isolation.active(state):
+            return _unknown_child(state, node_type, dispatch_id, run_id=exec_kwargs.get("resume_run_id"))
         raise  # Preserve the accepted legacy dispatch; uncertainty is not failure.
     except Exception as exc:
         if _LEGACY_DECISION.get() is not None:
             _reset_authorized_action(state, node_type, dispatch_id=dispatch_id,
                                      reason=f"{type(exc).__name__}: {exc}")
         raise
+
+    if research_isolation.active(state) and _unknown_effect(summary):
+        return _unknown_child(state, node_type, dispatch_id, run_id=summary.get("run_id"))
 
     # ── 子 run pause → 把 pause 沿着 run_node 工具结果**冒泡**给父 loop ───
     # 父 agent_loop 检测到本工具返回 status="pause" 也会跟着 unwind。
@@ -2007,12 +2098,8 @@ async def _run_child_background(
                 exec_kwargs, task_id, exec_kwargs.get("parent_dispatch_id"),
             )
     except Exception as e:
-        from core.conversation_store import UnconfirmedToolOutcome
         if isinstance(e, UnconfirmedToolOutcome):
-            from core import child_dispatch
-            child_dispatch.mark_background_unconfirmed(parent_state, exec_kwargs.get("parent_dispatch_id"))
-            _inject_to_parent(parent_state, "原后台任务的动作结果尚未确认；框架保留原任务，允许只读核查。",
-                              "background_child")
+            _hold_background(parent_state, exec_kwargs.get("parent_dispatch_id"))
             return
         _reset_authorized_action(
             parent_state,
@@ -2033,6 +2120,10 @@ async def _run_child_background(
         _notify_child_event(
             {"kind": "failed", "node_type": node_type, "error": f"{type(e).__name__}: {e}"}
         )
+        return
+
+    if research_isolation.active(parent_state) and _unknown_effect(out):
+        _hold_background(parent_state, exec_kwargs.get("parent_dispatch_id"))
         return
 
     summary = {"run_id": out.get("child_run_id"), "status": out.get("child_status"),
@@ -2062,18 +2153,34 @@ async def _run_child_background(
         )
         return
 
-    _report_background_done(parent_state, node_type, summary, out)
+    _report_background_done(parent_state, node_type, summary, out,
+                            dispatch_id=exec_kwargs.get("parent_dispatch_id"))
 
 
-def _report_background_done(parent_state: State, node_type: str, summary: dict, out: dict) -> None:
+def _hold_background(parent_state, dispatch_id):
     from core import child_dispatch
-    child_dispatch.release_background(parent_state, summary.get("run_id"))
+    if not research_isolation.active(parent_state):
+        child_dispatch.mark_unconfirmed(parent_state, dispatch_id)
+        _inject_to_parent(parent_state, "原后台任务的动作结果尚未确认；框架保留原任务，允许只读核查。",
+                          "background_child")
+        return
+    if not (getattr(parent_state, "_child_dispatches", {}).get(dispatch_id) or {}).get("unconfirmed"):
+        _inject_to_parent(parent_state, f"后台派单 {dispatch_id} 的动作结果尚未确认，保留原任务核查，不要重复提交。",
+                          "background_child")
+    child_dispatch.mark_unconfirmed(parent_state, dispatch_id)
+
+
+def _report_background_done(parent_state: State, node_type: str, summary: dict, out: dict, *,
+                            dispatch_id: str | None = None) -> None:
+    from core import child_dispatch
     run_id = summary.get("run_id", "?")
     status = summary.get("status", "?")
     # 服务结果到货即销账（与 run_node 里的 service_result_pending 成对）。
     _pending = parent_state.hook_state.get("pending_service_results")
     if isinstance(_pending, list):
-        _left = [e for e in _pending if not (isinstance(e, dict) and e.get("node_type") == node_type)]
+        # Independent assignments may be using the same service at the same time.
+        _left = [e for e in _pending if not (isinstance(e, dict) and e.get("node_type") == node_type
+                                            and e.get("dispatch_id") in (None, dispatch_id))]
         if len(_left) != len(_pending):
             parent_state.hook_state["pending_service_results"] = _left
             parent_state.append_transcript(
@@ -2115,6 +2222,8 @@ def _report_background_done(parent_state: State, node_type: str, summary: dict, 
            if isinstance(out.get("task_proposals"), dict) else ""),
         "background_child",
     )
+    # Persist the receipt and updated service list with the handle release.
+    child_dispatch.release_background(parent_state, summary.get("run_id"), dispatch_id=dispatch_id)
     _notify_child_event(
         {
             "kind": "completed",
@@ -2134,6 +2243,18 @@ def _report_background_done(parent_state: State, node_type: str, summary: dict, 
     )
 
 
+def isolate_paused_background(ctx, *, continuation=None) -> bool:
+    """Return a consumed question to its background owner without completing the work."""
+    from core.pause import unregister_active
+    cont = continuation or _BG_PAUSED_CONTINUATIONS.get(ctx.run_id)
+    if not cont or not research_isolation.active(cont["parent_state"]):
+        return False
+    _hold_background(cont["parent_state"], cont.get("dispatch_id") or ctx.state.parent_dispatch_id)
+    _BG_PAUSED_CONTINUATIONS.pop(ctx.run_id, None)
+    unregister_active(ctx.run_id, status="interrupted")
+    return True
+
+
 async def resume_background_paused(ctx, answer: str) -> None:
     """chat.py /answer 入口：resume 一个 pause 中的后台 child 并走完收尾。
 
@@ -2147,6 +2268,8 @@ async def resume_background_paused(ctx, answer: str) -> None:
     try:
         result = await resume_loop(ctx, answer)
     except Exception as e:
+        if isinstance(e, UnconfirmedToolOutcome) and isolate_paused_background(ctx, continuation=cont):
+            return
         _notify_child_event(
             {
                 "kind": "failed",
@@ -2174,7 +2297,12 @@ async def resume_background_paused(ctx, answer: str) -> None:
             )
         return
 
-    summary = await finalize_run(ctx.state, ctx.harness, result, ctx.llm, depth=ctx.state.depth)
+    try:
+        summary = await finalize_run(ctx.state, ctx.harness, result, ctx.llm, depth=ctx.state.depth)
+    except UnconfirmedToolOutcome:
+        if isolate_paused_background(ctx, continuation=cont):
+            return
+        raise
     if cont:
         out = _finish_child(
             cont["parent_state"],
@@ -2186,7 +2314,8 @@ async def resume_background_paused(ctx, answer: str) -> None:
             task_id=cont.get("task_id"),
             dispatch_id=ctx.state.parent_dispatch_id,
         )
-        _report_background_done(cont["parent_state"], cont["node_type"], summary, out)
+        _report_background_done(cont["parent_state"], cont["node_type"], summary, out,
+                                dispatch_id=ctx.state.parent_dispatch_id)
     else:
         _notify_child_event(
             {
@@ -2210,7 +2339,8 @@ def finish_background_continuation(run_id: str, summary: dict, *, continuation=N
         cont["child_harness"], cont["autoresolved_note"], task_id=cont.get("task_id"),
         dispatch_id=cont.get("dispatch_id") or summary.get("parent_dispatch_id"),
     )
-    _report_background_done(cont["parent_state"], cont["node_type"], summary, out)
+    _report_background_done(cont["parent_state"], cont["node_type"], summary, out,
+                            dispatch_id=cont.get("dispatch_id") or summary.get("parent_dispatch_id"))
     return True
 
 
@@ -2453,7 +2583,9 @@ def _finish_child(
     # All return paths (foreground, resumed and background) use the same
     # launch record. A direct call with no host checkpoint cannot grant follow-up.
     study_goal_digest = None
-    if state.node_type == "_orchestrator" and node_type in {"experiment", "_reviewer", "writing", "analysis"} and dispatch_id:
+    launch = {}
+    if (state.node_type == "_orchestrator" and dispatch_id and
+            node_type in {"analysis", "writing", "_reviewer", "literature", "derivation", "experiment", "observation"}):
         records = (child_dispatch.checkpoint(state) or {}).get("child_dispatches", {})
         launch = records.get(dispatch_id) or {}
         study_goal_digest = launch.get("study_goal_digest")
@@ -2648,9 +2780,10 @@ def _finish_child(
     child_status = summary.get("status")
     outcome_record = summary.get("node_task_outcome")
     task_outcome = outcome_record.get("outcome") if isinstance(outcome_record, dict) else None
-    if task_id and child_status == "completed" and task_outcome not in {
+    task_complete = child_status == "completed" and task_outcome not in {
         "partial", "failed", "blocked", "cancelled"
-    }:
+    }
+    if task_id and task_complete:
         try:
             from shared.tools.library.tasks import _get_task_list
             tasks = _get_task_list(state)
@@ -2856,13 +2989,39 @@ def _finish_child(
         out["task_id"] = task_id
     if autoresolved_note:
         out["framework_autoresolved_inputs"] = autoresolved_note
+    if (state.node_type == "_orchestrator" and node_type in {"derivation", "experiment", "observation"}
+            and out.get("failure_subcategory") == "zero_output_truncation"):
+        out["research_followup"] = (
+            "模型用尽输出额度，没有交付结论。这不代表科学问题无解。先查已有产物与作业，"
+            "将未解问题拆成一个可核验的子问题，先保存中间公式、检验或原始数据，"
+            "再用下一步验证。勿原样重复整项任务，勿把缺口当作写作局限跳过。"
+        )
     if state.node_type == "_orchestrator" and dispatch_id:
+        from core.continuous_research import dispatch_stage, enabled, note_child
         from core.research_followup import consider, note_comparison
+        if enabled(state) and (node_type in {"analysis", "writing"} or out.get("study_comparison_result")):
+            state.hook_state["_research_iteration_epoch"] = state.hook_state.get("_research_iteration_epoch", 0) + 1
         note_comparison(state, out)
+        next_step = ""
+        if task_complete and node_type in {"literature", "derivation", "experiment", "observation"}:
+            next_step = note_child(state, launch, out)
         if (study_goal_digest and node_type in {"analysis", "writing"}
+                and launch.get("replan_stage") == dispatch_stage(state)
                 and launch.get("execution", {}).get("human_intake_ref") == state.hook_state.get("human_intake_ref")):
             from core.study_feedback import available_goal_digest
             if study_goal_digest == available_goal_digest(state):
+                from core.research_iteration import note_delivery
+                note_delivery(state, out, study_goal_digest)
+                if node_type == "analysis":
+                    from core.manuscript_evidence import invalidate_review, record_review
+                    if not task_complete and launch.get("replan_stage"):
+                        invalidate_review(state)
+                    else:
+                        if "issue_review_epoch" in launch:
+                            from core.issue_review import note_assessment
+                            note_assessment(state, launch, out)
+                        record_review(state, launch, out, study_goal_digest)
+                        next_step = note_child(state, launch, out)
                 handback = bool(launch.get("assessment_subject"))
                 advice = consider(state, out, node_inputs or {}, handback=handback)
                 assessment = out.get("returned_assessment") or {}
@@ -2873,6 +3032,8 @@ def _finish_child(
                               + ("\n" + advice if advice else ""))
                 if advice:
                     out["research_followup"] = advice
+        if next_step:
+            out["research_followup"] = next_step + "\n" + out.get("research_followup", "")
     child_dispatch.finished(state, dispatch_id, out)
     return out
 
@@ -3207,6 +3368,8 @@ def _compact_run_node_result(content: str) -> str:
     except (TypeError, ValueError):
         head = (content or "")[:400]
         return f"[压缩的 run_node 结果 —— 非 JSON，前 400 字符] {head}"
+    if _unknown_effect(d):
+        return content  # This remains a live dispatch receipt in the parent exchange.
     keep: dict = {}
     for k in _HANDOFF_FIELDS:
         if d.get(k) not in (None, "", []):
@@ -3351,14 +3514,25 @@ async def _resume_child_dispatch(state, record):
                  "parent_state": state, "llm": LLMClient()}
     summary = None
     run_id = record.get("child_run_id")
+    if research_isolation.active(state) and record.get("unconfirmed") and not run_id:
+        return _unknown_child(state, record["node_type"], record["dispatch_id"])
     try:
         if run_id:
             execution["resume_run_id"] = run_id
             while run_has_live_executor(run_id) and get_paused_run(run_id) is None:
                 if closing(state):
                     raise ResearchTimeExpired()
+                if research_isolation.active(state):
+                    # The original process still owns this dispatch. Recheck on
+                    # the next turn without keeping the coordinator on this await.
+                    return _unknown_child(state, record["node_type"], record["dispatch_id"], run_id=run_id)
                 await job_wait.cancellable(state, asyncio.sleep(0.1))
-            _, summary = child_dispatch.child_facts(state, record)
+            try:
+                _, summary = child_dispatch.child_facts(state, record)
+            except (OSError, ValueError) as exc:
+                if not research_isolation.active(state):
+                    raise
+                raise child_dispatch.ChildReceiptUnavailable(str(exc)) from exc
             paused = get_paused_run(run_id)
             if paused is not None:
                 summary = {"run_id": run_id, "status": "paused", "paused_run_id": run_id,
@@ -3377,6 +3551,9 @@ async def _resume_child_dispatch(state, record):
             "child_continuation_unavailable", child_run_id=run_id,
             dispatch_id=record["dispatch_id"], reason=str(exc),
         )
+        if research_isolation.active(state):
+            return dict(_unknown_child(state, record["node_type"], record["dispatch_id"], run_id=run_id),
+                        error_code="child_continuation_unavailable", physical_outcome="unconfirmed", error=str(exc))
         _task_block_best_effort(state, record.get("task_id"), str(exc))
         return {
             "status": "error", "error_code": "child_continuation_unavailable",
@@ -3387,11 +3564,23 @@ async def _resume_child_dispatch(state, record):
         }
 
 
+def _missing_held_dispatch(saved, call_id):
+    """A lost slot, even a completed sibling, is not a never-started job."""
+    held = ((saved or {}).get("research_holds") or {}).get(call_id)
+    if held is None:
+        return False
+    known = {key for key, row in saved.get("child_dispatches", {}).items()
+             if row.get("call_id") == call_id and row.get("dispatch_id") == key}
+    return not known or not known.issuperset(held.get("dispatch_ids") or ())
+
+
 async def _recover_run_node(arguments, *, state, tool_call_id):
     from core import child_dispatch
 
+    saved = child_dispatch.checkpoint(state)
+    if _missing_held_dispatch(saved, tool_call_id):
+        return None
     if "_resume_dispatch_id" in arguments:
-        saved = child_dispatch.checkpoint(state)
         record = (saved or {}).get("child_dispatches", {}).get(arguments["_resume_dispatch_id"])
         if record is None or record.get("call_id") != tool_call_id:
             return None
@@ -3399,7 +3588,6 @@ async def _recover_run_node(arguments, *, state, tool_call_id):
     else:
         records = None
     if "_dispatch_id" in arguments:
-        saved = child_dispatch.checkpoint(state)
         record = (saved or {}).get("child_dispatches", {}).get(arguments["_dispatch_id"])
         if record is None or record.get("call_id") != tool_call_id:
             return None
@@ -3408,7 +3596,6 @@ async def _recover_run_node(arguments, *, state, tool_call_id):
     if records is None:
         records = child_dispatch.load(state, tool_call_id)
     if not records:
-        saved = child_dispatch.checkpoint(state)
         if saved and "child_dispatches" in saved:
             return True  # no child was accepted before this new-format checkpoint
         records = _import_child_dispatch(arguments, state, tool_call_id)
@@ -3467,7 +3654,7 @@ _DELEGATED_INPUTS_SCHEMA = {
     "description": "Optional node-specific fields alongside the task or an existing file.",
     "properties": {
         "reconsider_direction": {"type": "boolean", "description": (
-            "For Analysis: compare research directions for open topic selection or a change of course. "
+            "For Analysis: compare research directions or reassess the contribution and evidence before drafting a research manuscript. "
             "A plain task is enough for a study design or a specific analysis.")},
         "return_artifact": {"type": "string", "description": "Select scientific_assessment when Analysis should deliver a versioned report of its findings."},
         "brief_source": {"type": "string", "enum": ["session_request"], "description": "Pass the human's original question to Analysis when that question is the assigned report."},
@@ -3484,6 +3671,10 @@ _DELEGATED_INPUTS_SCHEMA = {
                           "version": {"type": "integer"}, "content_hash": {"type": "string"}}, "required": ["artifact_id"]},
                           "question_ids": {"type": "array", "items": {"type": "string"},
                                            "minItems": 1, "maxItems": 128},
+                          "issue_ids": {"type": "array", "items": {"type": "string"},
+                                        "minItems": 1, "maxItems": 128,
+                                        "description": "Continuous research only. Optionally link the exact open "
+                                        "questions this comparison addresses by research issue ID before dispatch."},
                           "decision_rule": {"type": "string"}, "scope_limit": {"type": "string"}},
             "required": ["source", "decision_rule", "scope_limit"]},
         "scientific_assessment_refs": {"type": "array",
@@ -3503,6 +3694,8 @@ _DELEGATED_INPUTS_SCHEMA = {
                 "Writing revisions. Give locations, source pointers and checks to the same author. "
                 "Include literal before/after only if established."),
             "items": {"type": "object", "properties": {
+                "concern_ids": {"type": "array", "items": {"type": "string"},
+                                "description": "Original concern IDs addressed by this group."},
                 "location": {"type": "string",
                              "description": "Section, claim, table or concern ID."},
                 "check": {"type": "string",
@@ -3569,7 +3762,7 @@ register_tool(
         interrupted_recovery=_recover_run_node,
         result_compactor=_compact_run_node_result,
         result_view=HandoffView(
-            fields=(*_HANDOFF_FIELDS, "current_delivery", "post_node_review", "outcome",
+            fields=(*_HANDOFF_FIELDS, "current_delivery", "post_node_review", "outcome", "dispatch_id",
                     "do_not_resubmit", "error_code", "error", "final_text_preview"),
             priority_paths=(
                 "/research_followup", "/returned_assessment/artifact_id", "/returned_assessment/reassesses_project_replan",
@@ -3659,8 +3852,14 @@ async def _run_nodes_parallel(
     if getattr(state, "project_worktree", None) is not None:
         cap = 1  # One real Git mutation lane; retain every job without a resend.
     sem = asyncio.Semaphore(cap)
+    isolate = research_isolation.active(state)
+    records = {}
+    if getattr(state, "_recovering_child_call", None):
+        records = {r.get("slot"): r for r in _.get("_recovery_records", [])}
+    uncertain = False
 
     async def _one(job: dict, idx: int) -> dict:
+        nonlocal uncertain
         async with sem:
             if not isinstance(job, dict) or "node_type" not in job:
                 return {
@@ -3671,42 +3870,67 @@ async def _run_nodes_parallel(
             if "assessment_ref" in job:
                 return {"status": "error", "error_code": "invalid_assessment_dispatch", "child_started": False,
                         "job_index": idx, "error": "Select an assessment via run_node, not a parallel job."}
+            prior = records.get(idx)
             try:
-                prior = next((record for record in _.get("_recovery_records", [])
-                              if record.get("slot") == idx), None)
-                if prior is not None:
-                    return {"job_index": idx, **(await _resume_child_dispatch(state, prior))}
-                return {
-                    "job_index": idx,
-                    **(
-                        await _run_node_tool(
-                            state,
-                            **{key: job[key] for key in _ASSIGNMENT_FIELDS if key in job},
-                            _call_slot=idx,
-                            background=job.get("background") is True and job["node_type"] == "_curator",
-                            curate_artifact_ids=job.get("curate_artifact_ids"),
-                            node_inputs=job.get("node_inputs") or {},
-                            node_inputs_file=job.get("node_inputs_file"),
-                            forward_artifact_ids=job.get("forward_artifact_ids") or [],
-                            # 并行派发也要带任务身份（#1080 第 3 条）：漏传的话
-                            # 同一批并行子 run 会各自去扫项目现状认领自己该做什么，
-                            # 而那正是串行路径刚堵上的洞。serial 与 parallel 语义
-                            # 必须一致（#1097 验收 1）。
-                            task_instance_uuid=job.get("task_instance_uuid"),
-                            task_contract_digest=job.get("task_contract_digest"),
-                            # 只读约束同理（#973）：并行与串行同一语义。
-                            read_only=bool(job.get("read_only")),
-                            read_only_note=str(job.get("read_only_note") or ""),
-                            task_constraints=job.get("task_constraints"),
-                        )
-                    ),
-                }
+                if isolate and prior and prior.get("finished"):
+                    # The original sibling's native receipt was committed before
+                    # another slot suspended. Do not re-run even its post-flow.
+                    result = prior["finished"]
+                elif isolate and prior and prior.get("unconfirmed") and not prior.get("child_run_id"):
+                    result = _unknown_child(state, prior["node_type"], prior["dispatch_id"])
+                elif isolate and (not prior or not prior.get("child_run_id")) and (
+                        uncertain or research_isolation.blocked(state, "run_node", job)):
+                    result = _deferred_child()
+                elif isolate and prior and prior.get("background"):
+                    _resume_background_dispatch(state, prior)
+                    result = {"status": "started_background", "child_run_id": prior.get("child_run_id")}
+                elif prior is not None:
+                    result = await _resume_child_dispatch(state, prior)
+                else:
+                    result = await _run_node_tool(
+                        state,
+                        **{key: job[key] for key in _ASSIGNMENT_FIELDS if key in job},
+                        _call_slot=idx,
+                        background=job.get("background") is True and job["node_type"] == "_curator",
+                        curate_artifact_ids=job.get("curate_artifact_ids"),
+                        node_inputs=job.get("node_inputs") or {},
+                        node_inputs_file=job.get("node_inputs_file"),
+                        forward_artifact_ids=job.get("forward_artifact_ids") or [],
+                        # 并行派发也要带任务身份（#1080 第 3 条）：漏传的话
+                        # 同一批并行子 run 会各自去扫项目现状认领自己该做什么，
+                        # 而那正是串行路径刚堵上的洞。serial 与 parallel 语义
+                        # 必须一致（#1097 验收 1）。
+                        task_instance_uuid=job.get("task_instance_uuid"),
+                        task_contract_digest=job.get("task_contract_digest"),
+                        # 只读约束同理（#973）：并行与串行同一语义。
+                        read_only=bool(job.get("read_only")),
+                        read_only_note=str(job.get("read_only_note") or ""),
+                        task_constraints=job.get("task_constraints"),
+                    )
             except Exception as e:
-                return {
-                    "status": "error",
-                    "error": f"job[{idx}] 异常：{type(e).__name__}: {e}",
-                    "job_index": idx,
-                }
+                if not isolate or not isinstance(e, UnconfirmedToolOutcome):
+                    return {
+                        "status": "error",
+                        "error": f"job[{idx}] 异常：{type(e).__name__}: {e}",
+                        "job_index": idx,
+                    }
+                # A typed owner can raise before the child returns a receipt.
+                current = state.hook_state.get("_current_tool_call_id_being_executed")
+                record = prior or next((r for r in getattr(state, "_child_dispatches", {}).values()
+                                        if r.get("slot") == idx and r.get("call_id") == current), {})
+                result = _unknown_child(state, job["node_type"], record.get("dispatch_id"),
+                                        run_id=record.get("child_run_id"))
+            if isolate and _unknown_effect(result):
+                # Publish before releasing the semaphore. Already-running siblings
+                # keep ownership; waiting slots must not start behind their back.
+                uncertain = True
+                # The child may already have detached. Guard the remaining
+                # running siblings until the parent records the batch's scopes.
+                if current := state.hook_state.get("_current_tool_call_id_being_executed"):
+                    state.hook_state.setdefault("_unconfirmed_tool_calls", {})[current] = "run_nodes_parallel"
+                result = dict(result, outcome="unknown",
+                              dispatch_id=result.get("dispatch_id") or (prior or {}).get("dispatch_id"))
+            return {"job_index": idx, **result}
 
     state.append_transcript(
         "subagent_parallel_start",
@@ -3720,7 +3944,15 @@ async def _run_nodes_parallel(
     ordered = sorted(enumerate(jobs), key=lambda pair: not (
         isinstance(pair[1], dict) and pair[1].get("node_type") == "_curator"
         and pair[1].get("background") is True))
-    results = await asyncio.gather(*(_one(job, idx) for idx, job in ordered))
+    results = []
+    if isolate and records:
+        # Reconcile bound children first. A not-yet-started slot must not race a
+        # sibling's still-unknown action on worker restart.
+        bound = {idx for idx, record in records.items()
+                 if record.get("child_run_id") or record.get("finished") or record.get("unconfirmed")}
+        results.extend(await asyncio.gather(*(_one(job, idx) for idx, job in ordered if idx in bound)))
+        ordered = [(idx, job) for idx, job in ordered if idx not in bound]
+    results.extend(await asyncio.gather(*(_one(job, idx) for idx, job in ordered)))
     results.sort(key=lambda result: result["job_index"])
 
     state.append_transcript(
@@ -3749,8 +3981,16 @@ async def _run_nodes_parallel(
         "paused": len(paused_jobs),
         "failures": sum(
             1 for r in results if r.get("status") not in ("success", "completed", "pause", "skipped", "queued")
+            and not (isolate and (_unknown_effect(r) or r.get("status") == "deferred"))
         ),
     }
+    if isolate and results and all(r.get("status") == "deferred" for r in results):
+        out.update(_deferred_child())
+    if uncertain:
+        unresolved = [r for r in results if _unknown_effect(r)]
+        out.update(status="interrupted", outcome="unknown", do_not_resubmit=True,
+                   dispatch_id=unresolved[0]["dispatch_id"],
+                   unknown_dispatch_ids=[r["dispatch_id"] for r in unresolved])
     if paused_jobs:
         out["paused_jobs"] = paused_jobs
         out["note"] = (
@@ -3768,6 +4008,8 @@ async def _recover_run_nodes_parallel(arguments, *, state, tool_call_id):
     saved = child_dispatch.checkpoint(state)
     if not saved or "child_dispatches" not in saved:
         return None  # legacy parallel intents do not identify their accepted slots
+    if _missing_held_dispatch(saved, tool_call_id):
+        return None
     records = child_dispatch.load(state, tool_call_id)
     old = state.hook_state.get("_current_tool_call_id_being_executed")
     previous_recovery = getattr(state, "_recovering_child_call", None)

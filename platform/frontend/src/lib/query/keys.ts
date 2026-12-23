@@ -32,6 +32,8 @@ export const qk = {
   run: (runId: string) => ["run", runId] as const,
   runEvents: (sessionId: string, runId: string) =>
     ["run", runId, "events", sessionId] as const,
+  runEventFailure: (sessionId: string, runId: string) =>
+    ["run", runId, "last-event-read-failure", sessionId] as const,
   visibleRuns: (limit = 4) => ["runs", "visible", limit] as const,
 
   // Canonical project Sessions + Revision staging

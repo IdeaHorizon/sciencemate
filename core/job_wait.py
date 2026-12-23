@@ -7,12 +7,13 @@ before asking the model to act again. Submission is deliberately not a wait.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 from asyncio import sleep
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 
 from core.cancellation import RunCancelled, signal_for
 
@@ -140,13 +141,71 @@ async def cancellable(state, awaitable):
     return await run(awaitable, state=state, where="job_wait")
 
 
+# Give control back without cancelling or duplicating a job. Local commands
+# and completion owners separately retain their own native handles.
+_RESEARCH_OBSERVATION_S = 120.0
+_RESEARCH_QUERY_S = 15.0
+
+
+async def read_observation(state, read, *, identity=None):
+    """Bound a single read, including the very first probe before registration.
+
+    No launcher, cancellation or file write may pass through this timeout.
+    """
+    from core.research_isolation import active
+    if not active(state):
+        return await read
+    try:
+        async with asyncio.timeout(_RESEARCH_QUERY_S):
+            return await cancellable(state, read)
+    except TimeoutError:
+        if identity is None:
+            raise
+        return dict(status="error", error="Job observation timed out", **identity,
+                    wait_outcome="connection_unconfirmed", do_not_resubmit=True,
+                    safe_to_retry=False, retryable=False,
+                    research_followup="尚未取得原作业状态。保留原编号，推进独立检验后再查，不重投。")
+
+
+def _recent(state, job, *, record=False):
+    """A second wait on a recently observed job needs a fresh read, not another sleep."""
+    from core.research_isolation import root
+
+    history = root(state).hook_state.setdefault("_recent_job_observations", {})
+    key = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()
+    now = time()
+    recent = key in history and 0 <= now - history[key] < _RESEARCH_OBSERVATION_S
+    if record or recent:
+        history.pop(key, None)
+        history[key] = now
+        while len(history) > 64:
+            del history[next(iter(history))]
+    return recent
+
+
+def _research_job(state, observation):
+    if not isinstance(observation, dict) or observation.get("status") != "success":
+        return None
+    from core.continuous_research import enabled
+    execution = getattr(state, "execution", None)
+    while execution is not None and execution.parent is not None:
+        execution = execution.parent
+    owner = getattr(execution, "owner_state", None) or state
+    if not getattr(owner, "hook_state", {}).get("continuous_loop") or not enabled(owner):
+        return None
+    selected = load(state)
+    if (selected and not selected.get("finished")
+            and selected["tool"] in {"remote_job", "wait_for_external_job"}):
+        return selected["identity"]
+
+
 async def poll(
     state, observe, done, *, interval=None, steady_interval=None, max_wait_s=None, initial=None
 ):
     """Wait on adapter facts; elapsed time consumes no AgentLoop rounds.
 
-    An explicit observation budget may return an active checkpoint. By default
-    the harness waits until terminal facts or a diagnostic condition arrives.
+    An explicit observation budget or a continuous research check-in can
+    return an active job. Neither terminates the external computation.
     Cancellation interrupts both sleeping and an outstanding status query.
     """
     from core.research_deadline import ResearchTimeExpired, closing, wall_window
@@ -157,7 +216,19 @@ async def poll(
         async with wall_window(state):
             if result is None:
                 result = await cancellable(state, observe())
-            while not done(result) and (deadline is None or monotonic() < deadline):
+            job = None
+            while not done(result):
+                if job is None and (job := _research_job(state, result)):
+                    check_in = monotonic() + (0 if _recent(state, job) else _RESEARCH_OBSERVATION_S)
+                    deadline = min(check_in, deadline) if deadline is not None else check_in
+                if deadline is not None and monotonic() >= deadline:
+                    if job and result.get("status") == "success":
+                        _recent(state, job, record=True)
+                        state.append_transcript("research_job_still_running", job_id=job["job_id"])
+                        return {**result, "wait_outcome": "wait_elapsed_running",
+                                "research_followup": "作业仍在运行。保留原作业编号，先做独立检验或推导，"
+                                                     "稍后用原编号复查，勿重复提交。"}
+                    break
                 ceiling = steady_interval if steady_interval is not None else _POLL_BACKOFF[-1]
                 gap = interval if interval is not None else min(
                     _POLL_BACKOFF[attempt] if attempt < len(_POLL_BACKOFF) else ceiling, ceiling)
@@ -209,8 +280,13 @@ async def resume(state, messages, *, turn: int) -> None:
         from core.agent_loop import _inject_notice, _persist_messages_checkpoint
 
         if value["tool"] == "run_bash":
-            from core.managed_command import observe
-            result = explain_interruption(await observe(state, value["identity"]))
+            from core import managed_command, research_isolation
+            if research_isolation.active(state):
+                result = await managed_command.check_original(state, value["identity"], call_id)
+                if result is None:
+                    result = explain_interruption(managed_command._unknown(state, value["identity"]["name"]))
+            else:
+                result = explain_interruption(await managed_command.observe(state, value["identity"]))
         else:
             result = await tool_registry.execute(value["tool"], state, **value["arguments"])
         if call_id and call_id in unresolved:
@@ -220,19 +296,10 @@ async def resume(state, messages, *, turn: int) -> None:
                                 content=json.dumps(result, ensure_ascii=False))
             # Replace the protocol repair placeholder, or close the actual saved
             # assistant call. This is the original result identity, not a new call.
-            index = next((i for i, m in enumerate(messages)
-                          if m.role == "tool" and m.tool_call_id == call_id), None)
-            updated = list(messages)
-            if index is None:
-                index = next(i + 1 for i, m in enumerate(messages)
-                             if any(c.get("id") == call_id for c in (m.tool_calls or [])))
-                while index < len(messages) and messages[index].role == "tool":
-                    index += 1
-                updated.insert(index, actual)
-            else:
-                updated[index] = actual
-            from core.conversation_store import render_context_change
+            from core.conversation_store import _place_tool_receipt, render_context_change
 
+            updated = list(messages)
+            _place_tool_receipt(updated, actual)
             render_context_change(state, messages, updated, turn=turn, source="job_wait_resumed")
         else:
             _inject_notice(

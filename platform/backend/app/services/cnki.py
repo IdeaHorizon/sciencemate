@@ -80,6 +80,8 @@ async def job_view(db, job: CnkiJob, *, papers=False, page_size: int | None = No
               "page": (job.checkpoint or {}).get("page", 1), "total": (job.checkpoint or {}).get("total", 0),
               "detail": (job.last_report or {}).get("detail", ""), "last_completed_at": job.last_completed_at,
               "error_code": (job.last_report or {}).get("code"),
+              "http_status": (job.last_report or {}).get("http_status"),
+              "endpoint": (job.last_report or {}).get("endpoint"),
               "executor": (job.checkpoint or {}).get("executor", "server"),
               "document_kind": (job.checkpoint or {}).get("document_kind")}
     # Existing installations stored the denial only in the human-readable
@@ -88,7 +90,8 @@ async def job_view(db, job: CnkiJob, *, papers=False, page_size: int | None = No
             and result["executor"] == "server" and "HTTP 403" in result["detail"]):
         result["error_code"] = "access_denied"
     if (job.checkpoint or {}).get("reset_session"):
-        result.update(detail="正在恢复知网采集会话，完成后继续本次检索并更新结果", error_code=None)
+        result.update(detail="正在恢复知网采集会话，完成后继续本次检索并更新结果",
+                      error_code=None, http_status=None, endpoint=None)
     if papers:
         statement = select(CnkiPaper).join(CnkiJobPaper, CnkiJobPaper.paper_id == CnkiPaper.id).where(
             CnkiJobPaper.job_id == job.id, CnkiPaper.user_id == job.user_id)
@@ -235,7 +238,8 @@ async def request_session_reset(db, user_id, job_ids, *, lang="zh", automatic=Fa
         trigger = selected[0]
         search_id = (trigger.checkpoint or {}).get("search_id")
         if (not search_id or trigger.recurring or (trigger.checkpoint or {}).get("auto_recovery_used")
-                or (trigger.last_report or {}).get("code") not in {"access_denied", "session_paused"}):
+                or (trigger.last_report or {}).get("code") != "access_denied"
+                or (trigger.last_report or {}).get("http_status") != 403):
             return None
         # Never replace a session which is waiting for a person to verify it.
         if any(job.enabled and job_state(job) == "waiting_for_verification" for job in jobs):

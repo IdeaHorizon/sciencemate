@@ -2196,12 +2196,26 @@ def _inspect_delivered_dataset(
             }
     if not isinstance(record, dict) or record.get("type") != "dataset":
         return {"status": "error", "error": "dataset_artifact_id must identify dataset"}
-    checked = inspect_dataset_package(record, required_assets=spec["required_assets"])
-    # Verify typed data_handoff.v1 receipt when the dispatch issued an envelope (#1189).
-    receipt_obj = delivery.get("data_dispatch_receipt") if isinstance(delivery, dict) else None
+    checked = _inspect_data_package(record, spec["required_assets"], receipt)
+    passed = checked["passed"]
+    result = {"status": "success" if passed else "error", "dataset_artifact_id": dataset_artifact_id,
+              "spec_id": spec_id, **checked}
+    return result
+
+
+def _inspect_data_package(
+    record: dict[str, Any], required_assets: list[dict[str, Any]],
+    receipt_obj: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Share receipt checks between whole-package consumption and partial reuse."""
+    checked = inspect_dataset_package(record, required_assets=required_assets)
+    # The dispatch and delivery format determine whether a receipt is owed.
+    # A damaged echo cannot opt out. Legacy directory packages predate v1.
     envelope = receipt_obj.get("handoff_envelope") if isinstance(receipt_obj, dict) else None
     handoff_echo = checked.get("data_handoff")
-    if isinstance(envelope, dict) and isinstance(handoff_echo, dict):
+    if isinstance(envelope, dict) and (
+        checked.get("inspection_kind") == "data_file_identity" or isinstance(handoff_echo, dict)
+    ):
         from shared.lib.data_handoff_contract import verify_delivery_receipt
 
         handoff_errors = verify_delivery_receipt(
@@ -2212,10 +2226,17 @@ def _inspect_delivered_dataset(
         if handoff_errors:
             checked["passed"] = False
             checked["handoff_errors"] = handoff_errors
-    passed = checked["passed"]
-    result = {"status": "success" if passed else "error", "dataset_artifact_id": dataset_artifact_id,
-              "spec_id": spec_id, **checked}
-    return result
+            # A partial delivery need not satisfy the whole request. Only those
+            # two materialization shortfalls are compatible with reusing bytes.
+            if any(not (error == "data_handoff_does_not_satisfy_formal_spec"
+                        or error.startswith("data_handoff_not_materialized:"))
+                   for error in handoff_errors):
+                checked["conflicting_requested_assets"] = sorted(
+                    set(checked.get("conflicting_requested_assets", []))
+                    | set(checked.get("file_bindings", {}))
+                )
+                checked["file_bindings"] = {}
+    return checked
 
 
 async def _verify_dataset_consumption(state: Any, dataset_artifact_id: str, spec_id: str, **_: Any) -> dict[str, Any]:
@@ -2448,12 +2469,12 @@ def _read_child_run_artifact(
 #: （另写一句就是又开一份会各自演化的抄件）。
 DATA_RECOVERABLE_OUTCOMES: dict[str, str] = {
     "needs_input": (
-        "补齐 data 点名缺的输入值，用**同一个 spec_id** 重新 "
-        "dispatch_data_request(spec_id=<同一个 spec_id>, user_note=...)；不要改写 data 已锁定的请求"
+        "核对已有文件和方法，在原请求内补齐缺失值。仅在条件已改变、没有待验数据包且仍需 Data 时，"
+        "用同一个 spec_id 重新 dispatch_data_request，不改写已锁定的请求。"
     ),
     "externally_blocked": (
-        "补齐 data 点名缺的运行环境/工具（这是 experiment 的职责：data 不再自己"
-        "装包或建工具链），然后用**同一个 spec_id** 重新 dispatch_data_request(spec_id=<同一个 spec_id>, user_note=...)"
+        "核对方法和文件，确认受阻原因。缺运行环境或工具时按权限准备，数据入口失败时查同源渠道。"
+        "只补缺项，条件改变后如仍需 Data 且没有待验数据包，再用同一个 spec_id 重新 dispatch_data_request。"
     ),
 }
 
@@ -2501,6 +2522,21 @@ def _acquisition_attempt_evidence(payload: Any) -> list[dict[str, Any]]:
                 found.append({"container": container, "source": source,
                               "failure": failure, "entry": entry})
     return found
+
+
+def _data_report_status(payload: dict[str, Any]) -> str:
+    """Use the same status for outcome recording and retry eligibility."""
+    status = str(payload.get("status") or "").strip()
+    if status or payload.get("record") != "data_file_delivery":
+        return status
+    kind = payload.get("delivery_kind")
+    if kind in DATA_RECOVERABLE_OUTCOMES or kind == "fatal":
+        return kind
+    if kind in {"partial_dataset", "schema_only", "acquisition_plan"} or (
+        payload.get("task_outcome") in {"partial", "failed"}
+    ):
+        return "recoverable_blocked"
+    return ""
 
 
 def _data_outcome_detail(report_payload: dict[str, Any]) -> dict[str, Any]:
@@ -2652,12 +2688,59 @@ def _direct_child_terminal_dataset_ids(state: Any, child_run_id: str) -> list[st
     return matches
 
 
-def _describe_data_handoff(state: Any, child_run_id: str,
+def _collect_data_bytes(checked: dict[str, Any], verified: dict[str, set[str]]) -> None:
+    """Collect only unambiguous bindings to bytes actually read during this inspection."""
+    usable = {row["path"]: row["actual_sha256"] for row in checked.get("files", [])
+              if row.get("hash_matches")}
+    for name, path in checked.get("file_bindings", {}).items():
+        if path in usable:
+            verified.setdefault(name, set()).add(usable[path])
+
+
+def _recovery_groups(
+    assets: list[dict[str, Any]], verified: dict[str, set[str]],
+    conflicts: set[str], can_complete: bool,
+) -> dict[str, list[str]]:
+    """Ephemeral planning hints, never an admission decision or a second ledger."""
+    groups: dict[str, list[str]] = {}
+    for asset in assets:
+        name = asset["name"]
+        ref = asset.get("acquisition_reference") or {}
+        hashes = verified.get(name, set())
+        if asset.get("materialization_owner") == "external_user":
+            key = "external_user"
+        elif name in conflicts or len(hashes) > 1:
+            key = "review_conflict"
+        elif not can_complete:
+            key = "data_required"
+        elif ref.get("expected_sha256"):
+            key = "retain" if hashes else "pinned_sha256"
+        elif ref.get("expected_revision"):
+            key = "needs_revision_evidence"
+        elif ref.get("source_locator"):
+            key = "needs_exact_source"
+        else:
+            key = "retain" if hashes else "needs_provenance"
+        groups.setdefault(key, []).append(name)
+    return groups
+
+
+def _guidance_preview(text: str) -> str:
+    from core.secrets import redact
+    # Never copy signed URLs or userinfo from a free-text report into a tool hint.
+    return redact(re.sub(r"(?i)\b[a-z][a-z0-9.+-]*://\S+", "[see source artifact]", text))[:500]
+
+
+def _describe_data_handoff(state: Any, receipt: dict[str, Any],
                            terminal: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
     """Project facts from this child's terminal artifacts without accepting an input."""
+    child_run_id = receipt["child_run_id"]
     datasets = {}
     guidance_ids = []
     blocker_ids = []
+    verified: dict[str, set[str]] = {}
+    conflicts: set[str] = set()
+    summaries = []
     for aid in _child_artifact_ids(terminal.get("artifacts")):
         try:
             record = _read_child_run_artifact(state, child_run_id, aid)
@@ -2665,42 +2748,86 @@ def _describe_data_handoff(state: Any, child_run_id: str,
             continue
         if record is None:
             continue
+        if record.get("type") in {"preprocessing_document", "preprocessing_blocked_report", "dataset"}:
+            try:
+                payload = json.loads(record.get("content") or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            if isinstance(payload, dict):
+                summary = payload.get("summary") or payload.get("reason")
+                if isinstance(summary, str) and summary.strip():
+                    summaries.append((aid, summary.strip()))
         if record.get("type") == "preprocessing_document":
             guidance_ids.append(aid)
         if record.get("type") == "preprocessing_blocked_report":
             blocker_ids.append(aid)
         if record.get("type") == "dataset":
             try:
-                checked = inspect_dataset_package(record, required_assets=request["required_assets"])
+                checked = _inspect_data_package(record, request["required_assets"], receipt)
             except (OSError, ValueError) as exc:
                 datasets[aid] = {"mechanical_check_passed": False, "inspection_error": type(exc).__name__}
                 continue
+            _collect_data_bytes(checked, verified)
+            conflicts.update(checked.get("ambiguous_requested_assets", []))
+            conflicts.update(checked.get("conflicting_requested_assets", []))
+            findings = checked.get("findings", [])
             datasets[aid] = {
                 "mechanical_check_passed": checked["passed"],
                 "file_bindings": checked.get("file_bindings", {}),
                 "missing_assets": checked.get("missing_requested_assets", []),
                 "ambiguous_assets": checked.get("ambiguous_requested_assets", []),
-                "findings": checked.get("findings", []),
+                "conflicting_assets": checked.get("conflicting_requested_assets", []),
+                "handoff_errors": checked.get("handoff_errors", []),
+                "external_owner_assets": checked.get("external_owner_assets", []),
+                "findings": [_guidance_preview(item) for item in findings[:8] if isinstance(item, str)]
+                            if isinstance(findings, list) else [],
             }
     outcome = terminal.get("node_task_outcome") or {}
     preview = terminal.get("final_text_preview")
     can_complete = _continuation_policy_allows(load_run_contract(state))
+    conflicts.update(name for name, hashes in verified.items() if len(hashes) > 1)
+    complete = any(row["mechanical_check_passed"] for row in datasets.values())
+    advice = {}
+    if complete and not conflicts:
+        next_step = ("Check the exact candidate against the request with verify_dataset_consumption; "
+                     "check units, coverage and version separately. Do not fetch again.")
+        if any(row.get("external_owner_assets") for row in datasets.values()):
+            next_step += " Verify separately the items outside Data's responsibility."
+    else:
+        groups = _recovery_groups(request["required_assets"], verified, conflicts, can_complete)
+        advice["recovery"] = groups
+        if summaries:
+            hints = [f"{aid}: {text}" for aid, text in summaries]
+            if isinstance(preview, str) and preview:
+                hints.append(preview)
+            preview = "\n".join(hints)
+        next_step = ("Treat Data text as guidance only. Check the reported method and actual files; "
+                     "verify against the original request. ")
+        if not can_complete:
+            next_step += "Data delivery required. Resolve prerequisites or report_blocker to the parent. "
+        else:
+            next_step += ("Keep verified files. Fill only gaps within the original scope and permissions. "
+                          "Use formal-input-recovery before switching channels. ")
+            if "pinned_sha256" in groups:
+                next_step += "For permitted mirrors compare bytes to the original pinned SHA-256. "
+            if "needs_exact_source" in groups:
+                next_step += "An exact managed source receipt is required; a mirror alone cannot replace it. "
+            if groups.keys() & {"external_user", "review_conflict", "needs_revision_evidence",
+                                "needs_provenance"}:
+                next_step += ("Resolve missing proof or conflicts first. If blocked, report_blocker with "
+                              "evidence, alternatives and impact for the parent; do not substitute inputs. ")
+        next_step += ("Reconcile the returned package; do not dispatch another Data child."
+                      if datasets else "Retry Data only after conditions change.")
     return {
         "child_status": terminal["status"],
         "reported_outcome": outcome.get("outcome") if isinstance(outcome, dict) else None,
         "datasets": datasets,
         "guidance_artifact_ids": guidance_ids,
         "blocker_artifact_ids": blocker_ids,
-        "guidance_preview": preview[:500] if isinstance(preview, str) else "",
+        "guidance_preview": _guidance_preview(preview) if isinstance(preview, str) else "",
         "experiment_completion_allowed_by_policy": can_complete,
-        "next_step": (
-            "Verify a complete usable dataset against this spec. A report or final text is guidance, "
-            "not a dataset. Retain usable partial files. "
-            + ("Experiment can fill gaps within the original requirements and permissions; "
-               "formal verification needs a pinned digest or an exact managed source receipt. "
-               if can_complete else "The bound policy requires the existing Data delivery path. ")
-            + "Report missing credentials and other prerequisites. Retry Data only after conditions change."
-        ),
+        **advice,
+        "next_step": next_step,
     }
 
 
@@ -2927,7 +3054,7 @@ async def _reconcile_data_dispatch(
             terminal = _matched_data_terminal(state, receipt)
             if terminal is not None:
                 result["data_handoff"] = _describe_data_handoff(
-                    state, child_run_id, terminal, entry["request"],
+                    state, receipt, terminal, entry["request"],
                 )
             return result
         return {
@@ -2951,7 +3078,7 @@ async def _reconcile_data_dispatch(
     terminal_artifact_ids = _child_artifact_ids(terminal_artifacts)
     dataset_ids = _direct_child_terminal_dataset_ids(state, child_run_id)
     blocker_ids = _direct_child_terminal_blocker_ids(state, child_run_id)
-    handoff = _describe_data_handoff(state, child_run_id, terminal_summary, entry["request"])
+    handoff = _describe_data_handoff(state, receipt, terminal_summary, entry["request"])
     if len(dataset_ids) == 1 and not blocker_ids:
         terminal_kind = "dataset"
         terminal_artifact_id = dataset_ids[0]
@@ -3116,7 +3243,7 @@ async def _dispatch_data_request(
         except (TypeError, json.JSONDecodeError):
             payload = {}
         recoverable = isinstance(payload, dict) and (
-            payload.get("status") in DATA_RECOVERABLE_OUTCOMES
+            _data_report_status(payload) in DATA_RECOVERABLE_OUTCOMES
             or not _acquisition_attempt_evidence(payload)
         )
         # Only a recorded, exact-child recoverable outcome permits a new attempt.
@@ -3421,7 +3548,7 @@ async def _dispatch_data_request(
     if not paused:
         terminal = _matched_data_terminal(state, receipt)
         if terminal is not None:
-            result["data_handoff"] = _describe_data_handoff(state, child_run_id, terminal, request)
+            result["data_handoff"] = _describe_data_handoff(state, receipt, terminal, request)
     return result
 
 
@@ -3525,16 +3652,7 @@ async def _record_data_delivery_outcome(
         report_payload = json.loads((report or {}).get("content") or "{}")
     except (TypeError, json.JSONDecodeError):
         report_payload = {}
-    report_status = str((report_payload or {}).get("status") or "").strip()
-    if not report_status and isinstance(report_payload, dict) and report_payload.get("record") == "data_file_delivery":
-        # Data v3.0 deliver_data emits delivery_kind rather than legacy blocked report status.
-        dk = str(report_payload.get("delivery_kind") or "").strip()
-        if dk in {"partial_dataset", "schema_only", "acquisition_plan", "needs_input"}:
-            report_status = "recoverable_blocked"
-        elif dk in {"externally_blocked", "fatal"}:
-            report_status = "external_blocked" if dk == "externally_blocked" else "fatal"
-        elif report_payload.get("task_outcome") in {"partial", "failed"}:
-            report_status = "recoverable_blocked"
+    report_status = _data_report_status(report_payload)
     known = set(DATA_RECOVERABLE_OUTCOMES) | set(DATA_TERMINAL_OUTCOMES)
     status_corroborated = isinstance(report_payload, dict) and report_status in known
     if not status_corroborated:
@@ -3551,12 +3669,17 @@ async def _record_data_delivery_outcome(
         report_status = report_status or "unrecorded"
     detail = _data_outcome_detail(report_payload)
     acquisition_evidence = _acquisition_attempt_evidence(report_payload)
+    kind = (report_payload.get("delivery_kind")
+            if report_payload.get("record") == "data_file_delivery" else None)
+    if kind:
+        detail["delivery_kind"] = kind
+    partial_handoff = kind in {"partial_dataset", "schema_only", "acquisition_plan"}
     # ── 内容质量门（东亚 E2E 病灶）：终态词 + 零获取证据 = Data 内部失败 ────
     # planner 空转到 max_iterations_reached / 规划循环无进展落成的 fatal（或旧
     # 词表 recoverable_blocked/blocked/incomplete）里没有任何"对具体来源试过并
     # 失败"的记录。这种报告**不是**"数据不可得"，不得一步判终态解锁 fallback，
     # 也不得转述成"用户缺数据"。按可恢复档路由；重试次数不改变数据事实。
-    internal_terminal = (report_status not in DATA_RECOVERABLE_OUTCOMES
+    unproven_terminal = (report_status not in DATA_RECOVERABLE_OUTCOMES
                          and not acquisition_evidence)
     if report_status not in DATA_RECOVERABLE_OUTCOMES and acquisition_evidence:
         # 真终态：把证据摘要带给下游 —— 归因/问人措辞可以点名 URL 和失败类型。
@@ -3565,7 +3688,7 @@ async def _record_data_delivery_outcome(
             for item in acquisition_evidence[:8]
         ]}
 
-    if report_status in DATA_RECOVERABLE_OUTCOMES or internal_terminal:
+    if report_status in DATA_RECOVERABLE_OUTCOMES or unproven_terminal:
         # ── 可恢复档：**不开 fallback** ────────────────────────────────────
         # fallback = 允许 experiment 自己造输入、并把整个 run 标成
         # 执行前提见证。为"少一个参数"或"少装一个工具"付这个代价是
@@ -3594,7 +3717,13 @@ async def _record_data_delivery_outcome(
             "note": "补齐条件后才重派；同一原因无进展时停止盲目重试并诚实报告受阻。"
                     "次数不证明数据不可得，也不授权 fallback；修改冻结请求须走原修订机制。",
         }
-        if internal_terminal:
+        if partial_handoff:
+            result["next_step"] = (
+                "按 data_handoff 核对已交付文件和方法，只补缺项并按原请求验收。"
+                "方法、字段说明或部分文件都不证明完整交付。若原要求无法满足，"
+                "用 report_blocker 向调度器说明已核内容、证据、备选路线及影响。"
+            )
+        elif unproven_terminal:
             result["failure_class"] = "data_internal_failure_without_acquisition_evidence"
         try:
             committed = save_input_delivery_ledger(state, ledger)
@@ -3619,6 +3748,10 @@ async def _record_data_delivery_outcome(
     result = {
         "status": "success",
         "outcome": "terminal",
+        "next_step": (
+            "本次 Data 获取已结束。核实具体失败渠道和可复用文件，按 formal-input-recovery 检查"
+            "原请求及权限内的同源路线。不能据此断言数据不存在或自行换数据。"
+        ),
         "spec_id": spec_id,
         "data_status": report_status,
         "data_terminally_blocked": True,
@@ -3816,17 +3949,10 @@ def _continuation_asset_evidence(
         if dataset is None or dataset.get("type") != "dataset":
             continue
         try:
-            checked = inspect_dataset_package(dataset, required_assets=required_assets)
+            checked = _inspect_data_package(dataset, required_assets, receipt)
         except (OSError, ValueError):
             continue
-        usable_files = {
-            row["path"]: row["actual_sha256"]
-            for row in checked.get("files", [])
-            if row.get("hash_matches")
-        }
-        for name, path in checked.get("file_bindings", {}).items():
-            if path in usable_files:
-                verified.setdefault(name, set()).add(usable_files[path])
+        _collect_data_bytes(checked, verified)
     fetches = [
         event for event in _events(state)
         if event.get("event") == "resource_acquisition_completed"
@@ -3835,28 +3961,31 @@ def _continuation_asset_evidence(
     return verified, fetches
 
 
-def _continuation_source_matches(
+def _continuation_source_evidence(
     asset: dict[str, Any], digest: str, existing_digests: set[str],
     fetches: list[dict[str, Any]],
-) -> bool:
+) -> str | None:
+    """Describe the proof actually matched, not a model's declaration of equivalence."""
     reference = asset.get("acquisition_reference") or {}
     expected_hash = reference.get("expected_sha256")
     if expected_hash:
-        return digest == expected_hash
+        return "request_sha256" if digest == expected_hash else None
     source = reference.get("source_locator")
     if reference.get("expected_revision"):
-        return False
+        return None
     if not source:
         # A same-named file can preserve the child's bytes, but it cannot prove
         # an independently specified source or resolve conflicting candidates.
-        return existing_digests == {digest}
+        return "data_bytes" if existing_digests == {digest} else None
     if existing_digests and existing_digests != {digest}:
-        return False
+        return None
     # The public receipt omits query, credentials and port. An exact plain URL
     # match is safe; other URL forms need independently pinned bytes.
-    return any(fetch.get("public_urls_exact") is True
-               and fetch.get("url") == source == fetch.get("final_url")
-               and fetch.get("sha256") == digest for fetch in fetches)
+    if any(fetch.get("public_urls_exact") is True
+           and fetch.get("url") == source == fetch.get("final_url")
+           and fetch.get("sha256") == digest for fetch in fetches):
+        return "exact_managed_fetch"
+    return None
 
 
 async def _authorize_experiment_fallback(state: Any, spec_id: str, **_: Any) -> dict[str, Any]:
@@ -4029,6 +4158,7 @@ def _validate_experiment_fallback_inputs(
     if not isinstance(required_assets, list):
         errors.append("required_assets_invalid")
         required_assets = []
+    source_evidence = {}
     if continuation:
         data_digests, fetches = _continuation_asset_evidence(state, spec, delivery)
     for asset in required_assets:
@@ -4060,11 +4190,16 @@ def _validate_experiment_fallback_inputs(
             errors.append("manifest_hash_missing:" + asset_name)
         elif declared != actual_hash:
             errors.append("manifest_hash_mismatch:" + asset_name)
-        if continuation and not _continuation_source_matches(
-            asset, actual_hash, data_digests.get(asset_name, set()), fetches,
-        ):
-            errors.append("continuation_asset_source_unverified:" + asset_name)
+        if continuation:
+            proof = _continuation_source_evidence(
+                asset, actual_hash, data_digests.get(asset_name, set()), fetches,
+            )
+            if proof:
+                source_evidence[asset_name] = proof
+            else:
+                errors.append("continuation_asset_source_unverified:" + asset_name)
     return errors, {
+        "source_evidence": source_evidence,
         "package_dir": str(package_dir.resolve()) if package_dir is not None and package_dir.is_dir() else None,
         "manifest_path": str(manifest_path.resolve()) if manifest_path is not None and manifest_path.is_file() else None,
         "generation_mode": generation_mode,
@@ -4119,6 +4254,15 @@ async def _verify_experiment_fallback_inputs(state: Any, fallback_artifact_id: s
         **({} if continuation else {"fallback_permitted_by_contract": allowed}),
         **({} if allowed or continuation else {"contract_restriction_recorded": reason}),
     }
+    if continuation and passed:
+        result["source_evidence"] = details["source_evidence"]
+    elif any(error.startswith("continuation_asset_source_unverified:") for error in errors):
+        result["next_step"] = (
+            "Keep these files separate. Check the original request digest or exact managed receipt. "
+            "Do not replace a pin with a downloaded hash. If proof is missing, report_blocker to the "
+            "parent with the attempted channel, evidence, alternatives and impact; suggest analysis "
+            "for changes to product, coverage or method. Do not repeat an unchanged attempt."
+        )
     if passed:
         try:
             committed = save_input_delivery_ledger(state, ledger)
@@ -4500,11 +4644,10 @@ register_tool(ToolDefinition(
 register_tool(ToolDefinition(
     name="record_data_delivery_outcome",
     description=(
-        "记录 data 交不出货的结果。**判据取 data 自己写在 blocked report 里的 status**，"
-        "分三档：`needs_input`（补输入后用同一个 spec_id 重派）、`externally_blocked`"
-        "（experiment 补环境后重派）、`fatal`（终态，之后才谈 fallback）。前两档返回 "
-        "outcome=recoverable；缺少获取证据的内部失败也不构成数据不可得。"
-        "补齐条件后重派原请求，无进展时诊断或诚实受阻；次数不升级为终态或授权 fallback。"
+        "记录同一 Data 子任务报告的 status 或 delivery_kind。核对 data_handoff 中的文件和方法，"
+        "优先按原请求补缺。`needs_input` 缺输入，`externally_blocked` 缺外部条件，"
+        "`fatal` 需核对获取证据。次数不证明数据不可得，也不授权 fallback。"
+        "仅条件改变、没有待验数据包且仍需 Data 时，按可恢复回执重派同一请求。"
     ),
     parameters_schema={"type": "object", "properties": {
         "spec_id": {"type": "string"},

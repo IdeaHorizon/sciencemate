@@ -50,6 +50,7 @@ try:
         shell_path_resolution, uses_wsl_paths,
     )
     from .build_resource_guard import build_resource_plan_block
+    from .mpi_runtime import singleton_diagnosis
     from .preflight import EXECUTION_STAGES, formal_launch_block
     from .run_contract import record_actual_run_params as _record_actual_run_params
     from .path_roles import (
@@ -70,6 +71,7 @@ except ImportError:  # loaded as top-level ``tools.safe_bash`` by node runtime
         shell_path_resolution, uses_wsl_paths,
     )
     from tools.build_resource_guard import build_resource_plan_block
+    from tools.mpi_runtime import singleton_diagnosis
     from tools.preflight import EXECUTION_STAGES, formal_launch_block
     from tools.run_contract import record_actual_run_params as _record_actual_run_params
     from tools.path_roles import (
@@ -8615,12 +8617,17 @@ def _is_formal_scientific_action(
 
 
 _MPI_RANK_OPTS = ("-np", "-n", "--np", "--ntasks")
+# Distribution aliases are useful for observation even if the static path
+# analysis cannot interpret all options of that launcher.
+_MPI_RANK_LAUNCHERS = _MPI_LAUNCHERS | {
+    "mpiexec.mpich", "mpiexec.hydra", "mpiexec.openmpi", "mpirun.mpich", "mpirun.openmpi",
+}
 
 
-def _record_mpi_actual_params(state: Any, cmd: str) -> None:
-    """从实际执行命令机械提取 MPI 规模，供协议偏离审计使用。"""
+def _record_mpi_actual_params(state: Any, cmd: str) -> int | None:
+    """Return the launcher request, not a measurement of MPI_COMM_WORLD."""
     expanded = _expand_cmd_vars(cmd or "")
-    if not _MPI_LAUNCHERS.intersection(
+    if not _MPI_RANK_LAUNCHERS.intersection(
             Path(token).name for token in expanded.split()):
         return
     for segment in _split_shell_segments(expanded):
@@ -8629,14 +8636,16 @@ def _record_mpi_actual_params(state: Any, cmd: str) -> None:
         except ValueError:
             continue
         tokens = _strip_exec_wrappers(tokens)
-        if not tokens or Path(tokens[0]).name not in _MPI_LAUNCHERS:
+        if not tokens or Path(tokens[0]).name not in _MPI_RANK_LAUNCHERS:
             continue
         for index, token in enumerate(tokens[1:-1], start=1):
             if token in _MPI_RANK_OPTS and tokens[index + 1].isdigit():
+                ranks = int(tokens[index + 1])
                 _record_actual_run_params(
                     state, f"{Path(tokens[0]).name}:{token}",
-                    {"mpi_ranks": int(tokens[index + 1])})
-                return
+                    {"mpi_ranks": ranks})
+                return ranks
+    return None
 
 
 def _simulation_contract_block(
@@ -9230,7 +9239,11 @@ async def _safe_run_bash(state: Any, cmd: str, timeout: int | None = None,
         # 降格后的前置检查结论随结果一起返回（记录带整个命题，含不利的那半）。
         result["execution_witness"] = execution_witness
     try:
-        _record_mpi_actual_params(state, cmd)
+        ranks = _record_mpi_actual_params(state, cmd)
+        if ranks and ranks > 1:
+            text = f"{result.get('stdout_tail', '')}\n{result.get('stderr_tail', '')}"
+            if diagnosis := singleton_diagnosis(text, ranks):
+                result["mpi_runtime_remediation"] = diagnosis
     except Exception:
         pass
     if (formal_scientific_action and isinstance(execution_params, dict)

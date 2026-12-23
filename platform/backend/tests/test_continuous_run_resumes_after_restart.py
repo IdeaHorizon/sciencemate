@@ -86,7 +86,9 @@ async def test_interrupted_continuous_run_is_resumable(db_session):
     assert [t.run_id for t in targets] == [rid]
 
 
-@pytest.mark.parametrize("mode", [OperationMode.AUTONOMOUS, OperationMode.UNATTENDED])
+@pytest.mark.parametrize("mode", [
+    OperationMode.AUTONOMOUS, OperationMode.UNATTENDED, OperationMode.CONTINUOUS_RESEARCH,
+])
 async def test_only_unattended_restarts_without_explicit_grants(db_session, mode):
     from sqlalchemy import update
 
@@ -96,7 +98,7 @@ async def test_only_unattended_restarts_without_explicit_grants(db_session, mode
     ))
     await db_session.commit()
     targets = await find_resumable_continuous_runs(db_session)
-    expected = [rid] if mode == OperationMode.UNATTENDED else []
+    expected = [] if mode == OperationMode.AUTONOMOUS else [rid]
     assert [t.run_id for t in targets] == expected
 
 

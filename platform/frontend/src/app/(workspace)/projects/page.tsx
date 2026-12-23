@@ -40,8 +40,11 @@ function ProjectsContent() {
   const AddAHome = otherHomes.Adder;
   const [form, setForm] = useState(INITIAL_FORM);
   const runtime = useRemoteRuntime(open ? form.home : "");
-  const invalidMode = runtime.unsupported && form.operation_mode === "unattended";
-  const showCompatibilityHint = runtime.unsupported && !runtime.updating;
+  const needsResearchUpdate = runtime.data?.supports_continuous_research === false;
+  const unsupported = (mode: OperationMode) => (runtime.unsupported && mode === "unattended")
+    || (needsResearchUpdate && mode === "continuous_research");
+  const invalidMode = unsupported(form.operation_mode);
+  const showCompatibilityHint = (runtime.unsupported || needsResearchUpdate) && !runtime.updating;
   const blocked = !ready || runtime.checking || runtime.updating || invalidMode;
 
   useEffect(() => {
@@ -121,10 +124,12 @@ function ProjectsContent() {
                   onChange={(e) => setForm({ ...form, operation_mode: e.target.value as OperationMode })}
                 >
                   {OPERATION_MODES.map(value => <option key={value} value={value}
-                    disabled={runtime.unsupported && value === "unattended"}>{t(MODE_LABEL[value])}</option>)}
+                    disabled={unsupported(value)}>{t(MODE_LABEL[value])}</option>)}
                 </select>
                 {showCompatibilityHint && <small id="project-approval-compatibility" role="status">
-                  {t({ zh: "此后端不支持「无人值守」。请更新后端，或选择「自主」或「协作」。", en: "Unattended is unavailable on this server. Update it or choose Autonomous or Assisted." })}
+                  {t(runtime.unsupported
+                    ? { zh: "请更新远程后端以使用「无人值守」和「持续科研」。", en: "Update the server to use Unattended or Continuous research." }
+                    : { zh: "请更新远程后端以使用「持续科研」。", en: "Update the server to use Continuous research." })}
                 </small>}
                 <small id="project-approval-hint" aria-live="polite">{!invalidMode && t(MODE_HINT[form.operation_mode])}</small>
               </label>

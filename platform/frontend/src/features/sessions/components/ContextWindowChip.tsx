@@ -35,6 +35,12 @@ export function contextWindowChipTitle(state: ContextWindowState, t: ReturnType<
 export function ContextWindowPanel({ state }: { state: ContextWindowState }) {
   const t = useT();
   const result = state.compaction;
+  const constraints: Record<string, string> = {
+    configured_ratio: t({ zh: "设定比例", en: "Configured ratio" }),
+    reply_reserve: t({ zh: "输出和安全预留", en: "Response and safety reserve" }),
+    observed_prompt: t({ zh: "实测输入限制", en: "Observed prompt limit" }),
+    provider_limit: t({ zh: "服务端限制", en: "Provider limit" }),
+  };
   return <div className={`context-window-panel is-${contextWindowTone(state)}`}>
     <p className="composer-popover-title">{t({ zh: "调度器 · 上次请求", en: "Orchestrator · last request" })}</p>
     <p className="context-window-headline">
@@ -59,6 +65,34 @@ export function ContextWindowPanel({ state }: { state: ContextWindowState }) {
         <dt>{t({ zh: "输入预算估算", en: "Input safety estimate" })}</dt>
         <dd>{formatTokenCount(state.effectiveTokens)} / {formatTokenCount(state.budgetWindow ?? state.window)}</dd>
       </div>
+      {state.compressAt != null && <div>
+        <dt>{t({ zh: "自动压缩设置", en: "Compaction setting" })}</dt>
+        <dd>{Math.round(state.compressAt * 100)}%</dd>
+      </div>}
+      {state.inputLimit != null && <div>
+        <dt>{t({ zh: "实际输入预算", en: "Input allowance" })}</dt>
+        <dd>{formatTokenCount(state.inputLimit)} · {constraints[state.budgetConstraint ?? ""] ?? "—"}</dd>
+      </div>}
+      {!!state.providerWindow && <div>
+        <dt>{t({ zh: "服务端窗口上限", en: "Provider limit" })}</dt>
+        <dd>{formatTokenCount(state.providerWindow)}</dd>
+      </div>}
+      {!!state.safetyMargin && <div>
+        <dt>{t({ zh: "安全余量", en: "Safety margin" })}</dt>
+        <dd>{formatTokenCount(state.safetyMargin)}</dd>
+      </div>}
+      {state.breakdown.tools > 0 && <div>
+        <dt>{t({ zh: "工具定义", en: "Tool definitions" })}</dt>
+        <dd>{formatTokenCount(state.breakdown.tools)}</dd>
+      </div>}
+      {!!state.summaryTurn && <div>
+        <dt>{t({ zh: "最近一次合格摘要", en: "Last accepted summary" })}</dt>
+        <dd>#{state.summaryTurn}</dd>
+      </div>}
+      {!!state.summaryFallbackTurn && <div>
+        <dt>{t({ zh: "最近一次回退", en: "Last fallback" })}</dt>
+        <dd>#{state.summaryFallbackTurn}</dd>
+      </div>}
       {!!state.reservedOutputTokens && <div>
         <dt>{t({ zh: "本次输出预留", en: "Response allowance" })}</dt>
         <dd>{formatTokenCount(state.reservedOutputTokens)}</dd>

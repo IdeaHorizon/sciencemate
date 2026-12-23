@@ -253,3 +253,51 @@ def test_it_reads_the_existing_authorities_not_a_second_copy() -> None:
     assert "workspace_unavailable" in src and "harness_unavailable" in src, (
         "读不出来时降成了空结果 —— 空列表会被读成「这次什么都没产出」")
     assert '"complete"' in src, "分页不完整不能产生 PASS，那就得有一个说法"
+
+
+@pytest.mark.parametrize("root_kind", ["str", "path", "missing", "file", "empty", "none", "relative"])
+async def test_observation_reads_tasks_and_outputs_from_one_workspace(tmp_path, monkeypatch, root_kind):
+    import json
+    from unittest.mock import AsyncMock, Mock
+
+    from app.api.v1 import execution
+    from app.services import harness_contract, project_repository
+
+    root = tmp_path / "课题 空间"
+    if root_kind == "file":
+        root.touch()
+    elif root_kind != "missing":
+        root.mkdir()
+    path = {"str": str(root), "empty": " ", "none": None, "relative": "."}.get(root_kind, root)
+    repo = SimpleNamespace(session_status=lambda *_: SimpleNamespace(path=path))
+    monkeypatch.setattr(project_repository, "get_project_repository", lambda: repo)
+    monkeypatch.setattr(execution, "_session_authorized", AsyncMock(return_value=True))
+    ledger = Mock()
+    ledger.workspace_store.return_value.heads.return_value = {}
+    contracts = Mock()
+    contracts.TaskContractLog.return_value.get.return_value = _Revision("pending_assignment")
+    monkeypatch.setattr(harness_contract, "ledger_module", lambda: ledger)
+    monkeypatch.setattr(harness_contract, "task_contract_module", lambda: contracts)
+
+    runs = [SimpleNamespace(id=status, status=status, project_id="p", parent_run_id=None,
+                            node_type="experiment", prompt_tokens=0, completion_tokens=0,
+                            total_tokens=0) for status in ("running", "completed")]
+    event = SimpleNamespace(run_id="running", payload={
+        "task_instance_uuid": "u1", "task_contract_digest": "d2",
+    })
+    db = SimpleNamespace(scalars=AsyncMock(side_effect=[
+        Mock(all=Mock(return_value=rows)) for rows in (runs, [], [event], [])
+    ]))
+    result = await execution.get_session_observation(
+        "s", run_id=None, after_sequence=0, limit=20, user=None, tenant_id="t", db=db, lang="zh",
+    )
+    if root_kind not in {"str", "path"}:
+        assert result.status_code == 503
+        assert json.loads(result.body)["code"] == "workspace_unavailable"
+        ledger.workspace_store.assert_not_called()
+        contracts.TaskContractLog.assert_not_called()
+        return
+    ledger.workspace_store.assert_called_once_with(root)
+    contracts.TaskContractLog.assert_called_once_with(root / "tasks")
+    assert result["runs"][0]["taskBinding"]["contractDigest"] == "d2"
+    assert result["runs"][1]["taskBinding"]["state"] == "unknown"

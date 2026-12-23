@@ -145,8 +145,8 @@ async def test_context_window_and_provider_observations_follow_each_request():
     assert summarizer.PROVIDER_HARD_CAP_KEY not in state.hook_state
     selected["reasoning"] = binding(endpoint, "unknown-capacity", "key-unknown", None)
     summarizer.bind_context_model(state, await source.for_request())
-    from core.harness import DEFAULT_MAX_CONTEXT_TOKENS
-    assert summarizer.hard_cap_window(harness, state) == DEFAULT_MAX_CONTEXT_TOKENS
+    from core.harness import UNKNOWN_MODEL_CONTEXT_TOKENS
+    assert summarizer.hard_cap_window(harness, state) == UNKNOWN_MODEL_CONTEXT_TOKENS
     selected["reasoning"] = binding(endpoint, "small", "key-small", 32000)
     summarizer.bind_context_model(state, await source.for_request())
     # Node budgets continue to constrain the physical window.
@@ -313,3 +313,25 @@ async def test_dispatch_explanation_uses_active_coordinator_without_tools_or_str
         row, = [json.loads(line) for line in state.transcript_path.read_text().splitlines()]
         assert row["event"] == "coordinator_update" and row["content"] == "finished"
         assert row["model_binding"]["backend_id"] == "lead" and state.tokens_used == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node", ["writing", "data", "_orchestrator"])
+async def test_concrete_nodes_follow_model_and_gateway_limit(node):
+    from core.loader import load_harness
+
+    endpoint = SimpleNamespace(url="http://unused/v1")
+    selected = {"reasoning": binding(endpoint, "deepseek-flash", "key", None)}
+    install_selection(selected)
+    source = LLMClient()
+    state = SimpleNamespace(hook_state={})
+    harness = load_harness(node)
+    assert harness.context_window_from_model
+    summarizer.bind_context_model(state, await source.for_request())
+    assert summarizer.effective_context_window(harness, state) == 1_000_000
+    state.hook_state[summarizer.PROVIDER_HARD_CAP_KEY] = 65536
+    summarizer.bind_context_model(state, await source.for_request())
+    assert summarizer.hard_cap_window(harness, state) == 65536
+    selected["reasoning"] = binding(endpoint, "deepseek-flash", "key", 32768)
+    summarizer.bind_context_model(state, await source.for_request())
+    assert summarizer.effective_context_window(harness, state) == 32768

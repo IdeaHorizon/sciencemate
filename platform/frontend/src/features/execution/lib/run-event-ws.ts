@@ -1,5 +1,5 @@
-import type { ExecutionEvent } from "./execution-event.ts";
-import { ExecutionReadContractError } from "./execution-read-client.ts";
+import { parseExecutionEvent, type ExecutionEvent } from "./execution-event.ts";
+import { ExecutionReadApiError, ExecutionStreamInterruptedError } from "./execution-read-client.ts";
 import type {
   CanonicalRunStreamEnd,
   TransientRunToken,
@@ -116,7 +116,9 @@ class SharedRunEventSocket {
 
       ws.onclose = () => {
         globalThis.clearTimeout(timer);
-        if (this.socket === ws) this.socket = null;
+        // A late close from a failed handshake cannot own a newer socket's subscriptions.
+        if (settled && this.socket !== ws) return;
+        this.socket = null;
         this.connectPromise = null;
         if (!settled) {
           settled = true;
@@ -137,8 +139,15 @@ class SharedRunEventSocket {
         if (!frame.subId) return;
         const sub = this.subs.get(frame.subId);
         if (!sub) return;
-        if (frame.type === "execution" && frame.data) {
-          sub.onEvent(frame.data as unknown as ExecutionEvent);
+        if (frame.type === "execution") {
+          // A thrown parse/merge error here otherwise escapes the subscription
+          // promise and silently strands the reader at a bad cursor.
+          try {
+            sub.onEvent(parseExecutionEvent(frame.data));
+          } catch (error) {
+            sub.reject(error);
+            try { ws.send(JSON.stringify({ op: "unsubscribe", subId: frame.subId })); } catch { /* closed */ }
+          }
         } else if (frame.type === "token" && frame.data) {
           sub.onToken?.(frame.data as unknown as TransientRunToken);
         } else if (frame.type === "token-gap" && frame.data) {
@@ -146,15 +155,12 @@ class SharedRunEventSocket {
         } else if (frame.type === "end" && frame.data) {
           this.subs.delete(frame.subId);
           sub.resolve(frame.data as unknown as CanonicalRunStreamEnd);
+        } else if (frame.type === "reconnect") {
+          sub.reject(new ExecutionStreamInterruptedError(Number(frame.data?.nextAfterSequence ?? 0)));
         } else if (frame.type === "error") {
-          this.subs.delete(frame.subId);
           const status = frame.status ?? 500;
           const detail = frame.detail || ["ws_error", String(status)].join(":");
-          if (status === 404 || status === 401 || status === 403) {
-            sub.reject(new ExecutionReadContractError(detail));
-          } else {
-            sub.reject(new Error(detail));
-          }
+          sub.reject(new ExecutionReadApiError({ status, code: "ws_error", message: detail }));
         }
       };
     });

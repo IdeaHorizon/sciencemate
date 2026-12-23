@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
-from shared.contrib.literature_identity import normalize_doi
+from shared.contrib.literature_identity import arxiv_reference, content_key, normalize_doi
 from shared.contrib.paper_image_policy import (
     challenge_page, image_bytes_rejection_reason, image_record_rejection_reason,
     image_url_rejection_reason, may_have_known_ui_image_size, springer_figure_doi,
@@ -150,11 +150,7 @@ def generate_title_card(paper: dict[str, Any], output_dir: str, *, image_subdir:
 
 
 def _arxiv_id(paper: dict[str, Any]) -> str:
-    for value in (paper.get("arxiv_id", ""), paper.get("url", ""), paper.get("doi", "")):
-        match = re.search(r"(?:arxiv\.org/(?:abs|pdf|html)/|10\.48550/arxiv\.)(\d{4}\.\d{4,5})(?:v\d+)?", str(value), re.I)
-        if match:
-            return match.group(1)
-    return ""
+    return arxiv_reference(paper).identifier
 
 
 _VOID_TAGS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
@@ -509,9 +505,27 @@ def _publisher_page_candidates(paper: dict[str, Any], doi: str) -> list[tuple[st
     return candidates
 
 
-def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: float = 6.0, ttl: float = 30 * 86400) -> dict[str, Any]:
+class _ImageBudgetExpired(TimeoutError):
+    pass
+
+
+def _image_client(timeout, deadline, *, follow_redirects=True):
+    # HTTPX also runs the request hook on redirects and range probes.
+    def cap_timeout(request):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _ImageBudgetExpired()
+        request.extensions["timeout"] = httpx.Timeout(min(timeout, remaining)).as_dict()
+
+    options = {"event_hooks": {"request": [cap_timeout]}} if deadline is not None else {}
+    return httpx.Client(follow_redirects=follow_redirects, timeout=timeout,
+                        headers={"User-Agent": "harness-literature-image/1.0"}, **options)
+
+
+def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: float = 6.0,
+                          ttl: float = 30 * 86400, deadline: float | None = None) -> dict[str, Any]:
     """按网页/CDN策略寻找图片 URL；不下载 PDF，也不改变全文状态。"""
-    identity = str(paper.get("doi") or paper.get("url") or paper.get("title") or "").strip().lower()
+    identity = str(content_key(paper) or paper.get("url") or paper.get("title") or "").strip().lower()
     if not identity:
         return {"status": "unavailable", "url": "", "source": "remote", "method": "none", "reason": "paper_identity_missing"}
     cache_path, cache = _cached_image_urls(output_dir)
@@ -540,10 +554,12 @@ def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: fl
     crossref_message: dict[str, Any] = {}
     if doi.startswith(("10.1016/", "10.3389/", "10.1007/", "10.1186/", "10.3390/")):
         try:
-            with httpx.Client(timeout=timeout, headers={"User-Agent": "harness-literature-image/1.0"}) as metadata_client:
+            with _image_client(timeout, deadline, follow_redirects=False) as metadata_client:
                 metadata_response = metadata_client.get(f"https://api.crossref.org/works/{doi}")
                 if metadata_response.status_code < 400:
                     crossref_message = metadata_response.json().get("message", {}) or {}
+        except _ImageBudgetExpired:
+            return {"status": "deferred", "reason": "image_budget_exhausted"}
         except Exception:
             crossref_message = {}
     if doi.startswith("10.1016/"):
@@ -593,7 +609,7 @@ def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: fl
 
     failure_reasons: list[str] = []
     try:
-        with httpx.Client(follow_redirects=True, timeout=timeout, headers={"User-Agent": "harness-literature-image/1.0"}) as client:
+        with _image_client(timeout, deadline) as client:
             for url, method in candidates:
                 try:
                     is_html = method in {"arxiv_html", "landing_page", "doi_landing_page", "aps_landing", "aip_landing", "iop_landing", "taylorfrancis_landing", "oxford_landing", "sage_landing"} and not url.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
@@ -641,6 +657,8 @@ def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: fl
                     cache_path.parent.mkdir(parents=True, exist_ok=True)
                     cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
                     return result
+                except _ImageBudgetExpired:
+                    return {"status": "deferred", "reason": "image_budget_exhausted"}
                 except httpx.TimeoutException:
                     failure_reasons.append("network_timeout")
                 except httpx.HTTPError:
@@ -662,7 +680,8 @@ def fetch_paper_image_url(paper: dict[str, Any], output_dir: str, *, timeout: fl
 
 
 
-def materialize_image_url(remote: dict[str, Any], output_dir: str, paper: dict[str, Any], *, timeout: float = 12.0, image_subdir: str = "images") -> dict[str, Any]:
+def materialize_image_url(remote: dict[str, Any], output_dir: str, paper: dict[str, Any], *, timeout: float = 12.0,
+                          image_subdir: str = "images", deadline: float | None = None) -> dict[str, Any]:
     """把已验证的远程图片下载到本地图片目录，并保留原 URL。"""
     url = str(remote.get("url") or "").strip()
     if not url:
@@ -673,7 +692,7 @@ def materialize_image_url(remote: dict[str, Any], output_dir: str, paper: dict[s
     identity = "|".join(str(paper.get(key) or "").strip().lower() for key in ("doi", "url", "title"))
     image_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
     try:
-        with httpx.Client(follow_redirects=True, timeout=timeout, headers={"User-Agent": "harness-literature-image/1.0"}) as client:
+        with _image_client(timeout, deadline) as client:
             response = client.get(url)
         reason = image_url_rejection_reason(str(response.url), paper_doi=doi) or image_bytes_rejection_reason(response.content)
         if reason:
@@ -688,6 +707,8 @@ def materialize_image_url(remote: dict[str, Any], output_dir: str, paper: dict[s
         target.write_bytes(response.content)
         digest = hashlib.sha256(response.content).hexdigest()
         return {"status": "available", "path": str(target.resolve()), "url": url, "source": remote.get("source", "remote"), "method": remote.get("method", ""), "sha256": digest, "bytes": len(response.content), "reason": ""}
+    except _ImageBudgetExpired:
+        return {"status": "deferred", "reason": "image_budget_exhausted"}
     except Exception as exc:
         return {"status": "unavailable", "reason": f"download_failed:{type(exc).__name__}", "url": url}
 

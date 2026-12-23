@@ -68,7 +68,7 @@ test("running child surfaces latest human narration as headline and active tool 
   );
   assert.equal(summary.headline, "已复现头条数字，现在独立核查代理指标的分位点计算。");
   assert.equal(summary.liveAction, "正在执行 Python 分析");
-  assert.equal(summary.turnCount, 4);
+  assert.equal(summary.lastNarrationTurn, 4);
   assert.equal(summary.actionCount, 2);
   assert.equal(summary.changedFileCount, 1);
   assert.equal(summary.recentMilestones.length, 2);

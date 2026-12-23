@@ -437,6 +437,13 @@ def _owner(**args) -> str:
         {"name": "report_blocker", "args": {"summary": "x", **args}})
 
 
+def test_input_escalation_to_registered_node_does_not_ask_human(tmp_path):
+    for owner in ("analysis", "_orchestrator", "data"):
+        assert _nudge(_state(tmp_path / owner), [_blocker(
+            summary="输入缺口需要协调", category="missing_input", suggested_owner=owner)]) is None
+    assert _owner(category="missing_input", suggested_owner="user") == "user"
+
+
 def test_owner_classification_is_conservative():
     assert _owner(suggested_owner="framework") == "framework"
     assert _owner(suggested_owner="core") == "core"
@@ -543,24 +550,42 @@ def test_acquire_rung_splits_objective_absence_from_platform_limits():
     skill = _feasibility_skill()
     assert "**客观缺失**" in skill
     assert "**平台限制**" in skill
-    assert "交回受阻事实" in skill
-    # 客观缺失那条的原文保留不动
     assert "缺上游数据先看本 run 转发的 artifact 或 `search_kb`" in skill
-    assert "捏造\"实验**结果**/ground truth\"不合法" in skill
-
-
-def test_acquire_rung_makes_redesign_the_last_resort():
-    skill = _feasibility_skill()
+    assert "软件或数据尚未到位" in skill
+    assert "网络、权限、配额或凭证受阻" in skill
+    assert "交回受阻事实" in skill
+    assert "不重复申请" in skill
     assert "不得自行改变科学对照或改预注册" in skill
     assert "竞争解释" in skill
+    assert "不能替代缺失观测或冒充 ground truth" in skill
+    assert "不预设所有沙箱无网或必然有网" in skill
 
 
-def test_infeasible_rung_uses_the_v3_honest_finish_instead_of_a_manual_redirect_artifact():
-    """v3 的 blocked 由 finish 统一交付，不让模型手写旧 redirect metadata。"""
+def test_single_source_failure_preserves_original_input_and_access_limits():
+    skill = _feasibility_skill()
+    assert "`formal-input-recovery`" in skill
+    assert "验证身份后只补缺项" in skill
+    assert "核对其回执与实际文件" in skill
+    assert "不可用 shell、脚本或换主机绕过出网限制" in skill
+    rules = "\n".join(_config()["rules"])
+    assert "单个源不可达或仅换执行者不另问" in rules
+    assert "沉默不等于同意" in rules
+
+
+def test_acquire_rung_preserves_authorized_scope_without_mandatory_exhaustion():
+    skill = _feasibility_skill()
+    assert "不要求逐项走完一套阶梯" in skill
+    assert "已批准降级直接推进" in skill
+    assert "由其协调 Analysis 判断科学影响" in skill
+    assert "无答复不算同意" in skill
+
+
+def test_infeasible_rung_keeps_optional_reporting_without_manual_redirect_artifacts():
+    """与当前 harness 一致：报告工具不变成新的结束许可。不是模型行为验收。"""
     skill = _feasibility_skill()
     assert "`report_blocker`" in skill
-    assert 'finish(outcome="blocked"' in skill
-    assert "不要手工创建、保存或冻结结果三件套" in skill
+    assert "需要结构化核验与版本化报告时再调用 `finish`" in skill
+    assert "不强制三件套" in skill
     for retired in ("infeasible: true", "infeasible_reason", "redirect_target", "`save_artifact`"):
         assert retired not in skill, retired
 
@@ -572,15 +597,12 @@ def test_feasibility_ladder_is_reachable_from_the_live_sop_router():
     assert get_skill("feasibility-ladder") is not None
 
 
-def test_live_system_prompt_did_not_grow():
-    """预算不变量：阶梯正文进的是 skill，不是常驻 prompt。"""
+def test_live_system_prompt_does_not_inline_the_feasibility_ladder():
+    """方法正文按需加载，不把整套阶梯常驻注入。"""
     live = _config()["system_prompt"]
     assert "阶段 0.5" not in live
     assert "客观缺失" not in live
-    # node20 的 23a0fe78 把口诀压成了 `probe→acquire→ask→infeasible`（去掉 declare），
-    # 所以这里只钉前三级 —— 判据在 skill 里，rules 只需保住这个指针。
-    # v3（060 S1d）：阶梯口诀不再常驻 rules；问人判据只保留「源不可达」这一条指针。
-    assert "源不可达" in "\n".join(_config()["rules"])
+    assert "feasibility-ladder" in live
 
 
 def test_harness_yaml_has_no_orphan_top_level_keys():

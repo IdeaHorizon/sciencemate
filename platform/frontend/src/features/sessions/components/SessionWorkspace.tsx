@@ -34,6 +34,8 @@ import { useProjectHeaderSlot } from "@/features/projects/components/ProjectHead
 import { pushError, pushInfo, pushSuccess } from "@/stores/notification";
 import { api, ApiError, type RunDetailResponse } from "@/lib/api";
 import type { ExecutionEvent } from "@/features/execution/lib/execution-event";
+import { canonicalRunEventRegistry } from "@/features/execution/lib/run-event-registry";
+import { invalidateSessionAfterTerminal } from "../lib/session-terminal-invalidation";
 import { showcaseRunBundle } from "../fixtures/showcase-runs";
 import { isImeHandledKey } from "@/shared/keyboard";
 import { qk } from "@/lib/query/keys";
@@ -86,7 +88,7 @@ import { canInterruptRun, canUseComposer, composerTargets, continueTarget, reque
 import { projectSessionLiveBanner } from "../lib/session-live-banner";
 import { isProgressQuestion, progressAnswer } from "../lib/progress-question";
 import { pendingReview, reviewPresentation } from "../lib/pending-review";
-import { contextWindowTone, latestContextWindow } from "../lib/context-window";
+import { latestContextWindow } from "../lib/context-window";
 import { runFreshSessionPublish } from "../lib/publish-error-policy";
 import { canKeepCachedSession } from "@/lib/remote-runtime";
 import { WorkspacePanelHost } from "@/features/file-preview/components/WorkspacePanelHost";
@@ -383,6 +385,19 @@ export function SessionWorkspace({
   const projectQuery = useProject(mode === "api" ? projectId : undefined);
   const headerSlot = useProjectHeaderSlot();
   const queryClient = useQueryClient();
+  // The session poll can see completion while the event stream is down (or
+  // before it ever connected). Catch up once without inferring a terminal
+  // status from a child's events or submitting another chat command.
+  const previousLiveRun = useRef(liveRunId);
+  useEffect(() => {
+    const previous = previousLiveRun.current;
+    previousLiveRun.current = liveRunId;
+    if (mode !== "api" || !previous || liveRunId || liveView?.runId !== previous) return;
+    if (canonicalRunEventRegistry.snapshot(`${sessionId}:${previous}`)?.phase === "terminal") return;
+    void invalidateSessionAfterTerminal(queryClient, projectId, sessionId, previous);
+    void queryClient.invalidateQueries({ queryKey: qk.runEvents(sessionId, previous), exact: true }, { cancelRefetch: false });
+    void queryClient.invalidateQueries({ queryKey: qk.sessionRunsPrefix(sessionId) });
+  }, [liveRunId, liveView?.runId, mode, projectId, queryClient, sessionId]);
   const projectConfig = projectQuery.data?.config;
   const approval = projectApproval(projectConfig);
   const modeMutation = useMutation({
@@ -1218,7 +1233,7 @@ export function SessionWorkspace({
           context={(
             <SessionComposerBar
               science={science}
-              contextWindow={contextWindow && contextWindowTone(contextWindow) !== "ok" ? contextWindow : null}
+              contextWindow={contextWindow}
               mode={approval.mode}
               wildcard={approval.wildcard}
               onModeChange={(next) => modeMutation.mutate(next)}
